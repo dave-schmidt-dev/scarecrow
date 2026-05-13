@@ -2,6 +2,15 @@
 
 Bug entries are inline under their date heading. A squashed bug must reference a regression test.
 
+## 2026-05-13
+
+### [BUG-input-picker-discoverability] Input device picker was unfindable in the UI
+
+- **Symptom:** User in a Slack meeting could not find a way to switch input source; system audio wasn't recording (known Slack exclusivity issue) but the user also had no obvious way to swap the mic.
+- **Root cause:** The `Ctrl+V` binding label was `"Mute/Gain"` — the input-device picker has lived inside that menu since the TODO.md:110 feature shipped, but the footer never advertised it. The mic/sys meters were also click-targets for mute only, with no affordance to open the menu.
+- **Fix:** Renamed the binding label to `"Audio menu"`. Added a right-click handler on the mic/sys meter regions in `InfoBar.on_click` that opens the combined context menu (the mode that includes the Input section). Left-click semantics unchanged.
+- **Regression tests:** `tests/test_app_context_menu.py::test_ctrl_v_binding_label_advertises_menu`, `::test_right_click_mic_region_opens_menu`, `::test_right_click_sys_region_opens_menu`, `::test_middle_click_mic_region_ignored`.
+
 ## 2026-04-22
 
 - **Single-keypress choice in shutdown review prompts.** Summary review and task review `[a]ccept / [e]dit` prompts now respond to a single keypress without requiring Enter. Uses `tty.setcbreak()` for immediate input, with fallback to `input()` if terminal setup fails. Feedback text entry still uses regular line input. Existing test coverage unchanged via the `input_fn` injection parameter.

@@ -108,6 +108,7 @@
 ## Startup mic selection
 - [x] Warn on launch if Bluetooth device is active input (system_profiler + keyword fallback)
 - [x] Input source selector in Ctrl+V menu — switch mic device mid-session
+- [x] Input picker discoverability — `Ctrl+V` label renamed to "Audio menu"; right-click mic/sys meter opens the menu (2026-05-13)
 
 ## Daily/weekly reporting
 - [x] `scripts/report.py` — CLI aggregates sessions, syncs to Obsidian; `--today`, `--day`, `--this-week`, `--week YYYY-WNN`

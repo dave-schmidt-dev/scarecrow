@@ -238,16 +238,21 @@ class InfoBar(Static):
         return text
 
     def on_click(self, event: Click) -> None:
-        """Click on mic/sys level meters to toggle mute."""
-        if event.button != 1:
-            return
+        """Left-click toggles mute; right-click opens the audio menu."""
         x = event.x
         mic_s, mic_e = self._mic_region
         sys_s, sys_e = self._sys_region
-        if mic_s <= x < mic_e:
-            self.app.action_mute_mic()
-        elif sys_s <= x < sys_e:
-            self.app.action_mute_sys()
+        in_mic = mic_s <= x < mic_e
+        in_sys = sys_s <= x < sys_e
+        if event.button == 1:
+            if in_mic:
+                self.app.action_mute_mic()
+            elif in_sys:
+                self.app.action_mute_sys()
+            return
+        if event.button == 3 and (in_mic or in_sys):
+            app: ScarecrowApp = self.app  # type: ignore[assignment]
+            app.push_context_menu(None)
 
 
 class ContextMenuScreen(ModalScreen[str | None]):

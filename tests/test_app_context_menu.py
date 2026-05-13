@@ -314,8 +314,14 @@ async def test_context_menu_escape_dismiss(mock_session, mock_rec, mock_sac) -> 
 @patch("scarecrow.sys_audio.SystemAudioCapture")
 @patch("scarecrow.app.AudioRecorder")
 @patch("scarecrow.app.Session")
-async def test_non_left_click_ignored(mock_session, mock_rec, mock_sac) -> None:
-    """Non-left-click on the mic region is ignored (no mute toggle)."""
+async def test_right_click_mic_region_opens_menu(
+    mock_session, mock_rec, mock_sac
+) -> None:
+    """Right-click on the mic region opens the combined context menu.
+
+    Left-click still mutes; right-click is the discoverable affordance for
+    the Input picker. Regression-guards both invariants in one test.
+    """
     mock_sac.return_value = _mock_sys_capture()
     mock_rec.return_value = _mock_recorder()
     mock_session.return_value = MagicMock()
@@ -328,7 +334,63 @@ async def test_non_left_click_ignored(mock_session, mock_rec, mock_sac) -> None:
         mic_s, mic_e = bar._mic_region
         assert mic_e > mic_s
         bar.on_click(MagicMock(x=mic_s, y=0, button=3))
+        await pilot.pause(delay=0.3)
+        assert app._mic_muted is False, "right-click must not mute"
+        assert any(isinstance(s, ContextMenuScreen) for s in app.screen_stack), (
+            "right-click on mic region should open ContextMenuScreen"
+        )
+
+
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_right_click_sys_region_opens_menu(
+    mock_session, mock_rec, mock_sac
+) -> None:
+    """Right-click on the sys region opens the combined context menu."""
+    mock_sac.return_value = _mock_sys_capture()
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+
+    async with _sys_app().run_test(size=(120, 24)) as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        bar = app.query_one("#info-bar", InfoBar)
+        sys_s, sys_e = bar._sys_region
+        assert sys_e > sys_s, "sys region should be non-empty with wide terminal"
+        bar.on_click(MagicMock(x=sys_s, y=0, button=3))
+        await pilot.pause(delay=0.3)
+        assert app._sys_muted is False, "right-click must not mute"
+        assert any(isinstance(s, ContextMenuScreen) for s in app.screen_stack), (
+            "right-click on sys region should open ContextMenuScreen"
+        )
+
+
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_middle_click_mic_region_ignored(
+    mock_session, mock_rec, mock_sac
+) -> None:
+    """Middle-click (button=2) on the mic region is a no-op."""
+    mock_sac.return_value = _mock_sys_capture()
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        bar = app.query_one("#info-bar", InfoBar)
+        mic_s, mic_e = bar._mic_region
+        assert mic_e > mic_s
+        bar.on_click(MagicMock(x=mic_s, y=0, button=2))
+        await pilot.pause(delay=0.1)
         assert app._mic_muted is False
+        assert not any(isinstance(s, ContextMenuScreen) for s in app.screen_stack), (
+            "middle-click should not open the menu"
+        )
 
 
 def test_ctrl_v_binding_label_advertises_menu() -> None:
