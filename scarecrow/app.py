@@ -388,7 +388,7 @@ class ScarecrowApp(App[None]):
 
     BINDINGS: ClassVar[list[Binding]] = [
         Binding("ctrl+p", "pause", "Pause/Resume", show=True),
-        Binding("ctrl+v", "vad_menu", "Mute/Gain", show=True),
+        Binding("ctrl+v", "vad_menu", "Audio menu", show=True),
         Binding("ctrl+q", "quit", "Quit", show=True),
         Binding("ctrl+shift+q", "quick_quit", "Quick Quit", show=True),
         Binding("ctrl+shift+d", "discard_quit", "Discard", show=True),

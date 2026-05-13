@@ -329,3 +329,17 @@ async def test_non_left_click_ignored(mock_session, mock_rec, mock_sac) -> None:
         assert mic_e > mic_s
         bar.on_click(MagicMock(x=mic_s, y=0, button=3))
         assert app._mic_muted is False
+
+
+def test_ctrl_v_binding_label_advertises_menu() -> None:
+    """The Ctrl+V binding label must signal that it opens a menu, not only mute/gain.
+
+    Regression: users searching the footer for an input-device picker found only
+    'Mute/Gain' and assumed no such feature existed (HISTORY 2026-05-13).
+    """
+    bindings = {b.key: b for b in ScarecrowApp.BINDINGS}
+    assert "ctrl+v" in bindings, "ctrl+v binding must exist"
+    label = bindings["ctrl+v"].description
+    assert label == "Audio menu", (
+        f"Expected ctrl+v footer label to be 'Audio menu', got {label!r}"
+    )
