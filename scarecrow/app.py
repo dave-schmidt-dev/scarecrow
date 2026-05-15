@@ -142,6 +142,7 @@ class InfoBar(Static):
         super().__init__(**kwargs)
         self._mic_region: tuple[int, int] = (0, 0)
         self._sys_region: tuple[int, int] = (0, 0)
+        self._inputs_region: tuple[int, int] = (0, 0)
 
     def _render_meter(
         self, raw: float, *, sys: bool = False
@@ -183,8 +184,10 @@ class InfoBar(Static):
             text.append(f" {icon}")
         width = self.size.width if self.size.width > 0 else 120
         if self.state is AppState.RECORDING:
+            text.append(" ")
             mic_start = text.cell_len
-            text.append(" mic ", style="dim")
+            text.append("[", style="dim")
+            text.append("mic ", style="dim")
             if self.mic_muted:
                 text.append("MUTED", style="dim")
             else:
@@ -193,10 +196,12 @@ class InfoBar(Static):
                 )
                 text.append(bar_char, style=color)
                 text.append(f" {meter_label}", style=label_style)
+            text.append("]", style="dim")
             self._mic_region = (mic_start, text.cell_len)
             if self.has_sys_audio and width >= 80:
-                text.append("  │  ", style="dim")
+                text.append(" ")
                 sys_start = text.cell_len
+                text.append("[", style="dim")
                 text.append("sys ", style="dim")
                 if self.sys_muted:
                     text.append("MUTED", style="dim")
@@ -206,9 +211,16 @@ class InfoBar(Static):
                     )
                     text.append(sys_bar, style=sys_color)
                     text.append(f" {sys_meter_label}", style=sys_label_style)
+                text.append("]", style="dim")
                 self._sys_region = (sys_start, text.cell_len)
             else:
                 self._sys_region = (0, 0)
+            text.append(" ")
+            inputs_start = text.cell_len
+            text.append("[⚙ Inputs]", style="dim")
+            self._inputs_region = (inputs_start, text.cell_len)
+        else:
+            self._inputs_region = (0, 0)
         text.append("  ")
 
         h = self.elapsed // 3600
@@ -238,19 +250,18 @@ class InfoBar(Static):
         return text
 
     def on_click(self, event: Click) -> None:
-        """Left-click toggles mute; right-click opens the audio menu."""
+        """Left-click chips: mic/sys toggle mute, Inputs opens the audio menu."""
+        if event.button != 1:
+            return
         x = event.x
         mic_s, mic_e = self._mic_region
         sys_s, sys_e = self._sys_region
-        in_mic = mic_s <= x < mic_e
-        in_sys = sys_s <= x < sys_e
-        if event.button == 1:
-            if in_mic:
-                self.app.action_mute_mic()
-            elif in_sys:
-                self.app.action_mute_sys()
-            return
-        if event.button == 3 and (in_mic or in_sys):
+        in_s, in_e = self._inputs_region
+        if mic_s <= x < mic_e:
+            self.app.action_mute_mic()
+        elif sys_s <= x < sys_e:
+            self.app.action_mute_sys()
+        elif in_s <= x < in_e:
             app: ScarecrowApp = self.app  # type: ignore[assignment]
             app.push_context_menu(None)
 

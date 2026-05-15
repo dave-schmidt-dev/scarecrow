@@ -314,13 +314,12 @@ async def test_context_menu_escape_dismiss(mock_session, mock_rec, mock_sac) -> 
 @patch("scarecrow.sys_audio.SystemAudioCapture")
 @patch("scarecrow.app.AudioRecorder")
 @patch("scarecrow.app.Session")
-async def test_right_click_mic_region_opens_menu(
-    mock_session, mock_rec, mock_sac
-) -> None:
-    """Right-click on the mic region opens the combined context menu.
+async def test_click_inputs_chip_opens_menu(mock_session, mock_rec, mock_sac) -> None:
+    """Left-click on the `[⚙ Inputs]` chip opens the combined context menu.
 
-    Left-click still mutes; right-click is the discoverable affordance for
-    the Input picker. Regression-guards both invariants in one test.
+    This replaces the right-click affordance, which iTerm2 and other terminals
+    intercept before passing mouse-reporting events to the app. The chip is
+    the discoverable, terminal-portable way to reach the Input picker.
     """
     mock_sac.return_value = _mock_sys_capture()
     mock_rec.return_value = _mock_recorder()
@@ -331,39 +330,41 @@ async def test_right_click_mic_region_opens_menu(
         await pilot.pause(delay=0.3)
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         bar = app.query_one("#info-bar", InfoBar)
-        mic_s, mic_e = bar._mic_region
-        assert mic_e > mic_s
-        bar.on_click(MagicMock(x=mic_s, y=0, button=3))
+        in_s, in_e = bar._inputs_region
+        assert in_e > in_s, "inputs region should be non-empty while recording"
+        bar.on_click(MagicMock(x=in_s, y=0, button=1))
         await pilot.pause(delay=0.3)
-        assert app._mic_muted is False, "right-click must not mute"
+        assert app._mic_muted is False, "inputs click must not mute"
         assert any(isinstance(s, ContextMenuScreen) for s in app.screen_stack), (
-            "right-click on mic region should open ContextMenuScreen"
+            "click on Inputs chip should open ContextMenuScreen"
         )
 
 
 @patch("scarecrow.sys_audio.SystemAudioCapture")
 @patch("scarecrow.app.AudioRecorder")
 @patch("scarecrow.app.Session")
-async def test_right_click_sys_region_opens_menu(
-    mock_session, mock_rec, mock_sac
-) -> None:
-    """Right-click on the sys region opens the combined context menu."""
+async def test_right_click_is_noop(mock_session, mock_rec, mock_sac) -> None:
+    """Right-click is a silent no-op; menu is reached via the Inputs chip or Ctrl+V.
+
+    iTerm2 intercepts right-click before mouse-reporting forwards it, so the
+    prior handler fired inconsistently. Regression-guards that we don't
+    accidentally resurrect a partially-working path.
+    """
     mock_sac.return_value = _mock_sys_capture()
     mock_rec.return_value = _mock_recorder()
     mock_session.return_value = MagicMock()
 
-    async with _sys_app().run_test(size=(120, 24)) as pilot:
+    async with _sys_app().run_test() as pilot:
         await pilot.press("enter")
         await pilot.pause(delay=0.3)
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         bar = app.query_one("#info-bar", InfoBar)
-        sys_s, sys_e = bar._sys_region
-        assert sys_e > sys_s, "sys region should be non-empty with wide terminal"
-        bar.on_click(MagicMock(x=sys_s, y=0, button=3))
-        await pilot.pause(delay=0.3)
-        assert app._sys_muted is False, "right-click must not mute"
-        assert any(isinstance(s, ContextMenuScreen) for s in app.screen_stack), (
-            "right-click on sys region should open ContextMenuScreen"
+        mic_s, _mic_e = bar._mic_region
+        bar.on_click(MagicMock(x=mic_s, y=0, button=3))
+        await pilot.pause(delay=0.1)
+        assert app._mic_muted is False
+        assert not any(isinstance(s, ContextMenuScreen) for s in app.screen_stack), (
+            "right-click must not open the menu"
         )
 
 

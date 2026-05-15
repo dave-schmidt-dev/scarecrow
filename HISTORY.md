@@ -2,14 +2,23 @@
 
 Bug entries are inline under their date heading. A squashed bug must reference a regression test.
 
+## 2026-05-15
+
+### [BUG-right-click-eaten-by-iterm] Right-click affordance for Audio menu didn't fire in iTerm2
+
+- **Symptom:** After 2026-05-13's fix, the user re-ran Scarecrow and reported (a) the footer still didn't advertise that inputs could be configured, and (b) right-clicking the mic/sys meters did nothing — iTerm2 intercepted the click for its own pointer action before mouse-reporting forwarded it to the Textual app.
+- **Root cause:** Two compounding issues. (1) The renamed binding label `"Audio menu"` is generic — someone hunting for an input-device picker doesn't scan for it. (2) Right-click in terminal apps is unreliable: iTerm2's `Preferences → Pointer` actions take precedence over `DECSET 1006` mouse reporting, so the app never receives `button=3` events under default settings.
+- **Fix:** Replaced the invisible right-click affordance with a visible, clickable `[⚙ Inputs]` chip rendered in the `InfoBar` next to the meter chips. The meter cells themselves are now wrapped in brackets (`[mic ▮ norm ]`, `[sys ▮ norm ]`) so the click-to-mute affordance reads as a button. Left-click on the Inputs chip opens the combined context menu; left-click on a meter chip still toggles mute. Right-click is no longer handled (silent no-op).
+- **Regression tests:** `tests/test_app_context_menu.py::test_ctrl_v_binding_label_advertises_menu`, `::test_click_inputs_chip_opens_menu`, `::test_right_click_is_noop`, `::test_middle_click_mic_region_ignored`, `::test_infobar_click_mic_region_toggles_mute`, `::test_infobar_click_sys_region_toggles_mute`.
+
 ## 2026-05-13
 
 ### [BUG-input-picker-discoverability] Input device picker was unfindable in the UI
 
 - **Symptom:** User in a Slack meeting could not find a way to switch input source; system audio wasn't recording (known Slack exclusivity issue) but the user also had no obvious way to swap the mic.
 - **Root cause:** The `Ctrl+V` binding label was `"Mute/Gain"` — the input-device picker has lived inside that menu since the TODO.md:110 feature shipped, but the footer never advertised it. The mic/sys meters were also click-targets for mute only, with no affordance to open the menu.
-- **Fix:** Renamed the binding label to `"Audio menu"`. Added a right-click handler on the mic/sys meter regions in `InfoBar.on_click` that opens the combined context menu (the mode that includes the Input section). Left-click semantics unchanged.
-- **Regression tests:** `tests/test_app_context_menu.py::test_ctrl_v_binding_label_advertises_menu`, `::test_right_click_mic_region_opens_menu`, `::test_right_click_sys_region_opens_menu`, `::test_middle_click_mic_region_ignored`.
+- **Fix:** Renamed the binding label to `"Audio menu"`. Added a right-click handler on the mic/sys meter regions in `InfoBar.on_click` that opens the combined context menu (the mode that includes the Input section). Left-click semantics unchanged. *(Superseded 2026-05-15 — right-click was intercepted by iTerm2; replaced with a clickable `[⚙ Inputs]` chip.)*
+- **Regression tests:** `tests/test_app_context_menu.py::test_ctrl_v_binding_label_advertises_menu`, `::test_middle_click_mic_region_ignored`. *(The `test_right_click_*_opens_menu` tests were removed when the right-click handler was dropped on 2026-05-15.)*
 
 ## 2026-04-22
 
