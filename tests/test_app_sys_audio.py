@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 from textual.widgets import RichLog
 
 from scarecrow.app import AppState, InfoBar, ScarecrowApp
+from scarecrow.audio_tap import AudioProcess
 from tests.helpers import _mock_recorder, _mock_sys_capture, _mock_transcriber, _sys_app
 
 # ---------------------------------------------------------------------------
@@ -456,3 +457,473 @@ async def test_sys_only_flag_starts_mic_muted(mock_session, mock_rec, mock_sac) 
         assert app._mic_muted is True
         assert app._sys_muted is False
         mock_recorder.pause.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# action_sys_focus
+# ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.audio_tap.rebuild_system_tap")
+@patch("scarecrow.audio_tap.list_audio_processes")
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_action_sys_focus_rebuilds_tap_and_writes_event(
+    mock_session, mock_rec, mock_sac, mock_list, mock_rebuild
+) -> None:
+    """action_sys_focus(pid) drains, rebuilds, replaces recorders, writes event."""
+    mock_sys = _mock_sys_capture()
+    mock_sac.return_value = mock_sys
+    mock_rec.return_value = _mock_recorder()
+    session = MagicMock()
+    mock_session.return_value = session
+
+    new_tap = MagicMock(device_index=33, tap_id=10, aggregate_id=20)
+    mock_rebuild.return_value = new_tap
+    mock_list.return_value = [
+        AudioProcess(
+            pid=1234,
+            bundle_id="us.zoom.xos",
+            display_name="Xos",
+            is_running_output=True,
+            audio_object_id=101,
+        )
+    ]
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        assert app.state is AppState.RECORDING
+
+        original_segment = app._current_segment
+        app.action_sys_focus(1234)
+
+        # Rebuild was called with the right focus_pid
+        mock_rebuild.assert_called_once()
+        _, kwargs = mock_rebuild.call_args
+        assert kwargs["focus_pid"] == 1234
+
+        # Segment bumped
+        assert app._current_segment == original_segment + 1
+
+        # Tap handle updated to the new one
+        assert app._tap_handle is new_tap
+        assert app._tap_handle.device_index == 33
+
+        # sys_focus_pid updated
+        assert app._sys_focus_pid == 1234
+
+        # sys_source_changed event written
+        event_calls = [
+            c
+            for c in session.append_event.call_args_list
+            if c[0][0].get("type") == "sys_source_changed"
+        ]
+        assert len(event_calls) == 1
+        event = event_calls[0][0][0]
+        assert event["pid"] == 1234
+        assert event["bundle_id"] == "us.zoom.xos"
+        assert event["display_name"] == "Xos"
+        assert event["source"] == "user"
+
+
+@patch("scarecrow.audio_tap.rebuild_system_tap")
+@patch("scarecrow.audio_tap.list_audio_processes")
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_action_sys_focus_none_returns_to_system_wide(
+    mock_session, mock_rec, mock_sac, mock_list, mock_rebuild
+) -> None:
+    """action_sys_focus(None) rebuilds with focus cleared; event has pid: null."""
+    mock_sys = _mock_sys_capture()
+    mock_sac.return_value = mock_sys
+    mock_rec.return_value = _mock_recorder()
+    session = MagicMock()
+    mock_session.return_value = session
+
+    new_tap = MagicMock(device_index=5, tap_id=11, aggregate_id=21)
+    mock_rebuild.return_value = new_tap
+    mock_list.return_value = []
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        assert app.state is AppState.RECORDING
+
+        # Pre-set a focused PID so None is not a no-op
+        app._sys_focus_pid = 1234
+
+        app.action_sys_focus(None)
+
+        # Rebuild called with focus_pid=None
+        mock_rebuild.assert_called_once()
+        _, kwargs = mock_rebuild.call_args
+        assert kwargs["focus_pid"] is None
+
+        # Event written with pid: None
+        event_calls = [
+            c
+            for c in session.append_event.call_args_list
+            if c[0][0].get("type") == "sys_source_changed"
+        ]
+        assert len(event_calls) == 1
+        event = event_calls[0][0][0]
+        assert event["pid"] is None
+        assert event["source"] == "user"
+
+        # _sys_focus_pid cleared
+        assert app._sys_focus_pid is None
+
+
+@patch("scarecrow.audio_tap.rebuild_system_tap")
+@patch("scarecrow.audio_tap.list_audio_processes")
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_action_sys_focus_rebuild_failure_keeps_old_handle(
+    mock_session, mock_rec, mock_sac, mock_list, mock_rebuild
+) -> None:
+    """When rebuild returns same handle, segment is unchanged and no event emitted."""
+    mock_sys = _mock_sys_capture()
+    mock_sac.return_value = mock_sys
+    mock_rec.return_value = _mock_recorder()
+    session = MagicMock()
+    mock_session.return_value = session
+    mock_list.return_value = []
+
+    # rebuild returns the SAME handle object (failure case)
+    mock_rebuild.side_effect = lambda current, focus_pid: current
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        assert app.state is AppState.RECORDING
+
+        original_segment = app._current_segment
+        original_pid = app._sys_focus_pid
+        session.append_event.reset_mock()
+
+        app.action_sys_focus(9999)
+
+        # Segment NOT bumped
+        assert app._current_segment == original_segment
+
+        # _sys_focus_pid unchanged
+        assert app._sys_focus_pid == original_pid
+
+        # No sys_source_changed event
+        event_calls = [
+            c
+            for c in session.append_event.call_args_list
+            if c[0][0].get("type") == "sys_source_changed"
+        ]
+        assert len(event_calls) == 0
+
+        # Error status set
+        assert app._status_is_error is True
+        assert "Sys focus failed" in app._status_message
+
+
+@patch("scarecrow.audio_tap.rebuild_system_tap")
+@patch("scarecrow.audio_tap.list_audio_processes")
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_sys_focus_no_op_when_pid_unchanged(
+    mock_session, mock_rec, mock_sac, mock_list, mock_rebuild
+) -> None:
+    """Re-selecting the same target does not rebuild (no-op guard)."""
+    mock_sys = _mock_sys_capture()
+    mock_sac.return_value = mock_sys
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+    mock_list.return_value = []
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        assert app.state is AppState.RECORDING
+
+        # Pre-set the same PID
+        app._sys_focus_pid = 1234
+
+        app.action_sys_focus(1234)
+
+        # rebuild should NOT have been called
+        mock_rebuild.assert_not_called()
+
+
+@patch("scarecrow.audio_tap.rebuild_system_tap")
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_action_sys_focus_returns_early_when_not_recording(
+    mock_session, mock_rec, mock_sac, mock_rebuild
+) -> None:
+    """action_sys_focus does nothing when state is not RECORDING."""
+    mock_sac.return_value = _mock_sys_capture()
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        assert app.state is AppState.RECORDING
+
+        # Force state back to IDLE to simulate non-recording condition.
+        app._reactive_state = AppState.IDLE
+        assert app.state is not AppState.RECORDING
+        sentinel = app._sys_focus_pid
+        app.action_sys_focus(1234)
+        mock_rebuild.assert_not_called()
+        assert app._sys_focus_pid == sentinel
+
+
+@patch("scarecrow.audio_tap.rebuild_system_tap")
+@patch("scarecrow.audio_tap.list_audio_processes")
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_action_sys_focus_returns_early_when_rotation_pending(
+    mock_session, mock_rec, mock_sac, mock_list, mock_rebuild
+) -> None:
+    """action_sys_focus skips rebuild when a rotation is already in progress."""
+    mock_sac.return_value = _mock_sys_capture()
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+    mock_list.return_value = []
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        assert app.state is AppState.RECORDING
+
+        original_pid = app._sys_focus_pid
+        app._rotation_pending = True
+        try:
+            app.action_sys_focus(5678)
+            mock_rebuild.assert_not_called()
+            assert app._sys_focus_pid == original_pid
+        finally:
+            app._rotation_pending = False
+
+
+@patch("scarecrow.audio_tap.rebuild_system_tap")
+@patch("scarecrow.audio_tap.list_audio_processes")
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_action_sys_focus_watcher_source_writes_fallback_event(
+    mock_session, mock_rec, mock_sac, mock_list, mock_rebuild
+) -> None:
+    """action_sys_focus(None, source='watcher') writes sys_source_fallback event."""
+    mock_sac.return_value = _mock_sys_capture()
+    mock_rec.return_value = _mock_recorder()
+    session = MagicMock()
+    mock_session.return_value = session
+
+    new_tap = MagicMock(device_index=42, tap_id=15, aggregate_id=25)
+    mock_rebuild.return_value = new_tap
+    mock_list.return_value = [
+        AudioProcess(
+            pid=1234,
+            bundle_id="us.zoom.xos",
+            display_name="Zoom",
+            is_running_output=True,
+            audio_object_id=101,
+        )
+    ]
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        assert app.state is AppState.RECORDING
+
+        # Simulate an active focus that the watcher is clearing
+        app._sys_focus_pid = 1234
+
+        app.action_sys_focus(None, source="watcher")
+
+        # Event type must be sys_source_fallback (not sys_source_changed)
+        event_calls = [
+            c
+            for c in session.append_event.call_args_list
+            if c[0][0].get("type") == "sys_source_fallback"
+        ]
+        assert len(event_calls) == 1
+        event = event_calls[0][0][0]
+        assert event["source"] == "watcher"
+        assert event["pid"] is None
+
+        # Status message should reflect the watcher fallback form
+        assert "sys is now system-wide" in app._status_message
+
+
+# ─ Sys focus watcher (Task 3.2) ─
+
+
+@patch("scarecrow.audio_tap.list_audio_processes")
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_sys_focus_watcher_falls_back_after_two_misses(
+    mock_session, mock_rec, mock_sac, mock_list
+) -> None:
+    """Watcher fires fallback after 2 consecutive polls with the focused PID absent."""
+    from scarecrow.config import Config
+
+    mock_sac.return_value = _mock_sys_capture()
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+
+    # Return a list that does NOT contain pid=1234 on every call
+    mock_list.return_value = [
+        AudioProcess(
+            pid=9999,
+            bundle_id="com.other.app",
+            display_name="Other",
+            is_running_output=True,
+            audio_object_id=101,
+        ),
+    ]
+
+    fast_cfg = Config(SYS_FOCUS_WATCH_INTERVAL_SECONDS=0.05)
+    async with _sys_app(cfg=fast_cfg).run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+
+        # Simulate active focus
+        app._sys_focus_pid = 1234
+        app._sys_focus_miss_count = 0
+
+        # Spy on action_sys_focus BEFORE resuming the timer so we don't miss the call
+        with patch.object(app, "action_sys_focus") as mock_action:
+            app._sys_focus_watch_timer.resume()
+            await pilot.pause(delay=0.25)  # ~5 ticks at 0.05s
+
+        # Should have been called once with (None, source="watcher")
+        watcher_calls = [
+            c
+            for c in mock_action.call_args_list
+            if c.args == (None,) and c.kwargs.get("source") == "watcher"
+        ]
+        assert len(watcher_calls) >= 1, (
+            f"Expected ≥1 watcher call, got: {mock_action.call_args_list}"
+        )
+
+
+@patch("scarecrow.audio_tap.list_audio_processes")
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_sys_focus_watcher_recovers_from_transient_miss(
+    mock_session, mock_rec, mock_sac, mock_list
+) -> None:
+    """A single missing-PID poll followed by recovery does NOT fire the fallback."""
+    from scarecrow.config import Config
+
+    mock_sac.return_value = _mock_sys_capture()
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+
+    target = AudioProcess(
+        pid=1234,
+        bundle_id="us.zoom.xos",
+        display_name="Xos",
+        is_running_output=True,
+        audio_object_id=101,
+    )
+    other = AudioProcess(
+        pid=9999,
+        bundle_id="com.other.app",
+        display_name="Other",
+        is_running_output=True,
+        audio_object_id=202,
+    )
+
+    # Pattern: miss, hit, miss, hit, hit, hit, ... never two misses in a row.
+    poll_index = {"i": 0}
+
+    def _polls(*_args, **_kwargs):
+        seq = [[other], [target, other], [other], [target, other], [target, other]]
+        idx = poll_index["i"]
+        poll_index["i"] += 1
+        return seq[idx] if idx < len(seq) else [target, other]
+
+    mock_list.side_effect = _polls
+
+    fast_cfg = Config(SYS_FOCUS_WATCH_INTERVAL_SECONDS=0.05)
+    async with _sys_app(cfg=fast_cfg).run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+
+        app._sys_focus_pid = 1234
+        app._sys_focus_miss_count = 0
+
+        with patch.object(app, "action_sys_focus") as mock_action:
+            app._sys_focus_watch_timer.resume()
+            await pilot.pause(delay=0.25)  # ~5 ticks
+
+        watcher_calls = [
+            c
+            for c in mock_action.call_args_list
+            if c.args == (None,) and c.kwargs.get("source") == "watcher"
+        ]
+        assert len(watcher_calls) == 0, (
+            f"Did not expect watcher fallback, got: {mock_action.call_args_list}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# _poll_sys_focus() — defensive self-pause when _sys_capture becomes None
+# ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.audio_tap.list_audio_processes")
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_poll_sys_focus_self_pauses_when_sys_capture_none(
+    mock_session, mock_rec, mock_sac, mock_list
+) -> None:
+    """_poll_sys_focus() must pause itself when _sys_capture becomes None mid-poll.
+
+    Covers the defensive branch added to handle cleanup paths that bypass
+    action_sys_focus (e.g. a stop() that sets _sys_capture = None).
+    Without the guard, the timer keeps firing uselessly after audio teardown.
+    """
+    mock_sac.return_value = _mock_sys_capture()
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+    mock_list.return_value = []
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        assert app.state is AppState.RECORDING
+
+        # Establish a focus state then null out _sys_capture externally
+        app._sys_focus_pid = 1234
+        app._sys_capture = None
+
+        # Call the poll method directly
+        with patch.object(app._sys_focus_watch_timer, "pause") as mock_pause:
+            app._poll_sys_focus()
+
+        # Timer must have been paused and miss count reset
+        mock_pause.assert_called_once()
+        assert app._sys_focus_miss_count == 0
+        # list_audio_processes must NOT have been called (early return)
+        mock_list.assert_not_called()

@@ -6,8 +6,26 @@ from unittest.mock import MagicMock, patch
 
 from textual.widgets import OptionList
 
-from scarecrow.app import ContextMenuScreen, InfoBar, ScarecrowApp
+from scarecrow.app import AppState, ContextMenuScreen, InfoBar, ScarecrowApp
+from scarecrow.audio_tap import AudioProcess
 from tests.helpers import _mock_recorder, _mock_sys_capture, _sys_app
+
+
+def _option_list_ids(option_list: OptionList) -> list[str]:
+    """Return the IDs of every option in an OptionList (skipping None ids).
+
+    Uses Textual's public ``get_option_at_index`` / ``option_count`` rather
+    than the private ``_options`` attribute, so this stays stable across
+    Textual upgrades.
+    """
+    return [
+        opt.id
+        for opt in (
+            option_list.get_option_at_index(i) for i in range(option_list.option_count)
+        )
+        if opt.id
+    ]
+
 
 # ---------------------------------------------------------------------------
 # InfoBar click-to-mute
@@ -406,3 +424,192 @@ def test_ctrl_v_binding_label_advertises_menu() -> None:
     assert label == "Audio menu", (
         f"Expected ctrl+v footer label to be 'Audio menu', got {label!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Context menu — sys-source section (Task 2.2)
+# ---------------------------------------------------------------------------
+
+
+def _fake_processes() -> list[AudioProcess]:
+    return [
+        AudioProcess(
+            pid=1234,
+            bundle_id="us.zoom.xos",
+            display_name="Xos",
+            is_running_output=True,
+            audio_object_id=101,
+        ),
+        AudioProcess(
+            pid=5678,
+            bundle_id="com.tinyspeck.slack",
+            display_name="Slack",
+            is_running_output=False,
+            audio_object_id=202,
+        ),
+    ]
+
+
+@patch("scarecrow.audio_tap.list_audio_processes", side_effect=_fake_processes)
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_context_menu_sys_source_section_present_when_capture_active(
+    mock_session, mock_rec, mock_sac, mock_list
+) -> None:
+    """Sys-source section appears when both _sys_capture and _tap_handle are set."""
+    mock_sac.return_value = _mock_sys_capture()
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        assert app._sys_capture is not None and app._tap_handle is not None
+
+        app.action_vad_menu()
+        await pilot.pause(delay=0.3)
+        screen = app.screen
+        assert isinstance(screen, ContextMenuScreen)
+
+        option_list = screen.query_one(OptionList)
+        ids = _option_list_ids(option_list)
+        # Header + System-wide + 2 processes
+        assert "_header_sys_source" in ids
+        assert "sys_focus:none" in ids
+        assert "sys_focus:1234" in ids
+        assert "sys_focus:5678" in ids
+
+
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_context_menu_sys_source_section_absent_without_tap(
+    mock_session, mock_rec, mock_sac
+) -> None:
+    """Sys-source section hidden when _tap_handle is None (no sys audio at launch)."""
+    mock_sac.return_value = _mock_sys_capture()
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+
+    # _sys_app default passes a tap_handle; override to None.
+    async with _sys_app(tap_handle=None).run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        assert app._tap_handle is None
+
+        app.action_vad_menu()
+        await pilot.pause(delay=0.3)
+        screen = app.screen
+        assert isinstance(screen, ContextMenuScreen)
+
+        option_list = screen.query_one(OptionList)
+        ids = _option_list_ids(option_list)
+        assert "_header_sys_source" not in ids
+        assert "sys_focus:none" not in ids
+
+
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_context_menu_sys_source_section_absent_when_capture_none_with_tap(
+    mock_session, mock_rec, mock_sac
+) -> None:
+    """CR-2 regression: section hidden when tap exists but _sys_capture is None."""
+    mock_sac.return_value = _mock_sys_capture()
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        # Force the CR-2 state: tap exists but capture went None
+        app._sys_capture = None
+        assert app._tap_handle is not None and app._sys_capture is None
+
+        app.action_vad_menu()
+        await pilot.pause(delay=0.3)
+        screen = app.screen
+        assert isinstance(screen, ContextMenuScreen)
+
+        option_list = screen.query_one(OptionList)
+        ids = _option_list_ids(option_list)
+        assert "_header_sys_source" not in ids
+
+
+# ---------------------------------------------------------------------------
+# Context menu — sys_focus dispatch
+# ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_handle_context_menu_dispatches_sys_focus_pid(
+    mock_session, mock_rec, mock_sac
+) -> None:
+    """Selecting 'sys_focus:1234' calls action_sys_focus(1234)."""
+    mock_sac.return_value = _mock_sys_capture()
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        assert app.state is AppState.RECORDING
+
+        with patch.object(app, "action_sys_focus") as mock_action:
+            app._handle_context_menu("sys_focus:1234")
+        mock_action.assert_called_once_with(1234)
+
+
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_handle_context_menu_dispatches_sys_focus_none(
+    mock_session, mock_rec, mock_sac
+) -> None:
+    """Selecting 'sys_focus:none' calls action_sys_focus(None)."""
+    mock_sac.return_value = _mock_sys_capture()
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        assert app.state is AppState.RECORDING
+
+        with patch.object(app, "action_sys_focus") as mock_action:
+            app._handle_context_menu("sys_focus:none")
+        mock_action.assert_called_once_with(None)
+
+
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_handle_context_menu_malformed_sys_focus_is_silent_noop(
+    mock_session, mock_rec, mock_sac
+) -> None:
+    """'sys_focus:abc' (non-integer PID) logs a warning; action_sys_focus not called.
+
+    Regression guard: a badly-formed option ID must not crash the app or
+    trigger a focus rotation.
+    """
+    mock_sac.return_value = _mock_sys_capture()
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        assert app.state is AppState.RECORDING
+
+        with patch.object(app, "action_sys_focus") as mock_action:
+            app._handle_context_menu("sys_focus:abc")
+        mock_action.assert_not_called()

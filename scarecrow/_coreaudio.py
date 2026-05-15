@@ -35,6 +35,21 @@ PROP_NOMINAL_SAMPLE_RATE: int = int.from_bytes(b"nsrt", "big")
 PROP_BUFFER_FRAME_SIZE: int = int.from_bytes(b"fsiz", "big")
 PROP_TAP_FORMAT: int = int.from_bytes(b"tfmt", "big")
 
+# Audio process properties
+PROP_PROCESS_OBJECT_LIST: int = int.from_bytes(
+    b"prs#", "big"
+)  # kAudioHardwarePropertyProcessObjectList (verified against AudioHardware.h)
+PROP_TRANSLATE_PID_TO_PROCESS: int = int.from_bytes(
+    b"id2p", "big"
+)  # kAudioHardwarePropertyTranslatePIDToProcessObject
+PROP_PROCESS_PID: int = int.from_bytes(b"ppid", "big")  # kAudioProcessPropertyPID
+PROP_PROCESS_BUNDLE_ID: int = int.from_bytes(
+    b"pbid", "big"
+)  # kAudioProcessPropertyBundleID
+PROP_PROCESS_IS_RUNNING_OUTPUT: int = int.from_bytes(
+    b"piro", "big"
+)  # kAudioProcessPropertyIsRunningOutput
+
 # kAudioDeviceTransportType values
 TRANSPORT_BUILTIN: int = int.from_bytes(b"bltn", "big")
 TRANSPORT_HDMI: int = int.from_bytes(b"hdmi", "big")
@@ -404,3 +419,69 @@ def destroy_aggregate_device(device_id: int) -> bool:
         log.warning("AudioHardwareDestroyAggregateDevice failed: %d", status)
         return False
     return True
+
+
+# ---------------------------------------------------------------------------
+# Audio process enumeration
+# ---------------------------------------------------------------------------
+
+
+def get_audio_process_list() -> list[int]:
+    """Return AudioObjectIDs for all audio-capable processes on the system."""
+    prop = AudioObjectPropertyAddress(
+        PROP_PROCESS_OBJECT_LIST, SCOPE_GLOBAL, ELEMENT_MAIN
+    )
+    size = ctypes.c_uint32(0)
+    if (
+        _ca.AudioObjectGetPropertyDataSize(
+            SYSTEM_OBJECT, ctypes.byref(prop), 0, None, ctypes.byref(size)
+        )
+        != 0
+    ):
+        return []
+    n = size.value // 4
+    objs = (ctypes.c_uint32 * n)()
+    if (
+        _ca.AudioObjectGetPropertyData(
+            SYSTEM_OBJECT, ctypes.byref(prop), 0, None, ctypes.byref(size), objs
+        )
+        != 0
+    ):
+        return []
+    return list(objs)
+
+
+def get_audio_process_pid(object_id: int) -> int | None:
+    """Return the PID for an audio process AudioObject, or None on failure."""
+    return get_uint32_property(object_id, PROP_PROCESS_PID)
+
+
+def get_audio_process_bundle_id(object_id: int) -> str | None:
+    """Return the bundle ID for an audio process AudioObject, or None on failure."""
+    return get_string_property(object_id, PROP_PROCESS_BUNDLE_ID)
+
+
+def get_audio_process_is_running_output(object_id: int) -> bool:
+    """Return True when the audio process has active output IO registered."""
+    return bool(get_uint32_property(object_id, PROP_PROCESS_IS_RUNNING_OUTPUT))
+
+
+def translate_pid_to_audio_object(pid: int) -> int | None:
+    """Return the AudioObjectID for a process by PID, or None if not found."""
+    prop = AudioObjectPropertyAddress(
+        PROP_TRANSLATE_PID_TO_PROCESS, SCOPE_GLOBAL, ELEMENT_MAIN
+    )
+    size = ctypes.c_uint32(4)
+    result = ctypes.c_uint32(0)
+    qualifier_pid = ctypes.c_int32(pid)
+    status = _ca.AudioObjectGetPropertyData(
+        SYSTEM_OBJECT,
+        ctypes.byref(prop),
+        4,
+        ctypes.byref(qualifier_pid),
+        ctypes.byref(size),
+        ctypes.byref(result),
+    )
+    if status != 0 or result.value == 0:
+        return None
+    return result.value

@@ -77,7 +77,7 @@ sc --sys-only        # system audio only (no mic)
 
 **Keybindings** inside the TUI:
 - `Ctrl+P` — pause / resume (releases microphone while paused)
-- `Ctrl+V` — VAD / mute menu (adjust mic/sys sensitivity, mute toggles)
+- `Ctrl+V` — Audio menu (mute toggles, gain presets, mic input-device switch, **sys-source focus**). Also reachable by clicking the `[⚙ Inputs]` chip in the InfoBar. The `─ Sys source ─` section appears while sys audio is active; pick a running app (e.g. Zoom) to scope sys capture to just that process, or "System-wide" to restore the global mix.
 - `Ctrl+M` or click mic label — mute / unmute mic
 - `Ctrl+Shift+S` or click sys label — mute / unmute system audio
 - `Ctrl+Shift+Q` — quick quit (skip summary, still saves transcript + audio)
@@ -203,7 +203,7 @@ Inline notes are typed in the notes pane and submitted with Enter. The tag is de
 
 Transcript dividers show the start time of each audio batch window (not the time the model finishes processing). Dividers appear at most every 60 seconds. Consecutive batch results are joined into flowing paragraphs between dividers.
 
-**System audio capture (on by default):** Scarecrow captures system audio via the macOS Process Tap API (macOS 14.2+) and transcribes both channels through Parakeet. No third-party software or Audio MIDI Setup needed. First launch prompts for System Audio Recording permission via your terminal. Mic transcripts display normally; sys transcripts show with a dim `◁` prefix. An echo filter suppresses mic duplicates when not using headphones. Per-source mute via `Ctrl+V` menu. Use `--no-sys-audio` to disable.
+**System audio capture (on by default):** Scarecrow captures system audio via the macOS Process Tap API (macOS 14.2+) and transcribes both channels through Parakeet. No third-party software or Audio MIDI Setup needed. First launch prompts for System Audio Recording permission via your terminal. Mic transcripts display normally; sys transcripts show with a dim `◁` prefix. An echo filter suppresses mic duplicates when not using headphones. Per-source mute via the Audio menu (`Ctrl+V` or the `[⚙ Inputs]` chip), or by clicking the bracketed `[mic …]` / `[sys …]` meter chips in the InfoBar. **Per-process focus:** the Audio menu's `─ Sys source ─` section can scope the tap to a single running app (uses `CATapDescription(stereoMixdownOfProcesses:)`); a 2s-cadence watcher falls back to system-wide if the focused app exits. Use `--no-sys-audio` to disable.
 
 ## Session files
 

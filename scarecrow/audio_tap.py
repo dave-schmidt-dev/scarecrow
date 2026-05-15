@@ -86,11 +86,20 @@ def _find_sounddevice_index(aggregate_id: int, name: str) -> int | None:
     return _scan()
 
 
-def create_system_tap() -> TapHandle | None:
+def create_system_tap(focus_pid: int | None = None) -> TapHandle | None:
     """Create a Process Tap capturing the global system audio mix.
 
+    Args:
+        focus_pid: If ``None`` (default), captures the global system mix
+            (all processes).  If an ``int``, captures only the audio from
+            the process with that PID.  When a PID is given but cannot be
+            translated to an AudioObjectID (process not found or not
+            audio-capable), the function returns ``None`` so the caller can
+            fall back.
+
     Returns a ``TapHandle`` on success, or ``None`` if the tap cannot be
-    created (wrong macOS version, permission denied, missing PyObjC, etc.).
+    created (wrong macOS version, permission denied, missing PyObjC,
+    PID translation failure, etc.).
     The caller should treat ``None`` as "system audio unavailable" and
     degrade gracefully.
     """
@@ -128,6 +137,7 @@ def create_system_tap() -> TapHandle | None:
         get_tap_format,
         set_device_buffer_size,
         set_device_sample_rate,
+        translate_pid_to_audio_object,
     )
 
     # 1. Get the default output device UID (needed for fallback only)
@@ -136,9 +146,23 @@ def create_system_tap() -> TapHandle | None:
         output_uid = get_string_property(output_id, PROP_DEVICE_UID)
 
     # 2. Create the CATapDescription via PyObjC
-    tap_desc = (
-        CoreAudio.CATapDescription.alloc().initStereoGlobalTapButExcludeProcesses_([])
-    )
+    if focus_pid is None:
+        tap_desc = (
+            CoreAudio.CATapDescription.alloc().initStereoGlobalTapButExcludeProcesses_(
+                []
+            )
+        )
+    else:
+        audio_object_id = translate_pid_to_audio_object(focus_pid)
+        if audio_object_id is None:
+            log.warning(
+                "Cannot focus on PID %d — not an audio-capable process",
+                focus_pid,
+            )
+            return None
+        tap_desc = CoreAudio.CATapDescription.alloc().initStereoMixdownOfProcesses_(
+            [audio_object_id]
+        )
     tap_uuid = str(tap_desc.UUID())
 
     status, tap_id = CoreAudio.AudioHardwareCreateProcessTap(tap_desc, None)
@@ -162,8 +186,14 @@ def create_system_tap() -> TapHandle | None:
     #    Including the output device as a sub-device causes a 3x sample rate
     #    mismatch where the device reports 48kHz but delivers at ~16kHz.
     #    Reference: Chromium catap_audio_input_stream.mm, Sunshine av_audio.mm
-    agg_uid = f"com.scarecrow.tap-{uuid.uuid4().hex[:8]}"
-    agg_name = "Scarecrow Tap"
+    # Use a unique display name per aggregate so PortAudio can disambiguate
+    # the new and old devices during a rebuild (create-new-then-destroy-old
+    # in rebuild_system_tap means both exist briefly with PortAudio enumerating
+    # them as separate entries). Without the suffix, _find_sounddevice_index
+    # would match by name and return the OLD aggregate's index.
+    uid_suffix = uuid.uuid4().hex[:8]
+    agg_uid = f"com.scarecrow.tap-{uid_suffix}"
+    agg_name = f"Scarecrow Tap {uid_suffix}"
 
     # Tap list: our process tap with drift compensation
     tap_entry = cfdict()
@@ -240,6 +270,39 @@ def destroy_system_tap(handle: TapHandle) -> None:
         _active_handle = None
 
 
+def rebuild_system_tap(current: TapHandle, focus_pid: int | None) -> TapHandle:
+    """Rebuild the system tap with a new focus target.
+
+    Create-new-then-destroy-old (CR-3): attempts to create a new tap first;
+    if that fails, returns ``current`` unchanged so the caller can stay on
+    the existing tap.  On success, destroys ``current`` and returns the new
+    handle.
+
+    The caller detects the "stay put" case via identity comparison:
+    ``new is current`` means create failed.
+
+    Args:
+        current: The currently active tap handle (will be destroyed on
+            successful rebuild).
+        focus_pid: ``None`` for the global system-audio mix, or a process ID
+            to scope the tap to that one application.
+
+    Returns:
+        The new ``TapHandle`` on success, or ``current`` unchanged on
+        failure (e.g. ``focus_pid`` is not audio-capable, or aggregate
+        device creation failed).
+    """
+    new = create_system_tap(focus_pid=focus_pid)
+    if new is None:
+        log.warning(
+            "Failed to rebuild system tap with focus_pid=%s — keeping current",
+            focus_pid,
+        )
+        return current
+    destroy_system_tap(current)
+    return new
+
+
 def _atexit_cleanup() -> None:
     """Safety net: destroy tap on process exit."""
     if _active_handle is not None:
@@ -247,3 +310,116 @@ def _atexit_cleanup() -> None:
 
         with contextlib.suppress(Exception):
             destroy_system_tap(_active_handle)
+
+
+# ---------------------------------------------------------------------------
+# Audio process enumeration
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class AudioProcess:
+    """An audio-capable process on the system."""
+
+    pid: int
+    bundle_id: str | None
+    display_name: str
+    is_running_output: bool
+    audio_object_id: int
+
+
+MAX_AUDIO_PROCESSES = 8
+
+
+def _lookup_running_app_name(pid: int) -> str | None:
+    """Return the user-facing app name for a PID via NSRunningApplication.
+
+    GUI apps (Safari, Zoom, Slack, Music) return a meaningful ``localizedName``
+    (e.g. ``"Safari Graphics and Media"`` for `com.apple.WebKit.GPU`).
+    Background daemons that aren't registered as ``NSRunningApplication`` return
+    ``None`` — those fall back to the bundle-ID-based heuristic.
+
+    Imported lazily so missing PyObjC AppKit (theoretically possible on some
+    PyObjC slimmed builds) degrades to bundle-ID-only names instead of crashing.
+    """
+    try:
+        from AppKit import NSRunningApplication
+    except ImportError:
+        return None
+    try:
+        app = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+    except Exception:
+        return None
+    if app is None:
+        return None
+    return app.localizedName()
+
+
+def _derive_display_name(bundle_id: str | None, pid: int) -> str:
+    """Return a human-friendly name for an audio process.
+
+    Lookup order:
+        1. ``NSRunningApplication.localizedName()`` for the PID (covers Safari,
+           Zoom, Slack, Music, etc. with the names the user already knows).
+        2. Bundle-ID tail with Title-Case heuristic (preserves existing
+           camelCase like ``VSCode``). Catches GUI-less apps and background
+           processes that still register an audio object.
+        3. ``Process {pid}`` when neither is available.
+    """
+    nsr_name = _lookup_running_app_name(pid)
+    if nsr_name:
+        return nsr_name
+    if not bundle_id:
+        return f"Process {pid}"
+    tail = bundle_id.rsplit(".", 1)[-1]
+    if any(c.isupper() for c in tail):
+        return tail
+    return tail.title()
+
+
+def list_audio_processes() -> list[AudioProcess]:
+    """Return audio-capable processes, prioritising those currently outputting audio.
+
+    When any process has ``is_running_output=True``, only those are returned
+    (sorted by ``pid`` asc, capped at 8). Background daemons that register an
+    audio object but produce no output are hidden — they're noise in the menu.
+
+    If NO process is currently outputting audio (rare — e.g. all audio is
+    paused), the result falls back to silent audio-capable processes (also
+    capped at 8) so the user can still pick a target that's about to start
+    playing. Silent fallback entries have ``(quiet)`` appended to their
+    display name to set expectations.
+
+    Processes whose PID cannot be read are silently skipped.
+    """
+    from scarecrow._coreaudio import (
+        get_audio_process_bundle_id,
+        get_audio_process_is_running_output,
+        get_audio_process_list,
+        get_audio_process_pid,
+    )
+
+    running: list[AudioProcess] = []
+    silent: list[AudioProcess] = []
+    for obj_id in get_audio_process_list():
+        pid = get_audio_process_pid(obj_id)
+        if pid is None:
+            continue
+        bundle_id = get_audio_process_bundle_id(obj_id)
+        is_running = get_audio_process_is_running_output(obj_id)
+        base_name = _derive_display_name(bundle_id, pid)
+        display_name = base_name if is_running else f"{base_name} (quiet)"
+        proc = AudioProcess(
+            pid=pid,
+            bundle_id=bundle_id,
+            display_name=display_name,
+            is_running_output=is_running,
+            audio_object_id=obj_id,
+        )
+        (running if is_running else silent).append(proc)
+
+    running.sort(key=lambda p: p.pid)
+    if running:
+        return running[:MAX_AUDIO_PROCESSES]
+    silent.sort(key=lambda p: p.pid)
+    return silent[:MAX_AUDIO_PROCESSES]

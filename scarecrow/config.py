@@ -50,6 +50,9 @@ class Config:
         0.05  # reject silence-only buffers (e.g. paused audio)
     )
 
+    # Sys-focus watcher — how often to poll for the focused process exiting.
+    SYS_FOCUS_WATCH_INTERVAL_SECONDS: float = 2.0
+
     # Writer thread queue size (bounded to prevent unbounded memory growth)
     # ~12.5 seconds of audio at 48kHz with 1024-sample blocks
     WRITER_QUEUE_SIZE: int = 600
@@ -114,6 +117,7 @@ SYS_GAIN = config.SYS_GAIN
 SYS_VAD_SILENCE_THRESHOLD = config.SYS_VAD_SILENCE_THRESHOLD
 SYS_VAD_MIN_SILENCE_MS = config.SYS_VAD_MIN_SILENCE_MS
 SYS_VAD_MIN_SPEECH_RATIO = config.SYS_VAD_MIN_SPEECH_RATIO
+SYS_FOCUS_WATCH_INTERVAL_SECONDS = config.SYS_FOCUS_WATCH_INTERVAL_SECONDS
 WRITER_QUEUE_SIZE = config.WRITER_QUEUE_SIZE
 DIVIDER_INTERVAL = config.DIVIDER_INTERVAL
 DEFAULT_RECORDINGS_DIR = config.DEFAULT_RECORDINGS_DIR

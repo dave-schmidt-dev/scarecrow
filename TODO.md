@@ -110,6 +110,7 @@
 - [x] Input source selector in Ctrl+V menu — switch mic device mid-session
 - [x] Input picker discoverability — `Ctrl+V` label renamed to "Audio menu"; right-click mic/sys meter opens the menu (2026-05-13, superseded 2026-05-15)
 - [x] Input picker discoverability v2 — bracketed `[mic …] [sys …] [⚙ Inputs]` chips in the InfoBar; left-click Inputs chip opens the audio menu (right-click dropped — iTerm2 intercepts it) (2026-05-15)
+- [x] Sys process focus — single-target whitelist via Audio menu, `─ Sys source ─` section listing audio-capable apps; 2s-poll watcher falls back to system-wide on focused-app exit; create-new-then-destroy-old rebuild on failure preserves the previous tap (2026-05-15)
 
 ## Daily/weekly reporting
 - [x] `scripts/report.py` — CLI aggregates sessions, syncs to Obsidian; `--today`, `--day`, `--this-week`, `--week YYYY-WNN`

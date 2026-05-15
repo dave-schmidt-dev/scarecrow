@@ -350,6 +350,35 @@ class ContextMenuScreen(ModalScreen[str | None]):
             opts.append(Option(f"{marker}{name}", id=f"input_device:{dev_id}"))
         return opts
 
+    def _build_sys_source_options(self) -> list[Option | None]:
+        """Build sys-source focus options: System-wide + up to 8 running apps.
+
+        Section is empty when sys capture is not active or no tap exists.  The
+        caller (``compose``) is responsible for gating display \u2014 this method
+        just returns the option list when invoked.
+        """
+        from scarecrow.audio_tap import list_audio_processes
+
+        app: ScarecrowApp = self.app  # type: ignore[assignment]
+        active_pid = app._sys_focus_pid
+
+        opts: list[Option | None] = []
+        sys_wide_marker = "\u2022 " if active_pid is None else "  "
+        opts.append(Option(f"{sys_wide_marker}System-wide", id="sys_focus:none"))
+
+        try:
+            processes = list_audio_processes()
+        except Exception:
+            log.warning("Failed to enumerate audio processes", exc_info=True)
+            processes = []
+
+        for proc in processes:
+            marker = "\u2022 " if proc.pid == active_pid else "  "
+            opts.append(
+                Option(f"{marker}{proc.display_name}", id=f"sys_focus:{proc.pid}")
+            )
+        return opts
+
     def compose(self) -> ComposeResult:
         if self._source is not None:
             options: list[Option | None] = self._build_source_options(self._source, "")
@@ -367,6 +396,13 @@ class ContextMenuScreen(ModalScreen[str | None]):
                     None,  # separator
                     Option("  \u2501 Input \u2501", id="_header_input"),
                     *input_opts,
+                ]
+            app: ScarecrowApp = self.app  # type: ignore[assignment]
+            if app._sys_capture is not None and app._tap_handle is not None:
+                options += [
+                    None,  # separator
+                    Option("  \u2501 Sys source \u2501", id="_header_sys_source"),
+                    *self._build_sys_source_options(),
                 ]
         yield OptionList(*options)
 
@@ -483,8 +519,12 @@ class ScarecrowApp(App[None]):
         self._current_segment: int = 1
         self._rotation_pending: bool = False
         self._rotation_poll_count: int = 0
+        self._sys_focus_miss_count: int = (
+            0  # consecutive polls that missed the focused PID
+        )
         self._sys_device_id: int | None = None
         self._tap_handle = tap_handle  # TapHandle from audio_tap.py (pre-created)
+        self._sys_focus_pid: int | None = None  # None = system-wide; writer: Task 3.1
         self._mic_device_id: int | None = None  # tracks active mic device for menu
         # Quit-flow state
         self._skip_summary: bool = False
@@ -527,6 +567,11 @@ class ScarecrowApp(App[None]):
 
     def on_mount(self) -> None:
         self._tick_timer = self.set_interval(1, self._tick, pause=True)
+        self._sys_focus_watch_timer = self.set_interval(
+            self._cfg.SYS_FOCUS_WATCH_INTERVAL_SECONDS,
+            self._poll_sys_focus,
+            pause=True,
+        )
         self._sync_info_bar()
         with contextlib.suppress(NoMatches):
             self.query_one("#captions", RichLog).write(self._BANNER)
@@ -1761,6 +1806,18 @@ class ScarecrowApp(App[None]):
             self._switch_input_device(dev_id)
             return
 
+        # Sys-source focus switch ("sys_focus:1234" or "sys_focus:none")
+        if result.startswith("sys_focus:"):
+            target = result.split(":", 1)[1]
+            if target == "none":
+                self.action_sys_focus(None)
+            else:
+                try:
+                    self.action_sys_focus(int(target))
+                except ValueError:
+                    log.warning("Malformed sys_focus menu id: %r", result)
+            return
+
         # Parse prefixed IDs from combined menu ("mic:vad_low")
         if ":" in result:
             source, action = result.split(":", 1)
@@ -1879,6 +1936,262 @@ class ScarecrowApp(App[None]):
 
         self.notify(f"Input switched: {dev_name}", timeout=4)
         log.info("Input device switch complete → %s", dev_name)
+
+    def action_sys_focus(self, pid: int | None, *, source: str = "user") -> None:
+        """Switch the system-audio Process Tap to focus a PID (or None for global mix).
+
+        Mirrors ``_switch_input_device``'s drain/wait/stop/rebuild/restart pattern,
+        but operates on BOTH recorders and rebuilds the Process Tap via
+        ``rebuild_system_tap``.
+
+        On rebuild failure (``new is current``), restarts the prior recorders on
+        the current segment paths and surfaces an InfoBar warning — no segment
+        bump, no transcript event (CR-3).
+
+        Args:
+            pid: PID to focus on, or ``None`` to restore the global system mix.
+            source: ``"user"`` for menu-initiated, ``"watcher"`` for Task 3.2's
+                process-exit fallback (different transcript event type).
+        """
+        from scarecrow.audio_tap import (
+            list_audio_processes,
+            rebuild_system_tap,
+        )
+
+        # Guards
+        if self.state is not AppState.RECORDING:
+            return
+        if self._session is None or self._tap_handle is None:
+            return
+        if pid == self._sys_focus_pid:
+            return  # CR-6 no-op
+        if self._rotation_pending:
+            log.info("Sys focus skipped — rotation already pending")
+            return
+
+        self._rotation_pending = True
+        try:
+            # 1. Look up bundle_id / display_name BEFORE rebuild (after rebuild,
+            #    the process may briefly disappear from the enumeration).
+            bundle_id: str | None = None
+            display_name: str = "System-wide" if pid is None else f"Process {pid}"
+            if pid is not None:
+                for proc in list_audio_processes():
+                    if proc.pid == pid:
+                        bundle_id = proc.bundle_id
+                        display_name = proc.display_name
+                        break
+
+            # 2. Wait for futures that were ALREADY in flight before we drain.
+            # The drain step below will submit NEW futures; we don't wait on
+            # those (they'd cause a multi-second hang since each drained batch
+            # transcribes in real-time RTF * audio-duration). Pre-drain
+            # futures finish quickly because they were already most of the
+            # way through.
+            self._reap_batch_futures()
+            pre_drain_futures = list(self._batch_futures)
+            for fut in pre_drain_futures:
+                try:
+                    fut.result(timeout=2)
+                except Exception:
+                    log.warning("In-flight batch timed out during sys focus rotation")
+
+            # 3. Drain both buffers (CR-6: drain_buffer, not drain_to_silence).
+            # New futures from these submissions remain tracked in
+            # _batch_futures and will land asynchronously after the rotation.
+            if self._audio_recorder is not None and not self._mic_muted:
+                mic_audio = self._audio_recorder.drain_buffer()
+                if mic_audio is not None and len(mic_audio) > 0:
+                    self._submit_batch_transcription(
+                        mic_audio, self._batch_window_start
+                    )
+            if self._sys_capture is not None and not self._sys_muted:
+                sys_audio = self._sys_capture.drain_buffer()
+                if sys_audio is not None and len(sys_audio) > 0:
+                    self._submit_batch_transcription(
+                        sys_audio, self._sys_batch_window_start, source="sys"
+                    )
+
+            # 4. Stop recorders BEFORE rebuild: audio_tap.rebuild calls
+            # sd._terminate()/_initialize() inside _find_sounddevice_index, which
+            # would invalidate any open PortAudio stream.
+            if self._audio_recorder is not None:
+                try:
+                    self._audio_recorder.stop()
+                except Exception:
+                    log.exception("Failed to stop mic recorder during sys focus")
+            if self._sys_capture is not None:
+                try:
+                    self._sys_capture.stop()
+                except Exception:
+                    log.exception("Failed to stop sys capture during sys focus")
+
+            # 5. Attempt the rebuild
+            old_tap = self._tap_handle
+            new_tap = rebuild_system_tap(old_tap, focus_pid=pid)
+
+            # 6a. CR-3 failure branch: restart recorders on CURRENT segment paths
+            if new_tap is old_tap:
+                log.warning(
+                    "Sys focus rebuild failed (focus_pid=%s) — restoring previous", pid
+                )
+                self._restart_recorders_current_segment()
+                self._set_status(
+                    "Sys focus failed; staying on previous source", error=True
+                )
+                return
+
+            # 6b. Success branch
+            self._tap_handle = new_tap
+            self._sys_device_id = new_tap.device_index
+            self._sys_focus_pid = pid  # rebuild succeeded; focus is now pid
+            # Manage the watcher timer based on the new focus state
+            if pid is None:
+                self._sys_focus_watch_timer.pause()
+            else:
+                self._sys_focus_miss_count = 0  # reset before the first poll
+                self._sys_focus_watch_timer.resume()
+
+            # 7. Bump segment for both mic and sys
+            self._current_segment += 1
+
+            # 8. Start fresh recorders on the next segment paths
+            self._start_recorders_for_segment(self._current_segment)
+
+            # 9. Reset batch / divider state
+            self._batch_window_start = self._elapsed
+            self._sys_batch_window_start = self._elapsed
+            self._last_divider_elapsed = self._elapsed - self._cfg.DIVIDER_INTERVAL
+
+            # 10. Write transcript event
+            event_type = (
+                "sys_source_fallback" if source == "watcher" else "sys_source_changed"
+            )
+            self._session.append_event(
+                {
+                    "type": event_type,
+                    "source": source,
+                    "pid": pid,
+                    "bundle_id": bundle_id,
+                    "display_name": display_name,
+                    "elapsed": self._elapsed,
+                    "timestamp": datetime.now().isoformat(timespec="seconds"),
+                }
+            )
+
+            # 11. Captions-pane segment marker
+            with contextlib.suppress(NoMatches):
+                rl = self.query_one("#captions", RichLog)
+                rl.write(
+                    f"\n[bold]── segment {self._current_segment} "
+                    f"(Sys: {display_name}) ──[/bold]\n"
+                )
+
+            # 12. Status message
+            if source == "watcher":
+                self._set_status(f"{display_name} exited — sys is now system-wide")
+            else:
+                self._set_status(f"Sys → {display_name}")
+
+            log.info("Sys focus rotation complete → %s", display_name)
+        finally:
+            self._rotation_pending = False
+
+    def _restart_recorders_current_segment(self) -> None:
+        """Restart mic + sys recorders on the *current* segment paths.
+
+        Used when a rebuild attempt failed (CR-3) and we need to recover to the
+        pre-rebuild state without bumping the segment number.
+        """
+        self._start_recorders_for_segment(self._current_segment)
+
+    def _start_recorders_for_segment(self, segment_number: int) -> None:
+        """Create + start mic and sys recorders writing to the given segment's paths.
+
+        Used by ``action_sys_focus`` (next segment after rebuild) and
+        ``_restart_recorders_current_segment`` (current segment after rebuild failure).
+        Re-applies the current mute state. Tolerates individual recorder failures by
+        logging and leaving the field ``None``.
+        """
+        from scarecrow.sys_audio import SystemAudioCapture
+
+        if self._session is None:
+            return
+
+        mic_path = self._session.audio_path_for_segment(segment_number)
+        try:
+            self._audio_recorder = AudioRecorder(
+                output_path=mic_path,
+                sample_rate=self._cfg.RECORDING_SAMPLE_RATE,
+                device=self._mic_device_id,
+                cfg=self._cfg,
+            )
+            self._audio_recorder.start()
+        except Exception:
+            log.exception("Failed to start mic recorder for segment %d", segment_number)
+            self._audio_recorder = None
+
+        if self._tap_handle is not None:
+            sys_path = self._session.audio_sys_path_for_segment(segment_number)
+            try:
+                self._sys_capture = SystemAudioCapture(
+                    output_path=sys_path,
+                    device=self._tap_handle.device_index,
+                )
+                self._sys_capture._gain = self._cfg.SYS_GAIN
+                self._sys_capture.start()
+            except Exception:
+                log.exception(
+                    "Failed to start sys capture for segment %d", segment_number
+                )
+                self._sys_capture = None
+
+        # Re-apply current mute state
+        if self._mic_muted and self._audio_recorder is not None:
+            self._audio_recorder.pause()
+        if self._sys_muted and self._sys_capture is not None:
+            self._sys_capture.pause()
+
+    def _poll_sys_focus(self) -> None:
+        """Poll for the focused PID exiting; fall back to system-wide after 2 misses.
+
+        Called by ``_sys_focus_watch_timer`` (started paused in ``on_mount``,
+        resumed by ``action_sys_focus`` when ``_sys_focus_pid`` becomes non-None).
+
+        Defensive: pauses itself if ``_sys_focus_pid is None`` or
+        ``_sys_capture is None`` (covers state changes that bypass
+        ``action_sys_focus``, e.g. cleanup paths).
+        """
+        from scarecrow.audio_tap import list_audio_processes
+
+        # Defensive self-pause: if state changed externally, stop polling.
+        if self._sys_focus_pid is None or self._sys_capture is None:
+            self._sys_focus_watch_timer.pause()
+            self._sys_focus_miss_count = 0
+            return
+
+        try:
+            present_pids = {proc.pid for proc in list_audio_processes()}
+        except Exception:
+            log.warning("Sys focus watcher: list_audio_processes failed", exc_info=True)
+            return  # Treat as inconclusive; do not increment miss count.
+
+        if self._sys_focus_pid in present_pids:
+            self._sys_focus_miss_count = 0
+            return
+
+        self._sys_focus_miss_count += 1
+        log.info(
+            "Sys focus watcher: focused PID %d missing (miss %d)",
+            self._sys_focus_pid,
+            self._sys_focus_miss_count,
+        )
+        if self._sys_focus_miss_count >= 2:
+            log.info(
+                "Sys focus watcher: 2 consecutive misses — falling back to system-wide"
+            )
+            self._sys_focus_miss_count = 0
+            self.action_sys_focus(None, source="watcher")
 
     def action_quit(self) -> None:
         log.info("action_quit triggered (ctrl+q)")
