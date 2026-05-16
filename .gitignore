@@ -38,6 +38,12 @@ benchmarks/kv_eval_results/
 .claude/settings.local.json
 .claude/scheduled_tasks.lock
 .claude/worktrees/
+.claude/plans/
+
+# Audio benchmark inputs (large binaries, regenerable from source)
+benchmarks/**/*.wav
+benchmarks/**/*.flac
+benchmarks/**/*.reference
 realtimesst.log
 scarecrow_debug.log
 keys.log
