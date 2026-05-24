@@ -23,10 +23,23 @@ EMAIL_ALERT_BIN="/Users/dave/Documents/Projects/email-alerts/bin/email-alert"
 
 mkdir -p "${LOG_DIR}" "${STATE_DIR}" "${EMAIL_STATE_DIR}"
 
+# Failure notification + ldstatus parity (shared lib; degrade to no-ops if absent).
+NOTIFY_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/notify.sh"
+if [[ -f "${NOTIFY_LIB}" ]]; then
+  # shellcheck source=lib/notify.sh
+  source "${NOTIFY_LIB}"
+else
+  notify_failure() { :; }; notify_mark_logged_failure() { :; }; install_failure_trap() { :; }
+fi
+install_failure_trap "SCARECROW" "${AGG_LOG}"
+
 log() {
   local ts
   ts="$(date '+%Y-%m-%d %H:%M:%S %Z')"
   printf '[%s] %s\n' "$ts" "$*" >> "${AGG_LOG}"
+  case "$*" in
+    *scarecrow:*failed*) notify_failure "SCARECROW" "weekly report failed"; notify_mark_logged_failure ;;
+  esac
 }
 
 wait_for_network() {
@@ -50,7 +63,7 @@ PY
 report_path="${REPORT_DIR}/report_${target_week}.md"
 
 exec 200>"${LOCK_FILE}"
-if ! flock -n 200; then
+if ! "${SCARECROW_PY}" -c "import fcntl; fcntl.flock(200, fcntl.LOCK_EX | fcntl.LOCK_NB)" 2>/dev/null; then
   log "scarecrow: ${target_week} skip — previous run still active"
   exit 0
 fi
@@ -78,7 +91,12 @@ fi
 log "scarecrow: ${target_week} starting"
 start_epoch="$(date '+%s')"
 
-if ! "${SCARECROW_PY}" "${REPORT_SCRIPT}" --last-week --output "${report_path}" >> "${RUN_LOG}" 2>&1; then
+# NOTE: capture the real exit code via the else-branch. Using `if ! cmd; then
+# rc=$?` would record $? of the *negated* test (always 0 when the branch runs),
+# logging "exit code 0" and exiting 0 — masking the failure from launchd.
+if "${SCARECROW_PY}" "${REPORT_SCRIPT}" --last-week --output "${report_path}" >> "${RUN_LOG}" 2>&1; then
+  :
+else
   rc=$?
   end_epoch="$(date '+%s')"
   elapsed=$(( end_epoch - start_epoch ))
@@ -94,8 +112,10 @@ if [[ ! -s "${report_path}" ]]; then
 fi
 
 subject="Scarecrow Weekly Report — ${target_week}"
-if ! EMAIL_ALERT_STATE_DIR="${EMAIL_STATE_DIR}" \
+if EMAIL_ALERT_STATE_DIR="${EMAIL_STATE_DIR}" \
     "${EMAIL_ALERT_BIN}" --subject "${subject}" < "${report_path}" >> "${RUN_LOG}" 2>&1; then
+  :
+else
   rc=$?
   end_epoch="$(date '+%s')"
   elapsed=$(( end_epoch - start_epoch ))
