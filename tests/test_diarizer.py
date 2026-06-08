@@ -11,10 +11,13 @@ from scarecrow.diarizer import (
     _extract_segment_offsets,
     _find_speaker_at,
     _map_speaker_label,
+    extract_speaker_samples,
     find_speakers_note,
     format_speakers_confirmation,
     label_events,
+    load_speaker_overrides,
     parse_speakers_note,
+    save_speaker_overrides,
 )
 
 # ---------------------------------------------------------------------------
@@ -480,3 +483,234 @@ class TestDiarizationJsonSchema:
         ]
         labeled = label_events(events, tmp_path, segment=1, segment_elapsed_offset=0)
         assert labeled[0].get("speaker") == "Mike"
+
+
+# ---------------------------------------------------------------------------
+# Per-session overrides (speakers.json)
+# ---------------------------------------------------------------------------
+
+
+def _write_sys_sidecar(
+    session_dir: Path,
+    *,
+    segment: int = 1,
+    segments: list[dict] | None = None,
+    speaker_names: list[str] | None = None,
+    mic_speaker: str | None = "Dave",
+    offset: int = 0,
+) -> Path:
+    """Helper: drop a sys-channel diarization sidecar into ``session_dir``."""
+    sidecar = {
+        "version": 1,
+        "channel": "sys",
+        "segment": segment,
+        "model": "test",
+        "device": "cpu",
+        "num_speakers_hint": len(speaker_names or []),
+        "speaker_names": speaker_names or [],
+        "mic_speaker": mic_speaker,
+        "segment_elapsed_offset": offset,
+        "wall_time_seconds": 0.0,
+        "segments": segments
+        or [
+            {"start": 0.0, "end": 5.0, "speaker": "SPEAKER_00"},
+            {"start": 5.0, "end": 10.0, "speaker": "SPEAKER_01"},
+        ],
+    }
+    path = _diarization_path(session_dir, "sys", segment)
+    path.write_text(json.dumps(sidecar), encoding="utf-8")
+    return path
+
+
+class TestSpeakerOverrides:
+    def test_load_missing_returns_none(self, tmp_path: Path) -> None:
+        assert load_speaker_overrides(tmp_path) is None
+
+    def test_save_and_load_round_trip(self, tmp_path: Path) -> None:
+        save_speaker_overrides(tmp_path, {"SPEAKER_00": "Mike", "SPEAKER_01": "Justin"})
+        loaded = load_speaker_overrides(tmp_path)
+        assert loaded == {"SPEAKER_00": "Mike", "SPEAKER_01": "Justin"}
+
+    def test_save_strips_empty_values(self, tmp_path: Path) -> None:
+        save_speaker_overrides(
+            tmp_path, {"SPEAKER_00": "Mike", "SPEAKER_01": "  ", "SPEAKER_02": ""}
+        )
+        loaded = load_speaker_overrides(tmp_path)
+        assert loaded == {"SPEAKER_00": "Mike"}
+
+    def test_save_writes_schema_version(self, tmp_path: Path) -> None:
+        save_speaker_overrides(tmp_path, {"SPEAKER_00": "Mike"})
+        data = json.loads((tmp_path / "speakers.json").read_text())
+        assert data["version"] == 1
+        assert data["mappings"] == {"SPEAKER_00": "Mike"}
+
+    def test_load_malformed_returns_none(self, tmp_path: Path) -> None:
+        (tmp_path / "speakers.json").write_text("not json", encoding="utf-8")
+        assert load_speaker_overrides(tmp_path) is None
+
+    def test_load_missing_mappings_field_returns_none(self, tmp_path: Path) -> None:
+        (tmp_path / "speakers.json").write_text(
+            json.dumps({"version": 1}), encoding="utf-8"
+        )
+        assert load_speaker_overrides(tmp_path) is None
+
+    def test_load_empty_mappings_returns_none(self, tmp_path: Path) -> None:
+        (tmp_path / "speakers.json").write_text(
+            json.dumps({"version": 1, "mappings": {}}), encoding="utf-8"
+        )
+        assert load_speaker_overrides(tmp_path) is None
+
+
+class TestMapSpeakerLabelOverrides:
+    def test_overrides_win_over_position_order(self) -> None:
+        # Without overrides: SPEAKER_00 → "Mike" (position 0)
+        assert (
+            _map_speaker_label(
+                "SPEAKER_00",
+                ["Mike", "Justin"],
+                ["SPEAKER_00", "SPEAKER_01"],
+            )
+            == "Mike"
+        )
+        # With overrides: SPEAKER_00 → "Justin" (override wins)
+        assert (
+            _map_speaker_label(
+                "SPEAKER_00",
+                ["Mike", "Justin"],
+                ["SPEAKER_00", "SPEAKER_01"],
+                overrides={"SPEAKER_00": "Justin"},
+            )
+            == "Justin"
+        )
+
+    def test_overrides_partial_falls_back(self) -> None:
+        # SPEAKER_00 has override, SPEAKER_01 doesn't → position fallback
+        assert (
+            _map_speaker_label(
+                "SPEAKER_01",
+                ["Mike", "Justin"],
+                ["SPEAKER_00", "SPEAKER_01"],
+                overrides={"SPEAKER_00": "Renamed"},
+            )
+            == "Justin"
+        )
+
+    def test_overrides_none_uses_position_order(self) -> None:
+        assert (
+            _map_speaker_label(
+                "SPEAKER_00",
+                ["Mike"],
+                ["SPEAKER_00"],
+                overrides=None,
+            )
+            == "Mike"
+        )
+
+
+class TestLabelEventsHonorsOverrides:
+    def test_overrides_applied_to_sys_events(self, tmp_path: Path) -> None:
+        _write_sys_sidecar(
+            tmp_path,
+            segments=[
+                {"start": 0.0, "end": 5.0, "speaker": "SPEAKER_00"},
+                {"start": 5.0, "end": 10.0, "speaker": "SPEAKER_01"},
+            ],
+            speaker_names=["Mike", "Justin"],
+        )
+        save_speaker_overrides(
+            tmp_path, {"SPEAKER_00": "Renamed", "SPEAKER_01": "Other"}
+        )
+        events = [
+            {"type": "transcript", "elapsed": 2, "text": "hi", "source": "sys"},
+            {"type": "transcript", "elapsed": 7, "text": "yo", "source": "sys"},
+        ]
+        labeled = label_events(events, tmp_path, 1, 0)
+        assert labeled[0]["speaker"] == "Renamed"
+        assert labeled[1]["speaker"] == "Other"
+
+
+# ---------------------------------------------------------------------------
+# Sample-utterance extraction
+# ---------------------------------------------------------------------------
+
+
+class TestExtractSpeakerSamples:
+    def test_no_diarization_returns_empty(self, tmp_path: Path) -> None:
+        assert extract_speaker_samples(tmp_path, 1, []) == {}
+
+    def test_picks_longest_utterances_per_cluster(self, tmp_path: Path) -> None:
+        _write_sys_sidecar(
+            tmp_path,
+            segments=[
+                {"start": 0.0, "end": 5.0, "speaker": "SPEAKER_00"},
+                {"start": 5.0, "end": 12.0, "speaker": "SPEAKER_01"},
+                {"start": 12.0, "end": 15.0, "speaker": "SPEAKER_00"},
+            ],
+        )
+        events = [
+            # SPEAKER_00 turn
+            {"type": "transcript", "elapsed": 2, "text": "short", "source": "sys"},
+            # SPEAKER_01 turn (longest by word count)
+            {
+                "type": "transcript",
+                "elapsed": 7,
+                "text": "this is a much longer utterance from speaker one",
+                "source": "sys",
+            },
+            # SPEAKER_00 again — longer
+            {
+                "type": "transcript",
+                "elapsed": 13,
+                "text": "another short bit",
+                "source": "sys",
+            },
+        ]
+        samples = extract_speaker_samples(tmp_path, 1, events, max_samples=2)
+        assert set(samples.keys()) == {"SPEAKER_00", "SPEAKER_01"}
+        # SPEAKER_00 duration = 5.0 + 3.0 = 8.0
+        assert samples["SPEAKER_00"]["duration_s"] == 8.0
+        # SPEAKER_01 duration = 7.0
+        assert samples["SPEAKER_01"]["duration_s"] == 7.0
+        # Longest-first ordering
+        assert samples["SPEAKER_00"]["samples"][0] == "another short bit"
+        assert samples["SPEAKER_01"]["samples"] == [
+            "this is a much longer utterance from speaker one"
+        ]
+
+    def test_ignores_non_diarized_channel(self, tmp_path: Path) -> None:
+        _write_sys_sidecar(tmp_path)
+        events = [
+            # mic source — should be excluded
+            {"type": "transcript", "elapsed": 2, "text": "mic-text", "source": "mic"},
+            {"type": "transcript", "elapsed": 7, "text": "sys-text", "source": "sys"},
+        ]
+        samples = extract_speaker_samples(tmp_path, 1, events)
+        all_samples = [s for c in samples.values() for s in c["samples"]]
+        assert "mic-text" not in all_samples
+        assert "sys-text" in all_samples
+
+    def test_clusters_with_no_text_still_listed(self, tmp_path: Path) -> None:
+        _write_sys_sidecar(tmp_path)
+        samples = extract_speaker_samples(tmp_path, 1, [])
+        assert set(samples.keys()) == {"SPEAKER_00", "SPEAKER_01"}
+        for data in samples.values():
+            assert data["samples"] == []
+            assert data["duration_s"] > 0
+
+    def test_multi_segment_durations_accumulate(self, tmp_path: Path) -> None:
+        # Seg 1: SPEAKER_00 talks 0-5
+        _write_sys_sidecar(
+            tmp_path,
+            segment=1,
+            segments=[{"start": 0.0, "end": 5.0, "speaker": "SPEAKER_00"}],
+            offset=0,
+        )
+        # Seg 2: same cluster talks again, offset=100
+        _write_sys_sidecar(
+            tmp_path,
+            segment=2,
+            segments=[{"start": 0.0, "end": 8.0, "speaker": "SPEAKER_00"}],
+            offset=100,
+        )
+        samples = extract_speaker_samples(tmp_path, 2, [])
+        assert samples["SPEAKER_00"]["duration_s"] == 13.0

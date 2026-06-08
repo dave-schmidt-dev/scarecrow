@@ -437,12 +437,18 @@ def _map_speaker_label(
     raw_label: str,
     speaker_names: list[str],
     all_labels: list[str],
+    overrides: dict[str, str] | None = None,
 ) -> str:
     """Map a pyannote speaker label (SPEAKER_00) to a display name.
 
-    If speaker_names are provided and match the count, map by order.
-    Otherwise use generic labels (Speaker A, Speaker B, etc.).
+    Resolution order:
+    1. Per-session overrides from ``speakers.json`` (review pass output) win.
+    2. ``speaker_names`` matched by sorted position (legacy /sp fallback).
+    3. Generic labels (Speaker A, Speaker B, …).
     """
+    if overrides and raw_label in overrides:
+        return overrides[raw_label]
+
     if not all_labels:
         return raw_label
 
@@ -476,6 +482,9 @@ def label_events(
     - mic source + mic_speaker known → speaker = mic_speaker name
     - sys source + diarization data → speaker = mapped name
     - no diarization → speaker field not added (unchanged)
+
+    If ``speakers.json`` exists in the session dir, its per-cluster mappings
+    override the position-order fallback derived from the /sp note.
     """
     diar = _load_diarization(session_dir, segment)
     if diar is None:
@@ -486,6 +495,7 @@ def label_events(
     speaker_names = diar.get("speaker_names", [])
     mic_speaker = diar.get("mic_speaker")
     offset = diar.get("segment_elapsed_offset", segment_elapsed_offset)
+    overrides = load_speaker_overrides(session_dir)
 
     # Collect all unique speaker labels for stable ordering
     all_labels = list({seg["speaker"] for seg in diar_segments})
@@ -507,7 +517,7 @@ def label_events(
             raw_label = _find_speaker_at(audio_pos, diar_segments)
             if raw_label:
                 event["speaker"] = _map_speaker_label(
-                    raw_label, speaker_names, all_labels
+                    raw_label, speaker_names, all_labels, overrides=overrides
                 )
         elif mic_speaker and source == "mic":
             # Mic source with known mic speaker — label regardless of which
@@ -518,3 +528,128 @@ def label_events(
         labeled.append(event)
 
     return labeled
+
+
+# ---------------------------------------------------------------------------
+# Per-session overrides (review-pass output)
+# ---------------------------------------------------------------------------
+
+_OVERRIDES_FILENAME = "speakers.json"
+_OVERRIDES_VERSION = 1
+
+
+def _overrides_path(session_dir: Path) -> Path:
+    return session_dir / _OVERRIDES_FILENAME
+
+
+def load_speaker_overrides(session_dir: Path) -> dict[str, str] | None:
+    """Return cluster→name mappings from ``speakers.json``, or None.
+
+    None means the file is absent, malformed, or contains no usable mappings.
+    Empty-string values are filtered out so a skip becomes "use the fallback."
+    """
+    path = _overrides_path(session_dir)
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        log.warning("Failed to read speaker overrides: %s", path)
+        return None
+    mappings = data.get("mappings")
+    if not isinstance(mappings, dict):
+        return None
+    filtered = {str(k): str(v).strip() for k, v in mappings.items() if str(v).strip()}
+    return filtered or None
+
+
+def save_speaker_overrides(session_dir: Path, mappings: dict[str, str]) -> None:
+    """Write cluster→name mappings to ``speakers.json``.
+
+    Empty-string values are dropped before writing. Existing files are
+    overwritten atomically (write to temp, then rename).
+    """
+    cleaned = {str(k): str(v).strip() for k, v in mappings.items() if str(v).strip()}
+    payload = {"version": _OVERRIDES_VERSION, "mappings": cleaned}
+    path = _overrides_path(session_dir)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+# ---------------------------------------------------------------------------
+# Sample-utterance extraction (review-pass input)
+# ---------------------------------------------------------------------------
+
+
+def extract_speaker_samples(
+    session_dir: Path,
+    n_segments: int,
+    events: list[dict],
+    max_samples: int = 2,
+) -> dict[str, dict]:
+    """Return ``{cluster_label: {duration_s, samples}}`` for the review pass.
+
+    ``duration_s`` is the total wall time the cluster speaks across all
+    segments. ``samples`` is up to ``max_samples`` of the cluster's longest
+    transcript utterances, ordered longest-first. Clusters with no matched
+    text still get an entry with an empty samples list.
+
+    Returns an empty dict if no diarization sidecars exist.
+    """
+    cluster_total_duration: dict[str, float] = {}
+    cluster_segments: dict[str, list[tuple[float, float, int]]] = {}
+    diar_channel: str | None = None
+
+    for seg in range(1, n_segments + 1):
+        diar = _load_diarization(session_dir, seg)
+        if diar is None:
+            continue
+        if diar_channel is None:
+            diar_channel = diar.get("channel")
+        offset = int(diar.get("segment_elapsed_offset", 0))
+        for s in diar.get("segments", []):
+            label = s.get("speaker")
+            if not label:
+                continue
+            start = float(s.get("start", 0.0))
+            end = float(s.get("end", 0.0))
+            cluster_total_duration[label] = cluster_total_duration.get(
+                label, 0.0
+            ) + max(0.0, end - start)
+            cluster_segments.setdefault(label, []).append((start, end, offset))
+
+    if not cluster_segments:
+        return {}
+
+    cluster_texts: dict[str, list[tuple[int, str]]] = {}
+    for ev in events:
+        if ev.get("type") != "transcript":
+            continue
+        if diar_channel and ev.get("source") != diar_channel:
+            continue
+        text = (ev.get("text") or "").strip()
+        if not text:
+            continue
+        elapsed = int(ev.get("elapsed", 0))
+        for label, segs in cluster_segments.items():
+            matched = False
+            for start, end, offset in segs:
+                audio_pos = elapsed - offset
+                if start <= audio_pos <= end:
+                    cluster_texts.setdefault(label, []).append(
+                        (len(text.split()), text)
+                    )
+                    matched = True
+                    break
+            if matched:
+                break
+
+    samples_by_label: dict[str, dict] = {}
+    for label in sorted(cluster_segments.keys()):
+        items = sorted(cluster_texts.get(label, []), reverse=True)
+        samples_by_label[label] = {
+            "duration_s": round(cluster_total_duration.get(label, 0.0), 1),
+            "samples": [text for _, text in items[:max_samples]],
+        }
+    return samples_by_label

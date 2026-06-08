@@ -5,9 +5,11 @@ from scarecrow.audio_tap import TapHandle, create_system_tap, destroy_system_tap
 from scarecrow.diarizer import (
     SpeakersInfo,
     diarize_session,
+    extract_speaker_samples,
     format_speakers_confirmation,
     label_events,
     parse_speakers_note,
+    save_speaker_overrides,
 )
 from scarecrow.recorder import AudioRecorder
 from scarecrow.sys_audio import SystemAudioCapture, find_system_audio_device
@@ -36,7 +38,9 @@ _ = (
     destroy_system_tap,
     SpeakersInfo,
     diarize_session,
+    extract_speaker_samples,
     format_speakers_confirmation,
     label_events,
     parse_speakers_note,
+    save_speaker_overrides,
 )
