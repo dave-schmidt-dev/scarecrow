@@ -81,6 +81,22 @@ class TestParseSpeakersNote:
         info = parse_speakers_note("Jordan & Dan")
         assert info.mic_speakers == ["Jordan", "Dan"]
 
+    def test_comma_between_prefixes(self) -> None:
+        """A common user mistake: comma directly between mic: and sys: groups."""
+        info = parse_speakers_note("mic:Dave,sys:Mike")
+        assert info.mic_speakers == ["Dave"]
+        assert info.sys_speakers == ["Mike"]
+
+    def test_comma_between_prefixes_multi_names(self) -> None:
+        info = parse_speakers_note("mic:Dave,Sarah,sys:Mike,Justin")
+        assert info.mic_speakers == ["Dave", "Sarah"]
+        assert info.sys_speakers == ["Mike", "Justin"]
+
+    def test_reversed_order_no_space(self) -> None:
+        info = parse_speakers_note("sys:Mike,mic:Dave")
+        assert info.mic_speakers == ["Dave"]
+        assert info.sys_speakers == ["Mike"]
+
 
 # ---------------------------------------------------------------------------
 # find_speakers_note

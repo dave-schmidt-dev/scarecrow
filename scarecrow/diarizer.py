@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import tempfile
 import time
 from collections.abc import Callable
@@ -33,16 +34,23 @@ class SpeakersInfo:
     sys_speakers: list[str] = field(default_factory=list)
 
 
+_PREFIX_GLUE_RE = re.compile(r"(?i)(?<=\S)(?=(?:mic|sys):)")
+
+
 def parse_speakers_note(text: str) -> SpeakersInfo:
     """Parse a /speakers note text into structured speaker info.
 
     Syntax:
         mic:Dave sys:Mike,Justin   → mic=["Dave"], sys=["Mike", "Justin"]
+        mic:Dave,sys:Mike          → mic=["Dave"], sys=["Mike"]   (comma OK)
         sys:Mike,Justin            → mic=[], sys=["Mike", "Justin"]
         mic:Dave                   → mic=["Dave"], sys=[]
         Dave,Sarah,Mike            → mic=["Dave", "Sarah", "Mike"], sys=[]
     """
     info = SpeakersInfo()
+    # Tolerate users running prefixes together with commas (mic:X,sys:Y) by
+    # injecting whitespace before any mic:/sys: that doesn't already have it.
+    text = _PREFIX_GLUE_RE.sub(" ", text)
     tokens = text.strip().split()
     bare_names: list[str] = []
 

@@ -582,11 +582,7 @@ class ScarecrowApp(App[None]):
         # Restore notes label
         with contextlib.suppress(NoMatches):
             label = self.query_one("#notes-label", Static)
-            label.update(
-                "Notes  [dim]"
-                "(/t task  /c context  /sp speakers  /mn name  /f flush  /help · Enter)"
-                "[/dim]"
-            )
+            label.update(self._DEFAULT_NOTES_LABEL)
 
     def _preflight_check(self) -> bool:
         import sounddevice as sd
@@ -992,8 +988,9 @@ class ScarecrowApp(App[None]):
             "Add a task note\n"
             "  /context, /c [dim]<text>[/dim]  "
             "Add background context (spelling, names — aids summary, not displayed)\n"
-            "  /speakers, /sp [dim]mic:X sys:Y,Z[/dim]  "
-            "Set speaker names for diarization (combine both in one command)\n"
+            "  /speakers, /sp [dim]mic:Dave sys:Mike,Justin[/dim]\n"
+            "      [dim]mic = your side, sys = remote. Comma-separate names "
+            "within a side.[/dim]\n"
             "  /mn [dim]<name>[/dim]         "
             "Name this session\n"
             "  /flush, /f          "
@@ -2627,6 +2624,19 @@ class ScarecrowApp(App[None]):
         "/sp": "SPEAKERS",
     }
 
+    _DEFAULT_NOTES_LABEL: ClassVar[str] = (
+        "Notes  [dim]"
+        "(/t task  /c context  /sp speakers  /mn name  /f flush  /help · Enter)"
+        "[/dim]"
+    )
+
+    _SPEAKERS_HINT_EMPTY: ClassVar[str] = (
+        "Speakers  [dim]"
+        "mic:<your-name>  sys:<remote-name>[,<another>]   "
+        "e.g.  mic:Dave sys:Mike,Justin"
+        "[/dim]"
+    )
+
     def _submit_note(self) -> None:
         """Read the note input, write to RichLog and transcript, then clear input."""
         try:
@@ -2735,6 +2745,44 @@ class ScarecrowApp(App[None]):
             self._handle_meeting_name(raw)
             return
         self._submit_note()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        """Update the notes label to mirror the current command being typed."""
+        if event.input.id != "note-input":
+            return
+        with contextlib.suppress(NoMatches):
+            label = self.query_one("#notes-label", Static)
+            label.update(self._notes_label_for(event.value))
+
+    def _notes_label_for(self, raw: str) -> str:
+        """Build the contextual notes-label text for the current input value."""
+        stripped = raw.strip()
+        lower = stripped.lower()
+        prefix: str | None = None
+        if lower == "/sp" or lower == "/speakers":
+            prefix = lower
+            args = ""
+        elif lower.startswith("/sp ") or lower.startswith("/speakers "):
+            prefix = "/speakers" if lower.startswith("/speakers ") else "/sp"
+            args = stripped[len(prefix) + 1 :].strip()
+        else:
+            return self._DEFAULT_NOTES_LABEL
+
+        if not args:
+            return self._SPEAKERS_HINT_EMPTY
+
+        from scarecrow.diarizer import parse_speakers_note
+
+        info = parse_speakers_note(args)
+        parts: list[str] = []
+        if info.mic_speakers:
+            parts.append(f"mic: {', '.join(info.mic_speakers)}")
+        if info.sys_speakers:
+            parts.append(f"sys: {', '.join(info.sys_speakers)}")
+        if not parts:
+            return self._SPEAKERS_HINT_EMPTY
+        joined = "   ".join(parts)
+        return f"Speakers  [dim](preview)[/dim]  [green]{joined}[/green]"
 
     def on_unmount(self) -> None:
         if self._batch_executor is not None:
