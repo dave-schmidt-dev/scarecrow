@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scarecrow.task_review import (
+    _refine_tasks_with_feedback,
     collect_task_candidates,
     load_reviewed_tasks,
     prompt_for_task_review,
@@ -144,3 +145,58 @@ def test_prompt_for_task_review_persists_selection_and_additions(
 def test_save_task_review_can_persist_empty_review(tmp_path: Path) -> None:
     save_task_review(tmp_path, [])
     assert load_reviewed_tasks(tmp_path) == []
+
+
+def test_refine_tasks_with_feedback_injects_permanent_context(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The permanent-context block must reach the refinement backend's system prompt."""
+    permanent_file = tmp_path / "permanent-context.md"
+    permanent_file.write_text(
+        "Dave = David Schmidt (CTO, Meridian Capital Partners)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "scarecrow.summarizer._permanent_context_path", lambda: permanent_file
+    )
+
+    captured_system_prompts: list[str] = []
+
+    class _FakeBackend:
+        name = "fake-model"
+        footer_info = "ctx 4096"
+
+        def load(self) -> None:
+            return None
+
+        def generate(self, system_prompt: str, user_content: str) -> tuple[str, int]:
+            captured_system_prompts.append(system_prompt)
+            return "- [ ] Send recap to Dave", 50
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "scarecrow.summarizer._create_backend", lambda *args, **kwargs: _FakeBackend()
+    )
+
+    tasks = [
+        {
+            "text": "Send recap",
+            "normalized": "send recap",
+            "sources": ["explicit"],
+        }
+    ]
+    result = _refine_tasks_with_feedback(
+        tasks,
+        ["rewrite 1 as 'Send recap to Dave'"],
+        print_fn=lambda *args, **kwargs: None,
+    )
+
+    assert len(captured_system_prompts) == 1
+    assert "Permanent context" in captured_system_prompts[0]
+    assert (
+        "Dave = David Schmidt (CTO, Meridian Capital Partners)"
+        in captured_system_prompts[0]
+    )
+    assert any(item["text"] == "Send recap to Dave" for item in result)

@@ -155,6 +155,7 @@ def _refine_tasks_with_feedback(
         _compute_ctx_size,
         _create_backend,
         _estimate_tokens,
+        _permanent_context_block,
     )
 
     task_lines = [
@@ -173,6 +174,7 @@ def _refine_tasks_with_feedback(
         "- Preserve concrete nouns, names, and acronyms when the user corrects them.\n"
         "- If no tasks remain, output exactly `NONE`.\n"
     )
+    system_prompt += _permanent_context_block()
     user_content = (
         "Current tasks:\n"
         f"{chr(10).join(task_lines) if task_lines else 'NONE'}\n\n"

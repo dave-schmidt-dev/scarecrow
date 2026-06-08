@@ -47,3 +47,6 @@ benchmarks/**/*.reference
 realtimesst.log
 scarecrow_debug.log
 keys.log
+
+# Permanent summarizer context (personal name/role hints; per-user)
+prompts/permanent-context.md

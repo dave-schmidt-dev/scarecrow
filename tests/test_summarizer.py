@@ -19,8 +19,11 @@ from scarecrow.summarizer import (
     _fmt_duration,
     _generate,
     _GgufBackend,
+    _load_permanent_context,
     _MlxBackend,
     _model_name_from_gguf,
+    _permanent_context_block,
+    _permanent_context_path,
     _strip_reasoning,
     _write_error_summary,
     summarize_session,
@@ -135,6 +138,71 @@ def test_build_prompt_context_in_system_only() -> None:
     system_prompt, user_content, _ = _build_prompt(events)
     assert "Speaker is named Alice" in system_prompt
     assert "Speaker is named Alice" not in user_content
+
+
+def test_load_permanent_context_missing_returns_empty(tmp_path: Path) -> None:
+    assert _load_permanent_context(tmp_path / "missing.md") == ""
+
+
+def test_load_permanent_context_empty_file(tmp_path: Path) -> None:
+    f = tmp_path / "permanent-context.md"
+    f.write_text("   \n\n   ", encoding="utf-8")
+    assert _load_permanent_context(f) == ""
+
+
+def test_load_permanent_context_strips_and_returns(tmp_path: Path) -> None:
+    f = tmp_path / "permanent-context.md"
+    f.write_text(
+        "\n\nDave = David Schmidt (CTO, Meridian Capital Partners)\n", encoding="utf-8"
+    )
+    assert _load_permanent_context(f) == (
+        "Dave = David Schmidt (CTO, Meridian Capital Partners)"
+    )
+
+
+def test_permanent_context_block_missing_returns_empty(tmp_path: Path) -> None:
+    assert _permanent_context_block(tmp_path / "missing.md") == ""
+
+
+def test_permanent_context_block_wraps_content(tmp_path: Path) -> None:
+    f = tmp_path / "permanent-context.md"
+    f.write_text("Dave = David Schmidt", encoding="utf-8")
+    block = _permanent_context_block(f)
+    assert block.startswith("\n\nPermanent context")
+    assert "Dave = David Schmidt" in block
+
+
+def test_permanent_context_path_points_at_prompts_dir() -> None:
+    path = _permanent_context_path()
+    assert path.name == "permanent-context.md"
+    assert path.parent.name == "prompts"
+
+
+def test_build_prompt_injects_permanent_context(tmp_path: Path, monkeypatch) -> None:
+    f = tmp_path / "permanent-context.md"
+    f.write_text("Dave = David Schmidt, CTO Meridian", encoding="utf-8")
+    monkeypatch.setattr("scarecrow.summarizer._permanent_context_path", lambda: f)
+    events = [_make_event("transcript", text="hello world")]
+    system_prompt, user_content, _ = _build_prompt(events)
+    assert "Dave = David Schmidt, CTO Meridian" in system_prompt
+    assert "Permanent context" in system_prompt
+    assert "Dave = David Schmidt" not in user_content
+
+
+def test_build_prompt_permanent_context_precedes_session_context(
+    tmp_path: Path, monkeypatch
+) -> None:
+    f = tmp_path / "permanent-context.md"
+    f.write_text("PERMANENT_MARKER", encoding="utf-8")
+    monkeypatch.setattr("scarecrow.summarizer._permanent_context_path", lambda: f)
+    events = [
+        _make_event("note", tag="CONTEXT", text="SESSION_MARKER"),
+        _make_event("transcript", text="hi"),
+    ]
+    system_prompt, _, _ = _build_prompt(events)
+    assert system_prompt.index("PERMANENT_MARKER") < system_prompt.index(
+        "SESSION_MARKER"
+    )
 
 
 def test_build_prompt_notes_inline() -> None:
@@ -685,6 +753,52 @@ def test_summarize_session_segments_passes_review_feedback(tmp_path: Path) -> No
         "Clarify that this was an exploratory call" in prompt
         for prompt in captured_system_prompts
     )
+
+
+def test_summarize_session_segments_injects_permanent_context_into_synthesis(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Synthesis pass system prompt must include the permanent-context block."""
+    permanent_file = tmp_path / "permanent-context.md"
+    permanent_file.write_text("PERMANENT_SYNTH_MARKER", encoding="utf-8")
+    monkeypatch.setattr(
+        "scarecrow.summarizer._permanent_context_path", lambda: permanent_file
+    )
+
+    events = [
+        {"type": "transcript", "text": "Segment one content."},
+        {"type": "segment_boundary", "segment": 1, "elapsed": 3600},
+        {"type": "transcript", "text": "Segment two content."},
+    ]
+    _write_transcript(tmp_path, events)
+
+    captured_system_prompts: list[str] = []
+
+    class _FakeBackend:
+        name = "fake-model"
+        footer_info = "ctx 4096"
+
+        def load(self) -> None:
+            return None
+
+        def generate(self, system_prompt: str, user_content: str) -> tuple[str, int]:
+            captured_system_prompts.append(system_prompt)
+            if "Segment 1" in user_content:
+                return "## Summary\nOverall synthesized summary", 300
+            return "## Summary\nPer-segment summary", 200
+
+        def close(self) -> None:
+            return None
+
+    with patch("scarecrow.summarizer._create_backend", return_value=_FakeBackend()):
+        result = summarize_session_segments(tmp_path, 2, backend="gguf")
+
+    assert result is not None
+    # 2 segments + 1 synthesis = 3 generate calls
+    assert len(captured_system_prompts) == 3
+    # All three system prompts (segments via _build_prompt + synthesis directly)
+    # must carry the permanent context block.
+    assert all("PERMANENT_SYNTH_MARKER" in prompt for prompt in captured_system_prompts)
 
 
 def test_segment_boundary_ignored_in_prompt() -> None:

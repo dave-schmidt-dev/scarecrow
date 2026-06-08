@@ -173,6 +173,46 @@ _SYSTEM_PROMPT_TEMPLATE = (
     "Output ONLY the three sections above. Do not add any other sections."
 )
 
+_PERMANENT_CONTEXT_FILENAME = "permanent-context.md"
+
+
+def _permanent_context_path() -> Path:
+    """Return the on-disk path for the user's permanent summarizer context.
+
+    Located at ``prompts/permanent-context.md`` relative to the repo root.
+    The file is gitignored so personal name/role hints stay out of the tree.
+    """
+    return (
+        Path(__file__).resolve().parent.parent / "prompts" / _PERMANENT_CONTEXT_FILENAME
+    )
+
+
+def _load_permanent_context(path: Path | None = None) -> str:
+    """Read the permanent context file, returning "" if missing or empty.
+
+    Silent no-op on any read error — the feature is strictly opt-in by
+    creating the file. The optional *path* override exists for tests.
+    """
+    target = path if path is not None else _permanent_context_path()
+    try:
+        return target.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _permanent_context_block(path: Path | None = None) -> str:
+    """Return a system-prompt fragment carrying permanent context, or ""."""
+    text = _load_permanent_context(path)
+    if not text:
+        return ""
+    return (
+        "\n\nPermanent context (carries across every session — "
+        "use to fix names, roles, and spellings; never surface as standalone "
+        "content):\n"
+        f"{text}"
+    )
+
+
 _SYNTHESIS_PROMPT = (
     "You are given per-segment summaries of a single session. "
     "Synthesize them into ONE cohesive summary that reads as a unified document.\n\n"
@@ -321,6 +361,8 @@ def _build_prompt(events: list[dict]) -> tuple[str, str, int]:
             'specific speakers. Write naturally: "Mike proposed X" not '
             '"[Speaker A] proposed X".'
         )
+
+    system_prompt += _permanent_context_block()
 
     if context_items:
         context_block = "\n\nBackground context provided by the user:\n" + "\n".join(
@@ -1081,6 +1123,7 @@ def summarize_session_segments(
             t0 = time.monotonic()
             synthesis_prompt = (
                 _SYNTHESIS_PROMPT
+                + _permanent_context_block()
                 + _validated_task_guidance(session_dir)
                 + _review_feedback_guidance(review_feedback)
             )
