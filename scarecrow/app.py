@@ -990,7 +990,9 @@ class ScarecrowApp(App[None]):
             "Add background context (spelling, names — aids summary, not displayed)\n"
             "  /speakers, /sp [dim]mic:Dave sys:Mike,Justin[/dim]\n"
             "      [dim]mic = your side, sys = remote. Comma-separate names "
-            "within a side.[/dim]\n"
+            "within a side.\n"
+            "      `/sp` alone = diarize and name speakers at session end."
+            "[/dim]\n"
             "  /mn [dim]<name>[/dim]         "
             "Name this session\n"
             "  /flush, /f          "
@@ -2400,6 +2402,8 @@ class ScarecrowApp(App[None]):
         if not self._skip_summary:
             # Speaker diarization (optional, non-fatal)
             diar_t0 = time.monotonic()
+            diar_events: list[dict] = []
+            diar_ran = False
             try:
                 from scarecrow.diarizer import (
                     _read_events as _diar_read_events,
@@ -2410,17 +2414,26 @@ class ScarecrowApp(App[None]):
 
                 transcript_path = session_dir / "transcript.jsonl"
                 if transcript_path.exists():
-                    events = _diar_read_events(transcript_path)
-                    diarize_session(
+                    diar_events = _diar_read_events(transcript_path)
+                    diar_ran = diarize_session(
                         session_dir,
                         n_segments,
-                        events,
+                        diar_events,
                         sys_audio_enabled=self._sys_audio_enabled,
                         progress_callback=_print_progress,
                     )
             except Exception:
                 log.exception("Diarization failed; summarizing without speaker labels")
             diar_elapsed = time.monotonic() - diar_t0
+
+            # Post-diarization speaker review (interactive, optional)
+            if diar_ran:
+                try:
+                    from scarecrow.speaker_review import prompt_for_speaker_review
+
+                    prompt_for_speaker_review(session_dir, n_segments, diar_events)
+                except Exception:
+                    log.exception("Speaker review prompt failed; continuing")
 
             # Summarization
             summ_t0 = time.monotonic()

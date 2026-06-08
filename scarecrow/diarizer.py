@@ -292,13 +292,10 @@ def diarize_session(
         _progress("Diarization skipped (no /speakers set).")
         return False
 
-    if not speakers.mic_speakers and not speakers.sys_speakers:
-        _progress("Diarization skipped (empty /speakers note).")
-        return False
-
-    # Determine what to diarize
-    # sys speakers + sys audio → diarize sys only, mic = user's name
-    # mic speakers only (in-person) → diarize mic
+    # An empty /sp note ("just /sp" with no names) is now a valid opt-in:
+    # diarize and let the post-session review pass name the clusters.
+    # Without names, sys audio is preferred when available because that's
+    # where multi-speaker content usually lives.
     diarize_channel: str | None = None
     num_speakers: int | None = None
 
@@ -308,6 +305,10 @@ def diarize_session(
     elif speakers.mic_speakers and not speakers.sys_speakers:
         diarize_channel = "mic"
         num_speakers = len(speakers.mic_speakers)
+    elif not speakers.mic_speakers and not speakers.sys_speakers:
+        # Empty /sp note → auto-detect; pick sys if available, else mic.
+        diarize_channel = "sys" if sys_audio_enabled else "mic"
+        num_speakers = None
     else:
         _progress("Diarization skipped (no matching audio channel).")
         return False

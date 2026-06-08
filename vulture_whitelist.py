@@ -12,6 +12,7 @@ from scarecrow.diarizer import (
     save_speaker_overrides,
 )
 from scarecrow.recorder import AudioRecorder
+from scarecrow.speaker_review import prompt_for_speaker_review
 from scarecrow.sys_audio import SystemAudioCapture, find_system_audio_device
 
 _ = (
@@ -42,5 +43,6 @@ _ = (
     format_speakers_confirmation,
     label_events,
     parse_speakers_note,
+    prompt_for_speaker_review,
     save_speaker_overrides,
 )
