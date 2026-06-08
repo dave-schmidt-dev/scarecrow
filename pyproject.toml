@@ -13,6 +13,7 @@ dependencies = [
     "mlx-vlm>=0.4",
     "pyannote-audio>=4.0,<5.0",
     "pyobjc-framework-CoreAudio>=11.0",
+    "torchvision>=0.26.0",
 ]
 
 [project.scripts]
@@ -41,6 +42,12 @@ select = [
     "SIM",  # flake8-simplify
     "RUF",  # ruff-specific
 ]
+
+[tool.ruff.lint.per-file-ignores]
+# html_report.py embeds large CSS + JS string literals and an HTML template
+# f-string; the 88-char line limit doesn't add value for CSS rules and HTML
+# attributes, so E501 is suppressed for this file only.
+"scarecrow/html_report.py" = ["E501"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["scarecrow"]

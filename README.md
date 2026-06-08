@@ -138,6 +138,8 @@ When a session ends, Scarecrow generates `summary.md` in the session directory u
 
 `/context` entries provide background information (names, spelling, domain terms) that improves summary quality without appearing in the output.
 
+A self-contained `summary.html` is also written alongside `summary.md` (rendered by `scarecrow/html_report.py`, no extra LLM calls). It presents the same data with a sticky header, click-to-filter participant chips, a timeline-rail minute-by-minute view (collapsible per-minute `<details>`, fallback preview for non-transcript events), standalone `[TASK]` callouts between minute rows, a "Outcomes from this call" closing block for unanchored action items, and a sticky Tasks sidebar with bidirectional cross-links. Open in any browser; nothing external is fetched. `summary.md` remains the source of truth for downstream tooling (task review, summary review, weekly reports, Obsidian sync).
+
 Two summarizer backends are available:
 - **MLX** (default): mlx-vlm with Gemma 4 26B MoE (4-bit). Apple Silicon native inference.
 - **GGUF**: llama-cpp-python fallback. Requires a GGUF model in the HuggingFace cache. Set `SUMMARIZER_BACKEND = "gguf"` in `scarecrow/config.py`.

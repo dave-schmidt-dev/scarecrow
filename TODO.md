@@ -102,6 +102,53 @@
 ## Todoist integration
 - Push [TASK] items to Todoist
 
+## Meeting PDF artifact on session end (idea)
+- On session end, auto-generate a readability-formatted HTML → PDF of the meeting alongside summary.md
+- Prototype done by hand for the 2026-05-27 AJ client call: themed sections + scannable callout
+  boxes (e.g. "possible hallucinations / mistakes to fact-check", "numbers to verify"), colour pills
+  per item type (verify / add / reframe / fix), speaker-attribution header
+- Render path: headless Chrome `--headless --print-to-pdf` (no weasyprint/wkhtmltopdf on the box;
+  pandoc has no PDF engine installed) — keep the renderer swappable
+- Drive layout from the existing summary structure (exec summary / key points / [TASK] / [NOTE]);
+  the callout buckets map naturally onto tags
+- Open Qs: default on or opt-in flag? where to write (session dir vs Obsidian)? template theming
+
+## HTML session report (v1 done)
+- [x] `scarecrow/html_report.py` renders `summary.html` alongside `summary.md` after summarization
+  - Derives from existing summary.md + transcript events; no extra LLM calls
+  - Sticky header (subject, participants chips, session window) on top
+  - Summary of events + numbered Key Points (badge counter style)
+  - Minute-by-minute timeline rail with collapsible per-minute `<details>` and
+    fallback preview text (notes/pauses surface when no transcript line exists)
+  - TASK notes promoted to standalone amber callouts on the rail between minutes
+  - LLM-derived action items render as a closing "Outcomes from this call" block
+    with a hint pointing users at mid-call `[TASK]` tagging
+  - Tasks & TODOs sidebar (sticky, numbered, bidirectional ↗ ↔ → #N cross-links)
+  - Data band as full-width footer (model, tokens, duration, segments)
+  - Click participant chips to filter the transcript by speaker
+  - Expand all / Collapse all toggle for minute sections
+  - Self-contained HTML (embedded CSS + JS), dark hybrid theme, mobile-friendly
+- Tests: `tests/test_html_report.py` (17 cases — section parsing, bucketing,
+  task correspondence, outcomes block, JS hooks, escape safety)
+
+## Transcript readability follow-up (idea)
+- The minute-by-minute view exposes Parakeet's raw VAD-segmented output: lots of
+  ~2-5 word fragments per speaker that are noisy to read at high density
+- Options: tighter post-VAD merge pass; LLM cleanup of adjacent same-speaker
+  fragments; paragraph grouping based on speaker turn + silence gap
+- Distinct concern from the summary quality — transcript itself stays as
+  source-of-truth; this is a presentation-layer cleanup
+
+## Ship-quality summarizer backend (cloud opt-in)
+- Local Gemma 4 26B MoE (MLX) is the default — fast, private, accurate enough for typical calls
+- Add optional `--summarizer-backend=claude` / `=gpt` flag for "ship quality" runs
+  (board calls, legal review, multi-hour sessions where local drifts)
+- Implementation: thin shim that pipes the same system+user prompt to `claude -p` or
+  `codex exec`; reuses `_strip_reasoning()` and the structured 3-section output contract
+- Don't disturb the local default flow — additive, opt-in per session
+- Consider: cost guard (token cap before invocation), Bitwarden Secrets Manager for API keys
+- Trigger options: CLI flag, env var, or re-run via `scripts/resummarize.py --backend claude`
+
 ## Transcript footer
 - [x] Add session duration to summary.md footer (e.g. `· session: 42 min`)
 

@@ -41,6 +41,27 @@ def _sync_to_obsidian(
         log.warning("Failed to sync summary to Obsidian", exc_info=True)
 
 
+def _render_html_report(
+    session_dir: Path,
+    summary_text: str,
+    events: list[dict],
+    *,
+    stats: dict,
+) -> None:
+    """Render summary.html alongside summary.md. Failures are non-fatal."""
+    try:
+        from scarecrow.html_report import render_session_report
+
+        render_session_report(
+            session_dir,
+            summary_md_text=summary_text,
+            events=events,
+            stats=stats,
+        )
+    except Exception:
+        log.warning("Failed to render HTML report", exc_info=True)
+
+
 # ---------------------------------------------------------------------------
 # GGUF model discovery
 # ---------------------------------------------------------------------------
@@ -870,6 +891,20 @@ def summarize_session(
         # Only sync to Obsidian for production summaries
         if output_name == "summary.md":
             _sync_to_obsidian(summary_path, session_dir.name, obsidian_dir)
+            _render_html_report(
+                session_dir,
+                summary_text,
+                events,
+                stats={
+                    "model": model_name,
+                    "backend_info": be.footer_info,
+                    "transcript_words": transcript_words,
+                    "summary_words": summary_words,
+                    "total_tokens": total_tokens,
+                    "summarize_seconds": summarize_seconds,
+                    "n_segments": 1,
+                },
+            )
 
         return summary_path
 
@@ -1087,6 +1122,20 @@ def summarize_session_segments(
             f"{synthesis_seconds:.1f}s ({be.name})"
         )
         _sync_to_obsidian(summary_path, session_dir.name, obsidian_dir)
+        _render_html_report(
+            session_dir,
+            overall_text,
+            events,
+            stats={
+                "model": be.name,
+                "backend_info": be.footer_info,
+                "transcript_words": total_transcript_words,
+                "summary_words": overall_words,
+                "total_tokens": overall_tokens,
+                "summarize_seconds": synthesis_seconds,
+                "n_segments": n_segments,
+            },
+        )
         return summary_path
 
     except Exception:

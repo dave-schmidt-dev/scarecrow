@@ -2,6 +2,16 @@
 
 Bug entries are inline under their date heading. A squashed bug must reference a regression test.
 
+## 2026-06-08
+
+- **HTML session report v1 — `summary.html` rendered alongside `summary.md`.** New `scarecrow/html_report.py` module derives a self-contained dark-themed HTML report from the existing structured summary plus the raw transcript events. No additional LLM calls — pure rendering over already-computed data, wired into both `summarize_session` and `summarize_session_segments` post-write paths in `scarecrow/summarizer.py`. Failures isolated to a non-fatal warning so they can never break `summary.md` generation.
+- **Layout (hybrid theme):** sticky translucent header (subject, participant chips, session window) with `backdrop-filter` blur; numbered Key Points with circular badges; minute-by-minute timeline rail with pink dot per minute, amber for TASK milestones, sky-blue for CONTEXT; click-to-filter participant chips (single-select, JS-driven); Tasks & TODOs sticky sidebar (sticky bounded by a `.tasks-frame` wrapper so it releases cleanly at the end of the minutes row instead of clashing with the Data band); Data band full-width above the footer; mobile-friendly fallback grid via `@media (max-width: 880px)`.
+- **Minute-by-minute model:** events bucketed by `elapsed // 60`. Preview text on the collapsed `<summary>` prefers the first transcript line; falls back to a short label for the first non-transcript item (`Recording paused`, `[NOTE] …`, etc.) so pause-only / state-only minutes don't look empty. `[TASK]` notes are pulled OUT of their minute and rendered as standalone amber callouts between the minute rows, with `→ #N` badges linking to the sidebar entry.
+- **Closing Outcomes block.** LLM-derived action items not anchored to a `[TASK]` note get a closing "Outcomes from this call" section at the end of the timeline (dimmer amber, italicized timestamp dash, plain-language hint pointing users at mid-call `[TASK]` tagging for next time). Every sidebar entry now has a working `↗` round-trip: anchored items jump to their inline callout, unanchored items jump to the outcomes block. Same id namespace (`task-src-aN`) for both, so the sidebar's link logic is uniform.
+- **Interactivity:** inline `<script>` block implements the participant filter, the Expand-all / Collapse-all toggle for minute sections, and the `.flash` highlight when scrolling to a cross-link target. No external assets, no MCP, no dependencies — `summary.html` opens portably anywhere.
+- **Tests:** `tests/test_html_report.py` (17 cases) — section-parsing, minute bucketing, task correspondence (greedy first-match normalization), outcomes block contract, fallback preview, expand-all toggle markup, cross-link IDs, HTML escaping. Synthetic fake-name fixture (Alice/Bob/Carol, "Acme support call"). Real-session validation performed against a ~52-minute recording (604 transcript lines, 53 minute buckets) before promoting CSS.
+- **Files:** `scarecrow/html_report.py` (new), `scarecrow/summarizer.py` (wiring), `tests/test_html_report.py` (new), `TODO.md`, `README.md`.
+
 ## 2026-05-24
 
 ### [BUG-weekly-report-exit-code-0] Weekly report logged "failed sending email with exit code 0" and exited 0
