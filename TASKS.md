@@ -59,14 +59,19 @@ Status key: `pending | in progress | done | blocked`
   - Cost guard and BWS key injection are in place
 
 ### Task 5: Meeting PDF artifact on session end
-- **Status:** pending
+- **Status:** in progress (2026-06-09)
+- Implementation complete 2026-06-09. First cut (full-transcript print, 53 pages/hour call) reshaped same day per Dave's manual test into a 2-4 page digest PDF (summary, key points, tasks, outcomes, flagged moments — no minute-by-minute transcript). Awaiting final manual verification.
 - **Description:** On session end, auto-generate a PDF of the meeting report alongside summary.md, by rendering the existing `summary.html` print-friendly. Render path: headless Chrome `--headless --print-to-pdf` (no weasyprint/wkhtmltopdf on the box; pandoc has no PDF engine installed) — keep the renderer swappable. Drive layout from the existing summary structure (exec summary / key points / [TASK] / [NOTE]).
 - **Template reference (provenance settled 2026-06-09):** the design lineage is the numbered theme iteration from the 2026-06-08 html_report session — 5 candidates (carbon / terminal / notebook / briefing / timeline) narrowed to `6-hybrid` (dark `#0f1419` base, navy/pink/amber accents, two-column layout, floating Tasks sidebar, model-info footer). `6-hybrid` became `html_report.py`'s shipped theme, so a print-friendly render of the existing summary.html already inherits the intended design. The settled hybrid rescued from `/tmp/scarecrow-themes/` and archived at `assets/theme-hybrid-reference.html` (rejected candidates discarded per Dave, 2026-06-09). The original TODO.md sentence about an "AJ client call prototype" with fact-check/verify callouts referred to a CipherBlade case-work doc Dave identifies as unrelated to this feature; those callout buckets are NOT in scope (they'd be new summarizer outputs — separate task if ever wanted).
+- **Design settled (2026-06-09, per Dave):** always generate on session end (full quit); keep the dark hybrid theme; write to session dir only (no Obsidian mirror). Renderer: `/Applications/Google Chrome.app` headless (verified installed), path configurable, graceful skip-with-warning if missing.
+- **Print-variant work (the bulk):** `html_report.py` has no `@media print` styles, minute sections are collapsed-by-default `<details>` (would print collapsed), and the sticky header/Tasks sidebar need linearizing. Add a `print_mode` to the renderer: all sections expanded, sidebar inlined as a section, interactive chrome dropped, `break-inside: avoid` on callouts.
+- **Sequencing requirement + bug fix in scope:** task review (`rewrite_summary_action_items`, task_review.py:92) rewrites summary.md's Action Items AFTER summary.html is rendered, without re-rendering HTML or re-syncing Obsidian — pre-existing staleness bug found 2026-06-09. PDF must render LAST in phase-2 shutdown: summarize → HTML → summary review → task review → re-render HTML if tasks changed (fixes the staleness + Obsidian re-sync) → PDF from final HTML.
 - **Blocked by:** none
-- **Tests:** headless Chrome render produces a valid PDF; layout smoke-tested against a real session
+- **Tests:** print-variant HTML assertions follow existing test_html_report.py patterns (details expanded, sidebar inlined, CSS class presence); HTML re-render-after-task-review regression test; Chrome-invoking PDF test must skip gracefully when Chrome is absent (CI runners), mirroring the test_integration.py opt-in pattern
 - **Done when:**
-  - PDF artifact is generated alongside summary.md on session end
-  - Open Qs resolved: default on or opt-in flag? where to write (session dir vs Obsidian)? template theming
+  - summary.pdf generated in the session dir on every full quit, after task review, from the final reviewed content
+  - Editing tasks during review updates summary.md, summary.html, the Obsidian copy, and the PDF consistently
+  - Suite green with Chrome-dependent test skipping cleanly where Chrome is missing
 
 ### Task 6: Live captions (speculative)
 - **Status:** pending

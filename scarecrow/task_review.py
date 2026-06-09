@@ -259,10 +259,17 @@ def prompt_for_task_review(
     *,
     input_fn: Callable[[str], str] | None = None,
     print_fn: Callable[..., None] = print,
-) -> list[str] | None:
-    """Prompt the user to review tasks and rewrite summary.md if confirmed."""
+) -> tuple[list[str] | None, bool]:
+    """Prompt the user to review tasks and rewrite summary.md if confirmed.
+
+    Returns:
+        A tuple ``(tasks, rewritten)`` where *tasks* is the accepted task list
+        (or ``None`` if the review was skipped / canceled), and *rewritten* is
+        ``True`` if ``rewrite_summary_action_items`` was called (i.e. the
+        Action Items section of summary.md was updated).
+    """
     if not sys.stdin.isatty():
-        return None
+        return None, False
 
     # When input_fn is provided (tests), use it for everything.
     # Otherwise use single-keypress for choices, regular input for feedback.
@@ -289,7 +296,7 @@ def prompt_for_task_review(
         except KeyboardInterrupt:
             print_fn()
             print_fn("  Task review canceled.")
-            return None
+            return None, False
         if choice in {"a", "accept"}:
             save_task_review(session_dir, working)
             rewrite_summary_action_items(
@@ -297,7 +304,7 @@ def prompt_for_task_review(
             )
             print_fn(f"  Saved {len(working)} reviewed task(s).")
             print_fn()
-            return [item["text"] for item in working]
+            return [item["text"] for item in working], True
         if choice in {"e", "edit"}:
             feedback_lines = _collect_feedback_lines(
                 input_fn=line_fn,
@@ -310,7 +317,7 @@ def prompt_for_task_review(
                 ),
             )
             if feedback_lines is None:
-                return None
+                return None, False
             if not feedback_lines:
                 print_fn("  Empty feedback ignored.")
                 continue

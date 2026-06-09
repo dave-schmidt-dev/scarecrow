@@ -116,7 +116,7 @@ def test_prompt_for_task_review_persists_selection_and_additions(
             },
         ],
     ):
-        selected = prompt_for_task_review(
+        selected, rewritten = prompt_for_task_review(
             tmp_path,
             summary,
             input_fn=lambda _: next(responses),
@@ -128,6 +128,7 @@ def test_prompt_for_task_review_persists_selection_and_additions(
         "Send recap",
         'verify "combo check" contact info with veterans@marymount.edu',
     ]
+    assert rewritten is True
     assert load_reviewed_tasks(tmp_path) == [
         "Follow up with admissions after benefits review",
         "Send recap",

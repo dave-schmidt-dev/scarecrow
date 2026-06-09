@@ -123,6 +123,11 @@ class Config:
         )
     )
 
+    # PDF report generation on session end (Task 5)
+    PDF_REPORT_ENABLED: bool = True
+    # Path to Chrome/Chromium binary for PDF rendering.  None = auto-discover.
+    PDF_CHROME_PATH: str | None = None
+
 
 # Module-level instance — all existing ``config.FOO`` references resolve here.
 config = Config()
@@ -165,3 +170,5 @@ OBSIDIAN_VAULT_DIR = config.OBSIDIAN_VAULT_DIR
 DIARIZATION_MODEL = config.DIARIZATION_MODEL
 DIARIZATION_DEVICE = config.DIARIZATION_DEVICE
 TWO_COLUMN_BUCKET_SECONDS = config.TWO_COLUMN_BUCKET_SECONDS
+PDF_REPORT_ENABLED = config.PDF_REPORT_ENABLED
+PDF_CHROME_PATH = config.PDF_CHROME_PATH

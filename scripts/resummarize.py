@@ -156,6 +156,14 @@ def main() -> int:
 
     if result:
         print(f"Summary written to {result}")
+        # Re-render summary.html and generate summary.pdf from the final summary.md.
+        from scarecrow.summarizer import render_html_and_pdf_from_disk
+
+        render_html_and_pdf_from_disk(
+            session_dir,
+            obsidian_dir=OBSIDIAN_VAULT_DIR,
+            progress_callback=_print_progress,
+        )
         return 0
     else:
         print("Summarization failed. Check summary.md for details.", file=sys.stderr)

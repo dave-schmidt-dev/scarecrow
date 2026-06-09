@@ -2485,6 +2485,7 @@ class ScarecrowApp(App[None]):
                     log.info("Summary: %s", result)
                     self._summary_path = result
                     try:
+                        from scarecrow.summarizer import render_html_and_pdf_from_disk
                         from scarecrow.summary_review import prompt_for_summary_review
                         from scarecrow.task_review import prompt_for_task_review
 
@@ -2507,7 +2508,22 @@ class ScarecrowApp(App[None]):
                             result,
                             regenerate_fn=_regenerate_summary,
                         )
-                        prompt_for_task_review(session_dir, result)
+                        _tasks, _tasks_rewritten = prompt_for_task_review(
+                            session_dir, result
+                        )
+                        # Always generate the PDF last — after task review so the
+                        # final Action Items are reflected.  If tasks were rewritten,
+                        # also re-render summary.html and re-sync Obsidian so they
+                        # all reflect the reviewed content (staleness fix).
+                        render_html_and_pdf_from_disk(
+                            session_dir,
+                            obsidian_dir=(
+                                self._cfg.OBSIDIAN_VAULT_DIR
+                                if _tasks_rewritten
+                                else None
+                            ),
+                            progress_callback=_print_progress,
+                        )
                     except Exception:
                         log.exception(
                             "Post-summary review failed; keeping generated summary"

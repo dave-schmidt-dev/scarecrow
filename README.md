@@ -132,7 +132,7 @@ On quit, Scarecrow prints session metrics (duration, word count, file sizes) to 
 
 Shutdown runs in two phases for a responsive TUI:
 - **Phase 1** (in-TUI, fast): stop microphone, flush final audio batch, close session files
-- **Phase 2** (post-TUI, terminal output): compress WAV→FLAC, speaker diarization (if `/speakers` was used), generate summary
+- **Phase 2** (post-TUI, terminal output): compress WAV→FLAC, speaker diarization (if `/speakers` was used), generate summary, summary/task review, then render `summary.pdf` last from the final reviewed content — a digest PDF (summary, key points, tasks, outcomes, flagged moments — not the full transcript). Headless Chrome; skipped with a warning if no Chrome/Chromium is installed
 
 Ctrl+C uses the same cleanup path as Ctrl+Q.
 
@@ -148,6 +148,8 @@ When a session ends, Scarecrow generates `summary.md` in the session directory u
 For names, roles, and spellings that recur across every session, drop them into `prompts/permanent-context.md` (gitignored, opt-in — create it if missing). The file is free-form Markdown and is appended to the summarizer and task-review system prompts, so it carries across sessions without re-typing `/context` each time. Treated like `/context`: never surfaced as standalone content.
 
 A self-contained `summary.html` is also written alongside `summary.md` (rendered by `scarecrow/html_report.py`, no extra LLM calls). It presents the same data with a sticky header, click-to-filter participant chips, a timeline-rail minute-by-minute view (collapsible per-minute `<details>`, fallback preview for non-transcript events), standalone `[TASK]` callouts between minute rows, a "Outcomes from this call" closing block for unanchored action items, and a sticky Tasks sidebar with bidirectional cross-links. Open in any browser; nothing external is fetched. `summary.md` remains the source of truth for downstream tooling (task review, summary review, weekly reports, Obsidian sync).
+
+On full quit, a 2-4 page digest `summary.pdf` is also generated in the session directory (summary, key points, tasks, outcomes, flagged moments — not the full transcript; same dark theme), rendered via headless Chrome after task review so it reflects the final reviewed Action Items. Config: `PDF_REPORT_ENABLED` (default `True`) and `PDF_CHROME_PATH` (default `None` = auto-discover Chrome/Chromium/Canary in `/Applications`) in `scarecrow/config.py`. If no Chrome is found the PDF is skipped with a warning — never fatal. Reprocess also regenerates the PDF.
 
 Two summarizer backends are available:
 - **MLX** (default): mlx-vlm with Gemma 4 26B MoE (4-bit). Apple Silicon native inference.
@@ -245,6 +247,8 @@ recordings/
     transcript.jsonl     # JSON Lines transcript — one event per line
     diarization_sys.json # speaker diarization sidecar (if /speakers was used)
     summary.md           # LLM-generated session summary (auto-created on shutdown)
+    summary.html         # self-contained HTML report rendered from summary.md
+    summary.pdf          # digest PDF — summary/key points/tasks/outcomes/flagged moments (headless Chrome; skipped if no Chrome)
     summary.generated.md # raw LLM draft preserved if summary review is used
     summary_review.json  # summary review metadata (if reviewed/canceled)
     task_review.json     # reviewed task list metadata (if reviewed)
@@ -373,6 +377,7 @@ scarecrow/
   diarizer.py        # post-session speaker diarization via pyannote-audio; label_events()
   echo_filter.py     # bidirectional echo suppression for dual-channel audio (mic ↔ sys)
   html_report.py     # renders summary.html from summary.md + transcript events (no LLM calls)
+  pdf_report.py      # digest summary.pdf via headless Chrome (find_chrome discovery, graceful skip)
   recorder.py        # sounddevice InputStream audio capture + WAV writing
   runtime.py         # HF offline bootstrap and parakeet model manager
   session.py         # timestamped session directories and transcript JSONL files

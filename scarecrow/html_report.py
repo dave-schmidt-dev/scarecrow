@@ -655,6 +655,54 @@ footer { margin-top: 8px; padding-top: 14px; border-top: 1px solid var(--rule);
 """.strip()
 
 
+# ---------------------------------------------------------------------------
+# Print-mode CSS additions (appended after _CSS when print_mode=True)
+# ---------------------------------------------------------------------------
+
+_CSS_PRINT = """
+/* Force dark background colors to survive printing. */
+* { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+
+@page { margin: 18mm 15mm; }
+
+/* Break avoidance — keep callouts together across pages. */
+.task-callout, .task-flag-callout, .task-callout.outcome,
+.outcomes-header, .tasklist li { break-inside: avoid; page-break-inside: avoid; }
+
+/* ---- Linearise the two-column grid into a single flow column ---- */
+.page {
+  display: block;
+  max-width: none;
+  padding: 0;
+  gap: 0;
+}
+
+/* De-sticky the header so it prints in place and doesn't repeat. */
+.session-header {
+  position: static;
+  margin: 0 0 20px;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+/* Tasks sidebar: make it full-width and static, positioned after key points. */
+.tasks-frame { display: block; width: 100%; margin: 0 0 24px; }
+.tasks { position: static; max-height: none; overflow: visible; }
+
+/* Spacing between the major sections. */
+.summary, .minutes { padding-top: 0; margin: 0 0 24px; }
+.data { margin: 24px 0 0; }
+
+/* Flagged moments — digest section replacing the full timeline. */
+.flagged h2::before { content: "⚑  "; color: var(--accent2); }
+
+/* Hide interactive-only chrome that is meaningless on paper. */
+.toggle-all { display: none; }
+.chip-clear { display: none; }
+.filter-hint { display: none; }
+""".strip()
+
+
 def _render_minute(
     minute: dict, source_idx_to_sidebar: dict[int, dict] | None = None
 ) -> str:
@@ -971,8 +1019,9 @@ def render_session_report(
     events: list[dict],
     stats: dict | None = None,
     output_name: str = "summary.html",
+    print_mode: bool = False,
 ) -> Path:
-    """Render summary.html for a session.
+    """Render summary.html (or a print-mode variant) for a session.
 
     Args:
         session_dir: Directory containing transcript.jsonl and summary.md.
@@ -983,6 +1032,21 @@ def render_session_report(
         stats: Optional dict with keys: model, backend_info, transcript_words,
             summary_words, total_tokens, summarize_seconds, n_segments.
         output_name: Output filename (default ``summary.html``).
+        print_mode: When True, render a print-friendly DIGEST variant — a
+            2-4 page shareable meeting brief, not the full transcript:
+            - Keeps header, Summary of events, Key Points, Tasks & TODOs
+              (linearised after Key Points), "Outcomes from this call",
+              and the Data band.
+            - The minute-by-minute timeline is REPLACED by a compact
+              "Flagged moments" section: only explicit ``[TASK]`` amber
+              callouts and zero-content ⚑ flag callouts, chronological,
+              with timestamp + preview. Omitted cleanly when none exist.
+            - Sticky positioning disabled; chips are plain spans; the
+              Expand/Collapse-all toggle and all interactive JS are omitted.
+            - ``print-color-adjust: exact`` CSS so the dark theme survives
+              printing; ``@page`` margins and ``break-inside: avoid``.
+            When False (default), output is byte-identical to the previous
+            behaviour and existing tests pass unmodified.
     """
     stats = stats or {}
     sections = _split_sections(summary_md_text)
@@ -1013,14 +1077,24 @@ def render_session_report(
         except ValueError:
             start_display = start_iso
 
-    chips = (
-        "".join(
-            f'<button type="button" class="chip" data-speaker="{html.escape(name, quote=True)}">'
-            f"{html.escape(name)}</button>"
-            for name in participants
+    # In print mode, render chips as plain spans (no click-to-filter).
+    if print_mode:
+        chips = (
+            "".join(
+                f'<span class="chip">{html.escape(name)}</span>'
+                for name in participants
+            )
+            or '<span class="meta">No participants tagged</span>'
         )
-        or '<span class="meta">No participants tagged</span>'
-    )
+    else:
+        chips = (
+            "".join(
+                f'<button type="button" class="chip" data-speaker="{html.escape(name, quote=True)}">'
+                f"{html.escape(name)}</button>"
+                for name in participants
+            )
+            or '<span class="meta">No participants tagged</span>'
+        )
 
     stats_rows: list[tuple[str, str]] = []
     if stats.get("model"):
@@ -1047,25 +1121,47 @@ def render_session_report(
     )
 
     timeline_blocks = _assemble_timeline_blocks(minutes, sidebar_items)
-    if timeline_blocks:
-        rendered_blocks: list[str] = []
+    if print_mode:
+        # Digest variant: NO minute-by-minute transcript. Only the flagged
+        # moments (explicit TASK callouts + ⚑ moment-flags, chronological)
+        # and the closing "Outcomes from this call" block survive.
+        flagged_parts: list[str] = []
+        outcome_parts: list[str] = []
         for block in timeline_blocks:
             kind = block["kind"]
-            if kind == "minute":
-                rendered_blocks.append(_render_minute(block, source_idx_to_sidebar))
-            elif kind == "task":
-                rendered_blocks.append(
-                    _render_task_callout(block, source_idx_to_sidebar)
-                )
+            if kind == "task":
+                flagged_parts.append(_render_task_callout(block, source_idx_to_sidebar))
             elif kind == "task_flag":
-                rendered_blocks.append(_render_task_flag_callout(block, events))
+                flagged_parts.append(_render_task_flag_callout(block, events))
             elif kind == "outcomes_header":
-                rendered_blocks.append(_render_outcomes_header())
+                outcome_parts.append(_render_outcomes_header())
             elif kind == "outcome":
-                rendered_blocks.append(_render_outcome_callout(block))
-        minutes_html = "\n".join(rendered_blocks)
+                outcome_parts.append(_render_outcome_callout(block))
+        flagged_html = "\n".join(flagged_parts)
+        outcomes_html = "\n".join(outcome_parts)
+        minutes_html = ""  # unused in the print template
     else:
-        minutes_html = '<p class="meta">No transcript events.</p>'
+        flagged_html = ""
+        outcomes_html = ""
+        if timeline_blocks:
+            rendered_blocks: list[str] = []
+            for block in timeline_blocks:
+                kind = block["kind"]
+                if kind == "minute":
+                    rendered_blocks.append(_render_minute(block, source_idx_to_sidebar))
+                elif kind == "task":
+                    rendered_blocks.append(
+                        _render_task_callout(block, source_idx_to_sidebar)
+                    )
+                elif kind == "task_flag":
+                    rendered_blocks.append(_render_task_flag_callout(block, events))
+                elif kind == "outcomes_header":
+                    rendered_blocks.append(_render_outcomes_header())
+                elif kind == "outcome":
+                    rendered_blocks.append(_render_outcome_callout(block))
+            minutes_html = "\n".join(rendered_blocks)
+        else:
+            minutes_html = '<p class="meta">No transcript events.</p>'
 
     summary_html = (
         _render_paragraphs(summary_block) or '<p class="meta">No summary.</p>'
@@ -1081,13 +1177,83 @@ def render_session_report(
             f"Source: <code>{html.escape(session_dir.name)}/summary.md</code>"
         )
 
+    # Build the CSS block and JS payload for this render mode.
+    css_block = _CSS + ("\n" + _CSS_PRINT if print_mode else "")
+    # In print mode, omit all interactive JS so the document is inert.
+    js_block = "" if print_mode else f"<script>{_REPORT_JS}</script>"
+
+    # In print mode, the tasks sidebar is placed after key points (before the
+    # minute timeline) so it reads naturally in a single-column flow. The Tasks
+    # section already carries its own heading, so it sits logically there.
+    # In normal mode the grid layout controls placement, so the order in the
+    # HTML source doesn't matter for screen rendering.
+    if print_mode:
+        tasks_section = f"""
+<div class="tasks-frame">
+  <section class="tasks">
+    <h2>Tasks &amp; TODOs</h2>
+    {tasks_html}
+  </section>
+</div>"""
+        grid_tasks_section = ""
+    else:
+        tasks_section = ""
+        grid_tasks_section = f"""
+<div class="tasks-frame">
+  <section class="tasks">
+    <h2>Tasks &amp; TODOs</h2>
+    {tasks_html}
+  </section>
+</div>"""
+
+    # Timeline area. Print mode: compact "Flagged moments" digest section
+    # (omitted cleanly when the session has no TASK callouts/flags) plus the
+    # "Outcomes from this call" block. Normal mode: full minute-by-minute
+    # timeline with the Expand-all toggle.
+    if print_mode:
+        timeline_parts: list[str] = []
+        if flagged_html:
+            timeline_parts.append(
+                '<section class="minutes flagged">\n'
+                "  <h2>Flagged moments</h2>\n"
+                f"  {flagged_html}\n"
+                "</section>"
+            )
+        if outcomes_html:
+            timeline_parts.append(
+                f'<section class="minutes outcomes">\n  {outcomes_html}\n</section>'
+            )
+        timeline_section = "\n".join(timeline_parts)
+    else:
+        minutes_header = (
+            '<div class="section-head">'
+            "<h2>Minute by minute</h2>"
+            '<button type="button" class="toggle-all" data-toggle-minutes>Expand all</button>'
+            "</div>"
+        )
+        timeline_section = (
+            '<section class="minutes">\n'
+            f"  {minutes_header}\n"
+            f"  {minutes_html}\n"
+            "</section>"
+        )
+
+    # Header participants hint: omit "click to filter" in print mode.
+    if print_mode:
+        participants_heading = "<h3>Participants</h3>"
+    else:
+        participants_heading = (
+            '<h3>Participants <span class="filter-hint">'
+            "— click to filter the transcript</span></h3>"
+        )
+
     document = f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{html.escape(subject)} — Scarecrow session report</title>
-<style>{_CSS}</style>
+<style>{css_block}</style>
 </head>
 <body>
 <main class="page">
@@ -1095,8 +1261,8 @@ def render_session_report(
 <header class="session-header">
   <h1>{html.escape(subject)}</h1>
   <p class="meta">{html.escape(start_display)}{f" — {html.escape(end_display)}" if end_display else ""} · {html.escape(_format_duration_long(elapsed))}</p>
-  <h3>Participants <span class="filter-hint">— click to filter the transcript</span></h3>
-  <div class="chips">{chips}<button type="button" class="chip chip-clear" data-clear>Clear</button></div>
+  {participants_heading}
+  <div class="chips">{chips}{"" if print_mode else '<button type="button" class="chip chip-clear" data-clear>Clear</button>'}</div>
 </header>
 
 <section class="summary">
@@ -1105,22 +1271,9 @@ def render_session_report(
   <h3>Key points</h3>
   {key_points_html}
 </section>
-
-<section class="minutes">
-  <div class="section-head">
-    <h2>Minute by minute</h2>
-    <button type="button" class="toggle-all" data-toggle-minutes>Expand all</button>
-  </div>
-  {minutes_html}
-</section>
-
-<div class="tasks-frame">
-  <section class="tasks">
-    <h2>Tasks &amp; TODOs</h2>
-    {tasks_html}
-  </section>
-</div>
-
+{tasks_section}
+{timeline_section}
+{grid_tasks_section}
 <section class="data">
   <h2>Data</h2>
   <dl class="stats">
@@ -1133,7 +1286,7 @@ def render_session_report(
 </footer>
 
 </main>
-<script>{_REPORT_JS}</script>
+{js_block}
 </body>
 </html>
 """

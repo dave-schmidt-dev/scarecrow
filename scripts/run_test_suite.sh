@@ -58,6 +58,7 @@ TEST_FILES=(
   tests/test_coreaudio_helpers.py
   tests/test_html_report.py
   tests/test_speaker_review.py
+  tests/test_pdf_report.py
 )
 
 PER_TEST_TIMEOUT=120  # seconds per test file
