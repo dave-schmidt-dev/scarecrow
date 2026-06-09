@@ -2,23 +2,24 @@
 
 from __future__ import annotations
 
-from textual.widgets import RichLog
+from textual.containers import VerticalScroll
 
 from scarecrow.app import BATCH_INTERVAL_SECONDS, AppState, InfoBar, ScarecrowApp
 from tests.helpers import _app
 
 # ---------------------------------------------------------------------------
-# 1. RichLog widgets are created with wrap=True and min_width=0
+# 1. Grid scroll and overlay are present in two-column layout
 # ---------------------------------------------------------------------------
 
 
-async def test_captions_richlog_has_wrap_and_min_width() -> None:
-    """#captions RichLog must be created with wrap=True and min_width=0."""
+async def test_grid_scroll_and_overlay_present() -> None:
+    """The two-column layout must yield #grid-scroll and #overlay containers."""
     async with _app().run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        captions = app.query_one("#captions", RichLog)
-        assert captions.wrap is True
-        assert captions.min_width == 0
+        grid_scroll = app.query_one("#grid-scroll", VerticalScroll)
+        overlay = app.query_one("#overlay", VerticalScroll)
+        assert grid_scroll is not None
+        assert overlay is not None
 
 
 # ---------------------------------------------------------------------------

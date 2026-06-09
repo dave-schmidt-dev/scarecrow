@@ -1,7 +1,17 @@
 """Constants and default configuration."""
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
+
+
+def _parse_bucket_seconds(value: str) -> int:
+    try:
+        return int(value)
+    except ValueError as exc:
+        raise ValueError(
+            f"SCARECROW_TWO_COLUMN_BUCKET_SECONDS must be an integer, got {value!r}"
+        ) from exc
 
 
 @dataclass
@@ -92,6 +102,14 @@ class Config:
     DIARIZATION_MODEL: str = "pyannote/speaker-diarization-3.1"
     DIARIZATION_DEVICE: str = "mps"  # MPS default; CPU fallback on failure
 
+    # Bucket width (seconds) for the two-column layout. Startup-only.
+    # Values ≤ 0 are accepted here; the consumer (TwoColumnView) floor-clamps to 1.
+    TWO_COLUMN_BUCKET_SECONDS: int = field(
+        default_factory=lambda: _parse_bucket_seconds(
+            os.environ.get("SCARECROW_TWO_COLUMN_BUCKET_SECONDS", "5")
+        )
+    )
+
 
 # Module-level instance — all existing ``config.FOO`` references resolve here.
 config = Config()
@@ -131,3 +149,4 @@ SEGMENT_DURATION_SECONDS = config.SEGMENT_DURATION_SECONDS
 OBSIDIAN_VAULT_DIR = config.OBSIDIAN_VAULT_DIR
 DIARIZATION_MODEL = config.DIARIZATION_MODEL
 DIARIZATION_DEVICE = config.DIARIZATION_DEVICE
+TWO_COLUMN_BUCKET_SECONDS = config.TWO_COLUMN_BUCKET_SECONDS

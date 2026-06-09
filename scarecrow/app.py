@@ -19,15 +19,17 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 
+from rich.console import Group
 from rich.markup import escape
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.containers import VerticalScroll
 from textual.css.query import NoMatches
-from textual.events import Click
+from textual.events import Click, Resize
 from textual.reactive import reactive
 from textual.screen import ModalScreen
-from textual.widgets import Footer, Input, OptionList, RichLog, Static
+from textual.widgets import Footer, Input, OptionList, Static
 from textual.widgets.option_list import Option
 
 from scarecrow import config
@@ -36,6 +38,7 @@ from scarecrow.echo_filter import EchoFilter
 from scarecrow.recorder import AudioRecorder
 from scarecrow.session import Session
 from scarecrow.transcriber import TranscriberBindings
+from scarecrow.two_column_view import TwoColumnView
 
 if TYPE_CHECKING:
     from scarecrow.sys_audio import SystemAudioCapture
@@ -441,6 +444,7 @@ class ScarecrowApp(App[None]):
     BINDINGS: ClassVar[list[Binding]] = [
         Binding("ctrl+p", "pause", "Pause/Resume", show=True),
         Binding("ctrl+v", "vad_menu", "Audio menu", show=True),
+        Binding("escape", "clear_overlay", "Dismiss overlay", show=False),
         Binding("ctrl+q", "quit", "Quit", show=True),
         Binding("ctrl+shift+q", "quick_quit", "Quick Quit", show=True),
         Binding("ctrl+shift+d", "discard_quit", "Discard", show=True),
@@ -499,13 +503,6 @@ class ScarecrowApp(App[None]):
         self._session_disk_warn_shown: bool = False
         self._circuit_breaker_shown: bool = False
         self._last_divider_elapsed: int = -self._cfg.DIVIDER_INTERVAL
-        # Paragraph accumulator: join consecutive batch results on one block
-        self._current_paragraph: str = ""
-        self._paragraph_line_count: int = 0
-        # System audio paragraph accumulator (right-aligned, italic)
-        self._sys_current_paragraph: str = ""
-        self._sys_paragraph_line_count: int = 0
-        self._last_paragraph_source: str = ""
         self._sys_batch_window_start: int = 0
         # Per-source mute state
         self._mic_muted: bool = mic_muted
@@ -531,6 +528,9 @@ class ScarecrowApp(App[None]):
         self._discard_mode: bool = False
         self._completed_session: Session | None = None
         self._awaiting_discard_confirm: bool = False
+        # Two-column live-TUI state.
+        self._view = TwoColumnView(bucket_seconds=self._cfg.TWO_COLUMN_BUCKET_SECONDS)
+        self._overlay_lines: list[Text] = []
 
     def compose(self) -> ComposeResult:
         yield InfoBar(id="info-bar")
@@ -540,13 +540,8 @@ class ScarecrowApp(App[None]):
             f"Transcript  [dim]({model_label} · {interval_label})[/dim]",
             classes="pane-label",
         )
-        yield RichLog(
-            id="captions",
-            highlight=True,
-            markup=True,
-            wrap=True,
-            min_width=0,
-        )
+        yield VerticalScroll(Static(id="grid"), id="grid-scroll")
+        yield VerticalScroll(Static(id="overlay-content"), id="overlay")
         startup_hint = "Starting\u2026"
         yield Static(
             startup_hint,
@@ -573,8 +568,11 @@ class ScarecrowApp(App[None]):
             pause=True,
         )
         self._sync_info_bar()
-        with contextlib.suppress(NoMatches):
-            self.query_one("#captions", RichLog).write(self._BANNER)
+        # Auto-scroll handling lives in _refresh_grid via a manual
+        # ``is_vertical_scroll_end`` check (plan §7 fallback path);
+        # Textual's ``Widget.anchor()`` does not reliably re-engage after
+        # the user scrolls back to bottom following a Static.update() swap.
+        self._write_overlay(self._BANNER)
         self.query_one("#note-input", Input).focus()
         if not self._preflight_check():
             return
@@ -621,6 +619,87 @@ class ScarecrowApp(App[None]):
         return True
 
     _DEVICE_LOSS_THRESHOLD: ClassVar[float] = 3.0  # seconds without callback
+    OVERLAY_MAX_LINES: ClassVar[int] = (
+        30  # internal cap; CSS max-height bounds visible rows
+    )
+
+    _SCROLL_FOLLOW_TOLERANCE: ClassVar[float] = 3.0
+
+    def _refresh_grid(self) -> None:
+        """Re-render the two_column grid Static from the current TwoColumnView state.
+
+        Caps bucket_count via prune_oldest before render to bound memory at long
+        sessions.  Implements manual stick-to-bottom auto-scroll: if the user is
+        already at (or within ``_SCROLL_FOLLOW_TOLERANCE`` lines of) the bottom of
+        the grid scroll, follow new content; if they scrolled up further, leave
+        their position alone.  Tolerance covers transient perturbations (clicking
+        the audio menu, focus shifts, layout reflow during a sys-side batch arrival)
+        that otherwise unstick auto-follow.  This is the plan §7 fallback for
+        Textual's unreliable ``anchor()`` re-engagement after ``Static.update()``.
+        """
+        cap = RICHLOG_MAX_LINES // 4
+        if self._view.bucket_count > cap:
+            self._view.prune_oldest(cap)
+        was_at_bottom = True
+        try:
+            scroll = self.query_one("#grid-scroll", VerticalScroll)
+            distance_from_bottom = scroll.max_scroll_y - scroll.scroll_y
+            was_at_bottom = distance_from_bottom <= self._SCROLL_FOLLOW_TOLERANCE
+        except NoMatches:
+            scroll = None
+        with contextlib.suppress(NoMatches):
+            self.query_one("#grid", Static).update(self._view.render())
+        if was_at_bottom and scroll is not None:
+            scroll.scroll_end(animate=False)
+
+    def _emit_banner(
+        self,
+        text: str,
+        *,
+        elapsed: int | None = None,
+    ) -> None:
+        """Display a banner event (pause, mute, segment rotation, etc.).
+
+        ``text`` (plain string) is added to the grid via ``TwoColumnView.add_banner``
+        and shown as centered dim text between rows.
+
+        Callers are still responsible for any JSONL ``append_event`` mirroring
+        the banner — this helper only changes the visible display.
+        """
+        if elapsed is None:
+            elapsed = self._elapsed
+        self._view.add_banner(text, elapsed=elapsed)
+        self._refresh_grid()
+
+    def _write_overlay(self, content: str | Text, *, style: str | None = None) -> None:
+        """Append a line to the overlay panel (help, warnings, errors, banner art).
+
+        Appends to self._overlay_lines and re-renders the #overlay-content Static.
+
+        Strings are interpreted as Rich markup via Text.from_markup so existing
+        callers passing ``[dim]...[/dim]`` etc. keep working.
+        """
+        if isinstance(content, str):
+            rendered: Text = Text.from_markup(content)
+        else:
+            rendered = content
+        if style:
+            rendered.stylize(style)
+        self._overlay_lines.append(rendered)
+        if len(self._overlay_lines) > self.OVERLAY_MAX_LINES:
+            self._overlay_lines = self._overlay_lines[-self.OVERLAY_MAX_LINES :]
+        with contextlib.suppress(NoMatches):
+            self.query_one("#overlay-content", Static).update(
+                Group(*self._overlay_lines)
+            )
+        with contextlib.suppress(NoMatches):
+            self.query_one("#overlay", VerticalScroll).scroll_end(animate=False)
+
+    def _clear_overlay(self) -> None:
+        """Drop the overlay's accumulated content. Used by _start_recording."""
+        self._overlay_lines.clear()
+        with contextlib.suppress(NoMatches):
+            self.query_one("#overlay-content", Static).update("")
 
     def _tick(self) -> None:
         if self._recording_start_time is not None:
@@ -778,12 +857,9 @@ class ScarecrowApp(App[None]):
             self._last_divider_elapsed = self._elapsed - self._cfg.DIVIDER_INTERVAL
 
             # 7. Write segment marker to UI
-            with contextlib.suppress(NoMatches):
-                rl = self.query_one("#captions", RichLog)
-                rl.write(
-                    f"\n[bold]── segment {self._current_segment} "
-                    f"({self._elapsed // 60}m) ──[/bold]\n"
-                )
+            _seg = self._current_segment
+            _min = self._elapsed // 60
+            self._emit_banner(f"segment {_seg} ({_min}m)")
 
             log.info(
                 "Segment rotation complete → segment %d",
@@ -830,16 +906,13 @@ class ScarecrowApp(App[None]):
         self._sync_info_bar()
 
     def _warn_transcript(self, message: str) -> None:
-        """Write a WARNING line to both the RichLog and session transcript."""
+        """Write a WARNING line to both the transcript display and session JSONL."""
         timestamp = datetime.now().strftime("%H:%M:%S")
         styled_line = (
             f"[bold yellow][WARNING][/bold yellow]"
             f" [dim]{timestamp}[/dim] \u2014 {message}"
         )
-        self._current_paragraph = ""
-        self._paragraph_line_count = 0
-        with contextlib.suppress(NoMatches):
-            self.query_one("#captions", RichLog).write(styled_line)
+        self._write_overlay(styled_line)
         if self._session is not None:
             self._session.append_event(
                 {
@@ -1007,6 +1080,7 @@ class ScarecrowApp(App[None]):
             "  Ctrl+Shift+Q        Quick Quit (skip summary)\n"
             "  Ctrl+Q              Quit\n"
             "  Ctrl+Shift+D        Discard session & quit\n"
+            "  Esc                 Dismiss overlay (help / errors / warnings)\n"
             "  Enter               Submit note\n"
             "\n"
             "[bold]Launch flags:[/bold]\n"
@@ -1014,20 +1088,15 @@ class ScarecrowApp(App[None]):
             "  --mic-only          Start with sys audio muted\n"
             "  --sys-only          Start with mic muted"
         )
-        with contextlib.suppress(NoMatches):
-            self.query_one("#captions", RichLog).write(help_text)
+        self._write_overlay(help_text)
 
     def _show_error(self, message: str) -> None:
         self._set_status(message, error=True)
         if not self.is_mounted:
             log.error("UI error before mount: %s", message)
             return
-        try:
-            self.query_one("#captions", RichLog).write(
-                f"[bold red]Error:[/bold red] {message}"
-            )
-        except NoMatches:
-            log.error("Error pane unavailable: %s", message)
+        log.error("%s", message)
+        self._write_overlay(f"[bold red]Error:[/bold red] {escape(message)}")
 
     def _post_to_ui(self, callback, *args) -> None:
         try:
@@ -1160,23 +1229,6 @@ class ScarecrowApp(App[None]):
         self._batch_futures.add(future)
         return True
 
-    def _prune_richlog(self) -> None:
-        """Remove oldest lines from RichLog if it exceeds RICHLOG_MAX_LINES."""
-        try:
-            captions = self.query_one("#captions", RichLog)
-        except NoMatches:
-            return
-        overflow = len(captions.lines) - RICHLOG_MAX_LINES
-        if overflow > 0:
-            del captions.lines[:overflow]
-            captions._line_cache.clear()
-            # Paragraph tracking is invalidated by pruning
-            self._current_paragraph = ""
-            self._paragraph_line_count = 0
-            self._sys_current_paragraph = ""
-            self._sys_paragraph_line_count = 0
-            self._last_paragraph_source = ""
-
     def _transcript_divider(self, elapsed: int, path) -> str:
         h = elapsed // 3600
         m = (elapsed % 3600) // 60
@@ -1201,55 +1253,8 @@ class ScarecrowApp(App[None]):
             self._last_divider_elapsed = elapsed
 
         if include_ui:
-            try:
-                captions = self.query_one("#captions", RichLog)
-            except NoMatches:
-                captions = None
-            if captions is not None:
-                if divider is not None:
-                    # Freeze both paragraphs, write divider, start fresh
-                    self._current_paragraph = ""
-                    self._paragraph_line_count = 0
-                    self._sys_current_paragraph = ""
-                    self._sys_paragraph_line_count = 0
-                    self._last_paragraph_source = ""
-                    captions.write(f"[dim]{divider}[/dim]")
-
-                # When switching sources, freeze the other paragraph —
-                # reset both line count AND accumulated text so the old
-                # paragraph stays in place and the new source starts fresh.
-                if source != self._last_paragraph_source:
-                    if self._last_paragraph_source == "mic":
-                        self._current_paragraph = ""
-                        self._paragraph_line_count = 0
-                    elif self._last_paragraph_source == "sys":
-                        self._sys_current_paragraph = ""
-                        self._sys_paragraph_line_count = 0
-
-                if source == "sys":
-                    # Dim-styled sys audio with subtle prefix.
-                    # No paragraph accumulation — each drain is independent
-                    # speech, unlike mic where consecutive batches continue
-                    # the same utterance.
-                    text_obj = Text()
-                    text_obj.append("◁ ", style="dim cyan")
-                    text_obj.append(escape(text), style="dim")
-                    captions.write(text_obj)
-                else:
-                    # Left-aligned for mic (default)
-                    if self._current_paragraph:
-                        self._current_paragraph += " " + escape(text)
-                    else:
-                        self._current_paragraph = escape(text)
-
-                    if self._paragraph_line_count > 0:
-                        del captions.lines[-self._paragraph_line_count :]
-                        captions._line_cache.clear()
-                    before = len(captions.lines)
-                    captions.write(self._current_paragraph)
-                    self._paragraph_line_count = len(captions.lines) - before
-
-                self._last_paragraph_source = source
+            self._view.add_transcript(text, source=source, elapsed=elapsed)
+            self._refresh_grid()
 
         if self._session is not None:
             if divider is not None:
@@ -1274,7 +1279,6 @@ class ScarecrowApp(App[None]):
         if include_ui:
             self._set_status("")
             self._sync_info_bar()
-            self._prune_richlog()
 
     def _flush_final_batch(self, *, include_ui: bool = True) -> None:
         """Drain and transcribe remaining audio via the executor.
@@ -1451,21 +1455,7 @@ class ScarecrowApp(App[None]):
         self._record_transcript(text, batch_elapsed)
 
     def _write_pause_marker(self) -> None:
-        h = self._elapsed // 3600
-        m = (self._elapsed % 3600) // 60
-        s = self._elapsed % 60
-        ts = f"{h:02d}:{m:02d}:{s:02d}"
-        marker = f"── {ts} · Recording paused ──"
-        self._current_paragraph = ""
-        self._paragraph_line_count = 0
-        self._sys_current_paragraph = ""
-        self._sys_paragraph_line_count = 0
-        self._last_paragraph_source = ""
-        try:
-            captions = self.query_one("#captions", RichLog)
-            captions.write(f"[dim]{marker}[/dim]")
-        except NoMatches:
-            pass
+        self._emit_banner("Recording paused")
         if self._session is not None:
             self._session.append_event(
                 {
@@ -1476,16 +1466,7 @@ class ScarecrowApp(App[None]):
             )
 
     def _write_resume_marker(self) -> None:
-        h = self._elapsed // 3600
-        m = (self._elapsed % 3600) // 60
-        s = self._elapsed % 60
-        ts = f"{h:02d}:{m:02d}:{s:02d}"
-        marker = f"── {ts} · Recording resumed ──"
-        try:
-            captions = self.query_one("#captions", RichLog)
-            captions.write(f"[dim]{marker}[/dim]")
-        except NoMatches:
-            pass
+        self._emit_banner("Recording resumed")
         if self._session is not None:
             self._session.append_event(
                 {
@@ -1501,6 +1482,13 @@ class ScarecrowApp(App[None]):
         if self._transcriber is None or not self._transcriber.is_ready:
             self._show_error("Transcriber not ready.")
             return
+
+        # Reset view state for a fresh session.
+        # Pass wall-clock epoch so the grid's Time column can render
+        # ``HH:MM`` alongside elapsed time — matches the wall-clock
+        # timestamps shown on note confirmations in the overlay.
+        self._view.reset(session_start_epoch=time.time())
+        self._clear_overlay()
 
         self._bind_callbacks()
         self._ignore_batch_results = False
@@ -1579,11 +1567,8 @@ class ScarecrowApp(App[None]):
             self._write_mute_event("sys", True)
 
         # Show session header in transcript pane
-        with contextlib.suppress(NoMatches):
-            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            self.query_one("#captions", RichLog).write(
-                f"[dim]Session Start: {ts}[/dim]"
-            )
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self._write_overlay(f"[dim]Session Start: {ts}[/dim]")
 
         if self._session is not None:
             self._session.append_event(
@@ -1692,27 +1677,15 @@ class ScarecrowApp(App[None]):
         )
 
     def _write_mute_status(self, source: str, muted: bool) -> None:
-        """Write a mute/unmute status line to the RichLog."""
+        """Write a mute/unmute status line to the transcript display."""
         action = "MUTED" if muted else "UNMUTED"
         label = "Mic" if source == "mic" else "Sys audio"
-        timestamp = datetime.now().strftime("%H:%M:%S")
-        styled = f"[dim]{timestamp}[/dim]  [bold yellow]{label} {action}[/bold yellow]"
-        self._current_paragraph = ""
-        self._paragraph_line_count = 0
-        with contextlib.suppress(NoMatches):
-            self.query_one("#captions", RichLog).write(styled)
+        self._emit_banner(f"{label} {action}")
 
     def _write_sensitivity_event(self, source: str, preset: str) -> None:
         """Record a sensitivity change in the transcript and session JSONL."""
         label = "Mic" if source == "mic" else "Sys audio"
-        timestamp = datetime.now().strftime("%H:%M:%S")
-        styled = (
-            f"[dim]{timestamp}[/dim]  [bold cyan]{label} gain → {preset}[/bold cyan]"
-        )
-        self._current_paragraph = ""
-        self._paragraph_line_count = 0
-        with contextlib.suppress(NoMatches):
-            self.query_one("#captions", RichLog).write(styled)
+        self._emit_banner(f"{label} gain → {preset}")
         if self._session is not None:
             self._session.append_event(
                 {
@@ -2078,13 +2051,10 @@ class ScarecrowApp(App[None]):
                 }
             )
 
-            # 11. Captions-pane segment marker
-            with contextlib.suppress(NoMatches):
-                rl = self.query_one("#captions", RichLog)
-                rl.write(
-                    f"\n[bold]── segment {self._current_segment} "
-                    f"(Sys: {display_name}) ──[/bold]\n"
-                )
+            # 11. Segment marker
+            _seg = self._current_segment
+            _dn = display_name
+            self._emit_banner(f"segment {_seg} (Sys: {_dn})")
 
             # 12. Status message
             if source == "watcher":
@@ -2191,6 +2161,10 @@ class ScarecrowApp(App[None]):
             )
             self._sys_focus_miss_count = 0
             self.action_sys_focus(None, source="watcher")
+
+    def action_clear_overlay(self) -> None:
+        """Esc keybinding — dismiss the overlay panel (help, errors, etc.)."""
+        self._clear_overlay()
 
     def action_quit(self) -> None:
         log.info("action_quit triggered (ctrl+q)")
@@ -2651,7 +2625,7 @@ class ScarecrowApp(App[None]):
     )
 
     def _submit_note(self) -> None:
-        """Read the note input, write to RichLog and transcript, then clear input."""
+        """Read the note input, write to overlay and transcript, then clear input."""
         try:
             input_widget = self.query_one("#note-input", Input)
         except NoMatches:
@@ -2676,32 +2650,27 @@ class ScarecrowApp(App[None]):
             input_widget.value = ""
             return
 
-        self._current_paragraph = ""
-        self._paragraph_line_count = 0
-
         timestamp = datetime.now().strftime("%H:%M:%S")
-        file_line = f"[{tag}] {timestamp} -- {raw}"
         escaped_raw = escape(raw)
         styled_line = (
             f"[bold cyan][{tag}][/bold cyan]"
             f" [dim]{timestamp}[/dim] \u2014 {escaped_raw}"
         )
 
-        try:
-            captions = self.query_one("#captions", RichLog)
-            captions.write(styled_line)
-            # Show parsed confirmation for /speakers command
-            if tag == "SPEAKERS":
-                from scarecrow.diarizer import (
-                    format_speakers_confirmation,
-                    parse_speakers_note,
-                )
+        # _write_overlay suppresses NoMatches internally; the original
+        # log.error("Note pane unavailable") is intentionally omitted here
+        # because the helper handles both single and two_column modes.
+        self._write_overlay(styled_line)
+        # Show parsed confirmation for /speakers command
+        if tag == "SPEAKERS":
+            from scarecrow.diarizer import (
+                format_speakers_confirmation,
+                parse_speakers_note,
+            )
 
-                info = parse_speakers_note(raw)
-                confirm = format_speakers_confirmation(info)
-                captions.write(f"  [dim italic]{confirm}[/dim italic]")
-        except NoMatches:
-            log.error("Note pane unavailable: %s", file_line)
+            info = parse_speakers_note(raw)
+            confirm = format_speakers_confirmation(info)
+            self._write_overlay(f"  [dim italic]{confirm}[/dim italic]")
 
         if self._session is not None:
             self._session.append_event(
@@ -2717,7 +2686,6 @@ class ScarecrowApp(App[None]):
         self._note_counts[tag] = self._note_counts.get(tag, 0) + 1
         self._word_count += len(raw.split())
         self._sync_info_bar()
-        self._prune_richlog()
         self._update_context_display()
         input_widget.value = ""
 
@@ -2796,6 +2764,21 @@ class ScarecrowApp(App[None]):
             return self._SPEAKERS_HINT_EMPTY
         joined = "   ".join(parts)
         return f"Speakers  [dim](preview)[/dim]  [green]{joined}[/green]"
+
+    def on_resize(self, event: Resize) -> None:
+        """Re-render grid + overlay on viewport change.
+
+        Rich's Static caches its render result and does not re-measure on
+        container resize.  Without this handler, the Rich Table's column ratios
+        would stay at their last-rendered width, leaving the layout misaligned
+        after a terminal resize.
+        """
+        del event
+        self._refresh_grid()
+        with contextlib.suppress(NoMatches):
+            self.query_one("#overlay-content", Static).update(
+                Group(*self._overlay_lines) if self._overlay_lines else ""
+            )
 
     def on_unmount(self) -> None:
         if self._batch_executor is not None:

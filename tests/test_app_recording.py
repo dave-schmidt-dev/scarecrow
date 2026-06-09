@@ -8,7 +8,6 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-from textual.widgets import RichLog
 
 from scarecrow.app import AppState, ScarecrowApp
 from scarecrow.session import Session  # noqa: F401 — used in divider tests via @patch
@@ -226,12 +225,12 @@ async def test_stop_recording_surfaces_session_finalize_failure(
 
 
 # ---------------------------------------------------------------------------
-# RichLog pruning — UI must never hold more than RICHLOG_MAX_LINES
+# Grid pruning — bucket count must not exceed the grid cap (RICHLOG_MAX_LINES // 4)
 # ---------------------------------------------------------------------------
 
 
-async def test_richlog_pruned_to_max_lines() -> None:
-    """RichLog must not exceed RICHLOG_MAX_LINES after transcript writes."""
+async def test_grid_pruned_to_max_buckets() -> None:
+    """Bucket count must not exceed RICHLOG_MAX_LINES // 4 after many writes."""
     from scarecrow.app import RICHLOG_MAX_LINES
 
     async with _app().run_test() as pilot:
@@ -239,14 +238,16 @@ async def test_richlog_pruned_to_max_lines() -> None:
         await pilot.pause()
 
         app._session = None
-        captions = app.query_one("#captions", RichLog)
+        cap = RICHLOG_MAX_LINES // 4
 
-        # Write more than RICHLOG_MAX_LINES entries
-        for i in range(RICHLOG_MAX_LINES + 100):
-            app._append_transcript(f"line {i}")
+        # Write enough entries to exceed the cap (one per elapsed second ensures
+        # each goes in a distinct bucket at 5s bucket width).
+        for i in range(cap + 50):
+            app._record_transcript(f"line {i}", batch_elapsed=i * 5, include_ui=True)
+        app._refresh_grid()
         await pilot.pause()
 
-        assert len(captions.lines) <= RICHLOG_MAX_LINES
+        assert app._view.bucket_count <= cap
 
 
 # ---------------------------------------------------------------------------
@@ -270,10 +271,10 @@ async def test_on_unmount_noop_when_executor_already_cleaned() -> None:
 
 @patch("scarecrow.app.AudioRecorder")
 @patch("scarecrow.app.Session")
-async def test_end_to_end_recording_session_text_appears_in_captions(
+async def test_end_to_end_recording_session_text_appears_in_view(
     mock_session_cls, mock_recorder_cls
 ) -> None:
-    """Full loop: start → batch → transcription → UI shows text."""
+    """Full loop: start → batch → transcription → view contains text."""
     mock_recorder = _mock_recorder()
     mock_recorder_cls.return_value = mock_recorder
 
@@ -293,9 +294,9 @@ async def test_end_to_end_recording_session_text_appears_in_captions(
         app._append_transcript("hello from the batch transcriber")
         await pilot.pause()
 
-        captions = app.query_one("#captions", RichLog)
-        caption_text = " ".join(str(line) for line in captions.lines)
-        assert "hello from the batch transcriber" in caption_text
+        # Text should be present in the TwoColumnView's buckets
+        all_mic_text = " ".join(" ".join(b.mic) for b in app._view._buckets.values())
+        assert "hello from the batch transcriber" in all_mic_text
 
 
 @patch("scarecrow.app.AudioRecorder")
@@ -561,7 +562,7 @@ async def test_preflight_check_shows_error_when_device_query_fails(
 
 
 async def test_check_recorder_warnings_surfaces_warning() -> None:
-    """_check_recorder_warnings must write recorder warnings to the transcript pane."""
+    """_check_recorder_warnings must write recorder warnings to the overlay."""
     app = ScarecrowApp()
     async with app.run_test() as pilot:
         await pilot.pause()
@@ -572,14 +573,12 @@ async def test_check_recorder_warnings_surfaces_warning() -> None:
         app._audio_recorder = mock_rec
         app._session = None
 
-        captions = app.query_one("#captions", RichLog)
-        initial_lines = len(captions.lines)
+        app._overlay_lines.clear()
 
         app._check_recorder_warnings()
         await pilot.pause()
 
-        assert len(captions.lines) > initial_lines
-        text = " ".join(str(line) for line in captions.lines[initial_lines:])
+        text = " ".join(str(line) for line in app._overlay_lines)
         assert "Audio input overflow" in text
         assert mock_rec._last_warning is None  # consumed
 
@@ -695,11 +694,16 @@ async def test_pause_flushes_remaining_audio_buffer(
 async def test_divider_throttle_skips_intermediate_batches(
     mock_session_cls, mock_recorder_cls
 ) -> None:
-    """Only batches >= DIVIDER_INTERVAL apart should emit a divider line."""
+    """Only batches >= DIVIDER_INTERVAL apart should emit a JSONL divider event."""
     mock_recorder_cls.return_value = _mock_recorder()
     mock_session = MagicMock()
     mock_session.transcript_path = Path("/tmp/test_throttle.txt")
     mock_session_cls.return_value = mock_session
+
+    divider_event_calls: list[dict] = []
+    mock_session.append_event.side_effect = lambda ev: (
+        divider_event_calls.append(ev) if ev.get("type") == "divider" else None
+    )
 
     app = ScarecrowApp(transcriber=_mock_transcriber())
     app._preflight_check = lambda: True  # type: ignore[method-assign]
@@ -708,20 +712,15 @@ async def test_divider_throttle_skips_intermediate_batches(
         await pilot.press("enter")
         await pilot.pause(delay=0.3)
 
-        captions = app.query_one("#captions", RichLog)
-        initial_lines = len(captions.lines)
-
         # Call _record_transcript at elapsed values 0..60 in steps of 10
         # DIVIDER_INTERVAL=60: dividers expected at elapsed=0 and elapsed=60
         for elapsed in [0, 10, 20, 30, 40, 50, 60]:
             app._record_transcript("word", batch_elapsed=elapsed)
         await pilot.pause()
 
-        new_lines = [str(line) for line in captions.lines[initial_lines:]]
-        divider_lines = [ln for ln in new_lines if "test_throttle.txt" in ln]
-        assert len(divider_lines) == 2, (
-            f"Expected 2 dividers (at elapsed=0 and elapsed=60), "
-            f"got {len(divider_lines)}: {divider_lines}"
+        assert len(divider_event_calls) == 2, (
+            f"Expected 2 divider events (at elapsed=0 and elapsed=60), "
+            f"got {len(divider_event_calls)}: {divider_event_calls}"
         )
 
 
@@ -730,13 +729,18 @@ async def test_divider_throttle_skips_intermediate_batches(
 async def test_divider_appears_after_pause_resume(
     mock_session_cls, mock_recorder_cls
 ) -> None:
-    """After resume, _last_divider_elapsed is reset so the next batch gets a divider."""
+    """After resume, _last_divider_elapsed resets so the next batch emits a divider."""
     from scarecrow import config
 
     mock_recorder_cls.return_value = _mock_recorder()
     mock_session = MagicMock()
     mock_session.transcript_path = Path("/tmp/test_resume.txt")
     mock_session_cls.return_value = mock_session
+
+    divider_event_calls: list[dict] = []
+    mock_session.append_event.side_effect = lambda ev: (
+        divider_event_calls.append(ev) if ev.get("type") == "divider" else None
+    )
 
     app = ScarecrowApp(transcriber=_mock_transcriber())
     app._preflight_check = lambda: True  # type: ignore[method-assign]
@@ -745,18 +749,14 @@ async def test_divider_appears_after_pause_resume(
         await pilot.press("enter")
         await pilot.pause(delay=0.3)
 
-        captions = app.query_one("#captions", RichLog)
-        initial_lines = len(captions.lines)
-
-        # First transcript at elapsed=0 — should get a divider
+        # First transcript at elapsed=0 — should get a divider event
         app._record_transcript("first", batch_elapsed=0)
         await pilot.pause()
 
-        lines_after_first = len(captions.lines)
-        first_new = [str(ln) for ln in captions.lines[initial_lines:]]
-        assert any("test_resume.txt" in ln for ln in first_new), (
-            "Expected a divider after first transcript"
+        assert len(divider_event_calls) >= 1, (
+            "Expected a divider event after first transcript"
         )
+        divider_count_after_first = len(divider_event_calls)
 
         # Simulate pause then resume (resets _last_divider_elapsed)
         app.state = AppState.PAUSED
@@ -768,7 +768,6 @@ async def test_divider_appears_after_pause_resume(
         app._record_transcript("second", batch_elapsed=5)
         await pilot.pause()
 
-        new_after_resume = [str(ln) for ln in captions.lines[lines_after_first:]]
-        assert any("test_resume.txt" in ln for ln in new_after_resume), (
-            "Expected a divider after resume at elapsed=5"
+        assert len(divider_event_calls) > divider_count_after_first, (
+            "Expected a divider event after resume at elapsed=5"
         )

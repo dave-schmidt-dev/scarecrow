@@ -6,7 +6,6 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-from textual.widgets import RichLog
 
 from scarecrow.app import AppState, InfoBar, ScarecrowApp
 from tests.helpers import _app, _mock_recorder, _mock_transcriber
@@ -17,8 +16,8 @@ from tests.helpers import _app, _mock_recorder, _mock_transcriber
 
 
 async def test_append_transcript_writes_divider_with_timestamp_and_path() -> None:
-    """_append_transcript must write a divider line containing the timestamp
-    and session transcript path before the text."""
+    """_append_transcript must write a JSONL divider event containing the timestamp
+    and session transcript path before the transcript event."""
     async with _app().run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
@@ -29,39 +28,35 @@ async def test_append_transcript_writes_divider_with_timestamp_and_path() -> Non
         app._session = mock_session
         app._elapsed = 125  # 00:02:05
 
-        captions = app.query_one("#captions", RichLog)
-        initial_lines = len(captions.lines)
+        divider_events: list[dict] = []
+        mock_session.append_event.side_effect = lambda ev: (
+            divider_events.append(ev) if ev.get("type") == "divider" else None
+        )
 
         app._append_transcript("Some transcribed text.")
         await pilot.pause()
 
-        # Two new lines: divider + text
-        assert len(captions.lines) >= initial_lines + 2
-
-        # Collect all rendered plain text from the new lines
-        new_lines_text = " ".join(str(line) for line in captions.lines[initial_lines:])
-        assert "00:02:05" in new_lines_text, "Divider must contain timestamp"
-        assert "test_session.jsonl" in new_lines_text, "Divider must contain path"
+        assert len(divider_events) >= 1, "Divider event must be written to JSONL"
+        ev = divider_events[0]
+        assert ev["elapsed"] == 125, "Divider event must contain elapsed=125"
 
 
 async def test_append_transcript_no_divider_without_session() -> None:
-    """_append_transcript without a session must write only the text (no divider)."""
+    """_append_transcript without a session adds text to view buckets (no divider)."""
     async with _app().run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
         app._session = None
-        captions = app.query_one("#captions", RichLog)
-
+        # With no session, text goes into TwoColumnView buckets; no divider events.
         app._append_transcript("Just the text.")
         app._append_transcript("Second line.")
         await pilot.pause()
 
-        # With no session, dividers are skipped — consecutive batch results
-        # are joined into a single paragraph block
-        texts = [str(line) for line in captions.lines]
-        joined = [t for t in texts if "Just the text" in t and "Second line" in t]
-        assert len(joined) == 1
+        # Both texts should land in mic column of view buckets
+        all_mic = " ".join(" ".join(b.mic) for b in app._view._buckets.values())
+        assert "Just the text." in all_mic
+        assert "Second line." in all_mic
 
 
 # ---------------------------------------------------------------------------
@@ -591,8 +586,8 @@ async def test_resume_event_written_on_unpause(tmp_path: Path) -> None:
     )
 
 
-async def test_resume_marker_written_to_captions(tmp_path: Path) -> None:
-    """Unpausing must write a visible 'Recording resumed' marker to #captions.
+async def test_resume_marker_written_to_view(tmp_path: Path) -> None:
+    """Unpausing must register a 'Recording resumed' banner in the TwoColumnView.
 
     Regression test: before the fix, the resume path only wrote the session
     event but never appended the visual marker to the transcript display.
@@ -605,8 +600,7 @@ async def test_resume_marker_written_to_captions(tmp_path: Path) -> None:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        captions = app.query_one("#captions", RichLog)
-        lines_before = len(captions.lines)
+        banners_before = len(app._view._banners)
 
         app._session = real_session
         app._elapsed = 90
@@ -614,8 +608,8 @@ async def test_resume_marker_written_to_captions(tmp_path: Path) -> None:
         app._write_resume_marker()
         await pilot.pause()
 
-    new_lines = [str(ln) for ln in captions.lines[lines_before:]]
-    assert any("Recording resumed" in ln for ln in new_lines), (
-        "Expected a 'Recording resumed' marker in #captions after"
+    new_banners = app._view._banners[banners_before:]
+    assert any("Recording resumed" in b.text for b in new_banners), (
+        "Expected a 'Recording resumed' banner in TwoColumnView after"
         " _write_resume_marker()"
     )

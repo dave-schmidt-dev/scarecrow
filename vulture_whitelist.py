@@ -29,6 +29,8 @@ _ = (
     ScarecrowApp.on_input_submitted,
     ScarecrowApp._NOTE_PREFIXES,
     ScarecrowApp.on_unmount,
+    ScarecrowApp.on_resize,
+    ScarecrowApp.action_clear_overlay,
     AudioRecorder.is_recording,
     AudioRecorder.is_paused,
     AudioRecorder.peak_level,

@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from textual.widgets import Input, RichLog
+from textual.widgets import Input
 
 from scarecrow.app import AppState, ScarecrowApp
 from tests.helpers import _app, _mock_recorder, _mock_transcriber, _read_jsonl
@@ -17,8 +17,8 @@ from tests.helpers import _app, _mock_recorder, _mock_transcriber, _read_jsonl
 # ---------------------------------------------------------------------------
 
 
-async def test_note_submission_writes_to_richlog() -> None:
-    """_submit_note must write the note text to the #captions RichLog."""
+async def test_note_submission_writes_to_overlay() -> None:
+    """_submit_note must write the note text to the overlay (_overlay_lines)."""
     async with _app().run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
@@ -26,15 +26,14 @@ async def test_note_submission_writes_to_richlog() -> None:
         input_widget = app.query_one("#note-input", Input)
         input_widget.value = "test note text"
 
-        captions = app.query_one("#captions", RichLog)
-        initial_lines = len(captions.lines)
+        # Clear overlay so we can measure deltas
+        app._overlay_lines.clear()
 
         app._submit_note()
         await pilot.pause()
 
-        assert len(captions.lines) > initial_lines
-        all_text = " ".join(str(line) for line in captions.lines[initial_lines:])
-        assert "test note text" in all_text
+        overlay_text = " ".join(str(line) for line in app._overlay_lines)
+        assert "test note text" in overlay_text
 
 
 async def test_note_submission_clears_input() -> None:
@@ -53,7 +52,7 @@ async def test_note_submission_clears_input() -> None:
 
 
 async def test_note_submission_includes_tag_prefix() -> None:
-    """_submit_note must include the tag in the RichLog output."""
+    """_submit_note must include the tag in the overlay output."""
     async with _app().run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
@@ -61,14 +60,13 @@ async def test_note_submission_includes_tag_prefix() -> None:
         input_widget = app.query_one("#note-input", Input)
         input_widget.value = "/task follow up on this"
 
-        captions = app.query_one("#captions", RichLog)
-        initial_lines = len(captions.lines)
+        app._overlay_lines.clear()
 
         app._submit_note()
         await pilot.pause()
 
-        all_text = " ".join(str(line) for line in captions.lines[initial_lines:])
-        assert "TASK" in all_text
+        overlay_text = " ".join(str(line) for line in app._overlay_lines)
+        assert "TASK" in overlay_text
 
 
 async def test_note_submission_increments_word_count() -> None:
@@ -88,29 +86,26 @@ async def test_note_submission_increments_word_count() -> None:
 
 
 async def test_empty_note_submission_is_noop() -> None:
-    """_submit_note with empty or whitespace input must not write to RichLog."""
+    """_submit_note with empty or whitespace input must not write to overlay."""
     async with _app().run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        # Use a longer delay to ensure any startup messages are already in the
-        # RichLog before we snapshot initial_lines.
         await pilot.pause(delay=0.2)
 
         input_widget = app.query_one("#note-input", Input)
         input_widget.value = "   "
 
-        captions = app.query_one("#captions", RichLog)
-        initial_lines = len(captions.lines)
+        initial_overlay_count = len(app._overlay_lines)
         initial_word_count = app._word_count
 
         app._submit_note()
         await pilot.pause()
 
-        assert len(captions.lines) == initial_lines
+        assert len(app._overlay_lines) == initial_overlay_count
         assert app._word_count == initial_word_count
 
 
 async def test_note_submission_when_idle() -> None:
-    """_submit_note without a session must still write to RichLog (UI-only)."""
+    """_submit_note without a session must still write to overlay (UI-only)."""
     async with _app().run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
@@ -119,15 +114,13 @@ async def test_note_submission_when_idle() -> None:
         input_widget = app.query_one("#note-input", Input)
         input_widget.value = "no session note"
 
-        captions = app.query_one("#captions", RichLog)
-        initial_lines = len(captions.lines)
+        app._overlay_lines.clear()
 
         app._submit_note()
         await pilot.pause()
 
-        assert len(captions.lines) > initial_lines
-        all_text = " ".join(str(line) for line in captions.lines[initial_lines:])
-        assert "no session note" in all_text
+        overlay_text = " ".join(str(line) for line in app._overlay_lines)
+        assert "no session note" in overlay_text
 
 
 async def test_note_submission_writes_to_session(tmp_path: Path) -> None:
@@ -156,7 +149,7 @@ async def test_note_submission_writes_to_session(tmp_path: Path) -> None:
 
 
 async def test_enter_submits_note() -> None:
-    """Pressing Enter in the note Input must submit the note to RichLog."""
+    """Pressing Enter in the note Input must submit the note to overlay."""
     async with _app().run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
@@ -167,15 +160,13 @@ async def test_enter_submits_note() -> None:
 
         input_widget.value = "enter key note"
 
-        captions = app.query_one("#captions", RichLog)
-        initial_lines = len(captions.lines)
+        app._overlay_lines.clear()
 
         await pilot.press("enter")
         await pilot.pause()
 
-        assert len(captions.lines) > initial_lines
-        all_text = " ".join(str(line) for line in captions.lines[initial_lines:])
-        assert "enter key note" in all_text
+        overlay_text = " ".join(str(line) for line in app._overlay_lines)
+        assert "enter key note" in overlay_text
 
 
 # ---------------------------------------------------------------------------
@@ -301,7 +292,7 @@ async def test_speakers_command_writes_speakers_note(tmp_path: Path) -> None:
 
 
 async def test_speakers_command_shows_confirmation() -> None:
-    """The /speakers command must show a parsed confirmation in the transcript pane."""
+    """The /speakers command must show a parsed confirmation in the overlay."""
     async with _app().run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
@@ -309,15 +300,14 @@ async def test_speakers_command_shows_confirmation() -> None:
         input_widget = app.query_one("#note-input", Input)
         input_widget.value = "/speakers mic:Dave sys:Mike"
 
-        captions = app.query_one("#captions", RichLog)
-        initial_lines = len(captions.lines)
+        app._overlay_lines.clear()
 
         app._submit_note()
         await pilot.pause()
 
-        all_text = " ".join(str(line) for line in captions.lines[initial_lines:])
-        assert "Speakers set" in all_text
-        assert "Dave" in all_text
+        overlay_text = " ".join(str(line) for line in app._overlay_lines)
+        assert "Speakers set" in overlay_text
+        assert "Dave" in overlay_text
 
 
 @patch("scarecrow.app.AudioRecorder")

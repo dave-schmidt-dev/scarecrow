@@ -51,6 +51,10 @@ TEST_FILES=(
   tests/test_app_context_menu.py
   tests/test_diarizer.py
   tests/test_report.py
+  tests/test_config.py
+  tests/test_two_column_view.py
+  tests/test_app_two_column.py
+  tests/test_tui_snapshots.py
 )
 
 PER_TEST_TIMEOUT=120  # seconds per test file

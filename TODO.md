@@ -142,13 +142,50 @@
 - Tests: `tests/test_html_report.py` (17 cases — section parsing, bucketing,
   task correspondence, outcomes block, JS hooks, escape safety)
 
-## Transcript readability follow-up (idea)
-- The minute-by-minute view exposes Parakeet's raw VAD-segmented output: lots of
-  ~2-5 word fragments per speaker that are noisy to read at high density
-- Options: tighter post-VAD merge pass; LLM cleanup of adjacent same-speaker
-  fragments; paragraph grouping based on speaker turn + silence gap
-- Distinct concern from the summary quality — transcript itself stays as
-  source-of-truth; this is a presentation-layer cleanup
+## Echo filter false positives on common-word overlap
+- Symptom (observed during two_column manual test, 2026-06-09): mic side silent
+  for 10–15s after sys audio (podcast) stops playing, even though mic level
+  shows active speech. Real Dave-voice transcripts dropped before reaching the
+  view.
+- Root cause: `scarecrow/echo_filter.py:109-120` — Jaccard similarity strategy
+  fires at ≥60% word-set overlap between mic and recent sys text. Casual
+  English with common words hits this threshold easily even when speech is
+  fully original. The consecutive-run strategy (≥8 matching words in a row
+  at `_MIN_CONSECUTIVE_RUN`) is what actually catches real echo; Jaccard is
+  just a false-positive generator
+- Cleanup window: 35s (`window_seconds=35.0` default) explains the delay —
+  sys content stays in the suppression buffer for 35s after audio stops
+- Fixes to consider, smallest first:
+  - Raise Jaccard threshold to 0.85 (rare to genuinely hit unless echoing)
+  - Add a minimum-distinct-word filter so common-word-only overlap doesn't
+    count (Jaccard over `text_words - STOPWORDS`)
+  - Drop the Jaccard strategy entirely and keep only consecutive-run
+  - Drop the window to 10s (matches sys VAD `MAX_BUFFER_SECONDS`)
+- Test plan: regression sample from a real session where mic dropouts were
+  observed; assert the mic transcript survives the filter
+- Out of scope for the two_column work — pre-existing behavior, just newly
+  visible because the empty mic column is glaring vs. an interleaved feed
+
+## Bare `/t` (and `/c`) as semantic markers for the summarizer
+- Mirror the bare-`/sp` precedent (which signals "speakers exist, run diarization
+  at session end" even with no name hint). Add bare-`/t` (and likely bare-`/c`)
+  as a no-arg variant that drops a zero-content `[TASK]` (or `[CONTEXT]`) event
+  into the transcript at the current elapsed time — a hint to the summarizer
+  LLM that "something task-worthy happened here" without the user having to
+  pause and type wording mid-call
+- Useful when speakers are mid-thought and the user wants to flag the *moment*
+  for later review rather than transcribing the task themselves; the
+  surrounding ±N seconds of transcript become the implicit task content
+- Summarizer wiring: treat bare-`[TASK]` events as a stronger weighting signal
+  for the Tasks/TODOs section than ordinary transcript text — the LLM should
+  promote the nearby content into a structured task even without a verb
+- HTML report: render the zero-content TASK callout with a "flag" glyph
+  (different from the explicit amber callouts) and pull the preceding
+  transcript line as the preview text so the inline rail still reads
+- Test plan: parser accepts bare `/t` (no args) and emits a zero-content event;
+  summarizer prompt includes a one-line note about how to interpret them;
+  HTML report renders the flag-style callout
+- Out of scope: rebinding existing `/task <text>` behavior — additive only
 
 ## Ship-quality summarizer backend (cloud opt-in)
 - Local Gemma 4 26B MoE (MLX) is the default — fast, private, accurate enough for typical calls

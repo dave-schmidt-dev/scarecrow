@@ -99,7 +99,7 @@ sc --sys-only        # system audio only (no mic)
 
 The TUI shows:
 - **Info bar** — recording state (`REC` / `PAUSED`), mic indicator with level label (quiet/low/med/high), elapsed time, word count, buffer/batch countdown, and an audio level meter (▁▂▃▄▅▆▇█) with color coding (green/yellow/red) using a log scale with peak-hold decay
-- **Transcript pane** — batch transcription output with timestamped dividers (scrollable); every session begins with a `Session Start: YYYY-MM-DD HH:MM:SS` line and ends with a `Session End: YYYY-MM-DD HH:MM:SS` line
+- **Transcript pane** — time-bucketed two-column live view: mic on the left, sys-audio on the right, rows aligned on a shared elapsed-time index (5-second buckets). Banners (pause/resume/mute/segment rotation) render as centered dim text between sub-tables. An auto-shrinking overlay panel underneath captures help dumps, errors, warnings, and note-confirmation lines without disrupting the transcript flow. Bucket width is tunable via `SCARECROW_TWO_COLUMN_BUCKET_SECONDS=N` (default 5).
 - **Notes pane** — text input for inline annotations; `/task` or `/t` prefix tags as `[TASK]`; plain text defaults to `[NOTE]`; `/context` or `/c` provides background info for the summarizer; notes are written to the transcript pane and transcript file with a wall-clock timestamp
 - **Footer** — keybindings
 

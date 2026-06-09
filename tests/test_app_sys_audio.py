@@ -5,8 +5,6 @@ from __future__ import annotations
 import threading
 from unittest.mock import MagicMock, patch
 
-from textual.widgets import RichLog
-
 from scarecrow.app import AppState, InfoBar, ScarecrowApp
 from scarecrow.audio_tap import AudioProcess
 from tests.helpers import _mock_recorder, _mock_sys_capture, _mock_transcriber, _sys_app
@@ -150,10 +148,10 @@ async def test_sys_batch_result_records_to_echo_filter(
 @patch("scarecrow.sys_audio.SystemAudioCapture")
 @patch("scarecrow.app.AudioRecorder")
 @patch("scarecrow.app.Session")
-async def test_sys_batch_result_writes_to_richlog(
+async def test_sys_batch_result_writes_to_view(
     mock_session, mock_rec, mock_sac
 ) -> None:
-    """_on_sys_batch_result() writes content to the RichLog captions widget."""
+    """_on_sys_batch_result() writes content to the TwoColumnView (sys column)."""
     mock_sys = _mock_sys_capture()
     mock_sac.return_value = mock_sys
     mock_rec.return_value = _mock_recorder()
@@ -164,8 +162,8 @@ async def test_sys_batch_result_writes_to_richlog(
         await pilot.pause(delay=0.3)
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
 
-        captions = app.query_one("#captions", RichLog)
-        captions.clear()
+        # Clear view state so we can measure deltas cleanly
+        app._view.reset()
 
         thread = threading.Thread(
             target=app._on_sys_batch_result,
@@ -175,8 +173,8 @@ async def test_sys_batch_result_writes_to_richlog(
         await pilot.pause(delay=0.2)
         thread.join(timeout=1)
 
-        caption_text = " ".join(str(line) for line in captions.lines)
-        assert "system audio transcript content" in caption_text
+        all_sys_text = " ".join(" ".join(b.sys) for b in app._view._buckets.values())
+        assert "system audio transcript content" in all_sys_text
 
 
 @patch("scarecrow.sys_audio.SystemAudioCapture")
@@ -196,8 +194,8 @@ async def test_echo_filter_suppresses_duplicate(
         await pilot.pause(delay=0.3)
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
 
-        captions = app.query_one("#captions", RichLog)
-        captions.clear()
+        # Reset view so we start fresh
+        app._view.reset()
 
         # Record the sys transcript first
         sys_thread = threading.Thread(
@@ -208,9 +206,7 @@ async def test_echo_filter_suppresses_duplicate(
         await pilot.pause(delay=0.1)
         sys_thread.join(timeout=1)
 
-        line_count_after_sys = len(captions.lines)
-
-        # Now send same text via mic — should be suppressed
+        # Now send same text via mic — should be suppressed by echo filter
         mic_thread = threading.Thread(
             target=app._on_batch_result,
             args=("remote speaker says hello world today", 5),
@@ -219,8 +215,9 @@ async def test_echo_filter_suppresses_duplicate(
         await pilot.pause(delay=0.1)
         mic_thread.join(timeout=1)
 
-        # Line count should not have grown from the suppressed mic result
-        assert len(captions.lines) == line_count_after_sys
+        # Mic text in view should be empty — it was suppressed
+        all_mic_text = " ".join(" ".join(b.mic) for b in app._view._buckets.values())
+        assert "remote speaker says hello world today" not in all_mic_text
 
 
 # ---------------------------------------------------------------------------

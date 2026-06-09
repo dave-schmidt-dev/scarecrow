@@ -5,8 +5,6 @@ from __future__ import annotations
 import threading
 from unittest.mock import MagicMock, patch
 
-from textual.widgets import RichLog
-
 from scarecrow.app import AppState, InfoBar, ScarecrowApp
 from scarecrow.session import Session  # noqa: F401 — used in divider tests via @patch
 from tests.helpers import _mock_recorder, _mock_transcriber
@@ -202,7 +200,8 @@ async def test_transcriber_error_surfaces_in_ui(
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause(delay=0.5)
         app._set_status("")
-        app.query_one("#captions", RichLog).clear()
+        # Clear overlay so we can detect the new error line
+        app._overlay_lines.clear()
 
         thread = threading.Thread(
             target=app._on_transcriber_error,
@@ -212,10 +211,9 @@ async def test_transcriber_error_surfaces_in_ui(
         await pilot.pause(delay=0.1)
         thread.join(timeout=1)
 
-        captions = app.query_one("#captions", RichLog)
-        caption_text = " ".join(str(line) for line in captions.lines)
+        overlay_text = " ".join(str(line) for line in app._overlay_lines)
         bar = app.query_one(InfoBar)
-        assert "Batch transcription failed." in caption_text
+        assert "Batch transcription failed." in overlay_text
         assert bar.status_message == "batch: Batch transcription failed."
         assert bar.status_is_error is True
 
