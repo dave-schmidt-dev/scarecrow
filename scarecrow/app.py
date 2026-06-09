@@ -1070,9 +1070,9 @@ class ScarecrowApp(App[None]):
         help_text = (
             "[bold]Commands:[/bold]\n"
             "  /task, /t [dim]<text>[/dim]   "
-            "Add a task note\n"
+            "Add a task note  (bare /t flags the moment with zero-content [TASK])\n"
             "  /context, /c [dim]<text>[/dim]  "
-            "Add background context (spelling, names — aids summary, not displayed)\n"
+            "Add background context (bare /c flags a [CONTEXT] moment)\n"
             "  /speakers, /sp [dim]mic:Dave sys:Mike,Justin[/dim]\n"
             "      [dim]mic = your side, sys = remote. Comma-separate names "
             "within a side.\n"
@@ -2685,6 +2685,11 @@ class ScarecrowApp(App[None]):
         "[/dim]"
     )
 
+    # Tags that support bare (no-arg) invocation as zero-content moment flags.
+    # Bare /sp is handled separately (triggers diarization); only TASK and CONTEXT
+    # get the marker-flag path.
+    _BARE_MARKER_TAGS: ClassVar[frozenset[str]] = frozenset({"TASK", "CONTEXT"})
+
     def _submit_note(self) -> None:
         """Read the note input, write to overlay and transcript, then clear input."""
         try:
@@ -2697,6 +2702,7 @@ class ScarecrowApp(App[None]):
 
         # Parse optional prefix: /task, /t
         tag = "NOTE"
+        bare_marker = False  # True when a tag prefix was typed with no body text
         for prefix, prefix_tag in self._NOTE_PREFIXES.items():
             if raw.lower().startswith(prefix + " "):
                 tag = prefix_tag
@@ -2708,15 +2714,31 @@ class ScarecrowApp(App[None]):
                 break
 
         if not raw:
-            input_widget.value = ""
-            return
+            # Bare prefix with no text: only TASK and CONTEXT become zero-content
+            # marker events; SPEAKERS and NOTE fall through to no-op (existing
+            # bare /sp behaviour is handled above by _submit_note calling
+            # on_input_submitted which routes to speakers handling).
+            if tag in self._BARE_MARKER_TAGS:
+                bare_marker = True
+            else:
+                input_widget.value = ""
+                return
 
         timestamp = datetime.now().strftime("%H:%M:%S")
-        escaped_raw = escape(raw)
-        styled_line = (
-            f"[bold cyan][{tag}][/bold cyan]"
-            f" [dim]{timestamp}[/dim] \u2014 {escaped_raw}"
-        )
+
+        if bare_marker:
+            # Zero-content marker: glanceable confirmation, no body text.
+            styled_line = (
+                f"[bold cyan]\u2691 [{tag}][/bold cyan]"
+                f" [dim]{timestamp}[/dim]"
+                " \u2014 [dim italic]moment flagged[/dim italic]"
+            )
+        else:
+            escaped_raw = escape(raw)
+            styled_line = (
+                f"[bold cyan][{tag}][/bold cyan]"
+                f" [dim]{timestamp}[/dim] \u2014 {escaped_raw}"
+            )
 
         # _write_overlay suppresses NoMatches internally; the original
         # log.error("Note pane unavailable") is intentionally omitted here

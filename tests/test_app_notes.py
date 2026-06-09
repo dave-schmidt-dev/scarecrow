@@ -391,3 +391,138 @@ class TestNotesLabelFor:
         app = self._make_app()
         result = app._notes_label_for("/SP mic:Dave")
         assert "mic: Dave" in result
+
+
+# ---------------------------------------------------------------------------
+# Bare /t and /c marker-flag tests (Task 3)
+# ---------------------------------------------------------------------------
+
+
+async def test_bare_t_emits_zero_content_task_event(tmp_path: Path) -> None:
+    """Bare /t (no args) must emit a zero-content TASK note event to the session."""
+    from scarecrow.session import Session
+
+    real_session = Session(base_dir=tmp_path)
+
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        app._session = real_session
+        input_widget = app.query_one("#note-input", Input)
+        input_widget.value = "/t"
+
+        app._submit_note()
+        await pilot.pause()
+
+    events = _read_jsonl(real_session.transcript_path)
+    note_events = [e for e in events if e.get("type") == "note"]
+    assert len(note_events) == 1
+    ev = note_events[0]
+    assert ev["tag"] == "TASK"
+    assert ev["text"] == ""
+
+
+async def test_bare_task_emits_zero_content_task_event(tmp_path: Path) -> None:
+    """Bare /task (no args) must emit a zero-content TASK note event."""
+    from scarecrow.session import Session
+
+    real_session = Session(base_dir=tmp_path)
+
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        app._session = real_session
+        input_widget = app.query_one("#note-input", Input)
+        input_widget.value = "/task"
+
+        app._submit_note()
+        await pilot.pause()
+
+    events = _read_jsonl(real_session.transcript_path)
+    note_events = [e for e in events if e.get("type") == "note"]
+    assert len(note_events) == 1
+    assert note_events[0]["tag"] == "TASK"
+    assert note_events[0]["text"] == ""
+
+
+async def test_bare_c_emits_zero_content_context_event(tmp_path: Path) -> None:
+    """Bare /c (no args) must emit a zero-content CONTEXT note event."""
+    from scarecrow.session import Session
+
+    real_session = Session(base_dir=tmp_path)
+
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        app._session = real_session
+        input_widget = app.query_one("#note-input", Input)
+        input_widget.value = "/c"
+
+        app._submit_note()
+        await pilot.pause()
+
+    events = _read_jsonl(real_session.transcript_path)
+    note_events = [e for e in events if e.get("type") == "note"]
+    assert len(note_events) == 1
+    assert note_events[0]["tag"] == "CONTEXT"
+    assert note_events[0]["text"] == ""
+
+
+async def test_bare_t_shows_flag_confirmation_in_overlay() -> None:
+    """Bare /t must show the ⚑ [TASK] flagged confirmation in the overlay."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        input_widget = app.query_one("#note-input", Input)
+        input_widget.value = "/t"
+
+        app._overlay_lines.clear()
+        app._submit_note()
+        await pilot.pause()
+
+        overlay_text = " ".join(str(line) for line in app._overlay_lines)
+        assert "TASK" in overlay_text
+        assert "moment flagged" in overlay_text or "⚑" in overlay_text
+
+
+async def test_t_with_text_unchanged(tmp_path: Path) -> None:
+    """/t <text> must still write a TASK note with the provided text."""
+    from scarecrow.session import Session
+
+    real_session = Session(base_dir=tmp_path)
+
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        app._session = real_session
+        input_widget = app.query_one("#note-input", Input)
+        input_widget.value = "/t follow up on budget"
+
+        app._submit_note()
+        await pilot.pause()
+
+    events = _read_jsonl(real_session.transcript_path)
+    note_events = [e for e in events if e.get("type") == "note"]
+    assert len(note_events) == 1
+    assert note_events[0]["tag"] == "TASK"
+    assert note_events[0]["text"] == "follow up on budget"
+
+
+async def test_bare_t_increments_task_count() -> None:
+    """Bare /t must increment the TASK note counter."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        input_widget = app.query_one("#note-input", Input)
+        input_widget.value = "/t"
+
+        app._submit_note()
+        await pilot.pause()
+
+        assert app._note_counts.get("TASK", 0) == 1

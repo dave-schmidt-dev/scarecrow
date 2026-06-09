@@ -134,6 +134,8 @@ def _describe_non_transcript(item: dict) -> str:
     if kind == "note":
         tag = (item.get("tag") or "NOTE").upper()
         text = (item.get("text") or "").strip()
+        if not text and tag in ("TASK", "CONTEXT"):
+            return f"⚑ [{tag}] moment flagged"
         return f"[{tag}] {text}" if text else f"[{tag}]"
     if kind == "pause":
         return "Recording paused"
@@ -190,10 +192,11 @@ def _bucket_events_by_minute(events: list[dict]) -> list[dict]:
             if tag == "SPEAKERS":
                 continue
             text = (ev.get("text") or "").strip()
-            if not text:
+            # Zero-content TASK/CONTEXT notes are moment-flags; let them through.
+            if not text and tag not in ("TASK", "CONTEXT"):
                 continue
             item["tag"] = tag
-            item["text"] = text
+            item["text"] = text  # may be "" for marker flags
         elif kind in ("mute", "unmute"):
             item["source"] = ev.get("source", "mic")
         # divider / pause / resume need no extra fields
@@ -582,6 +585,32 @@ code { background: var(--card); padding: 1px 6px; border-radius: 3px; color: var
   text-transform: uppercase; letter-spacing: 0.1em; min-width: 60px; }
 .task-callout .text { flex: 1; color: var(--fg); font-weight: 500; }
 
+/* Zero-content TASK flag — muted outline style, distinct from amber callouts. */
+.task-flag-callout {
+  display: flex; gap: 12px; align-items: baseline;
+  padding: 8px 14px 8px 24px;
+  margin: 4px 0;
+  border-left: 2px dashed var(--muted);
+  background: transparent;
+  border-radius: 0 6px 6px 0;
+  position: relative;
+}
+.task-flag-callout::before {
+  content: "";
+  position: absolute;
+  left: -7px; top: 12px;
+  width: 12px; height: 12px;
+  border-radius: 50%;
+  background: var(--bg);
+  border: 2px dashed var(--muted);
+  box-shadow: 0 0 0 3px var(--bg);
+}
+.task-flag-callout .ts { color: var(--muted); font-variant-numeric: tabular-nums;
+  font-size: 11px; min-width: 48px; font-family: "SF Mono", Menlo, monospace; }
+.task-flag-callout .marker { color: var(--muted); font-weight: 700; font-size: 11px;
+  text-transform: uppercase; letter-spacing: 0.1em; min-width: 60px; }
+.task-flag-callout .text { flex: 1; color: var(--muted); font-style: italic; font-size: 13px; }
+
 /* Closing "Outcomes from this call" group — unanchored sidebar items.    */
 .outcomes-header { margin: 28px 0 8px; padding-left: 24px; border-left: 2px solid var(--rule); }
 .outcomes-header h3 { margin: 0 0 4px; color: var(--accent2); }
@@ -739,8 +768,9 @@ def _flatten_minute_blocks(minutes: list[dict]) -> list[dict]:
 
     Returns a flat, chronologically ordered list of blocks where each block
     is either ``{"kind": "minute", ...}`` (rendered as a collapsible
-    ``<details>``) or ``{"kind": "task", ...}`` (rendered as a standalone
-    callout that always shows regardless of which minutes are expanded).
+    ``<details>``), ``{"kind": "task", ...}`` (explicit amber callout),
+    or ``{"kind": "task_flag", ...}`` (zero-content moment-flag callout,
+    rendered with a muted outline style and ⚑ glyph).
 
     A TASK is placed AFTER its own minute (not at its exact elapsed
     position) so the callout sits between minute rows visually. The
@@ -765,16 +795,18 @@ def _flatten_minute_blocks(minutes: list[dict]) -> list[dict]:
                 )
             )
         # Tasks sort after the minute (sub-key 1), preserving inter-task order
-        # by their elapsed time.
+        # by their elapsed time.  Zero-content notes become task_flag blocks.
         for item in task_items:
+            text = (item.get("text") or "").strip()
+            block_kind = "task" if text else "task_flag"
             blocks_with_keys.append(
                 (
                     (minute_n, 1, item["elapsed"]),
                     {
-                        "kind": "task",
+                        "kind": block_kind,
                         "elapsed": item["elapsed"],
                         "event_idx": item.get("event_idx", -1),
-                        "text": item["text"],
+                        "text": text,
                     },
                 )
             )
@@ -803,6 +835,41 @@ def _render_task_callout(
         f'<span class="ts">{ts}</span>'
         f'<span class="marker">Task</span>'
         f'<span class="text">{html.escape(block["text"])}{badge_html}</span>'
+        f"</div>"
+    )
+
+
+def _render_task_flag_callout(block: dict, events: list[dict] | None = None) -> str:
+    """Render a zero-content TASK moment-flag between minute rows.
+
+    Uses the preceding transcript line (from the same minute bucket) as a
+    preview so the timeline rail still reads.  Visual style: muted dashed
+    border, ⚑ glyph — distinct from the amber explicit-task callout.
+    """
+    ts = _format_clock(block["elapsed"])
+    event_idx = block.get("event_idx", -1)
+
+    # Find the preceding transcript line to use as preview context.
+    preview = ""
+    if events and event_idx > 0:
+        for i in range(event_idx - 1, -1, -1):
+            ev = events[i]
+            if ev.get("type") == "transcript":
+                txt = (ev.get("text") or "").strip()
+                if txt:
+                    preview = (txt[:80] + "…") if len(txt) > 80 else txt
+                    break
+
+    preview_html = (
+        f' <span style="font-weight:400;opacity:0.7;">— {html.escape(preview)}</span>'
+        if preview
+        else ""
+    )
+    return (
+        f'<div class="task-flag-callout">'
+        f'<span class="ts">{ts}</span>'
+        f'<span class="marker">⚑ Task</span>'
+        f'<span class="text">moment flagged{preview_html}</span>'
         f"</div>"
     )
 
@@ -990,6 +1057,8 @@ def render_session_report(
                 rendered_blocks.append(
                     _render_task_callout(block, source_idx_to_sidebar)
                 )
+            elif kind == "task_flag":
+                rendered_blocks.append(_render_task_flag_callout(block, events))
             elif kind == "outcomes_header":
                 rendered_blocks.append(_render_outcomes_header())
             elif kind == "outcome":

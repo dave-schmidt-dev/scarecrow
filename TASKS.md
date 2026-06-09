@@ -38,7 +38,8 @@ Status key: `pending | in progress | done | blocked`
   - A confirmed speaker in session N is auto-suggested in session N+1
 
 ### Task 3: Bare `/t` (and `/c`) as semantic markers for the summarizer
-- **Status:** pending
+- **Status:** done (2026-06-09)
+- Implementation complete 2026-06-09. Verified live same day (session 2026-06-09_17-16-24): two bare `/t` flags at 0:27/0:39 produced zero-content TASK events, ⚑ flag callouts in summary.html, and a summarizer-derived action item from the surrounding transcript with no user-typed task text.
 - **Description:** Mirror the bare-`/sp` precedent. Add bare-`/t` (and likely bare-`/c`) as a no-arg variant that drops a zero-content `[TASK]` (or `[CONTEXT]`) event into the transcript at the current elapsed time — a hint to the summarizer LLM that "something task-worthy happened here" without the user having to pause and type wording mid-call. Useful when speakers are mid-thought and the user wants to flag the *moment* for later review rather than transcribing the task themselves; the surrounding ±N seconds of transcript become the implicit task content. Summarizer wiring: treat bare-`[TASK]` events as a stronger weighting signal for the Tasks/TODOs section than ordinary transcript text — the LLM should promote the nearby content into a structured task even without a verb. HTML report: render the zero-content TASK callout with a "flag" glyph (different from the explicit amber callouts) and pull the preceding transcript line as the preview text so the inline rail still reads. Out of scope: rebinding existing `/task <text>` behavior — additive only.
 - **Blocked by:** none
 - **Tests:** parser accepts bare `/t` (no args) and emits a zero-content event; summarizer prompt includes a one-line note about how to interpret them; HTML report renders the flag-style callout
@@ -59,7 +60,8 @@ Status key: `pending | in progress | done | blocked`
 
 ### Task 5: Meeting PDF artifact on session end
 - **Status:** pending
-- **Description:** On session end, auto-generate a readability-formatted HTML → PDF of the meeting alongside summary.md. Prototype done by hand for the 2026-05-27 AJ client call: themed sections + scannable callout boxes (e.g. "possible hallucinations / mistakes to fact-check", "numbers to verify"), colour pills per item type (verify / add / reframe / fix), speaker-attribution header. Render path: headless Chrome `--headless --print-to-pdf` (no weasyprint/wkhtmltopdf on the box; pandoc has no PDF engine installed) — keep the renderer swappable. Drive layout from the existing summary structure (exec summary / key points / [TASK] / [NOTE]); the callout buckets map naturally onto tags.
+- **Description:** On session end, auto-generate a PDF of the meeting report alongside summary.md, by rendering the existing `summary.html` print-friendly. Render path: headless Chrome `--headless --print-to-pdf` (no weasyprint/wkhtmltopdf on the box; pandoc has no PDF engine installed) — keep the renderer swappable. Drive layout from the existing summary structure (exec summary / key points / [TASK] / [NOTE]).
+- **Template reference (provenance settled 2026-06-09):** the design lineage is the numbered theme iteration from the 2026-06-08 html_report session — 5 candidates (carbon / terminal / notebook / briefing / timeline) narrowed to `6-hybrid` (dark `#0f1419` base, navy/pink/amber accents, two-column layout, floating Tasks sidebar, model-info footer). `6-hybrid` became `html_report.py`'s shipped theme, so a print-friendly render of the existing summary.html already inherits the intended design. The settled hybrid rescued from `/tmp/scarecrow-themes/` and archived at `assets/theme-hybrid-reference.html` (rejected candidates discarded per Dave, 2026-06-09). The original TODO.md sentence about an "AJ client call prototype" with fact-check/verify callouts referred to a CipherBlade case-work doc Dave identifies as unrelated to this feature; those callout buckets are NOT in scope (they'd be new summarizer outputs — separate task if ever wanted).
 - **Blocked by:** none
 - **Tests:** headless Chrome render produces a valid PDF; layout smoke-tested against a real session
 - **Done when:**
@@ -83,7 +85,7 @@ Status key: `pending | in progress | done | blocked`
   - `[TASK]` items from a session are pushed to Todoist and visible in the inbox
 
 ### Task 8: Upgrade mlx-vlm 0.4.3 → 0.4.4+
-- **Status:** pending
+- **Status:** dropped (2026-06-09, per Dave — not needed)
 - **Description:** The current venv has mlx-vlm 0.4.3 (verified via `uv pip list` on 2026-06-09). The newer release includes Gemma 4 fixes for processor config, chunked prefill, and vision+text degradation.
 - **Blocked by:** none
 - **Tests:** `scripts/resummarize.py` on a recent session produces a normal summary with no behavior regressions

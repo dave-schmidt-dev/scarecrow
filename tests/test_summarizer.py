@@ -312,6 +312,60 @@ def test_build_prompt_speakers_note_suppressed() -> None:
     assert "Some speech" in user_content
 
 
+# ---------------------------------------------------------------------------
+# Zero-content TASK / CONTEXT marker flag tests (Task 3)
+# ---------------------------------------------------------------------------
+
+
+def test_build_prompt_zero_content_task_emits_marker() -> None:
+    """A zero-content TASK note must render as a [TASK] marker in the prompt."""
+    events = [_make_event("note", tag="TASK", text="")]
+    _, user_content, _ = _build_prompt(events)
+    assert "[TASK]" in user_content
+    assert "moment flagged" in user_content
+    assert "derive the task" in user_content
+
+
+def test_build_prompt_zero_content_context_emits_marker() -> None:
+    """A zero-content CONTEXT note must render as a [CONTEXT] marker in the prompt."""
+    events = [_make_event("note", tag="CONTEXT", text="")]
+    _, user_content, _ = _build_prompt(events)
+    assert "[CONTEXT]" in user_content
+    assert "moment flagged" in user_content
+
+
+def test_build_prompt_zero_content_task_system_prompt_contains_guidance() -> None:
+    """System prompt must contain guidance for zero-content [TASK] flags."""
+    events = [_make_event("transcript", text="hello world")]
+    system_prompt, _, _ = _build_prompt(events)
+    assert "[TASK] (moment flagged)" in system_prompt
+    assert "promote" in system_prompt
+
+
+def test_build_prompt_zero_content_context_system_prompt_contains_guidance() -> None:
+    """System prompt must contain guidance for zero-content [CONTEXT] flags."""
+    events = [_make_event("transcript", text="hello world")]
+    system_prompt, _, _ = _build_prompt(events)
+    assert "[CONTEXT] (moment flagged)" in system_prompt
+
+
+def test_build_prompt_explicit_task_still_uses_verbatim_format() -> None:
+    """A TASK note with text must still render as [TASK: text] (unchanged)."""
+    events = [_make_event("note", tag="TASK", text="Send the report")]
+    _, user_content, _ = _build_prompt(events)
+    assert "[TASK: Send the report]" in user_content
+    # Must NOT be the zero-content marker form
+    assert "moment flagged" not in user_content
+
+
+def test_build_prompt_explicit_context_still_goes_to_system() -> None:
+    """A CONTEXT note with text still lands only in the system prompt (unchanged)."""
+    events = [_make_event("note", tag="CONTEXT", text="The client is named Alice")]
+    system_prompt, user_content, _ = _build_prompt(events)
+    assert "The client is named Alice" in system_prompt
+    assert "The client is named Alice" not in user_content
+
+
 def test_build_prompt_speaker_prefix_excluded_from_word_count() -> None:
     """Speaker prefixes should not inflate the word count for prompt scaling."""
     # 10 words of actual content

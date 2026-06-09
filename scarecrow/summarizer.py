@@ -168,8 +168,12 @@ _SYSTEM_PROMPT_TEMPLATE = (
     "Tag handling:\n"
     "- [NOTE]: User observations. Weave into Summary or Key Points naturally.\n"
     "- [TASK]: Copy verbatim into Action Items.\n"
+    "- [TASK] (moment flagged): Strong signal — promote the surrounding transcript "
+    "content into a structured task in Action Items even without an explicit verb.\n"
     "- [CONTEXT]: Spelling hints and background. Use to fix names and terms "
-    "only. Never surface as standalone content.\n\n"
+    "only. Never surface as standalone content.\n"
+    "- [CONTEXT] (moment flagged): The surrounding transcript content is background "
+    "context; use it to inform the Summary but not as a standalone point.\n\n"
     "Output ONLY the three sections above. Do not add any other sections."
 )
 
@@ -323,15 +327,28 @@ def _build_prompt(events: list[dict]) -> tuple[str, str, int]:
             if tag == "SPEAKERS":
                 continue  # consumed by diarization pipeline
             text = event.get("text", "").strip()
-            if not text:
-                continue
             if tag == "CONTEXT":
-                context_items.append(text)
+                if text:
+                    context_items.append(text)
+                else:
+                    # Zero-content CONTEXT marker: surrounding transcript is background.
+                    content_parts.append(
+                        "[CONTEXT] (moment flagged"
+                        " — surrounding content is background context)"
+                    )
             elif tag == "TASK":
-                content_parts.append(f"[TASK: {text}]")
+                if text:
+                    content_parts.append(f"[TASK: {text}]")
+                else:
+                    # Zero-content TASK marker: derive the task from nearby transcript.
+                    content_parts.append(
+                        "[TASK] (moment flagged"
+                        " — derive the task from the surrounding transcript)"
+                    )
             else:
-                # NOTE or anything else
-                content_parts.append(f"[NOTE: {text}]")
+                # NOTE or anything else — skip zero-content ones
+                if text:
+                    content_parts.append(f"[NOTE: {text}]")
 
         elif event_type == "divider":
             content_parts.append("")

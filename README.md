@@ -91,9 +91,11 @@ sc --sys-only        # system audio only (no mic)
 - `Enter` — submit note (or, at startup, start recording)
 
 **Commands** (type at the start of your note, then press Enter):
-- `/task` or `/t` — submit note tagged `[TASK]`
+- `/task <text>` or `/t <text>` — submit note tagged `[TASK]`
+- `/t` or `/task` (bare, no args) — drop a zero-content `[TASK]` moment-flag at the current elapsed time; the summarizer uses surrounding transcript as the implied task
+- `/context <text>` or `/c <text>` — add background context (spelling, names — improves summary accuracy, not surfaced directly)
+- `/c` or `/context` (bare, no args) — drop a zero-content `[CONTEXT]` moment-flag; surrounding transcript is treated as background context
 - `/flush` or `/f` — force-flush the audio buffer (transcribe immediately)
-- `/context` or `/c` — add background context (spelling, names — improves summary accuracy, not surfaced directly)
 - `/speakers` or `/sp` — opt in to speaker diarization with optional name hints (see Speaker Review section below)
 - no prefix — submit note tagged `[NOTE]` (default)
 
