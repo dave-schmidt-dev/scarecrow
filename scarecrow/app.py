@@ -509,6 +509,18 @@ class ScarecrowApp(App[None]):
         self._sys_muted: bool = sys_muted
         # Echo suppression — suppress mic transcripts that duplicate sys
         self._echo_filter = EchoFilter()
+        # Wall-clock (monotonic) of the last sys batch that passed the
+        # speech-ratio gate. Used to shrink mic max-buffer while sys is
+        # producing speech (so echo suppression doesn't discard 30s mic
+        # batches that contain user speech mixed with speaker bleed).
+        self._last_sys_active_ts: float | None = None
+        # Set after every speech-gated sys batch so mic batch boundaries stay
+        # phase-locked to sys batch boundaries (the echo filter can only match
+        # mic text against sys text that has already been transcribed; letting
+        # mic batches drift out of phase with sys batches periodically leaves
+        # the mic batch's tail uncovered and bleed leaks through). Also flushes
+        # pending bleed immediately at podcast-pause transitions.
+        self._force_mic_drain_pending: bool = False
         # Gain preset state
         self._vad_sensitivity: str = "normal"
         self._sys_vad_sensitivity: str = "normal"
@@ -1361,6 +1373,26 @@ class ScarecrowApp(App[None]):
             # We simply abandon the timed-out future and keep the executor alive.
         return not timed_out, captured
 
+    def _is_sys_active(self) -> bool:
+        """Sys currently capturing speech, or did so within the grace window.
+
+        Real-time signal (current sys buffer) covers the cold-start window
+        before the first sys batch fires. The recent-batch timestamp covers
+        brief inter-batch gaps.
+        """
+        if self._sys_capture is not None and self._sys_capture.buffer_seconds > 0.5:
+            return True
+        if self._last_sys_active_ts is None:
+            return False
+        age = time.monotonic() - self._last_sys_active_ts
+        return age < self._cfg.SYS_ACTIVE_GRACE_SECONDS
+
+    def _mic_max_buffer_seconds(self) -> int:
+        """Mic VAD hard-drain cap, shortened while sys is active."""
+        if self._is_sys_active():
+            return self._cfg.VAD_MAX_BUFFER_SECONDS_WHEN_SYS_ACTIVE
+        return self._cfg.VAD_MAX_BUFFER_SECONDS
+
     def _vad_transcribe(self) -> None:
         """Drain audio at silence boundaries (parakeet backend)."""
         if self._audio_recorder is None or self._transcriber is None:
@@ -1369,7 +1401,18 @@ class ScarecrowApp(App[None]):
         if not self._reap_source_future("mic"):
             return
 
-        result = self._audio_recorder.drain_to_silence()
+        if self._force_mic_drain_pending:
+            self._force_mic_drain_pending = False
+            # Force-flush pending bleed. max_buffer_seconds=0.0 makes
+            # drain_to_silence hard-drain when no silence boundary exists;
+            # if one does exist it drains up to it, leaving fresh user speech
+            # accumulating. Buffers <0.5s are skipped by drain_to_silence itself.
+            max_buf = 0.0
+        else:
+            max_buf = self._mic_max_buffer_seconds()
+        result = self._audio_recorder.drain_to_silence(
+            max_buffer_seconds=max_buf,
+        )
         if result is None:
             return
         audio, chunk_energies = result
@@ -1446,6 +1489,21 @@ class ScarecrowApp(App[None]):
                     energy_floor,
                 )
                 return
+
+        # Sys passed the speech gate — mark sys as active so the next mic
+        # drain shrinks its max-buffer (see _mic_max_buffer_seconds).
+        self._last_sys_active_ts = time.monotonic()
+
+        # Fire the force-drain flag after every speech-gated sys batch so mic
+        # batch boundaries stay phase-locked to sys batch boundaries. The echo
+        # filter can only match mic text against sys text that has already been
+        # transcribed; letting mic batches drift out of phase with sys batches
+        # (mic 12s cap vs. sys 10s cap, 2s drift per cycle → leak every ~60s)
+        # periodically leaves the mic batch's tail uncovered and bleed leaks
+        # through. Also flushes pending bleed immediately at podcast-pause
+        # transitions.
+        if not self._mic_muted:
+            self._force_mic_drain_pending = True
 
         batch_elapsed = self._sys_batch_window_start
         self._sys_batch_window_start = self._elapsed
@@ -1707,6 +1765,9 @@ class ScarecrowApp(App[None]):
         self._write_mute_event("mic", self._mic_muted)
         self._write_mute_status("mic", self._mic_muted)
         if self._mic_muted:
+            # Discard any pending force-drain; a stale flag must not fire after
+            # the user unmutes (potentially much later when audio context differs).
+            self._force_mic_drain_pending = False
             # Drain buffer before muting — discard if executor busy
             self._reap_batch_futures()
             if not self._batch_futures:

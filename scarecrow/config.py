@@ -44,6 +44,19 @@ class Config:
     VAD_SILENCE_THRESHOLD: float = 0.003  # RMS below this counts as silence
     VAD_MIN_SILENCE_MS: int = 1250  # consecutive silence before triggering drain
     VAD_MAX_BUFFER_SECONDS: int = 30  # hard drain if no silence found by this point
+    # When sys audio is active, continuous speaker bleed prevents mic VAD from
+    # ever seeing silence — the mic buffer would otherwise hit the 30s cap as
+    # one giant batch. Echo suppression then drops the whole batch, taking any
+    # mixed-in user speech with it. A shorter cap bounds that blast radius.
+    #
+    # MUST be > SYS_VAD_MAX_BUFFER_SECONDS. If mic drains before sys, the echo
+    # filter has no sys content yet in _recent_sys and mic bleed leaks through
+    # (duplicate transcripts in both columns). Margin of ~2s absorbs poll-tick
+    # jitter. Enforced by test_config.test_mic_cap_exceeds_sys_cap.
+    VAD_MAX_BUFFER_SECONDS_WHEN_SYS_ACTIVE: int = 12
+    # Grace period after the last sys batch during which sys is still treated
+    # as "active" for the mic buffer cap above. Covers brief inter-batch gaps.
+    SYS_ACTIVE_GRACE_SECONDS: float = 5.0
     VAD_POLL_INTERVAL_MS: int = 150  # how often to check for silence
     VAD_MIN_SPEECH_RATIO: float = 0.15
 
@@ -129,6 +142,8 @@ MIC_GAIN = config.MIC_GAIN
 VAD_SILENCE_THRESHOLD = config.VAD_SILENCE_THRESHOLD
 VAD_MIN_SILENCE_MS = config.VAD_MIN_SILENCE_MS
 VAD_MAX_BUFFER_SECONDS = config.VAD_MAX_BUFFER_SECONDS
+VAD_MAX_BUFFER_SECONDS_WHEN_SYS_ACTIVE = config.VAD_MAX_BUFFER_SECONDS_WHEN_SYS_ACTIVE
+SYS_ACTIVE_GRACE_SECONDS = config.SYS_ACTIVE_GRACE_SECONDS
 VAD_POLL_INTERVAL_MS = config.VAD_POLL_INTERVAL_MS
 VAD_MIN_SPEECH_RATIO = config.VAD_MIN_SPEECH_RATIO
 SYS_GAIN = config.SYS_GAIN

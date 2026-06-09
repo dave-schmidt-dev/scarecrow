@@ -613,3 +613,293 @@ async def test_resume_marker_written_to_view(tmp_path: Path) -> None:
         "Expected a 'Recording resumed' banner in TwoColumnView after"
         " _write_resume_marker()"
     )
+
+
+# ---------------------------------------------------------------------------
+# Dynamic mic max-buffer while sys is active
+#
+# When sys audio is playing, speaker bleed into the mic prevents mic VAD
+# from ever seeing silence, so the mic buffer would otherwise hit the 30s
+# hard cap as one giant batch. Echo suppression then drops the whole batch
+# along with any mixed-in user speech. Shrinking the cap while sys is
+# active bounds that blast radius.
+# ---------------------------------------------------------------------------
+
+
+async def test_mic_max_buffer_is_default_when_sys_silent() -> None:
+    """With no sys signal, mic uses the default VAD_MAX_BUFFER_SECONDS."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        # No sys capture, no recent sys timestamp.
+        app._sys_capture = None
+        app._last_sys_active_ts = None
+
+        assert app._is_sys_active() is False
+        assert app._mic_max_buffer_seconds() == app._cfg.VAD_MAX_BUFFER_SECONDS
+
+
+async def test_mic_max_buffer_shrinks_when_sys_buffer_has_audio() -> None:
+    """Real-time signal: if sys_capture.buffer_seconds > 0.5, sys is active."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        mock_sys = MagicMock()
+        mock_sys.buffer_seconds = 2.0  # currently capturing
+        app._sys_capture = mock_sys
+        app._last_sys_active_ts = None  # no recent batch yet — cold start
+
+        assert app._is_sys_active() is True
+        assert (
+            app._mic_max_buffer_seconds()
+            == app._cfg.VAD_MAX_BUFFER_SECONDS_WHEN_SYS_ACTIVE
+        )
+
+
+async def test_mic_max_buffer_shrinks_within_grace_window() -> None:
+    """Recent sys batch keeps sys 'active' for SYS_ACTIVE_GRACE_SECONDS."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        app._sys_capture = None  # buffer signal disabled
+        # Pretend a sys batch fired 2s ago (well inside the 5s grace window).
+        import time as _time
+
+        app._last_sys_active_ts = _time.monotonic() - 2.0
+
+        assert app._is_sys_active() is True
+        assert (
+            app._mic_max_buffer_seconds()
+            == app._cfg.VAD_MAX_BUFFER_SECONDS_WHEN_SYS_ACTIVE
+        )
+
+
+async def test_mic_max_buffer_returns_to_default_after_grace_expires() -> None:
+    """Once SYS_ACTIVE_GRACE_SECONDS passes, mic cap returns to default."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        app._sys_capture = None
+        import time as _time
+
+        # Last sys batch fired well past the grace window.
+        app._last_sys_active_ts = (
+            _time.monotonic() - app._cfg.SYS_ACTIVE_GRACE_SECONDS - 1.0
+        )
+
+        assert app._is_sys_active() is False
+        assert app._mic_max_buffer_seconds() == app._cfg.VAD_MAX_BUFFER_SECONDS
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_vad_transcribe_passes_shortened_max_buffer_when_sys_active(
+    mock_session_cls, mock_recorder_cls
+) -> None:
+    """When sys is active, _vad_transcribe must shrink the mic drain cap."""
+    mock_recorder = _mock_recorder()
+    mock_recorder.drain_to_silence.return_value = None  # don't care about result
+    mock_recorder_cls.return_value = mock_recorder
+    mock_session_cls.return_value = MagicMock()
+
+    transcriber = _mock_transcriber()
+
+    async with ScarecrowApp(transcriber=transcriber).run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        app._start_recording()
+        await pilot.pause(delay=0.3)
+        assert app.state is AppState.RECORDING
+
+        if app._batch_timer is not None:
+            app._batch_timer.pause()
+        app._mic_future = None
+
+        # Force sys-active state via the recent-batch timestamp.
+        import time as _time
+
+        app._sys_capture = None  # exercise the timestamp path
+        app._last_sys_active_ts = _time.monotonic()
+
+        mock_recorder.drain_to_silence.reset_mock()
+        app._vad_transcribe()
+        await pilot.pause()
+
+        assert mock_recorder.drain_to_silence.called
+        call = mock_recorder.drain_to_silence.call_args
+        assert (
+            call.kwargs.get("max_buffer_seconds")
+            == app._cfg.VAD_MAX_BUFFER_SECONDS_WHEN_SYS_ACTIVE
+        ), (
+            "Mic drain must use the shortened cap while sys is active, got "
+            f"{call.kwargs.get('max_buffer_seconds')!r}"
+        )
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_vad_transcribe_passes_default_max_buffer_when_sys_silent(
+    mock_session_cls, mock_recorder_cls
+) -> None:
+    """When sys has been silent, mic drain uses the default cap."""
+    mock_recorder = _mock_recorder()
+    mock_recorder.drain_to_silence.return_value = None
+    mock_recorder_cls.return_value = mock_recorder
+    mock_session_cls.return_value = MagicMock()
+
+    transcriber = _mock_transcriber()
+
+    async with ScarecrowApp(transcriber=transcriber).run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        app._start_recording()
+        await pilot.pause(delay=0.3)
+        assert app.state is AppState.RECORDING
+
+        if app._batch_timer is not None:
+            app._batch_timer.pause()
+        app._mic_future = None
+
+        app._sys_capture = None
+        app._last_sys_active_ts = None  # sys never fired
+
+        mock_recorder.drain_to_silence.reset_mock()
+        app._vad_transcribe()
+        await pilot.pause()
+
+        assert mock_recorder.drain_to_silence.called
+        call = mock_recorder.drain_to_silence.call_args
+        assert (
+            call.kwargs.get("max_buffer_seconds") == app._cfg.VAD_MAX_BUFFER_SECONDS
+        ), (
+            "Mic drain must use the default cap when sys is silent, got "
+            f"{call.kwargs.get('max_buffer_seconds')!r}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# _force_mic_drain_pending — consumed by _vad_transcribe
+# ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_force_mic_drain_causes_zero_max_buffer(
+    mock_session_cls, mock_recorder_cls
+) -> None:
+    """When _force_mic_drain_pending is True, _vad_transcribe must pass
+    max_buffer_seconds=0.0 to drain_to_silence and clear the flag."""
+    mock_recorder = _mock_recorder()
+    mock_recorder.drain_to_silence.return_value = None
+    mock_recorder_cls.return_value = mock_recorder
+    mock_session_cls.return_value = MagicMock()
+
+    transcriber = _mock_transcriber()
+
+    async with ScarecrowApp(transcriber=transcriber).run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        app._start_recording()
+        await pilot.pause(delay=0.3)
+        assert app.state is AppState.RECORDING
+
+        if app._batch_timer is not None:
+            app._batch_timer.pause()
+        app._mic_future = None
+
+        app._force_mic_drain_pending = True
+
+        mock_recorder.drain_to_silence.reset_mock()
+        app._vad_transcribe()
+        await pilot.pause()
+
+        assert mock_recorder.drain_to_silence.called
+        call = mock_recorder.drain_to_silence.call_args
+        assert call.kwargs.get("max_buffer_seconds") == 0.0, (
+            "_vad_transcribe must pass max_buffer_seconds=0.0 when "
+            "_force_mic_drain_pending is True, got "
+            f"{call.kwargs.get('max_buffer_seconds')!r}"
+        )
+        assert app._force_mic_drain_pending is False, (
+            "_force_mic_drain_pending must be cleared after _vad_transcribe consumes it"
+        )
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_force_mic_drain_flag_survives_busy_mic_future(
+    mock_session_cls, mock_recorder_cls
+) -> None:
+    """When _force_mic_drain_pending is True but the mic future is busy
+    (_reap_source_future returns False), the flag must survive the tick
+    so it applies on the next call."""
+    mock_recorder = _mock_recorder()
+    mock_recorder.drain_to_silence.return_value = None
+    mock_recorder_cls.return_value = mock_recorder
+    mock_session_cls.return_value = MagicMock()
+
+    transcriber = _mock_transcriber()
+
+    async with ScarecrowApp(transcriber=transcriber).run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        app._start_recording()
+        await pilot.pause(delay=0.3)
+        assert app.state is AppState.RECORDING
+
+        if app._batch_timer is not None:
+            app._batch_timer.pause()
+
+        # Simulate a busy mic future so _reap_source_future returns False
+        busy_future = MagicMock()
+        busy_future.done.return_value = False
+        app._mic_future = busy_future
+
+        app._force_mic_drain_pending = True
+
+        mock_recorder.drain_to_silence.reset_mock()
+        app._vad_transcribe()
+        await pilot.pause()
+
+        # drain_to_silence must NOT have been called (guarded by reap check)
+        assert not mock_recorder.drain_to_silence.called, (
+            "drain_to_silence must not be called when mic future is busy"
+        )
+        # Flag must still be set for next tick
+        assert app._force_mic_drain_pending is True, (
+            "_force_mic_drain_pending must persist when mic future is busy"
+        )
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_force_mic_drain_cleared_even_when_drain_returns_none(
+    mock_session_cls, mock_recorder_cls
+) -> None:
+    """_force_mic_drain_pending must be cleared even if drain_to_silence returns
+    None (buffer too short to flush) — must not retrigger on the next tick."""
+    mock_recorder = _mock_recorder()
+    mock_recorder.drain_to_silence.return_value = None  # nothing to flush
+    mock_recorder_cls.return_value = mock_recorder
+    mock_session_cls.return_value = MagicMock()
+
+    transcriber = _mock_transcriber()
+
+    async with ScarecrowApp(transcriber=transcriber).run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        app._start_recording()
+        await pilot.pause(delay=0.3)
+        assert app.state is AppState.RECORDING
+
+        if app._batch_timer is not None:
+            app._batch_timer.pause()
+        app._mic_future = None
+
+        app._force_mic_drain_pending = True
+
+        app._vad_transcribe()
+        await pilot.pause()
+
+        assert app._force_mic_drain_pending is False, (
+            "_force_mic_drain_pending must be cleared even when drain returns None"
+        )

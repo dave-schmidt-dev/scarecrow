@@ -142,29 +142,162 @@
 - Tests: `tests/test_html_report.py` (17 cases — section parsing, bucketing,
   task correspondence, outcomes block, JS hooks, escape safety)
 
-## Echo filter false positives on common-word overlap
-- Symptom (observed during two_column manual test, 2026-06-09): mic side silent
-  for 10–15s after sys audio (podcast) stops playing, even though mic level
-  shows active speech. Real Dave-voice transcripts dropped before reaching the
-  view.
-- Root cause: `scarecrow/echo_filter.py:109-120` — Jaccard similarity strategy
-  fires at ≥60% word-set overlap between mic and recent sys text. Casual
-  English with common words hits this threshold easily even when speech is
-  fully original. The consecutive-run strategy (≥8 matching words in a row
-  at `_MIN_CONSECUTIVE_RUN`) is what actually catches real echo; Jaccard is
-  just a false-positive generator
-- Cleanup window: 35s (`window_seconds=35.0` default) explains the delay —
-  sys content stays in the suppression buffer for 35s after audio stops
-- Fixes to consider, smallest first:
-  - Raise Jaccard threshold to 0.85 (rare to genuinely hit unless echoing)
-  - Add a minimum-distinct-word filter so common-word-only overlap doesn't
-    count (Jaccard over `text_words - STOPWORDS`)
-  - Drop the Jaccard strategy entirely and keep only consecutive-run
-  - Drop the window to 10s (matches sys VAD `MAX_BUFFER_SECONDS`)
-- Test plan: regression sample from a real session where mic dropouts were
-  observed; assert the mic transcript survives the filter
-- Out of scope for the two_column work — pre-existing behavior, just newly
-  visible because the empty mic column is glaring vs. an interleaved feed
+## Mic dropouts when sys audio bleeds continuously (fixed 2026-06-09)
+- [x] Symptom (observed during two_column manual test, 2026-06-09): mic side
+  silent for 10–15s after sys audio (podcast) stops playing, even though mic
+  level shows active speech. Real Dave-voice transcripts dropped.
+- [x] Real root cause (verified from `~/.cache/scarecrow/debug.log` of the
+  bug session, 2026-06-09 12:12-12:14):
+  - Two mic batches in that window were suppressed by the **consecutive-run**
+    strategy (not Jaccard): `run=39` and `run=45`. Both suppressed text was a
+    near-verbatim transcription of the playing podcast audio bleeding into
+    the mic — i.e. echo suppression was *correct*, not a false positive.
+  - The real bug is the **blast radius** of correct suppression: while sys
+    plays continuously, mic VAD never sees silence (speaker bleed = continuous
+    "speech"), so the mic buffer hits the 30s `VAD_MAX_BUFFER_SECONDS` cap and
+    force-flushes one giant batch. Any Dave speech mixed into that 30s window
+    gets discarded along with the echoed content (all-or-nothing).
+- [x] Fix: dynamic mic max-buffer driven by sys activity (`scarecrow/app.py`,
+  `scarecrow/config.py`):
+  - New config `VAD_MAX_BUFFER_SECONDS_WHEN_SYS_ACTIVE = 12` (down from 30,
+    up from initial-attempt 7 — see iteration note below)
+  - New config `SYS_ACTIVE_GRACE_SECONDS = 5.0` (post-batch grace window)
+  - App tracks `_last_sys_active_ts`; sys is "active" if the sys recorder's
+    current buffer has >0.5s of audio (real-time, covers cold start) OR a sys
+    batch passed the speech-ratio gate within the grace window.
+  - `_vad_transcribe` passes a dynamic `max_buffer_seconds` to mic
+    `drain_to_silence` via new `_mic_max_buffer_seconds()` helper.
+  - Tests: 8 new across `tests/test_app_vad_events.py`,
+    `tests/test_app_sys_vad.py`, `tests/test_config.py` (last enforces the
+    invariant `VAD_MAX_BUFFER_SECONDS_WHEN_SYS_ACTIVE > SYS_VAD_MAX_BUFFER_SECONDS`).
+- [x] Iteration note: first attempt set mic cap to 7s. Live test showed mic
+  transcripts duplicating into both columns — when mic cap < sys cap, mic
+  drains *before* sys and the echo filter has nothing in `_recent_sys` to
+  match against. The original 30s mic / 10s sys design encoded an invariant
+  (mic > sys) that I missed. Corrected to 12s and locked in by the new
+  `test_mic_cap_exceeds_sys_cap` invariant test.
+- Note about the original TODO entry: diagnosed Jaccard as cause based on
+  reasoning, not log evidence. Log evidence proved consecutive-run fired on
+  real echo; Jaccard never fired in the bug session. The prior fixes (raise
+  Jaccard, drop window, etc.) target a different bug class.
+
+## SHIPPED (2026-06-09): Dave's first ~4s of speech drops after podcast pause — approach 1 final
+
+**Status:** Approach 1 shipped in its final every-sys-batch form. Live-test results:
+- **Pause case verified:** Session 2026-06-09_15-43-59 — forced 4.2s mic batch suppressed `run=9` at 15:45:16, 61ms after the sys silence batch; user's counting speech transcribed fully. The forced flush works.
+- **Phase-drift leak found and fixed same day:** At 15:44:47 in the same session, mic 12s / sys 10s cap cadences drifted 2s/cycle, run-match decayed 26→13→8→no-match, and a full 12s bleed batch leaked into the mic column. The old 30s cap had been accidentally phase-locked (30=3×10). Trigger widened from silence-boundary-only to every speech-gated sys batch; `hit_silence` return-value change reverted as no longer needed.
+
+**Known limitations (residual open work):**
+- ~1.25s pause window: speech inside sys's 1250ms silence-detection window is still bundled with bleed in the forced batch.
+- Small-fragment trade-off: short mic bleed flushes (<8 matching words) can slip the consecutive-run filter as small fragments rather than full 12s sections leaking.
+
+**Next milestone: signal-level echo cancellation (AEC)**
+Approach 3 (Apple voice-processing I/O) is the structural fix to plan later:
+`setVoiceProcessingEnabled` on AVAudioEngine input, dual-stream (processed for STT / raw for archive). Eliminates bleed at the audio level rather than the transcript level.
+
+**Historical context (attempts, regressions, mechanism):**
+
+**Why it happened (mechanism):**
+1. While podcast plays, mic VAD never sees 1250ms silence (speaker bleed is
+   continuous "speech"), so mic buffer hits its 12s hard cap and drains as
+   one giant batch.
+2. The batch text is dominated by echoed podcast content → consecutive-run
+   matches (`run >= 8`) against `_recent_sys` → whole batch suppressed.
+3. If Dave starts speaking inside this 12s window (e.g., as the podcast
+   fades out), his first few seconds are in the suppressed batch and lost.
+4. Once the bleed-dominated batch finally drains, the NEXT mic batch is
+   pure Dave (no bleed) and passes through fine.
+
+**The critical invariant (DON'T VIOLATE):**
+
+> **Mic batches must not complete faster than the matching sys batch.**
+
+If mic finishes before sys, `is_echo()` checks against an empty (or stale)
+`_recent_sys` and mic bleed leaks through as a "real" transcript —
+duplicate text appears in BOTH columns. This is the failure mode of all
+regressed attempts.
+
+**Attempts that REGRESSED (reverted):**
+
+1. **Mic cap = 7s** (initial attempt). Made mic drain BEFORE sys when both
+   hit their caps under continuous bleed. Mic leaked through. Verified in
+   `debug.log` 2026-06-09 14:30:00, 14:30:26 — 7.1s mic batches completed
+   with NO suppression log; matching 10s sys batches arrived 3s later.
+
+2. **Mic `min_silence_ms = 400` while sys active** (second attempt). The
+   400ms threshold caused mic VAD to fragment on the podcast's natural
+   micro-pauses (breaths, speaker switches) that sys's 1250ms threshold
+   didn't catch. Mic produced many short (1-4s) batches before sys's first
+   10s batch landed. Verified in session `~/recordings/2026-06-09_15-03-01/`:
+   ```
+   15:03:05 mic: "reading the audiobook it's like oh hm you don't sound horse at all"
+   15:03:11 sys: "recording the audiobook this last oh you don't sound hoarse at all..."
+   ```
+   Mic beat sys by 6 seconds → leaked through. (Same invariant violation,
+   different mechanism.)
+
+**Approach 1 (shipped):** `_force_mic_drain_pending` flag set after every
+   speech-gated sys batch. Next `_vad_transcribe` call passes
+   `max_buffer_seconds=0.0` to force-flush. Ordering invariant preserved:
+   flag only set after sys batch is submitted to the executor; mic's forced
+   drain arrives later on the shared single-worker queue. The mic flush is
+   queued behind every sys batch, so mic batch boundaries become phase-locked
+   to sys batch boundaries by construction.
+   - Test coverage: 9 tests in `test_app_sys_vad.py` and `test_app_vad_events.py`
+     (see HISTORY.md 2026-06-09 second bug entry).
+
+**Approach 2 (future option): Partial sub-batch suppression.** When
+   consecutive-run finds a match of length N starting at mic-word index I,
+   suppress only `mic_words[I:I+N]` and emit `mic_words[:I]` and
+   `mic_words[I+N:]` as separate transcripts (each subject to its own echo
+   check). Fundamentally fixes the all-or-nothing problem.
+   - Implementation: modify `_is_duplicate` in `scarecrow/echo_filter.py` to
+     return `(suppress: bool, kept_prefix: str | None, kept_suffix: str | None)`
+     instead of just bool. Caller (`_on_batch_result` in app.py) then writes
+     the prefix/suffix as separate transcripts.
+   - Risks: mid-sentence splits read awkwardly; needs minimum-length guards
+     (e.g., only emit kept fragments >= 3 words); needs deterministic word-
+     offset reconstruction from `text.split()` which loses original spacing.
+   - Test plan: extend `tests/test_echo_filter.py` with prefix-only,
+     suffix-only, prefix+suffix, and "whole batch is echo" cases.
+
+**Approach 3 (future — structural fix): Signal-level AEC.** See "Next
+   milestone" above. Out of scope for now.
+
+**Files of interest:**
+- `scarecrow/echo_filter.py` — `EchoFilter`, `is_echo`, `_is_duplicate`,
+  consecutive-run logic (line 89-107). Note: the "consecutive-run" check
+  uses `other_word_set` (unordered bag), not word order. The strategy name
+  is a slight misnomer — it means "N consecutive mic words each appear
+  somewhere in sys's word bag," not "N words in the same order."
+- `scarecrow/app.py:1110-1145` — `_on_batch_result` and `_on_sys_batch_result`
+  (the echo filter wiring). Note that `is_sys_echo` is defined but never
+  called — sys is never suppressed by design (it's the authoritative
+  source).
+- `scarecrow/app.py:1369-1437` — `_is_sys_active`, `_mic_max_buffer_seconds`,
+  `_vad_transcribe`, the drain call.
+- `scarecrow/app.py:1613-1627` — `_on_vad_poll`, which enforces sys-first
+  drain order within a single poll tick.
+- `scarecrow/recorder.py:246-342` — `drain_buffer` (unconditional drain)
+  vs. `drain_to_silence` (silence-boundary or hard-cap drain).
+- `scarecrow/sys_audio.py:42-290` — `SystemAudioCapture`, `buffer_seconds`,
+  `drain_to_silence`.
+
+**Sample sessions for reference:**
+- `~/recordings/2026-06-09_14-49-54/` — 12s blast radius case (Dave's
+  first ~4s lost after podcast pause). FLAC audio + JSONL preserved.
+- `~/recordings/2026-06-09_15-03-01/` — silence-ms regression evidence
+  (mic leaking duplicate podcast transcripts).
+- `~/recordings/2026-06-09_14-30-19/` — cap=7s regression evidence.
+- `~/recordings/2026-06-09_15-43-59/` — phase-drift leak evidence (run=26→13→8→leak)
+  and pause-fix confirmation (forced flush at 15:45:16).
+
+**Debug log:** `~/.cache/scarecrow/debug.log` (rotating, currently has all
+2026-06-09 sessions). Echo suppressions log as
+`scarecrow.echo_filter DEBUG Echo suppressed mic→sys (run=N): <text>`.
+Parakeet inferences log with duration: `scarecrow.transcriber DEBUG
+parakeet: N.Ns audio → Nms wall (RTF 0.XXXX)`. Cross-reference the
+inference completion times against the JSONL `transcript` events.
 
 ## Bare `/t` (and `/c`) as semantic markers for the summarizer
 - Mirror the bare-`/sp` precedent (which signals "speakers exist, run diarization
