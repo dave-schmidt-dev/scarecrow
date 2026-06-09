@@ -1,0 +1,93 @@
+# Tasks
+
+Status key: `pending | in progress | done | blocked`
+
+## Rules
+
+- Never overwrite — always append.
+- Update status as work progresses.
+- Only mark `done` after verification (tests pass, behavior confirmed).
+- New sessions get new timestamped sections.
+- Keep tasks small and actionable — one unit of work each.
+
+## [2026-06-09] — Migrated from TODO.md (doc restructure)
+
+### Task 1: Signal-level echo cancellation (AEC)
+- **Status:** pending
+- **Description:** Structural fix for speaker-bleed echo; replaces transcript-level suppression races. Use Apple voice-processing I/O (`setVoiceProcessingEnabled` on AVAudioEngine input node; system output is the far-end reference), dual-stream capture (processed stream for STT, raw stream for the archived WAV/FLAC). Recommend a spike first: measure what voice processing does to mic character (band-limiting, AGC, noise suppression) and its interaction with gain presets and VAD thresholds.
+- **Context:**
+  - The critical invariant of the current transcript-level design: mic batches must never complete before the matching sys batch (echo filter can only match against already-transcribed sys text). Currently held by sys-first drain order in `_on_vad_poll` plus mic force-drains phase-locked to every speech-gated sys batch.
+  - Known limitations of the shipped fix: ~1.25s pause window (speech inside sys's silence-detection window still bundles with bleed) and short bleed flushes (<8 matching words) can slip the consecutive-run filter as small fragments.
+  - Fallback if AEC stalls — approach 2, partial sub-batch suppression: `_is_duplicate` in `scarecrow/echo_filter.py` returns (suppress, kept_prefix, kept_suffix); caller emits kept fragments (min-length guard >= 3 words). Risks: mid-sentence splits, word-offset reconstruction from text.split().
+  - Code notes: the echo filter's "consecutive-run" strategy matches mic words against the sys word *bag* (unordered), not word order; `is_sys_echo` exists but is deliberately never called (sys is the authoritative source, never suppressed).
+  - Evidence sessions in ~/recordings/: 2026-06-09_14-49-54 (blast radius), 2026-06-09_14-30-19 (cap=7s regression), 2026-06-09_15-03-01 (silence-ms regression), 2026-06-09_15-43-59 (phase-drift leak + pause-fix confirmation). Debug log: ~/.cache/scarecrow/debug.log — suppressions log as `Echo suppressed mic→sys (run=N): ...`.
+- **Blocked by:** none
+- **Tests:** spike first (no formal tests until approach is chosen); done-when conditions require: bleed attenuated at signal level such that podcast audio over speakers produces no mic-column transcripts with the echo filter disabled, live-tested across continuous playback + pause-and-speak; raw archive audio unaffected; tests cover the dual-stream plumbing.
+- **Done when:**
+  - Bleed is attenuated at the signal level such that podcast audio over speakers produces no mic-column transcripts with the echo filter disabled
+  - Live-tested across continuous playback + pause-and-speak scenarios
+  - Raw archive audio unaffected (dual-stream: processed for STT, raw for WAV/FLAC)
+  - Tests cover the dual-stream plumbing
+
+### Task 2: Voice fingerprint library
+- **Status:** pending
+- **Description:** Build speaker profiles from review-pass confirmations. Store confirmed speaker samples to `known_speakers/<name>.npy`. Use learned embeddings for next-session prefill (faster speaker ID, fewer user corrections). Fallback: LLM self-intro extraction from transcript if fingerprint match is low-confidence (leverage already-loaded Gemma for "extract all self-introductions" as a post-diarization step).
+- **Blocked by:** none
+- **Tests:** manual verification on a multi-session recording set
+- **Done when:**
+  - A confirmed speaker in session N is auto-suggested in session N+1
+
+### Task 3: Bare `/t` (and `/c`) as semantic markers for the summarizer
+- **Status:** pending
+- **Description:** Mirror the bare-`/sp` precedent. Add bare-`/t` (and likely bare-`/c`) as a no-arg variant that drops a zero-content `[TASK]` (or `[CONTEXT]`) event into the transcript at the current elapsed time — a hint to the summarizer LLM that "something task-worthy happened here" without the user having to pause and type wording mid-call. Useful when speakers are mid-thought and the user wants to flag the *moment* for later review rather than transcribing the task themselves; the surrounding ±N seconds of transcript become the implicit task content. Summarizer wiring: treat bare-`[TASK]` events as a stronger weighting signal for the Tasks/TODOs section than ordinary transcript text — the LLM should promote the nearby content into a structured task even without a verb. HTML report: render the zero-content TASK callout with a "flag" glyph (different from the explicit amber callouts) and pull the preceding transcript line as the preview text so the inline rail still reads. Out of scope: rebinding existing `/task <text>` behavior — additive only.
+- **Blocked by:** none
+- **Tests:** parser accepts bare `/t` (no args) and emits a zero-content event; summarizer prompt includes a one-line note about how to interpret them; HTML report renders the flag-style callout
+- **Done when:**
+  - Parser accepts bare `/t` with no args and emits a zero-content `[TASK]` event
+  - Summarizer prompt treats zero-content `[TASK]` events as a stronger weighting signal
+  - HTML report renders a flag-style callout (distinct from explicit amber callouts) with preceding transcript line as preview
+
+### Task 4: Ship-quality summarizer backend (cloud opt-in)
+- **Status:** pending
+- **Description:** Local Gemma 4 26B MoE (MLX) is the default — fast, private, accurate enough for typical calls. Add optional `--summarizer-backend=claude` / `=gpt` flag for "ship quality" runs (board calls, legal review, multi-hour sessions where local drifts). Implementation: thin shim that pipes the same system+user prompt to `claude -p` or `codex exec`; reuses `_strip_reasoning()` and the structured 3-section output contract. Don't disturb the local default flow — additive, opt-in per session. Consider: cost guard (token cap before invocation), Bitwarden Secrets Manager for API keys. Trigger options: CLI flag, env var, or re-run via `scripts/resummarize.py --backend claude`.
+- **Blocked by:** none
+- **Tests:** unit tests for the shim; integration test against a real session with mock backend
+- **Done when:**
+  - `--summarizer-backend=claude` (or `=gpt`) produces a valid structured summary
+  - Local default path is unchanged
+  - Cost guard and BWS key injection are in place
+
+### Task 5: Meeting PDF artifact on session end
+- **Status:** pending
+- **Description:** On session end, auto-generate a readability-formatted HTML → PDF of the meeting alongside summary.md. Prototype done by hand for the 2026-05-27 AJ client call: themed sections + scannable callout boxes (e.g. "possible hallucinations / mistakes to fact-check", "numbers to verify"), colour pills per item type (verify / add / reframe / fix), speaker-attribution header. Render path: headless Chrome `--headless --print-to-pdf` (no weasyprint/wkhtmltopdf on the box; pandoc has no PDF engine installed) — keep the renderer swappable. Drive layout from the existing summary structure (exec summary / key points / [TASK] / [NOTE]); the callout buckets map naturally onto tags.
+- **Blocked by:** none
+- **Tests:** headless Chrome render produces a valid PDF; layout smoke-tested against a real session
+- **Done when:**
+  - PDF artifact is generated alongside summary.md on session end
+  - Open Qs resolved: default on or opt-in flag? where to write (session dir vs Obsidian)? template theming
+
+### Task 6: Live captions (speculative)
+- **Status:** pending
+- **Description:** Short-buffer preview via Parakeet, replaced by VAD-final text. Parakeet at 0.010x RTF makes less than 1s preview latency feasible. Speculative text visually distinct from committed transcript. No Apple Speech dependency — pure Parakeet path. An exploratory prototype already exists at `scripts/live_caption_prototype.py`.
+- **Blocked by:** none
+- **Tests:** exploratory / prototype phase; formal tests TBD when approach is chosen
+- **Done when:**
+  - Speculative captions appear in the TUI with <1s latency and are replaced by VAD-final text on commit
+
+### Task 7: Todoist integration
+- **Status:** pending
+- **Description:** Push `[TASK]` items to Todoist at session end (or on demand).
+- **Blocked by:** none
+- **Tests:** mock Todoist API; verify task items are pushed with correct content
+- **Done when:**
+  - `[TASK]` items from a session are pushed to Todoist and visible in the inbox
+
+### Task 8: Upgrade mlx-vlm 0.4.3 → 0.4.4+
+- **Status:** pending
+- **Description:** The current venv has mlx-vlm 0.4.3 (verified via `uv pip list` on 2026-06-09). The newer release includes Gemma 4 fixes for processor config, chunked prefill, and vision+text degradation.
+- **Blocked by:** none
+- **Tests:** `scripts/resummarize.py` on a recent session produces a normal summary with no behavior regressions
+- **Done when:**
+  - venv upgraded to mlx-vlm 0.4.4+
+  - `scripts/resummarize.py` on a recent session produces a normal summary
+  - No behavior regressions observed

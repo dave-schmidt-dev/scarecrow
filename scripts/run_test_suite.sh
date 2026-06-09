@@ -55,6 +55,9 @@ TEST_FILES=(
   tests/test_two_column_view.py
   tests/test_app_two_column.py
   tests/test_tui_snapshots.py
+  tests/test_coreaudio_helpers.py
+  tests/test_html_report.py
+  tests/test_speaker_review.py
 )
 
 PER_TEST_TIMEOUT=120  # seconds per test file

@@ -12,9 +12,14 @@ Scarecrow uses parakeet-mlx for accurate batch transcription. You can attach tim
 
 ## Bug Tracking
 
-Bug entries live inline in [HISTORY.md](HISTORY.md) under their date heading as `### [BUG-...]` sections. Future fixes must follow these rules:
+Bug entries live inline in [HISTORY.md](HISTORY.md) under their date heading. Two heading forms are used in practice:
 
-- Add a `### [BUG-]` entry under the current date in `HISTORY.md` whenever a bug is found, investigated, worked around, or fixed.
+- `### [BUG-<slug>]` — formal bug entries; the pre-commit hook enforces that any such entry marked `- Status: squashed` must include a `- Regression test:` line referencing a test path (`tests/`) or test node (`::`).
+- `### [bug] <description>` — lightweight bug entries (lowercase); not enforced by the hook but follow the same documentation conventions.
+
+Future fixes must follow these rules:
+
+- Add a bug entry under the current date in `HISTORY.md` whenever a bug is found, investigated, worked around, or fixed.
 - A bug is not considered squashed until a regression test exists for the exact failing logic path and that test passes.
 - Do not rely on heavily mocked alternate paths to declare a bug fixed.
 - Record temporary mitigations as workarounds until the root cause is actually fixed.
@@ -148,8 +153,6 @@ Two summarizer backends are available:
 
 Both backends load the model in-process — no server needed.
 
-> **Maintainer note:** On the next Scarecrow work session, upgrade `.venv`'s `mlx-vlm` from `0.4.3` to `0.4.4` (or the latest compatible patch) before chasing Gemma 4 summarizer behavior. The newer release includes Gemma 4 fixes for processor config, chunked prefill, and vision+text degradation.
-
 If `OBSIDIAN_VAULT_DIR` is set in `scarecrow/config.py` (defaults to `~/Library/Mobile Documents/iCloud~md~obsidian/Documents/Transcriptions Summaries`), summaries are automatically copied into that directory. Set it to `None` to disable. **Note:** the default path is inside iCloud Drive, so summaries will sync to the cloud if that vault exists on your machine.
 
 If the model produces only reasoning with no structured output, the summarizer automatically retries with a forced prefix. If both attempts fail, `summary.md` contains error details and a retry command:
@@ -218,7 +221,7 @@ The parakeet model is preloaded during the prepare phase before the TUI launches
 
 ### Architecture
 
-Scarecrow uses parakeet-mlx as its sole transcription engine. A 16kHz audio stream is buffered and fed to the model using VAD-based chunking — audio drains at natural speech pauses (1250ms+ silence) with a 30-second hard max for continuous speech, polled every 150ms. Audio capture, transcription, and the TUI all run in a single process.
+Scarecrow uses parakeet-mlx as its sole transcription engine. A 16kHz audio stream is buffered and fed to the model using VAD-based chunking — audio drains at natural speech pauses (1250ms+ silence), with a 30-second hard cap for continuous mic speech (shortened to 12 seconds while system audio is active). When system audio is on, mic flushes are additionally phase-locked to sys batch boundaries so the echo filter always checks mic text against already-transcribed sys audio. Polling runs every 150ms. Audio capture, transcription, and the TUI all run in a single process.
 
 **Hallucination prevention:** Before sending audio to Parakeet, the VAD checks the speech-frame ratio of drained audio — if fewer than 15% of chunks contain speech energy (`VAD_MIN_SPEECH_RATIO`), the buffer is silently dropped. After transcription, a post-inference filter catches repeated-word hallucinations (e.g., "the the the the").
 
@@ -318,7 +321,7 @@ Some MLX-backed dependencies can abort the interpreter during Metal device initi
 
 Pre-commit hooks run ruff (lint + format) and vulture automatically.
 
-When fixing bugs, add a `### [BUG-]` entry under the current date in `HISTORY.md` and add or extend the matching regression test in the same change.
+When fixing bugs, add a bug entry under the current date in `HISTORY.md` (either `### [BUG-<slug>]` or `### [bug] <description>`) and add or extend the matching regression test in the same change.
 
 ### Git hooks
 
@@ -359,50 +362,41 @@ Detailed error output is written to `~/.cache/scarecrow/debug.log`. Check this f
 
 ```
 scarecrow/
-  __main__.py        # entry point, model preloading, startup output
-  app.py             # Textual TUI, batch transcription scheduling, notes pane
-  config.py          # audio settings, parakeet model config, defaults
-  diarizer.py        # post-session speaker diarization via pyannote-audio
-  recorder.py        # sounddevice audio capture + WAV writing
-  runtime.py         # HF offline bootstrap, parakeet model manager
-  session.py         # timestamped session dirs + transcript files
-  summarizer.py      # LLM summarization via llama-cpp-python or mlx-vlm
-  transcriber.py     # VAD-based parakeet-mlx batch transcription
+  __main__.py        # entry point (`python -m scarecrow`), model preloading, startup output
+  _coreaudio.py      # low-level CoreAudio/CoreFoundation ctypes helpers (process tap, device config)
+  app.py             # Textual TUI application, VAD scheduling, echo filter wiring, notes pane
   app.tcss           # TUI stylesheet
+  audio_tap.py       # macOS Process Tap API — system audio capture without BlackHole
+  config.py          # constants and default configuration (VAD, summarizer, session settings)
+  diarizer.py        # post-session speaker diarization via pyannote-audio; label_events()
+  echo_filter.py     # bidirectional echo suppression for dual-channel audio (mic ↔ sys)
+  html_report.py     # renders summary.html from summary.md + transcript events (no LLM calls)
+  recorder.py        # sounddevice InputStream audio capture + WAV writing
+  runtime.py         # HF offline bootstrap and parakeet model manager
+  session.py         # timestamped session directories and transcript JSONL files
+  speaker_review.py  # interactive post-diarization speaker-cluster review (stdin/stdout injectable)
+  summarizer.py      # LLM summarization (MLX default, GGUF fallback); permanent-context loading
+  summary_review.py  # interactive post-call summary review helpers
+  sys_audio.py       # system audio capture (WAV archival + VAD drain buffer for transcription)
+  task_review.py     # interactive post-call task review with LLM-assisted refinement
+  transcriber.py     # VAD-based parakeet-mlx batch transcription
+  two_column_view.py # time-bucketed two-column transcript view (pure Rich rendering, no Textual)
 assets/
   scarecrow-icon.svg # app icon
 scripts/
   setup.py           # bootstrap: checks prereqs, installs deps, shows config + launch options
   resummarize.py     # re-run diarization (--diarize) and/or summarization on an existing session
+  report.py          # generate daily or weekly session roll-up reports
+  run_test_suite.sh  # isolated per-file test runner (always use this, never raw pytest)
+  replay_test.py     # feed a recorded WAV through the VAD pipeline for offline regression testing
+  vad_sweep.sh       # multi-session VAD parameter sweep with WER as primary metric
+  cleanup.py         # bulk-discard brief sessions to .discarded/ (recoverable)
+  launch.sh          # iTerm2 launcher shim (workaround for Python 3.12 .pth regression)
 examples/
   scarecrow-iterm-profile.json  # iTerm2 dynamic profile template
 tests/
-  helpers.py             # shared mock factories (_mock_recorder, _mock_transcriber, etc.)
-  test_app.py            # TUI launch and core integration tests
-  test_app_infobar.py    # InfoBar rendering and widget configuration
-  test_app_notes.py      # note submission and note events
-  test_app_shutdown.py   # shutdown, cleanup, flush, circuit breaker
-  test_app_recording.py  # recording state transitions, preflight, divider throttle
-  test_app_vad_events.py # VAD gating, transcript events, JSONL timestamps
-  test_app_sys_audio.py  # sys audio capture lifecycle, echo filter, quit paths
-  test_app_mute_controls.py  # mic and sys mute/unmute controls
-  test_app_sys_vad.py    # system audio VAD and auto-segmentation
-  test_app_context_menu.py   # context menu, click-to-mute, mute transcript events
-  test_audio_tap.py     # Process Tap lifecycle, version gate, cleanup
-  test_diarizer.py       # speaker diarization parser, labeling, JSON schema
-  test_echo_filter.py    # echo filter unit tests
-  test_integration.py    # real-model pipeline tests (opt-in, @pytest.mark.integration)
-  test_jsonl_schema.py   # JSONL event schema validation
-  test_pipeline.py       # transcription pipeline tests
-  test_recorder.py       # audio recorder unit tests
-  test_repo_policy.py    # repo policy enforcement tests
-  test_report.py         # report generation tests
-  test_session.py        # session/file management tests
-  test_setup.py          # setup script tests
-  test_startup.py        # startup smoke tests (imports, HF offline, model load)
-  test_summarizer.py     # summarizer unit tests
-  test_task_review.py    # post-call task review tests
-  test_suite_runner.py   # test runner infrastructure tests
-  test_sys_audio.py      # system audio capture unit tests
-  test_transcriber.py    # batch transcription tests
+  One test file per module or feature area; shared mock factories in tests/helpers.py.
+  Run via scripts/run_test_suite.sh (never raw pytest) — each file runs in its own subprocess
+  for clean PortAudio teardown. Integration tests (@pytest.mark.integration) are opt-in and
+  not included in the default suite.
 ```
