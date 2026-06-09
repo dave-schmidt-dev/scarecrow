@@ -89,7 +89,7 @@ sc --sys-only        # system audio only (no mic)
 - `/task` or `/t` — submit note tagged `[TASK]`
 - `/flush` or `/f` — force-flush the audio buffer (transcribe immediately)
 - `/context` or `/c` — add background context (spelling, names — improves summary accuracy, not surfaced directly)
-- `/speakers` or `/sp` — set speaker names for post-session diarization (e.g. `/sp mic:Dave sys:Mike,Justin`)
+- `/speakers` or `/sp` — opt in to speaker diarization with optional name hints (see Speaker Review section below)
 - no prefix — submit note tagged `[NOTE]` (default)
 
 **Help:**
@@ -158,6 +158,25 @@ scarecrow reprocess --latest              # re-diarize + re-summarize most recen
 scarecrow reprocess ~/recordings/<dir>    # explicit session directory
 scarecrow reprocess --latest --no-diarize # re-summarize only (skip diarization)
 ```
+
+### Speaker review and diarization
+
+When you use the `/speakers` (or `/sp`) command, the Notes label morphs into a live format hint that shows you the expected syntax in real time as you type. The parser is tolerant of the common mistake of running prefixes together (e.g., `mic:Dave,sys:Mike` gets auto-corrected to `mic:Dave sys:Mike`).
+
+Bare `/sp` with no arguments opts you into speaker diarization without requiring upfront name guesses. Pyannote auto-detects the cluster count. After diarization completes, a stdin prompt walks you through naming each detected speaker cluster:
+
+```
+Cluster 1 (SPEAKER_00) - speaking time: 4m 23s
+  Sample: "Well, let's talk about the product roadmap…"
+  
+Enter speaker name (or press Enter to skip): Dave
+```
+
+The system shows you up to 2 longest sample utterances per cluster so you can confirm identities, and pre-fills suggestions from any `/sp` note you entered during recording. Your answers persist to `<session>/speakers.json`, which the summarizer reads in preference to fallback position-order mapping. This fixes the long-standing issue where pyannote's arbitrary `SPEAKER_00`/`SPEAKER_01` ordering landed names on the wrong clusters roughly half the time.
+
+The review prompt is injected safely (stdin/stdout are injectable for testing) and includes a TTY guard to prevent hangs in headless or cron environments.
+
+If you'd rather provide explicit name mappings upfront, the old syntax still works: `/sp mic:Dave sys:Mike,Justin` will use those hints as prefill suggestions during review.
 
 ### Daily and weekly reports
 

@@ -633,7 +633,10 @@ def extract_speaker_samples(
         if not text:
             continue
         elapsed = int(ev.get("elapsed", 0))
-        for label, segs in cluster_segments.items():
+        # Sorted iteration so events at exact cluster boundaries attribute
+        # deterministically to the lower-sorted label, not dict insertion order.
+        for label in sorted(cluster_segments.keys()):
+            segs = cluster_segments[label]
             matched = False
             for start, end, offset in segs:
                 audio_pos = elapsed - offset

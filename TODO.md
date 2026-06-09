@@ -65,15 +65,26 @@
 - [x] Replace Gemma 3 27B (GGUF) with Gemma 4 26B MoE (MLX) — 8x faster, 2.4x less RAM, comparable quality
 - [x] Remove SUMMARIZER_MIN_CTX (128K floor) — dynamic sizing handles this correctly
 
-## Diarization (evaluated — integration planned)
+## Diarization (core integration done)
 - [x] Benchmark pyannote-audio 4.0 with speaker-diarization-3.1 model
   - 95.2% accuracy on compressed mono Signal call audio (2 speakers, human-annotated ground truth)
   - MPS acceleration: 0.04x RTF (38-min file in 91s), identical accuracy to CPU
   - community-1 model tested: no improvement over 3.1
   - Results: `benchmarks/diarization_eval/`
-- [x] Integration: `/speakers mic:Dave sys:Mike,Justin` command, post-session diarization, speaker-attributed summaries
+- [x] Integration: `/speakers` command, post-session diarization, speaker-attributed summaries
   - Plan: `~/.claude/plans/majestic-noodling-toast.md` (reviewed by contrarian x2 + Codex)
   - New `scarecrow/diarizer.py` module, summarizer prompt changes, MPS default with CPU fallback
+  - Live format hints in Notes label when typing `/sp` or `/speakers `
+  - Parser tolerates common prefix-glue mistakes (auto-spaces `mic:Dave,sys:Mike` → `mic:Dave sys:Mike`)
+  - Bare `/sp` opts into diarization-with-review (pyannote auto-detects clusters, user names from samples)
+  - Speaker mappings persist to `<session>/speakers.json` (wins over position-order fallback)
+  - Post-diarization stdin prompt with sample utterances, prefill suggestions, injectable I/O for testing
+  - TTY guard prevents hangs in headless/cron environments (2026-06-08)
+- [ ] Voice fingerprint library — build speaker profiles from review-pass confirmations
+  - Store confirmed speaker samples to `~/Documents/Projects/scarecrow/known_speakers/<name>.npy`
+  - Use learned embeddings for next-session prefill (faster speaker ID, fewer user corrections)
+  - Fallback: LLM self-intro extraction from transcript if fingerprint match is low-confidence
+    (leverage already-loaded Gemma for "extract all self-introductions" as a post-diarization step)
 
 ## Auto-summarization (done)
 - Local LLM summarization on shutdown via Gemma 4 26B MoE (MLX default, GGUF fallback)

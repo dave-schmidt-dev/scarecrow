@@ -341,3 +341,63 @@ async def test_mn_command_renames_session(mock_session_cls, mock_recorder_cls) -
         await pilot.pause()
 
         mock_session.rename.assert_called_once_with("Standup with Team")
+
+
+# ---------------------------------------------------------------------------
+# _notes_label_for — pure helper, no TUI needed
+# ---------------------------------------------------------------------------
+
+
+class TestNotesLabelFor:
+    """Direct unit tests for the _notes_label_for pure helper."""
+
+    def _make_app(self) -> ScarecrowApp:
+        from scarecrow.app import ScarecrowApp
+
+        return ScarecrowApp()
+
+    def test_non_sp_command_returns_default_label(self) -> None:
+        app = self._make_app()
+        result = app._notes_label_for("/task do something")
+        assert result == app._DEFAULT_NOTES_LABEL
+
+    def test_empty_input_returns_default_label(self) -> None:
+        app = self._make_app()
+        assert app._notes_label_for("") == app._DEFAULT_NOTES_LABEL
+
+    def test_sp_alone_returns_hint_empty(self) -> None:
+        app = self._make_app()
+        assert app._notes_label_for("/sp") == app._SPEAKERS_HINT_EMPTY
+
+    def test_speakers_alone_returns_hint_empty(self) -> None:
+        app = self._make_app()
+        assert app._notes_label_for("/speakers") == app._SPEAKERS_HINT_EMPTY
+
+    def test_sp_with_mic_and_sys_renders_preview(self) -> None:
+        app = self._make_app()
+        result = app._notes_label_for("/sp mic:Dave sys:Mike,Justin")
+        assert "mic: Dave" in result
+        assert "sys: Mike, Justin" in result
+        assert "preview" in result
+
+    def test_speakers_long_form_with_args_renders_preview(self) -> None:
+        app = self._make_app()
+        result = app._notes_label_for("/speakers sys:Alice,Bob")
+        assert "sys: Alice, Bob" in result
+
+    def test_sp_with_bare_names_renders_mic_preview(self) -> None:
+        """Bare names (no prefix) are treated as mic speakers in the hint."""
+        app = self._make_app()
+        result = app._notes_label_for("/sp Dave Sarah")
+        assert "mic: Dave, Sarah" in result
+
+    def test_sp_with_only_whitespace_args_returns_hint_empty(self) -> None:
+        """'/sp ' (trailing space, no real content) should show the empty hint."""
+        app = self._make_app()
+        result = app._notes_label_for("/sp   ")
+        assert result == app._SPEAKERS_HINT_EMPTY
+
+    def test_case_insensitive_prefix(self) -> None:
+        app = self._make_app()
+        result = app._notes_label_for("/SP mic:Dave")
+        assert "mic: Dave" in result

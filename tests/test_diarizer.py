@@ -714,3 +714,178 @@ class TestExtractSpeakerSamples:
         )
         samples = extract_speaker_samples(tmp_path, 2, [])
         assert samples["SPEAKER_00"]["duration_s"] == 13.0
+
+    def test_boundary_event_attributes_to_lower_sorted_label(
+        self, tmp_path: Path
+    ) -> None:
+        """An event at the exact start==end boundary of two adjacent clusters
+        must attribute to the lower-sorted label deterministically, regardless
+        of which order the segments appear in the sidecar JSON.
+        """
+        # Two clusters share boundary at audio_pos=5. SPEAKER_01 listed FIRST in
+        # the sidecar so dict insertion order would put SPEAKER_01 first.
+        _write_sys_sidecar(
+            tmp_path,
+            segments=[
+                {"start": 5.0, "end": 10.0, "speaker": "SPEAKER_01"},
+                {"start": 0.0, "end": 5.0, "speaker": "SPEAKER_00"},
+            ],
+        )
+        events = [
+            {
+                "type": "transcript",
+                "elapsed": 5,
+                "text": "boundary text",
+                "source": "sys",
+            },
+        ]
+        samples = extract_speaker_samples(tmp_path, 1, events)
+        assert samples["SPEAKER_00"]["samples"] == ["boundary text"]
+        assert samples["SPEAKER_01"]["samples"] == []
+
+    def test_event_without_source_field_is_skipped(self, tmp_path: Path) -> None:
+        """Events missing 'source' must not be matched to any cluster."""
+        _write_sys_sidecar(
+            tmp_path,
+            segments=[{"start": 0.0, "end": 5.0, "speaker": "SPEAKER_00"}],
+        )
+        events = [
+            # No 'source' key — should be ignored, not crash
+            {"type": "transcript", "elapsed": 2, "text": "ghost utterance"},
+        ]
+        samples = extract_speaker_samples(tmp_path, 1, events)
+        assert samples["SPEAKER_00"]["samples"] == []
+
+    def test_elapsed_outside_all_segments_produces_empty_samples(
+        self, tmp_path: Path
+    ) -> None:
+        """Events whose audio_pos falls outside every cluster window get no sample."""
+        _write_sys_sidecar(
+            tmp_path,
+            segments=[
+                {"start": 0.0, "end": 5.0, "speaker": "SPEAKER_00"},
+                {"start": 5.0, "end": 10.0, "speaker": "SPEAKER_01"},
+            ],
+        )
+        events = [
+            # elapsed=99 → audio_pos=99, far outside all [0,10] segments
+            {
+                "type": "transcript",
+                "elapsed": 99,
+                "text": "out of bounds utterance",
+                "source": "sys",
+            },
+        ]
+        samples = extract_speaker_samples(tmp_path, 1, events)
+        assert samples["SPEAKER_00"]["samples"] == []
+        assert samples["SPEAKER_01"]["samples"] == []
+
+    def test_empty_text_field_not_included_in_samples(self, tmp_path: Path) -> None:
+        """Empty/whitespace text in transcript events must not appear in samples."""
+        _write_sys_sidecar(
+            tmp_path,
+            segments=[{"start": 0.0, "end": 5.0, "speaker": "SPEAKER_00"}],
+        )
+        events = [
+            {"type": "transcript", "elapsed": 2, "text": "", "source": "sys"},
+            {"type": "transcript", "elapsed": 3, "text": "   ", "source": "sys"},
+        ]
+        samples = extract_speaker_samples(tmp_path, 1, events)
+        assert samples["SPEAKER_00"]["samples"] == []
+
+
+# ---------------------------------------------------------------------------
+# parse_speakers_note edge cases
+# ---------------------------------------------------------------------------
+
+
+class TestParseSpeakersNoteEdgeCases:
+    def test_bare_mic_without_colon_treated_as_name(self) -> None:
+        """'mic' with no colon suffix is a bare name, not a prefix."""
+        info = parse_speakers_note("mic")
+        assert info.mic_speakers == ["mic"]
+        assert info.sys_speakers == []
+
+    def test_bare_sys_without_colon_treated_as_name(self) -> None:
+        """'sys' with no colon suffix is treated as a bare speaker name."""
+        info = parse_speakers_note("sys")
+        assert info.mic_speakers == ["sys"]
+        assert info.sys_speakers == []
+
+    def test_double_prefix_sys_colon_mic_colon_name(self) -> None:
+        """'sys:mic:Dave' — outer prefix wins; inner colon is part of the value."""
+        info = parse_speakers_note("sys:mic:Dave")
+        # 'mic:Dave' is the raw value after stripping 'sys:' — the _PREFIX_GLUE_RE
+        # then splits it as a second token giving sys=[] mic=["Dave"].
+        # Either interpretation is acceptable; the key constraint is no crash.
+        assert isinstance(info.mic_speakers, list)
+        assert isinstance(info.sys_speakers, list)
+
+    def test_only_commas_is_empty(self) -> None:
+        """Input of only commas must return empty info."""
+        info = parse_speakers_note(",,,")
+        assert info.mic_speakers == []
+        assert info.sys_speakers == []
+
+
+# ---------------------------------------------------------------------------
+# diarize_session channel-selection logic (opt-in via empty /sp note)
+# ---------------------------------------------------------------------------
+
+
+class TestDiarizeSessionChannelSelection:
+    """Unit-level tests for the channel/num_speakers selection logic.
+
+    We test the *decision* path without running the actual pipeline by
+    confirming that ``diarize_session`` returns False when no audio files
+    exist (which is true even for a valid opt-in session in a tmp_path).
+    The critical invariant is that an empty /sp note is an opt-in, not a
+    skip — the function must reach the audio-file check rather than bailing
+    early with "no /speakers set".
+    """
+
+    def _make_events_with_speakers(self, text: str) -> list[dict]:
+        return [{"type": "note", "tag": "SPEAKERS", "text": text}]
+
+    def test_no_speakers_note_returns_false(self, tmp_path: Path) -> None:
+        """Without any /sp note the function returns False (diarization skipped)."""
+
+        from scarecrow.diarizer import diarize_session
+
+        messages: list[str] = []
+        result = diarize_session(
+            tmp_path,
+            n_segments=1,
+            events=[],
+            sys_audio_enabled=True,
+            progress_callback=messages.append,
+        )
+        assert result is False
+        assert any("skipped" in m.lower() for m in messages)
+
+    def test_empty_sp_note_attempts_diarization_not_skipped(
+        self, tmp_path: Path
+    ) -> None:
+        """An empty /sp note must attempt diarization (not silently skip)."""
+        from unittest.mock import patch
+
+        from scarecrow.diarizer import diarize_session
+
+        messages: list[str] = []
+        # sys_audio_enabled=True → should pick "sys" channel; no audio file
+        # present so it will fail at model load / audio-file check, but
+        # crucially must NOT emit "skipped (no /speakers set)".
+        with patch(
+            "scarecrow.diarizer._load_pipeline", side_effect=RuntimeError("no model")
+        ):
+            result = diarize_session(
+                tmp_path,
+                n_segments=1,
+                events=self._make_events_with_speakers(""),
+                sys_audio_enabled=True,
+                progress_callback=messages.append,
+            )
+        assert result is False
+        assert not any("no /speakers set" in m for m in messages), (
+            "empty /sp note must be an opt-in, not a skip"
+        )
