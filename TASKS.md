@@ -30,12 +30,22 @@ Status key: `pending | in progress | done | blocked`
   - Tests cover the dual-stream plumbing
 
 ### Task 2: Voice fingerprint library
-- **Status:** pending
-- **Description:** Build speaker profiles from review-pass confirmations. Store confirmed speaker samples to `known_speakers/<name>.npy`. Use learned embeddings for next-session prefill (faster speaker ID, fewer user corrections). Fallback: LLM self-intro extraction from transcript if fingerprint match is low-confidence (leverage already-loaded Gemma for "extract all self-introductions" as a post-diarization step).
+- **Status:** pending (design settled 2026-06-09)
+- **Description:** Build speaker profiles from review-pass confirmations. Capture per-cluster embeddings the diarization pipeline already computes (`output.speaker_embeddings` in pyannote.audio 4.x — currently discarded at `diarizer.py:245`); store under the confirmed name at review-accept time; cosine-match next session's clusters against the library and prefill the review prompt as "looks like <name> (<confidence>)".
+- **Settled design (2026-06-09):**
+  - Best-of-N samples per person (N≈5) with eviction, not a single centroid — covers Zoom/phone/in-room channel variance.
+  - Suggest-with-confidence only; never silent autofill. Accepting a suggestion adds a fresh confirmed sample (instance-based learning, no model training — every sample inspectable/deletable).
+  - Admission gates: minimum speaking duration per cluster; per-sample metadata (session, date, duration, similarity-at-admission, embedding model ID).
+  - `known_speakers` management command (list / show / prune) to evict polluted samples.
+  - Backfill bootstrap: re-run diarization with embedding capture over archived sessions that have confirmed `speakers.json` — populates the library from history AND calibrates the match threshold from real same/different-speaker similarity distributions.
+  - Model coupling: library valid only for the embedding model that produced it (`wespeaker-voxceleb-resnet34-LM`, 256-dim, inside speaker-diarization-3.1). Model ID in metadata; on mismatch, invalidate and re-backfill. Labels are the durable asset; vectors are disposable.
+- **Model choice (researched 2026-06-09, primary sources):** keep current models. Diarization: 3.1 is the local-MPS Pareto frontier — community-1 already benchmarked with no improvement on our data (and is CC-BY-4.0 vs 3.1's MIT); Sortformer/DiariZen beat it on DER but are CUDA-only; FluidAudio is Swift/CoreML with worse measured DER. Embedder: wespeaker-resnet34-LM at 0.72% EER Vox1-O is overkill for a 2-10 recurring-caller library (newer ReDimNet2 0.29% / SimAM-ResNet 0.37% are not user-visible at this scale; swap needs a custom pyannote adapter ~1-2 days); peer-reviewed evidence shows Zoom≈studio for voice ID, telephone codec is the degraded case (mitigated by best-of-N + admission gates). Re-litigate only on real-world misidentification events or a community-2 release.
 - **Blocked by:** none
-- **Tests:** manual verification on a multi-session recording set
+- **Tests:** unit tests for library store/match/evict/invalidate; backfill script integration test against an archived session; threshold calibration assertions from backfill output
 - **Done when:**
-  - A confirmed speaker in session N is auto-suggested in session N+1
+  - A confirmed speaker in session N is auto-suggested with confidence in session N+1's review prompt
+  - Backfill over archived sessions populates the library and reports calibrated threshold
+  - Prune/list management command works; mismatched-model library is refused and re-buildable
 
 ### Task 3: Bare `/t` (and `/c`) as semantic markers for the summarizer
 - **Status:** done (2026-06-09)
@@ -59,8 +69,8 @@ Status key: `pending | in progress | done | blocked`
   - Cost guard and BWS key injection are in place
 
 ### Task 5: Meeting PDF artifact on session end
-- **Status:** in progress (2026-06-09)
-- Implementation complete 2026-06-09. First cut (full-transcript print, 53 pages/hour call) reshaped same day per Dave's manual test into a 2-4 page digest PDF (summary, key points, tasks, outcomes, flagged moments — no minute-by-minute transcript). Awaiting final manual verification.
+- **Status:** done (2026-06-09)
+- Implementation complete 2026-06-09. First cut (full-transcript print, 53 pages/hour call) reshaped same day per Dave's manual test into a 2-4 page digest PDF (summary, key points, tasks, outcomes, flagged moments — no minute-by-minute transcript). Digest verified by Dave on the mike-call session (~3 pages, 342KB). Shipped in 495d18b. Further design tweaks are future work if wanted.
 - **Description:** On session end, auto-generate a PDF of the meeting report alongside summary.md, by rendering the existing `summary.html` print-friendly. Render path: headless Chrome `--headless --print-to-pdf` (no weasyprint/wkhtmltopdf on the box; pandoc has no PDF engine installed) — keep the renderer swappable. Drive layout from the existing summary structure (exec summary / key points / [TASK] / [NOTE]).
 - **Template reference (provenance settled 2026-06-09):** the design lineage is the numbered theme iteration from the 2026-06-08 html_report session — 5 candidates (carbon / terminal / notebook / briefing / timeline) narrowed to `6-hybrid` (dark `#0f1419` base, navy/pink/amber accents, two-column layout, floating Tasks sidebar, model-info footer). `6-hybrid` became `html_report.py`'s shipped theme, so a print-friendly render of the existing summary.html already inherits the intended design. The settled hybrid rescued from `/tmp/scarecrow-themes/` and archived at `assets/theme-hybrid-reference.html` (rejected candidates discarded per Dave, 2026-06-09). The original TODO.md sentence about an "AJ client call prototype" with fact-check/verify callouts referred to a CipherBlade case-work doc Dave identifies as unrelated to this feature; those callout buckets are NOT in scope (they'd be new summarizer outputs — separate task if ever wanted).
 - **Design settled (2026-06-09, per Dave):** always generate on session end (full quit); keep the dark hybrid theme; write to session dir only (no Obsidian mirror). Renderer: `/Applications/Google Chrome.app` headless (verified installed), path configurable, graceful skip-with-warning if missing.
