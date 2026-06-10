@@ -2,6 +2,7 @@
 
 > Active plan: ~/Documents/Projects/.plans/scarecrow/voice-fingerprint-library-2026-06-10-tasks.md
 > Completed plan (Task 9, 2026-06-10): ~/Documents/Projects/.plans/scarecrow/summary-review-correction-loop-2026-06-10-tasks.md
+> Queued plan (Task 9 follow-up, 2026-06-10): ~/Documents/Projects/.plans/scarecrow/targeted-edit-mode-2026-06-10-tasks.md
 
 Status key: `pending | in progress | done | blocked`
 
