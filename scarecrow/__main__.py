@@ -92,7 +92,7 @@ def _summarize_existing_session(
     n_segments: int,
     backend: str | None,
     model: str | None,
-    review_feedback: str | None = None,
+    review_feedback: list[str] | None = None,
 ):
     """Generate a summary for an existing session directory."""
     from scarecrow.config import OBSIDIAN_VAULT_DIR
@@ -135,7 +135,7 @@ def _review_reprocessed_summary(
     if result is None:
         return None
 
-    def _regenerate(review_feedback: str | None = None) -> Path | None:
+    def _regenerate(rounds: list[str] | None = None) -> Path | None:
         print(flush=True)
         print("  Regenerating summary…", flush=True)
         return _summarize_existing_session(
@@ -143,7 +143,7 @@ def _review_reprocessed_summary(
             n_segments=n_segments,
             backend=backend,
             model=model,
-            review_feedback=review_feedback,
+            review_feedback=rounds,
         )
 
     while True:
@@ -255,8 +255,16 @@ def _cmd_reprocess(args: list[str]) -> None:
     print(f"  Total: {total:.1f}s", flush=True)
 
 
+def _cmd_speakers(args: list[str]) -> None:
+    """Speakers library management (precompute / label / list / show / prune)."""
+    from scarecrow.speaker_bootstrap import cli_speakers
+
+    sys.exit(cli_speakers(args))
+
+
 _SUBCOMMANDS = {
     "reprocess": _cmd_reprocess,
+    "speakers": _cmd_speakers,
 }
 
 
@@ -289,6 +297,7 @@ Live captions TUI — launch with no arguments to start recording.
 
 subcommands:
   reprocess <dir> | --latest   Re-run diarization and/or summarization
+  speakers precompute ...       Precompute diarization + embeddings sidecars
 
 recording options:
   --no-sys-audio               Disable system audio capture

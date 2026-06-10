@@ -185,6 +185,23 @@ The review prompt is injected safely (stdin/stdout are injectable for testing) a
 
 If you'd rather provide explicit name mappings upfront, the old syntax still works: `/sp mic:Dave sys:Mike,Justin` will use those hints as prefill suggestions during review.
 
+### Voice fingerprint library (recurring callers)
+
+Scarecrow can build a persistent library of voice samples so a confirmed speaker in session N is auto-suggested by name in session N+1's review prompt. The library is entirely optional — if the file is absent, live behavior is unchanged.
+
+**Data location:** `~/recordings/known_speakers.json`. Stores best-of-N=5 voice samples per person (~256 floats × 5 × N persons ≈ 150 KB at full size). **Biometric-data sensitivity:** this file holds voice biometric data, same sensitivity class as the recordings beside it. Do not share or sync it without considering that.
+
+**CLI verbs:**
+
+- `scarecrow speakers precompute --all` — re-runs diarization with embedding capture on archived sessions (overnight; renames old sidecars to `.pre-voiceprint.bak` for rollback; per-session error isolation; resumes automatically via coherent-artifacts check)
+- `scarecrow speakers label [DIR... | --all-pending]` — interactive per-(segment, cluster) labeling; runs calibration at the end (`--no-calibrate` to skip)
+- `scarecrow speakers calibrate` — re-run threshold calibration from current on-disk labeled embeddings; `--dry-run` to preview without writing
+- `scarecrow speakers list` / `scarecrow speakers show <name>` — inspect library state (both support `--json`)
+- `scarecrow speakers prune <name> [--sample <id>]` — drop samples; confirms by default, `--yes` skips
+- `scarecrow speakers rebuild` — regenerate library from on-disk labeled data (use after upgrading the embedding model or to clear a mismatched library)
+
+**Workflow on first use:** `precompute --all` (overnight) → `label --all-pending` → calibration runs automatically at the end of `label`. Subsequent sessions surface library suggestions in the post-diarization review prompt with confidence scores ("looks like X (0.NN)" / "possibly X (0.NN)"). Accepting a suggestion admits a fresh sample to the library.
+
 ### Daily and weekly reports
 
 Scarecrow can roll up completed sessions into a Markdown report:
@@ -203,16 +220,22 @@ and then list each session with a short 1-2 sentence brief.
 
 On full quit, Scarecrow now opens two terminal review steps after summary
 generation:
-- summary review: accept the draft or give correction feedback that is sent
-  back through the summarizer before it becomes the canonical session record.
-  The task section is hidden during this step to keep summary review focused.
+- summary review: `[a]ccept` the draft, `[e]dit via feedback` (corrections are
+  cumulative across rounds and treated as authoritative — when the user's
+  feedback contradicts the transcript, the user wins), or `[m]anually edit`
+  the summary directly in your text editor (lookup order: `$VISUAL` →
+  `$EDITOR` → `micro`; never falls back to `vi`/`vim`). The task section is
+  hidden during summary review to keep it focused.
 - task review: review tasks separately with freeform correction feedback,
   additions, and removals; task edits are refined by the local model before
   you accept the final list
 
 Review artifacts are persisted in the session directory:
-- `summary.generated.md` — raw LLM draft before review
-- `summary_review.json` — summary review metadata
+- `summary.generated.md` — pristine pre-review LLM draft (snapshot once;
+  survives all feedback rounds and manual edits)
+- `summary_review.json` — summary review metadata (`status` ∈
+  `{accepted, edited, canceled}`; `feedback_rounds` captures the verbatim
+  text of every `[e]` round for audit)
 - `task_review.json` — reviewed task metadata
 
 ### Startup output
@@ -246,6 +269,7 @@ recordings/
     audio_sys.flac       # system audio (Process Tap)
     transcript.jsonl     # JSON Lines transcript — one event per line
     diarization_sys.json # speaker diarization sidecar (if /speakers was used)
+    embeddings_sys.json  # voice embeddings sidecar written alongside the diarization sidecar (256-float vectors per cluster, ordered by label)
     summary.md           # LLM-generated session summary (auto-created on shutdown)
     summary.html         # self-contained HTML report rendered from summary.md
     summary.pdf          # digest PDF — summary/key points/tasks/outcomes/flagged moments (headless Chrome; skipped if no Chrome)

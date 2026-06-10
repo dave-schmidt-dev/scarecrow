@@ -1,6 +1,7 @@
 # Tasks
 
 > Active plan: ~/Documents/Projects/.plans/scarecrow/voice-fingerprint-library-2026-06-10-tasks.md
+> Completed plan (Task 9, 2026-06-10): ~/Documents/Projects/.plans/scarecrow/summary-review-correction-loop-2026-06-10-tasks.md
 
 Status key: `pending | in progress | done | blocked`
 
@@ -33,7 +34,7 @@ Status key: `pending | in progress | done | blocked`
   - Tests cover the dual-stream plumbing
 
 ### Task 2: Voice fingerprint library
-- **Status:** pending (design settled 2026-06-09)
+- **Status:** done (2026-06-10, pending live verification)
 - **Description:** Build speaker profiles from review-pass confirmations. Capture per-cluster embeddings the diarization pipeline already computes (`output.speaker_embeddings` in pyannote.audio 4.x — currently discarded at `diarizer.py:245`); store under the confirmed name at review-accept time; cosine-match next session's clusters against the library and prefill the review prompt as "looks like <name> (<confidence>)".
 - **Settled design (2026-06-09):**
   - Best-of-N samples per person (N≈5) with eviction, not a single centroid — covers Zoom/phone/in-room channel variance.
@@ -49,6 +50,8 @@ Status key: `pending | in progress | done | blocked`
   - A confirmed speaker in session N is auto-suggested with confidence in session N+1's review prompt
   - Backfill over archived sessions populates the library and reports calibrated threshold
   - Prune/list management command works; mismatched-model library is refused and re-buildable
+- Implementation complete 2026-06-10. Diarization runs now capture embeddings sidecars; `speakers` CLI (precompute / label / calibrate / list / show / prune / rebuild) shipped; live review pass surfaces library suggestions and admits on accept. Live integration verification (Task 5.3 in the plan) and overnight precompute run + real-archive labeling are user-side.
+- Note: the original "backfill" sub-task was renamed to "precompute" + "label" (D9) and is folded into the `speakers` subcommand namespace.
 
 ### Task 3: Bare `/t` (and `/c`) as semantic markers for the summarizer
 - **Status:** done (2026-06-09)
@@ -115,7 +118,7 @@ Status key: `pending | in progress | done | blocked`
 ## [2026-06-10]
 
 ### Task 9: Summary correction loop fights user feedback
-- **Status:** pending
+- **Status:** done (2026-06-10, pending live verification)
 - **Description:** User-reported (2026-06-10, session 2026-06-10_10-27-53): repeated `[e]dit via feedback` rounds in the summary review failed to apply requested corrections — "the summary llm fought me repeatedly"; user eventually accepted a draft they weren't happy with. Three root causes identified in code review the same day:
   1. **Feedback is not cumulative.** Each review-loop round passes ONLY that round's feedback to `regenerate_fn` (`summary_review.py:151-167`) — round 2's regeneration silently drops round 1's corrections, so fixes regress as you iterate. Fix: accumulate all feedback rounds and pass the full list each regeneration.
   2. **The prompt instructs the model to overrule the user.** `_review_feedback_guidance` (`summarizer.py:644-650`) says "Use ONLY facts supported by the transcript ... remove unsupported claims" — a correction the user knows to be true (e.g. mis-transcribed name, detail the STT missed) is explicitly rejected by instruction. Fix: user feedback must be authoritative over transcript content; reword guidance (the user was on the call; treat their corrections as ground truth even when the transcript disagrees).
@@ -126,3 +129,22 @@ Status key: `pending | in progress | done | blocked`
   - Feedback from every round is present in each regeneration prompt
   - A user correction contradicting the transcript survives regeneration (manually verified on a real session)
   - A manual-edit escape hatch exists and persists without LLM involvement
+- Implementation complete 2026-06-10. Root causes 1 + 2 fully addressed (cumulative `feedback_rounds`; user-authoritative precedence text with regression-guard test that the old "Use ONLY facts supported by the transcript" wording cannot return). Root cause 3 mitigated via `[m]anually edit` escape hatch (editor lookup `$VISUAL` → `$EDITOR` → `micro`; NEVER vi/vim — guarded by test) rather than a targeted-edit mode (deferred as YAGNI). One-shot `summary.generated.md` snapshot fixes the pre-existing "pristine draft gets overwritten" bug. `status` field collapsed to `{accepted, edited, canceled}`; `feedback_rounds` array persists in `summary_review.json` for audit. Live verification (Phase 3 of the plan) pending: contradicted-correction survives regeneration (manual session), and `[m]anually edit` round-trip produces consistent `summary.md` / `summary.html` / `summary.pdf` / Obsidian copy.
+- Note: a follow-up gap was identified during implementation but not fixed — the `scarecrow reprocess` CLI does not call `render_html_and_pdf_from_disk` after summary/task review, so HTML/PDF/Obsidian can be stale after a reprocess `[m]anual edit` or `[e]dit` round. The live (`app.py` phase-2 shutdown) path is correct; only the reprocess path has the gap. Worth a separate task if reprocess-with-review becomes a common workflow.
+
+### Task 10: pyannote 3.1 embedding extraction MPS→CPU fallback on long-form mic audio
+- **Status:** pending
+- **Description:** Discovered during 2026-06-10 archive bootstrap on M5 Max. Diarization RTF degrades super-linearly with mic-audio length: 5.8 min sys = 0.032×, 35.8 min mic = 0.138×, 56.3 min mic = 0.480×. `sample <pid> 1` on the live process showed hot frames in `at::native::slow_conv2d_forward_cpu` (literal `_cpu` symbol from `libtorch_cpu.dylib`); Activity Monitor showed GPU at ~0% while CPU stayed pegged. Stage 2 of pyannote's pipeline (wespeaker-resnet34 embedding extraction) appears to silently fall back to CPU on long inputs.
+- **Investigation steps:**
+  1. Reproduce on a single ≥45-min mic audio file in isolation (single-session precompute); confirm CPU-only frames via `sample` and GPU=0 via powermetrics or Activity Monitor.
+  2. Read pyannote 4.0.4 source (`Pipeline`, `Inference`, `Audio` chunking) for the `.to(device)` and chunk-size decisions in the embedding path. Identify the demotion site.
+  3. Check pytorch MPS backend for explicit CPU fallback on the Conv2D shapes wespeaker uses.
+  4. Try forcing `embedding.to(torch.device("mps"))` after pipeline construction in `_load_pipeline` and measure RTF on the same long-form fixture.
+- **Mitigation if root cause is structural:** chunk long mic audio before handing to pyannote in `precompute_session` (apply the live segmenter's `SEGMENT_DURATION_SECONDS = 3600` policy to files exceeding some threshold, e.g. 30 min). Live pipeline already segments at 1-hour boundaries, so the live path is unaffected.
+- **Side question (embedding precision):** if pyannote's CPU fallback path produces numerically different embeddings than the MPS path (different float precision, different conv kernels), then library samples admitted from the slow mic-bootstrap sessions are subtly different from samples from MPS-path sys sessions. At the 0.55–0.70 cosine-similarity thresholds the library matches on, this is almost certainly noise-level — but if cross-session matching ever feels "off" between mic-bootstrap samples and sys-recorded samples for the same person, this is a candidate cause. Validate by computing cosine similarity between an MPS-extracted and CPU-extracted embedding from the same audio chunk; should be ≥0.99 for the fallback to be benign.
+- **Blocked by:** none
+- **Tests:** RTF regression test on a synthetic fixture (≥30 min mic audio); assertion that the embedder runs on the requested device (mock or introspect via pytorch device hooks).
+- **Done when:**
+  - Root cause identified (which line demotes to CPU, why)
+  - Either the fallback is forced back to MPS, OR pre-chunking sidesteps it
+  - Long-form mic precompute RTF improves to within 2× of short-form RTF

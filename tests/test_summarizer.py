@@ -24,6 +24,7 @@ from scarecrow.summarizer import (
     _model_name_from_gguf,
     _permanent_context_block,
     _permanent_context_path,
+    _review_feedback_guidance,
     _strip_reasoning,
     _write_error_summary,
     summarize_session,
@@ -533,6 +534,30 @@ def test_summarize_session_success(tmp_path: Path) -> None:
     assert "500 tokens used" in content
 
 
+def test_review_feedback_guidance_lists_rounds_with_user_precedence() -> None:
+    result = _review_feedback_guidance(["correction A", "correction B"])
+
+    assert "user is correct" in result
+    assert "Apply ALL feedback rounds" in result
+    assert "Round 1:" in result
+    assert "Round 2:" in result
+    # Both round texts appear and in order
+    assert result.index("correction A") < result.index("correction B")
+    assert "correction A" in result
+    assert "correction B" in result
+
+    # Empty / None inputs return ""
+    assert _review_feedback_guidance(None) == ""
+    assert _review_feedback_guidance([]) == ""
+    assert _review_feedback_guidance([""]) == ""
+    assert _review_feedback_guidance(["  "]) == ""
+
+    # Regression guard: the old anti-user language must NOT be reintroduced.
+    assert "Use ONLY" not in result
+    assert "supported by the transcript" not in result
+    assert "remove unsupported claims" not in result
+
+
 def test_summarize_session_passes_review_feedback_to_backend(tmp_path: Path) -> None:
     events = [{"type": "transcript", "text": "The veteran has eight months left."}]
     _write_transcript(tmp_path, events)
@@ -558,14 +583,15 @@ def test_summarize_session_passes_review_feedback_to_backend(tmp_path: Path) -> 
         result = summarize_session(
             tmp_path,
             backend="gguf",
-            review_feedback=(
-                "Correct the benefits timeline and remove unsupported claims."
-            ),
+            review_feedback=["first round correction", "second round correction"],
         )
 
     assert result is not None
     assert "Summary review feedback from the user" in captured_system_prompts[0]
-    assert "Correct the benefits timeline" in captured_system_prompts[0]
+    assert "first round correction" in captured_system_prompts[0]
+    assert "second round correction" in captured_system_prompts[0]
+    assert "Round 1:" in captured_system_prompts[0]
+    assert "Round 2:" in captured_system_prompts[0]
 
 
 def test_summarize_session_no_transcript(tmp_path: Path) -> None:
@@ -792,9 +818,7 @@ def test_summarize_session_segments_passes_review_feedback(tmp_path: Path) -> No
             tmp_path,
             2,
             backend="gguf",
-            review_feedback=(
-                "Clarify that this was an exploratory call, not a commitment."
-            ),
+            review_feedback=["first round feedback", "second round feedback"],
         )
 
     assert result is not None
@@ -803,10 +827,10 @@ def test_summarize_session_segments_passes_review_feedback(tmp_path: Path) -> No
         "Summary review feedback from the user" in prompt
         for prompt in captured_system_prompts
     )
-    assert any(
-        "Clarify that this was an exploratory call" in prompt
-        for prompt in captured_system_prompts
-    )
+    assert all("first round feedback" in prompt for prompt in captured_system_prompts)
+    assert all("second round feedback" in prompt for prompt in captured_system_prompts)
+    assert all("Round 1:" in prompt for prompt in captured_system_prompts)
+    assert all("Round 2:" in prompt for prompt in captured_system_prompts)
 
 
 def test_summarize_session_segments_injects_permanent_context_into_synthesis(

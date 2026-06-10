@@ -2490,7 +2490,7 @@ class ScarecrowApp(App[None]):
                         from scarecrow.task_review import prompt_for_task_review
 
                         def _regenerate_summary(
-                            review_feedback: str | None = None,
+                            rounds: list[str] | None = None,
                         ) -> Path | None:
                             _print_progress("Regenerating summary…")
                             regenerated = summarize_session_segments(
@@ -2498,13 +2498,13 @@ class ScarecrowApp(App[None]):
                                 n_segments,
                                 obsidian_dir=self._cfg.OBSIDIAN_VAULT_DIR,
                                 progress_callback=_print_progress,
-                                review_feedback=review_feedback,
+                                review_feedback=rounds,
                             )
                             if regenerated:
                                 self._summary_path = regenerated
                             return regenerated
 
-                        prompt_for_summary_review(
+                        _reviewed, _summary_manually_edited = prompt_for_summary_review(
                             result,
                             regenerate_fn=_regenerate_summary,
                         )
@@ -2513,13 +2513,14 @@ class ScarecrowApp(App[None]):
                         )
                         # Always generate the PDF last — after task review so the
                         # final Action Items are reflected.  If tasks were rewritten,
-                        # also re-render summary.html and re-sync Obsidian so they
-                        # all reflect the reviewed content (staleness fix).
+                        # or the user manually edited the summary, also re-render
+                        # summary.html and re-sync Obsidian so they all reflect the
+                        # reviewed content (staleness fix).
                         render_html_and_pdf_from_disk(
                             session_dir,
                             obsidian_dir=(
                                 self._cfg.OBSIDIAN_VAULT_DIR
-                                if _tasks_rewritten
+                                if _tasks_rewritten or _summary_manually_edited
                                 else None
                             ),
                             progress_callback=_print_progress,

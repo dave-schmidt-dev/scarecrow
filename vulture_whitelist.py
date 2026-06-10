@@ -12,6 +12,26 @@ from scarecrow.diarizer import (
     save_speaker_overrides,
 )
 from scarecrow.recorder import AudioRecorder
+
+# scarecrow/speaker_bootstrap.py — Phase 3 + Phase 4a + Phase 4b public surface
+from scarecrow.speaker_bootstrap import (
+    CalibrationReport,
+    LabelResult,
+    PrecomputeOutcome,
+    PrecomputeResult,
+    cli_speakers,
+    collect_labeled_embeddings,
+    compute_calibration,
+    discover_sessions,
+    has_coherent_artifacts,
+    is_live_session,
+    label_session,
+    precompute_session,
+    run_calibration,
+)
+
+# scarecrow/speaker_library.py — consumed by speaker_bootstrap (Phases 3-5)
+from scarecrow.speaker_library import AdmitResult, SampleMeta, SpeakerLibrary
 from scarecrow.speaker_review import prompt_for_speaker_review
 from scarecrow.sys_audio import SystemAudioCapture, find_system_audio_device
 
@@ -47,4 +67,47 @@ _ = (
     parse_speakers_note,
     prompt_for_speaker_review,
     save_speaker_overrides,
+    SampleMeta.date,
+    SampleMeta.similarity_at_admission,
+    AdmitResult.ok,
+    AdmitResult.evicted_sample_id,
+    SpeakerLibrary.default_path,
+    SpeakerLibrary.save,
+    SpeakerLibrary.set_thresholds,
+    SpeakerLibrary.match,
+    SpeakerLibrary.admit,
+    SpeakerLibrary.evict,
+    SpeakerLibrary.prune,
+    SpeakerLibrary.stats,
+    LabelResult.flat_speakers_json,
+    LabelResult.segments_provenance,
+    LabelResult.admitted_samples,
+    LabelResult.conflict_warnings,
+    LabelResult.skipped_clusters,
+    PrecomputeOutcome.DONE,
+    PrecomputeOutcome.SKIPPED,
+    PrecomputeOutcome.FAILED,
+    PrecomputeResult.outcome,
+    PrecomputeResult.detail,
+    CalibrationReport.n_sessions_scanned,
+    CalibrationReport.n_labeled_clusters,
+    CalibrationReport.same_speaker_pairs,
+    CalibrationReport.diff_speaker_pairs,
+    CalibrationReport.same_mean,
+    CalibrationReport.same_std,
+    CalibrationReport.diff_mean,
+    CalibrationReport.diff_std,
+    CalibrationReport.t_high,
+    CalibrationReport.t_low,
+    CalibrationReport.used_defaults,
+    CalibrationReport.warnings,
+    cli_speakers,
+    collect_labeled_embeddings,
+    compute_calibration,
+    discover_sessions,
+    has_coherent_artifacts,
+    is_live_session,
+    label_session,
+    precompute_session,
+    run_calibration,
 )

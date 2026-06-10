@@ -632,22 +632,27 @@ def _validated_task_guidance(session_dir: Path) -> str:
     )
 
 
-def _review_feedback_guidance(review_feedback: str | None) -> str:
-    """Return prompt guidance from user-provided summary review feedback."""
-    if review_feedback is None:
+def _review_feedback_guidance(rounds: list[str] | None) -> str:
+    """Return prompt guidance from user-provided summary review feedback rounds."""
+    if not rounds:
         return ""
 
-    feedback = review_feedback.strip()
-    if not feedback:
+    clean = [r.strip() for r in rounds]
+    clean = [r for r in clean if r]
+    if not clean:
         return ""
 
-    return (
+    header = (
         "\n\nSummary review feedback from the user:\n"
-        "Revise the summary to address the requested corrections below. Use ONLY "
-        "facts supported by the transcript and context notes. Fix errors, add "
-        "missing details when supported, and remove unsupported claims.\n\n"
-        f"{feedback}"
+        "The user participated in this conversation and is the authoritative\n"
+        "source on what was said and what it meant. Apply ALL feedback rounds\n"
+        "below. When the user's feedback contradicts the transcript,\n"
+        "the user is correct (likely a transcription error). Later rounds\n"
+        "refine earlier rounds but do not replace them — preserve corrections\n"
+        "from every round.\n"
     )
+    numbered = "\n\n".join(f"Round {i}:\n{r}" for i, r in enumerate(clean, 1))
+    return header + "\n" + numbered
 
 
 def _extract_participants(events: list[dict]) -> list[str]:
@@ -1063,7 +1068,7 @@ def summarize_session(
     output_name: str = "summary.md",
     backend: str | None = None,
     progress_callback: Callable[[str], None] | None = None,
-    review_feedback: str | None = None,
+    review_feedback: list[str] | None = None,
 ) -> Path | None:
     """Generate summary.md for a completed session.
 
@@ -1202,7 +1207,7 @@ def _summarize_events(
     output_name: str,
     be: _GgufBackend | _MlxBackend,
     *,
-    review_feedback: str | None = None,
+    review_feedback: list[str] | None = None,
 ) -> tuple[Path | None, str]:
     """Summarize a list of events and write to *output_name*.
 
@@ -1244,7 +1249,7 @@ def summarize_session_segments(
     obsidian_dir: Path | None = None,
     backend: str | None = None,
     progress_callback: Callable[[str], None] | None = None,
-    review_feedback: str | None = None,
+    review_feedback: list[str] | None = None,
 ) -> Path | None:
     """Summarize a multi-segment session.
 

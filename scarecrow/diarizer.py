@@ -16,6 +16,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
+
 from scarecrow import config
 
 log = logging.getLogger(__name__)
@@ -149,6 +151,12 @@ def _extract_segment_offsets(events: list[dict], n_segments: int) -> list[int]:
 # JSON sidecar schema version
 _SCHEMA_VERSION = 1
 
+# Embeddings sidecar schema version (separate from diarization sidecar)
+_EMBEDDINGS_SCHEMA_VERSION = 1
+
+# Embedding model bundled inside pyannote/speaker-diarization-3.1 (V3)
+_EMBEDDING_MODEL_ID = "pyannote/wespeaker-voxceleb-resnet34-LM"
+
 
 def _diarization_path(session_dir: Path, channel: str, segment: int) -> Path:
     """Build the sidecar JSON path for a given channel and segment."""
@@ -236,16 +244,44 @@ def _run_diarization(
     pipeline,
     audio_path: Path,
     num_speakers: int | None,
-) -> list[dict]:
-    """Run diarization on one audio file, return list of segment dicts."""
+) -> tuple[list[dict], list[str], np.ndarray | None]:
+    """Run diarization on one audio file.
+
+    Returns (segments, labels, embeddings):
+      segments: list of {start, end, speaker} dicts (unchanged).
+      labels: ordered list of unique speaker labels as returned by
+        annotation.labels() — alphabetical (SPEAKER_00, SPEAKER_01, ...).
+        Row i of embeddings corresponds to labels[i] (V2).
+      embeddings: (N, 256) float numpy array, or None when pyannote
+        produces no embeddings (legacy=True, or empty diarization).
+        May have zero-norm rows when num_speakers hint exceeds actual
+        clusters (V5: NaN guard is downstream's responsibility).
+    """
     kwargs: dict = {}
     if num_speakers is not None:
         kwargs["num_speakers"] = num_speakers
 
     output = pipeline(str(audio_path), **kwargs)
 
-    # pyannote 4.0 returns DiarizeOutput; extract the Annotation
+    # pyannote 4.x: DiarizeOutput has speaker_diarization + speaker_embeddings
     annotation = getattr(output, "speaker_diarization", output)
+    embeddings: np.ndarray | None = getattr(output, "speaker_embeddings", None)
+    labels = list(
+        annotation.labels()
+    )  # alphabetical sort by Annotation.labels() contract
+
+    # Validate row-to-label alignment (defensive: don't crash the live pipeline)
+    if embeddings is not None and embeddings.shape[0] != len(labels):
+        log.warning(
+            "Embeddings shape mismatch: %d rows vs %d labels — discarding embeddings",
+            embeddings.shape[0],
+            len(labels),
+        )
+        embeddings = None
+
+    # Treat empty embeddings array (0, 256) same as None
+    if embeddings is not None and embeddings.shape[0] == 0:
+        embeddings = None
 
     segments: list[dict] = []
     for turn, _, speaker in annotation.itertracks(yield_label=True):
@@ -256,14 +292,24 @@ def _run_diarization(
                 "speaker": speaker,
             }
         )
-    return segments
+    return segments, labels, embeddings
+
+
+def _embeddings_path(session_dir: Path, channel: str, segment: int) -> Path:
+    """Build the embeddings sidecar JSON path for a given channel and segment."""
+    if segment == 1:
+        return session_dir / f"embeddings_{channel}.json"
+    return session_dir / f"embeddings_{channel}_seg{segment}.json"
 
 
 def _cleanup_diarization_files(session_dir: Path) -> None:
-    """Delete all diarization sidecar files from a session directory."""
+    """Delete all diarization and embeddings sidecar files from a session directory."""
     import contextlib
 
     for f in session_dir.glob("diarization_*.json"):
+        with contextlib.suppress(OSError):
+            f.unlink()
+    for f in session_dir.glob("embeddings_*.json"):
         with contextlib.suppress(OSError):
             f.unlink()
 
@@ -344,14 +390,16 @@ def diarize_session(
                 mono_audio = _prepare_mono_audio(audio, tmp_path)
 
                 t0 = time.monotonic()
-                segments = _run_diarization(pipeline, mono_audio, num_speakers)
+                segments, labels, embeddings = _run_diarization(
+                    pipeline, mono_audio, num_speakers
+                )
                 wall_time = time.monotonic() - t0
 
                 all_detected_speakers.update(
                     s["speaker"] for s in segments if s.get("speaker")
                 )
 
-                # Write sidecar JSON
+                # Write diarization sidecar JSON
                 sidecar = {
                     "version": _SCHEMA_VERSION,
                     "channel": diarize_channel,
@@ -377,6 +425,37 @@ def diarize_session(
                 _progress(
                     f"  {len(segments)} segments, {wall_time:.1f}s ({device_used})"
                 )
+
+                # Write embeddings sidecar JSON (D3) when embeddings were produced
+                if embeddings is None:
+                    log.debug(
+                        "No embeddings produced for %s seg%d; "
+                        "skipping embeddings sidecar",
+                        diarize_channel,
+                        seg,
+                    )
+                else:
+                    emb_sidecar = {
+                        "version": _EMBEDDINGS_SCHEMA_VERSION,
+                        "channel": diarize_channel,
+                        "segment": seg,
+                        "model": model_id,
+                        "embedding_model": _EMBEDDING_MODEL_ID,
+                        "device": device_used,
+                        "labels": labels,
+                        "embeddings": embeddings.tolist(),
+                    }
+                    emb_path = _embeddings_path(session_dir, diarize_channel, seg)
+                    try:
+                        emb_path.write_text(
+                            json.dumps(emb_sidecar, indent=2), encoding="utf-8"
+                        )
+                    except OSError:
+                        log.exception(
+                            "Failed to write embeddings sidecar %s; "
+                            "diarization continues without it",
+                            emb_path,
+                        )
 
     except Exception:
         log.exception("Diarization failed; cleaning up partial output")

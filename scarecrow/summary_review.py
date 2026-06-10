@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import sys
 from collections.abc import Callable
 from datetime import datetime
@@ -53,11 +54,18 @@ def _display_summary_body(body: str) -> str:
     return body.split("\n## Action Items\n", 1)[0].rstrip()
 
 
-def _save_summary_review(session_dir: Path, *, status: str) -> Path:
-    payload = {
+def _save_summary_review(
+    session_dir: Path,
+    *,
+    status: str,
+    feedback_rounds: list[str] | None = None,
+) -> Path:
+    payload: dict[str, Any] = {
         "reviewed_at": datetime.now().isoformat(timespec="seconds"),
         "status": status,
     }
+    if feedback_rounds:
+        payload["feedback_rounds"] = feedback_rounds
     path = summary_review_path(session_dir)
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return path
@@ -68,6 +76,19 @@ def _copy_generated_summary(summary_path: Path) -> Path:
     generated_path = generated_summary_path(session_dir)
     shutil.copy2(summary_path, generated_path)
     return generated_path
+
+
+def _resolve_editor() -> str | None:
+    """Resolve an editor binary using $VISUAL, $EDITOR, then micro. Never vi/vim."""
+    import os
+
+    for env_var in ("VISUAL", "EDITOR"):
+        val = os.environ.get(env_var)
+        if val and shutil.which(val):
+            return val
+    if shutil.which("micro"):
+        return "micro"
+    return None
 
 
 def _read_single_key(prompt: str) -> str:
@@ -103,18 +124,19 @@ def prompt_for_summary_review(
     *,
     input_fn: Callable[[str], str] | None = None,
     print_fn: Callable[..., None] = print,
-    regenerate_fn: Callable[[str | None], Path | None] | None = None,
-) -> bool:
+    regenerate_fn: Callable[[list[str]], Path | None] | None = None,
+) -> tuple[bool, bool]:
     """Prompt the user to validate or edit the generated summary.
 
-    Returns True when the summary was explicitly reviewed/rewritten, False when
-    canceled or unavailable. The raw model output is copied to
-    ``summary.generated.md`` before any edits.
+    Returns ``(reviewed, manually_edited)`` where ``reviewed`` is True when the
+    summary was explicitly accepted or edited, and ``manually_edited`` is True
+    when the user invoked the ``[m]anually edit`` escape hatch. The raw model
+    output is copied to ``summary.generated.md`` exactly once, before any edits.
     """
     if not sys.stdin.isatty():
-        return False
+        return (False, False)
     if not summary_path.exists():
-        return False
+        return (False, False)
 
     # When input_fn is provided (tests), use it for everything.
     # Otherwise use single-keypress for choices, regular input for feedback.
@@ -129,7 +151,10 @@ def prompt_for_summary_review(
     print_fn("  --------------")
     print_fn(_display_summary_body(body))
     print_fn()
-    print_fn("  Options: [a]ccept, [e]dit via feedback")
+    print_fn("  Options: [a]ccept, [e]dit via feedback, [m]anually edit")
+
+    feedback_rounds: list[str] = []
+    manual_edit = False
 
     while True:
         try:
@@ -138,10 +163,17 @@ def prompt_for_summary_review(
             print_fn()
             print_fn("  Summary review canceled.")
             _save_summary_review(summary_path.parent, status="canceled")
-            return False
+            return (False, manual_edit)
         if choice in {"a", "accept"}:
-            _save_summary_review(summary_path.parent, status="accepted")
-            return True
+            if manual_edit:
+                _save_summary_review(summary_path.parent, status="edited")
+            else:
+                _save_summary_review(
+                    summary_path.parent,
+                    status="accepted",
+                    feedback_rounds=feedback_rounds or None,
+                )
+            return (True, manual_edit)
         if choice in {"e", "edit"}:
             if regenerate_fn is None:
                 print_fn("  Feedback-driven edit is unavailable for this run.")
@@ -156,27 +188,52 @@ def prompt_for_summary_review(
                     print_fn()
                     print_fn("  Summary feedback canceled.")
                     _save_summary_review(summary_path.parent, status="canceled")
-                    return False
+                    return (False, manual_edit)
                 if not line.strip():
                     break
                 lines.append(line)
-            feedback = "\n".join(lines).strip()
+            feedback = "\n".join(line for line in lines if line.strip())
             if not feedback:
                 print_fn("  Empty feedback ignored.")
                 continue
-            regenerated = regenerate_fn(feedback)
+            feedback_rounds.append(feedback)
+            regenerated = regenerate_fn(feedback_rounds)
             if regenerated is None or not regenerated.exists():
                 print_fn("  Regenerate failed; keeping current draft.")
+                feedback_rounds.pop()
                 continue
             summary_path = regenerated
             body, _footer = _load_summary_parts(summary_path)
-            _copy_generated_summary(summary_path)
-            _save_summary_review(summary_path.parent, status="edited-via-feedback")
+            _save_summary_review(
+                summary_path.parent,
+                status="edited",
+                feedback_rounds=feedback_rounds,
+            )
             print_fn()
             print_fn("  Updated summary")
             print_fn("  ---------------")
             print_fn(_display_summary_body(body))
             print_fn()
-            print_fn("  Options: [a]ccept, [e]dit via feedback")
+            print_fn("  Options: [a]ccept, [e]dit via feedback, [m]anually edit")
             continue
-        print_fn("  Invalid choice. Use a or e.")
+        if choice in {"m", "manually edit", "manual"}:
+            editor = _resolve_editor()
+            if editor is None:
+                print_fn("  Manual edit unavailable: install micro or set $EDITOR.")
+                continue
+            result = subprocess.run([editor, str(summary_path)], check=False)
+            if result.returncode != 0:
+                print_fn("  Edit aborted; keeping current draft.")
+                continue
+            body, _footer = _load_summary_parts(summary_path)
+            _save_summary_review(summary_path.parent, status="edited")
+            manual_edit = True
+            feedback_rounds = []
+            print_fn()
+            print_fn("  Updated summary")
+            print_fn("  ---------------")
+            print_fn(_display_summary_body(body))
+            print_fn()
+            print_fn("  Options: [a]ccept, [e]dit via feedback, [m]anually edit")
+            continue
+        print_fn("  Invalid choice. Use a, e, or m.")
