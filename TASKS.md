@@ -1,5 +1,7 @@
 # Tasks
 
+> Active plan: ~/Documents/Projects/.plans/scarecrow/voice-fingerprint-library-2026-06-10-tasks.md
+
 Status key: `pending | in progress | done | blocked`
 
 ## Rules
@@ -21,6 +23,7 @@ Status key: `pending | in progress | done | blocked`
   - Fallback if AEC stalls — approach 2, partial sub-batch suppression: `_is_duplicate` in `scarecrow/echo_filter.py` returns (suppress, kept_prefix, kept_suffix); caller emits kept fragments (min-length guard >= 3 words). Risks: mid-sentence splits, word-offset reconstruction from text.split().
   - Code notes: the echo filter's "consecutive-run" strategy matches mic words against the sys word *bag* (unordered), not word order; `is_sys_echo` exists but is deliberately never called (sys is the authoritative source, never suppressed).
   - Evidence sessions in ~/recordings/: 2026-06-09_14-49-54 (blast radius), 2026-06-09_14-30-19 (cap=7s regression), 2026-06-09_15-03-01 (silence-ms regression), 2026-06-09_15-43-59 (phase-drift leak + pause-fix confirmation). Debug log: ~/.cache/scarecrow/debug.log — suppressions log as `Echo suppressed mic→sys (run=N): ...`.
+  - **2026-06-10 live recurrence (user-reported):** session 2026-06-10_10-27-53 (~14.5 min doctor video call) — heavy sys→mic bleed past the shipped transcript-level filter: ≥28/160 mic-column lines are short fragments of sys speech (fuzzy-match within ±6 s; e.g. mic "okay so we're looking at the last" at 0:37 vs sys "okay so we're looking at the last thirty days snapshot..."). Mic column 160 events vs sys 54 — fragments match the known `<8-word` consecutive-run filter gap above. Use this session as a regression fixture for the AEC spike.
 - **Blocked by:** none
 - **Tests:** spike first (no formal tests until approach is chosen); done-when conditions require: bleed attenuated at signal level such that podcast audio over speakers produces no mic-column transcripts with the echo filter disabled, live-tested across continuous playback + pause-and-speak; raw archive audio unaffected; tests cover the dual-stream plumbing.
 - **Done when:**
@@ -108,3 +111,18 @@ Status key: `pending | in progress | done | blocked`
   - venv upgraded to mlx-vlm 0.4.4+
   - `scripts/resummarize.py` on a recent session produces a normal summary
   - No behavior regressions observed
+
+## [2026-06-10]
+
+### Task 9: Summary correction loop fights user feedback
+- **Status:** pending
+- **Description:** User-reported (2026-06-10, session 2026-06-10_10-27-53): repeated `[e]dit via feedback` rounds in the summary review failed to apply requested corrections — "the summary llm fought me repeatedly"; user eventually accepted a draft they weren't happy with. Three root causes identified in code review the same day:
+  1. **Feedback is not cumulative.** Each review-loop round passes ONLY that round's feedback to `regenerate_fn` (`summary_review.py:151-167`) — round 2's regeneration silently drops round 1's corrections, so fixes regress as you iterate. Fix: accumulate all feedback rounds and pass the full list each regeneration.
+  2. **The prompt instructs the model to overrule the user.** `_review_feedback_guidance` (`summarizer.py:644-650`) says "Use ONLY facts supported by the transcript ... remove unsupported claims" — a correction the user knows to be true (e.g. mis-transcribed name, detail the STT missed) is explicitly rejected by instruction. Fix: user feedback must be authoritative over transcript content; reword guidance (the user was on the call; treat their corrections as ground truth even when the transcript disagrees).
+  3. **Full regeneration re-rolls everything.** Feedback triggers a from-scratch resummarization (`summarizer.py:1106,1205-1212`), so even honored corrections arrive alongside unrelated changes to previously-good sections. Consider a targeted-edit mode (apply corrections to the existing summary text) and/or a direct manual-edit escape hatch (`[m]` opens summary.md in $EDITOR) so a stubborn model can never hold the final text hostage.
+- **Blocked by:** none
+- **Tests:** unit tests for cumulative-feedback plumbing (round N prompt contains rounds 1..N); prompt-guidance snapshot test; manual-edit option round-trip (edit persists, regenerated copy preserved in summary.generated.md); regression: existing review-loop tests stay green
+- **Done when:**
+  - Feedback from every round is present in each regeneration prompt
+  - A user correction contradicting the transcript survives regeneration (manually verified on a real session)
+  - A manual-edit escape hatch exists and persists without LLM involvement
