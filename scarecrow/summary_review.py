@@ -221,7 +221,13 @@ def prompt_for_summary_review(
             if editor is None:
                 print_fn("  Manual edit unavailable: install micro or set $EDITOR.")
                 continue
-            result = subprocess.run([editor, str(summary_path)], check=False)
+            try:
+                result = subprocess.run([editor, str(summary_path)], check=False)
+            except (FileNotFoundError, PermissionError, OSError):
+                # shutil.which resolved but the binary disappeared / lost +x
+                # between resolution and exec — treat as a soft edit abort.
+                print_fn("  Edit aborted; keeping current draft.")
+                continue
             if result.returncode != 0:
                 print_fn("  Edit aborted; keeping current draft.")
                 continue

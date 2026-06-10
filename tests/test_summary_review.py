@@ -255,6 +255,41 @@ def test_manual_edit_editor_failure_does_not_set_flag(
     assert summary.read_text(encoding="utf-8") == _DRAFT
 
 
+def test_manual_edit_handles_subprocess_filenotfounderror(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Race: shutil.which resolved but binary disappeared before exec.
+
+    subprocess.run raises FileNotFoundError; we treat it as a soft edit abort
+    just like a non-zero exit code, leaving summary.md untouched and
+    manual_edit=False. Guards against the [m] branch ever leaking an
+    unhandled exception to the user.
+    """
+    summary = tmp_path / "summary.md"
+    summary.write_text(_DRAFT, encoding="utf-8")
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setenv("EDITOR", "ghost-editor")
+    monkeypatch.setattr("shutil.which", lambda cmd: f"/usr/bin/{cmd}")
+
+    def _fake_run(argv: list[str], **kwargs) -> subprocess.CompletedProcess:
+        raise FileNotFoundError(2, "No such file or directory", argv[0])
+
+    monkeypatch.setattr("scarecrow.summary_review.subprocess.run", _fake_run)
+
+    printed: list[str] = []
+    responses = iter(["m", "a"])
+
+    result = prompt_for_summary_review(
+        summary,
+        input_fn=lambda _: next(responses),
+        print_fn=lambda *args, **kwargs: printed.append(" ".join(str(a) for a in args)),
+    )
+
+    assert result == (True, False)
+    assert summary.read_text(encoding="utf-8") == _DRAFT
+    assert any("Edit aborted" in line for line in printed)
+
+
 def test_manual_edit_no_editor_available_soft_fails(
     tmp_path: Path, monkeypatch
 ) -> None:

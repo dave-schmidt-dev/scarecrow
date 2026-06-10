@@ -128,6 +128,8 @@ def _review_reprocessed_summary(
     initial_result: Path | None,
 ) -> Path | None:
     """Loop summary/task review for `reprocess` until accepted or quit."""
+    from scarecrow.config import OBSIDIAN_VAULT_DIR
+    from scarecrow.summarizer import render_html_and_pdf_from_disk
     from scarecrow.summary_review import prompt_for_summary_review
     from scarecrow.task_review import prompt_for_task_review
 
@@ -146,9 +148,16 @@ def _review_reprocessed_summary(
             review_feedback=rounds,
         )
 
+    any_manual_edit = False
+    any_tasks_rewritten = False
+
     while True:
-        prompt_for_summary_review(result, regenerate_fn=_regenerate)
-        prompt_for_task_review(session_dir, result)
+        _, manually_edited = prompt_for_summary_review(
+            result, regenerate_fn=_regenerate
+        )
+        _tasks, tasks_rewritten = prompt_for_task_review(session_dir, result)
+        any_manual_edit = any_manual_edit or manually_edited
+        any_tasks_rewritten = any_tasks_rewritten or tasks_rewritten
 
         answer = (
             input(
@@ -158,13 +167,25 @@ def _review_reprocessed_summary(
             .strip()
             .lower()
         )
-        if answer in {"", "y", "yes"}:
-            return result
-        if answer in {"q", "quit"}:
-            return result
+        if answer in {"", "y", "yes", "q", "quit"}:
+            break
         if answer in {"e", "edit", "review", "again", "n", "no"}:
             continue
         print("  Invalid choice. Use Enter/y, e, or q.", flush=True)
+
+    # Mirror app.py's post-task-review pipeline: always re-render HTML + PDF
+    # from disk so the reprocess flow's artifacts stay in sync with the final
+    # summary.md.  Re-sync Obsidian only when the user actually changed the
+    # summary body or the task list — otherwise the initial summarization's
+    # Obsidian sync is already current.
+    render_html_and_pdf_from_disk(
+        session_dir,
+        obsidian_dir=(
+            OBSIDIAN_VAULT_DIR if (any_manual_edit or any_tasks_rewritten) else None
+        ),
+        progress_callback=_print_progress,
+    )
+    return result
 
 
 def _cmd_reprocess(args: list[str]) -> None:
