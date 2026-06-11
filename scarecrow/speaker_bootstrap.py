@@ -19,8 +19,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import select
 import shutil
 import subprocess
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -538,6 +540,10 @@ class LabelResult:
             conflicts (same cluster label, different names in different segs).
         skipped_clusters: List of ``(segment_number, cluster_label)`` tuples
             for clusters the user explicitly skipped.
+        quit_requested: ``True`` if the session loop exited because the user
+            pressed ``q`` / Ctrl-C / sent EOF. The ``--all-pending`` batch
+            driver checks this to stop iterating sessions instead of moving
+            on to the next one.
     """
 
     session_dir: Path
@@ -546,6 +552,7 @@ class LabelResult:
     admitted_samples: list[str] = field(default_factory=list)
     conflict_warnings: list[str] = field(default_factory=list)
     skipped_clusters: list[tuple[int, str]] = field(default_factory=list)
+    quit_requested: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -712,8 +719,45 @@ def _extract_segment_cluster_samples(
 # ---------------------------------------------------------------------------
 
 
+def _wait_for_stop_or_done(proc: subprocess.Popen) -> None:
+    """Wait for *proc* to exit, or for Enter on a tty to terminate it early.
+
+    On non-tty stdin (tests, headless runs), behaves like :meth:`Popen.wait`.
+    On a tty, polls :func:`select.select` so the user can press Enter (or
+    type any line) to cut playback short; the buffered line is consumed so
+    it does not leak into the next ``input()`` call.
+    """
+    import contextlib
+
+    if not sys.stdin.isatty():
+        proc.wait()
+        return
+    try:
+        while proc.poll() is None:
+            ready, _, _ = select.select([sys.stdin], [], [], 0.1)
+            if ready:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                # Drain the line the user typed so it doesn't bleed into the
+                # next input_fn() prompt as a stale name/decision.
+                with contextlib.suppress(Exception):
+                    sys.stdin.readline()
+                return
+    except Exception:
+        # Best-effort: never let playback bookkeeping break the labeler loop.
+        with contextlib.suppress(Exception):
+            proc.terminate()
+
+
 def _default_play_fn(audio_path: Path, start: float, duration: float) -> None:
     """Play an audio snippet via ffplay (or soundfile+afplay fallback).
+
+    Playback runs in a background process; pressing Enter on a tty stops it
+    early. On non-tty stdin the function blocks until playback completes,
+    preserving prior behavior for tests and headless runs.
 
     Args:
         audio_path: Path to the audio file.
@@ -722,7 +766,7 @@ def _default_play_fn(audio_path: Path, start: float, duration: float) -> None:
     """
     if shutil.which("ffplay"):
         try:
-            subprocess.run(
+            proc = subprocess.Popen(
                 [
                     "ffplay",
                     "-hide_banner",
@@ -736,11 +780,15 @@ def _default_play_fn(audio_path: Path, start: float, duration: float) -> None:
                     str(duration),
                     str(audio_path),
                 ],
-                check=False,
+                stdin=subprocess.DEVNULL,
             )
         except Exception as exc:
-            log.warning("ffplay playback failed: %s", exc)
+            log.warning("ffplay launch failed: %s", exc)
             print(f"  Playback failed: {exc}")
+            return
+        if sys.stdin.isatty():
+            print("  (playing — press Enter to stop)")
+        _wait_for_stop_or_done(proc)
         return
 
     # Soundfile + afplay fallback
@@ -763,7 +811,13 @@ def _default_play_fn(audio_path: Path, start: float, duration: float) -> None:
             tmp_path = tmp.name
         sf.write(tmp_path, data, sr_actual)
         try:
-            subprocess.run(["afplay", tmp_path], check=False)
+            proc = subprocess.Popen(
+                ["afplay", tmp_path],
+                stdin=subprocess.DEVNULL,
+            )
+            if sys.stdin.isatty():
+                print("  (playing — press Enter to stop)")
+            _wait_for_stop_or_done(proc)
         finally:
             import contextlib
 
@@ -997,6 +1051,12 @@ def label_session(
             ans = input_fn("").strip().lower()
         except EOFError:
             ans = "y"
+        except KeyboardInterrupt:
+            # Ctrl-C at the batch-accept prompt → treat as decline, fall through
+            # to the per-cluster loop where another Ctrl-C will trigger graceful
+            # exit. Newline keeps the terminal output tidy.
+            output_fn("")
+            ans = "n"
 
         if ans in ("", "y"):
             for pair in batch_eligible_pairs:
@@ -1040,6 +1100,16 @@ def label_session(
         sugg_display = f" [{sugg}]" if sugg else ""
         prompt = f"  Name{sugg_display}: "
 
+        # Auto-play the snippet so the user doesn't have to type 'p' every
+        # time — they need to hear the voice to identify it. play_fn is a
+        # no-op when --no-play was passed (see _cmd_label), so this respects
+        # the existing opt-out flag without a separate toggle.
+        channel = info.get("channel", "sys")
+        audio_path = _audio_path_for_channel(session_dir, channel, seg)
+        if audio_path is not None and info["duration_s"] > 0:
+            start, end = info["longest_occurrence"]
+            play_fn(audio_path, start, end - start)
+
         # Per-cluster input loop (handle play)
         name: str | None = None
         while True:
@@ -1048,6 +1118,16 @@ def label_session(
             except EOFError:
                 log.info("EOF received in label loop — saving partial results")
                 quit_requested = True
+                break
+            except KeyboardInterrupt:
+                # Ctrl-C → graceful quit. Same effect as 'q': partial decisions
+                # already in `decisions` get admitted, provenance gets written,
+                # library.save() runs. Newline keeps the prompt output tidy
+                # since the shell printed "^C" mid-line.
+                output_fn("")
+                log.info("KeyboardInterrupt received — saving partial results")
+                quit_requested = True
+                result.skipped_clusters.append((seg, label))
                 break
 
             if raw.lower() == "q":
@@ -1200,6 +1280,7 @@ def label_session(
 
     library.save()
 
+    result.quit_requested = quit_requested
     return result
 
 
@@ -1984,6 +2065,15 @@ def _cmd_label(argv: list[str]) -> int:
             f"  admitted={n_admitted} conflicts={n_conflicts} skipped={n_skipped}",
             flush=True,
         )
+
+        if label_result.quit_requested:
+            remaining = len(sessions) - idx
+            print(
+                f"\nQuit requested — stopping batch. {remaining} session(s) "
+                f"remain unlabeled (re-run --all-pending to resume).",
+                flush=True,
+            )
+            break
 
     # Final summary
     print()

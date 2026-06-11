@@ -1176,8 +1176,8 @@ class TestLabelLoop:
     # 4. Play invoked → play_fn called with correct args                  #
     # ------------------------------------------------------------------ #
 
-    def test_play_invoked(self, tmp_path: Path) -> None:
-        """'p' then Enter → play_fn was called with (path, start, duration)."""
+    def test_auto_play_on_cluster_entry(self, tmp_path: Path) -> None:
+        """Snippet auto-plays once per cluster without the user typing 'p'."""
         session_dir = tmp_path / "2026-01-04_10-00-00"
         session_dir.mkdir()
         _write_label_fixture(
@@ -1186,7 +1186,6 @@ class TestLabelLoop:
             labels_per_seg=[["SPEAKER_00"]],
             emb_duration_s=12.0,
         )
-        # Create an audio stub so the path resolver finds it
         (session_dir / "audio_sys.wav").touch()
 
         play_calls: list[tuple] = []
@@ -1195,20 +1194,45 @@ class TestLabelLoop:
             play_calls.append((path, start, duration))
 
         lib = _make_library(tmp_path)
-        # No batch suggestions; play then type name
-        inp = _ScriptedInput(["p", "Mike"])
+        # User just types the name — no 'p' — auto-play must still fire.
+        inp = _ScriptedInput(["Mike"])
         out = _CapturedOutput()
 
         result = label_session(
             session_dir, lib, input_fn=inp, output_fn=out, play_fn=_stub_play
         )
 
-        assert len(play_calls) == 1
+        assert len(play_calls) == 1, "auto-play did not fire"
         _, start, dur = play_calls[0]
-        # The longest occurrence is the only occurrence: start=0.0, end=12.0
         assert start == pytest.approx(0.0)
         assert dur == pytest.approx(12.0)
         assert result.flat_speakers_json == {"SPEAKER_00": "Mike"}
+
+    def test_explicit_p_replays_snippet(self, tmp_path: Path) -> None:
+        """'p' at the prompt replays the snippet after the auto-play already ran."""
+        session_dir = tmp_path / "2026-01-04b_10-00-00"
+        session_dir.mkdir()
+        _write_label_fixture(
+            session_dir,
+            channel="sys",
+            labels_per_seg=[["SPEAKER_00"]],
+            emb_duration_s=12.0,
+        )
+        (session_dir / "audio_sys.wav").touch()
+
+        play_calls: list[tuple] = []
+
+        def _stub_play(path: Path, start: float, duration: float) -> None:
+            play_calls.append((path, start, duration))
+
+        lib = _make_library(tmp_path)
+        # Auto-play fires once; user presses 'p' to replay; then types name.
+        inp = _ScriptedInput(["p", "Mike"])
+        out = _CapturedOutput()
+
+        label_session(session_dir, lib, input_fn=inp, output_fn=out, play_fn=_stub_play)
+
+        assert len(play_calls) == 2, "expected auto-play + explicit replay"
 
     # ------------------------------------------------------------------ #
     # 5. EOF mid-loop → partial results saved gracefully                  #
@@ -1276,6 +1300,64 @@ class TestLabelLoop:
         assert (session_dir / _SEG_PROVENANCE_FILENAME).exists()
         # library.save() must be called even on quit
         assert save_called, "library.save() was not called on quit"
+        # quit_requested must propagate so --all-pending breaks the outer loop
+        assert result.quit_requested, (
+            "quit_requested flag not set — batch driver won't stop"
+        )
+
+    # ------------------------------------------------------------------ #
+    # 5c. Ctrl-C (KeyboardInterrupt) at per-cluster prompt → graceful     #
+    # ------------------------------------------------------------------ #
+
+    def test_keyboard_interrupt_graceful_exit(self, tmp_path: Path) -> None:
+        """KeyboardInterrupt mid-loop → partial results saved, no traceback
+        propagated; the cluster Ctrl-C was raised on is recorded as skipped.
+        """
+        session_dir = tmp_path / "2026-01-05c_10-00-00"
+        session_dir.mkdir()
+        _write_label_fixture(
+            session_dir,
+            channel="sys",
+            labels_per_seg=[["SPEAKER_00", "SPEAKER_01"]],
+        )
+        lib = _make_library(tmp_path)
+
+        class _CtrlCInput:
+            """Answer first cluster, raise KeyboardInterrupt on second."""
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def __call__(self, prompt: str = "") -> str:
+                self.calls += 1
+                if self.calls == 1:
+                    return "Mike"
+                raise KeyboardInterrupt
+
+        inp = _CtrlCInput()
+        out = _CapturedOutput()
+
+        save_called: list[bool] = []
+        lib.save = lambda: save_called.append(True)  # type: ignore[method-assign]
+
+        # Must not raise — KeyboardInterrupt should be caught and converted to
+        # the same graceful-quit path as 'q' / EOFError.
+        result = label_session(session_dir, lib, input_fn=inp, output_fn=out)
+
+        # First cluster labeled, second never decided
+        assert result.segments_provenance.get("1", {}).get("SPEAKER_00") == "Mike"
+        assert "SPEAKER_01" not in result.segments_provenance.get("1", {})
+        # Cluster Ctrl-C was raised on appears in skipped_clusters
+        assert (1, "SPEAKER_01") in result.skipped_clusters, (
+            "Ctrl-C cluster not recorded in skipped_clusters"
+        )
+        # Provenance sidecar written, library saved
+        assert (session_dir / _SEG_PROVENANCE_FILENAME).exists()
+        assert save_called, "library.save() was not called on KeyboardInterrupt"
+        # quit_requested propagates so --all-pending breaks the outer loop
+        assert result.quit_requested, (
+            "quit_requested flag not set on Ctrl-C — batch driver won't stop"
+        )
 
     # ------------------------------------------------------------------ #
     # 6. Multi-segment conflict warning                                    #
