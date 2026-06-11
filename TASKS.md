@@ -2,7 +2,7 @@
 
 > Active plan: ~/Documents/Projects/.plans/scarecrow/voice-fingerprint-library-2026-06-10-tasks.md
 > Completed plan (Task 9, 2026-06-10): ~/Documents/Projects/.plans/scarecrow/summary-review-correction-loop-2026-06-10-tasks.md
-> Queued plan (Task 9 follow-up, 2026-06-10): ~/Documents/Projects/.plans/scarecrow/targeted-edit-mode-2026-06-10-tasks.md
+> Completed plan (Task 9 follow-up, 2026-06-10): ~/Documents/Projects/.plans/scarecrow/targeted-edit-mode-2026-06-10-tasks.md
 
 Status key: `pending | in progress | done | blocked`
 
@@ -132,6 +132,7 @@ Status key: `pending | in progress | done | blocked`
   - A manual-edit escape hatch exists and persists without LLM involvement
 - Implementation complete 2026-06-10. Root causes 1 + 2 fully addressed (cumulative `feedback_rounds`; user-authoritative precedence text with regression-guard test that the old "Use ONLY facts supported by the transcript" wording cannot return). Root cause 3 mitigated via `[m]anually edit` escape hatch (editor lookup `$VISUAL` → `$EDITOR` → `micro`; NEVER vi/vim — guarded by test) rather than a targeted-edit mode (deferred as YAGNI). One-shot `summary.generated.md` snapshot fixes the pre-existing "pristine draft gets overwritten" bug. `status` field collapsed to `{accepted, edited, canceled}`; `feedback_rounds` array persists in `summary_review.json` for audit. Live verification (Phase 3 of the plan) pending: contradicted-correction survives regeneration (manual session), and `[m]anually edit` round-trip produces consistent `summary.md` / `summary.html` / `summary.pdf` / Obsidian copy.
 - Follow-up (2026-06-10, same session): the reprocess-CLI staleness gap and the `[m]anually edit` `FileNotFoundError` race were both fixed. `_review_reprocessed_summary` (`scarecrow/__main__.py`) now unpacks the new tuple returns from `prompt_for_summary_review` / `prompt_for_task_review`, accumulates `manual_edit` / `tasks_rewritten` across review iterations, and calls `render_html_and_pdf_from_disk` on loop exit — always re-rendering HTML+PDF, and re-syncing Obsidian only when the user actually changed something. The `[m]` branch in `prompt_for_summary_review` now wraps `subprocess.run` in `try/except (FileNotFoundError, PermissionError, OSError)`, treating an exec failure the same as a non-zero return (soft "Edit aborted"). Regression tests: `test_reprocess_review_loop_renders_html_pdf_without_obsidian_on_no_edits`, `test_reprocess_review_loop_renders_with_obsidian_on_manual_edit`, `test_reprocess_review_loop_renders_with_obsidian_on_tasks_rewritten`, `test_reprocess_review_loop_accumulates_edit_flags_across_iterations`, `test_manual_edit_handles_subprocess_filenotfounderror`.
+- Follow-up (2026-06-10, same day): the deferred "targeted-edit mode" for root cause 3 was shipped after a live-test session (`2026-06-10_16-57-58`, audiobook) showed full-regen still drifted narrative framing across `[e]` rounds even with cumulative feedback and user-precedence text in place. `[e]` now operates on the existing `summary.md` body via `apply_targeted_edits` rather than re-summarizing the transcript. Plan: `~/Documents/Projects/.plans/scarecrow/targeted-edit-mode-2026-06-10-tasks.md`.
 
 ### Task 10: pyannote 3.1 embedding extraction MPS→CPU fallback on long-form mic audio
 - **Status:** pending

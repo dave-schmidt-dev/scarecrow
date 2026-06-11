@@ -2485,20 +2485,22 @@ class ScarecrowApp(App[None]):
                     log.info("Summary: %s", result)
                     self._summary_path = result
                     try:
-                        from scarecrow.summarizer import render_html_and_pdf_from_disk
+                        from scarecrow.summarizer import (
+                            apply_targeted_edits,
+                            render_html_and_pdf_from_disk,
+                        )
                         from scarecrow.summary_review import prompt_for_summary_review
                         from scarecrow.task_review import prompt_for_task_review
 
                         def _regenerate_summary(
                             rounds: list[str] | None = None,
                         ) -> Path | None:
-                            _print_progress("Regenerating summary…")
-                            regenerated = summarize_session_segments(
+                            _print_progress("Applying targeted edits…")
+                            regenerated = apply_targeted_edits(
                                 session_dir,
-                                n_segments,
+                                rounds or [],
                                 obsidian_dir=self._cfg.OBSIDIAN_VAULT_DIR,
                                 progress_callback=_print_progress,
-                                review_feedback=rounds,
                             )
                             if regenerated:
                                 self._summary_path = regenerated

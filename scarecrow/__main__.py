@@ -92,7 +92,6 @@ def _summarize_existing_session(
     n_segments: int,
     backend: str | None,
     model: str | None,
-    review_feedback: list[str] | None = None,
 ):
     """Generate a summary for an existing session directory."""
     from scarecrow.config import OBSIDIAN_VAULT_DIR
@@ -106,7 +105,6 @@ def _summarize_existing_session(
             obsidian_dir=OBSIDIAN_VAULT_DIR,
             backend=backend,
             progress_callback=_print_progress,
-            review_feedback=review_feedback,
         )
     return summarize_session(
         session_dir,
@@ -115,7 +113,6 @@ def _summarize_existing_session(
         output_name=output_name,
         backend=backend,
         progress_callback=_print_progress,
-        review_feedback=review_feedback,
     )
 
 
@@ -129,7 +126,7 @@ def _review_reprocessed_summary(
 ) -> Path | None:
     """Loop summary/task review for `reprocess` until accepted or quit."""
     from scarecrow.config import OBSIDIAN_VAULT_DIR
-    from scarecrow.summarizer import render_html_and_pdf_from_disk
+    from scarecrow.summarizer import apply_targeted_edits, render_html_and_pdf_from_disk
     from scarecrow.summary_review import prompt_for_summary_review
     from scarecrow.task_review import prompt_for_task_review
 
@@ -139,13 +136,13 @@ def _review_reprocessed_summary(
 
     def _regenerate(rounds: list[str] | None = None) -> Path | None:
         print(flush=True)
-        print("  Regenerating summary…", flush=True)
-        return _summarize_existing_session(
+        print("  Applying targeted edits…", flush=True)
+        return apply_targeted_edits(
             session_dir,
-            n_segments=n_segments,
+            rounds or [],
+            obsidian_dir=OBSIDIAN_VAULT_DIR,
             backend=backend,
-            model=model,
-            review_feedback=rounds,
+            progress_callback=_print_progress,
         )
 
     any_manual_edit = False

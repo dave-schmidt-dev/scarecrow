@@ -220,12 +220,14 @@ and then list each session with a short 1-2 sentence brief.
 
 On full quit, Scarecrow now opens two terminal review steps after summary
 generation:
-- summary review: `[a]ccept` the draft, `[e]dit via feedback` (corrections are
-  cumulative across rounds and treated as authoritative — when the user's
-  feedback contradicts the transcript, the user wins), or `[m]anually edit`
-  the summary directly in your text editor (lookup order: `$VISUAL` →
-  `$EDITOR` → `micro`; never falls back to `vi`/`vim`). The task section is
-  hidden during summary review to keep it focused.
+- summary review: `[a]ccept` the draft, `[e]dit via feedback` (each round
+  applies your corrections to the existing summary rather than re-summarizing
+  from the transcript — preserves character names, structure, and wording
+  everywhere you didn't ask to change; corrections are cumulative across
+  rounds and treated as authoritative), or `[m]anually edit` the summary
+  directly in your text editor (lookup order: `$VISUAL` → `$EDITOR` →
+  `micro`; never falls back to `vi`/`vim`). The task section is hidden
+  during summary review to keep it focused.
 - task review: review tasks separately with freeform correction feedback,
   additions, and removals; task edits are refined by the local model before
   you accept the final list

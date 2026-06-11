@@ -24,9 +24,10 @@ from scarecrow.summarizer import (
     _model_name_from_gguf,
     _permanent_context_block,
     _permanent_context_path,
-    _review_feedback_guidance,
     _strip_reasoning,
+    _targeted_edit_prompt,
     _write_error_summary,
+    apply_targeted_edits,
     summarize_session,
     summarize_session_segments,
 )
@@ -534,66 +535,6 @@ def test_summarize_session_success(tmp_path: Path) -> None:
     assert "500 tokens used" in content
 
 
-def test_review_feedback_guidance_lists_rounds_with_user_precedence() -> None:
-    result = _review_feedback_guidance(["correction A", "correction B"])
-
-    assert "user is correct" in result
-    assert "Apply ALL feedback rounds" in result
-    assert "Round 1:" in result
-    assert "Round 2:" in result
-    # Both round texts appear and in order
-    assert result.index("correction A") < result.index("correction B")
-    assert "correction A" in result
-    assert "correction B" in result
-
-    # Empty / None inputs return ""
-    assert _review_feedback_guidance(None) == ""
-    assert _review_feedback_guidance([]) == ""
-    assert _review_feedback_guidance([""]) == ""
-    assert _review_feedback_guidance(["  "]) == ""
-
-    # Regression guard: the old anti-user language must NOT be reintroduced.
-    assert "Use ONLY" not in result
-    assert "supported by the transcript" not in result
-    assert "remove unsupported claims" not in result
-
-
-def test_summarize_session_passes_review_feedback_to_backend(tmp_path: Path) -> None:
-    events = [{"type": "transcript", "text": "The veteran has eight months left."}]
-    _write_transcript(tmp_path, events)
-
-    captured_system_prompts: list[str] = []
-
-    class _FakeBackend:
-        name = "fake-model"
-        footer_info = "ctx 4096"
-
-        def load(self) -> None:
-            return None
-
-        def generate(self, system_prompt: str, user_content: str) -> tuple[str, int]:
-            captured_system_prompts.append(system_prompt)
-            assert "eight months left" in user_content
-            return "## Summary\nCorrected summary", 123
-
-        def close(self) -> None:
-            return None
-
-    with patch("scarecrow.summarizer._create_backend", return_value=_FakeBackend()):
-        result = summarize_session(
-            tmp_path,
-            backend="gguf",
-            review_feedback=["first round correction", "second round correction"],
-        )
-
-    assert result is not None
-    assert "Summary review feedback from the user" in captured_system_prompts[0]
-    assert "first round correction" in captured_system_prompts[0]
-    assert "second round correction" in captured_system_prompts[0]
-    assert "Round 1:" in captured_system_prompts[0]
-    assert "Round 2:" in captured_system_prompts[0]
-
-
 def test_summarize_session_no_transcript(tmp_path: Path) -> None:
     result = summarize_session(tmp_path)
 
@@ -737,7 +678,6 @@ def test_summarize_session_segments_single_delegates(tmp_path: Path) -> None:
         obsidian_dir=None,
         backend=None,
         progress_callback=None,
-        review_feedback=None,
     )
     assert result == tmp_path / "summary.md"
 
@@ -785,52 +725,6 @@ def test_summarize_session_segments_multi(tmp_path: Path) -> None:
     assert (tmp_path / "summary_seg2.md").exists()
     # Synthesis required 3 generate calls (2 segments + 1 synthesis)
     assert call_count == 3
-
-
-def test_summarize_session_segments_passes_review_feedback(tmp_path: Path) -> None:
-    events = [
-        {"type": "transcript", "text": "Segment one content."},
-        {"type": "segment_boundary", "segment": 1, "elapsed": 3600},
-        {"type": "transcript", "text": "Segment two content."},
-    ]
-    _write_transcript(tmp_path, events)
-
-    captured_system_prompts: list[str] = []
-
-    class _FakeBackend:
-        name = "fake-model"
-        footer_info = "ctx 4096"
-
-        def load(self) -> None:
-            return None
-
-        def generate(self, system_prompt: str, user_content: str) -> tuple[str, int]:
-            captured_system_prompts.append(system_prompt)
-            if "Segment 1" in user_content:
-                return "## Summary\nOverall synthesized summary", 300
-            return "## Summary\nPer-segment summary", 200
-
-        def close(self) -> None:
-            return None
-
-    with patch("scarecrow.summarizer._create_backend", return_value=_FakeBackend()):
-        result = summarize_session_segments(
-            tmp_path,
-            2,
-            backend="gguf",
-            review_feedback=["first round feedback", "second round feedback"],
-        )
-
-    assert result is not None
-    assert len(captured_system_prompts) == 3
-    assert all(
-        "Summary review feedback from the user" in prompt
-        for prompt in captured_system_prompts
-    )
-    assert all("first round feedback" in prompt for prompt in captured_system_prompts)
-    assert all("second round feedback" in prompt for prompt in captured_system_prompts)
-    assert all("Round 1:" in prompt for prompt in captured_system_prompts)
-    assert all("Round 2:" in prompt for prompt in captured_system_prompts)
 
 
 def test_summarize_session_segments_injects_permanent_context_into_synthesis(
@@ -1337,6 +1231,317 @@ def test_summarize_session_segments_passes_backend(tmp_path: Path) -> None:
         obsidian_dir=None,
         backend="mlx",
         progress_callback=None,
-        review_feedback=None,
     )
     assert result == tmp_path / "summary.md"
+
+
+# ---------------------------------------------------------------------------
+# Targeted-edit mode helpers and entry point
+# ---------------------------------------------------------------------------
+
+_SAMPLE_FOOTER = (
+    "\n\n---\n*Generated by Scarecrow · model: old-model · "
+    "500 words transcribed, summarized in 50 words · "
+    "1234 tokens used · ctx 4096 · 5.0s · "
+    "participants: Alice, Bob · session: 12m 34s*\n"
+)
+
+
+def test_targeted_edit_prompt_contains_precedence_and_preservation() -> None:
+    """System prompt contains user-precedence and preservation instructions."""
+    system, user = _targeted_edit_prompt("Existing body.", ["Rhys not Kinnick."])
+
+    assert "user is correct" in system
+    assert "Apply ALL feedback rounds" in system
+    assert "Preserve the structure" in system
+    assert "Do NOT introduce characters" in system
+    assert "transcript" not in system
+
+    assert "Current summary:" in user
+    assert "Existing body." in user
+    assert "Round 1:" in user
+    assert "Rhys not Kinnick." in user
+
+
+def test_targeted_edit_prompt_omits_blank_rounds() -> None:
+    """Blank and whitespace-only rounds are stripped; numbering is compact."""
+    _system, user = _targeted_edit_prompt("body", ["", "real round", "  "])
+
+    assert user.count("Round ") == 1
+    assert "Round 1:" in user
+    assert "real round" in user
+    assert "Round 2:" not in user
+
+
+def test_apply_targeted_edits_overwrites_summary_md_and_preserves_transcript_words(
+    tmp_path: Path,
+) -> None:
+    """apply_targeted_edits writes revised body; footer is refreshed but preserves
+    transcript_words, participants, and session duration from the old footer."""
+    summary_path = tmp_path / "summary.md"
+    summary_path.write_text(
+        "## Summary\n\nOriginal body." + _SAMPLE_FOOTER,
+        encoding="utf-8",
+    )
+
+    class _FakeBackend:
+        name = "fake-model"
+        footer_info = "ctx 8192"
+
+        def load(self) -> None:
+            return None
+
+        def generate(self, system_prompt: str, user_content: str) -> tuple[str, int]:
+            return ("## Summary\n\nRevised body.", 999)
+
+        def close(self) -> None:
+            return None
+
+    with patch("scarecrow.summarizer._create_backend", return_value=_FakeBackend()):
+        result = apply_targeted_edits(tmp_path, ["correction"])
+
+    assert result == summary_path
+    content = summary_path.read_text(encoding="utf-8")
+
+    # Revised body present; original gone
+    assert "Revised body." in content
+    assert "Original body." not in content
+
+    # Preserved fields from old footer
+    assert "500 words transcribed" in content
+    assert "participants: Alice, Bob" in content
+    assert "session: 12m 34s" in content
+
+    # Fresh footer values
+    assert "fake-model" in content
+    assert "999 tokens used" in content
+    assert "ctx 8192" in content
+
+    # Stale old-footer values gone
+    assert "1234 tokens used" not in content
+    assert "old-model" not in content
+
+
+def test_apply_targeted_edits_iterative_round2_input_is_round1_output(
+    tmp_path: Path,
+) -> None:
+    """Round-2 call receives round-1 output as the body, not the original."""
+    summary_path = tmp_path / "summary.md"
+    summary_path.write_text(
+        "## Summary\n\nOriginal body." + _SAMPLE_FOOTER,
+        encoding="utf-8",
+    )
+
+    calls: list[tuple[str, str]] = []
+    return_values = [
+        ("## Summary\n\nFirst revision.", 100),
+        ("## Summary\n\nSecond revision.", 200),
+    ]
+    call_idx = 0
+
+    class _FakeBackend:
+        name = "fake-model"
+        footer_info = "ctx 4096"
+
+        def load(self) -> None:
+            return None
+
+        def generate(self, system_prompt: str, user_content: str) -> tuple[str, int]:
+            nonlocal call_idx
+            calls.append((system_prompt, user_content))
+            val = return_values[call_idx]
+            call_idx += 1
+            return val
+
+        def close(self) -> None:
+            return None
+
+    # Round 1
+    with patch("scarecrow.summarizer._create_backend", return_value=_FakeBackend()):
+        apply_targeted_edits(tmp_path, ["round 1 text"])
+
+    assert len(calls) == 1
+    _sys1, uc1 = calls[0]
+    assert "Original body." in uc1
+
+    # Round 2 — backend needs a fresh instance so call_idx continues
+    r2_calls: list[tuple[str, str]] = []
+
+    class _FakeBackend2:
+        name = "fake-model"
+        footer_info = "ctx 4096"
+
+        def load(self) -> None:
+            return None
+
+        def generate(self, system_prompt: str, user_content: str) -> tuple[str, int]:
+            r2_calls.append((system_prompt, user_content))
+            return return_values[1]
+
+        def close(self) -> None:
+            return None
+
+    with patch("scarecrow.summarizer._create_backend", return_value=_FakeBackend2()):
+        apply_targeted_edits(tmp_path, ["round 1 text", "round 2 text"])
+
+    assert len(r2_calls) == 1
+    _sys2, uc2 = r2_calls[0]
+    # The body fed into round 2 is round 1's output
+    assert "First revision." in uc2
+    assert "Original body." not in uc2
+    # Both rounds are listed in the user content
+    assert "Round 1:" in uc2
+    assert "Round 2:" in uc2
+    assert "round 1 text" in uc2
+    assert "round 2 text" in uc2
+
+
+def test_apply_targeted_edits_handles_missing_footer(tmp_path: Path) -> None:
+    """apply_targeted_edits succeeds and writes a new footer when none existed."""
+    summary_path = tmp_path / "summary.md"
+    summary_path.write_text(
+        "## Summary\n\nOnly the body, no footer.",
+        encoding="utf-8",
+    )
+
+    class _FakeBackend:
+        name = "fake-model"
+        footer_info = "ctx 4096"
+
+        def load(self) -> None:
+            return None
+
+        def generate(self, system_prompt: str, user_content: str) -> tuple[str, int]:
+            return ("## Summary\n\nRevised.", 50)
+
+        def close(self) -> None:
+            return None
+
+    with patch("scarecrow.summarizer._create_backend", return_value=_FakeBackend()):
+        result = apply_targeted_edits(tmp_path, ["x"])
+
+    assert result is not None
+    content = summary_path.read_text(encoding="utf-8")
+    assert "Revised." in content
+    assert "*Generated by Scarecrow" in content
+    assert "fake-model" in content
+    assert "0 words transcribed" in content
+    assert "participants:" not in content
+    assert "session:" not in content
+
+
+def test_apply_targeted_edits_resyncs_obsidian_and_renders_html(
+    tmp_path: Path,
+) -> None:
+    """apply_targeted_edits calls _sync_to_obsidian and _render_html_report."""
+    summary_path = tmp_path / "summary.md"
+    summary_path.write_text(
+        "## Summary\n\nBody text." + _SAMPLE_FOOTER,
+        encoding="utf-8",
+    )
+    _write_transcript(
+        tmp_path,
+        [{"type": "transcript", "text": "Hello world from transcript."}],
+    )
+
+    class _FakeBackend:
+        name = "fake-model"
+        footer_info = "ctx 4096"
+
+        def load(self) -> None:
+            return None
+
+        def generate(self, system_prompt: str, user_content: str) -> tuple[str, int]:
+            return ("## Summary\n\nRevised.", 100)
+
+        def close(self) -> None:
+            return None
+
+    obsidian_dir = Path("/tmp/fake-vault")
+
+    with (
+        patch("scarecrow.summarizer._create_backend", return_value=_FakeBackend()),
+        patch("scarecrow.summarizer._sync_to_obsidian") as mock_sync,
+        patch("scarecrow.summarizer._render_html_report") as mock_html,
+    ):
+        apply_targeted_edits(tmp_path, ["x"], obsidian_dir=obsidian_dir)
+
+    mock_sync.assert_called_once_with(summary_path, tmp_path.name, obsidian_dir)
+
+    mock_html.assert_called_once()
+    call_kwargs = mock_html.call_args[1]
+    stats = call_kwargs["stats"]
+    assert "model" in stats
+    assert "backend_info" in stats
+    assert "transcript_words" in stats
+    assert "summary_words" in stats
+    assert "total_tokens" in stats
+    assert "summarize_seconds" in stats
+    assert "n_segments" in stats
+    assert stats["n_segments"] == 1
+    assert stats["model"] == "fake-model"
+
+
+def test_apply_targeted_edits_returns_none_on_backend_failure(
+    tmp_path: Path,
+) -> None:
+    """Backend failure → returns None; summary.md is byte-identical to original."""
+    summary_path = tmp_path / "summary.md"
+    summary_path.write_text(
+        "## Summary\n\nKnown content." + _SAMPLE_FOOTER,
+        encoding="utf-8",
+    )
+    original_bytes = summary_path.read_bytes()
+
+    class _FakeBackend:
+        name = "fake-model"
+        footer_info = "ctx 4096"
+
+        def load(self) -> None:
+            return None
+
+        def generate(self, system_prompt: str, user_content: str) -> tuple[str, int]:
+            raise RuntimeError("model OOM")
+
+        def close(self) -> None:
+            return None
+
+    with patch("scarecrow.summarizer._create_backend", return_value=_FakeBackend()):
+        result = apply_targeted_edits(tmp_path, ["x"])
+
+    assert result is None
+    assert summary_path.read_bytes() == original_bytes
+
+
+def test_apply_targeted_edits_strips_reasoning_preamble(tmp_path: Path) -> None:
+    """<think>…</think> preamble in LLM output is stripped before writing."""
+    summary_path = tmp_path / "summary.md"
+    summary_path.write_text(
+        "## Summary\n\nOriginal." + _SAMPLE_FOOTER,
+        encoding="utf-8",
+    )
+
+    class _FakeBackend:
+        name = "fake-model"
+        footer_info = "ctx 4096"
+
+        def load(self) -> None:
+            return None
+
+        def generate(self, system_prompt: str, user_content: str) -> tuple[str, int]:
+            return (
+                "<think>this is reasoning</think>\n\n## Summary\n\nClean body.\n",
+                100,
+            )
+
+        def close(self) -> None:
+            return None
+
+    with patch("scarecrow.summarizer._create_backend", return_value=_FakeBackend()):
+        apply_targeted_edits(tmp_path, ["x"])
+
+    content = summary_path.read_text(encoding="utf-8")
+    assert "Clean body." in content
+    assert "## Summary" in content
+    assert "<think>" not in content
+    assert "this is reasoning" not in content
