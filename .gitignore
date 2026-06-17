@@ -50,3 +50,7 @@ keys.log
 
 # Permanent summarizer context (personal name/role hints; per-user)
 prompts/permanent-context.md
+
+# Test artifacts and local review/audit trail (not product)
+snapshot_report.html
+verifications/

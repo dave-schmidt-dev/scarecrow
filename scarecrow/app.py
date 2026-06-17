@@ -1075,8 +1075,9 @@ class ScarecrowApp(App[None]):
             "Add background context (bare /c flags a [CONTEXT] moment)\n"
             "  /speakers, /sp [dim]mic:Dave sys:Mike,Justin[/dim]\n"
             "      [dim]mic = your side, sys = remote. Comma-separate names "
-            "within a side.\n"
-            "      `/sp` alone = diarize and name speakers at session end."
+            'within a side; quote names with spaces (sys:"Dr. Smith").\n'
+            "      `/sp` alone recalls speakers from your most recent prior "
+            "session with the same class tag (if any)."
             "[/dim]\n"
             "  /mn [dim]<name>[/dim]         "
             "Name this session\n"
@@ -2700,7 +2701,7 @@ class ScarecrowApp(App[None]):
     _SPEAKERS_HINT_EMPTY: ClassVar[str] = (
         "Speakers  [dim]"
         "mic:<your-name>  sys:<remote-name>[,<another>]   "
-        "e.g.  mic:Dave sys:Mike,Justin"
+        'e.g.  mic:Dave sys:Mike,Justin   (quote spaces: sys:"Dr. Smith")'
         "[/dim]"
     )
 
@@ -2734,11 +2735,30 @@ class ScarecrowApp(App[None]):
 
         if not raw:
             # Bare prefix with no text: only TASK and CONTEXT become zero-content
-            # marker events; SPEAKERS and NOTE fall through to no-op (existing
-            # bare /sp behaviour is handled above by _submit_note calling
-            # on_input_submitted which routes to speakers handling).
+            # marker events.  Bare /sp triggers speaker recall: if a prior
+            # same-class session is found, prefill the input with the recalled
+            # hint string and write a dim confirmation line so the user can
+            # review/edit before pressing Enter again to commit.  If no match
+            # is found, fall through to a no-op (clear + return) — bare /sp has
+            # never written a note on its own, so nothing is committed.
             if tag in self._BARE_MARKER_TAGS:
                 bare_marker = True
+            elif tag == "SPEAKERS":
+                recalled = self._try_recall_speakers()
+                if recalled is not None:
+                    hint_str, prior_slug = recalled
+                    input_widget.value = hint_str
+                    msg = (
+                        f"[dim italic]↻ recalled speakers from"
+                        f" {prior_slug}[/dim italic]"
+                    )
+                    self._write_overlay(msg)
+                    return
+                # No match — no-op (clear + return). To diarize, the user
+                # types /sp with explicit names; auto-detect diarization on an
+                # existing session is available via the `reprocess` CLI.
+                input_widget.value = ""
+                return
             else:
                 input_widget.value = ""
                 return
@@ -2790,6 +2810,29 @@ class ScarecrowApp(App[None]):
         self._sync_info_bar()
         self._update_context_display()
         input_widget.value = ""
+
+    def _try_recall_speakers(self) -> tuple[str, str] | None:
+        """Attempt to recall speaker hints from the most recent matching prior session.
+
+        Delegates to :func:`scarecrow.speaker_recall.recall_speaker_hint`.
+        Returns ``None`` when the current session has no class tag, no
+        matching prior session exists, or the session state is unavailable.
+
+        Returns:
+            A ``(hint_string, prior_slug)`` tuple on success, or ``None``.
+        """
+        if self._session is None:
+            return None
+        from scarecrow.speaker_recall import recall_speaker_hint
+
+        try:
+            return recall_speaker_hint(
+                self._cfg.DEFAULT_RECORDINGS_DIR,
+                self._session.session_dir,
+            )
+        except Exception:
+            log.exception("_try_recall_speakers: unexpected error")
+            return None
 
     def _update_context_display(self) -> None:
         try:

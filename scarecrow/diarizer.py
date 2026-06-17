@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import shlex
 import tempfile
 import time
 from collections.abc import Callable
@@ -39,21 +40,58 @@ class SpeakersInfo:
 _PREFIX_GLUE_RE = re.compile(r"(?i)(?<=\S)(?=(?:mic|sys):)")
 
 
+def _tokenize_speakers_note(text: str) -> list[str]:
+    """Split a /speakers note into channel/name tokens, quote- and glue-aware.
+
+    Tokenization is two-stage:
+
+    1. ``shlex.split`` (with ``comments=False`` so ``#`` is literal) performs
+       quote-aware splitting — a double-quoted run keeps its internal spaces
+       and the surrounding quotes are stripped.  So ``sys:"Dr. Smith"`` becomes
+       the single token ``sys:Dr. Smith``.  An unbalanced/open quote makes
+       shlex raise ``ValueError``; we fall back to plain whitespace splitting so
+       a stray quote never crashes note submission.
+    2. Each resulting token is then re-split where a ``mic:``/``sys:`` prefix
+       runs together with prior content (e.g. ``mic:Dave,sys:Mike`` →
+       ``mic:Dave,`` + ``sys:Mike``).  This runs AFTER quotes are consumed, so
+       it cannot reach inside a quoted name.
+
+    Returns the ordered list of tokens (channel-prefixed or bare).
+    """
+    try:
+        raw_tokens = shlex.split(text, comments=False)
+    except ValueError:
+        # Unbalanced quote — degrade gracefully to the legacy whitespace split.
+        raw_tokens = text.strip().split()
+
+    tokens: list[str] = []
+    for tok in raw_tokens:
+        # Insert a sentinel before any run-together mic:/sys: prefix, then split.
+        glued = _PREFIX_GLUE_RE.sub("\x00", tok)
+        tokens.extend(part for part in glued.split("\x00") if part)
+    return tokens
+
+
 def parse_speakers_note(text: str) -> SpeakersInfo:
     """Parse a /speakers note text into structured speaker info.
 
     Syntax:
-        mic:Dave sys:Mike,Justin   → mic=["Dave"], sys=["Mike", "Justin"]
-        mic:Dave,sys:Mike          → mic=["Dave"], sys=["Mike"]   (comma OK)
-        sys:Mike,Justin            → mic=[], sys=["Mike", "Justin"]
-        mic:Dave                   → mic=["Dave"], sys=[]
-        Dave,Sarah,Mike            → mic=["Dave", "Sarah", "Mike"], sys=[]
+        mic:Dave sys:Mike,Justin     → mic=["Dave"], sys=["Mike", "Justin"]
+        mic:Dave,sys:Mike            → mic=["Dave"], sys=["Mike"]   (comma OK)
+        sys:Mike,Justin              → mic=[], sys=["Mike", "Justin"]
+        mic:Dave                     → mic=["Dave"], sys=[]
+        Dave,Sarah,Mike              → mic=["Dave", "Sarah", "Mike"], sys=[]
+        sys:"Dr. Smith",Jane         → mic=[], sys=["Dr. Smith", "Jane"]
+        mic:Dave sys:"Dr. Smith"     → mic=["Dave"], sys=["Dr. Smith"]
+        "Dr. Smith",Sarah  (bare)    → mic=["Dr. Smith", "Sarah"], sys=[]
+
+    Double-quote a name to keep spaces inside it (``sys:"Dr. Smith"``).
+    Commas remain the name separator, so a name cannot itself contain a
+    comma; everything else (spaces) is preserved when quoted.  An unbalanced
+    quote degrades gracefully to the unquoted whitespace-split behaviour.
     """
     info = SpeakersInfo()
-    # Tolerate users running prefixes together with commas (mic:X,sys:Y) by
-    # injecting whitespace before any mic:/sys: that doesn't already have it.
-    text = _PREFIX_GLUE_RE.sub(" ", text)
-    tokens = text.strip().split()
+    tokens = _tokenize_speakers_note(text)
     bare_names: list[str] = []
 
     for token in tokens:

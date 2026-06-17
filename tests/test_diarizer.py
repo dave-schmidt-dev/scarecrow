@@ -108,6 +108,56 @@ class TestParseSpeakersNote:
         assert info.mic_speakers == ["Dave"]
         assert info.sys_speakers == ["Mike"]
 
+    # --- Quoted multi-word names (double-quote support) ---
+
+    def test_quoted_sys_single_multiword(self) -> None:
+        info = parse_speakers_note('sys:"Dr. Smith"')
+        assert info.mic_speakers == []
+        assert info.sys_speakers == ["Dr. Smith"]
+
+    def test_quoted_sys_multiword_then_plain(self) -> None:
+        info = parse_speakers_note('sys:"Dr. Smith",Jane')
+        assert info.mic_speakers == []
+        assert info.sys_speakers == ["Dr. Smith", "Jane"]
+
+    def test_quoted_mic_and_two_quoted_sys(self) -> None:
+        info = parse_speakers_note('mic:Dave sys:"Dr. Smith","Prof Lee"')
+        assert info.mic_speakers == ["Dave"]
+        assert info.sys_speakers == ["Dr. Smith", "Prof Lee"]
+
+    def test_quoted_bare_names(self) -> None:
+        info = parse_speakers_note('"Dr. Smith",Sarah')
+        assert info.mic_speakers == ["Dr. Smith", "Sarah"]
+        assert info.sys_speakers == []
+
+    def test_quoted_with_comma_glue(self) -> None:
+        """Run-together comma+prefix still splits with a quoted name following."""
+        info = parse_speakers_note('mic:Dave,sys:"Dr. Smith"')
+        assert info.mic_speakers == ["Dave"]
+        assert info.sys_speakers == ["Dr. Smith"]
+
+    def test_unbalanced_quote_falls_back_no_raise(self) -> None:
+        """An open quote must not raise — falls back to whitespace splitting."""
+        # Should not raise; with the legacy split, 'sys:"Dr.' is one token and
+        # 'Smith' a bare trailing name. The exact partition is unimportant —
+        # the contract is "no crash".
+        info = parse_speakers_note('sys:"Dr. Smith')
+        assert isinstance(info, SpeakersInfo)
+
+    def test_hash_is_literal_not_comment(self) -> None:
+        """shlex comment handling must be disabled — '#' stays in the name."""
+        info = parse_speakers_note("sys:C#Dev")
+        assert info.sys_speakers == ["C#Dev"]
+
+    def test_quoted_roundtrip_via_diarizer_quoting(self) -> None:
+        """A name quoted by the recall helper parses back to the original name."""
+        from scarecrow.speaker_recall import _quote_name
+
+        original = "Dr. Smith"
+        note = f"sys:{_quote_name(original)},Jane"
+        info = parse_speakers_note(note)
+        assert info.sys_speakers == ["Dr. Smith", "Jane"]
+
 
 # ---------------------------------------------------------------------------
 # find_speakers_note

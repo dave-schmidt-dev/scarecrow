@@ -96,7 +96,7 @@ sc --sys-only        # system audio only (no mic)
 - `/context <text>` or `/c <text>` — add background context (spelling, names — improves summary accuracy, not surfaced directly)
 - `/c` or `/context` (bare, no args) — drop a zero-content `[CONTEXT]` moment-flag; surrounding transcript is treated as background context
 - `/flush` or `/f` — force-flush the audio buffer (transcribe immediately)
-- `/speakers` or `/sp` — opt in to speaker diarization with optional name hints (see Speaker Review section below)
+- `/speakers` or `/sp` — opt in to speaker diarization with optional name hints (see Speaker Review section below); bare `/sp` (no args) first checks the most recent prior session sharing the same class tag (the leading hyphen-segment of the session slug, e.g. `itn260` from `itn260-week3`) and prefills the input with the recalled hint so you can review and press Enter again to commit — useful for recurring classes where the instructor's name is the same every week
 - no prefix — submit note tagged `[NOTE]` (default)
 
 **Help:**
@@ -168,9 +168,9 @@ scarecrow reprocess --latest --no-diarize # re-summarize only (skip diarization)
 
 ### Speaker review and diarization
 
-When you use the `/speakers` (or `/sp`) command, the Notes label morphs into a live format hint that shows you the expected syntax in real time as you type. The parser is tolerant of the common mistake of running prefixes together (e.g., `mic:Dave,sys:Mike` gets auto-corrected to `mic:Dave sys:Mike`).
+When you use the `/speakers` (or `/sp`) command, the Notes label morphs into a live format hint that shows you the expected syntax in real time as you type. The parser is tolerant of the common mistake of running prefixes together (e.g., `mic:Dave,sys:Mike` gets auto-corrected to `mic:Dave sys:Mike`). Multi-word names are supported by double-quoting them so their spaces survive: `/sp sys:"Dr. Smith",Jane` → sys speakers `Dr. Smith` and `Jane`. Commas separate names (a name cannot contain a comma); only spaces need quoting. An unbalanced quote falls back to plain whitespace splitting rather than erroring.
 
-Bare `/sp` with no arguments opts you into speaker diarization without requiring upfront name guesses. Pyannote auto-detects the cluster count. After diarization completes, a stdin prompt walks you through naming each detected speaker cluster:
+Bare `/sp` with no arguments recalls speaker hints from your most recent prior session sharing the same class tag (the leading hyphen-segment of the slug) and prefills the input for you to review and commit. If there is no matching prior session it is a no-op — bare `/sp` does not start a nameless diarization pass on its own. To diarize an existing session without upfront names (pyannote auto-detects the cluster count), use `scarecrow reprocess --latest`. Whenever diarization runs, a stdin prompt then walks you through naming each detected speaker cluster:
 
 ```
 Cluster 1 (SPEAKER_00) - speaking time: 4m 23s
