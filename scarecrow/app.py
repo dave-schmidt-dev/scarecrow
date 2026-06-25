@@ -535,6 +535,10 @@ class ScarecrowApp(App[None]):
         self._tap_handle = tap_handle  # TapHandle from audio_tap.py (pre-created)
         self._sys_focus_pid: int | None = None  # None = system-wide; writer: Task 3.1
         self._mic_device_id: int | None = None  # tracks active mic device for menu
+        # CoreAudio device count at the last PortAudio (re)sync. CoreAudio is
+        # always live; PortAudio caches its list at init, so a change here means
+        # PortAudio is stale (e.g. a Bluetooth unplug). Drives menu refresh.
+        self._ca_device_count: int | None = None
         # Quit-flow state
         self._skip_summary: bool = False
         self._discard_mode: bool = False
@@ -1603,6 +1607,10 @@ class ScarecrowApp(App[None]):
                 log.warning("Failed to start system audio capture", exc_info=True)
                 self._sys_capture = None
 
+        # Baseline the live CoreAudio device count so a mid-session hot-plug
+        # (e.g. a Bluetooth disconnect) is detectable when the menu next opens.
+        self._snapshot_device_count()
+
         self._batch_timer = self.set_interval(
             self._cfg.VAD_POLL_INTERVAL_MS / 1000,
             self._on_vad_poll,
@@ -1821,6 +1829,10 @@ class ScarecrowApp(App[None]):
         # Guard against stacking
         if any(isinstance(s, ContextMenuScreen) for s in self.screen_stack[1:]):
             return
+        # Refresh PortAudio's cached device table if the audio topology changed
+        # (e.g. a Bluetooth unplug) so the input menu lists live devices and the
+        # indices it offers map to the right hardware.
+        self._sync_audio_devices_if_stale()
         self.push_screen(
             ContextMenuScreen(source),
             callback=self._handle_context_menu,
@@ -1970,6 +1982,151 @@ class ScarecrowApp(App[None]):
 
         self.notify(f"Input switched: {dev_name}", timeout=4)
         log.info("Input device switch complete → %s", dev_name)
+
+    def _snapshot_device_count(self) -> None:
+        """Record the live CoreAudio device count as the staleness baseline."""
+        try:
+            from scarecrow import _coreaudio
+
+            self._ca_device_count = len(_coreaudio.list_device_ids())
+        except Exception:
+            log.debug(
+                "CoreAudio enumeration failed; device baseline unset", exc_info=True
+            )
+            self._ca_device_count = None
+
+    @staticmethod
+    def _device_name(sd, index: int | None) -> str | None:
+        """Return the PortAudio device name for *index*, or None."""
+        if index is None:
+            return None
+        try:
+            info = sd.query_devices(index)
+            return info.get("name") if isinstance(info, dict) else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _find_input_index_by_name(sd, name: str) -> int | None:
+        """Return the index of an input device whose name matches *name* exactly."""
+        try:
+            for i, dev in enumerate(sd.query_devices()):
+                if (
+                    isinstance(dev, dict)
+                    and dev.get("max_input_channels", 0) > 0
+                    and dev.get("name", "") == name
+                ):
+                    return i
+        except Exception:
+            return None
+        return None
+
+    @staticmethod
+    def _find_tap_index(sd) -> int | None:
+        """Return the index of the Scarecrow tap aggregate device, or None."""
+        try:
+            for i, dev in enumerate(sd.query_devices()):
+                if (
+                    isinstance(dev, dict)
+                    and dev.get("max_input_channels", 0) > 0
+                    and "scarecrow tap" in dev.get("name", "").lower()
+                ):
+                    return i
+        except Exception:
+            return None
+        return None
+
+    def _sync_audio_devices_if_stale(self) -> bool:
+        """Refresh PortAudio's device table when the audio topology changed.
+
+        PortAudio snapshots its device list at initialisation and never observes
+        later CoreAudio hot-plug events (e.g. unplugging a Bluetooth device), so
+        the Ctrl+V input menu can list a dead device or stale indices afterwards.
+        CoreAudio is always live, so a change in its device count is our signal
+        that PortAudio is stale.
+
+        A PortAudio re-init invalidates every open stream and renumbers device
+        indices, so this drains and stops the recorders, cycles PortAudio,
+        re-resolves the sys-tap aggregate and the pinned mic *by name* (identity
+        survives renumbering; the index does not), bumps the segment (so the
+        current audio file isn't truncated), and restarts. Returns True if a
+        refresh occurred.
+        """
+        if self.state is not AppState.RECORDING or self._session is None:
+            return False
+        try:
+            from scarecrow import _coreaudio
+
+            live_count = len(_coreaudio.list_device_ids())
+        except Exception:
+            log.debug("CoreAudio enumeration failed; skipping refresh", exc_info=True)
+            return False
+
+        if self._ca_device_count is None:
+            self._ca_device_count = live_count
+            return False
+        if live_count == self._ca_device_count:
+            return False
+
+        log.info(
+            "Audio topology changed (devices %d → %d) — refreshing PortAudio",
+            self._ca_device_count,
+            live_count,
+        )
+        import sounddevice as sd
+
+        # Capture the pinned mic's name before indices are renumbered.
+        pinned_mic_name = self._device_name(sd, self._mic_device_id)
+
+        # Drain so the last buffered speech isn't lost when recorders rebuild.
+        if self._audio_recorder is not None and not self._mic_muted:
+            with contextlib.suppress(Exception):
+                self._audio_recorder.drain_to_silence()
+        self._reap_batch_futures()
+
+        # Stop recorders — a PortAudio cycle invalidates open streams.
+        if self._audio_recorder is not None:
+            with contextlib.suppress(Exception):
+                self._audio_recorder.stop()
+        if self._sys_capture is not None:
+            with contextlib.suppress(Exception):
+                self._sys_capture.stop()
+
+        # Cycle PortAudio so it re-enumerates the live CoreAudio device list.
+        try:
+            sd._terminate()
+            sd._initialize()
+        except Exception:
+            log.exception("PortAudio re-init failed during device refresh")
+        self._ca_device_count = live_count
+
+        # Re-resolve indices renumbered by the cycle.
+        if self._tap_handle is not None:
+            tap_idx = self._find_tap_index(sd)
+            if tap_idx is not None:
+                self._tap_handle.device_index = tap_idx
+                self._sys_device_id = tap_idx
+            else:
+                log.warning("Sys-tap device not found after refresh")
+        if pinned_mic_name is not None:
+            # None here means the pinned mic is gone → fall back to default.
+            self._mic_device_id = self._find_input_index_by_name(sd, pinned_mic_name)
+
+        self._session.append_event(
+            {
+                "type": "audio_devices_refreshed",
+                "device_count": live_count,
+                "elapsed": self._elapsed,
+                "timestamp": datetime.now().isoformat(timespec="seconds"),
+            }
+        )
+
+        # Bump the segment so the rebuilt recorders write fresh files.
+        self._current_segment += 1
+        self._start_recorders_for_segment(self._current_segment)
+        self._batch_window_start = self._elapsed
+        self._sys_batch_window_start = self._elapsed
+        return True
 
     def action_sys_focus(self, pid: int | None, *, source: str = "user") -> None:
         """Switch the system-audio Process Tap to focus a PID (or None for global mix).

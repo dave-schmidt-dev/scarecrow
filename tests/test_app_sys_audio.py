@@ -924,3 +924,137 @@ async def test_poll_sys_focus_self_pauses_when_sys_capture_none(
         assert app._sys_focus_miss_count == 0
         # list_audio_processes must NOT have been called (early return)
         mock_list.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Menu refresh: PortAudio device table is stale after a hot-unplug (Task 11)
+# Opening the audio menu must cycle PortAudio when the live CoreAudio device
+# count changes, so the input menu lists live devices, not zombie indices.
+# ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_menu_refreshes_portaudio_on_device_count_change(
+    mock_session, mock_rec
+) -> None:
+    """A drop in the CoreAudio device count triggers a one-time PortAudio cycle.
+
+    Regression: PortAudio caches its device list at init, so after a Bluetooth
+    disconnect the Ctrl+V input menu kept showing the dead device and the
+    selected mic never registered audio.
+    """
+    recorder = _mock_recorder()
+    mock_rec.return_value = recorder
+    mock_session.return_value = MagicMock()
+
+    mock_sd = MagicMock()
+    mock_sd.query_devices.return_value = []  # nothing to re-resolve
+
+    with (
+        patch.dict("sys.modules", {"sounddevice": mock_sd}),
+        patch("scarecrow._coreaudio.list_device_ids") as mock_ids,
+    ):
+        mock_ids.return_value = [1, 2, 3, 4]  # baseline: 4 devices at record start
+        app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+        app._preflight_check = lambda: True  # type: ignore[method-assign]
+        async with app.run_test() as pilot:
+            await pilot.press("enter")
+            await pilot.pause(delay=0.3)
+            assert app.state is AppState.RECORDING
+            assert app._ca_device_count == 4
+
+            seg_before = app._current_segment
+            mock_sd._terminate.reset_mock()
+            mock_sd._initialize.reset_mock()
+
+            # Bluetooth disconnect: live device count drops 4 → 3.
+            mock_ids.return_value = [1, 2, 3]
+            refreshed = app._sync_audio_devices_if_stale()
+
+            assert refreshed is True
+            mock_sd._terminate.assert_called_once()
+            mock_sd._initialize.assert_called_once()
+            assert app._ca_device_count == 3
+            assert app._current_segment == seg_before + 1
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_menu_no_refresh_when_device_count_unchanged(
+    mock_session, mock_rec
+) -> None:
+    """No PortAudio cycle when the topology is unchanged — menu open stays cheap."""
+    recorder = _mock_recorder()
+    mock_rec.return_value = recorder
+    mock_session.return_value = MagicMock()
+
+    mock_sd = MagicMock()
+    mock_sd.query_devices.return_value = []
+
+    with (
+        patch.dict("sys.modules", {"sounddevice": mock_sd}),
+        patch("scarecrow._coreaudio.list_device_ids") as mock_ids,
+    ):
+        mock_ids.return_value = [1, 2, 3, 4]
+        app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+        app._preflight_check = lambda: True  # type: ignore[method-assign]
+        async with app.run_test() as pilot:
+            await pilot.press("enter")
+            await pilot.pause(delay=0.3)
+            assert app._ca_device_count == 4
+
+            seg_before = app._current_segment
+            mock_sd._terminate.reset_mock()
+
+            # Same device set — nothing should happen.
+            refreshed = app._sync_audio_devices_if_stale()
+
+            assert refreshed is False
+            mock_sd._terminate.assert_not_called()
+            assert app._current_segment == seg_before
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_refresh_repins_mic_by_name_after_renumber(
+    mock_session, mock_rec
+) -> None:
+    """A pinned mic is re-resolved by name when a cycle renumbers indices."""
+    recorder = _mock_recorder()
+    mock_rec.return_value = recorder
+    mock_session.return_value = MagicMock()
+
+    mock_sd = MagicMock()
+
+    def _query(index=None):
+        # Before/after the cycle the mic "Built-in" lives at a different index.
+        table = [
+            {"name": "Aggregate", "max_input_channels": 2},
+            {"name": "Built-in", "max_input_channels": 1},
+        ]
+        if index is None:
+            return table
+        # The pre-cycle pinned index 3 maps to "Built-in" (old table).
+        return {"name": "Built-in", "max_input_channels": 1}
+
+    mock_sd.query_devices.side_effect = _query
+
+    with (
+        patch.dict("sys.modules", {"sounddevice": mock_sd}),
+        patch("scarecrow._coreaudio.list_device_ids") as mock_ids,
+    ):
+        mock_ids.return_value = [1, 2, 3, 4]
+        app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+        app._preflight_check = lambda: True  # type: ignore[method-assign]
+        async with app.run_test() as pilot:
+            await pilot.press("enter")
+            await pilot.pause(delay=0.3)
+            app._mic_device_id = 3  # user had pinned "Built-in" at old index 3
+
+            mock_ids.return_value = [1, 2, 3]  # topology changed
+            refreshed = app._sync_audio_devices_if_stale()
+
+            assert refreshed is True
+            # "Built-in" is at index 1 in the post-cycle table.
+            assert app._mic_device_id == 1

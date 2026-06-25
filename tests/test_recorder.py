@@ -680,6 +680,92 @@ def test_drain_buffer_clears_completely(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Bug: device-loss watchdog reverted explicit mic selections every tick.
+# default_device_changed compared the current default against the *opened*
+# device, so any hand-picked off-default mic looked "changed" on every 1s tick
+# and restart_stream (which omitted device=) reverted it to the system default
+# — the chosen mic never registered audio. (HISTORY 2026-06-25)
+# ---------------------------------------------------------------------------
+
+
+def test_default_device_changed_false_for_pinned_off_default_device(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """A pinned device that isn't the system default must not look 'changed'.
+
+    This is the exact failure: user selects a non-default mic; the watchdog
+    used to see default != opened and revert the selection within one tick.
+    """
+    mock_sd_module, _ = mock_sd
+    mock_sd_module.default.device = [3, 5]  # system default input is device 3
+    recorder = AudioRecorder(output_path, device=7)  # user explicitly pinned 7
+    recorder.start()
+
+    # default (3) != opened (7), but 7 was an intentional pick — not a fault.
+    assert recorder.default_device_changed is False
+    recorder.stop()
+
+
+def test_default_device_changed_true_when_tracking_default_shifts(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """With no pinned device, a genuine default shift must still be detected."""
+    mock_sd_module, _ = mock_sd
+    mock_sd_module.default.device = [3, 5]
+    recorder = AudioRecorder(output_path)  # device=None → follow the default
+    recorder.start()
+
+    assert recorder.default_device_changed is False  # unchanged so far
+
+    mock_sd_module.default.device = [9, 5]  # default input moved 3 → 9
+    assert recorder.default_device_changed is True
+    recorder.stop()
+
+
+def test_restart_stream_reopens_on_pinned_device(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """restart_stream must reopen on the pinned device, not the default.
+
+    Regression: restart_stream omitted device=, so recovery silently reverted
+    a hand-picked mic to the system default.
+    """
+    mock_sd_module, _ = mock_sd
+    mock_sd_module.default.device = [3, 5]
+    recorder = AudioRecorder(output_path, device=7)
+    recorder.start()
+    mock_sd_module.InputStream.reset_mock()
+
+    recorder.restart_stream()
+
+    _, kwargs = mock_sd_module.InputStream.call_args
+    assert kwargs["device"] == 7
+    assert recorder._opened_device_id == 7
+    recorder.stop()
+
+
+def test_restart_stream_follows_default_when_unpinned(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """Unpinned restart re-snapshots the new default and clears the change."""
+    mock_sd_module, _ = mock_sd
+    mock_sd_module.default.device = [3, 5]
+    recorder = AudioRecorder(output_path)  # follow the default
+    recorder.start()
+
+    mock_sd_module.default.device = [9, 5]  # default moved while open
+    assert recorder.default_device_changed is True
+
+    recorder.restart_stream()
+
+    _, kwargs = mock_sd_module.InputStream.call_args
+    assert kwargs["device"] is None  # still following the default
+    assert recorder._opened_device_id == 9  # reopened on the new default
+    assert recorder.default_device_changed is False  # baseline re-snapshotted
+    recorder.stop()
+
+
 def test_callback_disk_pregain_buffer_postgain(tmp_path: Path) -> None:
     """Three-way invariant when MIC_GAIN != 1.0:
     1. Write queue (disk) receives pre-gain audio (original samples).

@@ -73,8 +73,12 @@ class AudioRecorder:
         self._cfg = _cfg
         # Heartbeat: track last callback time to detect device loss
         self._last_callback_time: float = 0.0
-        # Device change detection
+        # Device change detection. _opened_device_id is the device we actually
+        # opened; _default_at_open is the *system default* observed at open
+        # time. The watchdog compares the current default against the latter so
+        # an intentional off-default selection isn't mistaken for device loss.
         self._opened_device_id: int | None = None
+        self._default_at_open: int | None = None
 
     def _callback(
         self,
@@ -218,9 +222,14 @@ class AudioRecorder:
             callback=self._callback,
             device=self._device_id,
         )
+        try:
+            current_default = sd.default.device[0]
+        except Exception:
+            current_default = None
         self._opened_device_id = (
-            self._device_id if self._device_id is not None else sd.default.device[0]
+            self._device_id if self._device_id is not None else current_default
         )
+        self._default_at_open = current_default
 
         with self._lock:
             self._recording = True
@@ -394,18 +403,34 @@ class AudioRecorder:
 
     @property
     def default_device_changed(self) -> bool:
-        """True if the system default input device differs from open time."""
-        if self._opened_device_id is None:
+        """True only if we are following the default and it has shifted.
+
+        When an explicit device is pinned (``_device_id is not None``), a
+        change to the *system* default is irrelevant — that device is monitored
+        for loss via callback staleness, not via the default. Returning False
+        here is what lets a hand-picked, off-default mic survive: comparing the
+        current default against the opened device (the old behaviour) made every
+        manual selection look "changed", so the device-loss watchdog reverted it
+        to the default within one tick and the chosen mic never recorded.
+        """
+        if self._device_id is not None:
+            return False
+        if self._default_at_open is None:
             return False
         try:
             import sounddevice as sd
 
-            return sd.default.device[0] != self._opened_device_id
+            return sd.default.device[0] != self._default_at_open
         except Exception:
             return False
 
     def restart_stream(self) -> None:
-        """Close and reopen the audio stream on the current default device."""
+        """Close and reopen the audio stream.
+
+        Reopens on the explicitly-selected device when one was pinned;
+        otherwise follows the current system default. The default baseline is
+        re-snapshotted so the watchdog compares against a fresh reference.
+        """
         import sounddevice as sd
 
         if self._stream is not None:
@@ -417,8 +442,16 @@ class AudioRecorder:
             channels=self._channels,
             dtype="int16",
             callback=self._callback,
+            device=self._device_id,
         )
-        self._opened_device_id = sd.default.device[0]
+        try:
+            current_default = sd.default.device[0]
+        except Exception:
+            current_default = None
+        self._opened_device_id = (
+            self._device_id if self._device_id is not None else current_default
+        )
+        self._default_at_open = current_default
         self._stream.start()
         self._last_callback_time = time.monotonic()
 

@@ -134,3 +134,12 @@ Status key: `pending | in progress | done | blocked`
   - Root cause identified (which line demotes to CPU, why)
   - Either the fallback is forced back to MPS, OR pre-chunking sidesteps it
   - Long-form mic precompute RTF improves to within 2× of short-form RTF
+
+## [2026-06-25]
+
+### Task 11: Harden audio device-refresh beyond the menu path (optional follow-up)
+- **Status:** pending (optional) — core BT-unplug fix shipped + live-verified 2026-06-25 (see HISTORY.md); these are robustness extensions only.
+- **Context:** The menu-open refresh (`app._sync_audio_devices_if_stale`) and the device-loss watchdog fix (`recorder.default_device_changed` / `restart_stream`) are done and verified. Two edges remain, neither blocking:
+  1. **Unattended recovery:** wire the PortAudio refresh into `_check_device_loss` so background recovery (not just an explicit Ctrl+V open) sees the post-unplug table. Deferred originally to avoid cycling PortAudio from a timer while a live sys-tap stream is open — would need the same stop-recorders/re-resolve-by-name ordering, plus care around the tap aggregate.
+  2. **Same-count swaps:** the staleness signal is a CoreAudio device *count* delta, so it misses a device swapped for another with no net count change. If this ever bites, switch to an identity signal (set of CoreAudio device UIDs) instead of a count.
+- **Done when:** either edge is closed with a regression test, or the edge is confirmed not worth handling and this task is retired.
