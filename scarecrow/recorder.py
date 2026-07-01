@@ -326,10 +326,12 @@ class AudioRecorder:
 
             if silence_end is not None:
                 if silence_end == 0:
-                    # Buffer starts with silence — no speech to drain.
-                    # Discard the silent chunks to prevent unbounded growth.
-                    self._audio_chunks.clear()
-                    self._chunk_energies.clear()
+                    # The silence run reaches the start of the buffer.
+                    # Trim only the leading silent chunks; keep any speech
+                    # that follows so we don't drop the user's first words.
+                    drain_end = min(consecutive_silent, n_chunks)
+                    self._audio_chunks = self._audio_chunks[drain_end:]
+                    self._chunk_energies = self._chunk_energies[drain_end:]
                     return None
                 # Drain through the silence (include silent chunks so
                 # we don't clip words that fade into the silence gap)

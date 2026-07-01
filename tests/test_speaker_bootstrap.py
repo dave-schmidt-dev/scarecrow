@@ -850,22 +850,23 @@ class TestSafetyRenames:
         assert len(renames) == 2
         assert skipped == []
 
-    def test_rename_skips_when_bak_already_exists(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
-    ) -> None:
+    def test_rename_skips_when_bak_already_exists(self, tmp_path: Path) -> None:
         diar = _write_diar_sidecar(tmp_path)
-        # Pre-existing .bak from a previous failed run
+        # Pre-existing stale .bak from a previous failed run
         bak = tmp_path / (diar.name + ".pre-voiceprint.bak")
         bak.write_text("{}", encoding="utf-8")
 
-        with caplog.at_level(logging.WARNING, logger="scarecrow.speaker_bootstrap"):
-            renames, skipped = _rename_to_bak(tmp_path)
+        renames, skipped = _rename_to_bak(tmp_path)
 
-        # Original NOT renamed (bak already existed)
-        assert diar.exists()
-        assert len(renames) == 0
-        assert skipped == [diar.name]
-        assert any("already exists" in r.message.lower() for r in caplog.records)
+        # Live file is archived to a fresh .bak.2 name — not skipped
+        bak2 = tmp_path / (diar.name + ".pre-voiceprint.bak.2")
+        assert not diar.exists(), "live file must be moved out of glob namespace"
+        assert bak2.exists(), "live file must be archived to .bak.2"
+        assert bak.exists(), "stale .bak must be preserved untouched"
+        assert bak.read_text(encoding="utf-8") == "{}", "stale .bak content unchanged"
+        assert len(renames) == 1
+        assert renames[0] == (diar, bak2)
+        assert skipped == []
 
     def test_restore_baks_brings_back_originals(self, tmp_path: Path) -> None:
         diar = _write_diar_sidecar(tmp_path)
@@ -889,14 +890,11 @@ class TestSafetyRenames:
         data = json.loads(diar.read_text(encoding="utf-8"))
         assert data["version"] == 1  # from _write_diar_sidecar, not the fake above
 
-    def test_bak_collision_warning_reaches_progress_callback(
+    def test_bak_collision_no_data_loss(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """B2 proof: when a .bak collision is detected, progress_callback receives
-        the warning and precompute still proceeds.
-
-        If the _progress(warning) call is removed from precompute_session, the
-        progress_messages list will not contain the expected warning text.
+        """B2 proof: when a stale .bak exists, the live sidecar is archived to a
+        fresh .bak.N name so no data is lost, and precompute still proceeds.
         """
 
         # Pre-existing sidecar AND its .bak (simulates a previous failed run)
@@ -912,23 +910,121 @@ class TestSafetyRenames:
         )
         _patch_pipeline(monkeypatch, tmp_path, labels=["SPEAKER_00"])
 
-        progress_messages: list[str] = []
-        result = precompute_session(
-            tmp_path, progress_callback=progress_messages.append
-        )
+        result = precompute_session(tmp_path)
 
-        # (1) Collision file unchanged on disk
+        # (1) Stale .bak unchanged on disk
         assert bak.exists(), "pre-existing .bak must not be clobbered"
         assert bak.read_text(encoding="utf-8") == "{}", ".bak content must be preserved"
 
-        # (2) progress_callback received the warning
-        assert any(
-            "warning" in msg.lower() and diar.name in msg for msg in progress_messages
-        ), f"Expected collision warning in progress output; got: {progress_messages}"
+        # (2) Live sidecar was archived to .bak.2 (not lost)
+        bak2 = tmp_path / (diar.name + ".pre-voiceprint.bak.2")
+        assert bak2.exists(), "live sidecar must be archived to .bak.2, not discarded"
 
         # (3) precompute still proceeds (does not abort because of the collision)
         assert result.outcome == PrecomputeOutcome.DONE, (
             "Bak collision must not abort precompute"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Force-retry with stale .bak — prior good diarization must survive
+# ---------------------------------------------------------------------------
+
+
+class TestForceRetryPreservesGoodDiarization:
+    """Bug fix: force-retry failure must not destroy the prior good sidecars.
+
+    Two wipe layers exist:
+      Layer 1 — precompute_session's _cleanup_new_sidecars (returns-False path)
+      Layer 2 — diarize_session's internal _cleanup_diarization_files (raises path)
+
+    The fix moves the live sidecar to a .bak.N name before diarization so it
+    falls outside both glob patterns and survives regardless of which layer fires.
+    """
+
+    def _make_session(self, tmp_path: Path) -> tuple[Path, Path, Path, str, str]:
+        """Write good sidecars + stale .bak + minimal transcript/audio."""
+        diar = _write_diar_sidecar(tmp_path)
+        emb = _write_emb_sidecar(tmp_path, embedding_model=_CURRENT_MODEL)
+        stale_bak = tmp_path / (diar.name + ".pre-voiceprint.bak")
+        stale_bak.write_text("{}", encoding="utf-8")
+        diar_content = diar.read_text(encoding="utf-8")
+        emb_content = emb.read_text(encoding="utf-8")
+        _write_transcript(
+            tmp_path,
+            _complete_transcript(
+                [{"type": "note", "tag": "SPEAKERS", "text": "sys:Dave"}]
+            ),
+        )
+        (tmp_path / "audio_sys.wav").touch()
+        return diar, emb, stale_bak, diar_content, emb_content
+
+    def test_case_a_diarize_returns_false(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Layer 1: good sidecars survive when diarize_session returns False."""
+        import scarecrow.speaker_bootstrap
+
+        diar, emb, stale_bak, diar_content, emb_content = self._make_session(tmp_path)
+
+        monkeypatch.setattr(
+            scarecrow.speaker_bootstrap,
+            "diarize_session",
+            lambda *a, **k: False,
+        )
+
+        result = precompute_session(tmp_path, force=True)
+
+        assert result.outcome == PrecomputeOutcome.FAILED
+        assert diar.exists(), "good diarization sidecar must be restored"
+        assert emb.exists(), "good embeddings sidecar must be restored"
+        assert diar.read_text(encoding="utf-8") == diar_content, (
+            "diarization content unchanged"
+        )
+        assert emb.read_text(encoding="utf-8") == emb_content, (
+            "embeddings content unchanged"
+        )
+        assert has_coherent_artifacts(tmp_path, _CURRENT_MODEL), (
+            "session must not be re-queued"
+        )
+        assert stale_bak.read_text(encoding="utf-8") == "{}", (
+            "stale .bak must be untouched"
+        )
+
+    def test_case_b_diarize_cleans_up_then_raises(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Layer 2: good sidecars survive when diarize_session wipes then raises."""
+        import scarecrow.speaker_bootstrap
+
+        diar, emb, stale_bak, diar_content, emb_content = self._make_session(tmp_path)
+
+        def _wipe_and_raise(session_dir, *a, **k):
+            scarecrow.diarizer._cleanup_diarization_files(session_dir)
+            raise RuntimeError("diarizer internal failure")
+
+        monkeypatch.setattr(
+            scarecrow.speaker_bootstrap,
+            "diarize_session",
+            _wipe_and_raise,
+        )
+
+        result = precompute_session(tmp_path, force=True)
+
+        assert result.outcome == PrecomputeOutcome.FAILED
+        assert diar.exists(), "good diarization sidecar must be restored"
+        assert emb.exists(), "good embeddings sidecar must be restored"
+        assert diar.read_text(encoding="utf-8") == diar_content, (
+            "diarization content unchanged"
+        )
+        assert emb.read_text(encoding="utf-8") == emb_content, (
+            "embeddings content unchanged"
+        )
+        assert has_coherent_artifacts(tmp_path, _CURRENT_MODEL), (
+            "session must not be re-queued"
+        )
+        assert stale_bak.read_text(encoding="utf-8") == "{}", (
+            "stale .bak must be untouched"
         )
 
 

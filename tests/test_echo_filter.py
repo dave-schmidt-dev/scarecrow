@@ -232,6 +232,27 @@ def test_sys_echo_consecutive_run_catches_partial() -> None:
     )
 
 
+def test_scattered_common_words_not_suppressed() -> None:
+    """8+ mic words each present in sys but scattered are not suppressed."""
+    ef = EchoFilter(min_consecutive_run=8)
+    # Sys transcript whose word-set contains all the mic words below, but in a
+    # completely different order so no 8-word contiguous run can form.
+    ef.record_sys(
+        "the fiscal year projections show that financial review is needed "
+        "for all the board members we should address this quarter"
+    )
+    # Mic utterance: every word exists somewhere in sys, and the set-based
+    # (old) check would count 8 consecutive hits — but there is no 8-word
+    # contiguous match between the two ordered sequences.
+    assert (
+        ef.is_echo(
+            "we the board should review all the financial projections for "
+            "the upcoming meeting"
+        )
+        is False
+    )
+
+
 def test_bidirectional_first_source_wins() -> None:
     """Whichever source transcribes first is kept; the other is suppressed."""
     ef = EchoFilter()

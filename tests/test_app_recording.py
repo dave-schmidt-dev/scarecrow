@@ -771,3 +771,45 @@ async def test_divider_appears_after_pause_resume(
         assert len(divider_event_calls) > divider_count_after_first, (
             "Expected a divider event after resume at elapsed=5"
         )
+
+
+# ---------------------------------------------------------------------------
+# F7: Segment rotation preserves user-selected input device
+# ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_finalize_rotation_passes_mic_device_to_new_recorder(
+    mock_session_cls, mock_recorder_cls
+) -> None:
+    """Segment rotation must forward _mic_device_id to the replacement AudioRecorder."""
+    device_id = 7
+
+    mock_session = MagicMock()
+    mock_session.audio_path_for_segment.return_value = Path("/tmp/seg2.wav")
+    mock_session.audio_sys_path_for_segment.return_value = Path("/tmp/seg2_sys.wav")
+    mock_session_cls.return_value = mock_session
+    mock_recorder_cls.return_value = _mock_recorder()
+
+    async with _app(with_transcriber=True).run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        app._start_recording()
+        await pilot.pause(delay=0.3)
+        assert app.state is AppState.RECORDING
+
+        app._mic_device_id = device_id
+        app._session = mock_session
+        # Reset so only the rotation's constructor call is visible
+        mock_recorder_cls.reset_mock()
+        mock_recorder_cls.return_value = _mock_recorder()
+
+        app._rotation_pending = True
+        app._finalize_rotation()
+        await pilot.pause()
+
+        mock_recorder_cls.assert_called()
+        call_kw = mock_recorder_cls.call_args.kwargs
+        assert call_kw.get("device") == device_id, (
+            f"Expected device={device_id}, got call_args={mock_recorder_cls.call_args}"
+        )

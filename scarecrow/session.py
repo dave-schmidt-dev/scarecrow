@@ -31,9 +31,17 @@ class Session:
                 base_dir = Path("recordings")
 
         now = datetime.now()
-        timestamp = now.strftime("%Y-%m-%d_%H-%M-%S")
-        self._session_dir = base_dir / timestamp
-        self._session_dir.mkdir(parents=True, exist_ok=True)
+        base = now.strftime("%Y-%m-%d_%H-%M-%S")
+        session_dir = base_dir / base
+        counter = 1
+        while True:
+            try:
+                session_dir.mkdir(parents=True, exist_ok=False)
+                break
+            except FileExistsError:
+                counter += 1
+                session_dir = base_dir / f"{base}-{counter}"
+        self._session_dir = session_dir
 
         self._transcript_file = None
         self._finalized = False

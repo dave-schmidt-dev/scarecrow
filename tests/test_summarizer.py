@@ -10,6 +10,7 @@ import pytest
 
 from scarecrow import config
 from scarecrow.summarizer import (
+    _REASONING_ONLY_PLACEHOLDER,
     _build_prompt,
     _compute_ctx_size,
     _create_backend,
@@ -1545,3 +1546,174 @@ def test_apply_targeted_edits_strips_reasoning_preamble(tmp_path: Path) -> None:
     assert "## Summary" in content
     assert "<think>" not in content
     assert "this is reasoning" not in content
+
+
+# ---------------------------------------------------------------------------
+# F15 — _write_error_summary respects output_name
+# ---------------------------------------------------------------------------
+
+
+def test_benchmarking_error_does_not_touch_production_summary(
+    tmp_path: Path,
+) -> None:
+    """A summarize_session error with output_name='summary_gemma4.md' writes the
+    stub only to that file and leaves the pre-existing summary.md byte-unchanged."""
+    # Pre-write a known production summary.
+    prod_path = tmp_path / "summary.md"
+    prod_path.write_text("## Good summary\n\nStays untouched.\n", encoding="utf-8")
+    prod_bytes = prod_path.read_bytes()
+
+    # No transcript.jsonl → immediate error path.
+    result = summarize_session(tmp_path, output_name="summary_gemma4.md")
+
+    bench_path = tmp_path / "summary_gemma4.md"
+    assert result == bench_path, "returned path should be the benchmarking file"
+    assert bench_path.exists(), "error stub must land in summary_gemma4.md"
+    assert "Summary (failed)" in bench_path.read_text(encoding="utf-8")
+    assert prod_path.read_bytes() == prod_bytes, (
+        "production summary.md must be untouched"
+    )
+
+
+# ---------------------------------------------------------------------------
+# F14 — apply_targeted_edits rejects reasoning-only placeholder
+# ---------------------------------------------------------------------------
+
+
+def test_targeted_edit_reasoning_only_leaves_summary_unchanged(
+    tmp_path: Path,
+) -> None:
+    """When the backend returns _REASONING_ONLY_PLACEHOLDER, apply_targeted_edits
+    returns None and summary.md is byte-identical to its pre-call state."""
+    summary_path = tmp_path / "summary.md"
+    summary_path.write_text(
+        "## Summary\n\nGood content." + _SAMPLE_FOOTER,
+        encoding="utf-8",
+    )
+    original_bytes = summary_path.read_bytes()
+
+    class _FakeBackend:
+        name = "fake-model"
+        footer_info = "ctx 4096"
+
+        def load(self) -> None:
+            return None
+
+        def generate(self, system_prompt: str, user_content: str) -> tuple[str, int]:
+            return (_REASONING_ONLY_PLACEHOLDER, 0)
+
+        def close(self) -> None:
+            return None
+
+    with patch("scarecrow.summarizer._create_backend", return_value=_FakeBackend()):
+        result = apply_targeted_edits(tmp_path, ["fix something"])
+
+    assert result is None, "should return None when placeholder is the only output"
+    assert summary_path.read_bytes() == original_bytes, "summary.md must be untouched"
+
+
+# ---------------------------------------------------------------------------
+# Multi-segment HTML: labeled events reach the renderer
+# ---------------------------------------------------------------------------
+
+
+def test_summarize_session_segments_html_carries_data_speaker(
+    tmp_path: Path,
+) -> None:
+    """summary.html for a multi-segment session must carry per-speaker
+    data-speaker attributes on transcript lines.
+
+    Before the fix, _render_html_report was handed the original unlabeled
+    `events` list (speaker fields absent), so every transcript line rendered
+    without a data-speaker attribute and the participant-chip filter hid every
+    line.  After the fix the labeled_events list (with speaker fields from
+    per-segment sidecars) is passed instead.
+    """
+    # Segment 1: elapsed 0-10 s; segment 2: elapsed 3610 s
+    events = [
+        {"type": "transcript", "elapsed": 5, "text": "Seg1 speech.", "source": "sys"},
+        {"type": "segment_boundary", "segment": 1, "elapsed": 3600},
+        {
+            "type": "transcript",
+            "elapsed": 3610,
+            "text": "Seg2 speech.",
+            "source": "sys",
+        },
+    ]
+    _write_transcript(tmp_path, events)
+
+    # Diarization sidecar for segment 1 (diarization_sys.json)
+    sidecar_seg1 = {
+        "version": 1,
+        "channel": "sys",
+        "segment": 1,
+        "model": "test",
+        "speaker_names": ["Alice"],
+        "mic_speaker": None,
+        "segment_elapsed_offset": 0,
+        "segments": [{"start": 0.0, "end": 30.0, "speaker": "SPEAKER_00"}],
+    }
+    (tmp_path / "diarization_sys.json").write_text(
+        json.dumps(sidecar_seg1), encoding="utf-8"
+    )
+
+    # Diarization sidecar for segment 2 (diarization_sys_seg2.json)
+    sidecar_seg2 = {
+        "version": 1,
+        "channel": "sys",
+        "segment": 2,
+        "model": "test",
+        "speaker_names": ["Bob"],
+        "mic_speaker": None,
+        "segment_elapsed_offset": 3600,
+        "segments": [{"start": 0.0, "end": 30.0, "speaker": "SPEAKER_00"}],
+    }
+    (tmp_path / "diarization_sys_seg2.json").write_text(
+        json.dumps(sidecar_seg2), encoding="utf-8"
+    )
+
+    # Per-segment provenance so segment >1 resolves names correctly.
+    (tmp_path / "speakers_segments.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "segments": {
+                    "1": {"SPEAKER_00": "Alice"},
+                    "2": {"SPEAKER_00": "Bob"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _FakeBackend:
+        name = "fake-model"
+        footer_info = "ctx 4096"
+
+        def load(self) -> None:
+            return None
+
+        def generate(self, system_prompt: str, user_content: str) -> tuple[str, int]:
+            return ("## Summary\nFake summary.", 100)
+
+        def close(self) -> None:
+            return None
+
+    with patch("scarecrow.summarizer._create_backend", return_value=_FakeBackend()):
+        result = summarize_session_segments(tmp_path, 2)
+
+    assert result is not None
+
+    html_path = tmp_path / "summary.html"
+    assert html_path.exists(), "summary.html must be written"
+    html_content = html_path.read_text(encoding="utf-8")
+
+    # Both transcript lines must carry a data-speaker attribute.
+    # Before the fix, neither did — speaker fields were absent from the events
+    # list passed to the renderer.
+    assert 'data-speaker="Alice"' in html_content, (
+        'Seg1 transcript line missing data-speaker="Alice"'
+    )
+    assert 'data-speaker="Bob"' in html_content, (
+        'Seg2 transcript line missing data-speaker="Bob"'
+    )

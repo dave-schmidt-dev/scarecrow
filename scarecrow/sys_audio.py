@@ -263,8 +263,12 @@ class SystemAudioCapture:
 
             if silence_end is not None:
                 if silence_end == 0:
-                    self._audio_chunks.clear()
-                    self._chunk_energies.clear()
+                    # The silence run reaches the start of the buffer.
+                    # Trim only the leading silent chunks; keep any speech
+                    # that follows so we don't drop the user's first words.
+                    drain_end = min(consecutive_silent, n_chunks)
+                    self._audio_chunks = self._audio_chunks[drain_end:]
+                    self._chunk_energies = self._chunk_energies[drain_end:]
                     return None
                 drain_end = min(silence_end + consecutive_silent, n_chunks)
                 chunks = self._audio_chunks[:drain_end]

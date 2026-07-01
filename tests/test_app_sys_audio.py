@@ -584,7 +584,7 @@ async def test_action_sys_focus_none_returns_to_system_wide(
 async def test_action_sys_focus_rebuild_failure_keeps_old_handle(
     mock_session, mock_rec, mock_sac, mock_list, mock_rebuild
 ) -> None:
-    """When rebuild returns same handle, segment is unchanged and no event emitted."""
+    """On rebuild failure, recover on a FRESH segment (no truncation), no event."""
     mock_sys = _mock_sys_capture()
     mock_sac.return_value = mock_sys
     mock_rec.return_value = _mock_recorder()
@@ -607,10 +607,11 @@ async def test_action_sys_focus_rebuild_failure_keeps_old_handle(
 
         app.action_sys_focus(9999)
 
-        # Segment NOT bumped
-        assert app._current_segment == original_segment
+        # Segment bumped to a FRESH file — recovery never reopens (truncates)
+        # the current segment (F1).
+        assert app._current_segment == original_segment + 1
 
-        # _sys_focus_pid unchanged
+        # _sys_focus_pid unchanged (still on the previous source)
         assert app._sys_focus_pid == original_pid
 
         # No sys_source_changed event
@@ -624,6 +625,53 @@ async def test_action_sys_focus_rebuild_failure_keeps_old_handle(
         # Error status set
         assert app._status_is_error is True
         assert "Sys focus failed" in app._status_message
+
+
+@patch("scarecrow.audio_tap.rebuild_system_tap")
+@patch("scarecrow.audio_tap.list_audio_processes")
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_action_sys_focus_rebuild_exception_recovers_recorders(
+    mock_session, mock_rec, mock_sac, mock_list, mock_rebuild
+) -> None:
+    """A raise from rebuild_system_tap is funneled into recovery, not raised (F5)."""
+    mock_sys = _mock_sys_capture()
+    mock_sac.return_value = mock_sys
+    mock_rec.return_value = _mock_recorder()
+    session = MagicMock()
+    mock_session.return_value = session
+    mock_list.return_value = []
+
+    # rebuild RAISES (ctypes/CoreAudio error)
+    mock_rebuild.side_effect = RuntimeError("CoreAudio tap rebuild failed")
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        assert app.state is AppState.RECORDING
+
+        original_segment = app._current_segment
+        session.append_event.reset_mock()
+
+        # Must NOT raise out of the callback
+        app.action_sys_focus(9999)
+
+        # Recovered on a fresh segment with recorders restarted (not left dead)
+        assert app._current_segment == original_segment + 1
+        assert app._audio_recorder is not None
+        assert app._sys_capture is not None
+
+        # Error surfaced, no success event
+        assert app._status_is_error is True
+        assert "Sys focus failed" in app._status_message
+        event_calls = [
+            c
+            for c in session.append_event.call_args_list
+            if c[0][0].get("type") == "sys_source_changed"
+        ]
+        assert len(event_calls) == 0
 
 
 @patch("scarecrow.audio_tap.rebuild_system_tap")
@@ -1058,3 +1106,56 @@ async def test_refresh_repins_mic_by_name_after_renumber(
             assert refreshed is True
             # "Built-in" is at index 1 in the post-cycle table.
             assert app._mic_device_id == 1
+
+
+# ---------------------------------------------------------------------------
+# F6: Device-loss watchdog recreates a mic recorder that failed to start
+# ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_check_device_loss_recreates_missing_mic_recorder(
+    mock_session_cls, mock_recorder_cls
+) -> None:
+    """_check_device_loss recreates a None mic recorder on the current segment."""
+    from pathlib import Path
+
+    initial_recorder = _mock_recorder()
+    mock_recorder_cls.return_value = initial_recorder
+    mock_session = MagicMock()
+    mock_session.audio_path_for_segment.return_value = Path("/tmp/seg1.wav")
+    mock_session_cls.return_value = mock_session
+
+    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        assert app.state is AppState.RECORDING
+
+        app._mic_device_id = 5
+        app._audio_recorder = None  # simulate a failed start
+        app._session = mock_session
+
+        # Reset so only the recovery constructor call is visible
+        recovered_recorder = _mock_recorder()
+        mock_recorder_cls.reset_mock()
+        mock_recorder_cls.return_value = recovered_recorder
+
+        app._check_device_loss()
+
+        # A new AudioRecorder was built on the current segment with the right device
+        mock_recorder_cls.assert_called_once()
+        call_kw = mock_recorder_cls.call_args.kwargs
+        assert call_kw.get("device") == 5, (
+            f"Expected device=5, got: {mock_recorder_cls.call_args}"
+        )
+        recovered_recorder.start.assert_called_once()
+        assert app._audio_recorder is recovered_recorder
+
+        # A warning was surfaced to the transcript overlay
+        overlay_text = " ".join(str(line) for line in app._overlay_lines)
+        assert "Mic recorder" in overlay_text, (
+            f"Expected 'Mic recorder' in overlay, got: {overlay_text!r}"
+        )

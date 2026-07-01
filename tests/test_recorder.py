@@ -324,6 +324,56 @@ def test_drain_to_silence_uses_ceil_for_silence_chunks(
     recorder.stop()
 
 
+def test_leading_silence_trimmed_trailing_speech_preserved(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """Leading silent chunks are trimmed; speech that follows is NOT discarded.
+
+    Regression: the old silence_end==0 branch called .clear() on both buffers,
+    dropping any loud chunks that came AFTER the leading silence run.
+    """
+    from scarecrow.config import Config
+
+    cfg = Config(
+        SAMPLE_RATE=16000,
+        RECORDING_SAMPLE_RATE=16000,
+        VAD_MIN_SILENCE_MS=750,
+    )
+    recorder = AudioRecorder(output_path, sample_rate=16000, cfg=cfg)
+    recorder.start()
+
+    # At 16000 Hz with 1600-sample chunks (0.1 s each):
+    # min_silent_chunks = ceil(750 ms / 100 ms) = 8.
+    # Buffer layout: 8 silent chunks then 2 loud chunks (total 1.0 s).
+    # Scanning backward hits loud chunks first (resets consecutive count),
+    # then 8 silent chunks → silence_end = 0, consecutive_silent = 8.
+    loud_chunk = np.full((1600, 1), 16000, dtype="int16")
+    silent_chunk = np.zeros((1600, 1), dtype="int16")
+    n_silent = 8
+    n_loud = 2
+
+    with recorder._buffer_lock:
+        for _ in range(n_silent):
+            recorder._audio_chunks.append(silent_chunk.copy())
+            recorder._chunk_energies.append(0.0)
+        for _ in range(n_loud):
+            recorder._audio_chunks.append(loud_chunk.copy())
+            recorder._chunk_energies.append(0.5)
+
+    result = recorder.drain_to_silence()
+
+    # Must return None (the silence boundary is at the start — no segment to emit)
+    assert result is None, (
+        "drain_to_silence should return None when silence is at start"
+    )
+    # The loud chunks that followed the silence MUST still be in the buffer
+    assert len(recorder._audio_chunks) == n_loud, (
+        f"Expected {n_loud} loud chunks remaining, got {len(recorder._audio_chunks)}"
+    )
+    assert len(recorder._chunk_energies) == n_loud
+    recorder.stop()
+
+
 def test_callback_survives_unexpected_exception(
     output_path: Path, mock_sd, mock_sf
 ) -> None:

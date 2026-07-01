@@ -1,5 +1,6 @@
 # Tasks
 
+> Active plan (project-review remediation, 2026-06-30): ~/Documents/Projects/.plans/scarecrow/implement-project-review-findings-2026-06-30-tasks.md
 > Active plan: ~/Documents/Projects/.plans/scarecrow/voice-fingerprint-library-2026-06-10-tasks.md
 > Completed plan (Task 9, 2026-06-10): ~/Documents/Projects/.plans/scarecrow/summary-review-correction-loop-2026-06-10-tasks.md
 > Completed plan (Task 9 follow-up, 2026-06-10): ~/Documents/Projects/.plans/scarecrow/targeted-edit-mode-2026-06-10-tasks.md
@@ -23,7 +24,7 @@ Status key: `pending | in progress | done | blocked`
   - The critical invariant of the current transcript-level design: mic batches must never complete before the matching sys batch (echo filter can only match against already-transcribed sys text). Currently held by sys-first drain order in `_on_vad_poll` plus mic force-drains phase-locked to every speech-gated sys batch.
   - Known limitations of the shipped fix: ~1.25s pause window (speech inside sys's silence-detection window still bundles with bleed) and short bleed flushes (<8 matching words) can slip the consecutive-run filter as small fragments.
   - Fallback if AEC stalls — approach 2, partial sub-batch suppression: `_is_duplicate` in `scarecrow/echo_filter.py` returns (suppress, kept_prefix, kept_suffix); caller emits kept fragments (min-length guard >= 3 words). Risks: mid-sentence splits, word-offset reconstruction from text.split().
-  - Code notes: the echo filter's "consecutive-run" strategy matches mic words against the sys word *bag* (unordered), not word order; `is_sys_echo` exists but is deliberately never called (sys is the authoritative source, never suppressed).
+  - Code notes: the echo filter's "consecutive-run" strategy **used to** match mic words against the sys word *bag* (unordered) — **fixed 2026-06-30 (F10)**: it now matches the longest common *contiguous* run against the ordered word list, so scattered common words no longer trip the run counter (see HISTORY.md). The `<8-word` short-fragment leak remains the open part of this task. `is_sys_echo` exists but is deliberately never called (sys is the authoritative source, never suppressed).
   - Evidence sessions in ~/recordings/: 2026-06-09_14-49-54 (blast radius), 2026-06-09_14-30-19 (cap=7s regression), 2026-06-09_15-03-01 (silence-ms regression), 2026-06-09_15-43-59 (phase-drift leak + pause-fix confirmation). Debug log: ~/.cache/scarecrow/debug.log — suppressions log as `Echo suppressed mic→sys (run=N): ...`.
   - **2026-06-10 live recurrence (user-reported):** session 2026-06-10_10-27-53 (~14.5 min doctor video call) — heavy sys→mic bleed past the shipped transcript-level filter: ≥28/160 mic-column lines are short fragments of sys speech (fuzzy-match within ±6 s; e.g. mic "okay so we're looking at the last" at 0:37 vs sys "okay so we're looking at the last thirty days snapshot..."). Mic column 160 events vs sys 54 — fragments match the known `<8-word` consecutive-run filter gap above. Use this session as a regression fixture for the AEC spike.
 - **Blocked by:** none
@@ -94,3 +95,33 @@ Status key: `pending | in progress | done | blocked`
   1. **Unattended recovery:** wire the PortAudio refresh into `_check_device_loss` so background recovery (not just an explicit Ctrl+V open) sees the post-unplug table. Deferred originally to avoid cycling PortAudio from a timer while a live sys-tap stream is open — would need the same stop-recorders/re-resolve-by-name ordering, plus care around the tap aggregate.
   2. **Same-count swaps:** the staleness signal is a CoreAudio device *count* delta, so it misses a device swapped for another with no net count change. If this ever bites, switch to an identity signal (set of CoreAudio device UIDs) instead of a count.
 - **Done when:** either edge is closed with a regression test, or the edge is confirmed not worth handling and this task is retired.
+
+## [2026-06-30] — Project-review remediation follow-ups
+
+The 2026-06-30 whole-project review (`reports/2026-06-30-project-review.html`) is fully remediated for its 15 itemized findings (see HISTORY.md 2026-06-30). These are the deferred follow-ups surfaced during that work.
+
+### Task 12: Migrate live speaker review to per-segment provenance
+- **Status:** pending
+- **Description:** `diarizer.label_events` now consumes `speakers_segments.json` (per-segment `{label: name}`), but the live post-session review `speaker_review.prompt_for_speaker_review` still writes only the flat `speakers.json`. Consequence (intentional, safe): live multi-segment sessions show generic "Speaker N" names on segments >1 until an offline `speakers label` run produces `speakers_segments.json`. To restore real per-segment names live, migrate `prompt_for_speaker_review` to the per-(segment, cluster) approach `speaker_bootstrap.label_session` already uses (which writes `speakers_segments.json`), or have it call that path. Also addresses F9b's cross-segment cluster/centroid conflation in the review pass.
+- **Blocked by:** none
+- **Tests:** live-path test that a multi-segment review writes `speakers_segments.json` and names do not swap or degrade across the boundary.
+- **Done when:** a live multi-segment session review yields correct per-segment names in `summary.html`/`summary.md` without an offline labeling pass.
+
+### Task 13: Emit `segment_boundary` on every segment bump (or count source-change events)
+- **Status:** pending
+- **Description:** Pre-existing (not introduced by the review fixes, confirmed during F1/F5 work): sys-source switches and input-device switches bump `_current_segment` but write `sys_source_changed` / `input_device_changed`, not `segment_boundary`. The in-process pipeline (`post_exit_cleanup`) uses the live `_current_segment`, so a normal run diarizes those segments; but the standalone `resummarize`/reprocess path derives `n_segments` from `segment_boundary` counts (`__main__._count_segments`) and therefore under-counts, orphaning the post-switch `audio_seg{N}.wav` from diarization. Fix: write a `segment_boundary` on every segment bump, or make `_count_segments` also count source/device-change bump events.
+- **Blocked by:** none
+- **Tests:** reprocess a session that had a mid-session sys-source switch; assert every audio segment is diarized/summarized.
+- **Done when:** `n_segments` on the standalone path matches the number of on-disk audio segments after any mid-session bump.
+
+### Task 14: Release the soundfile handle when `AudioRecorder.start()` fails
+- **Status:** pending (low priority)
+- **Description:** Pre-existing: on a failed `start()` the code sets `_audio_recorder = None` without calling `stop()`, leaking the already-opened `SoundFile` handle and its writer thread (sites in `_finalize_rotation`/helper and `_switch_input_device`). Call `stop()`/close before dropping the reference.
+- **Blocked by:** none
+- **Done when:** a failed recorder start leaves no open file handle or live writer thread (assert via a mock or resource check).
+
+### Task 15: Address the 81 un-itemized verified review findings + Chapter-4 cleanups
+- **Status:** pending (backlog)
+- **Description:** The review verified 96 findings but itemized only the top 15 (now fixed). The remaining 81 (crashes on corrupt input, NaN-corruption paths, event-loop edge cases, and the bulk of the cleanup/convention set) plus the "reasonable but refuted" cleanups from the report's Chapter 4 (cross-module private-import smells, footer-parsing duplication, `html_report.py:800` multi-word-name split) are real maintainability work. Not blocking; address after the data-integrity work has soaked. Source: `reports/2026-06-30-project-review.html` Chapters 3–4.
+- **Blocked by:** none
+- **Done when:** the list is triaged into concrete tasks or explicitly closed as won't-fix.

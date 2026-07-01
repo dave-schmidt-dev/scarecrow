@@ -8,7 +8,13 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 
 from scarecrow.app import AppState, ScarecrowApp
-from tests.helpers import _app, _mock_recorder, _mock_transcriber, _read_jsonl
+from tests.helpers import (
+    _app,
+    _mock_recorder,
+    _mock_sys_capture,
+    _mock_transcriber,
+    _read_jsonl,
+)
 
 # ---------------------------------------------------------------------------
 # 6. Shutdown messages appear in the live log
@@ -382,8 +388,15 @@ def test_wait_for_batch_workers_captures_completed_text(tmp_path: Path) -> None:
     app.cleanup_after_exit()
 
     events = _read_jsonl(real_session.transcript_path)
-    texts = [e.get("text", "") for e in events if e.get("type") == "transcript"]
+    transcript_events = [e for e in events if e.get("type") == "transcript"]
+    texts = [e.get("text", "") for e in transcript_events]
     assert any("inflight batch text" in t for t in texts)
+    # Source and elapsed must reflect what was passed at submit time
+    matching = [
+        e for e in transcript_events if "inflight batch text" in e.get("text", "")
+    ]
+    assert matching[0]["source"] == "mic"
+    assert matching[0]["elapsed"] == 30
     assert app._session is None
 
 
@@ -537,7 +550,7 @@ def test_cleanup_after_exit_shuts_down_batch_executor() -> None:
 async def test_flush_does_not_lose_audio_when_batch_busy(
     mock_session_cls, mock_recorder_cls
 ) -> None:
-    """_handle_flush must NOT drain the buffer when a batch is in-flight."""
+    """_handle_flush must NOT drain the mic buffer when the mic slot is in-flight."""
     from concurrent.futures import Future
 
     mock_rec = _mock_recorder()
@@ -552,9 +565,9 @@ async def test_flush_does_not_lose_audio_when_batch_busy(
         app._transcriber = transcriber
         app.state = AppState.RECORDING
 
-        # Inject an incomplete in-flight future
+        # Signal mic is busy via the per-source future (_reap_source_future checks this)
         inflight: Future[str | None] = Future()
-        app._batch_futures = {inflight}
+        app._mic_future = inflight
 
         app._handle_flush()
         await pilot.pause()
@@ -575,6 +588,91 @@ async def test_flush_noop_when_not_recording() -> None:
         await pilot.pause()
 
         mock_rec.drain_buffer.assert_not_called()
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_flush_does_not_block_event_loop(
+    mock_session_cls, mock_recorder_cls
+) -> None:
+    """/flush must fire-and-forget to the executor — no .result() on the event loop."""
+    mock_rec = _mock_recorder()
+    mock_rec.drain_buffer.return_value = np.zeros(16000, dtype=np.float32)
+    mock_recorder_cls.return_value = mock_rec
+    mock_session_cls.return_value = MagicMock()
+
+    async with _app(with_transcriber=True).run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        app._audio_recorder = mock_rec
+        app.state = AppState.RECORDING
+
+        # Mock future: done()=False so post-flush reapers skip it; .result() tracks
+        # whether _handle_flush itself blocked on the future (it must not).
+        mock_future = MagicMock()
+        mock_future.done.return_value = False
+        mock_executor = MagicMock()
+        mock_executor.submit.return_value = mock_future
+
+        app._batch_executor = mock_executor
+
+        app._handle_flush()
+        await pilot.pause()
+
+        mock_executor.submit.assert_called_once()
+        mock_future.result.assert_not_called()
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_flush_sys_failure_surfaces_warning(
+    mock_session_cls, mock_recorder_cls
+) -> None:
+    """/flush sys transcription failure must surface a warning via _warn_transcript."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    mock_rec = _mock_recorder()
+    mock_recorder_cls.return_value = mock_rec
+    mock_session_cls.return_value = MagicMock()
+
+    failing_transcriber = _mock_transcriber()
+    failing_transcriber.transcribe_batch.side_effect = RuntimeError("GPU OOM")
+
+    sys_capture = _mock_sys_capture()
+    sys_capture.drain_buffer.return_value = np.zeros(16000, dtype=np.float32)
+
+    async with _app(with_transcriber=True).run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        app._audio_recorder = mock_rec
+        app._transcriber = failing_transcriber
+        app._sys_capture = sys_capture
+        app.state = AppState.RECORDING
+
+        warned: list[str] = []
+        app._warn_transcript = lambda msg: warned.append(msg)  # type: ignore[method-assign]
+        app._set_status = lambda msg, **kw: None  # type: ignore[method-assign]
+
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-flush")
+        app._batch_executor = executor
+
+        app._handle_flush()
+
+        sys_future = app._sys_future
+        assert sys_future is not None, "Expected sys future to be submitted"
+        import contextlib
+
+        with contextlib.suppress(RuntimeError):
+            sys_future.result(timeout=5)
+
+        # Reaping the done future surfaces the error via _warn_transcript
+        app._reap_source_future("sys")
+        await pilot.pause()
+
+        assert warned, "Expected a warning about transcription failure; got none"
+        assert any(
+            "GPU OOM" in w or "transcription failed" in w.lower() for w in warned
+        ), f"Expected failure warning containing 'GPU OOM'; got: {warned}"
+
+        executor.shutdown(wait=True, cancel_futures=True)
 
 
 # ---------------------------------------------------------------------------
@@ -715,3 +813,78 @@ def test_post_exit_cleanup_skips_diarize_on_quick_quit(tmp_path: Path) -> None:
         app.post_exit_cleanup()
 
     mock_diar.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Bug fixes: in-flight sys futures keep correct source/elapsed at shutdown,
+# and already-recorded futures are not written twice.
+# ---------------------------------------------------------------------------
+
+
+def test_in_flight_sys_result_keeps_source_and_elapsed(tmp_path: Path) -> None:
+    """In-flight sys future must be recorded with source='sys' and the
+    original batch_elapsed, not with defaults from the shutdown path."""
+    from scarecrow.config import Config
+    from scarecrow.session import Session
+
+    real_session = Session(base_dir=tmp_path)
+    mock_recorder = _mock_recorder()
+    mock_recorder.drain_buffer.return_value = None
+
+    transcriber = _mock_transcriber()
+    transcriber.transcribe_batch.return_value = "sys in-flight text"
+
+    cfg = Config(DEFAULT_RECORDINGS_DIR=tmp_path, OBSIDIAN_VAULT_DIR=None)
+    app = ScarecrowApp(transcriber=transcriber, cfg=cfg)
+    app._audio_recorder = mock_recorder
+    app._session = real_session
+    app._reactive_state = AppState.RECORDING
+
+    app._submit_batch_transcription(np.zeros(16000), batch_elapsed=42, source="sys")
+    app.cleanup_after_exit()
+
+    events = _read_jsonl(real_session.transcript_path)
+    transcript_events = [e for e in events if e.get("type") == "transcript"]
+    matching = [
+        e for e in transcript_events if "sys in-flight text" in e.get("text", "")
+    ]
+    assert matching, "Expected 'sys in-flight text' to appear in transcript"
+    assert matching[0]["source"] == "sys", (
+        f"Expected source='sys', got '{matching[0]['source']}'"
+    )
+    assert matching[0]["elapsed"] == 42, (
+        f"Expected elapsed=42, got {matching[0]['elapsed']}"
+    )
+
+
+def test_already_recorded_future_not_written_twice(tmp_path: Path) -> None:
+    """A future whose callback already fired must not produce a duplicate
+    transcript entry during the shutdown flush."""
+    from scarecrow.config import Config
+    from scarecrow.session import Session
+
+    real_session = Session(base_dir=tmp_path)
+    mock_recorder = _mock_recorder()
+    mock_recorder.drain_buffer.return_value = None
+
+    transcriber = _mock_transcriber()
+    transcriber.transcribe_batch.return_value = "dedup text"
+
+    cfg = Config(DEFAULT_RECORDINGS_DIR=tmp_path, OBSIDIAN_VAULT_DIR=None)
+    app = ScarecrowApp(transcriber=transcriber, cfg=cfg)
+    app._audio_recorder = mock_recorder
+    app._session = real_session
+    app._reactive_state = AppState.RECORDING
+
+    app._submit_batch_transcription(np.zeros(16000), batch_elapsed=10, source="mic")
+
+    # Simulate the async callback having already fired and recorded the line
+    app._record_transcript("dedup text", 10, source="mic", include_ui=False)
+
+    # Now run shutdown — the same text must not be written again
+    app.cleanup_after_exit()
+
+    events = _read_jsonl(real_session.transcript_path)
+    texts = [e.get("text", "") for e in events if e.get("type") == "transcript"]
+    count = texts.count("dedup text")
+    assert count == 1, f"Expected exactly 1 occurrence of 'dedup text', got {count}"

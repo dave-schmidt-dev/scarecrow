@@ -316,13 +316,10 @@ def _rename_to_bak(
         for src in sorted(session_dir.glob(pattern)):
             dst = src.with_name(src.name + _BAK_SUFFIX)
             if dst.exists():
-                log.warning(
-                    "Bak file already exists, skipping rename: %s → %s",
-                    src.name,
-                    dst.name,
-                )
-                skipped.append(src.name)
-                continue
+                n = 1
+                while dst.exists():
+                    n += 1
+                    dst = src.with_name(f"{src.name}{_BAK_SUFFIX}.{n}")
             try:
                 src.replace(dst)
                 renames.append((src, dst))

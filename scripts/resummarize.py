@@ -48,8 +48,9 @@ def _detect_sys_audio(session_dir: Path, n_segments: int) -> bool:
     """Check whether the session has system audio files."""
     for seg in range(1, n_segments + 1):
         suffix = f"_seg{seg}" if seg > 1 else ""
-        if (session_dir / f"audio_sys{suffix}.flac").exists():
-            return True
+        for ext in (".flac", ".wav"):
+            if (session_dir / f"audio_sys{suffix}{ext}").exists():
+                return True
     return False
 
 

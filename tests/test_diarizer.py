@@ -453,7 +453,12 @@ class TestLabelEvents:
         assert "speaker" not in labeled[0]
 
     def test_segment_offset_applied(self, tmp_path: Path) -> None:
-        """Elapsed offset is subtracted to get audio position."""
+        """Elapsed offset is subtracted to get audio position.
+
+        The event at elapsed=3610 with offset=3600 lands at audio_pos=10,
+        inside the [0, 30] diarization window.  Per-segment provenance
+        supplies the name so segment 2 resolves correctly.
+        """
         self._write_diarization(
             tmp_path,
             "sys",
@@ -469,6 +474,11 @@ class TestLabelEvents:
                     {"start": 0.0, "end": 30.0, "speaker": "SPEAKER_00"},
                 ],
             },
+        )
+        # Per-segment provenance is required for segment >1 to resolve names.
+        (tmp_path / "speakers_segments.json").write_text(
+            json.dumps({"version": 1, "segments": {"2": {"SPEAKER_00": "Alice"}}}),
+            encoding="utf-8",
         )
 
         events = [
@@ -685,6 +695,124 @@ class TestLabelEventsHonorsOverrides:
         labeled = label_events(events, tmp_path, 1, 0)
         assert labeled[0]["speaker"] == "Renamed"
         assert labeled[1]["speaker"] == "Other"
+
+
+class TestLabelEventsPerSegmentProvenance:
+    """Tests for per-segment speakers_segments.json and flat-only degradation."""
+
+    def test_per_segment_provenance_drives_correct_names(self, tmp_path: Path) -> None:
+        """speakers_segments.json maps inverted labels correctly across segments.
+
+        Seg 1: SPEAKER_00=Alice, SPEAKER_01=Bob in the diarization sidecar.
+        Seg 2: SPEAKER_00=Bob, SPEAKER_01=Alice (pyannote reordered them).
+        speakers_segments.json captures this inversion explicitly so the same
+        physical speaker always gets the same display name.
+        """
+        _write_sys_sidecar(
+            tmp_path,
+            segment=1,
+            segments=[{"start": 0.0, "end": 10.0, "speaker": "SPEAKER_00"}],
+            offset=0,
+        )
+        _write_sys_sidecar(
+            tmp_path,
+            segment=2,
+            segments=[{"start": 0.0, "end": 10.0, "speaker": "SPEAKER_00"}],
+            offset=3600,
+        )
+        # Per-segment provenance: seg1 SPEAKER_00=Alice, seg2 SPEAKER_00=Bob
+        (tmp_path / "speakers_segments.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "segments": {
+                        "1": {"SPEAKER_00": "Alice", "SPEAKER_01": "Bob"},
+                        "2": {"SPEAKER_00": "Bob", "SPEAKER_01": "Alice"},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Flat speakers.json maps SPEAKER_00→Alice in both segments (wrong for seg2)
+        save_speaker_overrides(tmp_path, {"SPEAKER_00": "Alice", "SPEAKER_01": "Bob"})
+
+        labeled1 = label_events(
+            [{"type": "transcript", "elapsed": 5, "text": "seg1", "source": "sys"}],
+            tmp_path,
+            segment=1,
+            segment_elapsed_offset=0,
+        )
+        labeled2 = label_events(
+            [{"type": "transcript", "elapsed": 3605, "text": "seg2", "source": "sys"}],
+            tmp_path,
+            segment=2,
+            segment_elapsed_offset=3600,
+        )
+
+        assert labeled1[0]["speaker"] == "Alice"
+        # Per-segment map: SPEAKER_00 in seg2 is Bob, not Alice
+        assert labeled2[0]["speaker"] == "Bob"
+
+    def test_multi_segment_flat_only_degrades_to_generic(self, tmp_path: Path) -> None:
+        """Segment >1 with flat-only speakers.json degrades to generic labels."""
+        _write_sys_sidecar(
+            tmp_path,
+            segment=1,
+            segments=[{"start": 0.0, "end": 10.0, "speaker": "SPEAKER_00"}],
+            offset=0,
+        )
+        _write_sys_sidecar(
+            tmp_path,
+            segment=2,
+            segments=[{"start": 0.0, "end": 10.0, "speaker": "SPEAKER_00"}],
+            offset=3600,
+        )
+        # Flat speakers.json: correct for seg 1, but SPEAKER_00 is a different
+        # person in seg 2, so applying it there would produce a wrong name.
+        save_speaker_overrides(tmp_path, {"SPEAKER_00": "Alice", "SPEAKER_01": "Bob"})
+        # No speakers_segments.json present
+
+        labeled1 = label_events(
+            [{"type": "transcript", "elapsed": 5, "text": "seg1", "source": "sys"}],
+            tmp_path,
+            segment=1,
+            segment_elapsed_offset=0,
+        )
+        labeled2 = label_events(
+            [{"type": "transcript", "elapsed": 3605, "text": "seg2", "source": "sys"}],
+            tmp_path,
+            segment=2,
+            segment_elapsed_offset=3600,
+        )
+
+        # Seg 1: flat overrides still apply (correct for the first label space)
+        assert labeled1[0]["speaker"] == "Alice"
+        # Seg 2: must NOT emit the wrong name; falls back to generic
+        assert labeled2[0]["speaker"] != "Alice"
+        assert labeled2[0]["speaker"] != "Bob"
+        assert labeled2[0].get("speaker", "").startswith("Speaker ")
+
+    def test_single_segment_flat_overrides_unchanged(self, tmp_path: Path) -> None:
+        """Single-segment session with flat speakers.json still labels correctly."""
+        _write_sys_sidecar(
+            tmp_path,
+            segment=1,
+            segments=[
+                {"start": 0.0, "end": 5.0, "speaker": "SPEAKER_00"},
+                {"start": 5.0, "end": 10.0, "speaker": "SPEAKER_01"},
+            ],
+            offset=0,
+        )
+        save_speaker_overrides(tmp_path, {"SPEAKER_00": "Alice", "SPEAKER_01": "Bob"})
+
+        events = [
+            {"type": "transcript", "elapsed": 2, "text": "hi", "source": "sys"},
+            {"type": "transcript", "elapsed": 7, "text": "hello", "source": "sys"},
+        ]
+        labeled = label_events(events, tmp_path, segment=1, segment_elapsed_offset=0)
+
+        assert labeled[0]["speaker"] == "Alice"
+        assert labeled[1]["speaker"] == "Bob"
 
 
 # ---------------------------------------------------------------------------

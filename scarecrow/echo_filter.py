@@ -80,23 +80,30 @@ class EchoFilter:
         """Check if text duplicates any entry in the given list."""
         now = time.monotonic()
         cutoff = now - self._window
-        for ts, other_word_set, _other_word_list in entries:
+        for ts, other_word_set, other_word_list in entries:
             if ts < cutoff:
                 continue
             if not other_word_set:
                 continue
 
-            # Strategy 1: consecutive-run matching.
-            if len(text_words) >= self._min_run:
-                run = 0
+            # Strategy 1: longest common contiguous word substring (DP).
+            # Uses the ordered word list so scattered individual matches in the
+            # other transcript do not count as a run.
+            if (
+                len(text_words) >= self._min_run
+                and len(other_word_list) >= self._min_run
+            ):
                 max_run = 0
-                for w in text_words:
-                    if w in other_word_set:
-                        run += 1
-                        if run > max_run:
-                            max_run = run
-                    else:
-                        run = 0
+                n = len(other_word_list)
+                prev = [0] * (n + 1)
+                for tw in text_words:
+                    curr = [0] * (n + 1)
+                    for j in range(1, n + 1):
+                        if tw == other_word_list[j - 1]:
+                            curr[j] = prev[j - 1] + 1
+                            if curr[j] > max_run:
+                                max_run = curr[j]
+                    prev = curr
                 if max_run >= self._min_run:
                     log.debug(
                         "Echo suppressed %s (run=%d): %s",

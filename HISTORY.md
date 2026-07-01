@@ -2,6 +2,94 @@
 
 Bug entries are inline under their date heading. A squashed bug must reference a regression test.
 
+## 2026-06-30
+
+Whole-project review remediation. Fixes the 15 confirmed findings from the 2026-06-30 whole-project audit (`reports/2026-06-30-project-review.html`), implemented from the impulse-tier plan `~/Documents/Projects/.plans/scarecrow/implement-project-review-findings-2026-06-30.md`. Grouped by the report's fix order: Phase 1 data-loss (blocking), Phase 2 wrong-output, Phase 3 mop-up. All automated gates green (`run_test_suite.sh`, ruff, vulture); hardware/audio behavior pending live verification on the backend.
+
+### [bug] (F1/F5) Sys-source switch could truncate the current segment's audio or leave both recorders dead
+
+- Symptom: switching the sys-audio source (Ctrl+V → app/System-wide) could silently zero the current segment's recorded audio, and a ctypes/CoreAudio error during the tap rebuild could stop both recorders for the rest of the session with no on-screen error.
+- Root cause: on rebuild failure `action_sys_focus` restarted recorders on the *current* segment paths — `AudioRecorder.start()` reopens the soundfile in `mode="w"`, truncating the just-closed audio (F1). The method was `try/finally` with no `except`, so a raise from `rebuild_system_tap` skipped both restart branches and propagated out of the callback, leaving recorders stopped (F5).
+- Fix: the failure branch (and a new `except` that funnels a raise via `new_tap = old_tap`) now recover on a *fresh* segment via `_start_recorders_for_segment` — never reopening the current segment — on the previous tap, with an on-screen error. The success path is unchanged. The now-dead `_restart_recorders_current_segment` helper was removed. Mechanism chosen: minimal lossless (mirror the success path); the literal "mic-untouched" alternative was rejected because the rebuild tears down PortAudio globally and would require splitting the shared segment counter.
+- Regression tests: `tests/test_app_sys_audio.py::test_action_sys_focus_rebuild_failure_keeps_old_handle` (updated), `::test_action_sys_focus_rebuild_exception_recovers_recorders`. | files: scarecrow/app.py, tests/test_app_sys_audio.py
+
+### [bug] (F6/F7) Segment rotation reverted a pinned mic and could silently kill the mic for the session
+
+- Symptom: after a routine time-based segment rotation, a user-pinned non-default microphone reverted to the system default; and if the new mic recorder failed to start, mic audio silently stopped for the rest of the session.
+- Root cause: `_finalize_rotation` re-implemented the recorder-restart inline and omitted `device=self._mic_device_id` (F7). On a failed `start()` it set `_audio_recorder=None`, and `_check_device_loss` early-returned on `None`, so the mic never re-attempted (F6).
+- Fix: `_finalize_rotation` now delegates to the canonical `_start_recorders_for_segment` (which passes `device=` and re-applies mute). `_check_device_loss` now recreates a `None` mic recorder on the *current* segment (safe: `None` while RECORDING implies a failed start wrote no audio) with the pinned device and mute re-applied, surfacing a transition-only warning + recovery status.
+- Regression tests: `tests/test_app_recording.py::test_finalize_rotation_passes_mic_device_to_new_recorder`, `tests/test_app_sys_audio.py::test_check_device_loss_recreates_missing_mic_recorder`. | files: scarecrow/app.py, tests/test_app_recording.py, tests/test_app_sys_audio.py
+
+### [bug] (F4) Leading silence run discarded the speech that followed it
+
+- Symptom: the user's first words after a pause could be missing from the transcript.
+- Root cause: in `drain_to_silence`, the `silence_end == 0` branch cleared the whole buffer even when speech followed the leading silence run, instead of trimming only the silent chunks like the mid-buffer branch.
+- Fix: the branch now drains only the leading silent chunks (`drain_end = min(consecutive_silent, n_chunks)`) and keeps the tail; all-silent buffers still fully clear. Applied identically in mic and sys capture.
+- Regression tests: `tests/test_recorder.py::test_leading_silence_trimmed_trailing_speech_preserved`, `tests/test_sys_audio.py::test_leading_silence_trimmed_trailing_speech_preserved`. | files: scarecrow/recorder.py, scarecrow/sys_audio.py, tests/test_recorder.py, tests/test_sys_audio.py
+
+### [bug] (F2) Same-second session start reused a directory, truncating audio and interleaving transcripts
+
+- Symptom: two sessions started within the same wall-clock second (rapid stop/start, replay batch runs, DST fall-back) landed in the same directory; the second's `audio.wav` truncated the first's and its events interleaved into the first's `transcript.jsonl`.
+- Root cause: `Session.__init__` used a second-resolution name with `mkdir(parents=True, exist_ok=True)`, silently reusing an existing directory.
+- Fix: a race-safe counter loop with `exist_ok=False` appends a `-N` disambiguator on collision. The separator is `-` (not `_`), so `speaker_recall._extract_tag` (which reads index 19) does not fabricate a phantom class tag; non-colliding names are unchanged.
+- Regression test: `tests/test_session.py::test_same_second_sessions_get_distinct_directories`. | files: scarecrow/session.py, tests/test_session.py
+
+### [bug] (F3) `precompute --force` retry could permanently destroy prior good diarization
+
+- Symptom: re-running `precompute --force` on a previously-successful session could delete its good diarization/embeddings sidecars and restore nothing, silently re-queuing the session.
+- Root cause: when a stale `.pre-voiceprint.bak` already existed, `_rename_to_bak` skipped the live sidecar (not recorded in `renames`); `_cleanup_new_sidecars` then deleted it and `_restore_baks` restored nothing. A second loss path existed inside `diarize_session` (`_cleanup_diarization_files` wipes the unprotected sidecar on any internal exception).
+- Fix: `_rename_to_bak` now archives the live sidecar to a fresh `.pre-voiceprint.bak.N` name and records it in `renames`, moving it out of the diarization glob so it survives both cleanup layers and is restored on failure.
+- Regression tests: `tests/test_speaker_bootstrap.py::TestSafetyRenames::test_rename_skips_when_bak_already_exists` (updated), `::TestForceRetryPreservesGoodDiarization::test_case_a_diarize_returns_false`, `::test_case_b_diarize_cleans_up_then_raises`. | files: scarecrow/speaker_bootstrap.py, tests/test_speaker_bootstrap.py
+
+### [bug] (F13/F9/F9b) Multi-segment summaries showed generic or confidently-wrong speaker names
+
+- Symptom: multi-segment `summary.html`/`summary.pdf` rendered generic Mic/Sys labels with a broken participant-chip filter (F13); and where names were applied, segments after the first showed swapped names because each pyannote segment numbers `SPEAKER_xx` independently (F9/F9b).
+- Root cause: `summarize_session_segments` rendered the HTML from the *original unlabeled* events (F13); and `label_events` applied a single flat `speakers.json` map to every segment (F9/F9b).
+- Fix: `summarize_session_segments` now reconstructs a labeled full-events list (segment-aware, boundary markers preserved) and renders from that. `label_events` now consumes the existing per-segment `speakers_segments.json` (priority over flat) via a new `_load_segment_overrides` helper; when it is absent, flat names apply to segment 1 only and segments >1 degrade to generic labels rather than confidently-wrong names. The live `prompt_for_speaker_review` (flat-only) is unchanged — see the follow-up in TASKS.md to migrate it to per-segment provenance.
+- Regression tests: `tests/test_summarizer.py::test_summarize_session_segments_html_carries_data_speaker`, `tests/test_diarizer.py::TestLabelEventsPerSegmentProvenance::test_per_segment_provenance_drives_correct_names`, `::test_multi_segment_flat_only_degrades_to_generic`, `::test_single_segment_flat_overrides_unchanged`. | files: scarecrow/summarizer.py, scarecrow/diarizer.py, tests/test_summarizer.py, tests/test_diarizer.py
+
+### [bug] (F14) Reasoning-only model output overwrote a good summary during targeted edits
+
+- Symptom: an interactive feedback-edit round where the model produced only reasoning overwrote the user's edited `summary.md` with an "Auto-summarization produced only reasoning" stub, reported as success.
+- Root cause: the failure placeholder begins with `## Summary`, so `_strip_reasoning` returned it non-empty and `apply_targeted_edits`'s emptiness guard passed.
+- Fix: the placeholder is now the module constant `_REASONING_ONLY_PLACEHOLDER` (returned by both backends); `apply_targeted_edits` detects it and returns `None`, leaving the existing summary untouched. `_strip_reasoning` is unchanged (6 callers).
+- Regression test: `tests/test_summarizer.py::test_targeted_edit_reasoning_only_leaves_summary_unchanged`. | files: scarecrow/summarizer.py, tests/test_summarizer.py
+
+### [bug] (F15) Benchmarking resummarize errors clobbered the production summary
+
+- Symptom: `resummarize.py <session> --model <x>` (output_name `summary_<x>.md`) that hit any error overwrote the production `summary.md` with a "Summary (failed)" stub.
+- Root cause: `_write_error_summary` hardcoded `session_dir/'summary.md'`, ignoring `output_name`, on all five `summarize_session` error paths.
+- Fix: `_write_error_summary` gained an `output_name` parameter threaded through the five error sites; `summarize_session_segments` (production-only) stays on the default.
+- Regression test: `tests/test_summarizer.py::test_benchmarking_error_does_not_touch_production_summary`. | files: scarecrow/summarizer.py, tests/test_summarizer.py
+
+### [bug] (F11) Reprocess treated WAV-only sys sessions as having no system audio
+
+- Symptom: reprocessing a session whose system audio was still uncompressed WAV (compression never completed) dropped all remote-speaker diarization.
+- Root cause: `_detect_sys_audio` probed only `audio_sys*.flac`; the same buggy detector was duplicated in `scarecrow/__main__.py` and `scripts/resummarize.py`.
+- Fix: both now probe `.flac` and `.wav`, matching the existing both-extension probing in `speaker_bootstrap`/`diarizer`.
+- Regression tests: `tests/test_startup.py::test_detect_sys_audio_wav_single_segment`, `::test_detect_sys_audio_wav_multi_segment`, `::test_detect_sys_audio_no_sys_files`. | files: scarecrow/__main__.py, scripts/resummarize.py, tests/test_startup.py
+
+### [bug] (F8) Shutdown flush mis-tagged in-flight sys results as mic and could duplicate them
+
+- Symptom: a system-audio utterance in flight at quit was saved as `source:"mic"` with the shutdown timestamp, and lines already recorded by their callback could be duplicated.
+- Root cause: `_wait_for_batch_workers` returned only future text; `_cleanup_flush_audio` recorded via `_record_transcript` which defaults `source="mic"`/`elapsed=now`. Futures submit with `emit_callback=True`, so an already-callback-recorded line was captured again.
+- Fix: a `_batch_meta` map carries each future's `(source, elapsed)`; `_wait_for_batch_workers` returns and records the real values. A record-site dedup (`_recorded_keys`, bounded) in `_record_transcript` — the single funnel for both the async callback and the shutdown-capture paths — records each line exactly once.
+- Regression tests: `tests/test_app_shutdown.py::test_in_flight_sys_result_keeps_source_and_elapsed`, `::test_already_recorded_future_not_written_twice`. | files: scarecrow/app.py, tests/test_app_shutdown.py
+
+### [bug] (F12) `/flush` froze the TUI up to 30s and could silently drop sys audio
+
+- Symptom: `/flush` drained the sys buffer then blocked the Textual event loop up to 30s on `.result(timeout=30)`; on timeout the drained audio was silently discarded.
+- Root cause: `_handle_flush` awaited the sys transcription future on the event-loop thread instead of fire-and-forget like the live VAD path.
+- Fix: `_handle_flush` now submits sys then mic via `_submit_batch_transcription` (no `.result()`); ordering is preserved by the single-worker FIFO executor. It checks per-source busy (`_reap_source_future`) *before* draining so a busy source never loses its buffer, and failures surface via `_warn_transcript`. The shutdown-time `_flush_final_batch` is unchanged.
+- Regression tests: `tests/test_app_shutdown.py::test_flush_does_not_block_event_loop`, `::test_flush_sys_failure_surfaces_warning`, `::test_flush_does_not_lose_audio_when_batch_busy` (updated). | files: scarecrow/app.py, tests/test_app_shutdown.py
+
+### [bug] (F10) Echo filter dropped real speech built from scattered common words
+
+- Symptom: a genuine 8+ word mic utterance whose words each happened to appear scattered across recent system audio was flagged as an echo and removed.
+- Root cause: the "consecutive-run" strategy tested each word against an unordered set (`other_word_set`), counting adjacent words that each appeared *anywhere* in the other transcript rather than an actual contiguous match.
+- Fix: Strategy 1 now computes the longest common *contiguous* run against the ordered word list (previously discarded as `_other_word_list`) via DP, preserving the `min_run` threshold. Strictly tighter (fewer suppressions). Reconciles the "unordered bag" note in TASKS.md Task 1.
+- Regression test: `tests/test_echo_filter.py::test_scattered_common_words_not_suppressed`. | files: scarecrow/echo_filter.py, tests/test_echo_filter.py
+
 ## 2026-06-25
 
 ### [bug] Device-loss watchdog reverted explicit mic selections every tick — mic never registered audio after a Bluetooth disconnect

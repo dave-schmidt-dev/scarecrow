@@ -492,6 +492,8 @@ class ScarecrowApp(App[None]):
         self._summary_path: Path | None = None
         self._batch_executor: ThreadPoolExecutor | None = None
         self._batch_futures: set[Future[str | None]] = set()
+        self._batch_meta: dict[Future[str | None], tuple[str, int]] = {}
+        self._recorded_keys: set[tuple[str, int, str]] = set()
         self._mic_future: Future[str | None] | None = None
         self._sys_future: Future[str | None] | None = None
         self._batch_window_start: int = 0
@@ -502,6 +504,7 @@ class ScarecrowApp(App[None]):
         self._disk_warn_shown: bool = False
         self._session_disk_warn_shown: bool = False
         self._circuit_breaker_shown: bool = False
+        self._mic_recorder_missing: bool = False
         self._last_divider_elapsed: int = -self._cfg.DIVIDER_INTERVAL
         self._sys_batch_window_start: int = 0
         # Per-source mute state
@@ -832,42 +835,9 @@ class ScarecrowApp(App[None]):
             self._current_segment += 1
 
             # 4. Create and start new recorders
-            new_mic_path = self._session.audio_path_for_segment(self._current_segment)
-            self._audio_recorder = AudioRecorder(
-                output_path=new_mic_path,
-                sample_rate=self._cfg.RECORDING_SAMPLE_RATE,
-                cfg=self._cfg,
-            )
-            try:
-                self._audio_recorder.start()
-            except Exception:
-                log.exception("Failed to start new mic recorder after rotation")
-                self._audio_recorder = None
+            self._start_recorders_for_segment(self._current_segment)
 
-            if self._sys_audio_enabled and self._tap_handle is not None:
-                from scarecrow.sys_audio import SystemAudioCapture
-
-                new_sys_path = self._session.audio_sys_path_for_segment(
-                    self._current_segment
-                )
-                try:
-                    self._sys_capture = SystemAudioCapture(
-                        output_path=new_sys_path,
-                        device=self._tap_handle.device_index,
-                    )
-                    self._sys_capture._gain = self._cfg.SYS_GAIN
-                    self._sys_capture.start()
-                except Exception:
-                    log.exception("Failed to start new sys capture after rotation")
-                    self._sys_capture = None
-
-            # 5. Re-apply mute state to new recorders
-            if self._mic_muted and self._audio_recorder:
-                self._audio_recorder.pause()
-            if self._sys_muted and self._sys_capture:
-                self._sys_capture.pause()
-
-            # 6. Reset batch window starts, divider timer, and sys holdoff
+            # 5. Reset batch window starts, divider timer, and sys holdoff
             self._batch_window_start = self._elapsed
             self._sys_batch_window_start = self._elapsed
             self._last_divider_elapsed = self._elapsed - self._cfg.DIVIDER_INTERVAL
@@ -964,6 +934,34 @@ class ScarecrowApp(App[None]):
         if self.state is not AppState.RECORDING:
             return
         if self._audio_recorder is None:
+            # _audio_recorder is only ever None while RECORDING right after a
+            # failed start() which wrote NO audio — recreating on the current
+            # segment truncates nothing.
+            if not self._mic_recorder_missing:
+                self._mic_recorder_missing = True
+                self._warn_transcript("Mic recorder unavailable — retrying")
+            if self._session is not None:
+                try:
+                    seg_path = self._session.audio_path_for_segment(
+                        self._current_segment
+                    )
+                    new_rec = AudioRecorder(
+                        output_path=seg_path,
+                        sample_rate=self._cfg.RECORDING_SAMPLE_RATE,
+                        device=self._mic_device_id,
+                        cfg=self._cfg,
+                    )
+                    new_rec.start()
+                    if self._mic_muted:
+                        new_rec.pause()
+                    self._audio_recorder = new_rec
+                    self._mic_recorder_missing = False
+                    self._set_status("Mic recorder recovered")
+                except Exception:
+                    log.exception(
+                        "Failed to recreate mic recorder on segment %d",
+                        self._current_segment,
+                    )
             return
         # Don't restart when mic is intentionally muted — the stream is
         # stopped on purpose and stale-callback detection is irrelevant.
@@ -998,35 +996,23 @@ class ScarecrowApp(App[None]):
         if self._audio_recorder is None or self._transcriber is None:
             return
 
-        # Flush sys audio first so its text is in the echo filter before mic drains.
-        # Route through the executor so all MLX inference stays on one OS thread.
+        # Submit sys first so its text lands in the echo filter before mic drains.
+        # The single-worker FIFO executor preserves sys-before-mic ordering.
+        # Check busy BEFORE draining so the buffer is not lost if the slot is taken.
         if self._sys_capture is not None:
-            sys_audio = self._sys_capture.drain_buffer()
-            if sys_audio is not None and len(sys_audio) > 0:
-                sys_elapsed = self._sys_batch_window_start
-                self._sys_batch_window_start = self._elapsed
-                try:
-                    fn = functools.partial(
-                        self._transcriber.transcribe_batch,
-                        source="sys",
-                        emit_callback=False,
-                        max_retries=0,
+            if not self._reap_source_future("sys"):
+                self._set_status("Flush queued — sys still transcribing")
+            else:
+                sys_audio = self._sys_capture.drain_buffer()
+                if sys_audio is not None and len(sys_audio) > 0:
+                    sys_elapsed = self._sys_batch_window_start
+                    self._sys_batch_window_start = self._elapsed
+                    self._submit_batch_transcription(
+                        sys_audio, sys_elapsed, source="sys"
                     )
-                    text = (
-                        self._ensure_batch_executor()
-                        .submit(fn, sys_audio, sys_elapsed)
-                        .result(timeout=30)
-                    )
-                except Exception:
-                    log.exception("Flush: sys audio transcription failed")
-                    text = None
-                if text:
-                    self._record_transcript(text, sys_elapsed, source="sys")
 
-        # Then flush mic async
-        self._reap_batch_futures()
-        if self._batch_futures:
-            self._set_status("Batch busy; flush queued for next cycle.")
+        if not self._reap_source_future("mic"):
+            self._set_status("Flush queued — mic still transcribing")
             return
 
         audio = self._audio_recorder.drain_buffer()
@@ -1176,6 +1162,7 @@ class ScarecrowApp(App[None]):
                 log.exception("Batch worker failed")
                 self._warn_transcript(f"Batch transcription failed: {exc}")
         self._batch_futures = alive
+        self._batch_meta = {f: v for f, v in self._batch_meta.items() if f in alive}
 
     def _ensure_batch_executor(self) -> ThreadPoolExecutor:
         if self._batch_executor is None:
@@ -1207,6 +1194,7 @@ class ScarecrowApp(App[None]):
             self._sys_future = None
         # Also remove from the shared set used by shutdown
         self._batch_futures.discard(future)
+        self._batch_meta.pop(future, None)
         return True
 
     def _submit_batch_transcription(
@@ -1242,8 +1230,9 @@ class ScarecrowApp(App[None]):
             self._mic_future = future
         else:
             self._sys_future = future
-        # Keep in shared set for shutdown drain
+        # Keep in shared set for shutdown drain, with metadata for correct attribution
         self._batch_futures.add(future)
+        self._batch_meta[future] = (source, batch_elapsed)
         return True
 
     def _transcript_divider(self, elapsed: int, path) -> str:
@@ -1262,6 +1251,14 @@ class ScarecrowApp(App[None]):
         source: str = "mic",
     ) -> None:
         elapsed = batch_elapsed if batch_elapsed is not None else self._elapsed
+        # Dedup guard: covers both the async-callback path and the shutdown-flush path
+        # so whichever runs first wins and the second is a no-op.
+        key = (source, elapsed, text)
+        if key in self._recorded_keys:
+            return
+        if len(self._recorded_keys) >= 200:
+            self._recorded_keys.pop()
+        self._recorded_keys.add(key)
         divider_gap = elapsed - self._last_divider_elapsed
         show_divider = divider_gap >= self._cfg.DIVIDER_INTERVAL
         divider = None
@@ -1352,14 +1349,15 @@ class ScarecrowApp(App[None]):
                         text, sys_elapsed, include_ui=include_ui, source="sys"
                     )
 
-    def _wait_for_batch_workers(self) -> tuple[bool, list[str]]:
+    def _wait_for_batch_workers(self) -> tuple[bool, list[tuple[str, str, int]]]:
         timed_out = False
-        captured: list[str] = []
+        captured: list[tuple[str, str, int]] = []
         for future in list(self._batch_futures):
+            source, elapsed = self._batch_meta.get(future, ("mic", self._elapsed))
             try:
                 result = future.result(timeout=10)
                 if result:
-                    captured.append(result)
+                    captured.append((result, source, elapsed))
             except FuturesTimeoutError:
                 timed_out = True
                 log.warning(
@@ -1369,6 +1367,7 @@ class ScarecrowApp(App[None]):
             except Exception:
                 log.exception("Batch worker raised during shutdown")
         self._batch_futures.clear()
+        self._batch_meta.clear()
         if timed_out:
             self._ignore_batch_results = True
             # Do NOT shutdown/recreate the executor. shutdown(wait=False) leaves
@@ -1932,6 +1931,7 @@ class ScarecrowApp(App[None]):
             except Exception:
                 log.warning("In-flight batch timed out during device switch")
         self._batch_futures.clear()
+        self._batch_meta.clear()
 
         # 3. Stop current mic recorder
         try:
@@ -2135,9 +2135,10 @@ class ScarecrowApp(App[None]):
         but operates on BOTH recorders and rebuilds the Process Tap via
         ``rebuild_system_tap``.
 
-        On rebuild failure (``new is current``), restarts the prior recorders on
-        the current segment paths and surfaces an InfoBar warning — no segment
-        bump, no transcript event (CR-3).
+        On rebuild failure (``new is current``) or a raise from the rebuild,
+        recovers by starting fresh recorders on the NEXT segment (never reopening
+        the current segment, which would truncate the just-closed audio) on the
+        previous tap, and surfaces an InfoBar error — no transcript event.
 
         Args:
             pid: PID to focus on, or ``None`` to restore the global system mix.
@@ -2217,16 +2218,30 @@ class ScarecrowApp(App[None]):
                 except Exception:
                     log.exception("Failed to stop sys capture during sys focus")
 
-            # 5. Attempt the rebuild
+            # 5. Attempt the rebuild. A raise from rebuild_system_tap (ctypes /
+            #    CoreAudio) is funneled into the failure branch below so the
+            #    recorders are always recovered rather than left stopped (F5).
             old_tap = self._tap_handle
-            new_tap = rebuild_system_tap(old_tap, focus_pid=pid)
+            try:
+                new_tap = rebuild_system_tap(old_tap, focus_pid=pid)
+            except Exception:
+                log.exception("Sys focus rebuild raised — recovering previous source")
+                new_tap = old_tap
 
-            # 6a. CR-3 failure branch: restart recorders on CURRENT segment paths
+            # 6a. Failure branch: recover on a FRESH segment. Never reopen the
+            #     current segment — start() reopens the soundfile in mode='w'
+            #     and truncates the just-closed audio (F1). Mirror the success
+            #     path's bump-and-restart so no audio is lost; _tap_handle is
+            #     still the old tap here, so this restores the previous source.
             if new_tap is old_tap:
                 log.warning(
                     "Sys focus rebuild failed (focus_pid=%s) — restoring previous", pid
                 )
-                self._restart_recorders_current_segment()
+                self._current_segment += 1
+                self._start_recorders_for_segment(self._current_segment)
+                self._batch_window_start = self._elapsed
+                self._sys_batch_window_start = self._elapsed
+                self._last_divider_elapsed = self._elapsed - self._cfg.DIVIDER_INTERVAL
                 self._set_status(
                     "Sys focus failed; staying on previous source", error=True
                 )
@@ -2285,21 +2300,13 @@ class ScarecrowApp(App[None]):
         finally:
             self._rotation_pending = False
 
-    def _restart_recorders_current_segment(self) -> None:
-        """Restart mic + sys recorders on the *current* segment paths.
-
-        Used when a rebuild attempt failed (CR-3) and we need to recover to the
-        pre-rebuild state without bumping the segment number.
-        """
-        self._start_recorders_for_segment(self._current_segment)
-
     def _start_recorders_for_segment(self, segment_number: int) -> None:
         """Create + start mic and sys recorders writing to the given segment's paths.
 
-        Used by ``action_sys_focus`` (next segment after rebuild) and
-        ``_restart_recorders_current_segment`` (current segment after rebuild failure).
-        Re-applies the current mute state. Tolerates individual recorder failures by
-        logging and leaving the field ``None``.
+        Used by ``action_sys_focus`` on both the success branch (next segment after a
+        rebuild) and the failure branch (fresh segment after a failed/raising rebuild),
+        and by ``_finalize_rotation``. Re-applies the current mute state. Tolerates
+        individual recorder failures by logging and leaving the field ``None``.
         """
         from scarecrow.sys_audio import SystemAudioCapture
 
@@ -2742,8 +2749,10 @@ class ScarecrowApp(App[None]):
         try:
             self._ignore_batch_results = True
             batch_workers_finished, captured = self._wait_for_batch_workers()
-            for text in captured:
-                self._record_transcript(text, include_ui=include_ui)
+            for text, source, elapsed in captured:
+                self._record_transcript(
+                    text, elapsed, include_ui=include_ui, source=source
+                )
             if batch_workers_finished:
                 self._flush_final_batch(include_ui=include_ui)
             else:

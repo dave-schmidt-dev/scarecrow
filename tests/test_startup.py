@@ -390,6 +390,35 @@ def test_reprocess_review_loop_accumulates_edit_flags_across_iterations(
     assert kwargs["obsidian_dir"] == Path("/tmp/fake-vault")
 
 
+# ---------------------------------------------------------------------------
+# 5. _detect_sys_audio handles WAV-only sessions (uncompressed, pre-Phase-2)
+# ---------------------------------------------------------------------------
+
+
+def test_detect_sys_audio_wav_single_segment(tmp_path: Path) -> None:
+    """WAV-only sys audio (no .flac) must be detected as present."""
+    from scarecrow import __main__
+
+    (tmp_path / "audio_sys.wav").touch()
+    assert __main__._detect_sys_audio(tmp_path, 1) is True
+
+
+def test_detect_sys_audio_wav_multi_segment(tmp_path: Path) -> None:
+    """WAV seg2 file must be detected when n_segments=2."""
+    from scarecrow import __main__
+
+    (tmp_path / "audio_sys_seg2.wav").touch()
+    assert __main__._detect_sys_audio(tmp_path, 2) is True
+
+
+def test_detect_sys_audio_no_sys_files(tmp_path: Path) -> None:
+    """Session with no sys audio files must return False."""
+    from scarecrow import __main__
+
+    (tmp_path / "audio_mic.flac").touch()
+    assert __main__._detect_sys_audio(tmp_path, 1) is False
+
+
 @pytest.mark.integration
 @pytest.mark.skipif(
     not importlib.util.find_spec("parakeet_mlx"),

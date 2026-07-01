@@ -416,6 +416,46 @@ def test_compress_audio_segment_2(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_same_second_sessions_get_distinct_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same-second sessions get distinct non-interleaved directories."""
+    from datetime import datetime as real_datetime
+    from unittest.mock import MagicMock
+
+    import scarecrow.session
+    from scarecrow.speaker_recall import _extract_tag
+
+    fixed_dt = real_datetime(2026, 1, 15, 10, 0, 0)
+    mock_datetime = MagicMock(spec=real_datetime)
+    mock_datetime.now.return_value = fixed_dt
+    monkeypatch.setattr(scarecrow.session, "datetime", mock_datetime)
+
+    session1 = Session(base_dir=tmp_path)
+    session2 = Session(base_dir=tmp_path)
+
+    # (a) directories differ
+    assert session1.session_dir != session2.session_dir
+
+    # (b) second dir name ends with "-2"
+    assert session2.session_dir.name.endswith("-2")
+
+    # (c) writing distinct events leaves each transcript with only its own events
+    session1.append_event({"type": "test", "owner": "session1"})
+    session2.append_event({"type": "test", "owner": "session2"})
+    session1.finalize()
+    session2.finalize()
+
+    events1 = _read_jsonl(session1.transcript_path)
+    events2 = _read_jsonl(session2.transcript_path)
+
+    assert all(e.get("owner") != "session2" for e in events1 if e.get("type") == "test")
+    assert all(e.get("owner") != "session1" for e in events2 if e.get("type") == "test")
+
+    # (d) _extract_tag on the collision-suffixed dir returns None (guards hyphen choice)
+    assert _extract_tag(session2.session_dir) is None
+
+
 def test_append_event_handles_open_failure(tmp_path: Path) -> None:
     """append_event must catch OSError from open() and set write_failed."""
     from unittest.mock import patch

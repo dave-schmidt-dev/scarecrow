@@ -841,12 +841,7 @@ def _generate(
             return text, total_tokens
 
         # Both attempts failed — return error placeholder.
-        fail_msg = (
-            "## Summary\n\n"
-            "*Auto-summarization produced only reasoning with no structured output. "
-            "Re-run with `scripts/resummarize.py` to retry.*\n"
-        )
-        return fail_msg, total_tokens
+        return _REASONING_ONLY_PLACEHOLDER, total_tokens
     finally:
         if owns_llm:
             del llm
@@ -1014,12 +1009,7 @@ class _MlxBackend:
         if text:
             return text, total_tokens
 
-        fail_msg = (
-            "## Summary\n\n"
-            "*Auto-summarization produced only reasoning with no structured output. "
-            "Re-run with `scripts/resummarize.py` to retry.*\n"
-        )
-        return fail_msg, total_tokens
+        return _REASONING_ONLY_PLACEHOLDER, total_tokens
 
     def close(self) -> None:
         if self._model is not None:
@@ -1034,9 +1024,17 @@ class _MlxBackend:
 # Error summary
 # ---------------------------------------------------------------------------
 
+_REASONING_ONLY_PLACEHOLDER = (
+    "## Summary\n\n"
+    "*Auto-summarization produced only reasoning with no structured output. "
+    "Re-run with `scripts/resummarize.py` to retry.*\n"
+)
 
-def _write_error_summary(session_dir: Path, error_msg: str) -> Path:
-    summary_path = session_dir / "summary.md"
+
+def _write_error_summary(
+    session_dir: Path, error_msg: str, output_name: str = "summary.md"
+) -> Path:
+    summary_path = session_dir / output_name
     content = (
         f"# Summary (failed)\n\n"
         f"Auto-summarization failed: {error_msg}\n\n"
@@ -1132,11 +1130,13 @@ def summarize_session(
     try:
         transcript_path = session_dir / "transcript.jsonl"
         if not transcript_path.exists():
-            return _write_error_summary(session_dir, "No transcript.jsonl found")
+            return _write_error_summary(
+                session_dir, "No transcript.jsonl found", output_name
+            )
 
         events = _read_events(transcript_path)
         if not events:
-            return _write_error_summary(session_dir, "Transcript is empty")
+            return _write_error_summary(session_dir, "Transcript is empty", output_name)
 
         participants = _extract_participants(events)
 
@@ -1146,7 +1146,9 @@ def summarize_session(
         system_prompt, user_content, elapsed_seconds = _build_prompt(events)
         system_prompt += _validated_task_guidance(session_dir)
         if not user_content.strip():
-            return _write_error_summary(session_dir, "No transcribed speech found")
+            return _write_error_summary(
+                session_dir, "No transcribed speech found", output_name
+            )
 
         input_tokens = _estimate_tokens(system_prompt + user_content)
         ctx_size = _compute_ctx_size(input_tokens)
@@ -1154,7 +1156,7 @@ def summarize_session(
         try:
             be = _create_backend(backend, model=model, ctx_size=ctx_size)
         except (ValueError, FileNotFoundError) as exc:
-            return _write_error_summary(session_dir, str(exc))
+            return _write_error_summary(session_dir, str(exc), output_name)
 
         model_name = be.name
         _progress(f"Loading summarization model ({model_name})…")
@@ -1218,7 +1220,9 @@ def summarize_session(
     except Exception:
         log.exception("Summarization failed")
         try:
-            return _write_error_summary(session_dir, "Unexpected error — see logs")
+            return _write_error_summary(
+                session_dir, "Unexpected error — see logs", output_name
+            )
         except Exception:
             return None
 
@@ -1336,6 +1340,18 @@ def summarize_session_segments(
                 segment_elapsed_offset=seg_offsets[i],
             )
 
+        # Reconstruct a full labeled event list with boundary markers
+        # re-inserted in their original positions, for use by the HTML
+        # renderer (the per-segment labeling loop above writes into
+        # segment_events copies; the original `events` list still lacks
+        # speaker fields).
+        _boundaries = [ev for ev in events if ev.get("type") == "segment_boundary"]
+        labeled_events: list[dict] = []
+        for _i, _seg_evs in enumerate(segment_events):
+            labeled_events.extend(_seg_evs)
+            if _i < len(_boundaries):
+                labeled_events.append(_boundaries[_i])
+
         max_tokens = 0
         for seg_evs in segment_events:
             sp, uc, _ = _build_prompt(seg_evs)
@@ -1426,7 +1442,7 @@ def summarize_session_segments(
         _render_html_report(
             session_dir,
             overall_text,
-            events,
+            labeled_events,
             stats={
                 "model": be.name,
                 "backend_info": be.footer_info,
@@ -1511,9 +1527,12 @@ def apply_targeted_edits(
         finally:
             be.close()
 
-        # --- Step 7: strip reasoning; bail on empty output ---
+        # --- Step 7: strip reasoning; bail on empty or placeholder output ---
         revised_body = _strip_reasoning(raw_text)
-        if not revised_body:
+        if (
+            not revised_body
+            or revised_body.strip() == _REASONING_ONLY_PLACEHOLDER.strip()
+        ):
             log.warning(
                 "apply_targeted_edits: LLM returned empty/reasoning-only output"
             )

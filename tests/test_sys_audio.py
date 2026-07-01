@@ -554,6 +554,55 @@ def test_drain_to_silence_returns_none_when_no_silence_found(
     assert result is None
 
 
+def test_leading_silence_trimmed_trailing_speech_preserved(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """Leading silent chunks are trimmed; speech that follows is NOT discarded.
+
+    Regression: the old silence_end==0 branch called .clear() on both buffers,
+    dropping any loud chunks that came AFTER the leading silence run.
+    """
+    capture = _make_capture(output_path, mock_sd, mock_sf)
+
+    # At 48000 Hz with 4800-sample chunks (100 ms each):
+    # min_silent_chunks = ceil(400 ms / 100 ms) = 4.
+    # Buffer layout: 4 silent chunks then 2 loud chunks (total 0.6 s).
+    # Scanning backward hits loud chunks first (resets consecutive count),
+    # then 4 silent chunks → silence_end = 0, consecutive_silent = 4.
+    chunk_samples = 4800
+    speech_chunk = np.full(chunk_samples, 8000, dtype=np.int16)
+    silence_chunk = np.zeros(chunk_samples, dtype=np.int16)
+    speech_rms = float(
+        np.sqrt(np.mean((speech_chunk.astype(np.float32) / 32768.0) ** 2))
+    )
+    n_silent = 4
+    n_loud = 2
+
+    with capture._buffer_lock:
+        for _ in range(n_silent):
+            capture._audio_chunks.append(silence_chunk.copy())
+            capture._chunk_energies.append(0.0)
+        for _ in range(n_loud):
+            capture._audio_chunks.append(speech_chunk.copy())
+            capture._chunk_energies.append(speech_rms)
+
+    result = capture.drain_to_silence(
+        silence_threshold=0.01,
+        min_silence_ms=400,
+        max_buffer_seconds=30,
+    )
+
+    # Must return None (the silence boundary is at the start — no segment to emit)
+    assert result is None, (
+        "drain_to_silence should return None when silence is at start"
+    )
+    # The loud chunks that followed the silence MUST still be in the buffer
+    assert len(capture._audio_chunks) == n_loud, (
+        f"Expected {n_loud} loud chunks remaining, got {len(capture._audio_chunks)}"
+    )
+    assert len(capture._chunk_energies) == n_loud
+
+
 # ---------------------------------------------------------------------------
 # Pre-gain FLAC invariant: disk=pre-gain, buffer=post-gain, RMS=pre-gain
 # ---------------------------------------------------------------------------

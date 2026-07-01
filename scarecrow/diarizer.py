@@ -613,7 +613,21 @@ def label_events(
     speaker_names = diar.get("speaker_names", [])
     mic_speaker = diar.get("mic_speaker")
     offset = diar.get("segment_elapsed_offset", segment_elapsed_offset)
-    overrides = load_speaker_overrides(session_dir)
+    seg_overrides = _load_segment_overrides(session_dir, segment)
+    if seg_overrides is not None:
+        # Per-segment provenance is authoritative; covers all segments correctly.
+        overrides: dict[str, str] | None = seg_overrides
+    elif segment == 1:
+        # Segment 1: the flat speakers.json label space matches pyannote's
+        # SPEAKER_xx numbering for this segment.
+        overrides = load_speaker_overrides(session_dir)
+    else:
+        # Segment >1 with no per-segment provenance: pyannote restarts its
+        # SPEAKER_xx numbering so the flat map and position-order names both
+        # refer to the wrong people.  Emit generic labels rather than confident
+        # wrong names.
+        overrides = None
+        speaker_names = []
 
     # Collect all unique speaker labels for stable ordering
     all_labels = list({seg["speaker"] for seg in diar_segments})
@@ -679,6 +693,38 @@ def load_speaker_overrides(session_dir: Path) -> dict[str, str] | None:
         return None
     filtered = {str(k): str(v).strip() for k, v in mappings.items() if str(v).strip()}
     return filtered or None
+
+
+_SEG_OVERRIDES_FILENAME = "speakers_segments.json"
+
+
+def _load_segment_overrides(session_dir: Path, segment: int) -> dict[str, str] | None:
+    """Return the label→name map for *segment* from ``speakers_segments.json``.
+
+    Reads the per-segment provenance file written by the offline labeler.
+    Returns ``None`` when the file is absent, malformed, or contains no entry
+    for *segment*.
+
+    Args:
+        session_dir: Session directory that may contain ``speakers_segments.json``.
+        segment: 1-based segment number to look up.
+
+    Returns:
+        A ``{label: name}`` mapping for this segment, or ``None`` if unavailable.
+    """
+    path = session_dir / _SEG_OVERRIDES_FILENAME
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        seg_map: dict[int, dict[str, str]] = {
+            int(seg_str): {lbl: name for lbl, name in decisions.items()}
+            for seg_str, decisions in data.get("segments", {}).items()
+        }
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        log.debug("Could not read %s: %s", path, exc)
+        return None
+    return seg_map.get(segment) or None
 
 
 def save_speaker_overrides(session_dir: Path, mappings: dict[str, str]) -> None:
