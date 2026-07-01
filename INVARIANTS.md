@@ -1,0 +1,47 @@
+# Invariants — scarecrow
+
+> System contract. The harvest tool reads `area:` globs to map HISTORY bug entries
+> to invariants. Per-project convention: HISTORY bug entries that touch an invariant
+> area SHOULD cite it as `inv: INV-<id>` alongside the required `| files:` list.
+>
+> These are the foundational contracts whose violation is a serious regression —
+> derived from the recurring failure classes in the 2026-06-30 and 2026-07-01
+> whole-project reviews (recording-integrity data loss, UI-thread freezes,
+> failure-path leaks, silent failures). They are NOT any single plan's feature
+> requirements; they hold across every future change.
+
+### INV-1 — A recording's audio file is never read (compressed, summarized, diarized) until its writer thread has flushed and durably closed it; an unclean close marks the segment incomplete, never silently truncated.
+area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/__main__.py", "scarecrow/app.py"]
+gate_test: tests/test_recorder.py::test_durable_close_before_downstream_read
+threshold: 3
+rationale: Prevents the critical writer-close race — the tail of a recording being cut or a partial WAV compressed because a consumer read the file before the writer finished (2026-07-01 CR-1, recorder.py:389).
+
+### INV-2 — Each capture's SoundFile handle is owned and closed by exactly one thread; no other thread ever closes it.
+area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py"]
+gate_test: tests/test_recorder.py::test_soundfile_closed_once_by_writer
+threshold: 3
+rationale: Prevents concurrent access / double-close of the non-thread-safe libsndfile handle when the caller closes while the writer may still be writing (the root of the critical corruption finding).
+
+### INV-3 — Recorder teardown, executor shutdown, and blocking waits (`.join`, `Future.result`, `done.wait`) never run on the Textual event-loop thread.
+area: ["scarecrow/app.py", "scarecrow/recorder.py", "scarecrow/sys_audio.py"]
+gate_test: tests/test_app_shutdown.py::test_teardown_dispatched_off_event_loop
+threshold: 3
+rationale: Prevents the TUI freezing (no input, no render) for seconds during stop, rotation, device switch, mute, and shutdown (the RC2 cluster of high findings).
+
+### INV-4 — A failed `start()` releases every resource it opened before returning, and a single-item failure never destroys another item's already-good output.
+area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/app.py", "scarecrow/diarizer.py"]
+gate_test: tests/test_recorder.py::test_failed_start_releases_resources
+threshold: 3
+rationale: Prevents fd/thread leaks on a failed device open, and prevents a broad `except` from wiping already-completed segments' sidecars (RC3 + RC5).
+
+### INV-5 — No tool or script moves, renames, or deletes a session directory while it has a live `.active` marker (a running owner PID).
+area: ["scripts/cleanup.py", "scripts/report.py", "scarecrow/session.py"]
+gate_test: tests/test_cleanup.py::test_live_session_never_discarded
+threshold: 3
+rationale: Prevents cleanup from moving an in-progress recording out from under the running process, corrupting/losing the rest of the session (2026-07-01 critical, cleanup.py:111).
+
+### INV-6 — Dropped audio frames, transcript/recording write failures, and dead capture streams are always surfaced to the user, never silently swallowed.
+area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/session.py", "scarecrow/audio_tap.py", "scarecrow/app.py"]
+gate_test: tests/test_sys_audio.py::test_sys_write_failure_is_surfaced
+threshold: 3
+rationale: Prevents silent data loss the user only discovers later — sys-audio frame drops, ongoing transcript-write failures, a dead Process Tap, or a swallowed PortAudio re-init that breaks the mic (RC6).

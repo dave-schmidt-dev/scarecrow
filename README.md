@@ -17,6 +17,8 @@ Bug entries live inline in [HISTORY.md](HISTORY.md) under their date heading. Tw
 - `### [BUG-<slug>]` — formal bug entries; the pre-commit hook enforces that any such entry marked `- Status: squashed` must include a `- Regression test:` line referencing a test path (`tests/`) or test node (`::`).
 - `### [bug] <description>` — lightweight bug entries (lowercase); not enforced by the hook but follow the same documentation conventions.
 
+The project is closed-loop: [`INVARIANTS.md`](INVARIANTS.md) holds the system contracts (INV-1…INV-6, seeded 2026-07-01) and [`ledger.yaml`](ledger.yaml) tracks their gate-test coverage. A bug entry in an invariant's `area:` should cite it as `inv: INV-<id>` alongside `| files:` so the harvest tool can map it.
+
 Future fixes must follow these rules:
 
 - Add a bug entry under the current date in `HISTORY.md` whenever a bug is found, investigated, worked around, or fixed.

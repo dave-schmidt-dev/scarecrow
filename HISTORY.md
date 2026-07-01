@@ -2,6 +2,28 @@
 
 Bug entries are inline under their date heading. A squashed bug must reference a regression test.
 
+## 2026-07-01
+
+Planning & charter session — no application code changed. Three outputs:
+
+- **Second whole-project review (impulse tier)** via the global `project-review` workflow, run against
+  scarecrow with a personal-tool / moderate-stakes profile. Surfaced **221 verified findings** (3
+  critical, 30 high, 100 medium, 88 low); the earlier 2026-06-30 review had lost its long tail to a
+  truncating cap. Findings preserved to `reports/2026-07-01-project-review-impulse-findings.json`;
+  human-readable report (all findings + plain-language executive section) at
+  `reports/2026-07-01-project-review-impulse.html`. Both gitignored (local-only, per convention).
+- **Impulse-tier remediation plan for the 33 critical + high findings** — grouped by shared root cause
+  into ~21 fixes across 7 phases. Self-contrarian pass (5 fixes) + external GPT-5.5 contrarian review
+  (8 findings, 7 accepted incl. one that corrected an internal contradiction, 1 escalated). Plan +
+  tasks + synthesis in `~/Documents/Projects/.plans/scarecrow/crit-high-review-remediation-2026-07-01*`.
+  Not yet implemented (separate session).
+- **Invariant charter bootstrapped** — `INVARIANTS.md` (INV-1…INV-6) + `ledger.yaml`, opting scarecrow
+  into the closed-loop foundation-freeze workflow (`harvest` confirms `opted_in: true`). The six
+  invariants codify the recurring failure classes from both reviews: durable-close-before-read (INV-1),
+  single-thread SoundFile ownership (INV-2), no blocking the event loop (INV-3), failed-start cleanup /
+  no cross-item destruction (INV-4), no moving a live session (INV-5), and fail-loud-not-silent (INV-6).
+  All six seeded `missing`; their gate tests land with the remediation plan (Task 6.3 flips the ledger).
+
 ## 2026-06-30
 
 Whole-project review remediation. Fixes the 15 confirmed findings from the 2026-06-30 whole-project audit (`reports/2026-06-30-project-review.html`), implemented from the impulse-tier plan `~/Documents/Projects/.plans/scarecrow/implement-project-review-findings-2026-06-30.md`. Grouped by the report's fix order: Phase 1 data-loss (blocking), Phase 2 wrong-output, Phase 3 mop-up. All automated gates green (`run_test_suite.sh`, ruff, vulture); hardware/audio behavior pending live verification on the backend.

@@ -1,6 +1,7 @@
 # Tasks
 
-> Active plan (project-review remediation, 2026-06-30): ~/Documents/Projects/.plans/scarecrow/implement-project-review-findings-2026-06-30-tasks.md
+> Active plan (crit/high review remediation, 2026-07-01): ~/Documents/Projects/.plans/scarecrow/crit-high-review-remediation-2026-07-01-tasks.md
+> Completed plan (15 review findings, 2026-06-30, shipped 8ff4528): ~/Documents/Projects/.plans/scarecrow/implement-project-review-findings-2026-06-30-tasks.md
 > Active plan: ~/Documents/Projects/.plans/scarecrow/voice-fingerprint-library-2026-06-10-tasks.md
 > Completed plan (Task 9, 2026-06-10): ~/Documents/Projects/.plans/scarecrow/summary-review-correction-loop-2026-06-10-tasks.md
 > Completed plan (Task 9 follow-up, 2026-06-10): ~/Documents/Projects/.plans/scarecrow/targeted-edit-mode-2026-06-10-tasks.md
