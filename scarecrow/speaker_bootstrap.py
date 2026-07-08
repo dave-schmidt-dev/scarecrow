@@ -899,10 +899,10 @@ def label_session(
     4. Per-cluster: prompt the user to accept/type/play/skip/quit.
     5. On accept: look up the centroid embedding from the embeddings sidecar
        and admit ONE sample (the longest-duration occurrence in this segment)
-       to the library.
+       to the library, via :meth:`SpeakerLibrary.commit` (reload-mutate-save
+       under an flock so a concurrent writer's admissions aren't clobbered).
     6. After the loop: write ``speakers_segments.json`` (always) and the flat
        ``speakers.json`` (only for cross-segment consistent labels).
-    7. Call ``library.save()``.
 
     Args:
         session_dir: Completed session directory with diarization and embeddings
@@ -1099,8 +1099,8 @@ def label_session(
             except KeyboardInterrupt:
                 # Ctrl-C → graceful quit. Same effect as 'q': partial decisions
                 # already in `decisions` get admitted, provenance gets written,
-                # library.save() runs. Newline keeps the prompt output tidy
-                # since the shell printed "^C" mid-line.
+                # library.commit() runs (reload-mutate-save). Newline keeps the
+                # prompt output tidy since the shell printed "^C" mid-line.
                 output_fn("")
                 log.info("KeyboardInterrupt received — saving partial results")
                 quit_requested = True
@@ -1146,74 +1146,77 @@ def label_session(
     # Admit to library + build provenance
     # ------------------------------------------------------------------
 
-    for seg, label in all_pairs:
-        name = decisions.get((seg, label))
-        if name is None:
-            # Not decided (skipped or quit before reaching)
-            if (seg, label) not in result.skipped_clusters:
-                # quit_requested — record as skipped for completeness
-                pass
-            continue
+    def _do_admissions(fresh: SpeakerLibrary) -> None:
+        for seg, label in all_pairs:
+            name = decisions.get((seg, label))
+            if name is None:
+                # Not decided (skipped or quit before reaching)
+                if (seg, label) not in result.skipped_clusters:
+                    # quit_requested — record as skipped for completeness
+                    pass
+                continue
 
-        info = seg_cluster_info[seg][label]
-        channel = info.get("channel", "sys")
-        seg_str = str(seg)
+            info = seg_cluster_info[seg][label]
+            channel = info.get("channel", "sys")
+            seg_str = str(seg)
 
-        # Record in provenance
-        if seg_str not in result.segments_provenance:
-            result.segments_provenance[seg_str] = {}
-        result.segments_provenance[seg_str][label] = name
+            # Record in provenance
+            if seg_str not in result.segments_provenance:
+                result.segments_provenance[seg_str] = {}
+            result.segments_provenance[seg_str][label] = name
 
-        # Attempt library admission
-        emb = _get_centroid_embedding(session_dir, channel, seg, label)
-        if emb is None:
-            log.warning(
-                "No embedding for (%s, seg%d, %s) — skipping library admission",
-                session_dir.name,
-                seg,
-                label,
+            # Attempt library admission
+            emb = _get_centroid_embedding(session_dir, channel, seg, label)
+            if emb is None:
+                log.warning(
+                    "No embedding for (%s, seg%d, %s) — skipping library admission",
+                    session_dir.name,
+                    seg,
+                    label,
+                )
+                continue
+
+            # Build metadata
+            session_name = session_dir.name
+            date_str = session_name[:10] if len(session_name) >= 10 else session_name
+
+            # Look up match score at admission time
+            matches = fresh.match(emb)
+            sim_at_admission: float | None = None
+            if matches:
+                sim_at_admission = matches[0].score
+
+            meta = SampleMeta(
+                session=session_name,
+                date=date_str,
+                duration_s=info["duration_s"],
+                similarity_at_admission=sim_at_admission,
+                embedding_model=fresh.embedding_model,
             )
-            continue
 
-        # Build metadata
-        session_name = session_dir.name
-        date_str = session_name[:10] if len(session_name) >= 10 else session_name
+            admit_result = fresh.admit(name, emb, meta)
+            if admit_result.ok:
+                log.info(
+                    "Admitted sample %s for %r from %s seg%d %s",
+                    admit_result.sample_id,
+                    name,
+                    session_dir.name,
+                    seg,
+                    label,
+                )
+                if admit_result.sample_id:
+                    result.admitted_samples.append(admit_result.sample_id)
+            else:
+                log.info(
+                    "Library admission rejected for %r (%s seg%d %s): %s",
+                    name,
+                    session_dir.name,
+                    seg,
+                    label,
+                    admit_result.reason,
+                )
 
-        # Look up match score at admission time
-        matches = library.match(emb)
-        sim_at_admission: float | None = None
-        if matches:
-            sim_at_admission = matches[0].score
-
-        meta = SampleMeta(
-            session=session_name,
-            date=date_str,
-            duration_s=info["duration_s"],
-            similarity_at_admission=sim_at_admission,
-            embedding_model=library.embedding_model,
-        )
-
-        admit_result = library.admit(name, emb, meta)
-        if admit_result.ok:
-            log.info(
-                "Admitted sample %s for %r from %s seg%d %s",
-                admit_result.sample_id,
-                name,
-                session_dir.name,
-                seg,
-                label,
-            )
-            if admit_result.sample_id:
-                result.admitted_samples.append(admit_result.sample_id)
-        else:
-            log.info(
-                "Library admission rejected for %r (%s seg%d %s): %s",
-                name,
-                session_dir.name,
-                seg,
-                label,
-                admit_result.reason,
-            )
+    library.commit(_do_admissions)
 
     # ------------------------------------------------------------------
     # Write provenance sidecar (always — D6b / CR-2)
@@ -1250,12 +1253,6 @@ def label_session(
 
     if flat_mappings:
         save_speaker_overrides(session_dir, flat_mappings)
-
-    # ------------------------------------------------------------------
-    # Persist library
-    # ------------------------------------------------------------------
-
-    library.save()
 
     result.quit_requested = quit_requested
     return result

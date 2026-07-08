@@ -203,18 +203,21 @@ def prompt_for_speaker_review(
 
     # Admit confirmed clusters to the library
     if library_usable and effective_library is not None and emb_sidecars is not None:
-        for label, name in mappings.items():
-            _admit_cluster(
-                session_dir=session_dir,
-                n_segments=n_segments,
-                diar_channel=diar_channel,  # type: ignore[arg-type]
-                label=label,
-                name=name,
-                library=effective_library,
-                sim_at_admission=sim_map.get(label),
-            )
+
+        def _do_admit(fresh: SpeakerLibrary) -> None:
+            for label, name in mappings.items():
+                _admit_cluster(
+                    session_dir=session_dir,
+                    n_segments=n_segments,
+                    diar_channel=diar_channel,  # type: ignore[arg-type]
+                    label=label,
+                    name=name,
+                    library=fresh,
+                    sim_at_admission=sim_map.get(label),
+                )
+
         try:
-            effective_library.save()
+            effective_library.commit(_do_admit)
             log.debug("Library saved after review pass for %s", session_dir.name)
         except OSError:
             log.warning(
@@ -495,20 +498,22 @@ def _admit_and_save(
     if not mappings:
         return
 
-    for label, name in mappings.items():
-        lib_hit = lib_suggestions.get(label)
-        sim = lib_hit[1] if (lib_hit is not None and name == lib_hit[0]) else None
-        _admit_cluster(
-            session_dir=session_dir,
-            n_segments=n_segments,
-            diar_channel=diar_channel,
-            label=label,
-            name=name,
-            library=library,
-            sim_at_admission=sim,
-        )
+    def _do_admit(fresh: SpeakerLibrary) -> None:
+        for label, name in mappings.items():
+            lib_hit = lib_suggestions.get(label)
+            sim = lib_hit[1] if (lib_hit is not None and name == lib_hit[0]) else None
+            _admit_cluster(
+                session_dir=session_dir,
+                n_segments=n_segments,
+                diar_channel=diar_channel,
+                label=label,
+                name=name,
+                library=fresh,
+                sim_at_admission=sim,
+            )
+
     try:
-        library.save()
+        library.commit(_do_admit)
     except OSError:
         log.warning(
             "Failed to save speaker library after aborted review for %s",

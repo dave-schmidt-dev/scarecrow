@@ -1335,7 +1335,9 @@ class TestLabelLoop:
     # 5. EOF mid-loop → partial results saved gracefully                  #
     # ------------------------------------------------------------------ #
 
-    def test_eof_mid_loop(self, tmp_path: Path) -> None:
+    def test_eof_mid_loop(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """EOFError mid-loop → partial results saved; function returns."""
         session_dir = tmp_path / "2026-01-05_10-00-00"
         session_dir.mkdir()
@@ -1350,8 +1352,12 @@ class TestLabelLoop:
         inp = _ScriptedInput(["Mike"])  # Only one answer; second raises EOFError
         out = _CapturedOutput()
 
+        # commit() (Task 3.1) reloads a fresh instance before saving, so the
+        # patch must be class-level to observe the save that actually runs.
         save_called: list[bool] = []
-        lib.save = lambda: save_called.append(True)  # type: ignore[method-assign]
+        monkeypatch.setattr(
+            SpeakerLibrary, "save", lambda self: save_called.append(True)
+        )
 
         result = label_session(session_dir, lib, input_fn=inp, output_fn=out)
 
@@ -1367,7 +1373,9 @@ class TestLabelLoop:
     # 5b. Quit records current cluster as skipped                         #
     # ------------------------------------------------------------------ #
 
-    def test_quit_records_current_cluster_as_skipped(self, tmp_path: Path) -> None:
+    def test_quit_records_current_cluster_as_skipped(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """User types 'q' on first cluster → that cluster in skipped_clusters;
         speakers_segments.json written; library.save() called."""
         session_dir = tmp_path / "2026-01-05b_10-00-00"
@@ -1382,8 +1390,12 @@ class TestLabelLoop:
         inp = _ScriptedInput(["q"])
         out = _CapturedOutput()
 
+        # commit() (Task 3.1) reloads a fresh instance before saving, so the
+        # patch must be class-level to observe the save that actually runs.
         save_called: list[bool] = []
-        lib.save = lambda: save_called.append(True)  # type: ignore[method-assign]
+        monkeypatch.setattr(
+            SpeakerLibrary, "save", lambda self: save_called.append(True)
+        )
 
         result = label_session(session_dir, lib, input_fn=inp, output_fn=out)
 
@@ -1406,7 +1418,9 @@ class TestLabelLoop:
     # 5c. Ctrl-C (KeyboardInterrupt) at per-cluster prompt → graceful     #
     # ------------------------------------------------------------------ #
 
-    def test_keyboard_interrupt_graceful_exit(self, tmp_path: Path) -> None:
+    def test_keyboard_interrupt_graceful_exit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """KeyboardInterrupt mid-loop → partial results saved, no traceback
         propagated; the cluster Ctrl-C was raised on is recorded as skipped.
         """
@@ -1434,8 +1448,12 @@ class TestLabelLoop:
         inp = _CtrlCInput()
         out = _CapturedOutput()
 
+        # commit() (Task 3.1) reloads a fresh instance before saving, so the
+        # patch must be class-level to observe the save that actually runs.
         save_called: list[bool] = []
-        lib.save = lambda: save_called.append(True)  # type: ignore[method-assign]
+        monkeypatch.setattr(
+            SpeakerLibrary, "save", lambda self: save_called.append(True)
+        )
 
         # Must not raise — KeyboardInterrupt should be caught and converted to
         # the same graceful-quit path as 'q' / EOFError.

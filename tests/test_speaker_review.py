@@ -684,7 +684,13 @@ def test_embeddings_sidecar_absent_no_crash_position_order(tmp_path: Path) -> No
 
 
 def test_library_save_called_once(tmp_path: Path) -> None:
-    """library.save() is called exactly once after the review loop completes."""
+    """library.save() is called exactly once after the review loop completes.
+
+    ``commit()`` reloads the on-disk state into a fresh instance before
+    saving (Task 3.1), so the patch must be class-level -- an instance-level
+    ``lib.save = ...`` reassignment would miss the ``fresh.save()`` call made
+    on that internally-constructed instance.
+    """
     session_dir = tmp_path / "2026-05-01_19-00-00"
     session_dir.mkdir()
 
@@ -698,20 +704,19 @@ def test_library_save_called_once(tmp_path: Path) -> None:
     )
 
     save_calls: list[int] = []
-    original_save = lib.save
+    original_save = SpeakerLibrary.save
 
-    def counting_save() -> None:
+    def counting_save(self: SpeakerLibrary) -> None:
         save_calls.append(1)
-        original_save()
-
-    lib.save = counting_save  # type: ignore[method-assign]
+        original_save(self)
 
     inp = _ScriptedInput(["Dave"])
     out = _CapturedOutput()
 
-    prompt_for_speaker_review(
-        session_dir, 1, events, input_fn=inp, output_fn=out, library=lib
-    )
+    with patch.object(SpeakerLibrary, "save", counting_save):
+        prompt_for_speaker_review(
+            session_dir, 1, events, input_fn=inp, output_fn=out, library=lib
+        )
 
     assert len(save_calls) == 1, f"Expected save() once, got {len(save_calls)}"
 

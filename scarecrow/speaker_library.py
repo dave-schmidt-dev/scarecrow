@@ -18,18 +18,23 @@ Typical usage::
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import logging
 import os
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import TypeVar
 
 import numpy as np
 
 from scarecrow.config import config
 
 log = logging.getLogger(__name__)
+
+T = TypeVar("T")
 
 # ---------------------------------------------------------------------------
 # Module-level constants
@@ -105,7 +110,9 @@ class AdmitResult:
         reason: Machine-readable reason string.  One of:
             ``"ok"``, ``"ok_evicted:<sample_id>"``,
             ``"duration_below_5s"``, ``"zero_norm"``, ``"wrong_dim"``,
-            ``"model_mismatch"``.
+            ``"model_mismatch"``, ``"duplicate"`` (same ``sample_id`` --
+            i.e. same name/session/embedding -- already present; a no-op,
+            not a rejection).
         sample_id: Hex ID of the admitted sample, or ``None`` on rejection.
         evicted_sample_id: Hex ID of the evicted sample when best-of-N
             eviction ran, otherwise ``None``.
@@ -334,6 +341,63 @@ class SpeakerLibrary:
             "SpeakerLibrary: saved %d speaker(s) to %s", len(self._speakers), self._path
         )
 
+    def commit(self, operation: Callable[[SpeakerLibrary], T]) -> T:
+        """Reload-mutate-save the on-disk library under an exclusive flock.
+
+        Guards against the classic load-early/save-late race: a caller does
+        ``lib = SpeakerLibrary.load(path)``, runs a long *interactive* review,
+        then wants to mutate and persist. If two such callers overlap, the
+        last ``save()`` clobbers whatever the other admitted, because each
+        started from a copy loaded before the other's save.
+
+        ``commit`` fixes this by taking the lock, discarding the caller's
+        (possibly stale) in-memory copy, re-loading the CURRENT on-disk state
+        into a fresh instance, applying *operation* to that fresh instance
+        (a value-level ``admit``/``evict`` call, not a re-run of any
+        interactive prompt), saving, and releasing. The lock is held only for
+        reload -> mutate -> save -- a few milliseconds -- and must NEVER be
+        held across a user-facing prompt; finish the interactive review
+        *before* calling this method.
+
+        After saving, ``self`` adopts the fresh instance's state so it is no
+        longer stale relative to what was just written.
+
+        Args:
+            operation: Callable invoked with a freshly-loaded
+                :class:`SpeakerLibrary` reflecting current on-disk state. May
+                mutate it in place (e.g. call ``.admit(...)``) and return a
+                result of any type.
+
+        Returns:
+            Whatever *operation* returned.
+
+        Raises:
+            OSError: Propagated from :meth:`save` if the parent directory is
+                not writable. Left uncaught -- callers already handle it.
+        """
+        lock_path = self._path.parent / (self._path.name + ".lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+        with open(lock_path, "a+") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                fresh = SpeakerLibrary.load(
+                    self._path, current_model=EMBEDDING_MODEL_ID
+                )
+                result = operation(fresh)
+                fresh.save()
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+        # Adopt the fresh (now-persisted) state so `self` isn't stale.
+        self._speakers = fresh._speakers
+        self._t_high = fresh._t_high
+        self._t_low = fresh._t_low
+        self._embedding_model = fresh._embedding_model
+        self._model_matches_flag = fresh._model_matches_flag
+
+        return result
+
     # ------------------------------------------------------------------
     # Properties
     # ------------------------------------------------------------------
@@ -465,6 +529,12 @@ class SpeakerLibrary:
         - ``len(embedding) == EMBEDDING_DIM``
         - ``meta.embedding_model == self.embedding_model``
 
+        Idempotent: the sample ID is derived from ``(name, meta.session,
+        embedding)`` (see :func:`_make_sample_id`).  If a sample with that ID
+        already exists for *name*, this call is a no-op -- no append, no
+        eviction -- and returns ``reason="duplicate"``.  This makes
+        re-labeling the same cluster in the same session safe to repeat.
+
         If the person's sample count exceeds MAX_SAMPLES_PER_PERSON after
         appending, the highest-mean-similarity-to-others sample is evicted
         (D8).  The just-admitted sample is never the eviction candidate.
@@ -509,6 +579,22 @@ class SpeakerLibrary:
             )
 
         sample_id = _make_sample_id(name, meta.session, embedding)
+
+        # -- Idempotency: same (name, session, embedding) already admitted --
+        if any(s["sample_id"] == sample_id for s in self._speakers.get(name, [])):
+            log.debug(
+                "SpeakerLibrary.admit: duplicate sample %s for %r (session=%s) "
+                "-- no-op",
+                sample_id,
+                name,
+                meta.session,
+            )
+            return AdmitResult(
+                ok=False,
+                reason="duplicate",
+                sample_id=sample_id,
+                evicted_sample_id=None,
+            )
 
         sample_dict = {
             "sample_id": sample_id,
