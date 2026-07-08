@@ -16,6 +16,7 @@ Typical usage::
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -40,7 +41,12 @@ from scarecrow.diarizer import (
     save_speaker_overrides,
 )
 from scarecrow.session import resolve_audio_path
-from scarecrow.speaker_library import EMBEDDING_MODEL_ID, SampleMeta, SpeakerLibrary
+from scarecrow.speaker_library import (
+    EMBEDDING_MODEL_ID,
+    SampleMeta,
+    SpeakerLibrary,
+    _library_lock,
+)
 
 log = logging.getLogger(__name__)
 
@@ -1639,8 +1645,7 @@ def run_calibration(
     _print_calibration_report(report)
 
     if not dry_run:
-        library.set_thresholds(report.t_high, report.t_low)
-        library.save()
+        library.commit(lambda fresh: fresh.set_thresholds(report.t_high, report.t_low))
         print("  Library thresholds updated.")
     else:
         print("  (dry-run: library not modified)")
@@ -2391,11 +2396,10 @@ def _cmd_prune(argv: list[str]) -> int:
                 print("  Cancelled.")
                 return 0
 
-        evicted = library.evict(name, sample_id)
+        evicted = library.commit(lambda fresh: fresh.evict(name, sample_id))
         if not evicted:
             print(f"  Sample {sample_id} not found for {name!r}.")
             return 1
-        library.save()
         print(f"  Removed sample {sample_id[:8]}... for {name!r}.")
     else:
         # Prune all samples.
@@ -2413,8 +2417,7 @@ def _cmd_prune(argv: list[str]) -> int:
                 print("  Cancelled.")
                 return 0
 
-        removed = library.prune(name)
-        library.save()
+        removed = library.commit(lambda fresh: fresh.prune(name))
         print(f"  Removed {removed} sample{'s' if removed != 1 else ''} for {name!r}.")
 
     return 0
@@ -2463,56 +2466,68 @@ def _cmd_rebuild(argv: list[str]) -> int:
 
     library_path = SpeakerLibrary.default_path(recordings_dir)
 
-    # Collect all labeled embeddings from on-disk sidecars.
-    labeled, _n_scanned = collect_labeled_embeddings(recordings_dir)
+    # Rebuild does NOT reload-and-mutate an existing SpeakerLibrary (unlike
+    # commit()) -- it scans provenance from scratch and fully overwrites the
+    # library file. The lock must therefore span from before the provenance
+    # scan through the final save, so a concurrent commit() cannot interleave
+    # between the scan and the overwrite (which would otherwise silently
+    # discard whatever it admitted). --dry-run never saves, so it doesn't
+    # need to hold the lock across the scan at all.
+    lock_cm = contextlib.nullcontext() if dry_run else _library_lock(library_path)
 
-    if not labeled:
-        print("  No labeled sessions found; library not rebuilt.")
-        return 0
+    with lock_cm:
+        # Collect all labeled embeddings from on-disk sidecars.
+        labeled, _n_scanned = collect_labeled_embeddings(recordings_dir)
 
-    # Preserve existing thresholds when the old library can be read.
-    existing = SpeakerLibrary.load(library_path, current_model=EMBEDDING_MODEL_ID)
-    t_high, t_low = existing.thresholds
+        if not labeled:
+            print("  No labeled sessions found; library not rebuilt.")
+            return 0
 
-    # Build a brand-new empty library with the current model ID.
-    new_library = SpeakerLibrary(
-        path=library_path,
-        embedding_model=EMBEDDING_MODEL_ID,
-        t_high=t_high,
-        t_low=t_low,
-        speakers={},
-        model_matches=True,
-    )
+        # Preserve existing thresholds when the old library can be read.
+        existing = SpeakerLibrary.load(library_path, current_model=EMBEDDING_MODEL_ID)
+        t_high, t_low = existing.thresholds
 
-    n_candidates = len(labeled)
-    n_admitted = 0
-    n_rejected = 0
-
-    for session_name, channel, seg, name, embedding in labeled:
-        # Locate the session directory under recordings_dir.
-        session_dir = recordings_dir / session_name
-        duration_s = _compute_cluster_duration(session_dir, channel, seg, name, labeled)
-
-        date_str = session_name[:10] if len(session_name) >= 10 else session_name
-
-        meta = SampleMeta(
-            session=session_name,
-            date=date_str,
-            duration_s=duration_s,
-            similarity_at_admission=None,
+        # Build a brand-new empty library with the current model ID.
+        new_library = SpeakerLibrary(
+            path=library_path,
             embedding_model=EMBEDDING_MODEL_ID,
+            t_high=t_high,
+            t_low=t_low,
+            speakers={},
+            model_matches=True,
         )
 
-        result = new_library.admit(name, embedding, meta)
-        if result.ok:
-            n_admitted += 1
-        else:
-            n_rejected += 1
+        n_candidates = len(labeled)
+        n_admitted = 0
+        n_rejected = 0
 
-    n_speakers = new_library.stats()["total_speakers"]
+        for session_name, channel, seg, name, embedding in labeled:
+            # Locate the session directory under recordings_dir.
+            session_dir = recordings_dir / session_name
+            duration_s = _compute_cluster_duration(
+                session_dir, channel, seg, name, labeled
+            )
 
-    if not dry_run:
-        new_library.save()
+            date_str = session_name[:10] if len(session_name) >= 10 else session_name
+
+            meta = SampleMeta(
+                session=session_name,
+                date=date_str,
+                duration_s=duration_s,
+                similarity_at_admission=None,
+                embedding_model=EMBEDDING_MODEL_ID,
+            )
+
+            result = new_library.admit(name, embedding, meta)
+            if result.ok:
+                n_admitted += 1
+            else:
+                n_rejected += 1
+
+        n_speakers = new_library.stats()["total_speakers"]
+
+        if not dry_run:
+            new_library.save()
 
     dry_tag = " (dry-run)" if dry_run else ""
     n_samp_word = "sample" if n_admitted == 1 else "samples"

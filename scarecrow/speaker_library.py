@@ -18,12 +18,13 @@ Typical usage::
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import hashlib
 import json
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TypeVar
@@ -175,6 +176,35 @@ def _make_sample_id(name: str, session: str, embedding: np.ndarray) -> str:
     h.update(b"\x00")
     h.update(embedding.tobytes())
     return h.hexdigest()
+
+
+@contextlib.contextmanager
+def _library_lock(library_path: Path) -> Iterator[None]:
+    """Hold an exclusive ``fcntl`` lock on ``<library_path>.lock``.
+
+    Shared by :meth:`SpeakerLibrary.commit` and any caller (e.g. library
+    rebuild) that must serialize a read-modify-write cycle against every
+    other writer of *library_path*. All lockers MUST use this helper (or an
+    equivalent that opens the SAME sibling ``.lock`` file) -- two callers
+    locking different files provide no mutual exclusion at all.
+
+    Args:
+        library_path: Path to the JSON library file being guarded (e.g.
+            ``known_speakers.json``). The lock file is a sibling named
+            ``<library_path.name>.lock``.
+
+    Yields:
+        Nothing -- used purely for its ``with`` block scoping.
+    """
+    lock_path = library_path.parent / (library_path.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with open(lock_path, "a+") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
 # ---------------------------------------------------------------------------
@@ -375,19 +405,10 @@ class SpeakerLibrary:
             OSError: Propagated from :meth:`save` if the parent directory is
                 not writable. Left uncaught -- callers already handle it.
         """
-        lock_path = self._path.parent / (self._path.name + ".lock")
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-
-        with open(lock_path, "a+") as lock_fh:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-            try:
-                fresh = SpeakerLibrary.load(
-                    self._path, current_model=EMBEDDING_MODEL_ID
-                )
-                result = operation(fresh)
-                fresh.save()
-            finally:
-                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        with _library_lock(self._path):
+            fresh = SpeakerLibrary.load(self._path, current_model=EMBEDDING_MODEL_ID)
+            result = operation(fresh)
+            fresh.save()
 
         # Adopt the fresh (now-persisted) state so `self` isn't stale.
         self._speakers = fresh._speakers
