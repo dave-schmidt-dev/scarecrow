@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import contextlib
+import threading
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+from textual.worker import WorkerCancelled
 
 from scarecrow.app import AppState, ScarecrowApp
+from scarecrow.audio_tap import AudioProcess
 from tests.helpers import (
     _app,
     _mock_recorder,
     _mock_sys_capture,
     _mock_transcriber,
     _read_jsonl,
+    _sys_app,
 )
 
 # ---------------------------------------------------------------------------
@@ -921,3 +926,251 @@ def test_already_recorded_future_not_written_twice(tmp_path: Path) -> None:
     texts = [e.get("text", "") for e in events if e.get("type") == "transcript"]
     count = texts.count("dedup text")
     assert count == 1, f"Expected exactly 1 occurrence of 'dedup text', got {count}"
+
+
+# ---------------------------------------------------------------------------
+# INV-3: blocking teardown must never run on the Textual event-loop thread
+# ---------------------------------------------------------------------------
+
+
+async def test_teardown_dispatched_off_event_loop(monkeypatch) -> None:
+    """INV-3 gate: blocking hardware teardown must run off the Textual event
+    loop, never on it.
+
+    All rotation-style teardown paths — input-device switch, segment
+    rotation, stale-PortAudio device refresh, sys-focus tap rebuild (which
+    also covers the sys-focus watcher fallback, since ``_poll_sys_focus``
+    just calls ``action_sys_focus``), and discard-quit — funnel their
+    blocking work through the single ``_run_teardown_off_loop`` helper.
+    Rather than asserting on each path individually, this test instruments
+    that ONE chokepoint: it wraps each call's ``blocking_fn`` to record the
+    OS thread identity (``threading.get_ident()``) it actually runs on, and
+    wraps ``on_complete``/``on_error`` to record the identity THEY run on
+    (which is definitionally the loop thread, since ``_run_teardown_off_loop``
+    marshals them back via ``call_from_thread``, and ``call_from_thread``
+    blocks the calling worker thread until the on-loop callback returns).
+
+    The core assertion — ``blocking_ident != complete_ident`` — proves the
+    blocking body executed on a different OS thread than its on-loop
+    completion for every recorded call. If a future regression moved a
+    blocking call (``.stop()``, ``Future.result()``, ``sd._terminate``/
+    ``_initialize``, tap rebuild, ``AudioRecorder(...).start()``) back inline
+    before dispatch — or invoked the completion directly instead of via
+    ``call_from_thread`` — both idents would collapse onto the same (loop)
+    thread and this assertion would fail.
+
+    We DRIVE the real app methods (not the helper with a dummy blocking_fn)
+    so a regression that routes a path around ``_run_teardown_off_loop``
+    entirely is also caught: that path's label would simply be absent from
+    the recorded set, and the "expected labels" assertion below would fail.
+    """
+    recorded: list[tuple[str, int | None, int | None]] = []
+    orig = ScarecrowApp._run_teardown_off_loop
+
+    def instrumented(self, blocking_fn, on_complete, *, on_error=None, label=""):
+        state: dict[str, int | None] = {"blocking_ident": None}
+
+        def wrapped_blocking():
+            state["blocking_ident"] = threading.get_ident()
+            return blocking_fn()
+
+        def wrapped_complete(result):
+            recorded.append((label, state["blocking_ident"], threading.get_ident()))
+            return on_complete(result)
+
+        wrapped_error = None
+        if on_error is not None:
+
+            def wrapped_error(exc):
+                recorded.append((label, state["blocking_ident"], threading.get_ident()))
+                return on_error(exc)
+
+        # Delegate to the ORIGINAL (still @work(thread=True)-decorated)
+        # helper so the real worker dispatch still happens — only the two
+        # callbacks are instrumented.
+        return orig(
+            self,
+            wrapped_blocking,
+            wrapped_complete,
+            on_error=wrapped_error,
+            label=label,
+        )
+
+    monkeypatch.setattr(ScarecrowApp, "_run_teardown_off_loop", instrumented)
+
+    loop_ident = threading.get_ident()
+
+    # -- 1. _switch_input_device --------------------------------------------
+    with (
+        patch("scarecrow.app.AudioRecorder") as mock_rec,
+        patch("scarecrow.app.Session") as mock_session_cls,
+        patch("sounddevice.query_devices", return_value={"name": "USB Mic"}),
+    ):
+        mock_session = MagicMock()
+        mock_session.audio_path_for_segment.return_value = Path("/tmp/switch-seg.wav")
+        mock_session_cls.return_value = mock_session
+        mock_rec.return_value = _mock_recorder()
+
+        async with _app(with_transcriber=True).run_test() as pilot:
+            app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+            app._start_recording()
+            await pilot.pause(delay=0.3)
+            assert app.state is AppState.RECORDING
+
+            mock_rec.reset_mock()
+            mock_rec.return_value = _mock_recorder()
+
+            app._switch_input_device(99)
+            await pilot.app.workers.wait_for_complete()
+            await pilot.pause()
+
+    # -- 2. _finalize_rotation (bonus coverage) -----------------------------
+    # Shares the identical helper path and is already covered by the
+    # helper-level assertion, but it's cleanly drivable via the same
+    # scaffolding test_finalize_rotation_passes_mic_device_to_new_recorder
+    # uses (no hour-boundary simulation needed), so we drive it too.
+    with (
+        patch("scarecrow.app.AudioRecorder") as mock_rec,
+        patch("scarecrow.app.Session") as mock_session_cls,
+    ):
+        mock_session = MagicMock()
+        mock_session.audio_path_for_segment.return_value = Path("/tmp/rotate-seg.wav")
+        mock_session_cls.return_value = mock_session
+        mock_rec.return_value = _mock_recorder()
+
+        async with _app(with_transcriber=True).run_test() as pilot:
+            app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+            app._start_recording()
+            await pilot.pause(delay=0.3)
+            assert app.state is AppState.RECORDING
+
+            app._session = mock_session
+            mock_rec.reset_mock()
+            mock_rec.return_value = _mock_recorder()
+
+            app._rotation_pending = True
+            app._finalize_rotation()
+            await pilot.app.workers.wait_for_complete()
+            await pilot.pause()
+
+    # -- 3. _sync_audio_devices_if_stale -------------------------------------
+    mock_sd = MagicMock()
+    mock_sd.query_devices.return_value = []
+    with (
+        patch.dict("sys.modules", {"sounddevice": mock_sd}),
+        patch("scarecrow._coreaudio.list_device_ids") as mock_ids,
+        patch("scarecrow.app.AudioRecorder") as mock_rec,
+        patch("scarecrow.app.Session") as mock_session_cls,
+    ):
+        mock_ids.return_value = [1, 2, 3, 4]
+        mock_rec.return_value = _mock_recorder()
+        mock_session_cls.return_value = MagicMock()
+
+        sync_app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+        sync_app._preflight_check = lambda: True  # type: ignore[method-assign]
+        async with sync_app.run_test() as pilot:
+            app = pilot.app  # type: ignore[assignment]
+            await pilot.press("enter")
+            await pilot.pause(delay=0.3)
+            assert app.state is AppState.RECORDING
+
+            mock_ids.return_value = [1, 2, 3]  # simulated device drop
+            refreshed = app._sync_audio_devices_if_stale()
+            assert refreshed is True
+            await pilot.app.workers.wait_for_complete()
+            await pilot.pause()
+
+    # -- 4. action_sys_focus --------------------------------------------------
+    with (
+        patch("scarecrow.audio_tap.rebuild_system_tap") as mock_rebuild,
+        patch("scarecrow.audio_tap.list_audio_processes") as mock_list,
+        patch("scarecrow.sys_audio.SystemAudioCapture") as mock_sac,
+        patch("scarecrow.app.AudioRecorder") as mock_rec,
+        patch("scarecrow.app.Session") as mock_session_cls,
+    ):
+        mock_sac.return_value = _mock_sys_capture()
+        mock_rec.return_value = _mock_recorder()
+        mock_session_cls.return_value = MagicMock()
+        new_tap = MagicMock(device_index=33, tap_id=10, aggregate_id=20)
+        mock_rebuild.return_value = new_tap
+        mock_list.return_value = [
+            AudioProcess(
+                pid=1234,
+                bundle_id="us.zoom.xos",
+                display_name="Xos",
+                is_running_output=True,
+                audio_object_id=101,
+            )
+        ]
+
+        async with _sys_app().run_test() as pilot:
+            app = pilot.app  # type: ignore[assignment]
+            await pilot.press("enter")
+            await pilot.pause(delay=0.3)
+            assert app.state is AppState.RECORDING
+
+            app.action_sys_focus(1234)
+            await pilot.app.workers.wait_for_complete()
+            await pilot.pause()
+
+    # -- 5. _execute_discard_quit — LAST / its own run_test block, since it
+    # calls self.exit(). ------------------------------------------------------
+    with (
+        patch("scarecrow.app.AudioRecorder") as mock_rec,
+        patch("scarecrow.app.Session") as mock_session_cls,
+    ):
+        mock_session = MagicMock()
+        mock_session.session_dir = Path("/tmp/scarecrow-inv3-nonexistent-session")
+        mock_session.transcript_path = Path(
+            "/tmp/scarecrow-inv3-nonexistent-session/transcript.jsonl"
+        )
+        mock_session_cls.return_value = mock_session
+        mock_rec.return_value = _mock_recorder()
+
+        async with _app(with_transcriber=True).run_test() as pilot:
+            app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+            app._start_recording()
+            await pilot.pause(delay=0.3)
+            assert app.state is AppState.RECORDING
+
+            app._execute_discard_quit()
+            # _done (our recorded thread idents are appended before it runs)
+            # calls self.exit(), which posts ExitApp and races
+            # App.workers.cancel_all() in the shutdown path against this very
+            # worker's own task settling — occasionally surfacing as
+            # WorkerCancelled even though the completion callback (and our
+            # thread-identity recording) already ran to completion. Not an
+            # INV-3 concern: the recording happens before exit() is called.
+            with contextlib.suppress(WorkerCancelled):
+                await pilot.app.workers.wait_for_complete()
+            await pilot.pause()
+
+    # -- Assertions ------------------------------------------------------------
+    assert recorded, "No _run_teardown_off_loop dispatch was recorded"
+
+    recorded_labels = {label for label, _, _ in recorded}
+    expected_labels = {
+        "switch_input",
+        "sync_audio_devices",
+        "sys_focus",
+        "discard_quit",
+    }
+    missing = expected_labels - recorded_labels
+    assert not missing, (
+        f"Expected labels {sorted(expected_labels)} to be dispatched via "
+        f"_run_teardown_off_loop; missing {sorted(missing)}. "
+        f"Recorded labels: {sorted(recorded_labels)}"
+    )
+
+    for label, blocking_ident, complete_ident in recorded:
+        assert blocking_ident is not None, f"{label}: blocking_fn never ran"
+        assert blocking_ident != complete_ident, (
+            f"INV-3 violated for label={label!r}: blocking_fn (thread "
+            f"{blocking_ident}) and its on-loop completion (thread "
+            f"{complete_ident}) ran on the SAME thread — the blocking "
+            "teardown never left the event-loop thread."
+        )
+        assert complete_ident == loop_ident, (
+            f"{label}: on_complete/on_error ran on thread {complete_ident}, "
+            f"expected the event-loop thread {loop_ident}"
+        )

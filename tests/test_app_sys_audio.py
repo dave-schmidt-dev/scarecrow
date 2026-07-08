@@ -496,6 +496,10 @@ async def test_action_sys_focus_rebuilds_tap_and_writes_event(
 
         original_segment = app._current_segment
         app.action_sys_focus(1234)
+        # The drain/wait/stop/rebuild/rebuild-recorders work now runs in a
+        # worker thread — wait for it (and its on-loop completion) before
+        # asserting the side effects.
+        await pilot.app.workers.wait_for_complete()
 
         # Rebuild was called with the right focus_pid
         mock_rebuild.assert_called_once()
@@ -555,6 +559,7 @@ async def test_action_sys_focus_none_returns_to_system_wide(
         app._sys_focus_pid = 1234
 
         app.action_sys_focus(None)
+        await pilot.app.workers.wait_for_complete()
 
         # Rebuild called with focus_pid=None
         mock_rebuild.assert_called_once()
@@ -606,6 +611,7 @@ async def test_action_sys_focus_rebuild_failure_keeps_old_handle(
         session.append_event.reset_mock()
 
         app.action_sys_focus(9999)
+        await pilot.app.workers.wait_for_complete()
 
         # Segment bumped to a FRESH file — recovery never reopens (truncates)
         # the current segment (F1).
@@ -657,6 +663,7 @@ async def test_action_sys_focus_rebuild_exception_recovers_recorders(
 
         # Must NOT raise out of the callback
         app.action_sys_focus(9999)
+        await pilot.app.workers.wait_for_complete()
 
         # Recovered on a fresh segment with recorders restarted (not left dead)
         assert app._current_segment == original_segment + 1
@@ -797,6 +804,7 @@ async def test_action_sys_focus_watcher_source_writes_fallback_event(
         app._sys_focus_pid = 1234
 
         app.action_sys_focus(None, source="watcher")
+        await pilot.app.workers.wait_for_complete()
 
         # Event type must be sys_source_fallback (not sys_source_changed)
         event_calls = [
@@ -1019,8 +1027,11 @@ async def test_menu_refreshes_portaudio_on_device_count_change(
             # Bluetooth disconnect: live device count drops 4 → 3.
             mock_ids.return_value = [1, 2, 3]
             refreshed = app._sync_audio_devices_if_stale()
-
             assert refreshed is True
+            # The refresh (recorder stop, PortAudio cycle, rebuild) now runs in
+            # a worker thread — wait for it (and its on-loop completion) before
+            # asserting the side effects.
+            await pilot.app.workers.wait_for_complete()
             mock_sd._terminate.assert_called_once()
             mock_sd._initialize.assert_called_once()
             assert app._ca_device_count == 3
@@ -1057,6 +1068,9 @@ async def test_menu_no_refresh_when_device_count_unchanged(
 
             # Same device set — nothing should happen.
             refreshed = app._sync_audio_devices_if_stale()
+            # No worker is dispatched in the not-stale branch, but wait anyway
+            # for consistency with the other refresh tests in this group.
+            await pilot.app.workers.wait_for_complete()
 
             assert refreshed is False
             mock_sd._terminate.assert_not_called()
@@ -1102,8 +1116,11 @@ async def test_refresh_repins_mic_by_name_after_renumber(
 
             mock_ids.return_value = [1, 2, 3]  # topology changed
             refreshed = app._sync_audio_devices_if_stale()
-
             assert refreshed is True
+            # The refresh (recorder stop, PortAudio cycle, re-resolve, rebuild)
+            # now runs in a worker thread — wait for it (and its on-loop
+            # completion) before asserting the side effects.
+            await pilot.app.workers.wait_for_complete()
             # "Built-in" is at index 1 in the post-cycle table.
             assert app._mic_device_id == 1
 

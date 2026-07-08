@@ -2,9 +2,10 @@
 invariants:
   INV-1: {gate_test_status: covered}    # covered | missing
   INV-2: {gate_test_status: covered}    # covered | missing
-  INV-3: {gate_test_status: missing}    # covered | missing
+  INV-3: {gate_test_status: covered}    # covered | missing
   INV-4: {gate_test_status: covered}    # covered | missing
   INV-5: {gate_test_status: covered}    # covered | missing
   INV-6: {gate_test_status: covered}    # covered | missing
 resolutions:                             # INV-x: {resolved_at_date: "YYYY-MM-DD", note: "..."}
   INV-6: {resolved_at_date: "2026-07-08", note: "Fable Phase 1: atomic compress temp-then-rename + phase-2/sys-audio failure surfacing; gate test tests/test_sys_audio.py::test_sys_write_failure_is_surfaced."}
+  INV-3: {resolved_at_date: "2026-07-08", note: "Fable Phase 2: all six blocking teardown paths (switch_input, finalize_rotation, sync_audio_devices, sys_focus, discard_quit, watcher-fallback) dispatched off the loop via _run_teardown_off_loop; gate test tests/test_app_shutdown.py::test_teardown_dispatched_off_event_loop."}

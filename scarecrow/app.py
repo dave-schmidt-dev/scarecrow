@@ -7,6 +7,7 @@ import functools
 import logging
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import (
     Future,
     ThreadPoolExecutor,
@@ -22,6 +23,7 @@ from typing import TYPE_CHECKING, ClassVar
 from rich.console import Group
 from rich.markup import escape
 from rich.text import Text
+from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import VerticalScroll
@@ -31,6 +33,7 @@ from textual.reactive import reactive
 from textual.screen import ModalScreen
 from textual.widgets import Footer, Input, OptionList, Static
 from textual.widgets.option_list import Option
+from textual.worker import get_current_worker
 
 from scarecrow import config
 from scarecrow.config import Config
@@ -812,51 +815,88 @@ class ScarecrowApp(App[None]):
             self._rotation_pending = False
 
     def _finalize_rotation(self) -> None:
-        """Complete segment rotation: write boundary, swap recorders."""
+        """Complete segment rotation: write boundary, swap recorders.
+
+        ``_rotation_pending`` is already set by ``_rotate_segment`` — this
+        method must NOT set it again, only clear it (in the completion/error
+        handler below). The blocking work (stopping both recorders,
+        constructing + starting the replacements) runs off the event loop via
+        ``_run_teardown_off_loop``; the boundary event, segment bump, and
+        recorder assignment happen on the loop in the completion callback.
+        """
         if self._session is None:
             self._rotation_pending = False
             return
 
-        try:
-            # 1. Stop recorders
-            if self._audio_recorder:
+        old_mic_recorder = self._audio_recorder
+        old_sys_capture = self._sys_capture
+        mic_device_id = self._mic_device_id
+        tap_handle = self._tap_handle
+        next_seg = self._current_segment + 1
+
+        def _blocking():
+            # Worker thread — blocking only.
+            if old_mic_recorder:
                 try:
-                    self._audio_recorder.stop()
+                    old_mic_recorder.stop()
                 except Exception:
                     log.exception("Failed to stop mic recorder during rotation")
-            if self._sys_capture:
+            if old_sys_capture:
                 try:
-                    self._sys_capture.stop()
+                    old_sys_capture.stop()
                 except Exception:
                     log.exception("Failed to stop sys capture during rotation")
-
-            # 2. Write boundary event (transcript flush has already landed)
-            self._session.write_segment_boundary(self._current_segment, self._elapsed)
-
-            # 3. Increment segment
-            self._current_segment += 1
-
-            # 4. Create and start new recorders
-            self._start_recorders_for_segment(self._current_segment)
-
-            # 5. Reset batch window starts, divider timer, and sys holdoff
-            self._batch_window_start = self._elapsed
-            self._sys_batch_window_start = self._elapsed
-            self._last_divider_elapsed = self._elapsed - self._cfg.DIVIDER_INTERVAL
-
-            # 7. Write segment marker to UI
-            _seg = self._current_segment
-            _min = self._elapsed // 60
-            self._emit_banner(f"segment {_seg} ({_min}m)")
-
-            log.info(
-                "Segment rotation complete → segment %d",
-                self._current_segment,
+            return self._build_recorders_for_segment(
+                next_seg, mic_device_id=mic_device_id, tap_handle=tap_handle
             )
-        except Exception:
-            log.exception("Segment rotation failed")
-        finally:
+
+        def _done(result) -> None:
+            try:
+                mic_recorder, sys_capture = result
+
+                # Write boundary event (transcript flush has already landed).
+                self._session.write_segment_boundary(
+                    self._current_segment, self._elapsed
+                )
+
+                # Commit the segment bump + swap in the new recorders.
+                self._current_segment = next_seg
+                self._audio_recorder = mic_recorder
+                self._sys_capture = sys_capture
+
+                # Re-apply current mute state (builder doesn't — it's worker-safe
+                # and touches no self.* state).
+                if self._mic_muted and self._audio_recorder is not None:
+                    self._audio_recorder.pause()
+                if self._sys_muted and self._sys_capture is not None:
+                    self._sys_capture.pause()
+
+                # Reset batch window starts, divider timer, and sys holdoff.
+                self._batch_window_start = self._elapsed
+                self._sys_batch_window_start = self._elapsed
+                self._last_divider_elapsed = self._elapsed - self._cfg.DIVIDER_INTERVAL
+
+                # Write segment marker to UI.
+                _seg = self._current_segment
+                _min = self._elapsed // 60
+                self._emit_banner(f"segment {_seg} ({_min}m)")
+
+                log.info(
+                    "Segment rotation complete → segment %d",
+                    self._current_segment,
+                )
+            except Exception:
+                log.exception("Segment rotation failed")
+            finally:
+                self._rotation_pending = False
+
+        def _err(exc) -> None:
+            log.exception("Segment rotation failed", exc_info=exc)
             self._rotation_pending = False
+
+        self._run_teardown_off_loop(
+            _blocking, _done, on_error=_err, label="finalize_rotation"
+        )
 
     def _sync_info_bar(self) -> None:
         if not self.is_mounted:
@@ -948,6 +988,12 @@ class ScarecrowApp(App[None]):
         """Detect audio device change or loss and restart stream."""
         if self.state is not AppState.RECORDING:
             return
+        if self._rotation_pending:
+            # A teardown/rebuild worker (device switch, rotation, sys-focus,
+            # device-refresh) owns the recorders right now. Touching them here
+            # would race the rebuild and run a blocking restart_stream() on the
+            # event loop (INV-3). The rebuild replaces the recorder itself.
+            return
         if self._audio_recorder is None:
             # _audio_recorder is only ever None while RECORDING right after a
             # failed start() which wrote NO audio — recreating on the current
@@ -1013,6 +1059,13 @@ class ScarecrowApp(App[None]):
         if self.state is not AppState.RECORDING:
             return
         if self._audio_recorder is None or self._transcriber is None:
+            return
+        if self._rotation_pending:
+            # A teardown worker (device switch, rotation, sys-focus,
+            # device-refresh, discard-quit) owns the recorders right now —
+            # draining here would race its blocking .stop()/rebuild (INV-3).
+            log.info("Flush skipped — teardown in progress")
+            self._set_status("Flush skipped — rotation in progress")
             return
 
         # Submit sys first so its text lands in the echo filter before mic drains.
@@ -1128,6 +1181,32 @@ class ScarecrowApp(App[None]):
                 log.error("UI callback failed while app still active: %s", callback)
             else:
                 log.debug("UI callback skipped during shutdown: %s", callback)
+
+    @work(thread=True)
+    def _run_teardown_off_loop(
+        self, blocking_fn, on_complete, *, on_error=None, label=""
+    ):
+        """Run a BLOCKING teardown callable off the event loop, then marshal the
+        result back to the loop.
+
+        ``blocking_fn()`` runs in a worker thread — it may ONLY do blocking
+        hardware/thread work (``.stop()``/``.join``, ``Future.result``,
+        ``sd._terminate``/``_initialize``, ``rebuild_system_tap``,
+        ``AudioRecorder(...).start()``) and must NOT read/write ``self.*`` UI
+        state or reactives. Its return value is passed to ``on_complete``,
+        which runs ON THE LOOP and does all state/UI mutation. ``on_error(exc)``
+        also runs on the loop.
+        """
+        worker = get_current_worker()
+        try:
+            result = blocking_fn()
+        except Exception as exc:  # funnel to on_error on the loop
+            log.exception("Off-loop teardown %r failed", label)
+            if not worker.is_cancelled and on_error is not None:
+                self.call_from_thread(on_error, exc)
+            return
+        if not worker.is_cancelled:
+            self.call_from_thread(on_complete, result)
 
     def _bind_callbacks(self) -> None:
         if self._transcriber is not None:
@@ -1681,6 +1760,14 @@ class ScarecrowApp(App[None]):
         self._sync_info_bar()
 
     def action_pause(self) -> None:
+        if self._rotation_pending:
+            # A teardown worker (device switch, rotation, sys-focus,
+            # device-refresh, discard-quit) owns the recorders right now —
+            # pausing/resuming here would race its blocking .stop()/rebuild
+            # (INV-3). The user can press again once the rotation completes.
+            log.info("Pause/resume skipped — teardown in progress")
+            self._set_status("Pause skipped — rotation in progress")
+            return
         if self.state is AppState.RECORDING:
             self._vad_transcribe()
             self.state = AppState.PAUSED
@@ -1787,6 +1874,12 @@ class ScarecrowApp(App[None]):
             return
         if self._audio_recorder is None:
             return
+        if self._rotation_pending:
+            # A teardown worker owns the recorders right now — muting here
+            # would race its blocking .stop()/rebuild (INV-3).
+            log.info("Mic mute skipped — teardown in progress")
+            self._set_status("Mute skipped — rotation in progress")
+            return
         self._mic_muted = not self._mic_muted
         log.info("Mic %s", "muted" if self._mic_muted else "unmuted")
         self._write_mute_event("mic", self._mic_muted)
@@ -1814,6 +1907,12 @@ class ScarecrowApp(App[None]):
         if self.state is not AppState.RECORDING:
             return
         if self._sys_capture is None:
+            return
+        if self._rotation_pending:
+            # A teardown worker owns the recorders right now — muting here
+            # would race its blocking .stop()/rebuild (INV-3).
+            log.info("Sys mute skipped — teardown in progress")
+            self._set_status("Mute skipped — rotation in progress")
             return
         self._sys_muted = not self._sys_muted
         log.info("Sys %s", "muted" if self._sys_muted else "unmuted")
@@ -1847,14 +1946,25 @@ class ScarecrowApp(App[None]):
         # Guard against stacking
         if any(isinstance(s, ContextMenuScreen) for s in self.screen_stack[1:]):
             return
+
+        def _open_menu() -> None:
+            # Re-check the stacking guard: if the device refresh was
+            # dispatched off-loop, a second push_context_menu call could have
+            # raced it (e.g. the refresh was already pending, so that second
+            # call's on_refreshed fired immediately and opened the menu first).
+            if any(isinstance(s, ContextMenuScreen) for s in self.screen_stack[1:]):
+                return
+            self.push_screen(
+                ContextMenuScreen(source),
+                callback=self._handle_context_menu,
+            )
+
         # Refresh PortAudio's cached device table if the audio topology changed
         # (e.g. a Bluetooth unplug) so the input menu lists live devices and the
-        # indices it offers map to the right hardware.
-        self._sync_audio_devices_if_stale()
-        self.push_screen(
-            ContextMenuScreen(source),
-            callback=self._handle_context_menu,
-        )
+        # indices it offers map to the right hardware. The menu opens either
+        # way — immediately if no refresh is needed, or once the off-loop
+        # refresh completes — via on_refreshed.
+        self._sync_audio_devices_if_stale(on_refreshed=_open_menu)
 
     def _handle_context_menu(self, result: str | None) -> None:
         """Apply the user's context menu selection."""
@@ -1919,6 +2029,11 @@ class ScarecrowApp(App[None]):
         Reuses the segment rotation machinery: drains buffers, waits for
         in-flight futures, stops the current recorder, then starts a new one
         on the next segment audio path (to avoid overwriting existing audio).
+
+        The blocking work (waiting on in-flight futures, stopping the old
+        recorder, constructing + starting the new one) runs off the event
+        loop via ``_run_teardown_off_loop``; only guard checks, buffer drain,
+        and state/UI mutation happen here on the loop.
         """
         import sounddevice as sd
 
@@ -1929,6 +2044,11 @@ class ScarecrowApp(App[None]):
         if self._audio_recorder._opened_device_id == device_id:
             return
 
+        if self._rotation_pending:
+            log.info("Input switch skipped — teardown already pending")
+            return
+        self._rotation_pending = True
+
         try:
             dev_name: str = sd.query_devices(device_id).get(
                 "name", f"Device {device_id}"
@@ -1938,69 +2058,73 @@ class ScarecrowApp(App[None]):
 
         log.info("Switching input device → %d (%s)", device_id, dev_name)
 
-        # 1. Drain VAD buffer
+        # On loop: drain VAD buffer (touches recorder buffer only) BEFORE stop.
         if not self._mic_muted:
-            self._audio_recorder.drain_to_silence()
+            with contextlib.suppress(Exception):
+                self._audio_recorder.drain_to_silence()
 
-        # 2. Wait for in-flight batch futures
+        # On loop: reap already-completed futures, then capture the still-
+        # pending ones for the worker to wait on.
         self._reap_batch_futures()
-        for fut in list(self._batch_futures):
-            try:
-                fut.result(timeout=5)
-            except Exception:
-                log.warning("In-flight batch timed out during device switch")
-        self._batch_futures.clear()
-        self._batch_meta.clear()
+        pre_futures = list(self._batch_futures)
 
-        # 3. Stop current mic recorder
-        try:
-            self._audio_recorder.stop()
-        except Exception:
-            log.exception("Failed to stop mic recorder during device switch")
+        old_recorder = self._audio_recorder
+        next_seg = self._current_segment + 1
+        new_mic_path = self._session.audio_path_for_segment(next_seg)
+        mic_muted = self._mic_muted
+        cfg = self._cfg
 
-        # 4. Write device-change event to transcript
-        self._session.append_event(
-            {
-                "type": "input_device_changed",
-                "device_id": device_id,
-                "device_name": dev_name,
-                "elapsed": self._elapsed,
-                "timestamp": datetime.now().isoformat(timespec="seconds"),
-            }
-        )
+        def _blocking():
+            # Worker thread — blocking only.
+            for fut in pre_futures:
+                try:
+                    fut.result(timeout=5)
+                except Exception:
+                    log.warning("In-flight batch timed out during device switch")
+            with contextlib.suppress(Exception):
+                old_recorder.stop()
+            new_recorder = AudioRecorder(
+                output_path=new_mic_path,
+                sample_rate=cfg.RECORDING_SAMPLE_RATE,
+                device=device_id,
+                cfg=cfg,
+            )
+            new_recorder.start()  # PortAudio open — blocking; raises on failure
+            if mic_muted:
+                new_recorder.pause()
+            return new_recorder
 
-        # 5. Bump segment so the new recorder writes to a fresh audio file
-        #    (avoids overwriting audio already written by the previous recorder)
-        self._current_segment += 1
-        new_mic_path = self._session.audio_path_for_segment(self._current_segment)
+        def _done(new_recorder) -> None:
+            self._audio_recorder = new_recorder
+            self._current_segment = next_seg
+            self._batch_futures.clear()
+            self._batch_meta.clear()
+            self._mic_device_id = device_id
+            self._batch_window_start = self._elapsed
+            self._session.append_event(
+                {
+                    "type": "input_device_changed",
+                    "device_id": device_id,
+                    "device_name": dev_name,
+                    "elapsed": self._elapsed,
+                    "timestamp": datetime.now().isoformat(timespec="seconds"),
+                }
+            )
+            self.notify(f"Input switched: {dev_name}", timeout=4)
+            log.info("Input device switch complete → %s", dev_name)
+            self._rotation_pending = False
 
-        # 6. Start new recorder with explicit device
-        self._audio_recorder = AudioRecorder(
-            output_path=new_mic_path,
-            sample_rate=self._cfg.RECORDING_SAMPLE_RATE,
-            device=device_id,
-            cfg=self._cfg,
-        )
-        try:
-            self._audio_recorder.start()
-        except Exception:
-            log.exception("Failed to start recorder on new device")
+        def _err(exc) -> None:
+            log.exception("Failed to start recorder on new device", exc_info=exc)
             self._audio_recorder = None
+            self._batch_futures.clear()
+            self._batch_meta.clear()
             self._set_status(f"Failed to switch to {dev_name}", error=True)
-            return
+            self._rotation_pending = False
 
-        # 7. Re-apply mute state
-        if self._mic_muted:
-            self._audio_recorder.pause()
-
-        # 8. Track active device for Ctrl+V menu indicator
-        self._mic_device_id = device_id
-
-        # 9. Reset batch window
-        self._batch_window_start = self._elapsed
-
-        self.notify(f"Input switched: {dev_name}", timeout=4)
-        log.info("Input device switch complete → %s", dev_name)
+        self._run_teardown_off_loop(
+            _blocking, _done, on_error=_err, label="switch_input"
+        )
 
     def _snapshot_device_count(self) -> None:
         """Record the live CoreAudio device count as the staleness baseline."""
@@ -2055,7 +2179,9 @@ class ScarecrowApp(App[None]):
             return None
         return None
 
-    def _sync_audio_devices_if_stale(self) -> bool:
+    def _sync_audio_devices_if_stale(
+        self, on_refreshed: Callable[[], None] | None = None
+    ) -> bool:
         """Refresh PortAudio's device table when the audio topology changed.
 
         PortAudio snapshots its device list at initialisation and never observes
@@ -2064,14 +2190,29 @@ class ScarecrowApp(App[None]):
         CoreAudio is always live, so a change in its device count is our signal
         that PortAudio is stale.
 
-        A PortAudio re-init invalidates every open stream and renumbers device
-        indices, so this drains and stops the recorders, cycles PortAudio,
-        re-resolves the sys-tap aggregate and the pinned mic *by name* (identity
-        survives renumbering; the index does not), bumps the segment (so the
-        current audio file isn't truncated), and restarts. Returns True if a
-        refresh occurred.
+        The staleness CHECK (CoreAudio device-count compare) is cheap and stays
+        on the loop. If nothing is stale (or a refresh can't be attempted — not
+        recording, no session, enumeration failed, or a rotation is already in
+        flight), ``on_refreshed()`` — if given — is called immediately and this
+        returns False without touching hardware.
+
+        If stale, the REFRESH is dispatched off the event loop via
+        ``_run_teardown_off_loop``: it drains and stops the recorders, cycles
+        PortAudio (a re-init invalidates every open stream and renumbers device
+        indices), re-resolves the sys-tap aggregate and the pinned mic *by name*
+        (identity survives renumbering; the index does not), and builds fresh
+        recorders on the next segment (so the current audio file isn't
+        truncated). The on-loop completion assigns the resolved indices +
+        recorders, bumps the segment, appends the transcript event, clears the
+        rotation guard, and finally calls ``on_refreshed()``.
+
+        Returns True if a refresh was triggered (dispatched off-loop); False if
+        the topology was unchanged, a refresh couldn't be attempted, or a
+        rotation was already pending.
         """
         if self.state is not AppState.RECORDING or self._session is None:
+            if on_refreshed is not None:
+                on_refreshed()
             return False
         try:
             from scarecrow import _coreaudio
@@ -2079,12 +2220,24 @@ class ScarecrowApp(App[None]):
             live_count = len(_coreaudio.list_device_ids())
         except Exception:
             log.debug("CoreAudio enumeration failed; skipping refresh", exc_info=True)
+            if on_refreshed is not None:
+                on_refreshed()
             return False
 
         if self._ca_device_count is None:
             self._ca_device_count = live_count
+            if on_refreshed is not None:
+                on_refreshed()
             return False
         if live_count == self._ca_device_count:
+            if on_refreshed is not None:
+                on_refreshed()
+            return False
+
+        if self._rotation_pending:
+            log.info("Device refresh skipped — teardown already pending")
+            if on_refreshed is not None:
+                on_refreshed()
             return False
 
         log.info(
@@ -2092,59 +2245,105 @@ class ScarecrowApp(App[None]):
             self._ca_device_count,
             live_count,
         )
+        self._rotation_pending = True
+
         import sounddevice as sd
 
-        # Capture the pinned mic's name before indices are renumbered.
+        # On loop: capture the pinned mic's name BEFORE indices are renumbered
+        # (identity survives renumbering; the index does not).
         pinned_mic_name = self._device_name(sd, self._mic_device_id)
 
-        # Drain so the last buffered speech isn't lost when recorders rebuild.
+        # On loop: drain so the last buffered speech isn't lost when recorders
+        # rebuild.
         if self._audio_recorder is not None and not self._mic_muted:
             with contextlib.suppress(Exception):
                 self._audio_recorder.drain_to_silence()
         self._reap_batch_futures()
 
-        # Stop recorders — a PortAudio cycle invalidates open streams.
-        if self._audio_recorder is not None:
-            with contextlib.suppress(Exception):
-                self._audio_recorder.stop()
-        if self._sys_capture is not None:
-            with contextlib.suppress(Exception):
-                self._sys_capture.stop()
+        old_mic_recorder = self._audio_recorder
+        old_sys_capture = self._sys_capture
+        tap_handle = self._tap_handle
+        next_seg = self._current_segment + 1
 
-        # Cycle PortAudio so it re-enumerates the live CoreAudio device list.
-        try:
-            sd._terminate()
-            sd._initialize()
-        except Exception:
-            log.exception("PortAudio re-init failed during device refresh")
-        self._ca_device_count = live_count
+        def _blocking():
+            # Worker thread — blocking only.
+            if old_mic_recorder is not None:
+                with contextlib.suppress(Exception):
+                    old_mic_recorder.stop()
+            if old_sys_capture is not None:
+                with contextlib.suppress(Exception):
+                    old_sys_capture.stop()
 
-        # Re-resolve indices renumbered by the cycle.
-        if self._tap_handle is not None:
-            tap_idx = self._find_tap_index(sd)
-            if tap_idx is not None:
-                self._tap_handle.device_index = tap_idx
-                self._sys_device_id = tap_idx
-            else:
-                log.warning("Sys-tap device not found after refresh")
-        if pinned_mic_name is not None:
-            # None here means the pinned mic is gone → fall back to default.
-            self._mic_device_id = self._find_input_index_by_name(sd, pinned_mic_name)
+            # Cycle PortAudio so it re-enumerates the live CoreAudio device list.
+            try:
+                sd._terminate()
+                sd._initialize()
+            except Exception:
+                log.exception("PortAudio re-init failed during device refresh")
 
-        self._session.append_event(
-            {
-                "type": "audio_devices_refreshed",
-                "device_count": live_count,
-                "elapsed": self._elapsed,
-                "timestamp": datetime.now().isoformat(timespec="seconds"),
-            }
+            # Re-resolve indices renumbered by the cycle.
+            new_tap_idx = None
+            if tap_handle is not None:
+                new_tap_idx = self._find_tap_index(sd)
+                if new_tap_idx is None:
+                    log.warning("Sys-tap device not found after refresh")
+            new_mic_device_id = None
+            if pinned_mic_name is not None:
+                # None here means the pinned mic is gone → fall back to default.
+                new_mic_device_id = self._find_input_index_by_name(sd, pinned_mic_name)
+
+            mic_recorder, sys_capture = self._build_recorders_for_segment(
+                next_seg, mic_device_id=new_mic_device_id, tap_handle=tap_handle
+            )
+            return new_tap_idx, new_mic_device_id, mic_recorder, sys_capture
+
+        def _done(result) -> None:
+            try:
+                new_tap_idx, new_mic_device_id, mic_recorder, sys_capture = result
+                self._ca_device_count = live_count
+
+                if tap_handle is not None and new_tap_idx is not None:
+                    tap_handle.device_index = new_tap_idx
+                    self._sys_device_id = new_tap_idx
+                if pinned_mic_name is not None:
+                    self._mic_device_id = new_mic_device_id
+
+                self._session.append_event(
+                    {
+                        "type": "audio_devices_refreshed",
+                        "device_count": live_count,
+                        "elapsed": self._elapsed,
+                        "timestamp": datetime.now().isoformat(timespec="seconds"),
+                    }
+                )
+
+                # Bump the segment so the rebuilt recorders write fresh files.
+                self._current_segment = next_seg
+                self._audio_recorder = mic_recorder
+                self._sys_capture = sys_capture
+                if self._mic_muted and self._audio_recorder is not None:
+                    self._audio_recorder.pause()
+                if self._sys_muted and self._sys_capture is not None:
+                    self._sys_capture.pause()
+                self._batch_window_start = self._elapsed
+                self._sys_batch_window_start = self._elapsed
+            except Exception:
+                log.exception("Audio device refresh completion failed")
+            finally:
+                self._rotation_pending = False
+                if on_refreshed is not None:
+                    on_refreshed()
+
+        def _err(exc) -> None:
+            log.exception("Audio device refresh failed", exc_info=exc)
+            self._ca_device_count = live_count
+            self._rotation_pending = False
+            if on_refreshed is not None:
+                on_refreshed()
+
+        self._run_teardown_off_loop(
+            _blocking, _done, on_error=_err, label="sync_audio_devices"
         )
-
-        # Bump the segment so the rebuilt recorders write fresh files.
-        self._current_segment += 1
-        self._start_recorders_for_segment(self._current_segment)
-        self._batch_window_start = self._elapsed
-        self._sys_batch_window_start = self._elapsed
         return True
 
     def action_sys_focus(self, pid: int | None, *, source: str = "user") -> None:
@@ -2152,7 +2351,11 @@ class ScarecrowApp(App[None]):
 
         Mirrors ``_switch_input_device``'s drain/wait/stop/rebuild/restart pattern,
         but operates on BOTH recorders and rebuilds the Process Tap via
-        ``rebuild_system_tap``.
+        ``rebuild_system_tap``. Blocking work (waiting on pre-drain futures,
+        stopping both recorders, the tap rebuild, and constructing/starting the
+        replacement recorders) runs off the event loop via
+        ``_run_teardown_off_loop``; guard checks, buffer drain, and all
+        state/UI mutation stay on the loop.
 
         On rebuild failure (``new is current``) or a raise from the rebuild,
         recovers by starting fresh recorders on the NEXT segment (never reopening
@@ -2181,9 +2384,42 @@ class ScarecrowApp(App[None]):
             return
 
         self._rotation_pending = True
-        try:
-            # 1. Look up bundle_id / display_name BEFORE rebuild (after rebuild,
-            #    the process may briefly disappear from the enumeration).
+
+        # On loop: wait for futures that were ALREADY in flight before we
+        # drain. The drain step below will submit NEW futures; we don't wait
+        # on those (they'd cause a multi-second hang since each drained batch
+        # transcribes in real-time RTF * audio-duration). Pre-drain futures
+        # finish quickly because they were already most of the way through —
+        # the actual `.result()` wait moves to the worker below.
+        self._reap_batch_futures()
+        pre_drain_futures = list(self._batch_futures)
+
+        # On loop: drain both buffers now (CR-6: drain_buffer, not
+        # drain_to_silence — touches _batch_futures/executor/state, so it
+        # stays on the loop). New futures from these submissions remain
+        # tracked in _batch_futures and land asynchronously after the rotation.
+        if self._audio_recorder is not None and not self._mic_muted:
+            mic_audio = self._audio_recorder.drain_buffer()
+            if mic_audio is not None and len(mic_audio) > 0:
+                self._submit_batch_transcription(mic_audio, self._batch_window_start)
+        if self._sys_capture is not None and not self._sys_muted:
+            sys_audio = self._sys_capture.drain_buffer()
+            if sys_audio is not None and len(sys_audio) > 0:
+                self._submit_batch_transcription(
+                    sys_audio, self._sys_batch_window_start, source="sys"
+                )
+
+        old_mic_recorder = self._audio_recorder
+        old_sys_capture = self._sys_capture
+        old_tap = self._tap_handle
+        mic_device_id = self._mic_device_id
+        next_seg = self._current_segment + 1
+
+        def _blocking():
+            # Worker thread — blocking + read-only self.* access only.
+
+            # Look up bundle_id / display_name BEFORE rebuild (after rebuild,
+            # the process may briefly disappear from the enumeration).
             bundle_id: str | None = None
             display_name: str = "System-wide" if pid is None else f"Process {pid}"
             if pid is not None:
@@ -2193,178 +2429,190 @@ class ScarecrowApp(App[None]):
                         display_name = proc.display_name
                         break
 
-            # 2. Wait for futures that were ALREADY in flight before we drain.
-            # The drain step below will submit NEW futures; we don't wait on
-            # those (they'd cause a multi-second hang since each drained batch
-            # transcribes in real-time RTF * audio-duration). Pre-drain
-            # futures finish quickly because they were already most of the
-            # way through.
-            self._reap_batch_futures()
-            pre_drain_futures = list(self._batch_futures)
             for fut in pre_drain_futures:
                 try:
                     fut.result(timeout=2)
                 except Exception:
                     log.warning("In-flight batch timed out during sys focus rotation")
 
-            # 3. Drain both buffers (CR-6: drain_buffer, not drain_to_silence).
-            # New futures from these submissions remain tracked in
-            # _batch_futures and will land asynchronously after the rotation.
-            if self._audio_recorder is not None and not self._mic_muted:
-                mic_audio = self._audio_recorder.drain_buffer()
-                if mic_audio is not None and len(mic_audio) > 0:
-                    self._submit_batch_transcription(
-                        mic_audio, self._batch_window_start
-                    )
-            if self._sys_capture is not None and not self._sys_muted:
-                sys_audio = self._sys_capture.drain_buffer()
-                if sys_audio is not None and len(sys_audio) > 0:
-                    self._submit_batch_transcription(
-                        sys_audio, self._sys_batch_window_start, source="sys"
-                    )
+            # Stop recorders BEFORE rebuild: audio_tap.rebuild calls
+            # sd._terminate()/_initialize() inside _find_sounddevice_index,
+            # which would invalidate any open PortAudio stream.
+            if old_mic_recorder is not None:
+                with contextlib.suppress(Exception):
+                    old_mic_recorder.stop()
+            if old_sys_capture is not None:
+                with contextlib.suppress(Exception):
+                    old_sys_capture.stop()
 
-            # 4. Stop recorders BEFORE rebuild: audio_tap.rebuild calls
-            # sd._terminate()/_initialize() inside _find_sounddevice_index, which
-            # would invalidate any open PortAudio stream.
-            if self._audio_recorder is not None:
-                try:
-                    self._audio_recorder.stop()
-                except Exception:
-                    log.exception("Failed to stop mic recorder during sys focus")
-            if self._sys_capture is not None:
-                try:
-                    self._sys_capture.stop()
-                except Exception:
-                    log.exception("Failed to stop sys capture during sys focus")
-
-            # 5. Attempt the rebuild. A raise from rebuild_system_tap (ctypes /
-            #    CoreAudio) is funneled into the failure branch below so the
-            #    recorders are always recovered rather than left stopped (F5).
-            old_tap = self._tap_handle
+            # Attempt the rebuild. A raise from rebuild_system_tap (ctypes /
+            # CoreAudio) is funneled into the failure branch so the recorders
+            # are always recovered rather than left stopped (F5).
             try:
                 new_tap = rebuild_system_tap(old_tap, focus_pid=pid)
             except Exception:
                 log.exception("Sys focus rebuild raised — recovering previous source")
                 new_tap = old_tap
 
-            # 6a. Failure branch: recover on a FRESH segment. Never reopen the
-            #     current segment — start() reopens the soundfile in mode='w'
-            #     and truncates the just-closed audio (F1). Mirror the success
-            #     path's bump-and-restart so no audio is lost; _tap_handle is
-            #     still the old tap here, so this restores the previous source.
-            if new_tap is old_tap:
-                log.warning(
-                    "Sys focus rebuild failed (focus_pid=%s) — restoring previous", pid
-                )
-                self._current_segment += 1
-                self._start_recorders_for_segment(self._current_segment)
+            success = new_tap is not old_tap
+            # Build recorders on the resolved tap: on failure new_tap is
+            # old_tap, so this rebuilds unchanged (exactly the original
+            # failure-branch behavior); on success it's the new tap.
+            mic_recorder, sys_capture = self._build_recorders_for_segment(
+                next_seg, mic_device_id=mic_device_id, tap_handle=new_tap
+            )
+            return success, new_tap, mic_recorder, sys_capture, bundle_id, display_name
+
+        def _done(result) -> None:
+            try:
+                (
+                    success,
+                    new_tap,
+                    mic_recorder,
+                    sys_capture,
+                    bundle_id,
+                    display_name,
+                ) = result
+
+                # Bump segment for both mic and sys, assign the rebuilt
+                # recorders, re-apply mute, reset batch/divider state — same
+                # for both branches (the original failure branch also bumped
+                # the segment and restarted recorders on the previous tap).
+                self._current_segment = next_seg
+                self._audio_recorder = mic_recorder
+                self._sys_capture = sys_capture
+                if self._mic_muted and self._audio_recorder is not None:
+                    self._audio_recorder.pause()
+                if self._sys_muted and self._sys_capture is not None:
+                    self._sys_capture.pause()
                 self._batch_window_start = self._elapsed
                 self._sys_batch_window_start = self._elapsed
                 self._last_divider_elapsed = self._elapsed - self._cfg.DIVIDER_INTERVAL
-                self._set_status(
-                    "Sys focus failed; staying on previous source", error=True
+
+                if not success:
+                    # Failure branch: recover on a FRESH segment. Never reopen
+                    # the current segment — start() reopens the soundfile in
+                    # mode='w' and truncates the just-closed audio (F1).
+                    # _tap_handle is untouched (still the old tap), so this
+                    # restores the previous source. No transcript event, no
+                    # banner.
+                    log.warning(
+                        "Sys focus rebuild failed (focus_pid=%s) — restoring previous",
+                        pid,
+                    )
+                    self._set_status(
+                        "Sys focus failed; staying on previous source", error=True
+                    )
+                    return
+
+                # Success branch
+                self._tap_handle = new_tap
+                self._sys_device_id = new_tap.device_index
+                self._sys_focus_pid = pid  # rebuild succeeded; focus is now pid
+                # Manage the watcher timer based on the new focus state
+                if pid is None:
+                    self._sys_focus_watch_timer.pause()
+                else:
+                    self._sys_focus_miss_count = 0  # reset before the first poll
+                    self._sys_focus_watch_timer.resume()
+
+                # Write transcript event
+                event_type = (
+                    "sys_source_fallback"
+                    if source == "watcher"
+                    else "sys_source_changed"
                 )
-                return
+                self._session.append_event(
+                    {
+                        "type": event_type,
+                        "source": source,
+                        "pid": pid,
+                        "bundle_id": bundle_id,
+                        "display_name": display_name,
+                        "elapsed": self._elapsed,
+                        "timestamp": datetime.now().isoformat(timespec="seconds"),
+                    }
+                )
 
-            # 6b. Success branch
-            self._tap_handle = new_tap
-            self._sys_device_id = new_tap.device_index
-            self._sys_focus_pid = pid  # rebuild succeeded; focus is now pid
-            # Manage the watcher timer based on the new focus state
-            if pid is None:
-                self._sys_focus_watch_timer.pause()
-            else:
-                self._sys_focus_miss_count = 0  # reset before the first poll
-                self._sys_focus_watch_timer.resume()
+                # Segment marker
+                _seg = self._current_segment
+                _dn = display_name
+                self._emit_banner(f"segment {_seg} (Sys: {_dn})")
 
-            # 7. Bump segment for both mic and sys
-            self._current_segment += 1
+                # Status message
+                if source == "watcher":
+                    self._set_status(f"{display_name} exited — sys is now system-wide")
+                else:
+                    self._set_status(f"Sys → {display_name}")
 
-            # 8. Start fresh recorders on the next segment paths
-            self._start_recorders_for_segment(self._current_segment)
+                log.info("Sys focus rotation complete → %s", display_name)
+            except Exception:
+                log.exception("Sys focus completion failed")
+            finally:
+                self._rotation_pending = False
 
-            # 9. Reset batch / divider state
-            self._batch_window_start = self._elapsed
-            self._sys_batch_window_start = self._elapsed
-            self._last_divider_elapsed = self._elapsed - self._cfg.DIVIDER_INTERVAL
-
-            # 10. Write transcript event
-            event_type = (
-                "sys_source_fallback" if source == "watcher" else "sys_source_changed"
-            )
-            self._session.append_event(
-                {
-                    "type": event_type,
-                    "source": source,
-                    "pid": pid,
-                    "bundle_id": bundle_id,
-                    "display_name": display_name,
-                    "elapsed": self._elapsed,
-                    "timestamp": datetime.now().isoformat(timespec="seconds"),
-                }
-            )
-
-            # 11. Segment marker
-            _seg = self._current_segment
-            _dn = display_name
-            self._emit_banner(f"segment {_seg} (Sys: {_dn})")
-
-            # 12. Status message
-            if source == "watcher":
-                self._set_status(f"{display_name} exited — sys is now system-wide")
-            else:
-                self._set_status(f"Sys → {display_name}")
-
-            log.info("Sys focus rotation complete → %s", display_name)
-        finally:
+        def _err(exc) -> None:
+            log.exception("Sys focus teardown failed", exc_info=exc)
+            self._set_status("Sys focus failed", error=True)
             self._rotation_pending = False
 
-    def _start_recorders_for_segment(self, segment_number: int) -> None:
-        """Create + start mic and sys recorders writing to the given segment's paths.
+        self._run_teardown_off_loop(_blocking, _done, on_error=_err, label="sys_focus")
 
-        Used by ``action_sys_focus`` on both the success branch (next segment after a
-        rebuild) and the failure branch (fresh segment after a failed/raising rebuild),
-        and by ``_finalize_rotation``. Re-applies the current mute state. Tolerates
-        individual recorder failures by logging and leaving the field ``None``.
+    def _build_recorders_for_segment(
+        self, segment_number: int, *, mic_device_id: int | None, tap_handle
+    ):
+        """Worker-safe: CONSTRUCT + start() mic and (if tap) sys recorders for the
+        segment; RETURN ``(mic_recorder_or_None, sys_capture_or_None)``. Assigns
+        nothing to ``self`` — mute is re-applied by the on-loop completion after
+        assignment.
+
+        Tolerates individual recorder failures by logging and returning ``None``
+        for that slot. Callable from a worker thread: reads only its arguments
+        plus ``self._session``/``self._cfg`` (safe — a rotation in flight holds
+        ``_rotation_pending``, which blocks any concurrent mutation of those, and
+        ``_session``/``_cfg`` are not reassigned mid-session). Used by
+        ``_finalize_rotation``, ``_sync_audio_devices_if_stale``, and
+        ``action_sys_focus`` — all three now call this directly from a worker
+        thread; there is no remaining on-loop wrapper (the last one,
+        ``_start_recorders_for_segment``, was deleted once ``action_sys_focus``
+        — its last caller — moved off-loop in stage 3).
         """
         from scarecrow.sys_audio import SystemAudioCapture
 
         if self._session is None:
-            return
+            return None, None
 
+        mic_recorder: AudioRecorder | None
         mic_path = self._session.audio_path_for_segment(segment_number)
         try:
-            self._audio_recorder = AudioRecorder(
+            mic_recorder = AudioRecorder(
                 output_path=mic_path,
                 sample_rate=self._cfg.RECORDING_SAMPLE_RATE,
-                device=self._mic_device_id,
+                device=mic_device_id,
                 cfg=self._cfg,
             )
-            self._audio_recorder.start()
+            mic_recorder.start()
         except Exception:
             log.exception("Failed to start mic recorder for segment %d", segment_number)
-            self._audio_recorder = None
+            mic_recorder = None
 
-        if self._tap_handle is not None:
+        sys_capture = None
+        if tap_handle is not None:
             sys_path = self._session.audio_sys_path_for_segment(segment_number)
             try:
-                self._sys_capture = SystemAudioCapture(
+                sys_capture = SystemAudioCapture(
                     output_path=sys_path,
-                    device=self._tap_handle.device_index,
+                    device=tap_handle.device_index,
                 )
-                self._sys_capture._gain = self._cfg.SYS_GAIN
-                self._sys_capture.start()
+                sys_capture._gain = self._cfg.SYS_GAIN
+                sys_capture.start()
             except Exception:
                 log.exception(
                     "Failed to start sys capture for segment %d", segment_number
                 )
-                self._sys_capture = None
+                sys_capture = None
 
-        # Re-apply current mute state
-        if self._mic_muted and self._audio_recorder is not None:
-            self._audio_recorder.pause()
-        if self._sys_muted and self._sys_capture is not None:
-            self._sys_capture.pause()
+        return mic_recorder, sys_capture
 
     def _poll_sys_focus(self) -> None:
         """Poll for the focused PID exiting; fall back to system-wide after 2 misses.
@@ -2445,27 +2693,72 @@ class ScarecrowApp(App[None]):
         self._set_status("")
 
     def _execute_discard_quit(self) -> None:
+        """Discard-quit: hardware teardown off-loop, then rename + exit on the loop.
+
+        ``_collect_shutdown_metrics()`` stays on the loop before dispatch (it's
+        cheap). ``cleanup_after_exit`` (the blocking hardware teardown — recorder
+        stop, executor/transcriber shutdown, session finalize) runs in the
+        worker. The rotation guard is reused here (not gated on it already being
+        clear — quitting must proceed regardless) so the tick timer and any
+        mute/pause/flush actions skip touching the recorders while the worker
+        owns them. Completion does the ``.discarded/`` rename and ``self.exit()``
+        — exit MUST run on the loop, after teardown.
+
+        NOTE: the worker calls ``cleanup_after_exit`` with ``include_ui=False``,
+        which suppresses every sub-step's off-loop ``_show_error``/``query_one``
+        DOM query (errors are still ``log.exception``'d) — on a discard we're
+        throwing the session away and exiting immediately, so surfacing a
+        teardown sub-step error via a TUI modal that's about to be destroyed is
+        both unsafe (off-loop DOM access) and pointless. The one residual
+        off-loop UI touch is ``_cleanup_reset_state``'s
+        ``self.state = AppState.IDLE``, which is self-guarded (falls back to
+        setting ``self._reactive_state`` directly on failure) and moot anyway
+        since ``self.exit()`` follows immediately on the loop. Phase 4 Task 4.1
+        owns proper on-loop success/failure reporting for this path.
+        """
         session_dir = self._session.session_dir if self._session else None
         self._shutdown_summary = self._collect_shutdown_metrics()
 
-        # Phase 1 with discard flag — skips flush/metrics/end-header,
-        # still does hardware teardown + session finalize (closes handles).
-        self.cleanup_after_exit(include_ui=True, discard=True)
+        # Reuse the rotation guard so the tick timer (_check_device_loss /
+        # _check_segment_boundary) and mute/pause/flush actions don't touch the
+        # recorders while the teardown worker below owns them.
+        self._rotation_pending = True
 
-        # Soft-delete: move session to .discarded/ subfolder.
-        if session_dir is not None and session_dir.exists():
-            discarded_dir = session_dir.parent / ".discarded"
-            discarded_dir.mkdir(exist_ok=True)
-            dest = discarded_dir / session_dir.name
-            try:
-                session_dir.rename(dest)
-                log.info("Discarded session → %s", dest)
-            except Exception:
-                log.exception("Failed to move session to .discarded/")
+        def _blocking():
+            # Worker thread — the hardware teardown. Phase 1 with discard flag
+            # skips flush/metrics/end-header, still does hardware teardown +
+            # session finalize (closes handles). include_ui=False: a discard is
+            # about to exit immediately, so sub-step errors are logged only —
+            # no off-loop InfoBar/query_one DOM access.
+            self.cleanup_after_exit(include_ui=False, discard=True)
 
-        self._discard_mode = True
-        self._completed_session = None  # prevent Phase 2
-        self.exit()
+        def _done(_result) -> None:
+            # Soft-delete: move session to .discarded/ subfolder.
+            if session_dir is not None and session_dir.exists():
+                discarded_dir = session_dir.parent / ".discarded"
+                discarded_dir.mkdir(exist_ok=True)
+                dest = discarded_dir / session_dir.name
+                try:
+                    session_dir.rename(dest)
+                    log.info("Discarded session → %s", dest)
+                except Exception:
+                    log.exception("Failed to move session to .discarded/")
+
+            self._discard_mode = True
+            self._completed_session = None  # prevent Phase 2
+            self._rotation_pending = False
+            self.exit()
+
+        def _err(exc) -> None:
+            log.exception("Discard-quit teardown failed", exc_info=exc)
+            self._rotation_pending = False
+            # Still exit — the user explicitly asked to quit; Phase 4 Task 4.1
+            # will refine failure reporting for this path.
+            self.exit()
+
+        self._run_teardown_off_loop(
+            _blocking, _done, on_error=_err, label="discard_quit"
+        )
 
     def _collect_shutdown_metrics(self) -> str:
         h = self._elapsed // 3600

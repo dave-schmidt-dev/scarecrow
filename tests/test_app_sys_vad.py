@@ -411,8 +411,11 @@ async def test_finalize_rotation_resets_pending_on_exception(
         app._elapsed = app._cfg.SEGMENT_DURATION_SECONDS + 1
         app._check_segment_boundary()
         assert app._rotation_pending is True
-        # Wait for poll + finalize timers to fire
+        # Wait for poll + finalize timers to fire (real time — these are
+        # Textual set_timer calls), then for the off-loop worker _finalize_rotation
+        # dispatches (and its on-loop completion callback) to finish.
         await pilot.pause(delay=2.0)
+        await pilot.app.workers.wait_for_complete()
         # Must be reset even though write_segment_boundary raised
         assert app._rotation_pending is False
 

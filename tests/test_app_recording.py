@@ -806,6 +806,10 @@ async def test_finalize_rotation_passes_mic_device_to_new_recorder(
 
         app._rotation_pending = True
         app._finalize_rotation()
+        # The recorder stop/build now runs in a worker thread; wait for the
+        # dispatched worker (and its on-loop completion callback, which the
+        # worker blocks on via call_from_thread) to finish before asserting.
+        await pilot.app.workers.wait_for_complete()
         await pilot.pause()
 
         mock_recorder_cls.assert_called()
