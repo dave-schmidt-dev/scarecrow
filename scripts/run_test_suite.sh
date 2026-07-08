@@ -45,6 +45,7 @@ TEST_FILES=(
   tests/test_app_shutdown.py
   tests/test_app_recording.py
   tests/test_app_vad_events.py
+  tests/test_app_echo_ordering.py
   tests/test_app_sys_audio.py
   tests/test_app_mute_controls.py
   tests/test_app_sys_vad.py

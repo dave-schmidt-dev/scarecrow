@@ -770,19 +770,21 @@ class ScarecrowApp(App[None]):
         self._reap_batch_futures()
 
         # 2. Hard-drain all buffered audio and submit for transcription
-        #    (drain_buffer, not drain_to_silence — we want everything)
-        if self._audio_recorder and not self._mic_muted:
-            audio = self._audio_recorder.drain_buffer()
-            if audio is not None and len(audio) > 0:
-                batch_elapsed = self._batch_window_start
-                self._batch_window_start = self._elapsed
-                self._submit_batch_transcription(audio, batch_elapsed)
+        #    (drain_buffer, not drain_to_silence — we want everything).
+        #    Sys submits before mic so its text is in the echo filter before
+        #    mic is checked (mirrors _on_vad_poll's sys-before-mic ordering).
         if self._sys_capture and not self._sys_muted:
             sys_audio = self._sys_capture.drain_buffer()
             if sys_audio is not None and len(sys_audio) > 0:
                 sys_elapsed = self._sys_batch_window_start
                 self._sys_batch_window_start = self._elapsed
                 self._submit_batch_transcription(sys_audio, sys_elapsed, source="sys")
+        if self._audio_recorder and not self._mic_muted:
+            audio = self._audio_recorder.drain_buffer()
+            if audio is not None and len(audio) > 0:
+                batch_elapsed = self._batch_window_start
+                self._batch_window_start = self._elapsed
+                self._submit_batch_transcription(audio, batch_elapsed)
 
         # 3. Poll for flush completion (non-blocking)
         self._rotation_poll_count = 0
@@ -1267,6 +1269,16 @@ class ScarecrowApp(App[None]):
             # Single worker ensures all MLX/Metal inference runs on the same OS
             # thread. The Metal backend has thread-local state; calling generate()
             # from multiple threads — even serially with a lock — causes a SIGSEGV.
+            #
+            # This single-worker FIFO is also why the echo-filter drain-boundary
+            # ordering in _rotate_segment, action_sys_focus, and action_pause can
+            # be achieved with a plain reorder of the .submit() calls (sys before
+            # mic): with one worker, submission order == completion order, and
+            # transcribe_batch's result callback (record_sys/is_echo) fires
+            # synchronously inline on that worker thread before the next queued
+            # submission starts. If max_workers is ever raised above 1, that
+            # guarantee breaks and those call sites need an explicit wait/chain
+            # instead of a bare reorder.
             self._batch_executor = ThreadPoolExecutor(
                 max_workers=1,
                 thread_name_prefix="batch-transcribe",
@@ -1769,45 +1781,44 @@ class ScarecrowApp(App[None]):
             self._set_status("Pause skipped — rotation in progress")
             return
         if self.state is AppState.RECORDING:
+            # Sys drains first so its text is in the echo filter before mic
+            # drains — mirrors _on_vad_poll's sys-before-mic ordering so mic
+            # bleed at the pause boundary is still caught by is_echo().
+            self._sys_vad_transcribe()
             self._vad_transcribe()
             self.state = AppState.PAUSED
             if self._audio_recorder is not None:
-                # Force-flush any remaining pre-pause audio that VAD couldn't drain
-                # (e.g. speech without a silence boundary). This prevents stale audio
-                # from contaminating post-resume transcription.
-                self._reap_batch_futures()
-                if not self._batch_futures:
-                    audio = self._audio_recorder.drain_buffer()
-                    if audio is not None and len(audio) > 0:
-                        batch_elapsed = self._batch_window_start
-                        self._batch_window_start = self._elapsed
-                        self._submit_batch_transcription(audio, batch_elapsed)
-                else:
-                    # Batch busy — discard rather than contaminate post-resume
-                    self._audio_recorder.drain_buffer()
+                # Force-flush any remaining pre-pause audio that VAD couldn't
+                # drain (e.g. speech without a silence boundary). This
+                # prevents stale audio from contaminating post-resume
+                # transcription. Sys is flushed+submitted before mic (echo
+                # ordering). Each source is gated by its own per-source busy
+                # check inside _submit_batch_transcription (via
+                # _reap_source_future) rather than the shared _batch_futures
+                # set — a busy mic slot can no longer cause the sys buffer to
+                # be silently discarded, and vice versa.
+                if self._sys_capture is not None:
+                    sys_audio = self._sys_capture.drain_buffer()
+                    if sys_audio is not None and len(sys_audio) > 0:
+                        sys_elapsed = self._sys_batch_window_start
+                        self._sys_batch_window_start = self._elapsed
+                        self._submit_batch_transcription(
+                            sys_audio, sys_elapsed, source="sys"
+                        )
+                    try:
+                        self._sys_capture.pause()
+                    except Exception:
+                        log.warning("Failed to pause system audio", exc_info=True)
+                audio = self._audio_recorder.drain_buffer()
+                if audio is not None and len(audio) > 0:
+                    batch_elapsed = self._batch_window_start
+                    self._batch_window_start = self._elapsed
+                    self._submit_batch_transcription(audio, batch_elapsed)
                 try:
                     self._audio_recorder.pause()
                 except Exception as exc:
                     log.exception("Failed to pause audio recorder")
                     self._set_status(f"Could not pause recorder: {exc}", error=True)
-                if self._sys_capture is not None:
-                    # Flush sys audio buffer before pausing
-                    self._reap_batch_futures()
-                    if not self._batch_futures:
-                        sys_audio = self._sys_capture.drain_buffer()
-                        if sys_audio is not None and len(sys_audio) > 0:
-                            sys_elapsed = self._sys_batch_window_start
-                            self._sys_batch_window_start = self._elapsed
-                            self._submit_batch_transcription(
-                                sys_audio, sys_elapsed, source="sys"
-                            )
-                    else:
-                        # Batch busy — discard to prevent stale replay
-                        self._sys_capture.drain_buffer()
-                    try:
-                        self._sys_capture.pause()
-                    except Exception:
-                        log.warning("Failed to pause system audio", exc_info=True)
             self._set_status("Paused")
             self._write_pause_marker()
             return
@@ -2398,16 +2409,18 @@ class ScarecrowApp(App[None]):
         # drain_to_silence — touches _batch_futures/executor/state, so it
         # stays on the loop). New futures from these submissions remain
         # tracked in _batch_futures and land asynchronously after the rotation.
-        if self._audio_recorder is not None and not self._mic_muted:
-            mic_audio = self._audio_recorder.drain_buffer()
-            if mic_audio is not None and len(mic_audio) > 0:
-                self._submit_batch_transcription(mic_audio, self._batch_window_start)
+        # Sys submits before mic so its text is in the echo filter before mic
+        # is checked (mirrors _on_vad_poll's sys-before-mic ordering).
         if self._sys_capture is not None and not self._sys_muted:
             sys_audio = self._sys_capture.drain_buffer()
             if sys_audio is not None and len(sys_audio) > 0:
                 self._submit_batch_transcription(
                     sys_audio, self._sys_batch_window_start, source="sys"
                 )
+        if self._audio_recorder is not None and not self._mic_muted:
+            mic_audio = self._audio_recorder.drain_buffer()
+            if mic_audio is not None and len(mic_audio) > 0:
+                self._submit_batch_transcription(mic_audio, self._batch_window_start)
 
         old_mic_recorder = self._audio_recorder
         old_sys_capture = self._sys_capture
