@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import stat
 import time
 from pathlib import Path
 
@@ -701,3 +702,31 @@ def test_resolve_audio_path_unknown_channel_raises(tmp_path: Path) -> None:
     """An unrecognized channel raises ValueError."""
     with pytest.raises(ValueError):
         resolve_audio_path(tmp_path, "bogus", 1)
+
+
+def test_session_directory_is_chmod_0o700(tmp_path: Path) -> None:
+    """A freshly created session directory must be restricted to 0o700.
+
+    mkdir's default mode is subject to umask, which can leave the directory
+    (holding raw audio + transcripts) group/world-readable. Session must
+    chmod it explicitly after creation.
+    """
+    session = Session(base_dir=tmp_path)
+    mode = stat.S_IMODE(session.session_dir.stat().st_mode)
+    assert mode == 0o700
+    session.finalize()
+
+
+def test_recordings_root_is_chmod_0o700_on_session_creation(tmp_path: Path) -> None:
+    """The recordings root (base_dir) is also restricted to 0o700.
+
+    mkdir(parents=True) can implicitly create base_dir alongside the session
+    directory; both must end up explicitly chmod'd, not left at whatever
+    umask-derived mode mkdir happened to produce.
+    """
+    base_dir = tmp_path / "recordings-root"
+    assert not base_dir.exists()
+    session = Session(base_dir=base_dir)
+    mode = stat.S_IMODE(base_dir.stat().st_mode)
+    assert mode == 0o700
+    session.finalize()

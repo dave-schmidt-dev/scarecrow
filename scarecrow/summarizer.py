@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import fnmatch
+import hashlib
 import json
 import logging
 import os
@@ -811,6 +812,19 @@ def _strip_reasoning(text: str) -> str:
     return ""
 
 
+def _redacted_digest(text: str) -> str:
+    """Non-reversible stand-in for *text* safe to write to debug.log.
+
+    Raw model output may contain transcript/summary content (potentially
+    sensitive). Logging it verbatim — even truncated — leaks that content
+    into a file that persists on disk. Callers should log this instead of
+    the text itself; the length + short hash are enough to correlate log
+    lines across a run without reconstructing the content.
+    """
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
+    return f"len={len(text)} sha256={digest}"
+
+
 # ---------------------------------------------------------------------------
 # GGUF backend (llama-cpp-python)
 # ---------------------------------------------------------------------------
@@ -858,7 +872,7 @@ def _generate(
             top_p=0.95,
         )
         raw_text = response["choices"][0]["message"]["content"]
-        log.debug("Raw model output (first 500 chars): %s", raw_text[:500])
+        log.debug("Raw model output: %s", _redacted_digest(raw_text))
         text = _strip_reasoning(raw_text)
         usage = response.get("usage", {})
         total_tokens = usage.get("total_tokens", 0)
@@ -885,7 +899,7 @@ def _generate(
             top_p=0.95,
         )
         raw_text2 = response2["choices"][0]["message"]["content"]
-        log.debug("Retry raw output (first 500 chars): %s", raw_text2[:500])
+        log.debug("Retry raw output: %s", _redacted_digest(raw_text2))
         text = _strip_reasoning(prefix + raw_text2)
         usage2 = response2.get("usage", {})
         total_tokens = usage2.get("total_tokens", total_tokens)
@@ -1026,7 +1040,7 @@ class _MlxBackend:
         if not total_tokens:
             total_tokens = _estimate_tokens(system_prompt + user_content + raw_text)
 
-        log.debug("MLX raw output (first 500 chars): %s", raw_text[:500])
+        log.debug("MLX raw output: %s", _redacted_digest(raw_text))
         text = _strip_reasoning(raw_text)
         if text:
             return text, total_tokens

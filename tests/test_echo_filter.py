@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from unittest.mock import patch
 
 from scarecrow.echo_filter import EchoFilter
@@ -266,3 +267,23 @@ def test_bidirectional_first_source_wins() -> None:
     ef2 = EchoFilter()
     ef2.record_sys(text)
     assert ef2.is_echo(text) is True
+
+
+def test_suppression_log_does_not_leak_transcript_text(caplog) -> None:
+    """Echo-suppression debug logs must not contain the matched text itself.
+
+    Only run=N / Jaccard% and word counts should reach debug.log — never a
+    preview of the (potentially sensitive) transcript content.
+    """
+    ef = EchoFilter()
+    secret_phrase = "the confidential merger price is ninety four dollars per share"
+    ef.record_sys(secret_phrase)
+
+    with caplog.at_level(logging.DEBUG, logger="scarecrow.echo_filter"):
+        assert ef.is_echo(secret_phrase) is True
+
+    log_text = "\n".join(r.getMessage() for r in caplog.records)
+    assert secret_phrase not in log_text
+    assert "Echo suppressed" in log_text
+    assert "run=" in log_text
+    assert "words=" in log_text

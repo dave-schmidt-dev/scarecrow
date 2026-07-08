@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -537,6 +538,35 @@ def test_generate_cleans_up_on_error(tmp_path: Path) -> None:
         _generate(gguf, "system", "user", 8192)
 
     # Model should still be cleaned up (del llm runs in finally)
+
+
+def test_generate_debug_log_scrubs_raw_text(tmp_path: Path, caplog) -> None:
+    """_generate must never write raw model output text to the log.
+
+    Only a length + short hash may reach debug.log — the previous behavior
+    logged the first 500 chars of model output verbatim, which leaked
+    transcript/summary content into a file that persists on disk.
+    """
+    gguf = tmp_path / "model.gguf"
+    gguf.touch()
+    secret_phrase = "the confidential acquisition target is codenamed falcon"
+
+    mock_llm = MagicMock()
+    mock_llm.create_chat_completion.return_value = {
+        "choices": [{"message": {"content": f"## Summary\n{secret_phrase}"}}],
+        "usage": {"total_tokens": 42},
+    }
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="scarecrow.summarizer"),
+        patch("llama_cpp.Llama", return_value=mock_llm),
+    ):
+        _generate(gguf, "system", "user", 8192)
+
+    log_text = "\n".join(r.getMessage() for r in caplog.records)
+    assert secret_phrase not in log_text
+    assert "len=" in log_text
+    assert "sha256=" in log_text
 
 
 # ---------------------------------------------------------------------------
@@ -1116,6 +1146,45 @@ def test_mlx_backend_generate() -> None:
     assert tokens == 280
     mock_apply.assert_called_once()
     mock_generate.assert_called_once()
+
+
+def test_mlx_backend_generate_debug_log_scrubs_raw_text(caplog) -> None:
+    """_MlxBackend.generate() must never write raw model output to the log."""
+    be = _MlxBackend("my-model/gemma-4")
+    be._model = MagicMock()
+    be._processor = MagicMock()
+
+    secret_phrase = "the confidential acquisition target is codenamed falcon"
+    mock_result = MagicMock()
+    mock_result.text = f"## Summary\n{secret_phrase}"
+    mock_result.total_tokens = 280
+    mock_result.prompt_tokens = 200
+    mock_result.generation_tokens = 80
+
+    mock_apply = MagicMock(return_value="<formatted prompt>")
+    mock_generate = MagicMock(return_value=mock_result)
+
+    mock_mlx_vlm = MagicMock()
+    mock_mlx_vlm.generate = mock_generate
+    mock_prompt_utils = MagicMock()
+    mock_prompt_utils.apply_chat_template = mock_apply
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="scarecrow.summarizer"),
+        patch.dict(
+            "sys.modules",
+            {
+                "mlx_vlm": mock_mlx_vlm,
+                "mlx_vlm.prompt_utils": mock_prompt_utils,
+            },
+        ),
+    ):
+        be.generate("system prompt", "user content")
+
+    log_text = "\n".join(r.getMessage() for r in caplog.records)
+    assert secret_phrase not in log_text
+    assert "len=" in log_text
+    assert "sha256=" in log_text
 
 
 def test_summarize_session_mlx_backend(tmp_path: Path) -> None:

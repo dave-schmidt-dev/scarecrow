@@ -366,6 +366,11 @@ class SpeakerLibrary:
             json.dump(data, fh, indent=2)
             fh.flush()
             os.fsync(fh.fileno())
+        # Restrict before the rename lands — voice-fingerprint data should
+        # never be group/world-readable, and this is the one write site
+        # every caller (admit/evict/prune/rebuild/calibrate) funnels through
+        # via commit(), so it applies regardless of caller.
+        os.chmod(tmp_path, 0o600)
         tmp_path.replace(self._path)
         log.debug(
             "SpeakerLibrary: saved %d speaker(s) to %s", len(self._speakers), self._path

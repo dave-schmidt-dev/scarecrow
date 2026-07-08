@@ -10,9 +10,6 @@ build/
 # Virtual environment
 .venv/
 
-# uv
-uv.lock
-
 # Recordings (local data, not committed)
 recordings/
 reports/

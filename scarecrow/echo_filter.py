@@ -75,7 +75,6 @@ class EchoFilter:
         text_word_set: set[str],
         entries: list[tuple[float, set[str], list[str]]],
         label: str,
-        text_preview: str,
     ) -> bool:
         """Check if text duplicates any entry in the given list."""
         now = time.monotonic()
@@ -106,10 +105,11 @@ class EchoFilter:
                     prev = curr
                 if max_run >= self._min_run:
                     log.debug(
-                        "Echo suppressed %s (run=%d): %s",
+                        "Echo suppressed %s (run=%d, words=%d, other_words=%d)",
                         label,
                         max_run,
-                        text_preview,
+                        len(text_words),
+                        len(other_word_list),
                     )
                     return True
 
@@ -119,10 +119,11 @@ class EchoFilter:
             similarity = len(intersection) / len(union) if union else 0.0
             if similarity >= self._threshold:
                 log.debug(
-                    "Echo suppressed %s (%.0f%% Jaccard): %s",
+                    "Echo suppressed %s (%.0f%% Jaccard, words=%d, other_words=%d)",
                     label,
                     similarity * 100,
-                    text_preview,
+                    len(text_word_set),
+                    len(other_word_set),
                 )
                 return True
         return False
@@ -133,9 +134,7 @@ class EchoFilter:
         if len(words) < 3:
             return False
         with self._lock:
-            return self._is_duplicate(
-                words, set(words), self._recent_sys, "mic→sys", mic_text[:80]
-            )
+            return self._is_duplicate(words, set(words), self._recent_sys, "mic→sys")
 
     def is_sys_echo(self, sys_text: str) -> bool:
         """Return True if sys_text duplicates recent mic audio."""
@@ -143,6 +142,4 @@ class EchoFilter:
         if len(words) < 3:
             return False
         with self._lock:
-            return self._is_duplicate(
-                words, set(words), self._recent_mic, "sys→mic", sys_text[:80]
-            )
+            return self._is_duplicate(words, set(words), self._recent_mic, "sys→mic")

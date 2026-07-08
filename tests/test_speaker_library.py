@@ -7,6 +7,7 @@ No pyannote or torch imports.
 from __future__ import annotations
 
 import json
+import stat
 from pathlib import Path
 
 import numpy as np
@@ -141,6 +142,21 @@ def test_save_replaces_tmp(tmp_path: Path) -> None:
     tmp_path_file = lib_path.with_suffix(".tmp")
     assert not tmp_path_file.exists(), ".tmp should be gone after save()"
     assert lib_path.exists()
+
+
+def test_save_sets_library_file_permissions_0o600(tmp_path: Path) -> None:
+    """save() must leave the library file readable/writable by owner only.
+
+    Voice-fingerprint data is sensitive; the .tmp file is chmod'd 0o600
+    before the atomic rename so the final file never has a wider mode.
+    """
+    lib_path = tmp_path / "known_speakers.json"
+    lib = SpeakerLibrary.load(lib_path)
+    _admit_ok(lib, "Erin", 4)
+    lib.save()
+
+    mode = stat.S_IMODE(lib_path.stat().st_mode)
+    assert mode == 0o600
 
 
 # ---------------------------------------------------------------------------

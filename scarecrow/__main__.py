@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import logging.handlers
+import os
 import sys
 import time
 from datetime import datetime
@@ -321,6 +323,7 @@ recording options:
   --no-sys-audio               Disable system audio capture
   --mic-only                   Start with system audio muted
   --sys-only                   Start with microphone muted
+  --debug                      Raise debug.log level to DEBUG (default: WARNING)
 
 reprocess options:
   --latest                     Use most recent session in ~/recordings
@@ -346,13 +349,34 @@ def main() -> None:
         _SUBCOMMANDS[sys.argv[1]](sys.argv[2:])
         return
 
+    # --debug raises the file-log level to DEBUG; default is WARNING so
+    # routine runs don't accumulate verbose per-utterance chatter.
+    debug_mode = "--debug" in sys.argv
+    if debug_mode:
+        sys.argv.remove("--debug")
+
     log_path = Path.home() / ".cache" / "scarecrow" / "debug.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    logging.basicConfig(
-        filename=str(log_path),
-        level=logging.DEBUG,
-        format="%(asctime)s %(name)s %(levelname)s %(message)s",
+    file_handler = logging.handlers.RotatingFileHandler(
+        str(log_path), maxBytes=1_048_576, backupCount=2
     )
+    file_handler.setFormatter(
+        logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s")
+    )
+    logging.basicConfig(
+        level=logging.DEBUG if debug_mode else logging.WARNING,
+        handlers=[file_handler],
+        # force=True: reconfigure the root logger every call rather than
+        # no-op when handlers are already present. main() should be the
+        # single source of truth for the root logger's level/handlers on
+        # every invocation (also makes --debug deterministic under a test
+        # suite that calls main() more than once per process).
+        force=True,
+    )
+    # chmod after the handler opens the file — restricts a log that can
+    # capture stack traces / paths, even with content scrubbed elsewhere.
+    with contextlib.suppress(OSError):
+        os.chmod(log_path, 0o600)
 
     # System audio capture is on by default; --no-sys-audio disables it
     if "--no-sys-audio" in sys.argv:
@@ -387,6 +411,7 @@ def main() -> None:
 
     from scarecrow import config
     from scarecrow.app import ScarecrowApp
+    from scarecrow.speaker_library import SpeakerLibrary
     from scarecrow.transcriber import Transcriber
 
     print(flush=True)
@@ -398,6 +423,18 @@ def main() -> None:
     print("  Chunking:     VAD (drains at speech pauses)", flush=True)
 
     recordings_dir = config.DEFAULT_RECORDINGS_DIR.resolve()
+    # Idempotent startup hygiene: restrict the recordings root + the speaker
+    # library file if they already exist from a prior run (e.g. one created
+    # before this permissions hardening landed). Touches ONLY these two
+    # paths — no walk over historical per-session directories.
+    if recordings_dir.is_dir():
+        with contextlib.suppress(OSError):
+            os.chmod(recordings_dir, 0o700)
+    library_path = SpeakerLibrary.default_path(recordings_dir)
+    if library_path.exists():
+        with contextlib.suppress(OSError):
+            os.chmod(library_path, 0o600)
+
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     print(f"  Recordings:   {recordings_dir}/", flush=True)
     print(f"  This session: {recordings_dir}/{timestamp}/", flush=True)

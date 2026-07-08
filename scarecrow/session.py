@@ -74,6 +74,26 @@ class Session:
             except FileExistsError:
                 counter += 1
                 session_dir = base_dir / f"{base}-{counter}"
+        # mkdir(parents=True) may have just created base_dir (the recordings
+        # root) too. chmod both EXPLICITLY — mkdir's default mode is subject
+        # to umask, which can leave these group/world-readable even though
+        # they hold raw audio and transcripts. Idempotent and cheap to repeat
+        # on every session.
+        with contextlib.suppress(OSError):
+            os.chmod(base_dir, 0o700)
+        try:
+            os.chmod(session_dir, 0o700)
+        except OSError:
+            # Filesystems without Unix permission bits (exFAT USB, some
+            # network mounts) can't chmod. Degrade to default perms with a
+            # visible warning rather than blocking recording entirely — a
+            # crash here would mean no session at all.
+            log.warning(
+                "Could not restrict permissions on session dir %s "
+                "(recording continues with default perms)",
+                session_dir,
+                exc_info=True,
+            )
         self._session_dir = session_dir
 
         self._transcript_file = None
