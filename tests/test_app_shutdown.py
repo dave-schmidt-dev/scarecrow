@@ -1174,3 +1174,99 @@ async def test_teardown_dispatched_off_event_loop(monkeypatch) -> None:
             f"{label}: on_complete/on_error ran on thread {complete_ident}, "
             f"expected the event-loop thread {loop_ident}"
         )
+
+
+# ---------------------------------------------------------------------------
+# Task 4.1 — discard-quit must not report false success when the
+# .discarded/ relocation fails
+# ---------------------------------------------------------------------------
+
+
+async def test_execute_discard_quit_reports_failure_when_relocation_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A discard whose ``.discarded/`` rename raises must NOT be reported as
+    discarded: ``_discard_mode`` stays False, the session directory is left
+    exactly where it was (never partially moved), and a real user-facing
+    error is surfaced (log + status), naming the preserved path.
+    """
+    from scarecrow.session import Session
+
+    real_session = Session(base_dir=tmp_path)
+    original_dir = real_session.session_dir
+    assert original_dir.exists()
+
+    original_rename = Path.rename
+
+    def failing_rename(self: Path, target):
+        if self == original_dir:
+            raise OSError("Simulated relocation failure (disk full)")
+        return original_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", failing_rename)
+
+    app = ScarecrowApp(transcriber=_mock_transcriber())
+    # Skip the real hardware preflight/auto-start entirely — this test only
+    # cares about discard-quit's own rename bookkeeping, not recording.
+    app._preflight_check = lambda: False  # type: ignore[method-assign]
+
+    async with app.run_test() as pilot:
+        app._session = real_session
+        app._reactive_state = AppState.RECORDING
+
+        app._execute_discard_quit()
+        with contextlib.suppress(WorkerCancelled):
+            await pilot.app.workers.wait_for_complete()
+        await pilot.pause()
+
+    # Must NOT claim success.
+    assert app._discard_mode is False, (
+        "Discard must not be reported as successful when the relocation raised"
+    )
+    # The session must remain intact and visible at its original path.
+    assert original_dir.exists(), "Session directory must remain intact on failure"
+    discarded_dir = original_dir.parent / ".discarded"
+    assert not (discarded_dir / original_dir.name).exists(), (
+        "Session must not appear under .discarded/ when the move failed"
+    )
+    # _completed_session must be left set so the non-discard shutdown
+    # fallback in __main__.py can still process/report the intact session,
+    # instead of it silently vanishing (Phase 2 gets skipped only on real
+    # discard success).
+    assert app._completed_session is real_session
+    # A real, user-facing error must be surfaced, naming the preserved path.
+    assert app._status_is_error is True
+    assert "Discard failed" in app._status_message
+    assert str(original_dir) in app._status_message
+
+
+async def test_execute_discard_quit_sets_discard_mode_on_success(
+    tmp_path: Path,
+) -> None:
+    """Confirm the happy path still reports 'discarded' and actually
+    relocates the session on disk (not a mocked Session)."""
+    from scarecrow.session import Session
+
+    real_session = Session(base_dir=tmp_path)
+    original_dir = real_session.session_dir
+    assert original_dir.exists()
+
+    app = ScarecrowApp(transcriber=_mock_transcriber())
+    app._preflight_check = lambda: False  # type: ignore[method-assign]
+
+    async with app.run_test() as pilot:
+        app._session = real_session
+        app._reactive_state = AppState.RECORDING
+
+        app._execute_discard_quit()
+        with contextlib.suppress(WorkerCancelled):
+            await pilot.app.workers.wait_for_complete()
+        await pilot.pause()
+
+    assert app._discard_mode is True
+    assert app._completed_session is None  # Phase 2 must be skipped
+    assert not original_dir.exists(), "Session directory must be relocated"
+    discarded_dir = original_dir.parent / ".discarded"
+    assert (discarded_dir / original_dir.name).exists(), (
+        "Session must be relocated under .discarded/ on success"
+    )

@@ -2713,8 +2713,15 @@ class ScarecrowApp(App[None]):
         off-loop UI touch is ``_cleanup_reset_state``'s
         ``self.state = AppState.IDLE``, which is self-guarded (falls back to
         setting ``self._reactive_state`` directly on failure) and moot anyway
-        since ``self.exit()`` follows immediately on the loop. Phase 4 Task 4.1
-        owns proper on-loop success/failure reporting for this path.
+        since ``self.exit()`` follows immediately on the loop.
+
+        On-loop success/failure reporting for the ``.discarded/`` rename
+        itself (Phase 4 Task 4.1): ``_discard_mode`` — and therefore the
+        "Session discarded." printout in ``__main__.py`` — is set ONLY when
+        the rename actually lands. If it raises, the failure is logged and
+        surfaced via ``_set_status(..., error=True)``, and the still-intact
+        session is left for the normal (non-discard) shutdown printout to
+        report instead of being silently claimed as discarded.
         """
         session_dir = self._session.session_dir if self._session else None
         self._shutdown_summary = self._collect_shutdown_metrics()
@@ -2733,27 +2740,54 @@ class ScarecrowApp(App[None]):
             self.cleanup_after_exit(include_ui=False, discard=True)
 
         def _done(_result) -> None:
-            # Soft-delete: move session to .discarded/ subfolder.
+            # Soft-delete: move session to .discarded/ subfolder. Only report
+            # "discarded" when the relocation actually lands on disk — a
+            # session that failed to move must never be reported discarded
+            # while it's still sitting at its original path (false success).
+            discarded_ok = True
             if session_dir is not None and session_dir.exists():
                 discarded_dir = session_dir.parent / ".discarded"
-                discarded_dir.mkdir(exist_ok=True)
                 dest = discarded_dir / session_dir.name
                 try:
+                    discarded_dir.mkdir(exist_ok=True)
                     session_dir.rename(dest)
                     log.info("Discarded session → %s", dest)
                 except Exception:
-                    log.exception("Failed to move session to .discarded/")
+                    discarded_ok = False
+                    log.exception(
+                        "Failed to move session to .discarded/ — session "
+                        "preserved at %s",
+                        session_dir,
+                    )
+                    self._set_status(
+                        f"Discard failed — session preserved at {session_dir}",
+                        error=True,
+                    )
 
-            self._discard_mode = True
-            self._completed_session = None  # prevent Phase 2
             self._rotation_pending = False
+            if discarded_ok:
+                self._discard_mode = True
+                self._completed_session = None  # prevent Phase 2
+            # else: leave _discard_mode False and _completed_session as
+            # cleanup_after_exit(discard=True) set it above (the real,
+            # un-renamed Session). __main__.py's finally block only prints
+            # "Session discarded." when _discard_mode is True — otherwise it
+            # falls into the normal-quit branch, which re-runs
+            # cleanup_after_exit() (a no-op here — already finalized) and
+            # post_exit_cleanup() (Phase 2) against the still-intact session,
+            # so a failed discard degrades to a normal, visible completion
+            # rather than vanishing silently.
             self.exit()
 
         def _err(exc) -> None:
             log.exception("Discard-quit teardown failed", exc_info=exc)
             self._rotation_pending = False
-            # Still exit — the user explicitly asked to quit; Phase 4 Task 4.1
-            # will refine failure reporting for this path.
+            # Still exit — the user explicitly asked to quit. _discard_mode
+            # stays False here too (never set on this path), so the same
+            # non-discard fallback described above applies: whatever
+            # cleanup_after_exit(discard=True) managed to do before failing
+            # is what's left, and it's surfaced via the normal shutdown
+            # printout rather than a false "discarded" claim.
             self.exit()
 
         self._run_teardown_off_loop(
