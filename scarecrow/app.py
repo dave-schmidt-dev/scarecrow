@@ -2933,7 +2933,16 @@ class ScarecrowApp(App[None]):
                     log.exception("Cleanup step %s failed", name)
 
     def post_exit_cleanup(self) -> None:
-        """Phase 2 cleanup: compression and summarization. Runs after TUI exit."""
+        """Phase 2 cleanup: compression and summarization. Runs after TUI exit.
+
+        Delegates the shared compress -> diarize -> speaker review ->
+        summarize -> review sequence to
+        ``scarecrow.pipeline.run_post_session_pipeline``. The live-only
+        pieces (audio compression, and the post-diarization
+        ``prompt_for_speaker_review`` prompt) are passed as hooks — see
+        ``scarecrow/pipeline.py``'s module docstring for the full fork
+        rationale (this is fork (b): reprocess never runs speaker review).
+        """
         session = self._completed_session
         if session is None:
             return
@@ -2944,37 +2953,37 @@ class ScarecrowApp(App[None]):
         def _print_progress(msg: str) -> None:
             print(f"  {msg}", flush=True)
 
-        for seg in range(1, n_segments + 1):
-            label = f" (seg {seg})" if n_segments > 1 else ""
-            print(f"  Compressing audio{label}…", flush=True)
-            try:
-                mic_wav = session.audio_path_for_segment(seg)
-                result = session.compress_audio_segment(seg)
-                if result is None and mic_wav.exists():
-                    print(
-                        f"  ⚠ Audio compression failed{label} — raw recording "
-                        f"preserved as {mic_wav.name}",
-                        flush=True,
-                    )
-            except Exception:
-                log.exception("Failed to compress audio segment %d", seg)
-
-            if self._sys_audio_enabled:
-                print(f"  Compressing system audio{label}…", flush=True)
+        def _compress() -> None:
+            for seg in range(1, n_segments + 1):
+                label = f" (seg {seg})" if n_segments > 1 else ""
+                print(f"  Compressing audio{label}…", flush=True)
                 try:
-                    sys_wav = session.audio_sys_path_for_segment(seg)
-                    sys_result = session.compress_sys_audio_segment(seg)
-                    if sys_result is None and sys_wav.exists():
+                    mic_wav = session.audio_path_for_segment(seg)
+                    result = session.compress_audio_segment(seg)
+                    if result is None and mic_wav.exists():
                         print(
-                            f"  ⚠ System-audio compression failed{label} — raw "
-                            f"recording preserved as {sys_wav.name}",
+                            f"  ⚠ Audio compression failed{label} — raw recording "
+                            f"preserved as {mic_wav.name}",
                             flush=True,
                         )
                 except Exception:
-                    log.exception("Failed to compress sys audio segment %d", seg)
+                    log.exception("Failed to compress audio segment %d", seg)
 
-        if not self._skip_summary:
-            # Speaker diarization (optional, non-fatal)
+                if self._sys_audio_enabled:
+                    print(f"  Compressing system audio{label}…", flush=True)
+                    try:
+                        sys_wav = session.audio_sys_path_for_segment(seg)
+                        sys_result = session.compress_sys_audio_segment(seg)
+                        if sys_result is None and sys_wav.exists():
+                            print(
+                                f"  ⚠ System-audio compression failed{label} — raw "
+                                f"recording preserved as {sys_wav.name}",
+                                flush=True,
+                            )
+                    except Exception:
+                        log.exception("Failed to compress sys audio segment %d", seg)
+
+        def _diarize() -> tuple[bool, list[dict], float]:
             diar_t0 = time.monotonic()
             diar_events: list[dict] = []
             diar_ran = False
@@ -3003,78 +3012,26 @@ class ScarecrowApp(App[None]):
                     "(details in debug.log).",
                     flush=True,
                 )
-            diar_elapsed = time.monotonic() - diar_t0
+            return diar_ran, diar_events, time.monotonic() - diar_t0
 
-            # Post-diarization speaker review (interactive, optional)
-            if diar_ran:
-                try:
-                    from scarecrow.speaker_review import prompt_for_speaker_review
+        def _speaker_review(diar_events: list[dict]) -> None:
+            try:
+                from scarecrow.speaker_review import prompt_for_speaker_review
 
-                    prompt_for_speaker_review(session_dir, n_segments, diar_events)
-                except Exception:
-                    log.exception("Speaker review prompt failed; continuing")
+                prompt_for_speaker_review(session_dir, n_segments, diar_events)
+            except Exception:
+                log.exception("Speaker review prompt failed; continuing")
 
-            # Summarization
-            summ_t0 = time.monotonic()
+        def _summarize() -> Path | None:
             try:
                 from scarecrow.summarizer import summarize_session_segments
 
-                result = summarize_session_segments(
+                return summarize_session_segments(
                     session_dir,
                     n_segments,
                     obsidian_dir=self._cfg.OBSIDIAN_VAULT_DIR,
                     progress_callback=_print_progress,
                 )
-                if result:
-                    log.info("Summary: %s", result)
-                    self._summary_path = result
-                    try:
-                        from scarecrow.summarizer import (
-                            apply_targeted_edits,
-                            render_html_and_pdf_from_disk,
-                        )
-                        from scarecrow.summary_review import prompt_for_summary_review
-                        from scarecrow.task_review import prompt_for_task_review
-
-                        def _regenerate_summary(
-                            rounds: list[str] | None = None,
-                        ) -> Path | None:
-                            _print_progress("Applying targeted edits…")
-                            regenerated = apply_targeted_edits(
-                                session_dir,
-                                rounds or [],
-                                obsidian_dir=self._cfg.OBSIDIAN_VAULT_DIR,
-                                progress_callback=_print_progress,
-                            )
-                            if regenerated:
-                                self._summary_path = regenerated
-                            return regenerated
-
-                        _reviewed, _summary_manually_edited = prompt_for_summary_review(
-                            result,
-                            regenerate_fn=_regenerate_summary,
-                        )
-                        _tasks, _tasks_rewritten = prompt_for_task_review(
-                            session_dir, result
-                        )
-                        # Always generate the PDF last — after task review so the
-                        # final Action Items are reflected.  If tasks were rewritten,
-                        # or the user manually edited the summary, also re-render
-                        # summary.html and re-sync Obsidian so they all reflect the
-                        # reviewed content (staleness fix).
-                        render_html_and_pdf_from_disk(
-                            session_dir,
-                            obsidian_dir=(
-                                self._cfg.OBSIDIAN_VAULT_DIR
-                                if _tasks_rewritten or _summary_manually_edited
-                                else None
-                            ),
-                            progress_callback=_print_progress,
-                        )
-                    except Exception:
-                        log.exception(
-                            "Post-summary review failed; keeping generated summary"
-                        )
             except Exception:
                 log.exception("Failed to generate summary")
                 print(
@@ -3082,17 +3039,69 @@ class ScarecrowApp(App[None]):
                     "transcript and audio are intact.",
                     flush=True,
                 )
-            summ_elapsed = time.monotonic() - summ_t0
+                return None
 
-            pipeline_elapsed = time.monotonic() - pipeline_t0
-            _print_progress(
-                f"Post-processing complete — "
-                f"diarize: {diar_elapsed:.1f}s, "
-                f"summarize: {summ_elapsed:.1f}s, "
-                f"total: {pipeline_elapsed:.1f}s"
+        def _regenerate_summary(rounds: list[str] | None = None) -> Path | None:
+            _print_progress("Applying targeted edits…")
+            from scarecrow.summarizer import apply_targeted_edits
+
+            regenerated = apply_targeted_edits(
+                session_dir,
+                rounds or [],
+                obsidian_dir=self._cfg.OBSIDIAN_VAULT_DIR,
+                progress_callback=_print_progress,
             )
-        else:
-            print("  Summary skipped (quick quit).", flush=True)
+            if regenerated:
+                self._summary_path = regenerated
+            return regenerated
+
+        def _review(result: Path) -> Path | None:
+            # Mirrors the old inline nested try/except: a failure here keeps
+            # the already-generated summary (log only — no terminal print,
+            # matching the pre-refactor "keeping generated summary" comment).
+            try:
+                from scarecrow.pipeline import run_summary_task_review
+
+                updated, _manual_edit, _tasks_rewritten = run_summary_task_review(
+                    session_dir,
+                    result,
+                    regenerate_fn=_regenerate_summary,
+                    obsidian_dir=self._cfg.OBSIDIAN_VAULT_DIR,
+                    progress_callback=_print_progress,
+                    should_continue_review=None,  # single pass — fork (a)
+                )
+                return updated
+            except Exception:
+                log.exception("Post-summary review failed; keeping generated summary")
+                return None
+
+        from scarecrow.pipeline import run_post_session_pipeline
+
+        post_result = run_post_session_pipeline(
+            session_dir,
+            progress_callback=_print_progress,
+            compress_fn=_compress,
+            skip_summary=self._skip_summary,
+            diarize_fn=_diarize,
+            speaker_review_hook=_speaker_review,
+            summarize_fn=_summarize,
+            review_fn=_review,
+        )
+
+        if post_result.skipped:
+            return
+
+        if post_result.summary_path:
+            log.info("Summary: %s", post_result.summary_path)
+            self._summary_path = post_result.summary_path
+
+        pipeline_elapsed = time.monotonic() - pipeline_t0
+        _print_progress(
+            f"Post-processing complete — "
+            f"diarize: {post_result.diar_elapsed:.1f}s, "
+            f"summarize: {post_result.summ_elapsed:.1f}s, "
+            f"total: {pipeline_elapsed:.1f}s"
+        )
 
     def _cleanup_pause_timers(self) -> None:
         if hasattr(self, "_tick_timer"):

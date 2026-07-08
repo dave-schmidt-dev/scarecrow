@@ -126,11 +126,17 @@ def _review_reprocessed_summary(
     model: str | None,
     initial_result: Path | None,
 ) -> Path | None:
-    """Loop summary/task review for `reprocess` until accepted or quit."""
+    """Loop summary/task review for `reprocess` until accepted or quit.
+
+    Delegates the actual review pass(es) + render to
+    ``scarecrow.pipeline.run_summary_task_review``, supplying the
+    interactive "Happy with the reviewed summary/tasks? [Y/e/q]" hook that
+    resolves fork (a) documented in ``scarecrow/pipeline.py``: reprocess
+    loops the review pass until accepted/quit, where the live path
+    (``app.post_exit_cleanup``) runs it exactly once.
+    """
     from scarecrow.config import OBSIDIAN_VAULT_DIR
-    from scarecrow.summarizer import apply_targeted_edits, render_html_and_pdf_from_disk
-    from scarecrow.summary_review import prompt_for_summary_review
-    from scarecrow.task_review import prompt_for_task_review
+    from scarecrow.pipeline import run_summary_task_review
 
     result = initial_result
     if result is None:
@@ -139,6 +145,8 @@ def _review_reprocessed_summary(
     def _regenerate(rounds: list[str] | None = None) -> Path | None:
         print(flush=True)
         print("  Applying targeted edits…", flush=True)
+        from scarecrow.summarizer import apply_targeted_edits
+
         return apply_targeted_edits(
             session_dir,
             rounds or [],
@@ -147,17 +155,7 @@ def _review_reprocessed_summary(
             progress_callback=_print_progress,
         )
 
-    any_manual_edit = False
-    any_tasks_rewritten = False
-
-    while True:
-        _, manually_edited = prompt_for_summary_review(
-            result, regenerate_fn=_regenerate
-        )
-        _tasks, tasks_rewritten = prompt_for_task_review(session_dir, result)
-        any_manual_edit = any_manual_edit or manually_edited
-        any_tasks_rewritten = any_tasks_rewritten or tasks_rewritten
-
+    def _keep_reviewing() -> bool:
         answer = (
             input(
                 "  Happy with the reviewed summary/tasks? "
@@ -167,22 +165,28 @@ def _review_reprocessed_summary(
             .lower()
         )
         if answer in {"", "y", "yes", "q", "quit"}:
-            break
+            return False
         if answer in {"e", "edit", "review", "again", "n", "no"}:
-            continue
+            return True
+        # Invalid input falls through to another full review pass — matches
+        # the old while-loop's fallthrough (no `continue`, just re-enters
+        # the top of the loop body) rather than just re-asking the question.
         print("  Invalid choice. Use Enter/y, e, or q.", flush=True)
+        return True
 
     # Mirror app.py's post-task-review pipeline: always re-render HTML + PDF
     # from disk so the reprocess flow's artifacts stay in sync with the final
     # summary.md.  Re-sync Obsidian only when the user actually changed the
     # summary body or the task list — otherwise the initial summarization's
-    # Obsidian sync is already current.
-    render_html_and_pdf_from_disk(
+    # Obsidian sync is already current. (Handled inside
+    # run_summary_task_review, shared with the live path.)
+    result, _any_manual_edit, _any_tasks_rewritten = run_summary_task_review(
         session_dir,
-        obsidian_dir=(
-            OBSIDIAN_VAULT_DIR if (any_manual_edit or any_tasks_rewritten) else None
-        ),
+        result,
+        regenerate_fn=_regenerate,
+        obsidian_dir=OBSIDIAN_VAULT_DIR,
         progress_callback=_print_progress,
+        should_continue_review=_keep_reviewing,
     )
     return result
 
@@ -230,8 +234,7 @@ def _cmd_reprocess(args: list[str]) -> None:
 
     t0 = time.monotonic()
 
-    # Diarization
-    if not no_diarize:
+    def _diarize() -> tuple[bool, list[dict], float]:
         from scarecrow.diarizer import _read_events as _diar_read_events
         from scarecrow.diarizer import diarize_session
 
@@ -239,7 +242,7 @@ def _cmd_reprocess(args: list[str]) -> None:
         sys_audio = _detect_sys_audio(session_dir, n_segments)
 
         diar_t0 = time.monotonic()
-        diarize_session(
+        diar_ran = diarize_session(
             session_dir,
             n_segments,
             events,
@@ -248,15 +251,18 @@ def _cmd_reprocess(args: list[str]) -> None:
         )
         diar_elapsed = time.monotonic() - diar_t0
         print(flush=True)
+        return diar_ran, events, diar_elapsed
 
-    result = _summarize_existing_session(
-        session_dir,
-        n_segments=n_segments,
-        backend=backend,
-        model=model,
-    )
-    if result is not None and sys.stdin.isatty():
-        result = _review_reprocessed_summary(
+    def _summarize() -> Path | None:
+        return _summarize_existing_session(
+            session_dir,
+            n_segments=n_segments,
+            backend=backend,
+            model=model,
+        )
+
+    def _review(result: Path) -> Path | None:
+        return _review_reprocessed_summary(
             session_dir,
             n_segments=n_segments,
             backend=backend,
@@ -264,12 +270,22 @@ def _cmd_reprocess(args: list[str]) -> None:
             initial_result=result,
         )
 
+    from scarecrow.pipeline import run_post_session_pipeline
+
+    post_result = run_post_session_pipeline(
+        session_dir,
+        progress_callback=_print_progress,
+        diarize_fn=_diarize if not no_diarize else None,
+        summarize_fn=_summarize,
+        review_fn=_review if sys.stdin.isatty() else None,
+    )
+
     total = time.monotonic() - t0
     print(flush=True)
     if not no_diarize:
-        print(f"  Diarization: {diar_elapsed:.1f}s", flush=True)
-    if result:
-        print(f"  Summary: {result}", flush=True)
+        print(f"  Diarization: {post_result.diar_elapsed:.1f}s", flush=True)
+    if post_result.summary_path:
+        print(f"  Summary: {post_result.summary_path}", flush=True)
     else:
         print("  Summarization failed. Check summary.md for details.", file=sys.stderr)
     print(f"  Total: {total:.1f}s", flush=True)

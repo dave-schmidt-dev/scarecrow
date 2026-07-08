@@ -39,6 +39,7 @@ TEST_FILES=(
   tests/test_sys_audio.py
   tests/test_audio_tap.py
   tests/test_pipeline.py
+  tests/test_session_pipeline.py
   tests/test_transcriber.py
   tests/test_app_infobar.py
   tests/test_app_notes.py
