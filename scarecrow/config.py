@@ -14,6 +14,77 @@ def _parse_bucket_seconds(value: str) -> int:
         ) from exc
 
 
+def _parse_recordings_dir(value: str | None) -> Path:
+    """Resolve DEFAULT_RECORDINGS_DIR from SCARECROW_DEFAULT_RECORDINGS_DIR.
+
+    Unset or empty falls back to the original default (``~/recordings``).
+    """
+    if not value:
+        return Path.home() / "recordings"
+    return Path(value).expanduser()
+
+
+def _default_obsidian_vault_dir() -> Path:
+    """The original hardcoded default Obsidian vault path."""
+    return (
+        Path.home()
+        / "Library"
+        / "Mobile Documents"
+        / "iCloud~md~obsidian"
+        / "Documents"
+        / "Transcriptions Summaries"
+    )
+
+
+def _parse_obsidian_vault_dir(value: str | None) -> Path | None:
+    """Resolve OBSIDIAN_VAULT_DIR from SCARECROW_OBSIDIAN_VAULT_DIR.
+
+    Unset picks the default iCloud vault path. An empty string or the
+    literal ``none`` (case-insensitive) disables Obsidian sync entirely —
+    consumers treat ``obsidian_dir=None`` as "sync disabled".
+    """
+    if value is None:
+        return _default_obsidian_vault_dir()
+    if value.strip().lower() in ("", "none"):
+        return None
+    return Path(value).expanduser()
+
+
+def _parse_summarizer_backend(value: str) -> str:
+    normalized = value.strip().lower()
+    if normalized not in ("gguf", "mlx"):
+        raise ValueError(
+            f"SCARECROW_SUMMARIZER_BACKEND must be 'gguf' or 'mlx', got {value!r}"
+        )
+    return normalized
+
+
+def _parse_pdf_report_enabled(value: str) -> bool:
+    normalized = value.strip().lower()
+    if normalized in ("1", "true", "yes", "on"):
+        return True
+    if normalized in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"SCARECROW_PDF_REPORT_ENABLED must be a boolean (true/false), got {value!r}"
+    )
+
+
+def _parse_segment_duration_seconds(value: str) -> int:
+    try:
+        seconds = int(value)
+    except ValueError as exc:
+        raise ValueError(
+            f"SCARECROW_SEGMENT_DURATION_SECONDS must be an integer, got {value!r}"
+        ) from exc
+    if seconds <= 0:
+        raise ValueError(
+            "SCARECROW_SEGMENT_DURATION_SECONDS must be a positive integer, got "
+            f"{value!r}"
+        )
+    return seconds
+
+
 @dataclass
 class Config:
     """Application configuration.
@@ -84,22 +155,24 @@ class Config:
     DIVIDER_INTERVAL: int = 60
 
     # Auto-segmentation — rotate audio files at this interval
-    SEGMENT_DURATION_SECONDS: int = 3600
+    SEGMENT_DURATION_SECONDS: int = field(
+        default_factory=lambda: _parse_segment_duration_seconds(
+            os.environ.get("SCARECROW_SEGMENT_DURATION_SECONDS", "3600")
+        )
+    )
 
     # Storage
     DEFAULT_RECORDINGS_DIR: Path = field(
-        default_factory=lambda: Path.home() / "recordings"
+        default_factory=lambda: _parse_recordings_dir(
+            os.environ.get("SCARECROW_DEFAULT_RECORDINGS_DIR")
+        )
     )
 
-    # Obsidian sync — copy summaries to vault
+    # Obsidian sync — copy summaries to vault. Empty string or "none" via
+    # SCARECROW_OBSIDIAN_VAULT_DIR disables sync (see _parse_obsidian_vault_dir).
     OBSIDIAN_VAULT_DIR: Path | None = field(
-        default_factory=lambda: (
-            Path.home()
-            / "Library"
-            / "Mobile Documents"
-            / "iCloud~md~obsidian"
-            / "Documents"
-            / "Transcriptions Summaries"
+        default_factory=lambda: _parse_obsidian_vault_dir(
+            os.environ.get("SCARECROW_OBSIDIAN_VAULT_DIR")
         )
     )
 
@@ -107,11 +180,24 @@ class Config:
     # Same model (Gemma 4 26B-A4B MoE), migrated MLX → GGUF/llama.cpp as part of
     # the system-wide standardization on llama.cpp. The model-study verdict kept
     # Gemma for summarization; this is a runtime/quant change, not a model swap.
-    SUMMARIZER_BACKEND: str = "gguf"  # "gguf" or "mlx"
+    SUMMARIZER_BACKEND: str = field(
+        default_factory=lambda: _parse_summarizer_backend(
+            os.environ.get("SCARECROW_SUMMARIZER_BACKEND", "gguf")
+        )
+    )  # "gguf" or "mlx"
     # Primary GGUF: resolved directly from the HF cache by repo + filename via
     # huggingface_hub (no snapshot-hash hardcoding). Google's QAT Q4_0 build.
-    SUMMARIZER_GGUF_REPO_ID: str = "google/gemma-4-26B-A4B-it-qat-q4_0-gguf"
-    SUMMARIZER_GGUF_FILENAME: str = "gemma-4-26B_q4_0-it.gguf"
+    SUMMARIZER_GGUF_REPO_ID: str = field(
+        default_factory=lambda: os.environ.get(
+            "SCARECROW_SUMMARIZER_GGUF_REPO_ID",
+            "google/gemma-4-26B-A4B-it-qat-q4_0-gguf",
+        )
+    )
+    SUMMARIZER_GGUF_FILENAME: str = field(
+        default_factory=lambda: os.environ.get(
+            "SCARECROW_SUMMARIZER_GGUF_FILENAME", "gemma-4-26B_q4_0-it.gguf"
+        )
+    )
     # Fallback glob over the HF hub cache when the repo+file above is absent
     # (e.g. benchmark builds). Matched case-INSENSITIVELY, so this uppercase
     # "-GGUF" still finds Google's lowercase "-gguf" repo directory.
@@ -124,7 +210,12 @@ class Config:
     # already budgets SUMMARIZER_OUTPUT_BUDGET) for both backends. The GGUF backend
     # uses llama.cpp's default f16 KV cache — the faithful map of the MLX default
     # (SUMMARIZER_MLX_KV_BITS = None, i.e. no TurboQuant KV quantization).
-    SUMMARIZER_MLX_MODEL_ID: str = "mlx-community/gemma-4-26b-a4b-it-4bit"
+    SUMMARIZER_MLX_MODEL_ID: str = field(
+        default_factory=lambda: os.environ.get(
+            "SCARECROW_SUMMARIZER_MLX_MODEL_ID",
+            "mlx-community/gemma-4-26b-a4b-it-4bit",
+        )
+    )
     SUMMARIZER_MLX_KV_BITS: float | None = None  # MLX-only: TurboQuant KV cache bits
 
     # Diarization (pyannote-audio, optional)
@@ -140,50 +231,29 @@ class Config:
     )
 
     # PDF report generation on session end (Task 5)
-    PDF_REPORT_ENABLED: bool = True
+    PDF_REPORT_ENABLED: bool = field(
+        default_factory=lambda: _parse_pdf_report_enabled(
+            os.environ.get("SCARECROW_PDF_REPORT_ENABLED", "true")
+        )
+    )
 
 
 # Module-level instance — all existing ``config.FOO`` references resolve here.
 config = Config()
 
 # ---------------------------------------------------------------------------
-# Backwards-compatible module-level names
-# Keep these so any code doing ``from scarecrow.config import SAMPLE_RATE``
-# continues to work unchanged.
+# Backwards-compatible module-level names (PEP 562)
+# ``from scarecrow.config import SAMPLE_RATE`` (and similar) keeps working by
+# forwarding lookups of missing module attributes to the ``config`` singleton
+# below, instead of hand-maintaining a mirror assignment per field. Python
+# only calls this for names absent from the module's real namespace, so it
+# fires for every ``Config`` field and never shadows a real module global
+# (``Config``, ``config``, the ``_parse_*`` helpers, etc.).
 # ---------------------------------------------------------------------------
-SAMPLE_RATE = config.SAMPLE_RATE
-RECORDING_SAMPLE_RATE = config.RECORDING_SAMPLE_RATE
-CHANNELS = config.CHANNELS
-SUBTYPE = config.SUBTYPE
-PARAKEET_MODEL = config.PARAKEET_MODEL
-BATCH_INTERVAL = config.BATCH_INTERVAL
-MIC_GAIN = config.MIC_GAIN
-VAD_SILENCE_THRESHOLD = config.VAD_SILENCE_THRESHOLD
-VAD_MIN_SILENCE_MS = config.VAD_MIN_SILENCE_MS
-VAD_MAX_BUFFER_SECONDS = config.VAD_MAX_BUFFER_SECONDS
-VAD_MAX_BUFFER_SECONDS_WHEN_SYS_ACTIVE = config.VAD_MAX_BUFFER_SECONDS_WHEN_SYS_ACTIVE
-SYS_ACTIVE_GRACE_SECONDS = config.SYS_ACTIVE_GRACE_SECONDS
-VAD_POLL_INTERVAL_MS = config.VAD_POLL_INTERVAL_MS
-VAD_MIN_SPEECH_RATIO = config.VAD_MIN_SPEECH_RATIO
-SYS_GAIN = config.SYS_GAIN
-SYS_VAD_SILENCE_THRESHOLD = config.SYS_VAD_SILENCE_THRESHOLD
-SYS_VAD_MIN_SILENCE_MS = config.SYS_VAD_MIN_SILENCE_MS
-SYS_VAD_MIN_SPEECH_RATIO = config.SYS_VAD_MIN_SPEECH_RATIO
-SYS_FOCUS_WATCH_INTERVAL_SECONDS = config.SYS_FOCUS_WATCH_INTERVAL_SECONDS
-WRITER_QUEUE_SIZE = config.WRITER_QUEUE_SIZE
-DIVIDER_INTERVAL = config.DIVIDER_INTERVAL
-DEFAULT_RECORDINGS_DIR = config.DEFAULT_RECORDINGS_DIR
-SUMMARIZER_BACKEND = config.SUMMARIZER_BACKEND
-SUMMARIZER_GGUF_REPO_ID = config.SUMMARIZER_GGUF_REPO_ID
-SUMMARIZER_GGUF_FILENAME = config.SUMMARIZER_GGUF_FILENAME
-SUMMARIZER_MODEL_PATTERN = config.SUMMARIZER_MODEL_PATTERN
-SUMMARIZER_OUTPUT_BUDGET = config.SUMMARIZER_OUTPUT_BUDGET
-SUMMARIZER_CHARS_PER_TOKEN = config.SUMMARIZER_CHARS_PER_TOKEN
-SUMMARIZER_MLX_MODEL_ID = config.SUMMARIZER_MLX_MODEL_ID
-SUMMARIZER_MLX_KV_BITS = config.SUMMARIZER_MLX_KV_BITS
-SEGMENT_DURATION_SECONDS = config.SEGMENT_DURATION_SECONDS
-OBSIDIAN_VAULT_DIR = config.OBSIDIAN_VAULT_DIR
-DIARIZATION_MODEL = config.DIARIZATION_MODEL
-DIARIZATION_DEVICE = config.DIARIZATION_DEVICE
-TWO_COLUMN_BUCKET_SECONDS = config.TWO_COLUMN_BUCKET_SECONDS
-PDF_REPORT_ENABLED = config.PDF_REPORT_ENABLED
+
+
+def __getattr__(name: str):
+    try:
+        return getattr(config, name)
+    except AttributeError:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from None

@@ -1,7 +1,10 @@
 """Unit tests for env-var-aware Config fields."""
 
+from pathlib import Path
+
 import pytest
 
+import scarecrow.config as scarecrow_config
 from scarecrow.config import Config
 
 
@@ -61,3 +64,240 @@ def test_mic_cap_exceeds_sys_cap() -> None:
         f"SYS_VAD_MAX_BUFFER_SECONDS={cfg.SYS_VAD_MAX_BUFFER_SECONDS} so sys "
         "drains first and populates the echo filter before mic checks it"
     )
+
+
+# ---------------------------------------------------------------------------
+# Task 6.2 — runtime overrides for user-facing settings
+# ---------------------------------------------------------------------------
+
+_OVERRIDE_ENV_VARS = (
+    "SCARECROW_DEFAULT_RECORDINGS_DIR",
+    "SCARECROW_OBSIDIAN_VAULT_DIR",
+    "SCARECROW_SUMMARIZER_BACKEND",
+    "SCARECROW_PDF_REPORT_ENABLED",
+    "SCARECROW_SEGMENT_DURATION_SECONDS",
+    "SCARECROW_SUMMARIZER_GGUF_REPO_ID",
+    "SCARECROW_SUMMARIZER_GGUF_FILENAME",
+    "SCARECROW_SUMMARIZER_MLX_MODEL_ID",
+)
+
+
+@pytest.fixture(autouse=True)
+def _clean_override_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ensure no override env var leaks between tests."""
+    for name in _OVERRIDE_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_recordings_dir_default_is_home_recordings() -> None:
+    """No env var -> DEFAULT_RECORDINGS_DIR falls back to ~/recordings."""
+    assert Path.home() / "recordings" == Config().DEFAULT_RECORDINGS_DIR
+
+
+def test_recordings_dir_env_var_override(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """SCARECROW_DEFAULT_RECORDINGS_DIR overrides the recordings dir with no rebuild."""
+    monkeypatch.setenv("SCARECROW_DEFAULT_RECORDINGS_DIR", str(tmp_path))
+    assert tmp_path == Config().DEFAULT_RECORDINGS_DIR
+
+
+def test_obsidian_vault_dir_default_is_icloud_path() -> None:
+    """No env var -> OBSIDIAN_VAULT_DIR falls back to the hardcoded iCloud vault."""
+    cfg = Config()
+    assert cfg.OBSIDIAN_VAULT_DIR is not None
+    assert cfg.OBSIDIAN_VAULT_DIR.name == "Transcriptions Summaries"
+
+
+def test_obsidian_vault_dir_env_var_override(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """SCARECROW_OBSIDIAN_VAULT_DIR overrides the vault path with no rebuild."""
+    monkeypatch.setenv("SCARECROW_OBSIDIAN_VAULT_DIR", str(tmp_path))
+    assert tmp_path == Config().OBSIDIAN_VAULT_DIR
+
+
+def test_obsidian_vault_dir_empty_string_disables_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty SCARECROW_OBSIDIAN_VAULT_DIR disables sync (OBSIDIAN_VAULT_DIR=None).
+
+    ``None`` is what ``summarizer._sync_to_obsidian`` checks to skip syncing
+    entirely (see summarizer.py: ``if vault is None or not vault.is_dir()``).
+    """
+    monkeypatch.setenv("SCARECROW_OBSIDIAN_VAULT_DIR", "")
+    assert Config().OBSIDIAN_VAULT_DIR is None
+
+
+def test_obsidian_vault_dir_none_literal_disables_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The literal "none" (case-insensitive) also disables Obsidian sync."""
+    monkeypatch.setenv("SCARECROW_OBSIDIAN_VAULT_DIR", "None")
+    assert Config().OBSIDIAN_VAULT_DIR is None
+
+
+def test_summarizer_backend_default_is_gguf() -> None:
+    assert Config().SUMMARIZER_BACKEND == "gguf"
+
+
+def test_summarizer_backend_env_var_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SCARECROW_SUMMARIZER_BACKEND overrides the backend with no rebuild."""
+    monkeypatch.setenv("SCARECROW_SUMMARIZER_BACKEND", "mlx")
+    assert Config().SUMMARIZER_BACKEND == "mlx"
+
+
+def test_summarizer_backend_invalid_raises_value_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SCARECROW_SUMMARIZER_BACKEND", "bogus")
+    with pytest.raises(
+        ValueError, match="SCARECROW_SUMMARIZER_BACKEND must be 'gguf' or 'mlx'"
+    ):
+        Config()
+
+
+def test_pdf_report_enabled_default_is_true() -> None:
+    assert Config().PDF_REPORT_ENABLED is True
+
+
+def test_pdf_report_enabled_env_var_override_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCARECROW_PDF_REPORT_ENABLED coerces to bool with no rebuild."""
+    monkeypatch.setenv("SCARECROW_PDF_REPORT_ENABLED", "false")
+    assert Config().PDF_REPORT_ENABLED is False
+
+
+def test_pdf_report_enabled_env_var_override_true(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SCARECROW_PDF_REPORT_ENABLED", "1")
+    assert Config().PDF_REPORT_ENABLED is True
+
+
+def test_pdf_report_enabled_invalid_raises_value_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SCARECROW_PDF_REPORT_ENABLED", "maybe")
+    with pytest.raises(
+        ValueError, match="SCARECROW_PDF_REPORT_ENABLED must be a boolean"
+    ):
+        Config()
+
+
+def test_segment_duration_seconds_default_is_3600() -> None:
+    assert Config().SEGMENT_DURATION_SECONDS == 3600
+
+
+def test_segment_duration_seconds_env_var_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCARECROW_SEGMENT_DURATION_SECONDS overrides the segment length, no rebuild."""
+    monkeypatch.setenv("SCARECROW_SEGMENT_DURATION_SECONDS", "1800")
+    assert Config().SEGMENT_DURATION_SECONDS == 1800
+
+
+def test_segment_duration_seconds_non_integer_raises_value_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SCARECROW_SEGMENT_DURATION_SECONDS", "abc")
+    with pytest.raises(
+        ValueError, match="SCARECROW_SEGMENT_DURATION_SECONDS must be an integer"
+    ):
+        Config()
+
+
+def test_segment_duration_seconds_non_positive_raises_value_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SCARECROW_SEGMENT_DURATION_SECONDS", "0")
+    with pytest.raises(
+        ValueError,
+        match="SCARECROW_SEGMENT_DURATION_SECONDS must be a positive integer",
+    ):
+        Config()
+
+
+def test_model_ids_env_var_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Summarizer model-ID settings override independently with no rebuild."""
+    monkeypatch.setenv("SCARECROW_SUMMARIZER_GGUF_REPO_ID", "acme/custom-gguf")
+    monkeypatch.setenv("SCARECROW_SUMMARIZER_GGUF_FILENAME", "custom.gguf")
+    monkeypatch.setenv("SCARECROW_SUMMARIZER_MLX_MODEL_ID", "acme/custom-mlx")
+
+    cfg = Config()
+
+    assert cfg.SUMMARIZER_GGUF_REPO_ID == "acme/custom-gguf"
+    assert cfg.SUMMARIZER_GGUF_FILENAME == "custom.gguf"
+    assert cfg.SUMMARIZER_MLX_MODEL_ID == "acme/custom-mlx"
+
+
+# ---------------------------------------------------------------------------
+# Task 6.3 — module-level __getattr__ de-duplication
+# ---------------------------------------------------------------------------
+
+
+def test_module_getattr_resolves_field_not_in_module_dict() -> None:
+    """A Config field is reachable as a module attr without a mirror global.
+
+    The mirror-assignment block was deleted in favor of PEP 562
+    ``__getattr__``; confirm the name resolves via the fallback hook and not
+    a hard-coded module global.
+    """
+    # A prior test in the same pytest process may have overridden a config
+    # field by assigning to the config module attribute and restoring it (via
+    # a finally block or pytest's monkeypatch.setattr). Because __getattr__
+    # makes the "original" read succeed, that restore RE-ASSIGNS the attribute
+    # rather than deleting it, leaving a real module global behind. (mock.patch
+    # is the exception — it delattr()s on teardown for a __getattr__-resolved
+    # name.) Clear any such leak so we exercise the __getattr__ path — then
+    # prove access still resolves after the global is gone.
+    vars(scarecrow_config).pop("SAMPLE_RATE", None)
+    assert "SAMPLE_RATE" not in vars(scarecrow_config)
+    assert scarecrow_config.SAMPLE_RATE == scarecrow_config.config.SAMPLE_RATE
+
+
+def test_module_getattr_matches_singleton_for_all_new_settings() -> None:
+    """__getattr__ resolves each of the six newly-overridable settings."""
+    names = (
+        "DEFAULT_RECORDINGS_DIR",
+        "OBSIDIAN_VAULT_DIR",
+        "SUMMARIZER_BACKEND",
+        "PDF_REPORT_ENABLED",
+        "SEGMENT_DURATION_SECONDS",
+        "SUMMARIZER_GGUF_REPO_ID",
+        "SUMMARIZER_GGUF_FILENAME",
+        "SUMMARIZER_MLX_MODEL_ID",
+    )
+    for name in names:
+        # See test_module_getattr_resolves_field_not_in_module_dict: other
+        # suites temporarily override a config field by assigning to the config
+        # module attribute and restoring it in a finally / teardown (e.g.
+        # test_speaker_bootstrap does ``cfg.DEFAULT_RECORDINGS_DIR = tmp_path``
+        # then restores the original). Because __getattr__ makes the "original"
+        # read succeed, the restore is a re-ASSIGNMENT that recreates a real
+        # module global. When such a suite shares a pytest process with this
+        # one, the leaked global would fail the ``not in vars`` check below.
+        # Clear any leak first so we exercise the __getattr__ hook, not it.
+        vars(scarecrow_config).pop(name, None)
+        assert name not in vars(scarecrow_config), (
+            f"{name} should not be a mirror global"
+        )
+        assert getattr(scarecrow_config, name) == getattr(scarecrow_config.config, name)
+
+
+def test_from_import_of_mirrored_name_still_works() -> None:
+    """`from scarecrow.config import NAME` (as used by __main__.py) still works.
+
+    __main__.py does ``from scarecrow.config import OBSIDIAN_VAULT_DIR`` at
+    module scope; exercise the same import form here to prove PEP 562
+    ``__getattr__`` satisfies it now that the mirror assignment is gone.
+    """
+    from scarecrow.config import OBSIDIAN_VAULT_DIR
+
+    assert OBSIDIAN_VAULT_DIR == scarecrow_config.config.OBSIDIAN_VAULT_DIR
+
+
+def test_module_getattr_raises_attribute_error_for_unknown_name() -> None:
+    with pytest.raises(AttributeError, match="has no attribute 'NOT_A_REAL_SETTING'"):
+        scarecrow_config.NOT_A_REAL_SETTING  # noqa: B018
