@@ -7,6 +7,7 @@ summarizer via ``label_events()``.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import re
@@ -342,14 +343,28 @@ def _embeddings_path(session_dir: Path, channel: str, segment: int) -> Path:
 
 def _cleanup_diarization_files(session_dir: Path) -> None:
     """Delete all diarization and embeddings sidecar files from a session directory."""
-    import contextlib
-
     for f in session_dir.glob("diarization_*.json"):
         with contextlib.suppress(OSError):
             f.unlink()
     for f in session_dir.glob("embeddings_*.json"):
         with contextlib.suppress(OSError):
             f.unlink()
+
+
+def _cleanup_segment_diarization_files(
+    session_dir: Path, channel: str, segment: int
+) -> None:
+    """Delete only the given channel+segment's diarization/embeddings sidecars.
+
+    Scoped so a failure on a later segment never destroys a completed
+    earlier segment's output (INV-4).
+    """
+    for path in (
+        _diarization_path(session_dir, channel, segment),
+        _embeddings_path(session_dir, channel, segment),
+    ):
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
 
 
 def diarize_session(
@@ -411,12 +426,14 @@ def diarize_session(
         return False
 
     all_detected_speakers: set[str] = set()
+    current_seg: int | None = None
 
     try:
         with tempfile.TemporaryDirectory(prefix="scarecrow_diar_") as tmp_dir:
             tmp_path = Path(tmp_dir)
 
             for seg in range(1, n_segments + 1):
+                current_seg = seg
                 seg_label = f" seg {seg}" if n_segments > 1 else ""
                 _progress(f"Diarizing {diarize_channel}{seg_label}…")
 
@@ -495,21 +512,44 @@ def diarize_session(
                             emb_path,
                         )
 
+                # A channel-change re-run must not leave the previous channel's
+                # sidecar behind — _load_diarization prefers sys over mic, so a
+                # stale sys sidecar would shadow a fresh mic result (and vice-versa).
+                # Remove the other channel's sidecars for this segment now that
+                # ours are written.
+                _other_channel = "mic" if diarize_channel == "sys" else "sys"
+                for _stale in (
+                    _diarization_path(session_dir, _other_channel, seg),
+                    _embeddings_path(session_dir, _other_channel, seg),
+                ):
+                    with contextlib.suppress(OSError):
+                        _stale.unlink(missing_ok=True)
+
     except Exception:
-        log.exception("Diarization failed; cleaning up partial output")
+        log.exception(
+            "Diarization failed on segment %s; "
+            "cleaning up only that segment's partial output",
+            current_seg,
+        )
         _progress("Diarization failed (see log for details).")
-        _cleanup_diarization_files(session_dir)
+        if current_seg is not None:
+            _cleanup_segment_diarization_files(
+                session_dir, diarize_channel, current_seg
+            )
         return False
     finally:
-        # Free pipeline and MPS memory before summarizer loads MLX
+        # Free pipeline before summarizer loads. Only touch PyTorch's MPS
+        # runtime when the diarization pipeline actually used MPS; importing
+        # torch.mps during CPU-only unit tests can segfault in native teardown.
         del pipeline
-        try:
-            import torch
+        if device_used == "mps":
+            try:
+                import torch
 
-            if hasattr(torch.mps, "empty_cache"):
-                torch.mps.empty_cache()
-        except Exception:
-            pass
+                if hasattr(torch.mps, "empty_cache"):
+                    torch.mps.empty_cache()
+            except Exception:
+                pass
 
     n_detected = len(all_detected_speakers)
     plural = "s" if n_detected != 1 else ""

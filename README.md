@@ -134,7 +134,7 @@ On quit, Scarecrow prints session metrics (duration, word count, file sizes) to 
 
 Shutdown runs in two phases for a responsive TUI:
 - **Phase 1** (in-TUI, fast): stop microphone, flush final audio batch, close session files
-- **Phase 2** (post-TUI, terminal output): compress WAV→FLAC, speaker diarization (if `/speakers` was used), generate summary, summary/task review, then render `summary.pdf` last from the final reviewed content — a digest PDF (summary, key points, tasks, outcomes, flagged moments — not the full transcript). Headless Chrome; skipped with a warning if no Chrome/Chromium is installed
+- **Phase 2** (post-TUI, terminal output): compress WAV→FLAC, speaker diarization (if `/speakers` was used), generate summary, summary/task review, then render `summary.pdf` last from the final reviewed content — a digest PDF (summary, key points, tasks, outcomes, flagged moments — not the full transcript). PDF rendering uses WeasyPrint in-process; failure is logged as a warning and never fatal.
 
 Ctrl+C uses the same cleanup path as Ctrl+Q.
 
@@ -151,13 +151,13 @@ For names, roles, and spellings that recur across every session, drop them into 
 
 A self-contained `summary.html` is also written alongside `summary.md` (rendered by `scarecrow/html_report.py`, no extra LLM calls). It presents the same data with a sticky header, click-to-filter participant chips, a timeline-rail minute-by-minute view (collapsible per-minute `<details>`, fallback preview for non-transcript events), standalone `[TASK]` callouts between minute rows, a "Outcomes from this call" closing block for unanchored action items, and a sticky Tasks sidebar with bidirectional cross-links. Open in any browser; nothing external is fetched. `summary.md` remains the source of truth for downstream tooling (task review, summary review, weekly reports, Obsidian sync).
 
-On full quit, a 2-4 page digest `summary.pdf` is also generated in the session directory (summary, key points, tasks, outcomes, flagged moments — not the full transcript; same dark theme), rendered via headless Chrome after task review so it reflects the final reviewed Action Items. Config: `PDF_REPORT_ENABLED` (default `True`) and `PDF_CHROME_PATH` (default `None` = auto-discover Chrome/Chromium/Canary in `/Applications`) in `scarecrow/config.py`. If no Chrome is found the PDF is skipped with a warning — never fatal. Reprocess also regenerates the PDF.
+On full quit, a 2-4 page digest `summary.pdf` is also generated in the session directory (summary, key points, tasks, outcomes, flagged moments — not the full transcript; same dark theme), rendered via WeasyPrint after task review so it reflects the final reviewed Action Items. Config: `PDF_REPORT_ENABLED` (default `True`) in `scarecrow/config.py`. If PDF rendering fails, Scarecrow logs a warning and continues. Reprocess also regenerates the PDF.
 
 Two summarizer backends are available:
-- **MLX** (default): mlx-vlm with Gemma 4 26B MoE (4-bit). Apple Silicon native inference.
-- **GGUF**: llama-cpp-python fallback. Requires a GGUF model in the HuggingFace cache. Set `SUMMARIZER_BACKEND = "gguf"` in `scarecrow/config.py`.
+- **GGUF** (default): llama-cpp-python with Google's Gemma 4 26B-A4B MoE QAT build (`google/gemma-4-26B-A4B-it-qat-q4_0-gguf`, file `gemma-4-26B_q4_0-it.gguf`). The model is resolved directly from the HuggingFace cache by repo + filename (no snapshot-hash paths), falling back to a case-insensitive glob over the cache (`SUMMARIZER_MODEL_PATTERN`) for other builds. Part of the system-wide standardization on llama.cpp; same model as before, migrated MLX → GGUF.
+- **MLX**: mlx-vlm with Gemma 4 26B MoE (4-bit), Apple Silicon native inference. Set `SUMMARIZER_BACKEND = "mlx"` in `scarecrow/config.py`.
 
-Both backends load the model in-process — no server needed.
+Both backends load the model in-process — no server needed. KV-cache sizing is driven by `n_ctx` (auto-computed from transcript length plus `SUMMARIZER_OUTPUT_BUDGET`); the GGUF backend uses llama.cpp's default f16 KV cache, the faithful map of the MLX default (no TurboQuant KV quantization).
 
 If `OBSIDIAN_VAULT_DIR` is set in `scarecrow/config.py` (defaults to `~/Library/Mobile Documents/iCloud~md~obsidian/Documents/Transcriptions Summaries`), summaries are automatically copied into that directory. Set it to `None` to disable. **Note:** the default path is inside iCloud Drive, so summaries will sync to the cloud if that vault exists on your machine.
 
@@ -278,11 +278,13 @@ recordings/
     embeddings_sys.json  # voice embeddings sidecar written alongside the diarization sidecar (256-float vectors per cluster, ordered by label)
     summary.md           # LLM-generated session summary (auto-created on shutdown)
     summary.html         # self-contained HTML report rendered from summary.md
-    summary.pdf          # digest PDF — summary/key points/tasks/outcomes/flagged moments (headless Chrome; skipped if no Chrome)
+    summary.pdf          # digest PDF — summary/key points/tasks/outcomes/flagged moments (WeasyPrint; non-fatal on render failure)
     summary.generated.md # raw LLM draft preserved if summary review is used
     summary_review.json  # summary review metadata (if reviewed/canceled)
     task_review.json     # reviewed task list metadata (if reviewed)
 ```
+
+While a session is recording, a `.active` liveness marker (owner PID + start time) sits in its directory. `cleanup.py` and `report.py` skip any session whose `.active` PID is still alive (`os.kill(pid, 0)`), so an in-progress recording is never moved or rolled up out from under the running process. The marker is removed on finalize; a stale marker (dead PID, or none) leaves the session eligible for cleanup. It is gitignored (`*.active`).
 
 ### Transcript format (JSON Lines)
 
@@ -407,12 +409,12 @@ scarecrow/
   diarizer.py        # post-session speaker diarization via pyannote-audio; label_events()
   echo_filter.py     # bidirectional echo suppression for dual-channel audio (mic ↔ sys)
   html_report.py     # renders summary.html from summary.md + transcript events (no LLM calls)
-  pdf_report.py      # digest summary.pdf via headless Chrome (find_chrome discovery, graceful skip)
+  pdf_report.py      # digest summary.pdf via WeasyPrint (graceful skip on render failure)
   recorder.py        # sounddevice InputStream audio capture + WAV writing
   runtime.py         # HF offline bootstrap and parakeet model manager
   session.py         # timestamped session directories and transcript JSONL files
   speaker_review.py  # interactive post-diarization speaker-cluster review (stdin/stdout injectable)
-  summarizer.py      # LLM summarization (MLX default, GGUF fallback); permanent-context loading
+  summarizer.py      # LLM summarization (GGUF/llama.cpp default, MLX fallback); permanent-context loading
   summary_review.py  # interactive post-call summary review helpers
   sys_audio.py       # system audio capture (WAV archival + VAD drain buffer for transcription)
   task_review.py     # interactive post-call task review with LLM-assisted refinement
@@ -427,7 +429,7 @@ scripts/
   run_test_suite.sh  # isolated per-file test runner (always use this, never raw pytest)
   replay_test.py     # feed a recorded WAV through the VAD pipeline for offline regression testing
   vad_sweep.sh       # multi-session VAD parameter sweep with WER as primary metric
-  cleanup.py         # bulk-discard brief sessions to .discarded/ (recoverable)
+  cleanup.py         # bulk-discard brief sessions to .discarded/ (recoverable; skips live .active sessions)
   launch.sh          # iTerm2 launcher shim (workaround for Python 3.12 .pth regression)
 examples/
   scarecrow-iterm-profile.json  # iTerm2 dynamic profile template

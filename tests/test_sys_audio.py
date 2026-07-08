@@ -1,5 +1,6 @@
 """Unit tests for SystemAudioCapture and find_system_audio_device."""
 
+import threading
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -643,3 +644,137 @@ def test_callback_disk_pregain_buffer_postgain(
         np.sqrt(np.mean((pregain / 32768.0) ** 2)),
     )
     assert capture._chunk_energies[0] == pytest.approx(expected_rms, rel=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# Durable-close contract (INV-2 + INV-1)
+# ---------------------------------------------------------------------------
+
+
+def test_sys_soundfile_closed_once_by_writer(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """INV-2 GATE: stop() must NOT close the SoundFile; writer closes it exactly once.
+
+    With writer blocked and a short join timeout, stop() returns without
+    calling mock_file.close().  After the writer is released, close is
+    called exactly once — by the writer thread.
+    """
+    from scarecrow.sys_audio import SystemAudioCapture
+
+    _, mock_file = mock_sf
+    capture = SystemAudioCapture(output_path, device=0)
+    capture._writer_join_timeout = 0.2
+
+    block = threading.Event()
+    release = threading.Event()
+
+    def slow_write(data):
+        release.set()
+        block.wait()
+
+    mock_file.write.side_effect = slow_write
+    capture.start()
+
+    # Enqueue one chunk so the writer blocks inside slow_write
+    capture._write_queue.put(("audio", np.zeros((1024, 2), dtype="int16")))
+    release.wait(timeout=2)
+
+    capture.stop()
+
+    # stop() must NOT have called close on the SoundFile (writer owns it)
+    assert mock_file.close.call_count == 0, (
+        "stop() must not close the SoundFile while the writer thread is still alive"
+    )
+
+    # Unblock writer and wait for it to finish
+    block.set()
+    mock_file.write.side_effect = None
+    if capture._writer_thread is not None:
+        capture._writer_thread.join(timeout=5)
+
+    # Writer must have closed the file exactly once
+    assert mock_file.close.call_count == 1, (
+        "Writer thread must close the SoundFile exactly once"
+    )
+
+
+def test_sys_durable_close_signal(output_path: Path, mock_sd, mock_sf) -> None:
+    """Hung writer → is_durably_closed=False + marker present.
+    Clean close → is_durably_closed=True + marker removed.
+    """
+    from scarecrow.session import segment_wav_is_incomplete
+    from scarecrow.sys_audio import SystemAudioCapture
+
+    _, mock_file = mock_sf
+    capture = SystemAudioCapture(output_path, device=0)
+    capture._writer_join_timeout = 0.2
+
+    block = threading.Event()
+    release = threading.Event()
+
+    def slow_write(data):
+        release.set()
+        block.wait()
+
+    mock_file.write.side_effect = slow_write
+    capture.start()
+
+    marker_path = output_path.with_name(output_path.name + ".incomplete")
+    assert marker_path.exists(), "Incomplete marker must exist after start()"
+
+    # Enqueue one chunk and wait for writer to enter slow_write
+    capture._write_queue.put(("audio", np.zeros((1024, 2), dtype="int16")))
+    release.wait(timeout=2)
+
+    capture.stop()
+
+    # Writer still alive — segment is incomplete
+    assert capture.is_durably_closed is False
+    assert marker_path.exists(), "Marker must still exist while writer is hung"
+    assert segment_wav_is_incomplete(output_path) is True
+
+    # Unblock writer and wait for it to clean up
+    block.set()
+    mock_file.write.side_effect = None
+    if capture._writer_thread is not None:
+        capture._writer_thread.join(timeout=5)
+
+    assert capture.is_durably_closed is True
+    assert not marker_path.exists(), "Marker must be removed after clean writer close"
+    assert segment_wav_is_incomplete(output_path) is False
+
+
+# ---------------------------------------------------------------------------
+# INV-4: failed start() must not leak SoundFile fd or writer thread
+# ---------------------------------------------------------------------------
+
+
+def test_sys_failed_start_releases_resources(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """INV-4: InputStream construction failure releases all opened resources.
+
+    When InputStream raises, start() must:
+    - propagate the exception
+    - have closed the SoundFile (via the writer sentinel)
+    - have cleaned up the writer thread (_writer_thread is None)
+    - have set _stream to None
+    """
+    from scarecrow.sys_audio import SystemAudioCapture
+
+    mock_sd_module, _ = mock_sd
+    _, mock_file = mock_sf
+    mock_sd_module.InputStream.side_effect = RuntimeError("device gone")
+
+    capture = SystemAudioCapture(output_path, device=3)
+
+    with pytest.raises(RuntimeError, match="device gone"):
+        capture.start()
+
+    # SoundFile must have been closed by the writer thread
+    mock_file.close.assert_called()
+    # Writer thread must have been joined and cleared
+    assert capture._writer_thread is None
+    # Stream reference must be cleared
+    assert capture._stream is None

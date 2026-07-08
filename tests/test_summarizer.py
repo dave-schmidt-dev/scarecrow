@@ -53,10 +53,35 @@ def test_discover_gguf_finds_model(tmp_path: Path) -> None:
     gguf_file = snapshot_dir / "model.gguf"
     gguf_file.touch()
 
-    with patch("scarecrow.summarizer.Path.home", return_value=tmp_path):
+    with (
+        patch("scarecrow.summarizer.Path.home", return_value=tmp_path),
+        patch("scarecrow.summarizer._resolve_configured_gguf", return_value=None),
+    ):
         result = _discover_gguf()
 
     assert result == gguf_file
+
+
+def test_discover_gguf_finds_google_lowercase_repo(tmp_path: Path) -> None:
+    """The fallback glob is case-insensitive: the default uppercase '-GGUF'
+    pattern must match Google's lowercase '…-gguf' repo directory, and the
+    mid-name 'mmproj' projector sidecar must be skipped."""
+    hub_root = tmp_path / ".cache" / "huggingface" / "hub"
+    model_dir = hub_root / "models--google--gemma-4-26B-A4B-it-qat-q4_0-gguf"
+    snapshot_dir = model_dir / "snapshots" / "dfc0040"
+    snapshot_dir.mkdir(parents=True)
+    # Projector sidecar has 'mmproj' in the middle, not the start — must skip.
+    (snapshot_dir / "gemma-4-26B-it-mmproj.gguf").touch()
+    main_gguf = snapshot_dir / "gemma-4-26B_q4_0-it.gguf"
+    main_gguf.touch()
+
+    with (
+        patch("scarecrow.summarizer.Path.home", return_value=tmp_path),
+        patch("scarecrow.summarizer._resolve_configured_gguf", return_value=None),
+    ):
+        result = _discover_gguf()
+
+    assert result == main_gguf
 
 
 def test_discover_gguf_skips_mmproj(tmp_path: Path) -> None:
@@ -66,7 +91,10 @@ def test_discover_gguf_skips_mmproj(tmp_path: Path) -> None:
     snapshot_dir.mkdir(parents=True)
     (snapshot_dir / "mmproj-vision.gguf").touch()
 
-    with patch("scarecrow.summarizer.Path.home", return_value=tmp_path):
+    with (
+        patch("scarecrow.summarizer.Path.home", return_value=tmp_path),
+        patch("scarecrow.summarizer._resolve_configured_gguf", return_value=None),
+    ):
         result = _discover_gguf()
 
     assert result is None
@@ -79,15 +107,56 @@ def test_discover_gguf_skips_download_in_progress(tmp_path: Path) -> None:
     snapshot_dir.mkdir(parents=True)
     (snapshot_dir / "file.gguf.downloadInProgress").touch()
 
-    with patch("scarecrow.summarizer.Path.home", return_value=tmp_path):
+    with (
+        patch("scarecrow.summarizer.Path.home", return_value=tmp_path),
+        patch("scarecrow.summarizer._resolve_configured_gguf", return_value=None),
+    ):
         result = _discover_gguf()
 
     assert result is None
 
 
 def test_discover_gguf_returns_none_empty_cache(tmp_path: Path) -> None:
-    with patch("scarecrow.summarizer.Path.home", return_value=tmp_path):
+    with (
+        patch("scarecrow.summarizer.Path.home", return_value=tmp_path),
+        patch("scarecrow.summarizer._resolve_configured_gguf", return_value=None),
+    ):
         result = _discover_gguf()
+
+    assert result is None
+
+
+def test_resolve_configured_gguf_uses_repo_and_filename(tmp_path: Path) -> None:
+    """_resolve_configured_gguf resolves the configured repo+file via
+    huggingface_hub with local_files_only, and never hardcodes a snapshot hash."""
+    fake_path = tmp_path / "gemma-4-26B_q4_0-it.gguf"
+    fake_path.touch()
+
+    mock_dl = MagicMock(return_value=str(fake_path))
+    mock_hub = MagicMock()
+    mock_hub.hf_hub_download = mock_dl
+
+    from scarecrow.summarizer import _resolve_configured_gguf
+
+    with patch.dict("sys.modules", {"huggingface_hub": mock_hub}):
+        result = _resolve_configured_gguf()
+
+    assert result == fake_path
+    call_kwargs = mock_dl.call_args[1]
+    assert call_kwargs["repo_id"] == config.SUMMARIZER_GGUF_REPO_ID
+    assert call_kwargs["filename"] == config.SUMMARIZER_GGUF_FILENAME
+    assert call_kwargs["local_files_only"] is True
+
+
+def test_resolve_configured_gguf_returns_none_when_missing() -> None:
+    """When the file is not cached, hf_hub_download raises and we return None."""
+    mock_hub = MagicMock()
+    mock_hub.hf_hub_download.side_effect = RuntimeError("not cached")
+
+    from scarecrow.summarizer import _resolve_configured_gguf
+
+    with patch.dict("sys.modules", {"huggingface_hub": mock_hub}):
+        result = _resolve_configured_gguf()
 
     assert result is None
 

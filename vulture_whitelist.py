@@ -12,6 +12,7 @@ from scarecrow.diarizer import (
     save_speaker_overrides,
 )
 from scarecrow.recorder import AudioRecorder
+from scarecrow.session import segment_wav_is_incomplete
 
 # scarecrow/speaker_bootstrap.py — Phase 3 + Phase 4a + Phase 4b public surface
 from scarecrow.speaker_bootstrap import (
@@ -54,7 +55,9 @@ _ = (
     AudioRecorder.is_recording,
     AudioRecorder.is_paused,
     AudioRecorder.peak_level,
-    SystemAudioCapture,
+    AudioRecorder.is_durably_closed,
+    SystemAudioCapture.is_durably_closed,
+    segment_wav_is_incomplete,
     find_system_audio_device,
     TapHandle,
     create_system_tap,

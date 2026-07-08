@@ -17,6 +17,9 @@ uv.lock
 recordings/
 reports/
 
+# Active-session liveness markers (written by session.py, removed on finalize)
+*.active
+
 # IDE
 .idea/
 .vscode/
@@ -54,3 +57,7 @@ prompts/permanent-context.md
 # Test artifacts and local review/audit trail (not product)
 snapshot_report.html
 verifications/
+HISTORY.md
+TASKS.md
+history.md
+tasks.md

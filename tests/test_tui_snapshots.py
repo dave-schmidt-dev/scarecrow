@@ -17,8 +17,18 @@ from __future__ import annotations
 
 from datetime import datetime
 
+import pytest
+
 from scarecrow.app import ScarecrowApp
 from scarecrow.config import Config
+
+
+@pytest.fixture(autouse=True)
+def _stable_terminal_colors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep Textual SVG snapshots independent of the caller's terminal env."""
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("COLORTERM", "truecolor")
+    monkeypatch.setenv("TERM", "xterm-256color")
 
 
 def _make_cfg() -> Config:

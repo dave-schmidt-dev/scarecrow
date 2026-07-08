@@ -1,0 +1,126 @@
+"""Tests for session liveness guard (INV-5).
+
+Verifies that find_sessions() and session_is_live() together prevent live
+sessions from appearing as cleanup candidates, while stale/dead-PID markers
+and missing markers leave sessions cleanable.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from datetime import date
+from pathlib import Path
+
+# Mirror the import mechanism from test_report.py
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
+
+from report import find_sessions, session_is_live  # noqa: E402
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+_SESSION_NAME = "2026-07-01_10-00-00"
+_DATE_RANGE_START = date(2026, 7, 1)
+_DATE_RANGE_END = date(2026, 7, 1)
+
+
+def _make_session(recordings_dir: Path, name: str = _SESSION_NAME) -> Path:
+    """Create a minimal session dir with a low-word-count transcript."""
+    sess = recordings_dir / name
+    sess.mkdir(parents=True)
+    transcript = sess / "transcript.jsonl"
+    transcript.write_text(
+        json.dumps({"type": "session_start", "timestamp": "2026-07-01T10:00:00"})
+        + "\n",
+        encoding="utf-8",
+    )
+    return sess
+
+
+def _write_active_marker(sess: Path, pid: int) -> None:
+    marker = sess / ".active"
+    marker.write_text(
+        json.dumps({"pid": pid, "start": "2026-07-01T10:00:00"}),
+        encoding="utf-8",
+    )
+
+
+# ---------------------------------------------------------------------------
+# INV-5 GATE: live session is never returned by find_sessions
+# ---------------------------------------------------------------------------
+
+
+def test_live_session_never_discarded(tmp_path: Path) -> None:
+    """INV-5 GATE: a session whose .active PID is this process must be invisible
+    to find_sessions (and therefore to cleanup).
+    """
+    recordings_dir = tmp_path / "recordings"
+    recordings_dir.mkdir()
+    sess = _make_session(recordings_dir)
+
+    # This process is definitely alive
+    _write_active_marker(sess, os.getpid())
+
+    assert session_is_live(sess) is True, (
+        "session_is_live must return True when the marker PID is the live current process"  # noqa: E501
+    )
+
+    results = find_sessions(recordings_dir, _DATE_RANGE_START, _DATE_RANGE_END)
+    assert sess not in results, "find_sessions must NOT include a live session (INV-5)"
+
+
+# ---------------------------------------------------------------------------
+# Dead-PID marker leaves the session cleanable
+# ---------------------------------------------------------------------------
+
+
+def test_dead_pid_session_is_cleanable(tmp_path: Path) -> None:
+    """A .active marker whose PID has exited must not protect the session."""
+    recordings_dir = tmp_path / "recordings"
+    recordings_dir.mkdir()
+    sess = _make_session(recordings_dir)
+
+    # Spawn a trivial process and wait for it to exit — its PID is now dead
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    p.wait()
+    dead_pid = p.pid
+
+    _write_active_marker(sess, dead_pid)
+
+    assert session_is_live(sess) is False, (
+        "session_is_live must return False for a dead PID"
+    )
+
+    results = find_sessions(recordings_dir, _DATE_RANGE_START, _DATE_RANGE_END)
+    assert sess in results, (
+        "find_sessions must include a session with a stale (dead-PID) marker"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Missing marker leaves the session cleanable
+# ---------------------------------------------------------------------------
+
+
+def test_no_marker_session_is_cleanable(tmp_path: Path) -> None:
+    """A session dir with a transcript but no .active marker is cleanable."""
+    recordings_dir = tmp_path / "recordings"
+    recordings_dir.mkdir()
+    sess = _make_session(recordings_dir)
+
+    # No marker written
+    assert not (sess / ".active").exists()
+
+    assert session_is_live(sess) is False, (
+        "session_is_live must return False when no .active marker is present"
+    )
+
+    results = find_sessions(recordings_dir, _DATE_RANGE_START, _DATE_RANGE_END)
+    assert sess in results, (
+        "find_sessions must include a session with no .active marker"
+    )

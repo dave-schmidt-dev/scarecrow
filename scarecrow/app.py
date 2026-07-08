@@ -941,6 +941,7 @@ class ScarecrowApp(App[None]):
                 self._mic_recorder_missing = True
                 self._warn_transcript("Mic recorder unavailable — retrying")
             if self._session is not None:
+                new_rec = None
                 try:
                     seg_path = self._session.audio_path_for_segment(
                         self._current_segment
@@ -962,6 +963,9 @@ class ScarecrowApp(App[None]):
                         "Failed to recreate mic recorder on segment %d",
                         self._current_segment,
                     )
+                    if new_rec is not None:
+                        with contextlib.suppress(Exception):
+                            new_rec.stop()
             return
         # Don't restart when mic is intentionally muted — the stream is
         # stopped on purpose and stale-callback detection is irrelevant.

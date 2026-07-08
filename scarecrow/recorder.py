@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import queue
 import threading
 import time
@@ -64,6 +65,13 @@ class AudioRecorder:
         self._disk_write_failed: bool = False
         self._last_warning: str | None = None
         self._last_status_warning: str = ""
+
+        # Durable-close contract (INV-2: one owner closes; INV-1: no read until closed)
+        self._writer_join_timeout: float = 5.0
+        self._durable_close: bool = False
+        self._close_failed: bool = False
+        self._writer_crashed: bool = False
+        self._incomplete_marker_path: Path | None = None
 
         # Writer thread: pulls audio from queue, writes to SoundFile
         self._write_queue: queue.Queue[tuple[str, np.ndarray] | None] = queue.Queue(
@@ -154,25 +162,45 @@ class AudioRecorder:
     def _writer_loop(self) -> None:
         """Dedicated thread: pulls audio from queue, writes to SoundFile."""
         log = logging.getLogger(__name__)
-        while True:
-            item = self._write_queue.get()
-            if item is None:
-                # Sentinel: drain remaining items, then close file
-                while True:
-                    try:
-                        remaining = self._write_queue.get_nowait()
-                    except queue.Empty:
-                        break
-                    if remaining is not None:
-                        self._write_chunk(remaining[1], log)
-                break
-            _tag, data = item
-            self._write_chunk(data, log)
-
-        # Writer thread owns file closure
-        if self._sound_file is not None:
-            self._sound_file.close()
-            self._sound_file = None
+        try:
+            while True:
+                item = self._write_queue.get()
+                if item is None:
+                    # Sentinel: drain remaining items, then close file
+                    while True:
+                        try:
+                            remaining = self._write_queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        if remaining is not None:
+                            self._write_chunk(remaining[1], log)
+                    break
+                _tag, data = item
+                self._write_chunk(data, log)
+        except Exception:
+            self._writer_crashed = True
+            self._disk_write_failed = True
+            self._last_warning = (
+                "Audio writer thread crashed — recording may be incomplete"
+            )
+            log.exception("Writer thread crashed")
+        finally:
+            # Writer is the SOLE owner of the SoundFile handle (INV-2)
+            closed_ok = True
+            if self._sound_file is not None:
+                try:
+                    self._sound_file.close()
+                except Exception:
+                    closed_ok = False
+                    self._close_failed = True
+                    self._disk_write_failed = True
+                    log.exception("Failed to close sound file")
+                self._sound_file = None
+            if closed_ok and not self._writer_crashed:
+                self._durable_close = True
+                if self._incomplete_marker_path is not None:
+                    with contextlib.suppress(OSError):
+                        self._incomplete_marker_path.unlink()
 
     def _write_chunk(self, data: np.ndarray, log: logging.Logger) -> None:
         """Write a single audio chunk to the SoundFile."""
@@ -201,6 +229,18 @@ class AudioRecorder:
             subtype=self._cfg.SUBTYPE,
         )
 
+        # Reset durable-close flags for this recording run
+        self._durable_close = False
+        self._close_failed = False
+        self._writer_crashed = False
+
+        # Create incomplete marker — present means WAV has NOT been durably closed
+        self._incomplete_marker_path = self._output_path.with_name(
+            self._output_path.name + ".incomplete"
+        )
+        with contextlib.suppress(OSError):
+            self._incomplete_marker_path.write_text(f"pid={os.getpid()}\n")
+
         # Clear any stale queue items and start the writer thread
         while not self._write_queue.empty():
             try:
@@ -215,30 +255,47 @@ class AudioRecorder:
         )
         self._writer_thread.start()
 
-        self._stream = sd.InputStream(
-            samplerate=self._sample_rate,
-            channels=self._channels,
-            dtype="int16",
-            callback=self._callback,
-            device=self._device_id,
-        )
         try:
-            current_default = sd.default.device[0]
+            self._stream = sd.InputStream(
+                samplerate=self._sample_rate,
+                channels=self._channels,
+                dtype="int16",
+                callback=self._callback,
+                device=self._device_id,
+            )
+            try:
+                current_default = sd.default.device[0]
+            except Exception:
+                current_default = None
+            self._opened_device_id = (
+                self._device_id if self._device_id is not None else current_default
+            )
+            self._default_at_open = current_default
+
+            with self._lock:
+                self._recording = True
+                self._paused = False
+
+            with self._buffer_lock:
+                self._audio_chunks.clear()
+                self._chunk_energies.clear()
+            self._stream.start()
         except Exception:
-            current_default = None
-        self._opened_device_id = (
-            self._device_id if self._device_id is not None else current_default
-        )
-        self._default_at_open = current_default
-
-        with self._lock:
-            self._recording = True
-            self._paused = False
-
-        with self._buffer_lock:
-            self._audio_chunks.clear()
-            self._chunk_energies.clear()
-        self._stream.start()
+            # INV-4: failed start() must not leak the SoundFile fd or writer thread.
+            with self._lock:
+                self._recording = False
+            if self._stream is not None:
+                with contextlib.suppress(Exception):
+                    self._stream.stop()
+                    self._stream.close()
+                self._stream = None
+            # Signal the writer to drain + close the SoundFile it owns, then join it.
+            if self._writer_thread is not None:
+                self._write_queue.put(None)
+                self._writer_thread.join(timeout=self._writer_join_timeout)
+                if not self._writer_thread.is_alive():
+                    self._writer_thread = None
+            raise
 
     def _finalize_audio(self, chunks: list[np.ndarray]) -> np.ndarray:
         """Concatenate int16 chunks → float32, downsampled to STT rate if needed."""
@@ -379,22 +436,40 @@ class AudioRecorder:
             self._recording = False
 
         if self._stream is not None:
-            self._stream.stop()
-            self._stream.close()
+            try:
+                self._stream.stop()
+                self._stream.close()
+            except Exception:
+                logging.getLogger(__name__).exception("Error closing audio stream")
             self._stream = None
 
-        # Signal writer thread to flush and exit
         if self._writer_thread is not None:
             self._write_queue.put(None)
-            self._writer_thread.join(timeout=5.0)
-            self._writer_thread = None
-
-        # Safety net: close file if writer thread didn't (e.g., it hung)
-        if self._sound_file is not None:
-            self._sound_file.close()
-            self._sound_file = None
+            self._writer_thread.join(timeout=self._writer_join_timeout)
+            if self._writer_thread.is_alive():
+                # Writer still draining — do NOT touch the SoundFile (INV-2).
+                # Leave the .incomplete marker so downstream refuses the partial
+                # WAV (INV-1).
+                self._disk_write_failed = True
+                self._last_warning = "Recording did not close cleanly — disk too slow"
+                logging.getLogger(__name__).error(
+                    "Writer thread did not exit within %.1fs; segment left incomplete",
+                    self._writer_join_timeout,
+                )
+            else:
+                self._writer_thread = None
 
         return self._output_path
+
+    @property
+    def is_durably_closed(self) -> bool:
+        """True iff the writer thread flushed and closed the WAV cleanly.
+
+        Downstream (compress/diarize/summarize) MUST NOT read the WAV until
+        this is True. False after stop() means the writer hung or the close
+        failed — the segment is incomplete and must not be treated as final.
+        """
+        return self._durable_close
 
     @property
     def seconds_since_last_callback(self) -> float:

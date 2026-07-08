@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import os
 import re
 from datetime import datetime
 from pathlib import Path
@@ -13,6 +15,14 @@ if TYPE_CHECKING:
     from scarecrow.config import Config
 
 log = logging.getLogger(__name__)
+
+
+def segment_wav_is_incomplete(wav_path: Path) -> bool:
+    """True if a `.incomplete` marker sits next to *wav_path*.
+
+    A marker present means the writer never durably closed the WAV.
+    """
+    return wav_path.with_name(wav_path.name + ".incomplete").exists()
 
 
 class Session:
@@ -54,6 +64,13 @@ class Session:
                 "session_dir": str(self._session_dir),
             }
         )
+        with contextlib.suppress(OSError):
+            self.active_marker_path.write_text(
+                json.dumps(
+                    {"pid": os.getpid(), "start": now.isoformat(timespec="seconds")}
+                ),
+                encoding="utf-8",
+            )
 
     @property
     def session_dir(self) -> Path:
@@ -94,6 +111,11 @@ class Session:
     def transcript_path(self) -> Path:
         """Returns path to transcript.jsonl in session dir."""
         return self._session_dir / "transcript.jsonl"
+
+    @property
+    def active_marker_path(self) -> Path:
+        """Returns path to the .active liveness marker in session dir."""
+        return self._session_dir / ".active"
 
     @property
     def write_failed(self) -> bool:
@@ -224,6 +246,16 @@ class Session:
         wav_path = self.audio_path_for_segment(n)
         if not wav_path.exists():
             return None
+        if segment_wav_is_incomplete(wav_path):
+            log.error(
+                "Segment %d audio was not durably closed (.incomplete marker present); "
+                "refusing to compress a partial WAV — preserving raw data as .partial",
+                n,
+            )
+            partial = wav_path.with_name(wav_path.name + ".partial")
+            with contextlib.suppress(OSError):
+                wav_path.replace(partial)
+            return None
         flac_path = wav_path.with_suffix(".flac")
         try:
             data, samplerate = sf.read(wav_path)
@@ -243,6 +275,16 @@ class Session:
 
         wav_path = self.audio_sys_path_for_segment(n)
         if not wav_path.exists():
+            return None
+        if segment_wav_is_incomplete(wav_path):
+            log.error(
+                "Segment %d audio was not durably closed (.incomplete marker present); "
+                "refusing to compress a partial WAV — preserving raw data as .partial",
+                n,
+            )
+            partial = wav_path.with_name(wav_path.name + ".partial")
+            with contextlib.suppress(OSError):
+                wav_path.replace(partial)
             return None
         flac_path = wav_path.with_suffix(".flac")
         try:
@@ -293,3 +335,5 @@ class Session:
         if self._transcript_file is not None:
             self._transcript_file.close()
             self._transcript_file = None
+        with contextlib.suppress(OSError):
+            self.active_marker_path.unlink(missing_ok=True)

@@ -9,6 +9,7 @@ Supports two backends:
 from __future__ import annotations
 
 import contextlib
+import fnmatch
 import json
 import logging
 import os
@@ -74,7 +75,7 @@ def render_html_and_pdf_from_disk(
 
     Reads summary.md and transcript.jsonl from *session_dir*, re-renders
     summary.html, re-syncs Obsidian if configured, then generates summary.pdf
-    (if PDF_REPORT_ENABLED and a Chrome binary is available).
+    (if PDF_REPORT_ENABLED and WeasyPrint is available).
 
     This is the shared re-render path used both by:
     - app.py post-task-review (when task review rewrote the Action Items)
@@ -129,7 +130,7 @@ def render_html_and_pdf_from_disk(
         # Re-sync Obsidian from the updated summary.md.
         _sync_to_obsidian(summary_path, session_dir.name, obsidian_dir)
 
-        # Generate PDF (non-fatal if Chrome missing or disabled).
+        # Generate PDF (non-fatal if WeasyPrint is missing or rendering fails).
         _generate_pdf(
             session_dir,
             events,
@@ -220,11 +221,10 @@ def _generate_pdf(
 ) -> bool:
     """Generate summary.pdf in *session_dir* using a transient print-mode HTML.
 
-    Writes ``summary.print.html`` temporarily, invokes Chrome headless to
-    produce ``summary.pdf``, then deletes the intermediate file to keep the
-    session directory clean.
+    Writes ``summary.print.html`` temporarily, renders it with WeasyPrint, then
+    deletes the intermediate file to keep the session directory clean.
 
-    Returns True if the PDF was written, False otherwise (Chrome missing,
+    Returns True if the PDF was written, False otherwise (WeasyPrint missing,
     PDF disabled, or render error).  Never raises.
     """
 
@@ -239,15 +239,7 @@ def _generate_pdf(
             return False
 
         from scarecrow.html_report import render_session_report
-        from scarecrow.pdf_report import find_chrome, render_pdf
-
-        chrome = find_chrome(config.PDF_CHROME_PATH)
-        if chrome is None:
-            log.warning(
-                "PDF generation skipped: no Chrome/Chromium binary found. "
-                "Set PDF_CHROME_PATH in scarecrow/config.py to enable."
-            )
-            return False
+        from scarecrow.pdf_report import render_pdf
 
         _progress("Generating PDF report…")
 
@@ -267,7 +259,7 @@ def _generate_pdf(
             return False
 
         pdf_path = session_dir / "summary.pdf"
-        ok = render_pdf(print_html_path, pdf_path, chrome_path=chrome)
+        ok = render_pdf(print_html_path, pdf_path)
 
         # Always delete the transient file, success or not.
         with contextlib.suppress(OSError):
@@ -293,12 +285,72 @@ _MODEL_PATTERNS: dict[str, str] = {
 }
 
 
+def _resolve_configured_gguf() -> Path | None:
+    """Resolve the configured summarizer GGUF from the local HF cache.
+
+    Points directly at ``config.SUMMARIZER_GGUF_REPO_ID`` /
+    ``config.SUMMARIZER_GGUF_FILENAME`` and lets ``huggingface_hub`` resolve the
+    real on-disk path — following the ``snapshots/<hash>/…`` symlink — so no
+    snapshot hash is ever hardcoded. ``local_files_only=True`` guarantees this
+    never triggers or blocks on a network download: if the file is not yet fully
+    cached it returns ``None`` and the caller falls back to the glob scan (or
+    writes a retry summary).
+    """
+    repo_id = config.SUMMARIZER_GGUF_REPO_ID
+    filename = config.SUMMARIZER_GGUF_FILENAME
+    if not repo_id or not filename:
+        return None
+    try:
+        from huggingface_hub import hf_hub_download
+
+        resolved = Path(
+            hf_hub_download(
+                repo_id=repo_id,
+                filename=filename,
+                local_files_only=True,
+            )
+        )
+    except Exception:
+        log.debug(
+            "Configured GGUF %s/%s not resolvable from local cache",
+            repo_id,
+            filename,
+            exc_info=True,
+        )
+        return None
+    if resolved.is_file():
+        log.debug("Resolved configured GGUF: %s", resolved)
+        return resolved
+    return None
+
+
 def _discover_gguf(model_pattern: str | None = None) -> Path | None:
+    """Locate a summarizer GGUF on disk.
+
+    Resolution order (production path, ``model_pattern is None``):
+      1. The configured repo+file (``_resolve_configured_gguf``) — robust and
+         hash-free.
+      2. A case-insensitive glob over the HF hub cache using the fallback
+         pattern (or an explicit *model_pattern* for benchmark builds).
+
+    The glob is deliberately case-insensitive: the default pattern's uppercase
+    ``-GGUF`` must still match Google's lowercase ``…-gguf`` repo directory.
+    The ``mmproj`` (vision projector) sidecar is skipped wherever it appears in
+    the filename — Google ships it as ``gemma-4-26B-it-mmproj.gguf``, with
+    ``mmproj`` in the middle rather than at the start.
+    """
+    if model_pattern is None:
+        configured = _resolve_configured_gguf()
+        if configured is not None:
+            return configured
+
     hub_root = Path.home() / ".cache" / "huggingface" / "hub"
-    pattern = f"models--{model_pattern or config.SUMMARIZER_MODEL_PATTERN}"
-    for model_dir in hub_root.glob(pattern):
-        for gguf in model_dir.glob("snapshots/*/*.gguf"):
-            if gguf.name.startswith("mmproj"):
+    pattern = f"models--{model_pattern or config.SUMMARIZER_MODEL_PATTERN}".lower()
+    for model_dir in hub_root.glob("models--*"):
+        if not fnmatch.fnmatchcase(model_dir.name.lower(), pattern):
+            continue
+        for gguf in sorted(model_dir.glob("snapshots/*/*.gguf")):
+            if "mmproj" in gguf.name.lower():
                 continue
             if gguf.name.endswith(".downloadInProgress"):
                 continue

@@ -1,110 +1,37 @@
-"""Tests for pdf_report — Chrome-based PDF generation."""
+"""Tests for pdf_report — WeasyPrint-based PDF generation."""
 
 from __future__ import annotations
 
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
-
-from scarecrow.pdf_report import find_chrome, render_pdf
+from scarecrow.pdf_report import render_pdf
 
 # ---------------------------------------------------------------------------
-# find_chrome
+# render_pdf
 # ---------------------------------------------------------------------------
-
-
-def test_find_chrome_returns_config_override_when_file_exists(tmp_path: Path) -> None:
-    """find_chrome must return the override path when the file exists."""
-    fake_chrome = tmp_path / "chrome"
-    fake_chrome.write_text("#!/bin/sh\n", encoding="utf-8")
-    result = find_chrome(config_override=str(fake_chrome))
-    assert result == str(fake_chrome)
-
-
-def test_find_chrome_ignores_missing_override_and_falls_back(tmp_path: Path) -> None:
-    """find_chrome must warn and fall back to known-path discovery on a
-    missing override."""
-    missing = str(tmp_path / "no_such_chrome")
-    # With no known paths present either, result should be None.
-    with patch("scarecrow.pdf_report._KNOWN_PATHS", []):
-        result = find_chrome(config_override=missing)
-    assert result is None
-
-
-def test_find_chrome_returns_none_when_nothing_found() -> None:
-    """find_chrome must return None if neither override nor known paths exist."""
-    with patch("scarecrow.pdf_report._KNOWN_PATHS", ["/nonexistent/chrome"]):
-        result = find_chrome()
-    assert result is None
-
-
-def test_find_chrome_discovers_first_existing_known_path(tmp_path: Path) -> None:
-    """find_chrome must return the first known-path binary that exists on disk."""
-    chrome_a = tmp_path / "chrome_a"
-    chrome_a.write_text("#!/bin/sh\n", encoding="utf-8")
-    chrome_b = tmp_path / "chrome_b"
-    chrome_b.write_text("#!/bin/sh\n", encoding="utf-8")
-    with patch(
-        "scarecrow.pdf_report._KNOWN_PATHS",
-        ["/nonexistent/first", str(chrome_a), str(chrome_b)],
-    ):
-        result = find_chrome()
-    assert result == str(chrome_a)
-
-
-# ---------------------------------------------------------------------------
-# render_pdf — graceful failure cases (no Chrome required)
-# ---------------------------------------------------------------------------
-
-
-def test_render_pdf_returns_false_for_missing_binary(tmp_path: Path) -> None:
-    """render_pdf must return False (not raise) when the Chrome binary is absent."""
-    html = tmp_path / "test.html"
-    html.write_text("<html><body>hi</body></html>", encoding="utf-8")
-    pdf = tmp_path / "out.pdf"
-    result = render_pdf(html, pdf, chrome_path="/nonexistent/chrome/binary")
-    assert result is False
-    assert not pdf.exists()
 
 
 def test_render_pdf_returns_false_for_missing_html(tmp_path: Path) -> None:
     """render_pdf must return False when the source HTML file does not exist."""
-    # Use a real chrome path if available, otherwise the missing-HTML guard fires first.
     html = tmp_path / "nonexistent.html"
     pdf = tmp_path / "out.pdf"
-    result = render_pdf(html, pdf, chrome_path="/nonexistent/chrome/binary")
+    result = render_pdf(html, pdf)
     assert result is False
 
 
-def test_render_pdf_returns_false_when_no_chrome_found(tmp_path: Path) -> None:
-    """render_pdf returns False gracefully when find_chrome returns None."""
+def test_render_pdf_returns_false_when_weasyprint_unavailable(tmp_path: Path) -> None:
+    """render_pdf returns False gracefully when WeasyPrint cannot be imported."""
     html = tmp_path / "test.html"
     html.write_text("<html><body>hi</body></html>", encoding="utf-8")
     pdf = tmp_path / "out.pdf"
-    # Patch config to have no chrome path and no known paths.
-    with (
-        patch("scarecrow.pdf_report._KNOWN_PATHS", []),
-        patch("scarecrow.pdf_report.find_chrome", return_value=None),
-    ):
+    with patch.dict("sys.modules", {"weasyprint": None}):
         result = render_pdf(html, pdf)
     assert result is False
 
 
-# ---------------------------------------------------------------------------
-# render_pdf — real Chrome render test (skips when Chrome absent)
-# ---------------------------------------------------------------------------
-
-_CHROME_PATH = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-_CHROME_AVAILABLE = Path(_CHROME_PATH).is_file()
-
-
-@pytest.mark.skipif(
-    not _CHROME_AVAILABLE,
-    reason="Google Chrome not installed at expected path — skipping real PDF render",
-)
 def test_render_pdf_produces_valid_pdf_file(tmp_path: Path) -> None:
-    """Real Chrome render: generates a PDF that starts with %PDF."""
+    """WeasyPrint render: generates a PDF that starts with %PDF."""
     html = tmp_path / "test.html"
     html.write_text(
         "<!doctype html><html><head>"
@@ -114,8 +41,8 @@ def test_render_pdf_produces_valid_pdf_file(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     pdf = tmp_path / "out.pdf"
-    result = render_pdf(html, pdf, chrome_path=_CHROME_PATH, timeout=60.0)
-    assert result is True, "render_pdf returned False — check Chrome output"
+    result = render_pdf(html, pdf)
+    assert result is True, "render_pdf returned False — check WeasyPrint output"
     assert pdf.exists(), "PDF file was not created"
     assert pdf.stat().st_size > 0, "PDF file is empty"
     magic = pdf.read_bytes()[:4]
@@ -211,7 +138,7 @@ def test_render_html_and_pdf_from_disk_rerenders_html(tmp_path: Path) -> None:
     """render_html_and_pdf_from_disk must re-render summary.html from the
     on-disk summary.md (the shared re-render helper used by app.py phase-2
     shutdown and scripts/resummarize.py). PDF generation is disabled here so
-    the test does not depend on Chrome."""
+    this test focuses only on the HTML refresh contract."""
     import json
 
     from scarecrow.summarizer import render_html_and_pdf_from_disk

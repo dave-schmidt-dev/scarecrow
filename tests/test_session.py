@@ -1,6 +1,7 @@
 """Unit tests for Session."""
 
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -482,4 +483,91 @@ def test_append_event_handles_open_failure(tmp_path: Path) -> None:
 
     assert session.write_failed is True, (
         "write_failed must be True after open() raises OSError"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Durable-close gate in compress_audio_segment / compress_sys_audio_segment
+# ---------------------------------------------------------------------------
+
+
+def test_compress_refuses_incomplete_segment(tmp_path: Path) -> None:
+    """compress_audio_segment and compress_sys_audio_segment must return None
+    and move the WAV to .partial when a .incomplete marker is present (INV-1).
+    """
+    import numpy as np
+    import soundfile as sf
+
+    from scarecrow.session import Session, segment_wav_is_incomplete
+
+    session = Session(base_dir=tmp_path)
+
+    # --- mic segment ---
+    wav_mic = session.audio_path_for_segment(1)
+    audio = np.zeros(16000, dtype=np.float32)
+    sf.write(wav_mic, audio, 16000)
+    # Simulate writer that never durably closed
+    marker_mic = wav_mic.with_name(wav_mic.name + ".incomplete")
+    marker_mic.write_text("pid=99999\n")
+
+    assert segment_wav_is_incomplete(wav_mic) is True
+
+    result = session.compress_audio_segment(1)
+
+    assert result is None, "compress_audio_segment must return None for incomplete WAV"
+    partial_mic = wav_mic.with_name(wav_mic.name + ".partial")
+    assert partial_mic.exists(), "WAV must be moved to .partial to preserve raw bytes"
+    assert not wav_mic.exists(), "Original WAV must not remain after moving to .partial"
+    flac_mic = wav_mic.with_suffix(".flac")
+    assert not flac_mic.exists(), "No FLAC must be written for an incomplete segment"
+
+    # --- sys segment ---
+    wav_sys = session.audio_sys_path_for_segment(1)
+    sf.write(wav_sys, np.zeros((16000, 2), dtype=np.float32), 48000)
+    marker_sys = wav_sys.with_name(wav_sys.name + ".incomplete")
+    marker_sys.write_text("pid=99999\n")
+
+    assert segment_wav_is_incomplete(wav_sys) is True
+
+    result_sys = session.compress_sys_audio_segment(1)
+
+    assert result_sys is None, (
+        "compress_sys_audio_segment must return None for incomplete WAV"
+    )
+    partial_sys = wav_sys.with_name(wav_sys.name + ".partial")
+    assert partial_sys.exists(), "Sys WAV must be moved to .partial"
+    assert not wav_sys.exists()
+    flac_sys = wav_sys.with_suffix(".flac")
+    assert not flac_sys.exists()
+
+    session.finalize()
+
+
+# ---------------------------------------------------------------------------
+# .active liveness marker (INV-5)
+# ---------------------------------------------------------------------------
+
+
+def test_active_marker_created_on_start(tmp_path: Path) -> None:
+    """Constructing a Session creates .active with the current PID."""
+    session = Session(base_dir=tmp_path)
+    assert session.active_marker_path.exists(), (
+        ".active marker must exist after __init__"
+    )
+    data = json.loads(session.active_marker_path.read_text(encoding="utf-8"))
+    assert data["pid"] == os.getpid(), "marker pid must match current process"
+    session.finalize()
+
+
+def test_active_marker_removed_on_finalize(tmp_path: Path) -> None:
+    """finalize() removes the .active marker.
+
+    Note: discard-quit also removes the marker because it calls finalize() via
+    the cleanup_after_exit step list — no separate discard() path is needed.
+    """
+    session = Session(base_dir=tmp_path)
+    assert session.active_marker_path.exists()
+    session.finalize()
+    assert not session.active_marker_path.exists(), (
+        ".active marker must be removed after finalize()"
     )

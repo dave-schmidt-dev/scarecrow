@@ -30,6 +30,7 @@ from report import (  # noqa: E402
     extract_transcript_preview,
     find_sessions,
     read_session_meta,
+    session_is_live,
 )
 
 
@@ -199,6 +200,9 @@ def main() -> int:
     for meta in candidates:
         src = meta["dir"]
         dest = discarded_dir / src.name
+        if session_is_live(src):
+            print(f"  Skipping {src.name}: recording is still active", file=sys.stderr)
+            continue
         try:
             shutil.move(str(src), str(dest))
             moved += 1

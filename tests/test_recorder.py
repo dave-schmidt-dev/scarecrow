@@ -1,5 +1,6 @@
 """Unit tests for AudioRecorder using mocked sounddevice."""
 
+import threading
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -860,3 +861,220 @@ def test_callback_disk_pregain_buffer_postgain(tmp_path: Path) -> None:
             expected_rms,
             rel=1e-5,
         )
+
+
+# ---------------------------------------------------------------------------
+# Durable-close contract (INV-2 + INV-1)
+# ---------------------------------------------------------------------------
+
+
+def _make_recorder_with_real_wav_path(tmp_path: Path, mock_sd, mock_sf):
+    """Helper: create AudioRecorder whose _output_path is a real tmp file path."""
+    _, mock_file = mock_sf
+    wav_path = tmp_path / "audio.wav"
+    recorder = AudioRecorder(wav_path)
+    return recorder, wav_path, mock_file
+
+
+def test_soundfile_closed_once_by_writer(tmp_path: Path, mock_sd, mock_sf) -> None:
+    """INV-2 GATE: stop() must NOT close the SoundFile; writer closes it exactly once.
+
+    With writer blocked inside a slow write and a short join timeout, stop()
+    must return without calling mock_file.close().  After the writer is
+    released and joins, close must have been called exactly once — by the
+    writer thread.
+    """
+    _, mock_file = mock_sf
+    wav_path = tmp_path / "audio.wav"
+    recorder = AudioRecorder(wav_path)
+    recorder._writer_join_timeout = 0.2
+
+    block = threading.Event()
+    release = threading.Event()
+
+    def slow_write(data):
+        release.set()
+        block.wait()
+
+    mock_file.write.side_effect = slow_write
+    recorder.start()
+
+    # Enqueue one chunk so the writer blocks inside slow_write
+    recorder._write_queue.put(("audio", np.zeros((1, 1), dtype="int16")))
+    release.wait(timeout=2)
+
+    # stop() returns while writer is still blocked (join timeout)
+    recorder.stop()
+
+    # stop() must NOT have called close on the SoundFile (writer owns it)
+    assert mock_file.close.call_count == 0, (
+        "stop() must not close the SoundFile while the writer thread is still alive"
+    )
+
+    # Unblock writer and wait for it to finish
+    block.set()
+    mock_file.write.side_effect = None
+    if recorder._writer_thread is not None:
+        recorder._writer_thread.join(timeout=5)
+
+    # Writer must have closed the file exactly once
+    assert mock_file.close.call_count == 1, (
+        "Writer thread must close the SoundFile exactly once"
+    )
+
+
+def test_durable_close_before_downstream_read(tmp_path: Path, mock_sd, mock_sf) -> None:
+    """INV-1 GATE: incomplete stop leaves is_durably_closed=False + marker present.
+
+    Hung writer → is_durably_closed is False and .incomplete marker exists.
+    After releasing the writer and joining → marker is gone and
+    is_durably_closed is True.
+    """
+    _, mock_file = mock_sf
+    wav_path = tmp_path / "audio.wav"
+    recorder = AudioRecorder(wav_path)
+    recorder._writer_join_timeout = 0.2
+
+    block = threading.Event()
+    release = threading.Event()
+
+    def slow_write(data):
+        release.set()
+        block.wait()
+
+    mock_file.write.side_effect = slow_write
+    recorder.start()
+
+    marker_path = wav_path.with_name(wav_path.name + ".incomplete")
+    assert marker_path.exists(), "Incomplete marker must exist after start()"
+
+    # Enqueue one chunk and wait for writer to enter slow_write
+    recorder._write_queue.put(("audio", np.zeros((1, 1), dtype="int16")))
+    release.wait(timeout=2)
+
+    recorder.stop()
+
+    # Writer still alive — segment is incomplete
+    assert recorder.is_durably_closed is False
+    assert marker_path.exists(), "Marker must still exist while writer is hung"
+
+    from scarecrow.session import segment_wav_is_incomplete
+
+    assert segment_wav_is_incomplete(wav_path) is True
+
+    # Unblock writer and wait for it to clean up
+    block.set()
+    mock_file.write.side_effect = None
+    if recorder._writer_thread is not None:
+        recorder._writer_thread.join(timeout=5)
+
+    assert recorder.is_durably_closed is True
+    assert not marker_path.exists(), "Marker must be removed after clean writer close"
+    assert segment_wav_is_incomplete(wav_path) is False
+
+
+def test_writer_crash_marks_incomplete(tmp_path: Path, mock_sd, mock_sf) -> None:
+    """A non-OSError exception in the writer loop sets is_durably_closed=False,
+    leaves the .incomplete marker, and sets _disk_write_failed=True.
+    """
+    _, mock_file = mock_sf
+    wav_path = tmp_path / "audio.wav"
+    recorder = AudioRecorder(wav_path)
+
+    mock_file.write.side_effect = RuntimeError("unexpected crash")
+    recorder.start()
+
+    indata = np.ones((1024, 1), dtype="int16") * 500
+    recorder._callback(indata, 1024, None, None)
+
+    recorder.stop()
+
+    assert recorder.is_durably_closed is False
+    marker_path = wav_path.with_name(wav_path.name + ".incomplete")
+    assert marker_path.exists(), "Marker must persist after writer crash"
+    assert recorder._disk_write_failed is True
+
+
+def test_clean_stop_removes_marker_and_is_durable(
+    tmp_path: Path, mock_sd, mock_sf
+) -> None:
+    """Normal start/stop: is_durably_closed=True and .incomplete marker is removed."""
+    wav_path = tmp_path / "audio.wav"
+    recorder = AudioRecorder(wav_path)
+    recorder.start()
+
+    marker_path = wav_path.with_name(wav_path.name + ".incomplete")
+    assert marker_path.exists(), "Marker must exist after start()"
+
+    indata = np.ones((1024, 1), dtype="int16") * 500
+    recorder._callback(indata, 1024, None, None)
+
+    recorder.stop()
+
+    assert recorder.is_durably_closed is True
+    assert not marker_path.exists(), "Marker must be removed after clean stop"
+
+
+# ---------------------------------------------------------------------------
+# INV-4: failed start() must not leak SoundFile fd or writer thread
+# ---------------------------------------------------------------------------
+
+
+def test_failed_start_releases_resources(tmp_path: Path, mock_sd, mock_sf) -> None:
+    """INV-4 GATE: InputStream construction failure releases all opened resources.
+
+    When InputStream raises, start() must:
+    - propagate the exception
+    - have closed the SoundFile (via the writer sentinel)
+    - have cleaned up the writer thread (_writer_thread is None)
+    - have set _stream to None
+    - have removed the .incomplete marker (writer closed cleanly → is_durably_closed)
+    """
+    mock_sd_module, mock_file = mock_sd[0], mock_sf[1]
+    mock_sd_module.InputStream.side_effect = RuntimeError("device gone")
+
+    wav_path = tmp_path / "audio.wav"
+    recorder = AudioRecorder(wav_path)
+
+    with pytest.raises(RuntimeError, match="device gone"):
+        recorder.start()
+
+    # SoundFile must have been closed by the writer thread
+    mock_file.close.assert_called()
+    # Writer thread must have been joined and cleared
+    assert recorder._writer_thread is None
+    # Stream reference must be cleared
+    assert recorder._stream is None
+    # Writer closed the empty file cleanly → durable close → marker removed
+    assert recorder.is_durably_closed is True
+    marker_path = wav_path.with_name(wav_path.name + ".incomplete")
+    assert not marker_path.exists(), (
+        "Incomplete marker must be removed after clean writer close"
+    )
+
+
+def test_failed_stream_start_releases_resources(
+    tmp_path: Path, mock_sd, mock_sf
+) -> None:
+    """INV-4: stream.start() failure releases all opened resources.
+
+    When stream.start() raises after InputStream() succeeded, start() must:
+    - propagate the exception
+    - have stopped and closed the constructed stream
+    - have closed the SoundFile (via the writer sentinel)
+    - have set _writer_thread to None and _stream to None
+    """
+    _, mock_stream = mock_sd
+    _, mock_file = mock_sf
+    mock_stream.start.side_effect = RuntimeError("cannot start")
+
+    wav_path = tmp_path / "audio.wav"
+    recorder = AudioRecorder(wav_path)
+
+    with pytest.raises(RuntimeError, match="cannot start"):
+        recorder.start()
+
+    # The constructed stream must have been stopped and closed in teardown
+    mock_file.close.assert_called()
+    assert recorder._writer_thread is None
+    assert recorder._stream is None

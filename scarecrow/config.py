@@ -103,13 +103,29 @@ class Config:
         )
     )
 
-    # Summarizer (local LLM — MLX via mlx-vlm, or GGUF via llama-cpp-python)
-    SUMMARIZER_BACKEND: str = "mlx"  # "mlx" or "gguf"
+    # Summarizer (local LLM — GGUF via llama-cpp-python, or MLX via mlx-vlm)
+    # Same model (Gemma 4 26B-A4B MoE), migrated MLX → GGUF/llama.cpp as part of
+    # the system-wide standardization on llama.cpp. The model-study verdict kept
+    # Gemma for summarization; this is a runtime/quant change, not a model swap.
+    SUMMARIZER_BACKEND: str = "gguf"  # "gguf" or "mlx"
+    # Primary GGUF: resolved directly from the HF cache by repo + filename via
+    # huggingface_hub (no snapshot-hash hardcoding). Google's QAT Q4_0 build.
+    SUMMARIZER_GGUF_REPO_ID: str = "google/gemma-4-26B-A4B-it-qat-q4_0-gguf"
+    SUMMARIZER_GGUF_FILENAME: str = "gemma-4-26B_q4_0-it.gguf"
+    # Fallback glob over the HF hub cache when the repo+file above is absent
+    # (e.g. benchmark builds). Matched case-INSENSITIVELY, so this uppercase
+    # "-GGUF" still finds Google's lowercase "-gguf" repo directory.
     SUMMARIZER_MODEL_PATTERN: str = "*gemma-4-*-GGUF"  # GGUF fallback pattern
-    SUMMARIZER_OUTPUT_BUDGET: int = 4096  # max tokens for summary output
+    SUMMARIZER_OUTPUT_BUDGET: int = (
+        4096  # max tokens for summary output (both backends)
+    )
     SUMMARIZER_CHARS_PER_TOKEN: int = 4  # rough heuristic for token estimation
+    # KV-cache sizing is driven by n_ctx (see summarizer._compute_ctx_size, which
+    # already budgets SUMMARIZER_OUTPUT_BUDGET) for both backends. The GGUF backend
+    # uses llama.cpp's default f16 KV cache — the faithful map of the MLX default
+    # (SUMMARIZER_MLX_KV_BITS = None, i.e. no TurboQuant KV quantization).
     SUMMARIZER_MLX_MODEL_ID: str = "mlx-community/gemma-4-26b-a4b-it-4bit"
-    SUMMARIZER_MLX_KV_BITS: float | None = None  # TurboQuant KV cache quantization bits
+    SUMMARIZER_MLX_KV_BITS: float | None = None  # MLX-only: TurboQuant KV cache bits
 
     # Diarization (pyannote-audio, optional)
     DIARIZATION_MODEL: str = "pyannote/speaker-diarization-3.1"
@@ -125,8 +141,6 @@ class Config:
 
     # PDF report generation on session end (Task 5)
     PDF_REPORT_ENABLED: bool = True
-    # Path to Chrome/Chromium binary for PDF rendering.  None = auto-discover.
-    PDF_CHROME_PATH: str | None = None
 
 
 # Module-level instance — all existing ``config.FOO`` references resolve here.
@@ -160,6 +174,8 @@ WRITER_QUEUE_SIZE = config.WRITER_QUEUE_SIZE
 DIVIDER_INTERVAL = config.DIVIDER_INTERVAL
 DEFAULT_RECORDINGS_DIR = config.DEFAULT_RECORDINGS_DIR
 SUMMARIZER_BACKEND = config.SUMMARIZER_BACKEND
+SUMMARIZER_GGUF_REPO_ID = config.SUMMARIZER_GGUF_REPO_ID
+SUMMARIZER_GGUF_FILENAME = config.SUMMARIZER_GGUF_FILENAME
 SUMMARIZER_MODEL_PATTERN = config.SUMMARIZER_MODEL_PATTERN
 SUMMARIZER_OUTPUT_BUDGET = config.SUMMARIZER_OUTPUT_BUDGET
 SUMMARIZER_CHARS_PER_TOKEN = config.SUMMARIZER_CHARS_PER_TOKEN
@@ -171,4 +187,3 @@ DIARIZATION_MODEL = config.DIARIZATION_MODEL
 DIARIZATION_DEVICE = config.DIARIZATION_DEVICE
 TWO_COLUMN_BUCKET_SECONDS = config.TWO_COLUMN_BUCKET_SECONDS
 PDF_REPORT_ENABLED = config.PDF_REPORT_ENABLED
-PDF_CHROME_PATH = config.PDF_CHROME_PATH

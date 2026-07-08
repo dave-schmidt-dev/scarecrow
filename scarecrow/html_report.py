@@ -663,7 +663,12 @@ _CSS_PRINT = """
 /* Force dark background colors to survive printing. */
 * { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
 
-@page { margin: 18mm 15mm; }
+@page {
+  margin: 18mm 15mm;
+  background: var(--bg);
+}
+
+html, body { background: var(--bg); }
 
 /* Break avoidance — keep callouts together across pages. */
 .task-callout, .task-flag-callout, .task-callout.outcome,
@@ -689,12 +694,36 @@ _CSS_PRINT = """
 .tasks-frame { display: block; width: 100%; margin: 0 0 24px; }
 .tasks { position: static; max-height: none; overflow: visible; }
 
-/* Spacing between the major sections. */
-.summary, .minutes { padding-top: 0; margin: 0 0 24px; }
+/* Spacing between the major sections. The print PDF has a full-bleed dark
+   content block, so prose sections need their own inset instead of relying on
+   the screen layout's outer page padding. */
+.summary, .minutes {
+  padding: 20px 28px;
+  margin: 0 0 24px;
+  box-sizing: border-box;
+}
 .data { margin: 24px 0 0; }
 
 /* Flagged moments — digest section replacing the full timeline. */
 .flagged h2::before { content: "⚑  "; color: var(--accent2); }
+
+/* WeasyPrint renders dark fills crisply; give text inside filled pills/callouts
+   a little more breathing room so letters don't sit tight against color blocks. */
+.chip, code, .task-link, .tasklist .from-transcript {
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
+.line.note .text, .line.task .text, .line.context .text {
+  padding: 6px 12px;
+}
+.task-callout, .task-flag-callout {
+  padding-top: 12px;
+  padding-right: 16px;
+  padding-bottom: 12px;
+}
+.task-callout .text, .task-flag-callout .text {
+  padding: 2px 0;
+}
 
 /* Hide interactive-only chrome that is meaningless on paper. */
 .toggle-all { display: none; }
