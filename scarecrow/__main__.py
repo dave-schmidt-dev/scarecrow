@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from scarecrow.runtime import configure_runtime_environment
+from scarecrow.session import resolve_audio_path
 
 configure_runtime_environment()
 
@@ -75,12 +76,10 @@ def _count_segments(transcript: Path) -> int:
 
 def _detect_sys_audio(session_dir: Path, n_segments: int) -> bool:
     """Check whether the session has system audio files."""
-    for seg in range(1, n_segments + 1):
-        suffix = f"_seg{seg}" if seg > 1 else ""
-        for ext in (".flac", ".wav"):
-            if (session_dir / f"audio_sys{suffix}{ext}").exists():
-                return True
-    return False
+    return any(
+        resolve_audio_path(session_dir, "sys", seg) is not None
+        for seg in range(1, n_segments + 1)
+    )
 
 
 def _print_progress(msg: str) -> None:
@@ -458,6 +457,11 @@ def main() -> None:
                 app.post_exit_cleanup()  # Phase 2: compress + maybe summarize
             except Exception:
                 logging.getLogger(__name__).exception("Phase 2 cleanup failed")
+                print(
+                    "  ⚠ Post-processing failed (details in debug.log) — your "
+                    "recording and transcript are safe.",
+                    flush=True,
+                )
             # Re-collect metrics after compression so FLAC sizes are shown
             app._shutdown_summary = app._collect_shutdown_metrics()
             if app._shutdown_summary:

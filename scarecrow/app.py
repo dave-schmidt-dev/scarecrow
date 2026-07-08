@@ -36,7 +36,7 @@ from scarecrow import config
 from scarecrow.config import Config
 from scarecrow.echo_filter import EchoFilter
 from scarecrow.recorder import AudioRecorder
-from scarecrow.session import Session
+from scarecrow.session import Session, resolve_audio_path
 from scarecrow.transcriber import TranscriberBindings
 from scarecrow.two_column_view import TwoColumnView
 
@@ -503,6 +503,8 @@ class ScarecrowApp(App[None]):
         self._recording_start_time: float | None = None
         self._disk_warn_shown: bool = False
         self._session_disk_warn_shown: bool = False
+        self._sys_disk_warn_shown: bool = False
+        self._sys_drop_warn_shown: bool = False
         self._circuit_breaker_shown: bool = False
         self._mic_recorder_missing: bool = False
         self._last_divider_elapsed: int = -self._cfg.DIVIDER_INTERVAL
@@ -928,6 +930,19 @@ class ScarecrowApp(App[None]):
         ):
             self._session_disk_warn_shown = True
             self._warn_transcript("Transcript write failed \u2014 disk may be full")
+
+        if self._sys_capture is not None:
+            if self._sys_capture.disk_write_failed and not self._sys_disk_warn_shown:
+                self._sys_disk_warn_shown = True
+                self._warn_transcript(
+                    "System-audio write failed \u2014 disk may be full"
+                )
+            dropped = self._sys_capture.frames_dropped
+            if dropped > 0 and not self._sys_drop_warn_shown:
+                self._sys_drop_warn_shown = True
+                self._warn_transcript(
+                    f"System audio dropped {dropped} frame(s) (writer queue full)"
+                )
 
     def _check_device_loss(self) -> None:
         """Detect audio device change or loss and restart stream."""
@@ -2474,21 +2489,10 @@ class ScarecrowApp(App[None]):
             try:
                 for seg in range(1, n_seg + 1):
                     label = f" (seg {seg})" if n_seg > 1 else ""
-                    mic_wav = self._session.audio_path_for_segment(seg)
-                    mic_flac = mic_wav.with_suffix(".flac")
                     # Show FLAC if it exists (post-compression), otherwise WAV
-                    for tag, flac, wav in [
-                        ("Mic audio", mic_flac, mic_wav),
-                        (
-                            "Sys audio",
-                            self._session.audio_sys_path_for_segment(seg).with_suffix(
-                                ".flac"
-                            ),
-                            self._session.audio_sys_path_for_segment(seg),
-                        ),
-                    ]:
-                        path = flac if flac.exists() else wav
-                        if path.exists():
+                    for tag, channel in [("Mic audio", "mic"), ("Sys audio", "sys")]:
+                        path = resolve_audio_path(session_dir, channel, seg)
+                        if path is not None and path.exists():
                             sz = path.stat().st_size / (1024 * 1024)
                             lines.append(f"  {tag}{label}:  {path.name} ({sz:.1f} MB)")
             except (OSError, TypeError):
@@ -2498,6 +2502,18 @@ class ScarecrowApp(App[None]):
             if transcript_path.exists():
                 size_kb = transcript_path.stat().st_size / 1024
                 lines.append(f"  Transcript:  {transcript_path} ({size_kb:.1f} KB)")
+
+        if self._sys_capture is not None:
+            if self._sys_capture.disk_write_failed:
+                lines.append(
+                    "  ⚠ System audio: writer reported a write failure — "
+                    "check the .wav/.flac for this session."
+                )
+            elif self._sys_capture.frames_dropped > 0:
+                lines.append(
+                    f"  ⚠ System audio: {self._sys_capture.frames_dropped} "
+                    "frame(s) were dropped during recording."
+                )
 
         return "\n".join(lines)
 
@@ -2592,14 +2608,28 @@ class ScarecrowApp(App[None]):
             label = f" (seg {seg})" if n_segments > 1 else ""
             print(f"  Compressing audio{label}…", flush=True)
             try:
-                session.compress_audio_segment(seg)
+                mic_wav = session.audio_path_for_segment(seg)
+                result = session.compress_audio_segment(seg)
+                if result is None and mic_wav.exists():
+                    print(
+                        f"  ⚠ Audio compression failed{label} — raw recording "
+                        f"preserved as {mic_wav.name}",
+                        flush=True,
+                    )
             except Exception:
                 log.exception("Failed to compress audio segment %d", seg)
 
             if self._sys_audio_enabled:
                 print(f"  Compressing system audio{label}…", flush=True)
                 try:
-                    session.compress_sys_audio_segment(seg)
+                    sys_wav = session.audio_sys_path_for_segment(seg)
+                    sys_result = session.compress_sys_audio_segment(seg)
+                    if sys_result is None and sys_wav.exists():
+                        print(
+                            f"  ⚠ System-audio compression failed{label} — raw "
+                            f"recording preserved as {sys_wav.name}",
+                            flush=True,
+                        )
                 except Exception:
                     log.exception("Failed to compress sys audio segment %d", seg)
 
@@ -2628,6 +2658,11 @@ class ScarecrowApp(App[None]):
                     )
             except Exception:
                 log.exception("Diarization failed; summarizing without speaker labels")
+                print(
+                    "  ⚠ Diarization failed — summary will lack speaker labels "
+                    "(details in debug.log).",
+                    flush=True,
+                )
             diar_elapsed = time.monotonic() - diar_t0
 
             # Post-diarization speaker review (interactive, optional)
@@ -2702,6 +2737,11 @@ class ScarecrowApp(App[None]):
                         )
             except Exception:
                 log.exception("Failed to generate summary")
+                print(
+                    "  ⚠ Summary generation failed (details in debug.log) — "
+                    "transcript and audio are intact.",
+                    flush=True,
+                )
             summ_elapsed = time.monotonic() - summ_t0
 
             pipeline_elapsed = time.monotonic() - pipeline_t0

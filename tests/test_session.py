@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from scarecrow.session import Session
+from scarecrow.session import Session, resolve_audio_path
 
 
 def _read_jsonl(path: Path) -> list[dict]:
@@ -269,6 +269,76 @@ def test_final_audio_path_falls_back_to_wav(tmp_path: Path) -> None:
     """final_audio_path must return WAV path when no FLAC exists."""
     session = Session(base_dir=tmp_path)
     assert session.final_audio_path == session.audio_path
+    session.finalize()
+
+
+# ---------------------------------------------------------------------------
+# Atomic compression (INV-6): an interrupted/failed compression must never
+# leave a partial FLAC that could shadow the original WAV.
+# ---------------------------------------------------------------------------
+
+
+def test_compress_interrupt_leaves_no_flac(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If os.replace is interrupted mid-commit, no FLAC survives, the WAV is
+    untouched, and the .tmp file is cleaned up (mic full-read path).
+    """
+    import numpy as np
+    import soundfile as sf
+
+    session = Session(base_dir=tmp_path)
+    audio = np.zeros(16000, dtype=np.float32)
+    sf.write(session.audio_path, audio, 16000)
+    original_bytes = session.audio_path.read_bytes()
+
+    def raising_replace(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, "replace", raising_replace)
+
+    with pytest.raises(KeyboardInterrupt):
+        session.compress_audio()
+
+    flac_path = session.audio_path.with_suffix(".flac")
+    tmp_file = flac_path.with_name(flac_path.name + ".tmp")
+    assert not flac_path.exists(), "No FLAC must survive an interrupted compression"
+    assert session.audio_path.exists(), "Original WAV must still exist"
+    assert session.audio_path.read_bytes() == original_bytes, "WAV must be unchanged"
+    assert not tmp_file.exists(), "Stray .tmp file must be cleaned up"
+    session.finalize()
+
+
+def test_compress_sys_audio_interrupt_leaves_no_flac(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If os.replace is interrupted mid-commit, no FLAC survives, the WAV is
+    untouched, and the .tmp file is cleaned up (sys streaming path).
+    """
+    import numpy as np
+    import soundfile as sf
+
+    session = Session(base_dir=tmp_path)
+    audio = np.zeros((48000, 2), dtype=np.float32)
+    sf.write(session.audio_sys_path, audio, 48000)
+    original_bytes = session.audio_sys_path.read_bytes()
+
+    def raising_replace(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, "replace", raising_replace)
+
+    with pytest.raises(KeyboardInterrupt):
+        session.compress_sys_audio()
+
+    sys_flac = session.audio_sys_path.with_suffix(".flac")
+    tmp_file = sys_flac.with_name(sys_flac.name + ".tmp")
+    assert not sys_flac.exists(), "No FLAC must survive an interrupted compression"
+    assert session.audio_sys_path.exists(), "Original WAV must still exist"
+    assert session.audio_sys_path.read_bytes() == original_bytes, (
+        "WAV must be unchanged"
+    )
+    assert not tmp_file.exists(), "Stray .tmp file must be cleaned up"
     session.finalize()
 
 
@@ -571,3 +641,63 @@ def test_active_marker_removed_on_finalize(tmp_path: Path) -> None:
     assert not session.active_marker_path.exists(), (
         ".active marker must be removed after finalize()"
     )
+
+
+# ---------------------------------------------------------------------------
+# resolve_audio_path — canonical FLAC-preference resolver (INV-6)
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_audio_path_prefers_flac(tmp_path: Path) -> None:
+    """Returns the .flac when a complete .flac exists."""
+    (tmp_path / "audio.flac").write_bytes(b"flac-data")
+    (tmp_path / "audio.wav").write_bytes(b"wav-data")
+    result = resolve_audio_path(tmp_path, "mic", 1)
+    assert result == tmp_path / "audio.flac"
+
+
+def test_resolve_audio_path_falls_back_to_wav(tmp_path: Path) -> None:
+    """Returns the .wav when only a .wav exists."""
+    (tmp_path / "audio.wav").write_bytes(b"wav-data")
+    result = resolve_audio_path(tmp_path, "mic", 1)
+    assert result == tmp_path / "audio.wav"
+
+
+def test_resolve_audio_path_ignores_stray_tmp(tmp_path: Path) -> None:
+    """Returns the .wav (not the in-progress .tmp) when both audio.wav and a
+    stray audio.flac.tmp exist — the resolver must never mistake an
+    in-progress compression artifact for a complete FLAC (INV-6).
+    """
+    (tmp_path / "audio.wav").write_bytes(b"wav-data")
+    (tmp_path / "audio.flac.tmp").write_bytes(b"partial-flac-data")
+    result = resolve_audio_path(tmp_path, "mic", 1)
+    assert result == tmp_path / "audio.wav"
+
+
+def test_resolve_audio_path_none_when_neither_exists(tmp_path: Path) -> None:
+    """Returns None when neither .flac nor .wav exists."""
+    assert resolve_audio_path(tmp_path, "mic", 1) is None
+
+
+def test_resolve_audio_path_sys_channel_segment_names(tmp_path: Path) -> None:
+    """Segment > 1 and channel='sys' resolve to the correctly-suffixed names."""
+    (tmp_path / "audio_sys_seg3.wav").write_bytes(b"wav-data")
+    result = resolve_audio_path(tmp_path, "sys", 3)
+    assert result == tmp_path / "audio_sys_seg3.wav"
+
+    (tmp_path / "audio_sys_seg3.flac").write_bytes(b"flac-data")
+    result = resolve_audio_path(tmp_path, "sys", 3)
+    assert result == tmp_path / "audio_sys_seg3.flac"
+
+
+def test_resolve_audio_path_mic_segment_names(tmp_path: Path) -> None:
+    """Segment > 1 for the mic channel resolves to audio_seg<N>.*."""
+    (tmp_path / "audio_seg2.flac").write_bytes(b"flac-data")
+    result = resolve_audio_path(tmp_path, "mic", 2)
+    assert result == tmp_path / "audio_seg2.flac"
+
+
+def test_resolve_audio_path_unknown_channel_raises(tmp_path: Path) -> None:
+    """An unrecognized channel raises ValueError."""
+    with pytest.raises(ValueError):
+        resolve_audio_path(tmp_path, "bogus", 1)

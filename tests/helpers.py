@@ -13,6 +13,11 @@ def _mock_sys_capture() -> MagicMock:
     mock.peak_level = 0.0
     mock.rms_level = 0.0
     mock.buffer_seconds = 0.0
+    # INV-6 surfacing properties — real SystemAudioCapture returns bool/int here,
+    # so mirror _mock_recorder's _disk_write_failed default and avoid MagicMock
+    # attributes leaking into _check_recorder_warnings' `frames_dropped > 0`.
+    mock.disk_write_failed = False
+    mock.frames_dropped = 0
     mock.start.return_value = None
     mock.stop.return_value = None
     mock.pause.return_value = None

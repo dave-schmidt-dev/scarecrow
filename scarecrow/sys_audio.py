@@ -87,6 +87,8 @@ class SystemAudioCapture:
         self._close_failed: bool = False
         self._writer_crashed: bool = False
         self._incomplete_marker_path: Path | None = None
+        self._disk_write_failed: bool = False
+        self._frames_dropped: int = 0
 
         # Transcription buffer — mono int16 chunks + per-chunk RMS
         self._audio_chunks: list[np.ndarray] = []
@@ -114,6 +116,8 @@ class SystemAudioCapture:
         self._durable_close = False
         self._close_failed = False
         self._writer_crashed = False
+        self._disk_write_failed = False
+        self._frames_dropped = 0
 
         # Create incomplete marker — present means WAV has NOT been durably closed
         self._incomplete_marker_path = self._output_path.with_name(
@@ -200,6 +204,7 @@ class SystemAudioCapture:
                     "Writer thread did not exit within %.1fs; segment left incomplete",
                     self._writer_join_timeout,
                 )
+                self._disk_write_failed = True
             else:
                 self._writer_thread = None
 
@@ -246,6 +251,16 @@ class SystemAudioCapture:
     @property
     def is_recording(self) -> bool:
         return self._recording
+
+    @property
+    def disk_write_failed(self) -> bool:
+        """True if a sys-audio disk write failed or the writer hung on stop()."""
+        return self._disk_write_failed
+
+    @property
+    def frames_dropped(self) -> int:
+        """Count of audio frames dropped because the writer queue was full."""
+        return self._frames_dropped
 
     # -- Transcription buffer -------------------------------------------------
 
@@ -371,16 +386,20 @@ class SystemAudioCapture:
                 return
             if self._paused:
                 silence = np.zeros_like(indata)
-                with contextlib.suppress(queue.Full):
+                try:
                     self._write_queue.put_nowait(("silence", silence))
+                except queue.Full:
+                    self._frames_dropped += 1
                 return
 
         # CRITICAL: indata is a PortAudio buffer view — copy immediately.
         # raw holds pre-gain audio and is written to disk so that replaying
         # the FLAC produces the same signal levels as the live session.
         raw = indata.copy()
-        with contextlib.suppress(queue.Full):
+        try:
             self._write_queue.put_nowait(("audio", raw))
+        except queue.Full:
+            self._frames_dropped += 1
 
         # Apply gain to a separate copy used only for the transcription
         # buffer and peak meter.
@@ -462,4 +481,5 @@ class SystemAudioCapture:
             if self._sound_file is not None:
                 self._sound_file.write(data)
         except OSError:
+            self._disk_write_failed = True
             log.exception("Failed to write sys audio to file")

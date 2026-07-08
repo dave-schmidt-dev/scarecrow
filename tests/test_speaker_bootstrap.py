@@ -18,6 +18,7 @@ from scarecrow.speaker_bootstrap import (
     _SEG_PROVENANCE_FILENAME,
     CalibrationReport,
     PrecomputeOutcome,
+    _audio_path_for_channel,
     _inject_speakers_note_if_absent,
     _rename_to_bak,
     _restore_baks,
@@ -2680,3 +2681,22 @@ class TestManagementVerbs:
             f"Expected {_CURRENT_MODEL!r}, got {data['embedding_model']!r}"
         )
         assert "Dave" in data["speakers"]
+
+
+# ---------------------------------------------------------------------------
+# _audio_path_for_channel (routes through session.resolve_audio_path — INV-6)
+# ---------------------------------------------------------------------------
+
+
+class TestAudioPathForChannel:
+    def test_ignores_stray_tmp_and_returns_wav(self, tmp_path: Path) -> None:
+        """When only a .wav plus a stray .flac.tmp exist, the resolved path
+        must be the .wav — never the in-progress .tmp.
+        """
+        (tmp_path / "audio.wav").write_bytes(b"wav-data")
+        (tmp_path / "audio.flac.tmp").write_bytes(b"partial-flac-data")
+        assert _audio_path_for_channel(tmp_path, "mic", 1) == tmp_path / "audio.wav"
+
+    def test_none_when_neither_exists(self, tmp_path: Path) -> None:
+        """Returns None when neither .flac nor .wav exists."""
+        assert _audio_path_for_channel(tmp_path, "mic", 1) is None

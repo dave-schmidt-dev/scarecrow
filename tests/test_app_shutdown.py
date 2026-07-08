@@ -816,6 +816,39 @@ def test_post_exit_cleanup_skips_diarize_on_quick_quit(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# INV-6: a genuine compression failure (None return, WAV still on disk) must
+# print a terminal warning, not just log.exception silently.
+# ---------------------------------------------------------------------------
+
+
+def test_post_exit_cleanup_surfaces_audio_compression_failure(
+    tmp_path: Path, capsys
+) -> None:
+    """post_exit_cleanup must print a ⚠ warning when compress_audio_segment
+    returns None while the source WAV still exists on disk."""
+    from scarecrow.config import Config
+    from scarecrow.session import Session
+
+    real_session = Session(base_dir=tmp_path)
+    mic_wav = real_session.audio_path_for_segment(1)
+    mic_wav.write_bytes(b"RIFF....WAVEfmt ")  # placeholder — presence is what matters
+
+    cfg = Config(DEFAULT_RECORDINGS_DIR=tmp_path, OBSIDIAN_VAULT_DIR=None)
+    app = ScarecrowApp(cfg=cfg)
+    app._completed_session = real_session
+    app._current_segment = 1
+    app._skip_summary = True  # avoid diarize/summarize path
+    app._sys_audio_enabled = False
+
+    with patch.object(real_session, "compress_audio_segment", return_value=None):
+        app.post_exit_cleanup()
+
+    captured = capsys.readouterr()
+    assert "⚠ Audio compression failed" in captured.out
+    assert mic_wav.name in captured.out
+
+
+# ---------------------------------------------------------------------------
 # Bug fixes: in-flight sys futures keep correct source/elapsed at shutdown,
 # and already-recorded futures are not written twice.
 # ---------------------------------------------------------------------------

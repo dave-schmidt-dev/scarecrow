@@ -5,5 +5,6 @@ invariants:
   INV-3: {gate_test_status: missing}    # covered | missing
   INV-4: {gate_test_status: covered}    # covered | missing
   INV-5: {gate_test_status: covered}    # covered | missing
-  INV-6: {gate_test_status: missing}    # covered | missing
-resolutions: {}                          # INV-x: {resolved_at_date: "YYYY-MM-DD", note: "..."}
+  INV-6: {gate_test_status: covered}    # covered | missing
+resolutions:                             # INV-x: {resolved_at_date: "YYYY-MM-DD", note: "..."}
+  INV-6: {resolved_at_date: "2026-07-08", note: "Fable Phase 1: atomic compress temp-then-rename + phase-2/sys-audio failure surfacing; gate test tests/test_sys_audio.py::test_sys_write_failure_is_surfaced."}

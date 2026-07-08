@@ -1159,3 +1159,60 @@ async def test_check_device_loss_recreates_missing_mic_recorder(
         assert "Mic recorder" in overlay_text, (
             f"Expected 'Mic recorder' in overlay, got: {overlay_text!r}"
         )
+
+
+# ---------------------------------------------------------------------------
+# INV-6: sys-capture disk_write_failed / frames_dropped reach the user
+# ---------------------------------------------------------------------------
+
+
+class _StubSysCapture:
+    """Minimal stand-in exposing only the two read-only warning properties."""
+
+    def __init__(self, *, disk_write_failed: bool, frames_dropped: int) -> None:
+        self.disk_write_failed = disk_write_failed
+        self.frames_dropped = frames_dropped
+
+
+def test_check_recorder_warnings_surfaces_sys_write_failure() -> None:
+    """A sys-capture disk write failure is surfaced via _warn_transcript once."""
+    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=True)
+    app._sys_capture = _StubSysCapture(disk_write_failed=True, frames_dropped=0)
+
+    warned: list[str] = []
+    app._warn_transcript = lambda msg: warned.append(msg)  # type: ignore[method-assign]
+
+    assert app._sys_disk_warn_shown is False
+    assert app._sys_drop_warn_shown is False
+
+    app._check_recorder_warnings()
+
+    assert len(warned) == 1
+    assert "System-audio write failed" in warned[0]
+    assert app._sys_disk_warn_shown is True
+
+    # One-time guard: a second poll must not warn again.
+    app._check_recorder_warnings()
+    assert len(warned) == 1
+
+
+def test_check_recorder_warnings_surfaces_sys_frames_dropped() -> None:
+    """A sys-capture frame-drop count is surfaced via _warn_transcript once."""
+    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=True)
+    app._sys_capture = _StubSysCapture(disk_write_failed=False, frames_dropped=5)
+
+    warned: list[str] = []
+    app._warn_transcript = lambda msg: warned.append(msg)  # type: ignore[method-assign]
+
+    assert app._sys_disk_warn_shown is False
+    assert app._sys_drop_warn_shown is False
+
+    app._check_recorder_warnings()
+
+    assert len(warned) == 1
+    assert "dropped 5 frame(s)" in warned[0]
+    assert app._sys_drop_warn_shown is True
+
+    # One-time guard: a second poll must not warn again.
+    app._check_recorder_warnings()
+    assert len(warned) == 1

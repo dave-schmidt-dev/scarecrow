@@ -25,6 +25,29 @@ def segment_wav_is_incomplete(wav_path: Path) -> bool:
     return wav_path.with_name(wav_path.name + ".incomplete").exists()
 
 
+def resolve_audio_path(session_dir: Path, channel: str, segment: int) -> Path | None:
+    """Canonical audio file for (channel, segment): a complete `.flac` if
+    present, else the `.wav`.
+
+    Never returns an in-progress `.flac.tmp`. Returns None if neither exists.
+    `channel` is "mic" or "sys"; `segment` is 1-based.
+    """
+    if channel == "mic":
+        stem = "audio" if segment == 1 else f"audio_seg{segment}"
+    elif channel == "sys":
+        stem = "audio_sys" if segment == 1 else f"audio_sys_seg{segment}"
+    else:
+        raise ValueError(f"Unknown channel: {channel!r}")
+
+    flac_path = session_dir / f"{stem}.flac"
+    if flac_path.exists():
+        return flac_path
+    wav_path = session_dir / f"{stem}.wav"
+    if wav_path.exists():
+        return wav_path
+    return None
+
+
 class Session:
     """Manages a recording session's files."""
 
@@ -102,10 +125,7 @@ class Session:
     @property
     def final_audio_path(self) -> Path:
         """Returns the audio file path — FLAC if compressed, WAV otherwise."""
-        flac = self._session_dir / "audio.flac"
-        if flac.exists():
-            return flac
-        return self.audio_path
+        return resolve_audio_path(self._session_dir, "mic", 1) or self.audio_path
 
     @property
     def transcript_path(self) -> Path:
@@ -171,6 +191,58 @@ class Session:
             }
         )
 
+    def _compress_wav_to_flac(
+        self, wav_path: Path, flac_path: Path, *, streaming: bool
+    ) -> Path | None:
+        """Compress *wav_path* to *flac_path*, atomically.
+
+        Writes to a `.tmp` sibling of *flac_path* first, then commits it into
+        place with `os.replace` (atomic on POSIX and Windows) before removing
+        the WAV. This guarantees that an interruption (Ctrl+C / crash / OSError)
+        mid-write can only ever leave a stray `.tmp` file behind — never a
+        truncated `.flac` that could shadow a good `.wav` (INV-6). The WAV is
+        only unlinked *after* the atomic replace succeeds.
+
+        Set *streaming* for block-wise I/O (large sys-audio files); leave it
+        unset for a full in-memory read/write (small mic files).
+        """
+        import soundfile as sf
+
+        tmp_path = flac_path.with_name(flac_path.name + ".tmp")
+        try:
+            if streaming:
+                info = sf.info(wav_path)
+                with (
+                    sf.SoundFile(wav_path) as src,
+                    sf.SoundFile(
+                        tmp_path,
+                        "w",
+                        samplerate=info.samplerate,
+                        channels=info.channels,
+                        format="FLAC",
+                    ) as dst,
+                ):
+                    while True:
+                        chunk = src.read(frames=65536)
+                        if len(chunk) == 0:
+                            break
+                        dst.write(chunk)
+            else:
+                data, samplerate = sf.read(wav_path)
+                sf.write(tmp_path, data, samplerate, format="FLAC")
+
+            os.replace(tmp_path, flac_path)
+            with contextlib.suppress(OSError):
+                wav_path.unlink()
+            log.info("Compressed %s → %s", wav_path.name, flac_path.name)
+            return flac_path
+        except Exception:
+            log.exception("Failed to compress %s to FLAC", wav_path.name)
+            return None
+        finally:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+
     def compress_audio(self) -> Path | None:
         """Compress audio.wav to audio.flac (lossless).
 
@@ -180,25 +252,12 @@ class Session:
         session at 48kHz mono, this is ~690 MB. Acceptable on current hardware
         but could be switched to streaming compression if needed.
         """
-        import soundfile as sf
-
         wav_path = self.audio_path
         if not wav_path.exists():
             return None
 
         flac_path = wav_path.with_suffix(".flac")
-        try:
-            data, samplerate = sf.read(wav_path)
-            sf.write(flac_path, data, samplerate, format="FLAC")
-            wav_path.unlink()
-            log.info("Compressed %s → %s", wav_path.name, flac_path.name)
-            return flac_path
-        except Exception:
-            log.exception("Failed to compress audio to FLAC")
-            # Keep the WAV if compression fails
-            if flac_path.exists():
-                flac_path.unlink(missing_ok=True)
-            return None
+        return self._compress_wav_to_flac(wav_path, flac_path, streaming=False)
 
     def compress_sys_audio(self) -> Path | None:
         """Compress audio_sys.wav → audio_sys.flac using streaming read/write.
@@ -206,43 +265,15 @@ class Session:
         Uses block-wise I/O to avoid loading the entire file into memory
         (2ch 48kHz for 2 hours = ~1.3 GB).
         """
-        import soundfile as sf
-
         sys_wav = self.audio_sys_path
         if not sys_wav.exists():
             return None
 
         sys_flac = sys_wav.with_suffix(".flac")
-        try:
-            info = sf.info(sys_wav)
-            with (
-                sf.SoundFile(sys_wav) as src,
-                sf.SoundFile(
-                    sys_flac,
-                    "w",
-                    samplerate=info.samplerate,
-                    channels=info.channels,
-                    format="FLAC",
-                ) as dst,
-            ):
-                while True:
-                    chunk = src.read(frames=65536)
-                    if len(chunk) == 0:
-                        break
-                    dst.write(chunk)
-            sys_wav.unlink()
-            log.info("Compressed %s → %s", sys_wav.name, sys_flac.name)
-            return sys_flac
-        except Exception:
-            log.exception("Failed to compress sys audio to FLAC")
-            if sys_flac.exists():
-                sys_flac.unlink(missing_ok=True)
-            return None
+        return self._compress_wav_to_flac(sys_wav, sys_flac, streaming=True)
 
     def compress_audio_segment(self, n: int) -> Path | None:
         """Compress audio for segment *n* to FLAC."""
-        import soundfile as sf
-
         wav_path = self.audio_path_for_segment(n)
         if not wav_path.exists():
             return None
@@ -257,22 +288,10 @@ class Session:
                 wav_path.replace(partial)
             return None
         flac_path = wav_path.with_suffix(".flac")
-        try:
-            data, samplerate = sf.read(wav_path)
-            sf.write(flac_path, data, samplerate, format="FLAC")
-            wav_path.unlink()
-            log.info("Compressed %s → %s", wav_path.name, flac_path.name)
-            return flac_path
-        except Exception:
-            log.exception("Failed to compress segment %d audio to FLAC", n)
-            if flac_path.exists():
-                flac_path.unlink(missing_ok=True)
-            return None
+        return self._compress_wav_to_flac(wav_path, flac_path, streaming=False)
 
     def compress_sys_audio_segment(self, n: int) -> Path | None:
         """Compress sys audio for segment *n* to FLAC (streaming)."""
-        import soundfile as sf
-
         wav_path = self.audio_sys_path_for_segment(n)
         if not wav_path.exists():
             return None
@@ -287,31 +306,7 @@ class Session:
                 wav_path.replace(partial)
             return None
         flac_path = wav_path.with_suffix(".flac")
-        try:
-            info = sf.info(wav_path)
-            with (
-                sf.SoundFile(wav_path) as src,
-                sf.SoundFile(
-                    flac_path,
-                    "w",
-                    samplerate=info.samplerate,
-                    channels=info.channels,
-                    format="FLAC",
-                ) as dst,
-            ):
-                while True:
-                    chunk = src.read(frames=65536)
-                    if len(chunk) == 0:
-                        break
-                    dst.write(chunk)
-            wav_path.unlink()
-            log.info("Compressed %s → %s", wav_path.name, flac_path.name)
-            return flac_path
-        except Exception:
-            log.exception("Failed to compress segment %d sys audio to FLAC", n)
-            if flac_path.exists():
-                flac_path.unlink(missing_ok=True)
-            return None
+        return self._compress_wav_to_flac(wav_path, flac_path, streaming=True)
 
     def write_segment_boundary(self, segment: int, elapsed: int) -> None:
         """Write a segment_boundary event to the transcript."""

@@ -39,6 +39,7 @@ from scarecrow.diarizer import (
     diarize_session,
     save_speaker_overrides,
 )
+from scarecrow.session import resolve_audio_path
 from scarecrow.speaker_library import EMBEDDING_MODEL_ID, SampleMeta, SpeakerLibrary
 
 log = logging.getLogger(__name__)
@@ -88,6 +89,12 @@ def _has_audio(session_dir: Path) -> bool:
 
     Checks fixed names first, then falls back to segment-suffix globs
     (``audio*_seg<N>.{flac,wav}``).
+
+    This answers "is this directory a session at all" (no segment count is
+    known yet), so it doesn't route through ``resolve_audio_path``. It is
+    already `.tmp`-safe: the exact names in ``_AUDIO_PATTERNS`` cannot match
+    a `.flac.tmp` file, and the ``*.flac`` / ``*.wav`` globs only match names
+    that *end* in those suffixes, which a trailing `.tmp` breaks.
     """
     for name in _AUDIO_PATTERNS:
         if (session_dir / name).exists():
@@ -452,15 +459,10 @@ def precompute_session(
     n_segments = _count_segments(transcript)
 
     # Detect sys audio presence (used to disambiguate channel selection)
-    sys_audio_enabled = False
-    for seg in range(1, n_segments + 1):
-        suffix = f"_seg{seg}" if seg > 1 else ""
-        for ext in (".flac", ".wav"):
-            if (session_dir / f"audio_sys{suffix}{ext}").exists():
-                sys_audio_enabled = True
-                break
-        if sys_audio_enabled:
-            break
+    sys_audio_enabled = any(
+        resolve_audio_path(session_dir, "sys", seg) is not None
+        for seg in range(1, n_segments + 1)
+    )
 
     # --- Read events ---
     events = _read_events(transcript)
@@ -841,29 +843,7 @@ def _audio_path_for_channel(session_dir: Path, channel: str, seg: int) -> Path |
     Returns:
         Resolved :class:`~pathlib.Path` if found, otherwise ``None``.
     """
-    if channel == "mic":
-        if seg == 1:
-            candidates = [session_dir / "audio.flac", session_dir / "audio.wav"]
-        else:
-            candidates = [
-                session_dir / f"audio_seg{seg}.flac",
-                session_dir / f"audio_seg{seg}.wav",
-            ]
-    else:
-        if seg == 1:
-            candidates = [
-                session_dir / "audio_sys.flac",
-                session_dir / "audio_sys.wav",
-            ]
-        else:
-            candidates = [
-                session_dir / f"audio_sys_seg{seg}.flac",
-                session_dir / f"audio_sys_seg{seg}.wav",
-            ]
-    for p in candidates:
-        if p.exists():
-            return p
-    return None
+    return resolve_audio_path(session_dir, channel, seg)
 
 
 # ---------------------------------------------------------------------------

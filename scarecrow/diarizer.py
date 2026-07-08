@@ -21,6 +21,7 @@ from pathlib import Path
 import numpy as np
 
 from scarecrow import config
+from scarecrow.session import resolve_audio_path
 
 log = logging.getLogger(__name__)
 
@@ -206,29 +207,10 @@ def _diarization_path(session_dir: Path, channel: str, segment: int) -> Path:
 
 def _audio_path(session_dir: Path, channel: str, segment: int) -> Path:
     """Build the audio file path for a given channel and segment."""
-    if channel == "mic":
-        if segment == 1:
-            for suffix in (".flac", ".wav"):
-                p = session_dir / f"audio{suffix}"
-                if p.exists():
-                    return p
-        else:
-            for suffix in (".flac", ".wav"):
-                p = session_dir / f"audio_seg{segment}{suffix}"
-                if p.exists():
-                    return p
-    else:  # sys
-        if segment == 1:
-            for suffix in (".flac", ".wav"):
-                p = session_dir / f"audio_sys{suffix}"
-                if p.exists():
-                    return p
-        else:
-            for suffix in (".flac", ".wav"):
-                p = session_dir / f"audio_sys_seg{segment}{suffix}"
-                if p.exists():
-                    return p
-    return session_dir / f"audio_{channel}_NOT_FOUND"
+    resolved = resolve_audio_path(session_dir, channel, segment)
+    return (
+        resolved if resolved is not None else session_dir / f"audio_{channel}_NOT_FOUND"
+    )
 
 
 def _prepare_mono_audio(audio_path: Path, tmp_dir: Path) -> Path:

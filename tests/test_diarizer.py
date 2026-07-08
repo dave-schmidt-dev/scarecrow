@@ -14,6 +14,7 @@ import pytest
 import scarecrow.diarizer
 from scarecrow.diarizer import (
     SpeakersInfo,
+    _audio_path,
     _diarization_path,
     _embeddings_path,
     _extract_segment_offsets,
@@ -255,6 +256,34 @@ class TestDiarizationPath:
         assert (
             _diarization_path(tmp_path, "mic", 1) == tmp_path / "diarization_mic.json"
         )
+
+
+# ---------------------------------------------------------------------------
+# _audio_path (routes through session.resolve_audio_path — INV-6)
+# ---------------------------------------------------------------------------
+
+
+class TestAudioPath:
+    def test_ignores_stray_tmp_and_returns_wav(self, tmp_path: Path) -> None:
+        """When only a .wav plus a stray .flac.tmp exist, _audio_path must
+        return the .wav — never the in-progress .tmp.
+        """
+        (tmp_path / "audio.wav").write_bytes(b"wav-data")
+        (tmp_path / "audio.flac.tmp").write_bytes(b"partial-flac-data")
+        assert _audio_path(tmp_path, "mic", 1) == tmp_path / "audio.wav"
+
+    def test_prefers_real_flac(self, tmp_path: Path) -> None:
+        """When a real .flac exists, _audio_path must return it."""
+        (tmp_path / "audio.flac").write_bytes(b"flac-data")
+        (tmp_path / "audio.wav").write_bytes(b"wav-data")
+        assert _audio_path(tmp_path, "mic", 1) == tmp_path / "audio.flac"
+
+    def test_not_found_sentinel_when_neither_exists(self, tmp_path: Path) -> None:
+        """When neither file exists, _audio_path preserves the _NOT_FOUND
+        sentinel (a Path, not None) for downstream callers.
+        """
+        result = _audio_path(tmp_path, "mic", 1)
+        assert result == tmp_path / "audio_mic_NOT_FOUND"
 
 
 # ---------------------------------------------------------------------------

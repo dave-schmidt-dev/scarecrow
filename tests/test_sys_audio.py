@@ -1,5 +1,6 @@
 """Unit tests for SystemAudioCapture and find_system_audio_device."""
 
+import queue
 import threading
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -778,3 +779,123 @@ def test_sys_failed_start_releases_resources(
     assert capture._writer_thread is None
     # Stream reference must be cleared
     assert capture._stream is None
+
+
+# ---------------------------------------------------------------------------
+# INV-6: disk_write_failed / frames_dropped surfacing
+# ---------------------------------------------------------------------------
+
+
+def test_sys_disk_write_failed_and_frames_dropped_defaults(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """disk_write_failed/frames_dropped are False/0 on a fresh capture, and
+    start() resets them for a new recording run."""
+    from scarecrow.sys_audio import SystemAudioCapture
+
+    capture = SystemAudioCapture(output_path, device=0)
+    assert capture.disk_write_failed is False
+    assert capture.frames_dropped == 0
+
+    # Simulate leftover state from a prior run, then confirm start() resets it.
+    capture._disk_write_failed = True
+    capture._frames_dropped = 5
+
+    capture.start()
+
+    assert capture.disk_write_failed is False
+    assert capture.frames_dropped == 0
+
+    capture.stop()
+
+
+def test_sys_write_failure_is_surfaced(output_path: Path, mock_sd, mock_sf) -> None:
+    """An OSError from SoundFile.write() sets disk_write_failed (INV-6 gate:
+    this failure must be surfaced, not silently swallowed)."""
+    from scarecrow.sys_audio import SystemAudioCapture
+
+    _, mock_file = mock_sf
+    mock_file.write.side_effect = OSError("disk full")
+
+    capture = SystemAudioCapture(output_path, device=0)
+    capture.start()
+    assert capture.disk_write_failed is False
+
+    capture._write_queue.put(("audio", np.zeros((1024, 2), dtype="int16")))
+    capture.stop()
+
+    assert capture.disk_write_failed is True
+
+
+def test_sys_stop_writer_hang_sets_disk_write_failed(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """A writer thread that doesn't exit within the join timeout also sets
+    disk_write_failed (mirrors AudioRecorder.stop())."""
+    from scarecrow.sys_audio import SystemAudioCapture
+
+    _, mock_file = mock_sf
+    capture = SystemAudioCapture(output_path, device=0)
+    capture._writer_join_timeout = 0.2
+
+    block = threading.Event()
+    release = threading.Event()
+
+    def slow_write(data):
+        release.set()
+        block.wait()
+
+    mock_file.write.side_effect = slow_write
+    capture.start()
+
+    capture._write_queue.put(("audio", np.zeros((1024, 2), dtype="int16")))
+    release.wait(timeout=2)
+
+    capture.stop()
+
+    assert capture.disk_write_failed is True
+
+    # Unblock the writer so the background thread doesn't outlive the test.
+    block.set()
+    mock_file.write.side_effect = None
+    if capture._writer_thread is not None:
+        capture._writer_thread.join(timeout=5)
+
+
+def test_sys_frames_dropped_counts_queue_full(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """A full write queue increments frames_dropped instead of silently
+    dropping the frame."""
+    capture = _make_capture(output_path, mock_sd, mock_sf)
+    capture._recording = True
+
+    def _raise_full(*_args, **_kwargs):
+        raise queue.Full
+
+    capture._write_queue.put_nowait = _raise_full
+
+    indata = np.zeros((1024, 2), dtype="int16")
+    capture._callback_inner(indata, status=None)
+
+    assert capture.frames_dropped >= 1
+
+
+def test_sys_frames_dropped_counts_queue_full_when_paused(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """A full write queue increments frames_dropped on the paused ("silence")
+    enqueue path too."""
+    capture = _make_capture(output_path, mock_sd, mock_sf)
+    capture._recording = True
+    capture._paused = True
+
+    def _raise_full(*_args, **_kwargs):
+        raise queue.Full
+
+    capture._write_queue.put_nowait = _raise_full
+
+    indata = np.zeros((1024, 2), dtype="int16")
+    capture._callback_inner(indata, status=None)
+
+    assert capture.frames_dropped >= 1
