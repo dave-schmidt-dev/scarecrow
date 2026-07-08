@@ -31,6 +31,7 @@ Future fixes must follow these rules:
 - Python 3.12+
 - [uv](https://docs.astral.sh/uv/) (recommended)
 - macOS with microphone access
+- No extra system libraries needed for PDF reports: WeasyPrint is pinned to 69.0 (see `pyproject.toml`/`uv.lock`), which dropped the Pango/cairo/GDK-Pixbuf system dependency in favor of a pure-Python renderer — its resolved dependencies (`cffi`, `cssselect2`, `fonttools`, `pillow`, `pydyf`, `pyphen`, `tinycss2`, `tinyhtml5`) are all pip-installable. `uv sync` alone provisions the PDF path.
 
 ## Setup
 
@@ -72,6 +73,23 @@ If you don't use iTerm2, add to `~/.zshrc` (or `~/.bashrc`):
 alias sc="/path/to/scarecrow/.venv/bin/scarecrow"
 ```
 
+## Configuration
+
+Defaults live in `scarecrow/config.py`. Each of the following can also be overridden at runtime via an environment variable — no rebuild needed, since the install is editable (see Development):
+
+| Env var | Effect | Default |
+|---|---|---|
+| `SCARECROW_DEFAULT_RECORDINGS_DIR` | Root directory where session directories are created | `~/recordings` |
+| `SCARECROW_OBSIDIAN_VAULT_DIR` | Obsidian vault dir to copy summaries into; empty string or `none` (case-insensitive) disables Obsidian sync | `~/Library/Mobile Documents/iCloud~md~obsidian/Documents/Transcriptions Summaries` |
+| `SCARECROW_SUMMARIZER_BACKEND` | Summarizer backend — `gguf` or `mlx` | `gguf` |
+| `SCARECROW_PDF_REPORT_ENABLED` | Generate `summary.pdf` on full quit — boolean (`true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`) | `true` |
+| `SCARECROW_SEGMENT_DURATION_SECONDS` | Auto-segmentation rotation interval, in seconds | `3600` (60 min) |
+| `SCARECROW_SUMMARIZER_GGUF_REPO_ID` | HuggingFace repo ID for the GGUF summarizer model | `google/gemma-4-26B-A4B-it-qat-q4_0-gguf` |
+| `SCARECROW_SUMMARIZER_GGUF_FILENAME` | GGUF filename resolved from that repo | `gemma-4-26B_q4_0-it.gguf` |
+| `SCARECROW_SUMMARIZER_MLX_MODEL_ID` | MLX summarizer model ID (used when `SCARECROW_SUMMARIZER_BACKEND=mlx`) | `mlx-community/gemma-4-26b-a4b-it-4bit` |
+| `SCARECROW_TWO_COLUMN_BUCKET_SECONDS` | Two-column transcript view bucket width, in seconds | `5` |
+
+Invalid values (bad integers, an unrecognized `SUMMARIZER_BACKEND`, an unparseable `PDF_REPORT_ENABLED`) raise a `ValueError` at startup rather than silently falling back.
 
 ## Usage
 
@@ -151,15 +169,15 @@ For names, roles, and spellings that recur across every session, drop them into 
 
 A self-contained `summary.html` is also written alongside `summary.md` (rendered by `scarecrow/html_report.py`, no extra LLM calls). It presents the same data with a sticky header, click-to-filter participant chips, a timeline-rail minute-by-minute view (collapsible per-minute `<details>`, fallback preview for non-transcript events), standalone `[TASK]` callouts between minute rows, a "Outcomes from this call" closing block for unanchored action items, and a sticky Tasks sidebar with bidirectional cross-links. Open in any browser; nothing external is fetched. `summary.md` remains the source of truth for downstream tooling (task review, summary review, weekly reports, Obsidian sync).
 
-On full quit, a 2-4 page digest `summary.pdf` is also generated in the session directory (summary, key points, tasks, outcomes, flagged moments — not the full transcript; same dark theme), rendered via WeasyPrint after task review so it reflects the final reviewed Action Items. Config: `PDF_REPORT_ENABLED` (default `True`) in `scarecrow/config.py`. If PDF rendering fails, Scarecrow logs a warning and continues. Reprocess also regenerates the PDF.
+On full quit, a 2-4 page digest `summary.pdf` is also generated in the session directory (summary, key points, tasks, outcomes, flagged moments — not the full transcript; same dark theme), rendered via WeasyPrint after task review so it reflects the final reviewed Action Items. Config: `PDF_REPORT_ENABLED` (default `True`) in `scarecrow/config.py`, overridable via `SCARECROW_PDF_REPORT_ENABLED` (see Configuration). If PDF rendering fails, Scarecrow logs a warning and continues. Reprocess also regenerates the PDF.
 
 Two summarizer backends are available:
 - **GGUF** (default): llama-cpp-python with Google's Gemma 4 26B-A4B MoE QAT build (`google/gemma-4-26B-A4B-it-qat-q4_0-gguf`, file `gemma-4-26B_q4_0-it.gguf`). The model is resolved directly from the HuggingFace cache by repo + filename (no snapshot-hash paths), falling back to a case-insensitive glob over the cache (`SUMMARIZER_MODEL_PATTERN`) for other builds. Part of the system-wide standardization on llama.cpp; same model as before, migrated MLX → GGUF.
-- **MLX**: mlx-vlm with Gemma 4 26B MoE (4-bit), Apple Silicon native inference. Set `SUMMARIZER_BACKEND = "mlx"` in `scarecrow/config.py`.
+- **MLX**: mlx-vlm with Gemma 4 26B MoE (4-bit), Apple Silicon native inference. Set `SUMMARIZER_BACKEND = "mlx"` in `scarecrow/config.py`, or `SCARECROW_SUMMARIZER_BACKEND=mlx` (see Configuration).
 
 Both backends load the model in-process — no server needed. KV-cache sizing is driven by `n_ctx` (auto-computed from transcript length plus `SUMMARIZER_OUTPUT_BUDGET`); the GGUF backend uses llama.cpp's default f16 KV cache, the faithful map of the MLX default (no TurboQuant KV quantization).
 
-If `OBSIDIAN_VAULT_DIR` is set in `scarecrow/config.py` (defaults to `~/Library/Mobile Documents/iCloud~md~obsidian/Documents/Transcriptions Summaries`), summaries are automatically copied into that directory. Set it to `None` to disable. **Note:** the default path is inside iCloud Drive, so summaries will sync to the cloud if that vault exists on your machine.
+If `OBSIDIAN_VAULT_DIR` is set in `scarecrow/config.py` (defaults to `~/Library/Mobile Documents/iCloud~md~obsidian/Documents/Transcriptions Summaries`), summaries are automatically copied into that directory. Set it to `None` (or `SCARECROW_OBSIDIAN_VAULT_DIR` to an empty string / `none`, see Configuration) to disable. **Note:** the default path is inside iCloud Drive, so summaries will sync to the cloud if that vault exists on your machine.
 
 If the model produces only reasoning with no structured output, the summarizer automatically retries with a forced prefix. If both attempts fail, `summary.md` contains error details and a retry command:
 ```bash
@@ -286,6 +304,13 @@ recordings/
 
 While a session is recording, a `.active` liveness marker (owner PID + start time) sits in its directory. `cleanup.py` and `report.py` skip any session whose `.active` PID is still alive (`os.kill(pid, 0)`), so an in-progress recording is never moved or rolled up out from under the running process. The marker is removed on finalize; a stale marker (dead PID, or none) leaves the session eligible for cleanup. It is gitignored (`*.active`).
 
+**Permissions:** session directories and the recordings root are created owner-only (`0o700`); the speaker library (`known_speakers.json`) and `~/.cache/scarecrow/debug.log` are created owner-only (`0o600`). Startup idempotently re-applies these modes to the recordings root and the speaker library if either already exists from before this hardening landed.
+
+On an unclean shutdown (crash, force-kill, disk full), three additional artifacts can appear next to a segment's audio files:
+- `<name>.wav.incomplete` — sits beside a WAV whose writer thread never flushed and durably closed it (INV-1). Its presence, not its content, marks the segment incomplete; downstream steps (compression, diarization, summarization) refuse to read a WAV under this marker.
+- `<name>.wav.partial` — the raw WAV renamed aside during segment compression because its `.incomplete` marker was present — preserved rather than risking a truncated FLAC.
+- `<name>.flac.tmp` — the in-progress target of an atomic FLAC compression; committed into the final `<name>.flac` via `os.replace` on success, and removed on failure so a partial write can never shadow a good file (INV-6).
+
 ### Transcript format (JSON Lines)
 
 Each line in `transcript.jsonl` is a JSON object with a `type` field:
@@ -342,17 +367,13 @@ Audio is recorded as WAV (raw PCM in the audio callback, zero CPU overhead). On 
 ## Development
 
 ```bash
-uv sync --no-editable                # install deps
+uv sync                               # install deps (editable)
 bash scripts/run_test_suite.sh       # run tests
 uv run ruff check scarecrow/ tests/  # lint
 uv run vulture scarecrow/ vulture_whitelist.py --min-confidence=80 --ignore-names=inter_op_num_threads,intra_op_num_threads,log_severity_level  # dead code check (matches pre-commit hook)
 ```
 
-**After editing source files**, rebuild before testing:
-```bash
-uv sync --reinstall-package scarecrow --no-editable
-```
-The non-editable install means the venv has a snapshot copy of the source — edits don't take effect until you rebuild.
+`uv sync` installs `scarecrow` in editable mode — source edits take effect immediately, no reinstall or rebuild step needed.
 
 **Do not run `pytest` directly** — always use `bash scripts/run_test_suite.sh`. The suite runner isolates each test file in its own subprocess to handle PortAudio teardown cleanly.
 Some MLX-backed dependencies can abort the interpreter during Metal device initialization on misconfigured hosts; setup smoke tests avoid importing those modules in-process and verify package discoverability instead.

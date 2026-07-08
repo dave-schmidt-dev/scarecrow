@@ -5,7 +5,7 @@ Scarecrow is a Python TUI for always-on audio recording and transcription, built
 ## Key conventions
 - **Test runner**: Never run `pytest` directly. Use `bash scripts/run_test_suite.sh`. See README.md for why.
 - **Package management**: `uv sync` only. Never `pip install`. Broken venv: `rm -rf .venv && uv sync`.
-- **Non-editable install**: Source edits require `uv sync --reinstall-package scarecrow --no-editable` to take effect.
+- **Editable install**: `uv sync` installs `scarecrow` editable — source edits take effect immediately, no reinstall or rebuild needed.
 - **Tasks / roadmap**: See `TASKS.md` for open items and work in progress.
 
 ## Development
