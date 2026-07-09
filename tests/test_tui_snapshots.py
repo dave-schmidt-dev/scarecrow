@@ -31,6 +31,33 @@ def _stable_terminal_colors(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TERM", "xterm-256color")
 
 
+@pytest.fixture(autouse=True)
+def _deterministic_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin the startup preflight to a machine-independent result.
+
+    ``ScarecrowApp._preflight_check`` sets the header status from whichever
+    startup check fails first: "No audio input devices found." vs. "Batch
+    transcriber not initialized." In a headless snapshot run that outcome
+    depends on whether the *host* happens to expose an audio input device — so
+    the same code rendered a different header on a laptop with a mic than on a
+    device-less CI box, and the snapshot drifted between machines (Task 23).
+
+    Force ``sounddevice.query_devices`` to report an output-only device so
+    preflight always resolves to "No audio input devices found." and returns
+    before ``_start_recording``. The header status is then deterministic and
+    the capture stays focused on the two-column layout it exists to verify.
+    """
+    import sounddevice
+
+    monkeypatch.setattr(
+        sounddevice,
+        "query_devices",
+        lambda *args, **kwargs: [
+            {"name": "Mock Output", "max_input_channels": 0, "max_output_channels": 2}
+        ],
+    )
+
+
 def _make_cfg() -> Config:
     return Config()
 
