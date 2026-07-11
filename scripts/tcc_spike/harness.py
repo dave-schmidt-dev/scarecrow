@@ -41,6 +41,9 @@ CASE_DEFINITIONS: dict[str, str] = {
     "C9": "audio-input entitlement ablation is recorded as data",
     "C10": "status-0 denied/silent Process Tap is rejected",
     "C11": "ad-hoc rebuild re-prompts (negative control)",
+    "C4-attr": (
+        "ad-hoc attribution data cell: launchd chain formed (cert-free, non-gating)"
+    ),
 }
 
 
@@ -71,6 +74,28 @@ def health_observation(health: dict[str, Any]) -> dict[str, Any]:
         },
         "raw": health,
     }
+
+
+def classify_attribution(
+    launch_commands: list[dict[str, Any]], launched_health: dict[str, Any]
+) -> str:
+    """Classify whether a launchd-started process formed a TCC attribution chain.
+
+    This is a non-gating, cert-free F4 data signal. It only answers "did a
+    launchd-started process form a TCC attribution chain at all" -- it does
+    NOT determine pass/fail for any gating case, and it never appears in
+    ``compute_verdict``. ``"chain_formed"`` means a device (mic or tap) was
+    opened under launchd, NOT that the request was granted; grant/non-silent
+    state is a separate axis already captured in the ``health`` observation.
+    """
+    health = launched_health.get("health")
+    if isinstance(health, dict):
+        if health.get("mic") == "unavailable" and health.get("tap") == "unavailable":
+            return "hard_denied"
+        return "chain_formed"
+    if all(command.get("returncode") == 0 for command in launch_commands):
+        return "hard_denied"
+    return "bootstrap_error"
 
 
 def parse_json_line(output: str) -> tuple[dict[str, Any] | None, str | None]:
@@ -218,6 +243,9 @@ def evaluate_record(record: dict[str, Any]) -> bool | None:
         return bool(
             confirmed and isinstance(health, dict) and health.get("tap") == "non-silent"
         )
+    if case == "C4-attr":
+        # Non-gating data cell: never a pass/fail gate, always pending/data.
+        return None
     if case in CAPTURE_CASES:
         return capture_pass(status, health) if confirmed else None
     if case == "C3":
@@ -406,6 +434,22 @@ def render_raw_agent(destination: Path) -> None:
     destination.write_text(rendered)
 
 
+def render_raw_t_b(destination: Path) -> None:
+    """Materialize T-b (with AssociatedBundleIdentifiers) with explicit paths."""
+    template = (
+        repo_root() / "companion/launchagents/T-b.raw.plist.template"
+    ).read_text()
+    rendered = (
+        template.replace("__PYTHON__", str(repo_root() / ".venv/bin/python"))
+        .replace(
+            "__CAPTURE_STUB_PATH__",
+            str(repo_root() / "scripts/tcc_spike/capture_stub.py"),
+        )
+        .replace("__HEALTH_OUTPUT__", str(launch_health_path("T-b")))
+    )
+    destination.write_text(rendered)
+
+
 def run_selected_case(
     case: str, topology: str, confirmed: bool, *, phase: str, reprompt_observed: int
 ) -> dict[str, Any]:
@@ -442,7 +486,7 @@ def run_selected_case(
                 post_reset_confirmed=True,
             )
         return observed
-    if case in {"C4", "C5", "C6", "C7"}:
+    if case in {"C4", "C5", "C6", "C7", "C4-attr"}:
         health_path = launch_health_path(topology)
         with contextlib.suppress(FileNotFoundError):
             health_path.unlink()
@@ -452,6 +496,10 @@ def run_selected_case(
         observed["health"] = launched.get("health")
         companion = observe_companion(mic_only=True)
         observed.update(companion=companion, status=_status_from(companion))
+        if case == "C4-attr":
+            observed["attribution"] = classify_attribution(
+                observed["launch"], observed["launch_health_command"]
+            )
         return observed
     if case == "C9":
         observed["build_variant"] = "no-audio-entitlement"
@@ -519,6 +567,14 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--render-t-b",
+        type=Path,
+        help=(
+            "write a runnable raw T-b plist (with AssociatedBundleIdentifiers) "
+            "with this checkout's explicit paths; does not bootstrap it"
+        ),
+    )
+    parser.add_argument(
         "--operator-confirmed",
         action="store_true",
         help="record physical prompt/recovery/rebuild readiness",
@@ -527,6 +583,10 @@ def main() -> int:
     if args.render_t_a:
         render_raw_agent(args.render_t_a)
         print(f"Rendered T-a plist: {args.render_t_a}")
+        return 0
+    if args.render_t_b:
+        render_raw_t_b(args.render_t_b)
+        print(f"Rendered T-b plist: {args.render_t_b}")
         return 0
     existing = load_result(args.output)
     if args.dry_run:

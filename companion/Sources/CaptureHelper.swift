@@ -46,7 +46,7 @@ if let microphone = AVCaptureDevice.default(for: .audio),
 
 private var tapFrames: UInt64 = 0
 private var tapRMS = 0.0
-_ = ScarecrowTapCapture(1.0, &tapFrames, &tapRMS)
+let tapStatus = ScarecrowTapCapture(1.0, &tapFrames, &tapRMS)
 RunLoop.current.run(until: Date().addingTimeInterval(1.0))
 session.stopRunning()
 // The delegate mutates MicProbe only on this serial queue. Draining it before
@@ -61,6 +61,7 @@ let result: [String: Any] = [
     "mic_rms": micProbe.rms,
     "tap_frames": tapFrames,
     "tap_rms": tapRMS,
+    "tap_api_status": Int(tapStatus),
     "ts": ISO8601DateFormatter().string(from: Date()),
 ]
 let data = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])

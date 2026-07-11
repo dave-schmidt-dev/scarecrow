@@ -27,7 +27,10 @@ in this repository.
   invokes this checkout's `.venv/bin/python` and `scripts/tcc_spike/capture_stub.py`.
   The build preflights both paths; rebuild on the target checkout if either
   changes. Its JSON health line and errors are retained at
-  `/tmp/scarecrow-tcc-python-capture.log` for launchd diagnosis.
+  `/tmp/scarecrow-tcc-python-capture.log` for launchd diagnosis. For the harness's
+  raw-`launchctl bootstrap` path, `launchagents/T-b.raw.plist.template` is the
+  equivalent bare-Python-with-`AssociatedBundleIdentifiers` plist, rendered with
+  explicit paths via `harness.py --render-t-b`.
 - **T-c** is the embedded `*.helper.plist`, registered via `SMAppService`, and
   runs the signed nested `CaptureHelper.app` with stable bundle identifier
   `dev.zdelta.scarecrow.capture-helper`.
@@ -38,6 +41,11 @@ private tap-only aggregate device, runs a bounded Core Audio input IOProc, and
 calculates RMS from delivered frames before deterministic teardown. `sysaudio:
 granted` requires those observed frames to be non-silent; no delivered frames
 or silent playback is `unknown`. Creation success alone is never consent.
+
+Both capture stubs emit the same health-line contract, including `tap_api_status`
+(the native `CaptureHelper` reports the real Core Audio `OSStatus`; the Python
+stub reports `0` on a created tap). The status is diagnostic only — as above, the
+consent signal is non-silent frames, never the API status.
 
 ## Target-Mac limitation
 

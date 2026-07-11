@@ -3,6 +3,7 @@
 from scripts.tcc_spike.harness import (
     LAUNCH_LABELS,
     c10_trap,
+    classify_attribution,
     classify_rms,
     compute_verdict,
     dry_result,
@@ -10,6 +11,8 @@ from scripts.tcc_spike.harness import (
     merge_records,
     parse_companion_status,
     read_launch_health,
+    render_raw_t_b,
+    repo_root,
     validate_result,
 )
 
@@ -153,3 +156,65 @@ def test_each_topology_targets_its_own_launch_agent_label() -> None:
         "T-b": "dev.zdelta.scarecrow.companion.python",
         "T-c": "dev.zdelta.scarecrow.companion.helper",
     }
+
+
+def test_classify_attribution_chain_formed_on_non_silent_device() -> None:
+    launched_health = {
+        "health": {"mic": "non-silent", "tap": "unavailable"},
+    }
+    assert classify_attribution([], launched_health) == "chain_formed"
+
+
+def test_classify_attribution_hard_denied_when_both_devices_unavailable() -> None:
+    launched_health = {
+        "health": {"mic": "unavailable", "tap": "unavailable"},
+    }
+    assert classify_attribution([], launched_health) == "hard_denied"
+
+
+def test_classify_attribution_hard_denied_when_clean_launch_has_no_artifact() -> None:
+    launched_health = {"health": None}
+    launch_commands = [{"returncode": 0}, {"returncode": 0}]
+    assert classify_attribution(launch_commands, launched_health) == "hard_denied"
+
+
+def test_classify_attribution_bootstrap_error_on_failed_launch_command() -> None:
+    launched_health = {"health": None}
+    launch_commands = [{"returncode": 0}, {"returncode": 1}]
+    assert classify_attribution(launch_commands, launched_health) == "bootstrap_error"
+
+
+def test_c4_attr_is_non_gating_data_cell() -> None:
+    records = _passing_topology("T-b")
+    records.append({"topology": "T-b", "case": "C4-attr", "pass": None})
+    assert compute_verdict(records) == ("python-viable", "T-b")
+    assert (
+        evaluate_record(
+            {
+                "case": "C4-attr",
+                "observed": {
+                    "operator_confirmed": True,
+                    "status": {"mic": "authorized", "sysaudio": "granted"},
+                    "health": {"mic": "non-silent", "tap": "non-silent"},
+                },
+            }
+        )
+        is None
+    )
+
+
+def test_validate_result_accepts_c4_attr_record_from_dry_run() -> None:
+    result = dry_result()
+    assert any(record.get("case") == "C4-attr" for record in result["records"])
+    assert validate_result(result)
+    assert result["verdict"] == "pending"
+
+
+def test_render_raw_t_b_fills_placeholders(tmp_path) -> None:
+    destination = tmp_path / "T-b.plist"
+    render_raw_t_b(destination)
+    rendered = destination.read_text()
+    assert "AssociatedBundleIdentifiers" in rendered
+    assert str(repo_root() / ".venv/bin/python") in rendered
+    assert "/tmp/scarecrow-tcc-T-b.health.json" in rendered
+    assert "__" not in rendered

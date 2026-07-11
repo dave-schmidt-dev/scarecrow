@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  T-b raw-plist-with-AssociatedBundleIdentifiers template. Copy outside the
+  app bundle and replace the placeholders. Unlike T-a, it declares
+  AssociatedBundleIdentifiers pointing at the companion bundle, which is what
+  distinguishes T-b per fact F4. The SMAppService form of this same label
+  remains the companion's Register button; this template exists so the
+  harness's raw-bootstrap launch path (`launchctl bootstrap`) has a
+  consistent plist to load for T-b.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.zdelta.scarecrow.companion.python</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>dev.zdelta.scarecrow.companion</string>
+  </array>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__PYTHON__</string>
+    <string>__CAPTURE_STUB_PATH__</string>
+    <string>--output</string>
+    <string>__HEALTH_OUTPUT__</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+</dict>
+</plist>
