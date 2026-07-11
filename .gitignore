@@ -58,3 +58,7 @@ HISTORY.md
 TASKS.md
 history.md
 tasks.md
+# Phase 0 TCC spike run artifacts
+tcc_spike_result.json
+scripts/tcc_spike/*.health.json
+companion/build/

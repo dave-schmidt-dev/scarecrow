@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.zdelta.scarecrow.companion.python</string>
+  <!-- T-b: associated companion identity; build.sh embeds a launcher that
+       runs this checkout's explicit venv Python + capture-stub path. -->
+  <key>AssociatedBundleIdentifiers</key>
+  <array><string>dev.zdelta.scarecrow.companion</string></array>
+  <key>BundleProgram</key><string>Contents/Resources/PythonCaptureLauncher</string>
+  <key>StandardOutPath</key><string>/tmp/scarecrow-tcc-python-capture.log</string>
+  <key>StandardErrorPath</key><string>/tmp/scarecrow-tcc-python-capture.log</string>
+  <key>RunAtLoad</key><false/>
+</dict>
+</plist>

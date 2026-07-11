@@ -282,6 +282,8 @@ Transcript dividers show the start time of each audio batch window (not the time
 
 **System audio capture (on by default):** Scarecrow captures system audio via the macOS Process Tap API (macOS 14.2+) and transcribes both channels through Parakeet. No third-party software or Audio MIDI Setup needed. First launch prompts for System Audio Recording permission via your terminal. Mic transcripts display normally; sys transcripts show with a dim `◁` prefix. An echo filter suppresses mic duplicates when not using headphones. Per-source mute via the Audio menu (`Ctrl+V` or the `[⚙ Inputs]` chip), or by clicking the bracketed `[mic …]` / `[sys …]` meter chips in the InfoBar. **Per-process focus:** the Audio menu's `─ Sys source ─` section can scope the tap to a single running app (uses `CATapDescription(stereoMixdownOfProcesses:)`); a 2s-cadence watcher falls back to system-wide if the focused app exits. Use `--no-sys-audio` to disable.
 
+> **Office Mode Phase 0 (experimental):** `companion/` and `scripts/tcc_spike/` contain a signed-companion TCC proof harness. They are not an Office Mode service and do not change the foreground TUI. A Developer ID target-Mac lifecycle verdict is still required before Office Mode can ship.
+
 ## Session files
 
 Each recording session creates a timestamped directory:

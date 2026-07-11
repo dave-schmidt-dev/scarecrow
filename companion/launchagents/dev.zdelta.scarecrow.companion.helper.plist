@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.zdelta.scarecrow.companion.helper</string>
+  <!-- T-c: SMAppService owns registration; BundleProgram is app-relative. -->
+  <key>AssociatedBundleIdentifiers</key>
+  <array><string>dev.zdelta.scarecrow.companion</string></array>
+  <key>BundleProgram</key><string>Contents/Resources/CaptureHelper.app/Contents/MacOS/CaptureHelper</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>Contents/Resources/CaptureHelper.app/Contents/MacOS/CaptureHelper</string>
+    <string>--output</string>
+    <string>/tmp/scarecrow-tcc-T-c.health.json</string>
+  </array>
+  <key>RunAtLoad</key><false/>
+</dict>
+</plist>
