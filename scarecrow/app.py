@@ -143,6 +143,9 @@ class InfoBar(Static):
     has_sys_audio: reactive[bool] = reactive(False)
     mic_muted: reactive[bool] = reactive(False)
     sys_muted: reactive[bool] = reactive(False)
+    # CR-5: batch STT backend. Only rendered when "daemon" so the default
+    # in-process path's bar stays byte-for-byte identical (snapshot-safe).
+    stt_backend: reactive[str] = reactive("inprocess")
 
     def __init__(self, **kwargs: object) -> None:
         super().__init__(**kwargs)
@@ -252,6 +255,12 @@ class InfoBar(Static):
                 self.status_message,
                 style="bold red" if self.status_is_error else "dim",
             )
+
+        # CR-5 backend indicator — only in daemon mode, so the default bar is
+        # unchanged. Neutral, no icon.
+        if self.stt_backend == "daemon":
+            text.append("  ")
+            text.append("daemon", style="dim")
 
         return text
 
@@ -921,6 +930,9 @@ class ScarecrowApp(App[None]):
         bar.has_sys_audio = has_sys
         bar.mic_muted = self._mic_muted
         bar.sys_muted = self._sys_muted
+        # CR-5: reflect the batch STT backend (plain attribute read, no I/O —
+        # INV-3 safe on the event-loop thread).
+        bar.stt_backend = self._cfg.STT_BACKEND
 
     def watch_state(self, _new_state: AppState) -> None:
         self._sync_info_bar()

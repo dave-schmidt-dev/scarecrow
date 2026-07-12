@@ -157,3 +157,34 @@ def test_info_bar_peak_level_renders() -> None:
     text = bar.render().plain
     bars = "▁▂▃▄▅▆▇█"
     assert any(ch in text for ch in bars)
+
+
+# ---------------------------------------------------------------------------
+# CR-5: batch STT backend indicator (daemon-only, so the default bar is unchanged)
+# ---------------------------------------------------------------------------
+
+
+def test_info_bar_shows_daemon_backend_indicator() -> None:
+    """In daemon mode the InfoBar shows a neutral 'daemon' marker."""
+    bar = InfoBar()
+    bar._reactive_state = AppState.IDLE
+    bar._reactive_elapsed = 0
+    bar._reactive_word_count = 0
+    bar._reactive_batch_countdown = BATCH_INTERVAL_SECONDS
+    bar._reactive_stt_backend = "daemon"
+
+    text = bar.render().plain
+    assert "daemon" in text
+
+
+def test_info_bar_hides_backend_indicator_inprocess() -> None:
+    """Default (inprocess) mode renders no backend marker — bar stays unchanged."""
+    bar = InfoBar()
+    bar._reactive_state = AppState.IDLE
+    bar._reactive_elapsed = 0
+    bar._reactive_word_count = 0
+    bar._reactive_batch_countdown = BATCH_INTERVAL_SECONDS
+    bar._reactive_stt_backend = "inprocess"
+
+    text = bar.render().plain
+    assert "daemon" not in text

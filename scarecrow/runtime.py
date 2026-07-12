@@ -37,7 +37,18 @@ class ModelManager:
             configure_runtime_environment()
 
     def get_parakeet_model(self):
-        """Return the Parakeet model, loading on first use."""
+        """Return the Parakeet model, loading on first use.
+
+        In daemon mode the Transcriber routes around this entirely (the daemon
+        owns the model), so reaching here means a caller bypassed the seam. It
+        is only a defensive warning — still load in-process rather than hard
+        fail — but it flags the invariant break for diagnosis.
+        """
+        if self._cfg.STT_BACKEND == "daemon":
+            log.warning(
+                "get_parakeet_model() called while SCARECROW_STT_BACKEND=daemon; "
+                "the daemon owns the model — loading in-process anyway"
+            )
         with self._lock:
             if self._parakeet_model is None:
                 from parakeet_mlx import from_pretrained

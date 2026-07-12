@@ -15,6 +15,9 @@ dependencies = [
     "pyobjc-framework-CoreAudio>=11.0",
     "torchvision>=0.26.0",
     "weasyprint>=69.0",
+    # Resident speech daemon client — used only when SCARECROW_STT_BACKEND=daemon
+    # (opt-in batch STT). The editable source pin below is required (S-INV-3).
+    "speech-stack",
 ]
 
 [project.scripts]
@@ -73,6 +76,14 @@ constraint-dependencies = [
     "mlx-vlm==0.6.4",
     "numpy==2.4.4",
 ]
+
+[tool.uv.sources]
+# EDITABLE is required, not cosmetic: speech_stack.isolated.state_dir() resolves
+# the shared GPU lock via Path(__file__). A non-editable (copied) install would
+# resolve the lock inside scarecrow's site-packages, breaking the cross-process
+# "one GPU child at a time" guarantee (S-INV-3). Editable keeps __file__ pointing
+# at the speech-stack source so the shared lock is genuinely shared.
+speech-stack = { path = "/Users/dave/Documents/Projects/speech-stack", editable = true }
 
 [dependency-groups]
 dev = [
