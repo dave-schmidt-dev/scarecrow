@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 from textual.containers import VerticalScroll
 
 from scarecrow.app import BATCH_INTERVAL_SECONDS, AppState, InfoBar, ScarecrowApp
@@ -160,31 +162,56 @@ def test_info_bar_peak_level_renders() -> None:
 
 
 # ---------------------------------------------------------------------------
-# CR-5: batch STT backend indicator (daemon-only, so the default bar is unchanged)
+# M1: daemon Busy skip counter (INV-6) — visible only once a skip has happened,
+# so the default (no backpressure) bar stays unchanged.
 # ---------------------------------------------------------------------------
 
 
-def test_info_bar_shows_daemon_backend_indicator() -> None:
-    """In daemon mode the InfoBar shows a neutral 'daemon' marker."""
+def test_info_bar_hides_busy_indicator_by_default() -> None:
+    """No daemon Busy skip has happened — the bar renders no busy marker."""
     bar = InfoBar()
     bar._reactive_state = AppState.IDLE
     bar._reactive_elapsed = 0
     bar._reactive_word_count = 0
     bar._reactive_batch_countdown = BATCH_INTERVAL_SECONDS
-    bar._reactive_stt_backend = "daemon"
 
     text = bar.render().plain
-    assert "daemon" in text
+    assert "busy" not in text
 
 
-def test_info_bar_hides_backend_indicator_inprocess() -> None:
-    """Default (inprocess) mode renders no backend marker — bar stays unchanged."""
+def test_info_bar_shows_busy_indicator_after_skip() -> None:
+    """A recorded daemon Busy skip renders a visible counter."""
     bar = InfoBar()
     bar._reactive_state = AppState.IDLE
     bar._reactive_elapsed = 0
     bar._reactive_word_count = 0
     bar._reactive_batch_countdown = BATCH_INTERVAL_SECONDS
-    bar._reactive_stt_backend = "inprocess"
+    bar._reactive_daemon_busy_count = 3
 
     text = bar.render().plain
-    assert "daemon" not in text
+    assert "busy" in text
+    assert "3" in text
+
+
+async def test_daemon_busy_tick_is_visible_in_info_bar() -> None:
+    """A daemon Busy skip must reach the InfoBar as a visible counter (INV-6).
+
+    Busy is intentionally not a failure (PM-3 tick-skip), but it must not be
+    silently invisible either. This drives the skip through the same
+    call_from_thread marshaling as _on_batch_result/_on_transcriber_error
+    (INV-3) and asserts the render — not a grep.
+    """
+    async with _app(with_transcriber=True).run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause(delay=0.1)
+        bar = app.query_one(InfoBar)
+        assert bar.daemon_busy_count == 0
+        assert "busy" not in bar.render().plain
+
+        thread = threading.Thread(target=app._on_daemon_busy, args=("mic",))
+        thread.start()
+        await pilot.pause(delay=0.1)
+        thread.join(timeout=1)
+
+        assert bar.daemon_busy_count == 1
+        assert "busy" in bar.render().plain

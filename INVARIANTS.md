@@ -41,7 +41,7 @@ threshold: 3
 rationale: Prevents cleanup from moving an in-progress recording out from under the running process, corrupting/losing the rest of the session (2026-07-01 critical, cleanup.py:111).
 
 ### INV-6 — Dropped audio frames, transcript/recording write failures, and dead capture streams are always surfaced to the user, never silently swallowed.
-area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/session.py", "scarecrow/audio_tap.py", "scarecrow/app.py"]
-gate_test: tests/test_sys_audio.py::test_sys_write_failure_is_surfaced
+area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/session.py", "scarecrow/audio_tap.py", "scarecrow/app.py", "scarecrow/transcriber.py"]
+gate_test: tests/test_sys_audio.py::test_sys_write_failure_is_surfaced; tests/test_stt_backend.py::test_daemon_stt_failure_is_surfaced
 threshold: 3
-rationale: Prevents silent data loss the user only discovers later — sys-audio frame drops, ongoing transcript-write failures, a dead Process Tap, or a swallowed PortAudio re-init that breaks the mic (RC6).
+rationale: Prevents silent data loss the user only discovers later — sys-audio frame drops, ongoing transcript-write failures, a dead Process Tap, a swallowed PortAudio re-init that breaks the mic (RC6), or a daemon-only STT failure vanishing instead of surfacing (M1: scarecrow's batch STT has no in-process fallback, so a daemon failure must reach the user, never be silently dropped).

@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import logging
 import os
 import threading
 import warnings
 
 from scarecrow import config
 from scarecrow.config import Config
-
-log = logging.getLogger(__name__)
 
 
 def configure_runtime_environment() -> None:
@@ -39,16 +36,9 @@ class ModelManager:
     def get_parakeet_model(self):
         """Return the Parakeet model, loading on first use.
 
-        In daemon mode the Transcriber routes around this entirely (the daemon
-        owns the model), so reaching here means a caller bypassed the seam. It
-        is only a defensive warning — still load in-process rather than hard
-        fail — but it flags the invariant break for diagnosis.
+        Scarecrow's Transcriber no longer calls this (M1: STT is daemon-only) —
+        in-process model loading stays here, thread-safe, for direct callers.
         """
-        if self._cfg.STT_BACKEND == "daemon":
-            log.warning(
-                "get_parakeet_model() called while SCARECROW_STT_BACKEND=daemon; "
-                "the daemon owns the model — loading in-process anyway"
-            )
         with self._lock:
             if self._parakeet_model is None:
                 from parakeet_mlx import from_pretrained

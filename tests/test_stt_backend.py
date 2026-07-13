@@ -1,20 +1,21 @@
-"""Tests for the opt-in daemon STT backend (SCARECROW_STT_BACKEND=daemon).
+"""Tests for scarecrow's daemon-only batch STT backend (M1 cutover).
 
 All model-free: the speech-stack daemon client is mocked at
-``scarecrow.transcriber.client``. These lock down only the additive daemon seam —
-the in-process path is exercised (unchanged) by test_transcriber.py.
+``scarecrow.transcriber.client``. STT is daemon-only — there is no in-process
+fallback to exercise separately (see HISTORY.md M1 for the cutover rationale:
+mx.fft.rfft has no Metal kernel and crashes when the model is loaded on one
+thread and generate() runs on another).
 
 Taxonomy under test:
-  * backend selector — opt-in, default inprocess, unknown -> inprocess.
   * daemon routing — stt_pcm called with float32 audio + sample_rate=16000 +
     model; returned {"text": ...} is unwrapped; the in-process model is never
     loaded.
   * Busy -> logged tick-skip (PM-3): no retry, no consecutive_failures bump, no
-    circuit-breaker trip.
+    circuit-breaker trip, but on_busy(source) still fires (INV-6 visibility).
   * INV-6 — every other typed daemon error (DaemonUnavailable mid-session,
     Timeout/GpuAborted/GpuSegfault/WorkerError/ConnectionLost) flows through the
-    existing retry/failure path and is surfaced, never masked, never
-    auto-fallen-back to in-process.
+    existing retry/failure path and is surfaced, never masked, never silently
+    dropped.
   * DaemonUnavailable at preload -> fails loudly.
   * INV-3/INV-6 backend-switch gate — the daemon's blocking client call runs on
     the batch executor worker (never the caller/event-loop thread) and daemon
@@ -31,59 +32,22 @@ import numpy as np
 import pytest
 
 from scarecrow import transcriber as transcriber_module
-from scarecrow.config import Config, _parse_stt_backend
+from scarecrow.config import Config
 from scarecrow.transcriber import Transcriber, TranscriberBindings
 
-# The re-exported typed errors live on the real client module (guard-imported by
-# transcriber.py). Reference them from there so patches target the same object.
+# The re-exported typed errors live on the real client module (imported
+# unconditionally by transcriber.py). Reference them from there so patches
+# target the same object.
 client = transcriber_module.client
 
 
-def _daemon_cfg() -> Config:
-    """A Config forced into daemon mode (independent of the ambient env)."""
-    cfg = Config()
-    cfg.STT_BACKEND = "daemon"
-    return cfg
-
-
 def _daemon_transcriber(bindings: TranscriberBindings | None = None) -> Transcriber:
-    """A daemon-mode Transcriber whose model_manager is a mock (never loads)."""
-    t = Transcriber(bindings, cfg=_daemon_cfg())
+    """A Transcriber whose model_manager is a mock (must never be touched —
+    STT is daemon-only)."""
+    t = Transcriber(bindings, cfg=Config())
     t._model_manager = MagicMock()
     t._ready = True
     return t
-
-
-# ---------------------------------------------------------------------------
-# 1. Backend selector — opt-in, default inprocess, unknown -> inprocess
-# ---------------------------------------------------------------------------
-
-
-class TestSttBackendSelector:
-    def test_parse_default_and_inprocess(self) -> None:
-        assert _parse_stt_backend("inprocess") == "inprocess"
-        assert _parse_stt_backend("") == "inprocess"
-
-    def test_parse_daemon_is_case_and_space_insensitive(self) -> None:
-        assert _parse_stt_backend("daemon") == "daemon"
-        assert _parse_stt_backend("DAEMON") == "daemon"
-        assert _parse_stt_backend("  Daemon  ") == "daemon"
-
-    def test_parse_unknown_falls_back_to_inprocess(self) -> None:
-        """A typo/unknown value is not a hard error — it keeps the safe default."""
-        assert _parse_stt_backend("banana") == "inprocess"
-
-    def test_config_default_is_inprocess(self, monkeypatch) -> None:
-        monkeypatch.delenv("SCARECROW_STT_BACKEND", raising=False)
-        assert Config().STT_BACKEND == "inprocess"
-
-    def test_config_env_selects_daemon(self, monkeypatch) -> None:
-        monkeypatch.setenv("SCARECROW_STT_BACKEND", "daemon")
-        assert Config().STT_BACKEND == "daemon"
-
-    def test_config_env_unknown_falls_back(self, monkeypatch) -> None:
-        monkeypatch.setenv("SCARECROW_STT_BACKEND", "banana")
-        assert Config().STT_BACKEND == "inprocess"
 
 
 # ---------------------------------------------------------------------------
@@ -128,35 +92,6 @@ class TestDaemonRouting:
         assert text == "routed text"
         assert results == [("routed text", 30)]
         t._model_manager.get_parakeet_model.assert_not_called()
-
-    def test_inprocess_default_never_touches_client(self, monkeypatch) -> None:
-        """Default (inprocess) path must never call the daemon client."""
-        monkeypatch.delenv("SCARECROW_STT_BACKEND", raising=False)
-        t = Transcriber(cfg=Config())
-        t._ready = True
-        t._model_manager = MagicMock()
-        mock_model = t._model_manager.get_parakeet_model.return_value
-        mock_model.generate.return_value = [MagicMock(text="local text")]
-
-        # Patch the heavy mlx/parakeet imports so this stays model-free.
-        with (
-            patch.object(
-                client,
-                "stt_pcm",
-                side_effect=AssertionError("client.stt_pcm must not run on inprocess"),
-            ),
-            patch.dict(
-                "sys.modules",
-                {
-                    "mlx.core": MagicMock(),
-                    "parakeet_mlx.audio": MagicMock(),
-                },
-            ),
-        ):
-            text = t._transcribe_parakeet(np.zeros(16000, dtype=np.float32))
-
-        assert text == "local text"
-        t._model_manager.get_parakeet_model.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
@@ -204,6 +139,30 @@ class TestBusyTickSkip:
 
         assert result == ""
         assert t.consecutive_failures == 3  # unchanged: neither success nor failure
+
+    def test_busy_fires_on_busy_binding(self) -> None:
+        """Busy invokes on_busy(source) exactly once — distinct from on_error
+        (CR-1/INV-6: the skip stays visible instead of vanishing silently)."""
+        busy_calls: list[str] = []
+        errors: list[tuple[str, str]] = []
+        t = _daemon_transcriber(
+            TranscriberBindings(
+                on_busy=lambda source: busy_calls.append(source),
+                on_error=lambda s, m: errors.append((s, m)),
+            )
+        )
+
+        with (
+            patch.object(client, "stt_pcm", side_effect=client.Busy("busy")),
+            patch("scarecrow.transcriber.time.sleep"),
+        ):
+            result = t.transcribe_batch(
+                np.zeros(16000, dtype=np.float32), batch_elapsed=12, source="sys"
+            )
+
+        assert result == ""
+        assert busy_calls == ["sys"]
+        assert errors == []  # Busy is never an error
 
 
 # ---------------------------------------------------------------------------
@@ -282,16 +241,9 @@ class TestPreload:
             t.preload_batch_model()
 
         # Actionable message that __main__'s handler surfaces before sys.exit(1).
-        assert "inprocess" in str(excinfo.value)
+        assert "speech daemon is not running" in str(excinfo.value)
         assert excinfo.value.__cause__.__class__ is client.DaemonUnavailable
         t._model_manager.get_parakeet_model.assert_not_called()
-
-    def test_inprocess_preload_still_loads_local_model(self, monkeypatch) -> None:
-        monkeypatch.delenv("SCARECROW_STT_BACKEND", raising=False)
-        t = Transcriber(cfg=Config())
-        t._model_manager = MagicMock()
-        t.preload_batch_model()
-        t._model_manager.get_parakeet_model.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
@@ -358,3 +310,33 @@ class TestBackendSwitchGate:
         assert result is None
         assert t.consecutive_failures == 1
         assert errors and "after retries" in errors[0][1]
+
+
+# ---------------------------------------------------------------------------
+# 7. INV-6 gate — canonical proof a daemon STT failure is surfaced (M1).
+# scarecrow's STT is daemon-only, so transcriber.py is an INV-6 area (a
+# dropped/failed transcription must never be silently swallowed). This is the
+# gate test referenced from INVARIANTS.md.
+# ---------------------------------------------------------------------------
+
+
+def test_daemon_stt_failure_is_surfaced() -> None:
+    """INV-6 gate: a daemon STT failure must reach on_error, never be swallowed.
+
+    scarecrow's STT is daemon-only (M1) — this is the canonical proof that a
+    daemon-side failure (here, WorkerError) is surfaced to the user exactly
+    like the old in-process failure path was, never silently dropped.
+    """
+    errors: list[tuple[str, str]] = []
+    t = _daemon_transcriber(
+        TranscriberBindings(on_error=lambda s, m: errors.append((s, m)))
+    )
+
+    with (
+        patch.object(client, "stt_pcm", side_effect=client.WorkerError("boom")),
+        patch("scarecrow.transcriber.time.sleep"),
+    ):
+        result = t.transcribe_batch(np.zeros(16000, dtype=np.float32), batch_elapsed=30)
+
+    assert result is None
+    assert errors and "after retries" in errors[0][1]

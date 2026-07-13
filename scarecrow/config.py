@@ -59,18 +59,6 @@ def _parse_summarizer_backend(value: str) -> str:
     return normalized
 
 
-def _parse_stt_backend(value: str) -> str:
-    """Resolve SCARECROW_STT_BACKEND: opt into the resident speech daemon.
-
-    ``daemon`` routes batch STT through the speech-stack daemon
-    (``speech_stack.client.stt_pcm``); any other value (or unset) keeps the
-    in-process parakeet path. Unlike the summarizer validator this never raises:
-    the daemon route is strictly opt-in, so a typo or unknown value degrades to
-    the safe in-process default rather than crashing startup.
-    """
-    return "daemon" if value.strip().lower() == "daemon" else "inprocess"
-
-
 def _parse_pdf_report_enabled(value: str) -> bool:
     normalized = value.strip().lower()
     if normalized in ("1", "true", "yes", "on"):
@@ -116,18 +104,6 @@ class Config:
 
     # Parakeet settings (Apple Silicon GPU via MLX)
     PARAKEET_MODEL: str = "mlx-community/parakeet-tdt-1.1b"
-
-    # Batch STT backend (additive, opt-in). ``inprocess`` (default) loads
-    # parakeet in this process and runs the mel route directly — byte-for-byte
-    # the original behavior. ``daemon`` (SCARECROW_STT_BACKEND=daemon) routes
-    # each batch through the resident speech-stack daemon instead, reusing a
-    # warm model. Rollback is a single env value; unknown values degrade to
-    # ``inprocess``. See transcriber.py for the seam.
-    STT_BACKEND: str = field(
-        default_factory=lambda: _parse_stt_backend(
-            os.environ.get("SCARECROW_STT_BACKEND", "inprocess")
-        )
-    )  # "inprocess" or "daemon"
 
     # Batch interval (seconds)
     # Seeds UI countdown display only; VAD controls actual drain timing

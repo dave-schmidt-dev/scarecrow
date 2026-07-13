@@ -138,27 +138,6 @@ def test_get_parakeet_model_thread_safety() -> None:
     assert results[0] is results[1], "Both threads must get the same model instance"
 
 
-def test_preload_batch_model_calls_get_parakeet_model() -> None:
-    """preload_batch_model() calls get_parakeet_model() to warm cache."""
-    t = Transcriber()
-    t._model_manager = MagicMock()
-
-    t.preload_batch_model()
-
-    t._model_manager.get_parakeet_model.assert_called_once()
-
-
-def test_preload_batch_model_before_prepare_still_invokes_manager() -> None:
-    """preload_batch_model() delegates to model_manager regardless of _ready state."""
-    t = Transcriber()
-    t._ready = False
-    t._model_manager = MagicMock()
-
-    t.preload_batch_model()
-
-    t._model_manager.get_parakeet_model.assert_called_once()
-
-
 def test_transcribe_batch_concurrent_calls_dont_crash() -> None:
     """Concurrent batch calls must complete without errors."""
     results: list[str | None] = []

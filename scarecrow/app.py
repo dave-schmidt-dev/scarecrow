@@ -143,9 +143,11 @@ class InfoBar(Static):
     has_sys_audio: reactive[bool] = reactive(False)
     mic_muted: reactive[bool] = reactive(False)
     sys_muted: reactive[bool] = reactive(False)
-    # CR-5: batch STT backend. Only rendered when "daemon" so the default
-    # in-process path's bar stays byte-for-byte identical (snapshot-safe).
-    stt_backend: reactive[str] = reactive("inprocess")
+    # M1: daemon Busy skip counter (INV-6). A Busy tick-skip is not a failure
+    # (PM-3) but must stay visible rather than vanish as a silent tick — this
+    # is only rendered once a skip has happened, so the default bar (no
+    # backpressure) stays unchanged.
+    daemon_busy_count: reactive[int] = reactive(0)
 
     def __init__(self, **kwargs: object) -> None:
         super().__init__(**kwargs)
@@ -256,11 +258,11 @@ class InfoBar(Static):
                 style="bold red" if self.status_is_error else "dim",
             )
 
-        # CR-5 backend indicator — only in daemon mode, so the default bar is
-        # unchanged. Neutral, no icon.
-        if self.stt_backend == "daemon":
+        # M1: daemon Busy skip counter — visible only once a skip has
+        # happened, so the default (no backpressure) bar is unchanged.
+        if self.daemon_busy_count:
             text.append("  ")
-            text.append("daemon", style="dim")
+            text.append(f"daemon busy x{self.daemon_busy_count}", style="yellow")
 
         return text
 
@@ -499,6 +501,7 @@ class ScarecrowApp(App[None]):
         self._transcriber: Transcriber | None = transcriber
         self._status_message: str = ""
         self._status_is_error = False
+        self._daemon_busy_count = 0
         self._session_name: str = ""
         self._shutdown_summary = ""
         self._summary_path: Path | None = None
@@ -930,9 +933,9 @@ class ScarecrowApp(App[None]):
         bar.has_sys_audio = has_sys
         bar.mic_muted = self._mic_muted
         bar.sys_muted = self._sys_muted
-        # CR-5: reflect the batch STT backend (plain attribute read, no I/O —
+        # M1: reflect the daemon Busy skip count (plain attribute read, no I/O —
         # INV-3 safe on the event-loop thread).
-        bar.stt_backend = self._cfg.STT_BACKEND
+        bar.daemon_busy_count = self._daemon_busy_count
 
     def watch_state(self, _new_state: AppState) -> None:
         self._sync_info_bar()
@@ -1229,6 +1232,7 @@ class ScarecrowApp(App[None]):
                     on_batch_result=self._on_batch_result,
                     on_sys_batch_result=self._on_sys_batch_result,
                     on_error=self._on_transcriber_error,
+                    on_busy=self._on_daemon_busy,
                 )
             )
 
@@ -1261,6 +1265,22 @@ class ScarecrowApp(App[None]):
 
     def _on_transcriber_error(self, source: str, message: str) -> None:
         self._post_to_ui(self._show_error, f"{source}: {message}")
+
+    def _on_daemon_busy(self, source: str) -> None:
+        """Daemon backpressure skip (PM-3). Runs on the batch-transcribe
+        worker thread — marshal to the loop like every other transcriber
+        callback (INV-3). Not a failure, but must stay visible (INV-6)
+        rather than disappear as an indistinguishable silent tick."""
+        self._post_to_ui(self._record_daemon_busy, source)
+
+    def _record_daemon_busy(self, source: str) -> None:
+        self._daemon_busy_count += 1
+        log.debug(
+            "Daemon busy tick recorded (source=%s, total=%d)",
+            source,
+            self._daemon_busy_count,
+        )
+        self._sync_info_bar()
 
     def _reap_batch_futures(self) -> None:
         alive: set[Future[str | None]] = set()

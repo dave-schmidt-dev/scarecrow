@@ -15,8 +15,8 @@ dependencies = [
     "pyobjc-framework-CoreAudio>=11.0",
     "torchvision>=0.26.0",
     "weasyprint>=69.0",
-    # Resident speech daemon client — used only when SCARECROW_STT_BACKEND=daemon
-    # (opt-in batch STT). The editable source pin below is required (S-INV-3).
+    # Resident speech daemon client — scarecrow's batch STT is daemon-only (M1
+    # cutover; see HISTORY.md). The editable source pin below is required (S-INV-3).
     "speech-stack",
 ]
 
