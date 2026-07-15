@@ -49,3 +49,31 @@ def _no_summarizer():
         ),
     ):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _redirect_recordings_dir(
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Never let a test write into the user's real ~/recordings.
+
+    ``ScarecrowApp.on_mount`` auto-starts recording once ``_preflight_check``
+    passes, creating a real ``Session`` under ``Config.DEFAULT_RECORDINGS_DIR``.
+    The app reads that from the ``config.config`` singleton, which is built at
+    import time — so the env var alone is set too late.  The suite runner also
+    uses ``env -i`` with ``HOME=$HOME`` and never sets
+    ``SCARECROW_DEFAULT_RECORDINGS_DIR``, so unprotected app tests leaked
+    abandoned session dirs (``.active`` marker, no ``session_end``) straight
+    into the user's ~/recordings.
+
+    Redirect both the singleton attribute (what a mounted app actually uses)
+    and the env var (what any freshly-constructed ``Config()`` reads) to a
+    throwaway temp dir.  ``test_config.py`` deletes this var in its own autouse
+    fixture, so its default-resolution assertions are unaffected.
+    """
+    from scarecrow import config
+
+    rec_root = tmp_path_factory.mktemp("recordings_root")
+    monkeypatch.setenv("SCARECROW_DEFAULT_RECORDINGS_DIR", str(rec_root))
+    monkeypatch.setattr(config.config, "DEFAULT_RECORDINGS_DIR", rec_root)

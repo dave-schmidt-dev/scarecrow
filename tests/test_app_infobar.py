@@ -3,15 +3,44 @@
 from __future__ import annotations
 
 import threading
+from pathlib import Path
+from unittest.mock import patch
 
 from textual.containers import VerticalScroll
 
+from scarecrow import config
 from scarecrow.app import BATCH_INTERVAL_SECONDS, AppState, InfoBar, ScarecrowApp
-from tests.helpers import _app
+from tests.helpers import _app, _mock_recorder
 
 # ---------------------------------------------------------------------------
 # 1. Grid scroll and overlay are present in two-column layout
 # ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.app.AudioRecorder")
+async def test_mounting_app_never_writes_to_real_recordings(mock_recorder) -> None:
+    """Regression: mounting the app must not create a session in ~/recordings.
+
+    ``on_mount`` auto-starts recording once preflight passes, which builds a
+    real ``Session`` under ``config.config.DEFAULT_RECORDINGS_DIR``. Before the
+    conftest redirect fixture, that resolved to the user's real ~/recordings
+    under the ``env -i`` suite runner, leaking abandoned session dirs. The
+    recorder is mocked (no hardware) but ``Session`` stays real so this asserts
+    the session lands inside the throwaway temp root, never the user's home.
+    """
+    mock_recorder.return_value = _mock_recorder()
+    real = (Path.home() / "recordings").resolve()
+
+    # The autouse guard must have steered the singleton away from ~/recordings.
+    assert config.config.DEFAULT_RECORDINGS_DIR.resolve() != real
+
+    async with _app(with_transcriber=True).run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause(delay=0.1)
+        assert app._session is not None  # on_mount auto-started a session
+        session_dir = app._session.session_dir.resolve()
+        assert real not in session_dir.parents
+        assert config.config.DEFAULT_RECORDINGS_DIR.resolve() in session_dir.parents
 
 
 async def test_grid_scroll_and_overlay_present() -> None:
