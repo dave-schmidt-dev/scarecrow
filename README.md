@@ -6,7 +6,7 @@
 
 Always-recording TUI for transcription and inline notes.
 
-Scarecrow uses parakeet-mlx for accurate batch transcription. You can attach timestamped notes inline by typing prefix commands (`/task`) or plain text. Audio and transcripts are saved per-session.
+Scarecrow sends batch transcription to the resident speech-stack daemon. You can attach timestamped notes inline by typing prefix commands (`/task`) or plain text. Audio and transcripts are saved per-session.
 
 **Backend:** resident speech-stack daemon running Parakeet TDT 1.1B on Apple Silicon GPU — VAD-based chunking (drains at 1250ms speech pauses), ~0.010x RTF
 
@@ -54,7 +54,7 @@ make -C ../speech-stack install-daemon
 The canonical no-argument launch chain is:
 
 ```text
-sc -> iTerm2 dynamic profile (scarecrow.json) -> scripts/launch.sh -> .venv/bin/python -m scarecrow
+sc -> iTerm2 dynamic profile (scarecrow.json) -> /bin/zsh -lc -> scripts/launch.sh -> .venv/bin/python -m scarecrow
 ```
 
 The iTerm2 profile is recommended because it also controls font sizing and
@@ -79,13 +79,24 @@ cp examples/scarecrow-iterm-profile.json \
 
 Edit the file to update the path to your scarecrow project (replace `$HOME/path/to/scarecrow` with the actual path).
 
-Then add this alias to `~/.zshrc`:
+Then add this function to `~/.zshrc` (replace `/path/to/scarecrow` with the
+repository path):
 
 ```bash
-alias sc='open -a iTerm && osascript -e "tell application \"iTerm2\" to create window with profile \"Scarecrow\""'
+sc() {
+  local repo="/path/to/scarecrow"
+  if (( $# )); then
+    "$repo/.venv/bin/scarecrow" "$@"
+  else
+    open -a iTerm && osascript -e 'tell application "iTerm2" to create window with profile "Scarecrow"'
+  fi
+}
 ```
 
-This opens a dedicated iTerm2 window that auto-runs `scripts/launch.sh`, shows errors on failure, and closes 3 seconds after a clean exit. The launcher changes into the repository and executes `.venv/bin/python -m scarecrow`, so the project venv and editable source are always the ones used.
+With no arguments, `sc` opens a dedicated iTerm2 window that auto-runs
+`scripts/launch.sh`, shows errors on failure, and closes 3 seconds after a
+clean exit. With arguments, it executes the repository's `.venv/bin/scarecrow`
+directly, passing them through unchanged.
 
 ### Shell alias (alternative)
 
@@ -287,22 +298,22 @@ Review artifacts are persisted in the session directory:
 ### Startup output
 
 On launch, Scarecrow prints:
-- Which model is loading with timing
+- `Loading Parakeet model…`, followed by the overall `Ready (<seconds>s)` timing
 - Where recordings and transcripts are saved
 
-The parakeet model is preloaded during the prepare phase before the TUI launches, so the first batch transcription fires immediately without a cold-load delay. Models run in offline mode (`HF_HUB_OFFLINE=1`) to avoid network stalls. Debug logs are written to `~/.cache/scarecrow/debug.log`.
+The `Loading Parakeet model…` label and the corresponding portion of the overall readiness timing describe Scarecrow's warm/readiness ping to the speech-stack daemon; Scarecrow does not load Parakeet in-process. The ping makes the first batch transcription ready without a cold-start delay. Local VAD, audio capture, and the TUI remain in Scarecrow; the daemon owns the resident Parakeet inference. Scarecrow-local summarizer and diarizer models run in offline mode (`HF_HUB_OFFLINE=1`) to avoid network stalls, while the daemon manages its Parakeet model separately. Debug logs are written to `~/.cache/scarecrow/debug.log`.
 
 ### Architecture
 
-Scarecrow uses parakeet-mlx as its sole transcription engine. A 16kHz audio stream is buffered and fed to the model using VAD-based chunking — audio drains at natural speech pauses (1250ms+ silence), with a 30-second hard cap for continuous mic speech (shortened to 12 seconds while system audio is active). When system audio is on, mic flushes are additionally phase-locked to sys batch boundaries so the echo filter always checks mic text against already-transcribed sys audio. Polling runs every 150ms. Audio capture, transcription, and the TUI all run in a single process.
+Scarecrow uses the resident speech-stack daemon as its sole transcription engine. A 16kHz audio stream is buffered locally and sent to the daemon using VAD-based chunking — audio drains at natural speech pauses (1250ms+ silence), with a 30-second hard cap for continuous mic speech (shortened to 12 seconds while system audio is active). When system audio is on, mic flushes are additionally phase-locked to sys batch boundaries so the echo filter always checks mic text against already-transcribed sys audio. Polling runs every 150ms. Audio capture and the TUI run in Scarecrow; Parakeet inference runs in the daemon.
 
-**Hallucination prevention:** Before sending audio to Parakeet, the VAD checks the speech-frame ratio of drained audio — if fewer than 15% of chunks contain speech energy (`VAD_MIN_SPEECH_RATIO`), the buffer is silently dropped. After transcription, a post-inference filter catches repeated-word hallucinations (e.g., "the the the the").
+**Hallucination prevention:** Before sending audio to the speech daemon, the local VAD checks the speech-frame ratio of drained audio — if fewer than 15% of chunks contain speech energy (`VAD_MIN_SPEECH_RATIO`), the buffer is silently dropped. After the daemon returns a transcription, a post-inference filter catches repeated-word hallucinations (e.g., "the the the the").
 
 Inline notes are typed in the notes pane and submitted with Enter. The tag is determined by an optional prefix at the start of the text: `/task` or `/t` for `[TASK]`, or no prefix for `[NOTE]`. Each note is written to the transcript pane and the transcript file with a wall-clock timestamp and tag prefix. Notes work in any app state (recording, paused, or idle).
 
 Transcript dividers show the start time of each audio batch window (not the time the model finishes processing). Dividers appear at most every 60 seconds. Consecutive batch results are joined into flowing paragraphs between dividers.
 
-**System audio capture (on by default):** Scarecrow captures system audio via the macOS Process Tap API (macOS 14.2+) and transcribes both channels through Parakeet. No third-party software or Audio MIDI Setup needed. First launch prompts for System Audio Recording permission via your terminal. Mic transcripts display normally; sys transcripts show with a dim `◁` prefix. An echo filter suppresses mic duplicates when not using headphones. Per-source mute via the Audio menu (`Ctrl+V` or the `[⚙ Inputs]` chip), or by clicking the bracketed `[mic …]` / `[sys …]` meter chips in the InfoBar. **Per-process focus:** the Audio menu's `─ Sys source ─` section can scope the tap to a single running app (uses `CATapDescription(stereoMixdownOfProcesses:)`); a 2s-cadence watcher falls back to system-wide if the focused app exits. Use `--no-sys-audio` to disable.
+**System audio capture (on by default):** Scarecrow captures system audio via the macOS Process Tap API (macOS 14.2+) and sends both channels to the speech daemon for transcription. No third-party software or Audio MIDI Setup needed. First launch prompts for System Audio Recording permission via your terminal. Mic transcripts display normally; sys transcripts show with a dim `◁` prefix. An echo filter suppresses mic duplicates when not using headphones. Per-source mute via the Audio menu (`Ctrl+V` or the `[⚙ Inputs]` chip), or by clicking the bracketed `[mic …]` / `[sys …]` meter chips in the InfoBar. **Per-process focus:** the Audio menu's `─ Sys source ─` section can scope the tap to a single running app (uses `CATapDescription(stereoMixdownOfProcesses:)`); a 2s-cadence watcher falls back to system-wide if the focused app exits. Use `--no-sys-audio` to disable.
 
 > **Office Mode Phase 0 (experimental):** `companion/` and `scripts/tcc_spike/` contain a signed-companion TCC proof harness. They are not an Office Mode service and do not change the foreground TUI. A Developer ID target-Mac lifecycle verdict is still required before Office Mode can ship.
 
@@ -426,9 +437,9 @@ The hooks enforce these repo rules:
 
 ### Model download failures / offline mode
 
-Scarecrow runs with `HF_HUB_OFFLINE=1` to avoid network stalls on launch. This means the model must already be cached locally. If you see a model-not-found error:
+Scarecrow runs with `HF_HUB_OFFLINE=1` to avoid network stalls on launch. This applies to the local summarizer and diarizer models, which must already be cached locally. The speech daemon manages its own Parakeet model separately. If you see a local model-not-found error:
 
-1. Run once without offline mode to download: `HF_HUB_OFFLINE=0 scarecrow` (or set the env var before launching).
+1. Run once without offline mode to download the local models: `HF_HUB_OFFLINE=0 scarecrow` (or set the env var before launching).
 2. Or download manually to `~/.cache/huggingface/hub/`.
 
 ### Microphone permission errors (macOS)
@@ -445,7 +456,7 @@ Detailed error output is written to `~/.cache/scarecrow/debug.log`. Check this f
 
 ```
 scarecrow/
-  __main__.py        # entry point (`python -m scarecrow`), model preloading, startup output
+  __main__.py        # entry point (`python -m scarecrow`), daemon readiness bootstrap, startup output
   _coreaudio.py      # low-level CoreAudio/CoreFoundation ctypes helpers (process tap, device config)
   app.py             # Textual TUI application, VAD scheduling, echo filter wiring, notes pane
   app.tcss           # TUI stylesheet
@@ -456,14 +467,14 @@ scarecrow/
   html_report.py     # renders summary.html from summary.md + transcript events (no LLM calls)
   pdf_report.py      # digest summary.pdf via WeasyPrint (graceful skip on render failure)
   recorder.py        # sounddevice InputStream audio capture + WAV writing
-  runtime.py         # HF offline bootstrap and parakeet model manager
+  runtime.py         # local process environment and HF offline setup
   session.py         # timestamped session directories and transcript JSONL files
   speaker_review.py  # interactive post-diarization speaker-cluster review (stdin/stdout injectable)
   summarizer.py      # LLM summarization (GGUF/llama.cpp default, MLX fallback); permanent-context loading
   summary_review.py  # interactive post-call summary review helpers
   sys_audio.py       # system audio capture (WAV archival + VAD drain buffer for transcription)
   task_review.py     # interactive post-call task review with LLM-assisted refinement
-  transcriber.py     # VAD-based parakeet-mlx batch transcription
+  transcriber.py     # VAD batching and speech-stack daemon client for transcription
   two_column_view.py # time-bucketed two-column transcript view (pure Rich rendering, no Textual)
 assets/
   scarecrow-icon.svg # app icon
