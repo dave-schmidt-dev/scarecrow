@@ -8,6 +8,9 @@ from pathlib import Path
 def test_runner_script_runs_isolated_processes_for_files() -> None:
     script = Path("scripts/run_test_suite.sh").read_text(encoding="utf-8")
     assert "env -i" in script
+    assert "DYLD_FALLBACK_LIBRARY_PATH" in script
+    assert "/opt/homebrew/lib" in script
+    assert '"$(uname -s)" = "Darwin"' in script
     assert "run_pytest_file.py" in script
     assert "tests/test_app.py" in script
     assert "tests/test_app_recording.py" in script

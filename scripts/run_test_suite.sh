@@ -12,13 +12,23 @@ TMPDIR_LOGS="${TMPDIR:-/tmp}/scarecrow-test-$$"
 mkdir -p "$TMPDIR_LOGS"
 
 run_pytest() {
+  # The runner starts each test in a blank environment.  Restore the macOS
+  # Homebrew library fallback that lets WeasyPrint load GLib, without replacing
+  # a caller-provided value.
+  local -a runtime_env=(
+    "HOME=$HOME"
+    "PATH=$PATH"
+    "TMPDIR=${TMPDIR:-/tmp}"
+    "TERM=${TERM:-xterm-256color}"
+    "LANG=${LANG:-en_US.UTF-8}"
+    "LC_ALL=${LC_ALL:-en_US.UTF-8}"
+  )
+  if [ "$(uname -s)" = "Darwin" ]; then
+    runtime_env+=("DYLD_FALLBACK_LIBRARY_PATH=${DYLD_FALLBACK_LIBRARY_PATH:-/opt/homebrew/lib}")
+  fi
+
   env -i \
-    HOME="$HOME" \
-    PATH="$PATH" \
-    TMPDIR="${TMPDIR:-/tmp}" \
-    TERM="${TERM:-xterm-256color}" \
-    LANG="${LANG:-en_US.UTF-8}" \
-    LC_ALL="${LC_ALL:-en_US.UTF-8}" \
+    "${runtime_env[@]}" \
     "$PYTHON" "$PYTEST_WRAPPER" "$@"
 }
 

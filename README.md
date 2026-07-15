@@ -31,7 +31,7 @@ Future fixes must follow these rules:
 - Python 3.12+
 - [uv](https://docs.astral.sh/uv/) (recommended)
 - macOS with microphone access
-- No extra system libraries needed for PDF reports: WeasyPrint is pinned to 69.0 (see `pyproject.toml`/`uv.lock`), which dropped the Pango/cairo/GDK-Pixbuf system dependency in favor of a pure-Python renderer — its resolved dependencies (`cffi`, `cssselect2`, `fonttools`, `pillow`, `pydyf`, `pyphen`, `tinycss2`, `tinyhtml5`) are all pip-installable. `uv sync` alone provisions the PDF path.
+- PDF reports use WeasyPrint. On Apple Silicon macOS, install Homebrew GLib (`brew install glib`); Scarecrow automatically sets `DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib` at launch when the variable is not already set, so WeasyPrint can find Homebrew's libraries. `uv sync` installs the Python dependencies.
 
 ## Setup
 
@@ -399,7 +399,7 @@ uv run vulture scarecrow/ vulture_whitelist.py --min-confidence=80 --ignore-name
 
 `uv sync` installs `scarecrow` in editable mode — source edits take effect immediately, no reinstall or rebuild step needed.
 
-**Do not run `pytest` directly** — always use `bash scripts/run_test_suite.sh`. The suite runner isolates each test file in its own subprocess to handle PortAudio teardown cleanly.
+**Do not run `pytest` directly** — always use `bash scripts/run_test_suite.sh`. The suite runner isolates each test file in its own subprocess to handle PortAudio teardown cleanly and mirrors the macOS Homebrew GLib loader fallback used at application startup.
 Some MLX-backed dependencies can abort the interpreter during Metal device initialization on misconfigured hosts; setup smoke tests avoid importing those modules in-process and verify package discoverability instead.
 
 Pre-commit hooks run ruff (lint + format) and vulture automatically.

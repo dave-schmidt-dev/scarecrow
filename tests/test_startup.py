@@ -158,6 +158,55 @@ def test_hf_hub_disable_implicit_token_set_by_main_module() -> None:
     assert os.environ.get("HF_HUB_DISABLE_IMPLICIT_TOKEN") == "1"
 
 
+def test_runtime_sets_macos_weasyprint_library_fallback(monkeypatch) -> None:
+    """macOS startup must expose Homebrew GLib to WeasyPrint imports."""
+    from scarecrow import runtime
+
+    monkeypatch.delenv("DYLD_FALLBACK_LIBRARY_PATH", raising=False)
+    monkeypatch.setattr(runtime.sys, "platform", "darwin")
+
+    runtime.configure_runtime_environment()
+
+    assert os.environ["DYLD_FALLBACK_LIBRARY_PATH"] == "/opt/homebrew/lib"
+
+
+def test_runtime_preserves_existing_macos_library_fallback(monkeypatch) -> None:
+    """An explicit loader configuration must take precedence over the default."""
+    from scarecrow import runtime
+
+    monkeypatch.setenv("DYLD_FALLBACK_LIBRARY_PATH", "/custom/lib")
+    monkeypatch.setattr(runtime.sys, "platform", "darwin")
+
+    runtime.configure_runtime_environment()
+
+    assert os.environ["DYLD_FALLBACK_LIBRARY_PATH"] == "/custom/lib"
+
+
+def test_resummarize_configures_runtime_before_summarizer_import() -> None:
+    """The direct re-summarization script configures PDF runtime dependencies first."""
+    source = (Path(__file__).parent.parent / "scripts" / "resummarize.py").read_text(
+        encoding="utf-8"
+    )
+
+    assert source.index("configure_runtime_environment()") < source.index(
+        "from scarecrow.summarizer import summarize_session"
+    )
+
+
+def test_runtime_does_not_set_macos_library_fallback_on_other_platforms(
+    monkeypatch,
+) -> None:
+    """The Homebrew loader fallback must remain macOS-specific."""
+    from scarecrow import runtime
+
+    monkeypatch.delenv("DYLD_FALLBACK_LIBRARY_PATH", raising=False)
+    monkeypatch.setattr(runtime.sys, "platform", "linux")
+
+    runtime.configure_runtime_environment()
+
+    assert "DYLD_FALLBACK_LIBRARY_PATH" not in os.environ
+
+
 # ---------------------------------------------------------------------------
 # 4. Transcriber construction
 # ---------------------------------------------------------------------------

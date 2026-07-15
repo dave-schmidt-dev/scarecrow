@@ -18,6 +18,10 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from scarecrow.runtime import configure_runtime_environment  # noqa: E402
+
+configure_runtime_environment()
+
 
 def _pop_flag(args: list[str], flag: str) -> bool:
     """Remove a boolean flag from args, returning True if it was present."""
