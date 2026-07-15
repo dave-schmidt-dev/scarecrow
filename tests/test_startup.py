@@ -11,7 +11,6 @@ production but slipped past unit tests:
 
 from __future__ import annotations
 
-import importlib.util
 import logging
 import logging.handlers
 import os
@@ -543,15 +542,13 @@ def test_main_startup_chmods_recordings_root_and_library_file_only(
 
 
 @pytest.mark.integration
-@pytest.mark.skipif(
-    not importlib.util.find_spec("parakeet_mlx"),
-    reason="parakeet_mlx not installed",
-)
-def test_transcriber_prepare_with_real_model() -> None:
-    """prepare() must succeed and preload_batch_model works when parakeet_mlx available.
+def test_transcriber_prepare_with_real_daemon() -> None:
+    """Preparation and preload must succeed against the real speech daemon.
 
     This is the most realistic startup smoke test — it exercises the actual
-    model-loading path that runs when the user launches `scarecrow`.
+    daemon-client startup path that runs when the user launches `scarecrow`.
+    Daemon availability is a mandatory standing-gate requirement, so this
+    integration test intentionally has no local-model or hermetic fallback.
     """
 
     from scarecrow.transcriber import Transcriber
@@ -560,6 +557,6 @@ def test_transcriber_prepare_with_real_model() -> None:
     t.prepare()
     assert t.is_ready
 
-    # preload_batch_model should not raise when parakeet_mlx is available
+    # The warm ping must reach the real daemon and preload its resident model.
     t.preload_batch_model()
     t.shutdown()

@@ -57,7 +57,7 @@ class Transcriber:
         cfg: Config | None = None,
     ) -> None:
         self._bindings = bindings or TranscriberBindings()
-        self._model_manager = model_manager or ModelManager(cfg=cfg)
+        self._model_manager = model_manager or ModelManager()
         self._cfg = cfg or _config_module.config
         self._ready = False
         self._consecutive_failures = 0
@@ -95,9 +95,8 @@ class Transcriber:
             ) from exc
 
     def shutdown(self, timeout: float | None = None) -> None:
-        """Release runtime resources."""
+        """Mark the transcriber not ready; it owns no model resources."""
         self._ready = False
-        self._model_manager.release_models()
 
     def _transcribe_parakeet(self, audio: np.ndarray) -> str:
         """Run Parakeet TDT via the resident speech daemon (M1: daemon-only).

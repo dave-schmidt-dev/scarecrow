@@ -126,7 +126,7 @@ class LiveCaptionApp(App[None]):
     def __init__(self) -> None:
         super().__init__()
         self._cfg = Config()
-        self._model_manager = ModelManager(cfg=self._cfg)
+        self._model_manager = ModelManager()
         self._transcriber = Transcriber(
             model_manager=self._model_manager, cfg=self._cfg
         )
@@ -395,8 +395,6 @@ class LiveCaptionApp(App[None]):
         if self._executor is not None:
             self._executor.shutdown(wait=True, cancel_futures=True)
             self._executor = None
-
-        self._model_manager.release_models()
 
         # Clean up temp WAV
         if self._tmp_wav and self._tmp_wav.exists():

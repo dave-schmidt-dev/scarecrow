@@ -26,16 +26,14 @@ def test_prepare_sets_is_ready() -> None:
     t.shutdown(timeout=0)
 
 
-def test_shutdown_releases_runtime_references() -> None:
-    """shutdown() must drop model references and mark ready=False."""
+def test_shutdown_marks_not_ready() -> None:
+    """shutdown() must mark the daemon-backed transcriber not ready."""
     t = Transcriber()
     t._ready = True
-    t._model_manager = MagicMock()
 
     t.shutdown(timeout=0)
 
     assert not t.is_ready
-    t._model_manager.release_models.assert_called_once()
 
 
 def test_batch_transcription_error_emits_callback() -> None:
@@ -101,41 +99,6 @@ def test_transcribe_batch_can_skip_callback_for_synchronous_flush() -> None:
 
     assert text == "final flush"
     assert results == []
-
-
-def test_get_parakeet_model_thread_safety() -> None:
-    """Concurrent get_parakeet_model() calls must only create the model once."""
-    from scarecrow.runtime import ModelManager
-
-    manager = ModelManager()
-    call_count = 0
-
-    mock_model = MagicMock()
-
-    def counting_from_pretrained(model_name: str) -> MagicMock:
-        nonlocal call_count
-        call_count += 1
-        return mock_model
-
-    barrier = threading.Barrier(2)
-    results: list[object] = [None, None]
-
-    def worker(idx: int) -> None:
-        barrier.wait()
-        results[idx] = manager.get_parakeet_model()
-
-    mock_parakeet = MagicMock()
-    mock_parakeet.from_pretrained = counting_from_pretrained
-    with patch.dict("sys.modules", {"parakeet_mlx": mock_parakeet}):
-        t1 = threading.Thread(target=worker, args=(0,))
-        t2 = threading.Thread(target=worker, args=(1,))
-        t1.start()
-        t2.start()
-        t1.join(timeout=5)
-        t2.join(timeout=5)
-
-    assert call_count == 1, f"Expected 1 model creation, got {call_count}"
-    assert results[0] is results[1], "Both threads must get the same model instance"
 
 
 def test_transcribe_batch_concurrent_calls_dont_crash() -> None:
@@ -371,21 +334,3 @@ def test_batch_passes_audio_directly_at_16khz() -> None:
 
     assert len(captured) == 1
     assert len(captured[0]) == 16000
-
-
-def test_parakeet_model_lazy_import() -> None:
-    """get_parakeet_model() must call parakeet_mlx.from_pretrained on first use."""
-    from scarecrow.runtime import ModelManager
-
-    manager = ModelManager()
-    assert manager._parakeet_model is None
-
-    mock_model = MagicMock()
-    mock_parakeet = MagicMock()
-    mock_parakeet.from_pretrained.return_value = mock_model
-
-    with patch.dict("sys.modules", {"parakeet_mlx": mock_parakeet}):
-        result = manager.get_parakeet_model()
-
-    mock_parakeet.from_pretrained.assert_called_once()
-    assert result is mock_model

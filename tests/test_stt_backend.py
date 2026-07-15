@@ -1,15 +1,12 @@
 """Tests for scarecrow's daemon-only batch STT backend (M1 cutover).
 
-All model-free: the speech-stack daemon client is mocked at
-``scarecrow.transcriber.client``. STT is daemon-only — there is no in-process
-fallback to exercise separately (see HISTORY.md M1 for the cutover rationale:
-mx.fft.rfft has no Metal kernel and crashes when the model is loaded on one
-thread and generate() runs on another).
+The speech-stack daemon client is mocked at ``scarecrow.transcriber.client``.
+These tests cover routing, error handling, warm-up, and worker-thread contracts;
+the repository policy gate separately enforces the daemon-only architecture.
 
 Taxonomy under test:
   * daemon routing — stt_pcm called with float32 audio + sample_rate=16000 +
-    model; returned {"text": ...} is unwrapped; the in-process model is never
-    loaded.
+    model; returned {"text": ...} is unwrapped.
   * Busy -> logged tick-skip (PM-3): no retry, no consecutive_failures bump, no
     circuit-breaker trip, but on_busy(source) still fires (INV-6 visibility).
   * INV-6 — every other typed daemon error (DaemonUnavailable mid-session,
@@ -42,8 +39,7 @@ client = transcriber_module.client
 
 
 def _daemon_transcriber(bindings: TranscriberBindings | None = None) -> Transcriber:
-    """A Transcriber whose model_manager is a mock (must never be touched —
-    STT is daemon-only)."""
+    """Return a ready Transcriber isolated from runtime bootstrap details."""
     t = Transcriber(bindings, cfg=Config())
     t._model_manager = MagicMock()
     t._ready = True
@@ -51,7 +47,7 @@ def _daemon_transcriber(bindings: TranscriberBindings | None = None) -> Transcri
 
 
 # ---------------------------------------------------------------------------
-# 2. Daemon routing — stt_pcm called correctly; result unwrapped; no local load
+# 2. Daemon routing — stt_pcm called correctly and result unwrapped
 # ---------------------------------------------------------------------------
 
 
@@ -74,8 +70,6 @@ class TestDaemonRouting:
         assert captured["audio"].dtype == np.float32
         assert captured["kwargs"]["sample_rate"] == 16000
         assert captured["kwargs"]["model"] == "mlx-community/parakeet-tdt-1.1b"
-        # Daemon mode must never load the in-process model.
-        t._model_manager.get_parakeet_model.assert_not_called()
 
     def test_daemon_backend_transcribe_batch_emits_callback(self) -> None:
         results: list[tuple[str, int]] = []
@@ -91,7 +85,6 @@ class TestDaemonRouting:
 
         assert text == "routed text"
         assert results == [("routed text", 30)]
-        t._model_manager.get_parakeet_model.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -166,8 +159,7 @@ class TestBusyTickSkip:
 
 
 # ---------------------------------------------------------------------------
-# 4. INV-6 — typed daemon errors surface through the existing failure path,
-#    never masked, never auto-fallen-back to in-process.
+# 4. INV-6 — typed daemon errors surface through the existing failure path.
 # ---------------------------------------------------------------------------
 
 
@@ -195,14 +187,12 @@ class TestTypedErrorsSurface:
         ):
             result = t.transcribe_batch(np.zeros(16000, dtype=np.float32), 30)
 
-        # Handled exactly like an in-process failure today: retried 3x, then the
-        # failure is surfaced and counted (so the breaker can eventually trip).
+        # Retried three times, then surfaced and counted so the breaker can
+        # eventually trip.
         assert result is None
         assert mock_pcm.call_count == 3  # 1 initial + 2 retries (not a Busy skip)
         assert t.consecutive_failures == 1
         assert errors and "after retries" in errors[0][1]
-        # INV-6: NEVER auto-fall-back to the in-process model.
-        t._model_manager.get_parakeet_model.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -223,12 +213,11 @@ class TestPreload:
         with patch.object(client, "stt_pcm", side_effect=_fake_stt_pcm):
             t.preload_batch_model()
 
-        # A silence buffer at the 16kHz contract rate; never the local model.
+        # A silence-buffer warm request at the 16kHz contract rate.
         assert captured["audio"].dtype == np.float32
         assert not np.any(captured["audio"])  # all-zero warm ping
         assert captured["kwargs"]["sample_rate"] == 16000
         assert captured["kwargs"]["model"] == "mlx-community/parakeet-tdt-1.1b"
-        t._model_manager.get_parakeet_model.assert_not_called()
 
     def test_daemon_unavailable_at_preload_fails_loudly(self) -> None:
         t = _daemon_transcriber()
@@ -243,7 +232,6 @@ class TestPreload:
         # Actionable message that __main__'s handler surfaces before sys.exit(1).
         assert "speech daemon is not running" in str(excinfo.value)
         assert excinfo.value.__cause__.__class__ is client.DaemonUnavailable
-        t._model_manager.get_parakeet_model.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -323,9 +311,8 @@ class TestBackendSwitchGate:
 def test_daemon_stt_failure_is_surfaced() -> None:
     """INV-6 gate: a daemon STT failure must reach on_error, never be swallowed.
 
-    scarecrow's STT is daemon-only (M1) — this is the canonical proof that a
-    daemon-side failure (here, WorkerError) is surfaced to the user exactly
-    like the old in-process failure path was, never silently dropped.
+    This is the canonical proof that a daemon-side WorkerError is surfaced to
+    the user instead of being silently dropped.
     """
     errors: list[tuple[str, str]] = []
     t = _daemon_transcriber(
