@@ -8,7 +8,7 @@ Always-recording TUI for transcription and inline notes.
 
 Scarecrow uses parakeet-mlx for accurate batch transcription. You can attach timestamped notes inline by typing prefix commands (`/task`) or plain text. Audio and transcripts are saved per-session.
 
-**Backend:** parakeet-mlx (Parakeet TDT 1.1B) on Apple Silicon GPU — VAD-based chunking (drains at 1250ms speech pauses), ~0.010x RTF
+**Backend:** resident speech-stack daemon running Parakeet TDT 1.1B on Apple Silicon GPU — VAD-based chunking (drains at 1250ms speech pauses), ~0.010x RTF
 
 ## Bug Tracking
 
@@ -42,9 +42,31 @@ python3 scripts/setup.py   # checks prereqs, installs deps, shows launch options
 
 > **Maintainer note:** `scripts/setup.py` is the first thing new users run. Keep it in sync with README.md and pyproject.toml — if you change requirements, launch methods, or architecture, update the setup script too.
 
-**Which launch method to use:**
-- **iTerm2 users (recommended):** Use the iTerm2 profile — it handles font sizing, auto-close, and calls the venv binary directly.
-- **Everyone else:** Add a shell alias pointing to `.venv/bin/scarecrow` (see Shell alias section below).
+## Launch Contract
+
+The speech daemon is mandatory. Before launching Scarecrow, install it from
+the sibling repository:
+
+```bash
+make -C ../speech-stack install-daemon
+```
+
+The canonical no-argument launch chain is:
+
+```text
+sc -> iTerm2 dynamic profile (scarecrow.json) -> scripts/launch.sh -> .venv/bin/python -m scarecrow
+```
+
+The iTerm2 profile is recommended because it also controls font sizing and
+auto-close behavior. Non-iTerm aliases call `scripts/launch.sh` directly. The
+launcher changes into the repository and uses that repository's exact `.venv`;
+do not call a global `scarecrow` entry point.
+
+Today, `sc` with no arguments follows the canonical iTerm2 chain. `sc <args>`
+currently invokes `.venv/bin/scarecrow` directly outside the repository; it
+uses the same exact project venv but bypasses the launcher. Any launcher, STT
+backend, or launch-venv change must update this section, the dynamic profile,
+and `scripts/launch.sh` together.
 
 ### iTerm2 profile (recommended)
 
@@ -63,14 +85,14 @@ Then add this alias to `~/.zshrc`:
 alias sc='open -a iTerm && osascript -e "tell application \"iTerm2\" to create window with profile \"Scarecrow\""'
 ```
 
-This opens a dedicated iTerm2 window that auto-runs scarecrow, shows errors on failure, and closes 3 seconds after a clean exit.
+This opens a dedicated iTerm2 window that auto-runs `scripts/launch.sh`, shows errors on failure, and closes 3 seconds after a clean exit. The launcher changes into the repository and executes `.venv/bin/python -m scarecrow`, so the project venv and editable source are always the ones used.
 
 ### Shell alias (alternative)
 
 If you don't use iTerm2, add to `~/.zshrc` (or `~/.bashrc`):
 
 ```bash
-alias sc="/path/to/scarecrow/.venv/bin/scarecrow"
+alias sc="/path/to/scarecrow/scripts/launch.sh"
 ```
 
 ## Configuration

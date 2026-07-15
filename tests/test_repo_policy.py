@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -222,3 +223,193 @@ def test_check_bugs_regression_refs_history_md_skips_non_bug_h3(
         check_repo_policy.REPO_ROOT = original_root
 
     assert failures == []
+
+
+def _write_daemon_contract_fixture(root: Path) -> None:
+    (root / "scarecrow").mkdir()
+    (root / "scripts").mkdir()
+    (root / "examples").mkdir()
+    (root / "scarecrow" / "transcriber.py").write_text(
+        "from speech_stack import client\n"
+        "def warm():\n    return client.stt_pcm(b'')\n"
+        "def transcribe():\n    return client.stt_pcm(b'')\n",
+        encoding="utf-8",
+    )
+    (root / "scripts" / "launch.sh").write_text(
+        'SCRIPT_DIR="${0:A:h}"\n'
+        'REPO_ROOT="${SCRIPT_DIR:h}"\n'
+        'exec "$REPO_ROOT/.venv/bin/python" -m scarecrow "$@"\n',
+        encoding="utf-8",
+    )
+    (root / "examples" / "scarecrow-iterm-profile.json").write_text(
+        json.dumps(
+            {
+                "Profiles": [
+                    {
+                        "Name": "Scarecrow",
+                        "Command": "cd repo && scripts/launch.sh; rc=$?; exit $rc",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_check_daemon_launch_contract_accepts_current_shape(tmp_path: Path) -> None:
+    original_root = check_repo_policy.REPO_ROOT
+    try:
+        _write_daemon_contract_fixture(tmp_path)
+        check_repo_policy.REPO_ROOT = tmp_path
+        failures = check_repo_policy.check_daemon_launch_contract()
+    finally:
+        check_repo_policy.REPO_ROOT = original_root
+
+    assert failures == []
+
+
+@pytest.mark.parametrize(
+    ("path", "replacement", "expected"),
+    [
+        ("scarecrow/transcriber.py", "SCARECROW_STT_BACKEND", "SCARECROW_STT_BACKEND"),
+        ("scarecrow/transcriber.py", "client = None", "nullable speech-stack client"),
+        (
+            "scarecrow/transcriber.py",
+            "client: object | None = None",
+            "nullable speech-stack client",
+        ),
+        (
+            "scripts/launch.sh",
+            "exec .venv/bin/scarecrow",
+            "repository .venv Python",
+        ),
+        (
+            "examples/scarecrow-iterm-profile.json",
+            "direct-entrypoint",
+            "valid Command field",
+        ),
+    ],
+)
+def test_check_daemon_launch_contract_rejects_mutations(
+    tmp_path: Path, path: str, replacement: str, expected: str
+) -> None:
+    original_root = check_repo_policy.REPO_ROOT
+    try:
+        _write_daemon_contract_fixture(tmp_path)
+        (tmp_path / path).write_text(replacement, encoding="utf-8")
+        check_repo_policy.REPO_ROOT = tmp_path
+        failures = check_repo_policy.check_daemon_launch_contract()
+    finally:
+        check_repo_policy.REPO_ROOT = original_root
+
+    assert any(expected in failure for failure in failures)
+
+
+def test_check_daemon_launch_contract_rejects_multiline_guarded_import(
+    tmp_path: Path,
+) -> None:
+    original_root = check_repo_policy.REPO_ROOT
+    try:
+        _write_daemon_contract_fixture(tmp_path)
+        (tmp_path / "scarecrow" / "transcriber.py").write_text(
+            "try:\n"
+            "    from speech_stack import client\n"
+            "except ImportError:\n"
+            "    raise RuntimeError('speech daemon required')\n"
+            "def warm():\n    return client.stt_pcm(b'')\n"
+            "def transcribe():\n    return client.stt_pcm(b'')\n",
+            encoding="utf-8",
+        )
+        check_repo_policy.REPO_ROOT = tmp_path
+        failures = check_repo_policy.check_daemon_launch_contract()
+    finally:
+        check_repo_policy.REPO_ROOT = original_root
+
+    assert any("unconditionally" in failure for failure in failures)
+    assert any("must not guard" in failure for failure in failures)
+
+
+def test_check_daemon_launch_contract_rejects_aliased_client_import(
+    tmp_path: Path,
+) -> None:
+    original_root = check_repo_policy.REPO_ROOT
+    try:
+        _write_daemon_contract_fixture(tmp_path)
+        (tmp_path / "scarecrow" / "transcriber.py").write_text(
+            "from speech_stack import client as daemon_client\n"
+            "def warm():\n    return daemon_client.stt_pcm(b'')\n"
+            "def transcribe():\n    return daemon_client.stt_pcm(b'')\n",
+            encoding="utf-8",
+        )
+        check_repo_policy.REPO_ROOT = tmp_path
+        failures = check_repo_policy.check_daemon_launch_contract()
+    finally:
+        check_repo_policy.REPO_ROOT = original_root
+
+    assert any("must not alias" in failure for failure in failures)
+
+
+def test_check_daemon_launch_contract_ignores_comment_only_launcher_match(
+    tmp_path: Path,
+) -> None:
+    original_root = check_repo_policy.REPO_ROOT
+    try:
+        _write_daemon_contract_fixture(tmp_path)
+        (tmp_path / "scripts" / "launch.sh").write_text(
+            '# exec "$REPO_ROOT/.venv/bin/python" -m scarecrow "$@"\n',
+            encoding="utf-8",
+        )
+        check_repo_policy.REPO_ROOT = tmp_path
+        failures = check_repo_policy.check_daemon_launch_contract()
+    finally:
+        check_repo_policy.REPO_ROOT = original_root
+
+    assert any("repository .venv Python" in failure for failure in failures)
+
+
+def test_check_daemon_launch_contract_rejects_profile_without_command(
+    tmp_path: Path,
+) -> None:
+    original_root = check_repo_policy.REPO_ROOT
+    try:
+        _write_daemon_contract_fixture(tmp_path)
+        (tmp_path / "examples" / "scarecrow-iterm-profile.json").write_text(
+            json.dumps({"Profiles": [{"Name": "Scarecrow", "Command": "wrong"}]}),
+            encoding="utf-8",
+        )
+        check_repo_policy.REPO_ROOT = tmp_path
+        failures = check_repo_policy.check_daemon_launch_contract()
+    finally:
+        check_repo_policy.REPO_ROOT = original_root
+
+    assert any("scripts/launch.sh" in failure for failure in failures)
+
+
+def test_check_daemon_launch_contract_rejects_stale_direct_profile_command(
+    tmp_path: Path,
+) -> None:
+    original_root = check_repo_policy.REPO_ROOT
+    try:
+        _write_daemon_contract_fixture(tmp_path)
+        (tmp_path / "examples" / "scarecrow-iterm-profile.json").write_text(
+            json.dumps(
+                {
+                    "Profiles": [
+                        {
+                            "Name": "Scarecrow",
+                            "Command": (
+                                "echo '&& scripts/launch.sh; rc=$?'; "
+                                ".venv/bin/scarecrow; rc=$?"
+                            ),
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        check_repo_policy.REPO_ROOT = tmp_path
+        failures = check_repo_policy.check_daemon_launch_contract()
+    finally:
+        check_repo_policy.REPO_ROOT = original_root
+
+    assert any("must not bypass" in failure for failure in failures)
