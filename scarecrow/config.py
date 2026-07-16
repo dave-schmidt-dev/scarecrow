@@ -176,15 +176,20 @@ class Config:
         )
     )
 
-    # Summarizer (local LLM — GGUF via llama-cpp-python, or MLX via mlx-vlm)
-    # Same model (Gemma 4 26B-A4B MoE), migrated MLX → GGUF/llama.cpp as part of
-    # the system-wide standardization on llama.cpp. The model-study verdict kept
-    # Gemma for summarization; this is a runtime/quant change, not a model swap.
+    # Summarizer (local LLM). GGUF via llama-cpp-python is the CANONICAL, supported
+    # backend: same model (Gemma 4 26B-A4B MoE), migrated MLX → GGUF/llama.cpp in
+    # the system-wide standardization on llama.cpp (a runtime/quant change, not a
+    # model swap; the model-study verdict kept Gemma for summarization).
+    # The "mlx" backend (mlx-vlm) is DEPRECATED and UNSUPPORTED: superseded by that
+    # migration, and mlx-vlm 0.6.4 cannot load the Gemma family at all (audio_tower
+    # weight-shape mismatch on the -it nano checkpoints; a gemma3n intermediate_size
+    # loader bug — verified 2026-07-16). Selecting it logs a warning and is not
+    # covered by tests. Use "gguf".
     SUMMARIZER_BACKEND: str = field(
         default_factory=lambda: _parse_summarizer_backend(
             os.environ.get("SCARECROW_SUMMARIZER_BACKEND", "gguf")
         )
-    )  # "gguf" or "mlx"
+    )  # "gguf" (supported) | "mlx" (deprecated/unsupported)
     # Primary GGUF: resolved directly from the HF cache by repo + filename via
     # huggingface_hub (no snapshot-hash hardcoding). Google's QAT Q4_0 build.
     SUMMARIZER_GGUF_REPO_ID: str = field(

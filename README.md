@@ -114,7 +114,7 @@ Defaults live in `scarecrow/config.py`. Each of the following can also be overri
 |---|---|---|
 | `SCARECROW_DEFAULT_RECORDINGS_DIR` | Root directory where session directories are created | `~/recordings` |
 | `SCARECROW_OBSIDIAN_VAULT_DIR` | Obsidian vault dir to copy summaries into; empty string or `none` (case-insensitive) disables Obsidian sync | `~/Library/Mobile Documents/iCloud~md~obsidian/Documents/Transcriptions Summaries` |
-| `SCARECROW_SUMMARIZER_BACKEND` | Summarizer backend — `gguf` or `mlx` | `gguf` |
+| `SCARECROW_SUMMARIZER_BACKEND` | Summarizer backend — `gguf` (supported) or `mlx` (deprecated/unsupported) | `gguf` |
 | `SCARECROW_PDF_REPORT_ENABLED` | Generate `summary.pdf` on full quit — boolean (`true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`) | `true` |
 | `SCARECROW_SEGMENT_DURATION_SECONDS` | Auto-segmentation rotation interval, in seconds | `3600` (60 min) |
 | `SCARECROW_SUMMARIZER_GGUF_REPO_ID` | HuggingFace repo ID for the GGUF summarizer model | `google/gemma-4-26B-A4B-it-qat-q4_0-gguf` |
@@ -206,7 +206,7 @@ On full quit, a 2-4 page digest `summary.pdf` is also generated in the session d
 
 Two summarizer backends are available:
 - **GGUF** (default): llama-cpp-python with Google's Gemma 4 26B-A4B MoE QAT build (`google/gemma-4-26B-A4B-it-qat-q4_0-gguf`, file `gemma-4-26B_q4_0-it.gguf`). The model is resolved directly from the HuggingFace cache by repo + filename (no snapshot-hash paths), falling back to a case-insensitive glob over the cache (`SUMMARIZER_MODEL_PATTERN`) for other builds. Part of the system-wide standardization on llama.cpp; same model as before, migrated MLX → GGUF.
-- **MLX**: mlx-vlm with Gemma 4 26B MoE (4-bit), Apple Silicon native inference. Set `SUMMARIZER_BACKEND = "mlx"` in `scarecrow/config.py`, or `SCARECROW_SUMMARIZER_BACKEND=mlx` (see Configuration).
+- **MLX** *(deprecated, unsupported)*: mlx-vlm with Gemma 4 26B MoE (4-bit). Superseded by the llama.cpp standardization above; under the pinned mlx-vlm 0.6.4 this path does not load the Gemma family (audio-tower weight-shape mismatch / gemma3n loader bug, verified 2026-07-16), and it is not covered by tests. Selecting it logs a warning. Use the GGUF backend.
 
 Both backends load the model in-process — no server needed. KV-cache sizing is driven by `n_ctx` (auto-computed from transcript length plus `SUMMARIZER_OUTPUT_BUDGET`); the GGUF backend uses llama.cpp's default f16 KV cache, the faithful map of the MLX default (no TurboQuant KV quantization).
 

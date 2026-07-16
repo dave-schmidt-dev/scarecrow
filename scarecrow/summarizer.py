@@ -1138,6 +1138,13 @@ def _create_backend(
     backend_name = backend_name or config.SUMMARIZER_BACKEND
 
     if backend_name == "mlx":
+        log.warning(
+            "The 'mlx' summarizer backend is DEPRECATED and UNSUPPORTED. It is "
+            "superseded by the llama.cpp standardization, and mlx-vlm 0.6.4 fails "
+            "to load the Gemma family (audio_tower weight-shape mismatch / gemma3n "
+            "loader bug). Use the default 'gguf' backend; see "
+            "config.SUMMARIZER_BACKEND."
+        )
         return _MlxBackend(
             config.SUMMARIZER_MLX_MODEL_ID,
             config.SUMMARIZER_MLX_KV_BITS,
