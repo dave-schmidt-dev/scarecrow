@@ -20,6 +20,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import select
 import shutil
 import subprocess
@@ -227,8 +228,40 @@ def discover_sessions(
 _CURRENT_MODEL: str = EMBEDDING_MODEL_ID
 
 
+def _max_ondisk_segment(session_dir: Path) -> int:
+    """Highest segment number with an on-disk mic or sys audio file.
+
+    Local copy of ``scarecrow.__main__._max_ondisk_segment`` — not imported,
+    to avoid a top-level import of ``__main__`` (which runs
+    ``configure_runtime_environment()`` at module scope and may load under
+    the ``__main__`` module name rather than ``scarecrow.__main__``). See
+    that function's docstring for why on-disk audio files, not transcript
+    events, are the ground truth for segment count.
+    """
+    highest = 1
+    for pattern in ("audio_seg*", "audio_sys_seg*"):
+        for path in session_dir.glob(pattern):
+            match = re.search(r"_seg(\d+)\.(?:wav|flac)$", path.name)
+            if match:
+                highest = max(highest, int(match.group(1)))
+    return highest
+
+
 def _count_segments(transcript: Path) -> int:
-    """Count segments by tallying ``segment_boundary`` events."""
+    """Count segments by tallying ``segment_boundary`` events, reconciled
+    against on-disk audio segment files.
+
+    A handful of mid-session events bump the live segment counter in
+    ``app.py`` without writing a ``segment_boundary`` event
+    (``input_device_changed``, ``sys_source_changed``,
+    ``sys_source_fallback``, ``audio_devices_refreshed``), and a failed
+    sys-focus tap rebuild bumps the segment while writing no transcript
+    event at all. Tallying only ``segment_boundary`` therefore under-counts,
+    orphaning the post-bump ``audio_seg{N}.wav`` from the speaker-precompute
+    pipeline. Reconciling against ``_max_ondisk_segment`` catches every
+    case, since every bump path writes a fresh audio file for the bumped
+    segment regardless of which (if any) transcript event accompanies it.
+    """
     n = 1
     try:
         with transcript.open(encoding="utf-8") as fh:
@@ -243,7 +276,7 @@ def _count_segments(transcript: Path) -> int:
                     pass
     except OSError:
         pass
-    return n
+    return max(n, _max_ondisk_segment(transcript.parent))
 
 
 def has_coherent_artifacts(session_dir: Path, current_model: str) -> bool:

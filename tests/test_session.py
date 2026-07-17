@@ -630,18 +630,48 @@ def test_active_marker_created_on_start(tmp_path: Path) -> None:
     session.finalize()
 
 
-def test_active_marker_removed_on_finalize(tmp_path: Path) -> None:
-    """finalize() removes the .active marker.
+def test_active_marker_survives_finalize(tmp_path: Path) -> None:
+    """finalize() (phase-1 / TUI shutdown) must NOT remove the .active marker.
 
-    Note: discard-quit also removes the marker because it calls finalize() via
-    the cleanup_after_exit step list — no separate discard() path is needed.
+    INV-5: phase-2 post-processing (compress/diarize/summarize, run by
+    ``ScarecrowApp.post_exit_cleanup`` after ``finalize()`` returns) can still
+    be writing to the session directory. If ``finalize()`` removed the marker,
+    ``scripts/cleanup.py`` / ``scripts/report.py`` would treat the session as
+    reclaimable while phase-2 is still running, and could move it mid-write.
+    The marker is only released by ``release_active_marker()``, called once
+    phase-2 actually finishes.
     """
     session = Session(base_dir=tmp_path)
     assert session.active_marker_path.exists()
     session.finalize()
-    assert not session.active_marker_path.exists(), (
-        ".active marker must be removed after finalize()"
+    assert session.active_marker_path.exists(), (
+        ".active marker must survive finalize() — phase-2 may still be running"
     )
+    session.release_active_marker()
+
+
+def test_active_marker_removed_on_release_active_marker(tmp_path: Path) -> None:
+    """release_active_marker() removes the .active marker.
+
+    This is the call ``ScarecrowApp.post_exit_cleanup`` makes once phase-2
+    (compress/diarize/summarize) has actually finished (see INV-5).
+    """
+    session = Session(base_dir=tmp_path)
+    assert session.active_marker_path.exists()
+    session.finalize()
+    session.release_active_marker()
+    assert not session.active_marker_path.exists(), (
+        ".active marker must be removed after release_active_marker()"
+    )
+
+
+def test_release_active_marker_is_idempotent(tmp_path: Path) -> None:
+    """release_active_marker() is safe to call more than once."""
+    session = Session(base_dir=tmp_path)
+    session.finalize()
+    session.release_active_marker()
+    session.release_active_marker()  # must not raise
+    assert not session.active_marker_path.exists()
 
 
 # ---------------------------------------------------------------------------

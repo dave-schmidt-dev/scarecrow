@@ -345,10 +345,30 @@ class Session:
         self.append_event({"type": "session_end", "timestamp": ts})
 
     def finalize(self) -> None:
-        """Closes any open file handles."""
+        """Closes any open file handles (phase-1 / TUI-shutdown teardown).
+
+        Deliberately does NOT release the ``.active`` liveness marker — a
+        session's phase-2 post-processing (compress/diarize/summarize, see
+        ``ScarecrowApp.post_exit_cleanup``) can still be running after this
+        returns, and ``scripts/cleanup.py`` / ``scripts/report.py`` must keep
+        treating the session as live until that work finishes (INV-5). Call
+        ``release_active_marker()`` once phase-2 has actually completed (or
+        been skipped for good, e.g. a discard).
+        """
         self._finalized = True
         if self._transcript_file is not None:
             self._transcript_file.close()
             self._transcript_file = None
+
+    def release_active_marker(self) -> None:
+        """Removes the ``.active`` liveness marker.
+
+        Only call this once nothing further will read or write the session
+        directory as "live" — i.e. after phase-2 post-processing has
+        finished (or on a discard/error path that guarantees phase-2 will
+        never run). Removing it earlier lets external tools
+        (``scripts/cleanup.py``, ``scripts/report.py``) move or roll up a
+        session that's still being written to (INV-5).
+        """
         with contextlib.suppress(OSError):
             self.active_marker_path.unlink(missing_ok=True)

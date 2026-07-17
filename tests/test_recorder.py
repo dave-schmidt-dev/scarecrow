@@ -1078,3 +1078,118 @@ def test_failed_stream_start_releases_resources(
     mock_file.close.assert_called()
     assert recorder._writer_thread is None
     assert recorder._stream is None
+
+
+# ---------------------------------------------------------------------------
+# INV-2: start() must not spawn a second writer over a still-alive one
+# ---------------------------------------------------------------------------
+
+
+def test_start_refuses_when_prior_writer_still_alive(
+    tmp_path: Path, mock_sd, mock_sf
+) -> None:
+    """INV-2 GATE: start() must not spawn a second writer over a live one.
+
+    Regression: start() unconditionally spawned a new writer thread even when
+    a prior writer (left alive by a stop() that hit its join timeout) was
+    still running. A second writer thread would then race the first on the
+    shared write queue and SoundFile handle — the root of the corruption
+    finding INV-2 exists to prevent.
+    """
+    mock_sd_module, _ = mock_sd
+    mock_sf_module, mock_file = mock_sf
+    wav_path = tmp_path / "audio.wav"
+    recorder = AudioRecorder(wav_path)
+    recorder._writer_join_timeout = 0.2
+
+    block = threading.Event()
+    release = threading.Event()
+
+    def slow_write(data):
+        release.set()
+        block.wait()
+
+    mock_file.write.side_effect = slow_write
+    recorder.start()
+    first_writer = recorder._writer_thread
+
+    # Enqueue one chunk so the writer blocks inside slow_write
+    recorder._write_queue.put(("audio", np.zeros((1, 1), dtype="int16")))
+    release.wait(timeout=2)
+
+    # stop() times out waiting for the hung writer — it is left alive
+    recorder.stop()
+    assert recorder._writer_thread is not None
+    assert recorder._writer_thread.is_alive()
+
+    # A second start() must refuse rather than spawn a second writer thread
+    with pytest.raises(RuntimeError, match="writer"):
+        recorder.start()
+
+    # No second SoundFile/InputStream must have been opened
+    assert mock_sf_module.SoundFile.call_count == 1
+    assert mock_sd_module.InputStream.call_count == 1
+    # The still-alive original writer must not have been replaced
+    assert recorder._writer_thread is first_writer
+
+    # Unblock so teardown is clean
+    block.set()
+    mock_file.write.side_effect = None
+    first_writer.join(timeout=5)
+
+
+# ---------------------------------------------------------------------------
+# INV-4 / INV-6: failed start() must not silently drop a still-alive writer
+# ---------------------------------------------------------------------------
+
+
+def test_failed_start_surfaces_hung_writer_instead_of_silent_leak(
+    tmp_path: Path, mock_sd, mock_sf
+) -> None:
+    """INV-4/INV-6 GATE: failed-start cleanup must surface a still-alive writer.
+
+    Regression: when stream.start() failed and the writer's cleanup join
+    timed out (writer still busy closing the SoundFile it owns), the
+    failed-start cleanup path silently did nothing — no warning, no log —
+    leaving an unaccounted-for fd/thread instead of surfacing the failure the
+    same way stop() does for its equivalent still-alive case.
+    """
+    _, mock_stream = mock_sd
+    _, mock_file = mock_sf
+    mock_stream.start.side_effect = RuntimeError("cannot start")
+
+    block = threading.Event()
+    release = threading.Event()
+
+    def slow_close():
+        release.set()
+        block.wait()
+
+    mock_file.close.side_effect = slow_close
+
+    wav_path = tmp_path / "audio.wav"
+    recorder = AudioRecorder(wav_path)
+    recorder._writer_join_timeout = 0.2
+
+    assert recorder._disk_write_failed is False
+
+    with pytest.raises(RuntimeError, match="cannot start"):
+        recorder.start()
+
+    # Writer is still blocked inside SoundFile.close() — cleanup join timed out.
+    release.wait(timeout=2)
+    assert recorder._writer_thread is not None
+    assert recorder._writer_thread.is_alive()
+
+    # The still-alive writer must be surfaced, not silently swallowed.
+    assert recorder._disk_write_failed is True
+    assert recorder._last_warning
+    assert recorder.is_durably_closed is False
+    marker_path = wav_path.with_name(wav_path.name + ".incomplete")
+    assert marker_path.exists(), "Marker must remain while writer is hung"
+
+    # Unblock and let the writer finish so teardown is clean.
+    hung_writer = recorder._writer_thread
+    block.set()
+    mock_file.close.side_effect = None
+    hung_writer.join(timeout=5)

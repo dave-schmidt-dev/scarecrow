@@ -221,6 +221,24 @@ class AudioRecorder:
         if self._recording:
             return
 
+        if self._writer_thread is not None and self._writer_thread.is_alive():
+            # A prior writer may still be alive after a stop() that hit its
+            # join timeout (see stop()'s still-alive branch below). It is the
+            # SOLE owner of the SoundFile handle (INV-2) and still owns the
+            # shared write queue, so spawning a second writer here would race
+            # it on both. Give it one bounded chance to finish, then refuse
+            # rather than start a second writer over a live one.
+            self._writer_thread.join(timeout=self._writer_join_timeout)
+            if self._writer_thread.is_alive():
+                msg = (
+                    "Cannot start recording: previous writer thread is "
+                    "still alive (hung during teardown) — refusing to spawn "
+                    "a second writer over the same queue/SoundFile"
+                )
+                logging.getLogger(__name__).error(msg)
+                raise RuntimeError(msg)
+            self._writer_thread = None
+
         self._sound_file = sf.SoundFile(
             self._output_path,
             mode="w",
@@ -293,7 +311,24 @@ class AudioRecorder:
             if self._writer_thread is not None:
                 self._write_queue.put(None)
                 self._writer_thread.join(timeout=self._writer_join_timeout)
-                if not self._writer_thread.is_alive():
+                if self._writer_thread.is_alive():
+                    # Writer still draining/closing — do NOT touch the
+                    # SoundFile (INV-2). Preserve the reference (instead of
+                    # silently dropping it) so a later start() detects the
+                    # still-live writer via the guard above rather than
+                    # losing track of the open fd/thread, and surface the
+                    # failure the same way stop() does for this case.
+                    self._disk_write_failed = True
+                    self._last_warning = (
+                        "Recording did not close cleanly — disk too slow"
+                    )
+                    logging.getLogger(__name__).error(
+                        "Writer thread did not exit within %.1fs during "
+                        "failed start() cleanup; SoundFile left open, "
+                        "segment incomplete",
+                        self._writer_join_timeout,
+                    )
+                else:
                     self._writer_thread = None
             raise
 

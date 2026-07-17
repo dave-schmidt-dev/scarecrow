@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import pytest
 from textual.worker import WorkerCancelled
 
 from scarecrow.app import AppState, ScarecrowApp
@@ -854,6 +855,87 @@ def test_post_exit_cleanup_surfaces_audio_compression_failure(
 
 
 # ---------------------------------------------------------------------------
+# INV-5: the .active marker must stay live for the full duration of phase-2
+# (compress/diarize/summarize) and only be released once post_exit_cleanup
+# actually finishes — success or failure. Phase-1 finalize() must never
+# release it (see tests/test_session.py and tests/test_cleanup.py for the
+# session/script-level half of this gate).
+# ---------------------------------------------------------------------------
+
+
+def test_post_exit_cleanup_keeps_marker_live_during_phase2(tmp_path: Path) -> None:
+    """The .active marker must still exist WHILE phase-2 is running, and be
+    released only once post_exit_cleanup completes."""
+    from scarecrow.config import Config
+    from scarecrow.session import Session
+
+    real_session = Session(base_dir=tmp_path)
+    real_session.finalize()  # phase-1 / TUI shutdown already ran
+    assert real_session.active_marker_path.exists(), (
+        "marker must survive phase-1 finalize() going into phase-2"
+    )
+
+    marker_seen_during_pipeline = []
+
+    def _fake_compress(seg):
+        marker_seen_during_pipeline.append(real_session.active_marker_path.exists())
+        return None
+
+    cfg = Config(DEFAULT_RECORDINGS_DIR=tmp_path, OBSIDIAN_VAULT_DIR=None)
+    app = ScarecrowApp(cfg=cfg)
+    app._completed_session = real_session
+    app._current_segment = 1
+    app._skip_summary = True
+    app._sys_audio_enabled = False
+
+    with patch.object(
+        real_session, "compress_audio_segment", side_effect=_fake_compress
+    ):
+        app.post_exit_cleanup()
+
+    assert marker_seen_during_pipeline == [True], (
+        "the .active marker must still be present while phase-2 (compress/"
+        "diarize/summarize) is running (INV-5) — cleanup.py/report.py must not "
+        "treat the session as reclaimable mid-processing"
+    )
+    assert not real_session.active_marker_path.exists(), (
+        "marker must be released once post_exit_cleanup (phase-2) completes"
+    )
+
+
+def test_post_exit_cleanup_releases_marker_even_if_pipeline_raises(
+    tmp_path: Path,
+) -> None:
+    """The .active marker must still be released if the phase-2 pipeline
+    raises — no permanently-stuck marker on an error path."""
+    from scarecrow.config import Config
+    from scarecrow.session import Session
+
+    real_session = Session(base_dir=tmp_path)
+    real_session.finalize()
+
+    cfg = Config(DEFAULT_RECORDINGS_DIR=tmp_path, OBSIDIAN_VAULT_DIR=None)
+    app = ScarecrowApp(cfg=cfg)
+    app._completed_session = real_session
+    app._current_segment = 1
+    app._skip_summary = True
+    app._sys_audio_enabled = False
+
+    with (
+        patch(
+            "scarecrow.pipeline.run_post_session_pipeline",
+            side_effect=RuntimeError("boom"),
+        ),
+        pytest.raises(RuntimeError),
+    ):
+        app.post_exit_cleanup()
+
+    assert not real_session.active_marker_path.exists(), (
+        "marker must be released even when the phase-2 pipeline raises"
+    )
+
+
+# ---------------------------------------------------------------------------
 # Bug fixes: in-flight sys futures keep correct source/elapsed at shutdown,
 # and already-recorded futures are not written twice.
 # ---------------------------------------------------------------------------
@@ -1269,4 +1351,76 @@ async def test_execute_discard_quit_sets_discard_mode_on_success(
     discarded_dir = original_dir.parent / ".discarded"
     assert (discarded_dir / original_dir.name).exists(), (
         "Session must be relocated under .discarded/ on success"
+    )
+
+
+async def test_execute_discard_quit_releases_active_marker_on_success(
+    tmp_path: Path,
+) -> None:
+    """INV-5: a successful discard skips Phase 2 (post_exit_cleanup) entirely,
+    so discard-quit itself must release the .active marker — otherwise
+    nothing ever would, leaving it permanently stuck."""
+    from scarecrow.session import Session
+
+    real_session = Session(base_dir=tmp_path)
+    original_dir = real_session.session_dir
+    assert real_session.active_marker_path.exists()
+
+    app = ScarecrowApp(transcriber=_mock_transcriber())
+    app._preflight_check = lambda: False  # type: ignore[method-assign]
+
+    async with app.run_test() as pilot:
+        app._session = real_session
+        app._reactive_state = AppState.RECORDING
+
+        app._execute_discard_quit()
+        with contextlib.suppress(WorkerCancelled):
+            await pilot.app.workers.wait_for_complete()
+        await pilot.pause()
+
+    discarded_dir = original_dir.parent / ".discarded" / original_dir.name
+    assert discarded_dir.exists()
+    assert not (discarded_dir / ".active").exists(), (
+        "the relocated (discarded) session must not carry a live .active "
+        "marker — nothing will ever process it further (INV-5)"
+    )
+
+
+async def test_execute_discard_quit_relocation_failure_keeps_marker_live(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """If the .discarded/ rename fails, the .active marker must remain in
+    place — the non-discard fallback (post_exit_cleanup, Phase 2) still runs
+    against this session afterward and must see it as live for its whole
+    duration (INV-5)."""
+    from scarecrow.session import Session
+
+    real_session = Session(base_dir=tmp_path)
+    original_dir = real_session.session_dir
+
+    original_rename = Path.rename
+
+    def failing_rename(self: Path, target):
+        if self == original_dir:
+            raise OSError("Simulated relocation failure (disk full)")
+        return original_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", failing_rename)
+
+    app = ScarecrowApp(transcriber=_mock_transcriber())
+    app._preflight_check = lambda: False  # type: ignore[method-assign]
+
+    async with app.run_test() as pilot:
+        app._session = real_session
+        app._reactive_state = AppState.RECORDING
+
+        app._execute_discard_quit()
+        with contextlib.suppress(WorkerCancelled):
+            await pilot.app.workers.wait_for_complete()
+        await pilot.pause()
+
+    assert real_session.active_marker_path.exists(), (
+        "marker must remain live after a failed discard — the normal-quit "
+        "fallback (post_exit_cleanup) still needs to see this session as "
+        "live throughout its own run"
     )

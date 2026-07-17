@@ -19,6 +19,7 @@ from scarecrow.speaker_bootstrap import (
     CalibrationReport,
     PrecomputeOutcome,
     _audio_path_for_channel,
+    _count_segments,
     _inject_speakers_note_if_absent,
     _rename_to_bak,
     _restore_baks,
@@ -461,6 +462,83 @@ class TestIsLiveSession:
     def test_no_transcript_file_returns_true(self, tmp_path: Path) -> None:
         """Missing transcript.jsonl treated as live."""
         assert is_live_session(tmp_path) is True
+
+
+# ---------------------------------------------------------------------------
+# _count_segments: a mid-session sys-source switch, input-device switch, or
+# silent sys-focus-failure bump advances `app.py`'s live `_current_segment`
+# counter without ever writing a `segment_boundary` transcript event.
+# Tallying only `segment_boundary` under-counts and orphans the post-bump
+# `audio_seg{N}.wav` from the speaker-precompute pipeline. See the identical
+# regression class in tests/test_session_pipeline.py for
+# `scarecrow.__main__._count_segments`, which this mirrors.
+# ---------------------------------------------------------------------------
+
+
+class TestCountSegments:
+    def test_plain_segment_boundary_counted(self, tmp_path: Path) -> None:
+        """Baseline: a normal time-based rotation writes segment_boundary and
+        is counted correctly with no on-disk audio files required."""
+        transcript = tmp_path / "transcript.jsonl"
+        transcript.write_text(
+            json.dumps({"type": "transcript", "elapsed": 1, "text": "hello"})
+            + "\n"
+            + json.dumps({"type": "segment_boundary", "elapsed": 900})
+            + "\n",
+            encoding="utf-8",
+        )
+        assert _count_segments(transcript) == 2
+
+    def test_reconciles_sys_source_switch(self, tmp_path: Path) -> None:
+        """A mid-session sys-source switch bumps the segment and writes
+        `sys_source_changed`, never `segment_boundary` — tallying boundaries
+        alone would report 1 segment, undercounting the true 2. The on-disk
+        audio_seg2.wav must be picked up instead."""
+        transcript = tmp_path / "transcript.jsonl"
+        transcript.write_text(
+            json.dumps({"type": "transcript", "elapsed": 1, "text": "hello"})
+            + "\n"
+            + json.dumps(
+                {
+                    "type": "sys_source_changed",
+                    "elapsed": 900,
+                    "source": "user",
+                    "pid": None,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "audio_seg2.wav").write_bytes(b"RIFF....")
+
+        assert _count_segments(transcript) == 2
+
+    def test_reconciles_eventless_bump(self, tmp_path: Path) -> None:
+        """A failed sys-focus tap rebuild recovers onto a fresh segment
+        without writing any transcript event at all. The transcript alone
+        cannot distinguish this from a single-segment session; only the
+        on-disk audio file reveals the true count."""
+        transcript = tmp_path / "transcript.jsonl"
+        transcript.write_text(
+            json.dumps({"type": "transcript", "elapsed": 1, "text": "hello"}) + "\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "audio_seg2.wav").write_bytes(b"RIFF....")
+
+        assert _count_segments(transcript) == 2
+
+    def test_checks_sys_channel_and_flac(self, tmp_path: Path) -> None:
+        """The on-disk reconciliation checks both mic and sys channels, and
+        both extensions (a compressed .flac-only segment must still be
+        counted)."""
+        transcript = tmp_path / "transcript.jsonl"
+        transcript.write_text(
+            json.dumps({"type": "transcript", "elapsed": 1, "text": "hello"}) + "\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "audio_sys_seg3.flac").write_bytes(b"fLaC....")
+
+        assert _count_segments(transcript) == 3
 
 
 # ---------------------------------------------------------------------------

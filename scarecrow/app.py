@@ -1729,6 +1729,11 @@ class ScarecrowApp(App[None]):
                 self._session.finalize()
             except Exception:
                 log.exception("Failed to finalize session after startup error")
+            # This session never reaches Phase 2 (post_exit_cleanup) —
+            # _completed_session is never set on this abort path — so
+            # nothing else will release the .active marker. Release it here
+            # to avoid a permanently-stuck marker (INV-5).
+            self._session.release_active_marker()
             self._show_error(f"Could not start recording session: {exc}")
             self._audio_recorder = None
             self._session = None
@@ -2797,6 +2802,15 @@ class ScarecrowApp(App[None]):
                     discarded_dir.mkdir(exist_ok=True)
                     session_dir.rename(dest)
                     log.info("Discarded session → %s", dest)
+                    # INV-5: discard skips Phase 2 (post_exit_cleanup) entirely,
+                    # so nothing else will ever release the .active marker for
+                    # this session — release it here, at its new (post-rename)
+                    # location, now that the move is confirmed to have landed.
+                    # A failed move leaves the marker in place at the original
+                    # path (see `except` below) so the normal-quit fallback's
+                    # Phase 2 still sees a live session for its full duration.
+                    with contextlib.suppress(OSError):
+                        (dest / ".active").unlink(missing_ok=True)
                 except Exception:
                     discarded_ok = False
                     log.exception(
@@ -2974,10 +2988,26 @@ class ScarecrowApp(App[None]):
         ``prompt_for_speaker_review`` prompt) are passed as hooks — see
         ``scarecrow/pipeline.py``'s module docstring for the full fork
         rationale (this is fork (b): reprocess never runs speaker review).
+
+        INV-5: this is the single point that releases the session's
+        ``.active`` liveness marker (via ``session.release_active_marker()``
+        in the ``finally``) — phase-1 ``finalize()`` deliberately leaves it
+        in place so ``scripts/cleanup.py`` / ``scripts/report.py`` keep
+        treating the session as live for the whole duration of this method,
+        success or failure.
         """
         session = self._completed_session
         if session is None:
             return
+        try:
+            self._run_post_exit_pipeline(session)
+        finally:
+            session.release_active_marker()
+
+    def _run_post_exit_pipeline(self, session: Session) -> None:
+        """Body of ``post_exit_cleanup`` — see that method for the marker
+        contract this relies on.
+        """
         session_dir = session.session_dir
         n_segments = self._current_segment
         pipeline_t0 = time.monotonic()

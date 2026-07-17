@@ -87,24 +87,16 @@ def main() -> int:
         print(f"No transcript.jsonl in {session_dir}", file=sys.stderr)
         return 1
 
-    import json
-
+    from scarecrow.__main__ import _count_segments
     from scarecrow.config import OBSIDIAN_VAULT_DIR
     from scarecrow.summarizer import summarize_session, summarize_session_segments
 
-    # Detect segmented sessions by counting segment_boundary events
-    n_segments = 1
-    with transcript.open(encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                ev = json.loads(line)
-                if ev.get("type") == "segment_boundary":
-                    n_segments += 1
-            except json.JSONDecodeError:
-                pass
+    # Detect segmented sessions. A plain segment_boundary tally under-counts
+    # when a mid-session sys-source switch, input-device switch, or
+    # audio-device refresh bumps the segment without writing a
+    # segment_boundary event — _count_segments reconciles against on-disk
+    # audio segment files to catch those (see scarecrow/__main__.py).
+    n_segments = _count_segments(transcript)
 
     # Run diarization if requested
     if diarize:

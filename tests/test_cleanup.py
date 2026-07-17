@@ -20,6 +20,8 @@ sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
 from report import find_sessions, session_is_live  # noqa: E402
 
+from scarecrow.session import Session  # noqa: E402
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -72,6 +74,50 @@ def test_live_session_never_discarded(tmp_path: Path) -> None:
 
     results = find_sessions(recordings_dir, _DATE_RANGE_START, _DATE_RANGE_END)
     assert sess not in results, "find_sessions must NOT include a live session (INV-5)"
+
+
+# ---------------------------------------------------------------------------
+# INV-5 GATE: phase-1 finalize() must not release the marker while phase-2
+# (compress/diarize/summarize) may still be running.
+# ---------------------------------------------------------------------------
+
+
+def test_finalize_alone_does_not_release_live_marker(tmp_path: Path) -> None:
+    """A session whose phase-2 is still running must not be reclaimable.
+
+    Regression for INV-5: ``session.finalize()`` (phase-1 / TUI shutdown)
+    used to unlink the ``.active`` marker directly, so cleanup/report would
+    treat the session as finished the instant the TUI exited — even though
+    ``ScarecrowApp.post_exit_cleanup`` (phase-2: compress/diarize/summarize)
+    could still be writing to the directory. The marker must now survive
+    ``finalize()`` and only be released by ``release_active_marker()``, the
+    single call ``post_exit_cleanup`` makes once phase-2 actually finishes.
+    """
+    recordings_dir = tmp_path / "recordings"
+    recordings_dir.mkdir()
+    session = Session(base_dir=recordings_dir)
+    sess = session.session_dir
+
+    session.finalize()  # phase-1 / TUI shutdown completes
+
+    assert session_is_live(sess) is True, (
+        "session must still read as live after phase-1 finalize() — phase-2 "
+        "may still be running against this directory (INV-5)"
+    )
+    results = find_sessions(recordings_dir, date.today(), date.today())
+    assert sess not in results, (
+        "find_sessions must not reclaim a session whose phase-2 is still running"
+    )
+
+    session.release_active_marker()  # phase-2 (post_exit_cleanup) completes
+
+    assert session_is_live(sess) is False, (
+        "marker must be released once phase-2 actually completes"
+    )
+    results = find_sessions(recordings_dir, date.today(), date.today())
+    assert sess in results, (
+        "find_sessions must reclaim the session once phase-2 has released the marker"
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -15,10 +15,14 @@ This file has two halves:
   2. A parity test that drives the REAL callers (post_exit_cleanup,
      _cmd_reprocess) with every underlying step function mocked, and asserts
      both produce identical step ordering modulo the two documented forks.
+
+A third section (bottom of file) covers ``scarecrow.__main__._count_segments``
+— the standalone reprocess path's segment counter (Task 13 regression).
 """
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -394,3 +398,183 @@ def test_live_and_reprocess_produce_identical_step_ordering(tmp_path: Path) -> N
     # live-only), the shared portion of the sequence must match exactly.
     live_shared = [s for s in live_order if s not in {"compress", "speaker_review"}]
     assert live_shared == reprocess_order
+
+
+# ---------------------------------------------------------------------------
+# _count_segments (Task 13 regression): a mid-session sys-source switch or
+# input-device switch bumps `app.py`'s live `_current_segment` counter but
+# writes `sys_source_changed` / `input_device_changed` — never
+# `segment_boundary`. The live path (post_exit_cleanup) uses the live
+# counter directly and is unaffected, but the standalone reprocess/
+# resummarize path derives n_segments by tallying `segment_boundary`
+# events only, under-counting and orphaning the post-switch
+# audio_seg{N}.wav from diarization/summarization.
+# ---------------------------------------------------------------------------
+
+
+def _write_transcript(session_dir: Path, events: list[dict]) -> Path:
+    transcript = session_dir / "transcript.jsonl"
+    with transcript.open("w", encoding="utf-8") as fh:
+        for ev in events:
+            fh.write(json.dumps(ev) + "\n")
+    return transcript
+
+
+def test_count_segments_counts_plain_segment_boundary(tmp_path: Path) -> None:
+    """Baseline: a normal time-based rotation writes segment_boundary and is
+    counted correctly with no on-disk audio files required."""
+    from scarecrow import __main__
+
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    transcript = _write_transcript(
+        session_dir,
+        [
+            {"type": "transcript", "elapsed": 1, "text": "hello", "source": "mic"},
+            {"type": "segment_boundary", "elapsed": 900},
+        ],
+    )
+
+    assert __main__._count_segments(transcript) == 2
+
+
+def test_count_segments_reconciles_sys_source_switch(tmp_path: Path) -> None:
+    """A mid-session sys-source switch bumps the segment and writes
+    `sys_source_changed`, never `segment_boundary` — tallying boundaries
+    alone would report 1 segment, undercounting the true 2. The on-disk
+    audio_seg2.wav (written by `_build_recorders_for_segment` for the
+    bumped segment) must be picked up instead."""
+    from scarecrow import __main__
+
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    transcript = _write_transcript(
+        session_dir,
+        [
+            {"type": "transcript", "elapsed": 1, "text": "hello", "source": "mic"},
+            {
+                "type": "sys_source_changed",
+                "elapsed": 900,
+                "source": "user",
+                "pid": None,
+            },
+        ],
+    )
+    (session_dir / "audio_seg2.wav").write_bytes(b"RIFF....")
+
+    assert __main__._count_segments(transcript) == 2
+
+
+def test_count_segments_reconciles_input_device_switch(tmp_path: Path) -> None:
+    """Mirrors the sys-source case for `input_device_changed`."""
+    from scarecrow import __main__
+
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    transcript = _write_transcript(
+        session_dir,
+        [
+            {"type": "transcript", "elapsed": 1, "text": "hello", "source": "mic"},
+            {
+                "type": "input_device_changed",
+                "elapsed": 900,
+                "device_id": 3,
+                "device_name": "USB Mic",
+            },
+        ],
+    )
+    (session_dir / "audio_seg2.wav").write_bytes(b"RIFF....")
+
+    assert __main__._count_segments(transcript) == 2
+
+
+def test_count_segments_reconciles_silent_sys_focus_failure_bump(
+    tmp_path: Path,
+) -> None:
+    """A failed sys-focus tap rebuild (`app.py` `action_sys_focus`, failure
+    branch) recovers onto a fresh segment WITHOUT writing any transcript
+    event at all — by design, per that function's docstring. The
+    transcript alone cannot distinguish this from a single-segment
+    session; only the on-disk audio file reveals the true count."""
+    from scarecrow import __main__
+
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    transcript = _write_transcript(
+        session_dir,
+        [{"type": "transcript", "elapsed": 1, "text": "hello", "source": "mic"}],
+    )
+    (session_dir / "audio_seg2.wav").write_bytes(b"RIFF....")
+
+    assert __main__._count_segments(transcript) == 2
+
+
+def test_count_segments_checks_sys_channel_and_flac(tmp_path: Path) -> None:
+    """The on-disk reconciliation checks both mic and sys channels, and
+    both extensions (a compressed .flac-only segment, e.g. the mic
+    recorder failed to start for that bump, must still be counted)."""
+    from scarecrow import __main__
+
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    transcript = _write_transcript(
+        session_dir,
+        [{"type": "transcript", "elapsed": 1, "text": "hello", "source": "mic"}],
+    )
+    (session_dir / "audio_sys_seg3.flac").write_bytes(b"fLaC....")
+
+    assert __main__._count_segments(transcript) == 3
+
+
+def test_reprocess_diarizes_all_segments_after_sys_source_switch(
+    tmp_path: Path,
+) -> None:
+    """End-to-end regression: `scarecrow reprocess` on a session with a
+    mid-session sys-source switch must diarize using the TRUE segment
+    count derived by `_count_segments`, not just the segment_boundary
+    tally, so the post-switch segment isn't silently dropped."""
+    from scarecrow import __main__
+
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    _write_transcript(
+        session_dir,
+        [
+            {"type": "transcript", "elapsed": 1, "text": "hello", "source": "mic"},
+            {
+                "type": "sys_source_changed",
+                "elapsed": 900,
+                "source": "user",
+                "pid": None,
+            },
+        ],
+    )
+    (session_dir / "audio_seg2.wav").write_bytes(b"RIFF....")
+
+    captured: dict[str, int] = {}
+
+    def _fake_diarize(session_dir, n_segments, events, **kwargs):
+        captured["n_segments"] = n_segments
+        return True
+
+    with (
+        patch("sys.stdin.isatty", return_value=True),
+        patch("builtins.input", return_value="y"),
+        patch("scarecrow.diarizer.diarize_session", side_effect=_fake_diarize),
+        patch(
+            "scarecrow.summarizer.summarize_session_segments",
+            return_value=Path("/tmp/fake-session/summary.md"),
+        ),
+        patch(
+            "scarecrow.summary_review.prompt_for_summary_review",
+            return_value=(True, False),
+        ),
+        patch(
+            "scarecrow.task_review.prompt_for_task_review",
+            return_value=(None, False),
+        ),
+        patch("scarecrow.summarizer.render_html_and_pdf_from_disk", return_value=True),
+    ):
+        __main__._cmd_reprocess([str(session_dir)])
+
+    assert captured["n_segments"] == 2

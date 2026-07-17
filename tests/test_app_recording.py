@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 
 from scarecrow.app import AppState, ScarecrowApp
-from scarecrow.session import Session  # noqa: F401 — used in divider tests via @patch
+from scarecrow.session import Session
 from tests.helpers import _app, _mock_recorder, _mock_transcriber
 
 # ---------------------------------------------------------------------------
@@ -509,6 +509,41 @@ async def test_start_recording_handles_session_creation_failure(
         assert error_messages, (
             "_show_error must be called after session creation failure"
         )
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_start_recording_releases_active_marker_when_recorder_start_fails(
+    mock_session_cls, mock_recorder_cls, tmp_path: Path
+) -> None:
+    """INV-5: if AudioRecorder.start() fails during startup, the just-created
+    session never reaches Phase 2 (post_exit_cleanup) — _completed_session is
+    never set on this abort path, so nothing else will ever release the
+    .active marker. The startup-failure unwind must release it itself.
+    """
+    real_session = Session(base_dir=tmp_path)
+    assert real_session.active_marker_path.exists()
+    mock_session_cls.return_value = real_session
+
+    mock_rec = _mock_recorder()
+    mock_rec.start.side_effect = RuntimeError("device busy")
+    mock_recorder_cls.return_value = mock_rec
+
+    app = ScarecrowApp(transcriber=_mock_transcriber())
+    app._preflight_check = lambda: False  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        app._preflight_check = lambda: True  # type: ignore[method-assign]
+
+        app._start_recording()
+        await pilot.pause()
+
+        assert app._session is None, "_session must not be set after failure"
+
+    assert not real_session.active_marker_path.exists(), (
+        "marker must be released when the recorder fails to start — nothing "
+        "else will ever process this aborted session (INV-5)"
+    )
 
 
 # ---------------------------------------------------------------------------
