@@ -1238,9 +1238,38 @@ def _create_backend(
     gguf = _discover_gguf(model_pattern=model_pattern)
     if gguf is None:
         model_label = model or "default"
+        if model_pattern is None:
+            # Default/production path: _discover_gguf searched all three tiers
+            # (see its docstring) — name all three so the message matches what
+            # actually ran, not just the legacy HF-cache glob.
+            std_root = os.path.expanduser(
+                os.environ.get("LOCAL_MODELS_DIR") or "~/models"
+            )
+            std_path = (
+                f"{std_root}/gemma-4-repaired/{config.SUMMARIZER_GGUF_STD_FILENAME}"
+            )
+            raise FileNotFoundError(
+                f"No GGUF model found for '{model_label}'. Searched, in order:\n"
+                f"  1. configured repo+file: {config.SUMMARIZER_GGUF_REPO_ID}/"
+                f"{config.SUMMARIZER_GGUF_FILENAME} (not resolvable from the "
+                f"local HF cache)\n"
+                f"  2. standard local-models dir: {std_path} (file not present; "
+                f"root overridable via LOCAL_MODELS_DIR)\n"
+                f"  3. legacy HF-cache glob: ~/.cache/huggingface/hub/ matching "
+                f"'{config.SUMMARIZER_MODEL_PATTERN}' (no match)\n"
+                f"Fix: drop the repaired .gguf at the standard-dir path above, "
+                f"or override SCARECROW_SUMMARIZER_GGUF_STD_FILENAME / "
+                f"SCARECROW_SUMMARIZER_GGUF_REPO_ID / "
+                f"SCARECROW_SUMMARIZER_GGUF_FILENAME (or LOCAL_MODELS_DIR) to "
+                f"point at where the model actually lives."
+            )
+        # Benchmark path: _discover_gguf skips tiers 1-2 entirely when
+        # model_pattern is set, so only report the tier that actually ran.
         raise FileNotFoundError(
-            f"No GGUF model found for '{model_label}' in "
-            f"~/.cache/huggingface/hub/. Check download."
+            f"No GGUF model found for benchmark model '{model_label}'. "
+            f"Searched ~/.cache/huggingface/hub/ for a repo matching "
+            f"'{model_pattern}' — no match. Check the download, or verify the "
+            f"pattern in _MODEL_PATTERNS for '{model_label}'."
         )
     if ctx_size is None:
         raise ValueError("ctx_size is required for GGUF backend")

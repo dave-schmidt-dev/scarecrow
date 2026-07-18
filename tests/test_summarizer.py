@@ -791,7 +791,10 @@ def test_summarize_session_no_gguf(tmp_path: Path) -> None:
     assert result is not None
     content = result.read_text(encoding="utf-8")
     assert "failed" in content.lower()
-    assert "download" in content.lower()
+    # The message was rewritten to name the actual searched locations (see
+    # test_create_backend_gguf_not_found_default_path_names_standard_dir)
+    # rather than the old generic "check download" wording.
+    assert "gemma-4-repaired" in content.lower()
 
 
 def test_summarize_session_generate_error(tmp_path: Path) -> None:
@@ -1219,6 +1222,43 @@ def test_create_backend_gguf_not_found() -> None:
         pytest.raises(FileNotFoundError),
     ):
         _create_backend("gguf")
+
+
+def test_create_backend_gguf_not_found_default_path_names_standard_dir() -> None:
+    """On the DEFAULT path (no explicit model), the FileNotFoundError must
+    name the standard local-models dir — the actual primary on-disk source
+    for the production path — and an override env var, not just the legacy
+    HF-cache glob (regression for the misleading "check download" message).
+    """
+    with (
+        patch("scarecrow.summarizer._discover_gguf", return_value=None),
+        pytest.raises(FileNotFoundError) as exc_info,
+    ):
+        _create_backend("gguf")
+
+    message = str(exc_info.value)
+    assert "gemma-4-repaired" in message
+    assert (
+        "SCARECROW_SUMMARIZER_GGUF_STD_FILENAME" in message
+        or "LOCAL_MODELS_DIR" in message
+    )
+
+
+def test_create_backend_gguf_not_found_benchmark_path_names_hf_cache_only() -> None:
+    """On a benchmark path (explicit model), _discover_gguf skips the
+    configured-repo and standard-dir tiers entirely — so the error must name
+    only the HF cache and the pattern actually used, not the standard dir
+    that was never searched.
+    """
+    with (
+        patch("scarecrow.summarizer._discover_gguf", return_value=None),
+        pytest.raises(FileNotFoundError) as exc_info,
+    ):
+        _create_backend("gguf", model="gemma4")
+
+    message = str(exc_info.value)
+    assert "huggingface" in message.lower()
+    assert "gemma-4-repaired" not in message
 
 
 def test_mlx_backend_load_unsets_hf_offline(monkeypatch) -> None:
