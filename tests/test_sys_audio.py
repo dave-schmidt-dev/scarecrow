@@ -746,6 +746,60 @@ def test_sys_durable_close_signal(output_path: Path, mock_sd, mock_sf) -> None:
     assert segment_wav_is_incomplete(output_path) is False
 
 
+def test_sys_finalize_rename_after_durable_close_yields_flac_no_partial(
+    tmp_path: Path, mock_sd
+) -> None:
+    """Bug 1 / INV-1 regression (sys channel): the deferred rename
+    (``set_pending_name()`` + ``finalize_rename()``) must only ever run once
+    the sys writer has durably closed. Mirrors test_recorder.py's
+    mic-channel counterpart (CR-8: full real-writer path, no attribute-only
+    fallback — this path is feasible headless).
+
+    Uses the real ``soundfile`` package (only ``sounddevice`` is mocked here
+    — headless, no CoreAudio tap needed) so the writer thread performs a
+    genuine durable close, and a real ``Session`` so ``finalize_rename()``
+    and ``compress_sys_audio_segment()`` operate on real files on disk.
+    """
+    from scarecrow.session import Session
+    from scarecrow.sys_audio import SystemAudioCapture
+
+    session = Session(base_dir=tmp_path)
+    wav_path = session.audio_sys_path_for_segment(1)
+    capture = SystemAudioCapture(wav_path, device=0)
+    capture.start()
+
+    marker_path = wav_path.with_name(wav_path.name + ".incomplete")
+    assert marker_path.exists(), "Marker must exist after start()"
+
+    capture._write_queue.put(("audio", np.zeros((1024, 2), dtype="int16")))
+    capture.stop()
+
+    # Durable close lands, and its marker cleanup targets the ORIGINAL path —
+    # this must happen strictly BEFORE any directory rename.
+    assert capture.is_durably_closed is True
+    assert not marker_path.exists(), "Marker must be gone before rename"
+    original_dir = session.session_dir
+
+    # Deferred rename — the real Bug 1 fix path (never session.rename()
+    # mid-session).
+    session.set_pending_name("justin and tom")
+    assert session.session_dir == original_dir, (
+        "set_pending_name() must not move the dir on its own"
+    )
+    session.finalize_rename()
+    assert session.session_dir != original_dir
+    assert not original_dir.exists()
+
+    flac_path = session.compress_sys_audio_segment(1)
+    assert flac_path is not None
+    assert flac_path.exists()
+    assert flac_path.suffix == ".flac"
+    assert not flac_path.with_name(flac_path.name + ".partial").exists()
+    assert not (session.session_dir / "audio_sys.wav.incomplete").exists()
+
+    session.finalize()
+
+
 # ---------------------------------------------------------------------------
 # INV-4: failed start() must not leak SoundFile fd or writer thread
 # ---------------------------------------------------------------------------

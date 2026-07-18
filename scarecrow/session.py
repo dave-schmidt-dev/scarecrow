@@ -99,6 +99,8 @@ class Session:
         self._transcript_file = None
         self._finalized = False
         self._write_failed: bool = False
+        self._pending_name: str | None = None
+        self._pending_slug: str | None = None
         self.append_event(
             {
                 "type": "session_start",
@@ -177,8 +179,7 @@ class Session:
 
     def rename(self, name: str) -> None:
         """Rename the session directory by appending a slugified name."""
-        slug = re.sub(r"[^a-z0-9-]", "", name.lower().replace(" ", "-"))
-        slug = re.sub(r"-+", "-", slug).strip("-")[:60]
+        slug = self._slugify(name)
         if not slug:
             return
 
@@ -210,6 +211,94 @@ class Session:
                 "session_dir": str(self._session_dir),
             }
         )
+
+    @staticmethod
+    def _slugify(name: str) -> str:
+        """Slug logic shared by ``rename()`` and ``set_pending_name()``."""
+        slug = re.sub(r"[^a-z0-9-]", "", name.lower().replace(" ", "-"))
+        return re.sub(r"-+", "-", slug).strip("-")[:60]
+
+    def set_pending_name(self, name: str) -> None:
+        """Record *name* to be applied at ``finalize_rename()`` time.
+
+        Deliberately does NOT move the session directory — the live
+        directory must never move while a writer may still be appending to
+        it (INV-5). Call sites that used to invoke ``rename()`` mid-session
+        (e.g. the ``/mn`` command) now call this instead, and the actual
+        move happens once via ``finalize_rename()`` after recording has
+        durably stopped. A later call replaces the pending name rather than
+        stacking, mirroring ``rename()``'s "twice replaces the slug"
+        behavior.
+        """
+        slug = self._slugify(name)
+        if not slug:
+            return
+        self._pending_name = name
+        self._pending_slug = slug
+
+    def finalize_rename(self) -> None:
+        """Apply a name set via ``set_pending_name()``, moving the session
+        directory now that recording has durably stopped.
+
+        No-op if no rename is pending. This performs the same directory
+        move ``rename()`` does inline, deferred to finalize time so nothing
+        ever moves the live directory out from under an open writer
+        (INV-5). Must run before ``release_active_marker()`` so external
+        tools (``scripts/cleanup.py``, ``scripts/report.py``) still see the
+        ``.active`` marker — and therefore leave the directory alone — for
+        the duration of the move.
+        """
+        if self._pending_slug is None:
+            return
+        slug = self._pending_slug
+        name = self._pending_name
+        self._pending_slug = None
+        self._pending_name = None
+
+        # Close the transcript handle before the move, if a caller still
+        # has it open — mirrors rename()'s behavior for the still-live
+        # case. In the normal flow finalize_rename() runs after finalize()
+        # has already closed it.
+        transcript_was_live = self._transcript_file is not None and not self._finalized
+        if self._transcript_file is not None:
+            self._transcript_file.flush()
+            self._transcript_file.close()
+            self._transcript_file = None
+
+        dir_name = self._session_dir.name
+        # Timestamp prefix is always YYYY-MM-DD_HH-MM-SS (19 chars)
+        timestamp_prefix = dir_name[:19]
+        new_name = f"{timestamp_prefix}_{slug}"
+        new_dir = self._session_dir.parent / new_name
+        if new_dir == self._session_dir:
+            return
+        self._session_dir.rename(new_dir)
+        self._session_dir = new_dir
+
+        event = {
+            "type": "session_renamed",
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "name": name,
+            "slug": slug,
+            "session_dir": str(self._session_dir),
+        }
+        if transcript_was_live:
+            # Lazy reopen (via append_event) picks the transcript back up
+            # at the new path, same as rename()'s live-session path.
+            self.append_event(event)
+        else:
+            # append_event() no-ops once finalize() has run — the normal
+            # case, since finalize_rename() runs during phase-2
+            # post-processing, after phase-1 finalize() already closed the
+            # transcript. Write the event directly so the rename is still
+            # recorded even though the session is no longer "live".
+            try:
+                with self.transcript_path.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(event) + "\n")
+            except OSError:
+                log.exception(
+                    "Failed to write session_renamed event to transcript file"
+                )
 
     def _compress_wav_to_flac(
         self, wav_path: Path, flac_path: Path, *, streaming: bool

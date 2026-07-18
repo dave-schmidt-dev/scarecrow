@@ -7,10 +7,11 @@ import re
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 from textual.widgets import Input
 
 from scarecrow.app import AppState, ScarecrowApp
-from tests.helpers import _app, _mock_recorder, _mock_transcriber, _read_jsonl
+from tests.helpers import _app, _mock_recorder, _mock_transcriber, _read_jsonl, _sys_app
 
 # ---------------------------------------------------------------------------
 # Phase 5: Note submission logic
@@ -312,8 +313,21 @@ async def test_speakers_command_shows_confirmation() -> None:
 
 @patch("scarecrow.app.AudioRecorder")
 @patch("scarecrow.app.Session")
-async def test_mn_command_renames_session(mock_session_cls, mock_recorder_cls) -> None:
-    """The /mn command must call session.rename() with the provided name."""
+async def test_mn_command_sets_pending_name(
+    mock_session_cls, mock_recorder_cls
+) -> None:
+    """The /mn command must defer the rename via set_pending_name(), never
+    calling session.rename() directly.
+
+    Bug 1 fix: the live session directory must never move while a writer
+    may still be appending to it (INV-5). ``/mn`` used to call
+    ``session.rename()`` immediately (mid-session); it now records the name
+    in-memory only via ``set_pending_name()``. The actual move happens once,
+    later, via ``session.finalize_rename()`` — called from
+    ``ScarecrowApp.post_exit_cleanup()`` after recording has durably
+    stopped. See ``test_mn_finalize_rename_moves_dir_only_after_durable_close``
+    for the end-to-end regression coverage of that deferred path.
+    """
     mock_rec = _mock_recorder()
     mock_recorder_cls.return_value = mock_rec
     mock_session = MagicMock()
@@ -330,7 +344,118 @@ async def test_mn_command_renames_session(mock_session_cls, mock_recorder_cls) -
         await pilot.press("enter")
         await pilot.pause()
 
-        mock_session.rename.assert_called_once_with("Standup with Team")
+        mock_session.set_pending_name.assert_called_once_with("Standup with Team")
+        mock_session.rename.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Bug 1 (Track A) regression: /mn must defer the rename past durable close
+# ---------------------------------------------------------------------------
+
+
+async def test_mn_finalize_rename_moves_dir_only_after_durable_close() -> None:
+    """CR-7 / INV-5 regression: the live session dir must never move while a
+    writer may still be appending to it — it only moves once BOTH channels
+    have durably closed, via the real ``cleanup_after_exit`` (phase 1) ->
+    ``post_exit_cleanup`` -> ``finalize_rename`` (phase 2) path.
+
+    Real ``Session`` + real ``AudioRecorder`` + real ``SystemAudioCapture``
+    drive this end-to-end. Only ``sounddevice`` is mocked (headless — no
+    CoreAudio hardware touched); ``soundfile`` is the genuine package, so
+    both channels perform a real durable close and real FLAC compression.
+    ``scarecrow.audio_tap.destroy_system_tap`` is also patched: it is
+    unrelated CoreAudio Process Tap teardown machinery that would otherwise
+    be called with the fake tap/aggregate IDs from ``_sys_app()``'s mock
+    ``tap_handle`` — patching it is the same safety pattern already used by
+    ``test_cleanup_stops_sys_capture`` (test_app_sys_audio.py) for real-sys
+    shutdown tests. Diarization/summarization self-skip here (no /speakers
+    note was set, and the autouse ``_no_summarizer`` fixture stubs the
+    summarizer), so no heavy ML model gets loaded.
+
+    Pre-fix, ``/mn`` called ``Session.rename()`` immediately — i.e. while
+    the mic/sys writers could still be live. This test pins that race shut:
+    the on-disk directory must be provably unchanged (and neither writer
+    durably closed) right after ``/mn``, and only renamed once
+    ``post_exit_cleanup`` has actually run.
+    """
+    mock_sd_module = MagicMock()
+    mock_sd_module.InputStream.return_value = MagicMock()
+    mock_sd_module.query_devices.return_value = {
+        "default_samplerate": 48000.0,
+        "max_input_channels": 2,
+    }
+
+    with (
+        patch.dict("sys.modules", {"sounddevice": mock_sd_module}),
+        patch("scarecrow.audio_tap.destroy_system_tap"),
+    ):
+        app = _sys_app()
+        async with app.run_test() as pilot:
+            await pilot.pause(delay=0.3)
+            assert app.state is AppState.RECORDING
+            session = app._session
+            mic_recorder = app._audio_recorder
+            sys_capture = app._sys_capture
+            assert session is not None
+            assert mic_recorder is not None
+            assert sys_capture is not None
+
+            original_dir = session.session_dir
+            assert original_dir.exists()
+
+            # Push one real chunk to each writer's queue — real soundfile
+            # writes land on disk from here on.
+            mic_recorder._write_queue.put(("audio", np.zeros((1024, 1), dtype="int16")))
+            sys_capture._write_queue.put(("audio", np.zeros((1024, 2), dtype="int16")))
+            await pilot.pause(delay=0.2)
+
+            input_widget = app.query_one("#note-input", Input)
+            input_widget.value = "/mn justin and tom"
+            await pilot.press("enter")
+            await pilot.pause()
+
+            # (1) Not observable while writers are live: /mn is in-memory
+            # only — the on-disk dir must be untouched, and neither writer
+            # has durably closed yet.
+            assert session.session_dir == original_dir
+            assert original_dir.exists()
+            assert mic_recorder.is_durably_closed is False
+            assert sys_capture.is_durably_closed is False
+
+            # Phase 1: hardware teardown (stop + durable close). No rename.
+            app.cleanup_after_exit(include_ui=False)
+            completed = app._completed_session
+            assert completed is session
+
+            # (3) Both writers durably closed after phase-1 teardown.
+            assert mic_recorder.is_durably_closed is True
+            assert sys_capture.is_durably_closed is True
+            assert completed.session_dir == original_dir, (
+                "dir must still be unrenamed immediately after phase-1 teardown"
+            )
+
+            # Phase 2: finalize_rename() + compression.
+            app.post_exit_cleanup()
+
+    renamed_dir = completed.session_dir
+    assert renamed_dir != original_dir, "finalize_rename() must have moved the dir"
+    assert renamed_dir.exists()
+    assert not original_dir.exists()
+
+    # (2) Both channels present as FLAC — no incomplete/partial artifacts.
+    assert (renamed_dir / "audio.flac").exists()
+    assert (renamed_dir / "audio_sys.flac").exists()
+    for stray in (
+        "audio.wav",
+        "audio_sys.wav",
+        "audio.wav.partial",
+        "audio_sys.wav.partial",
+        "audio.wav.incomplete",
+        "audio_sys.wav.incomplete",
+    ):
+        assert not (renamed_dir / stray).exists(), (
+            f"stray artifact left behind: {stray}"
+        )
 
 
 # ---------------------------------------------------------------------------

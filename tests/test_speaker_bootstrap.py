@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from pathlib import Path
 from typing import ClassVar
 
@@ -2231,6 +2232,110 @@ class TestCalibration:
         assert calibration_calls == [], (
             "run_calibration must not be called when --no-calibrate is passed"
         )
+
+    # ------------------------------------------------------------------ #
+    # 14. INV-8 (Bug 2, CR-6) — one non-finite embedding is skipped, does #
+    #     NOT force defaults; remaining valid pairs still calibrate       #
+    # ------------------------------------------------------------------ #
+
+    def test_skips_non_finite_embedding_keeps_valid_thresholds(self) -> None:
+        """A single non-finite embedding among otherwise-valid same/diff
+        pairs is skipped -- it must not poison the remaining distributions
+        or force ``used_defaults`` (CR-6: skipping one bad vector is not
+        the same as having no usable data)."""
+        rng = np.random.default_rng(seed=42)
+        dim = 256
+
+        c_alice = rng.standard_normal(dim)
+        c_alice /= np.linalg.norm(c_alice)
+        alice_vecs = _make_speaker_vecs(c_alice, n=10, noise_scale=0.05, rng=rng)
+
+        c_bob = rng.standard_normal(dim)
+        c_bob -= c_bob.dot(c_alice) * c_alice
+        c_bob /= np.linalg.norm(c_bob)
+        bob_vecs = _make_speaker_vecs(c_bob, n=10, noise_scale=0.05, rng=rng)
+
+        clean_labeled = _labeled_from_groups({"Alice": alice_vecs, "Bob": bob_vecs})
+        baseline = compute_calibration(clean_labeled, rng_seed=42)
+        # Sanity precondition on our fixture: it must be well-separated
+        # enough to produce non-default thresholds in the first place,
+        # otherwise this test can't distinguish "skipped" from "defaulted".
+        assert not baseline.used_defaults
+
+        # Poison with BOTH a NaN and an Infinity component -- INV-8 covers
+        # NaN *and* Infinity, and both must be skipped before grouping.
+        nan_vec = np.array(c_alice, dtype=np.float64, copy=True)
+        nan_vec[3] = float("nan")
+        inf_vec = np.array(c_alice, dtype=np.float64, copy=True)
+        inf_vec[7] = float("inf")
+        poisoned_labeled = [
+            *clean_labeled,
+            ("session_poison_nan", "sys", 1, "Alice", nan_vec),
+            ("session_poison_inf", "sys", 1, "Alice", inf_vec),
+        ]
+
+        report = compute_calibration(poisoned_labeled, rng_seed=42)
+
+        # The poisoned vector must be dropped before grouping, so it
+        # contributes zero pairs -- the report is bit-for-bit identical to
+        # the clean baseline, proving it was SKIPPED rather than merely
+        # tolerated (a poisoned vector that slipped through would change
+        # same_mean/same_std and therefore t_high/t_low).
+        assert report.n_labeled_clusters == baseline.n_labeled_clusters
+        assert report.same_speaker_pairs == baseline.same_speaker_pairs
+        assert report.diff_speaker_pairs == baseline.diff_speaker_pairs
+        assert report.used_defaults is False
+        assert math.isfinite(report.t_high)
+        assert math.isfinite(report.t_low)
+        assert report.t_high == pytest.approx(baseline.t_high)
+        assert report.t_low == pytest.approx(baseline.t_low)
+        assert report.t_high != pytest.approx(0.70) or report.t_low != pytest.approx(
+            0.55
+        )
+
+    # ------------------------------------------------------------------ #
+    # 15. INV-8 (Bug 2) — genuinely degenerate distribution (every        #
+    #     embedding for one speaker is non-finite) falls to FINITE        #
+    #     defaults rather than propagating NaN thresholds                 #
+    # ------------------------------------------------------------------ #
+
+    def test_all_embeddings_for_one_speaker_non_finite_falls_to_finite_defaults(
+        self,
+    ) -> None:
+        """When every embedding for one speaker is non-finite, that speaker's
+        group ends up empty (zero diff-speaker pairs) -- calibration must
+        correctly fall back to used_defaults=True with FINITE default
+        thresholds, not silently return NaN thresholds.
+
+        Complements the sibling "skip" test above: that test proves ONE bad
+        vector among many good ones must NOT force defaults; this test
+        proves that when there really is no usable diff-speaker data, the
+        fallback thresholds are still (0.70, 0.55), not NaN.
+        """
+        rng = np.random.default_rng(seed=43)
+        dim = 256
+
+        c_alice = rng.standard_normal(dim)
+        c_alice /= np.linalg.norm(c_alice)
+        alice_vecs = _make_speaker_vecs(c_alice, n=6, noise_scale=0.05, rng=rng)
+
+        labeled = _labeled_from_groups({"Alice": alice_vecs})
+
+        # Every "Bob" embedding is poisoned -- the Bob group must end up
+        # empty after the finiteness skip, leaving zero diff-speaker pairs.
+        for i in range(6):
+            bad = np.full(dim, np.nan, dtype=np.float64)
+            labeled.append((f"session_bob_{i}", "sys", 1, "Bob", bad))
+
+        report = compute_calibration(labeled, rng_seed=43)
+
+        assert report.n_labeled_clusters == 6  # only Alice's finite vectors counted
+        assert report.diff_speaker_pairs == 0
+        assert report.used_defaults is True
+        assert math.isfinite(report.t_high)
+        assert math.isfinite(report.t_low)
+        assert report.t_high == pytest.approx(0.70)
+        assert report.t_low == pytest.approx(0.55)
 
 
 # ---------------------------------------------------------------------------

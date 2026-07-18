@@ -51,3 +51,9 @@ area: ["scarecrow/speaker_review.py", "scarecrow/speaker_bootstrap.py", "scarecr
 gate_test: tests/test_speaker_review.py::test_live_multi_segment_review_no_name_swap
 threshold: 3
 rationale: pyannote renumbers SPEAKER_xx independently per clustering unit (segment, and any pre-chunk), so treating a bare label as a stable identity conflates unrelated speakers — producing wrong names in summaries and, worse, admitting a wrong-person embedding into the voice-fingerprint library (F9/F9b; Tasks 12 + 10b). Prevents the biometric-provenance corruption class. Added 2026-07-17 (Tier B plan, warp review CR-7).
+
+### INV-8 — The speaker library never persists non-finite numeric values (NaN/Infinity); `save()` validates and raises on any non-finite threshold or embedding component, and the mutators (`set_thresholds`, `admit`) reject non-finite input.
+area: ["scarecrow/speaker_library.py", "scarecrow/speaker_bootstrap.py"]
+gate_test: tests/test_speaker_library.py::test_save_rejects_non_finite
+threshold: 3
+rationale: A NaN/Inf threshold silently disables all speaker auto-suggest — `score >= NaN` is always False, so every match tiers to "none" — and the poison persists across loads because `json.dump` emits non-standard `NaN` and the loader re-reads it faithfully. Read-side guards alone are scattered defenses around an unvalidated store; the class is eliminated only by failing loudly at the write boundary. Calibration (`compute_calibration`) must also never return a non-finite threshold. Added 2026-07-18 (integrity consolidation, contrarian CR-5/CR-9).

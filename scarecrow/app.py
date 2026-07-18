@@ -1147,12 +1147,13 @@ class ScarecrowApp(App[None]):
             return
 
         try:
-            self._session.rename(name)
+            # In-memory only — never move the live session directory while
+            # a writer may still be appending to it (INV-5). The actual
+            # move is deferred to finalize_rename(), called once recording
+            # has durably stopped (see ScarecrowApp.post_exit_cleanup).
+            self._session.set_pending_name(name)
             self._session_name = name
             self._set_status(f"Session: {name}")
-            # Update the audio recorder's output path so stop() returns correct path
-            if self._audio_recorder is not None:
-                self._audio_recorder._output_path = self._session.audio_path
         except Exception as exc:
             log.exception("Failed to rename session")
             self._show_error(f"Could not rename session: {exc}")
@@ -3040,11 +3041,20 @@ class ScarecrowApp(App[None]):
         in place so ``scripts/cleanup.py`` / ``scripts/report.py`` keep
         treating the session as live for the whole duration of this method,
         success or failure.
+
+        Also applies any pending ``/mn`` rename (``session.finalize_rename()``)
+        before the pipeline runs — writers are durably closed by now (phase-1
+        ``_cleanup_stop_recorder`` already ran), so the directory move is
+        safe, and it happens before ``release_active_marker()`` so external
+        tools still see a live ``.active`` marker for the whole move (INV-5).
+        Doing this first means compress/diarize/summarize/Obsidian all see
+        the final, renamed directory.
         """
         session = self._completed_session
         if session is None:
             return
         try:
+            session.finalize_rename()
             self._run_post_exit_pipeline(session)
         finally:
             session.release_active_marker()
@@ -3067,10 +3077,21 @@ class ScarecrowApp(App[None]):
                 try:
                     mic_wav = session.audio_path_for_segment(seg)
                     result = session.compress_audio_segment(seg)
-                    if result is None and mic_wav.exists():
+                    if result is None:
+                        # compress_audio_segment() renames an incomplete WAV
+                        # to .partial before returning None, so the original
+                        # mic_wav path no longer exists in that case — check
+                        # for .partial too, or the warning silently vanishes
+                        # (the Bug 1 failure mode: a cleanly-renamed session
+                        # loses its raw-audio warning because the wav named
+                        # here got moved out from under the .exists() check).
+                        mic_partial = mic_wav.with_name(mic_wav.name + ".partial")
+                        raw_name = (
+                            mic_partial.name if mic_partial.exists() else mic_wav.name
+                        )
                         print(
                             f"  ⚠ Audio compression failed{label} — raw recording "
-                            f"preserved as {mic_wav.name}",
+                            f"preserved as {raw_name}",
                             flush=True,
                         )
                 except Exception:
@@ -3081,10 +3102,16 @@ class ScarecrowApp(App[None]):
                     try:
                         sys_wav = session.audio_sys_path_for_segment(seg)
                         sys_result = session.compress_sys_audio_segment(seg)
-                        if sys_result is None and sys_wav.exists():
+                        if sys_result is None:
+                            sys_partial = sys_wav.with_name(sys_wav.name + ".partial")
+                            raw_name = (
+                                sys_partial.name
+                                if sys_partial.exists()
+                                else sys_wav.name
+                            )
                             print(
                                 f"  ⚠ System-audio compression failed{label} — raw "
-                                f"recording preserved as {sys_wav.name}",
+                                f"recording preserved as {raw_name}",
                                 flush=True,
                             )
                     except Exception:

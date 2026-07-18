@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
 import os
 import re
 import select
@@ -1510,7 +1511,11 @@ def compute_calibration(
     groups: dict[str, list[np.ndarray]] = {}
     for _, _channel, _seg, name, emb in labeled:
         norm = float(np.linalg.norm(emb))
-        if norm <= 0.0:
+        # A non-finite norm (NaN/Infinity) must be skipped explicitly --
+        # `NaN <= 0.0` is False, so a bare `norm <= 0.0` guard lets a
+        # poisoned embedding through, where it then poisons every cosine
+        # computed against it (INV-8 root cause).
+        if not np.isfinite(norm) or norm <= 0.0:
             continue
         groups.setdefault(name, []).append(emb / norm)
 
@@ -1591,15 +1596,27 @@ def compute_calibration(
         raw_t_low = max(diff_mean + 2.0 * diff_std, 0.45)
         t_low = float(np.clip(raw_t_low, 0.40, t_high - 0.05))
 
-        if t_high <= t_low:
+        # INV-8: never return a non-finite threshold. A NaN embedding that
+        # slipped past the norm guard above would poison same/diff cosines,
+        # then their mean/std, then this clip -- and `NaN <= t_low` is False,
+        # so a bare `t_high <= t_low` check alone would not catch it.
+        finite = math.isfinite(t_high) and math.isfinite(t_low)
+        if not finite or t_high <= t_low:
             use_defaults = True
             bad_t_high, bad_t_low = t_high, t_low
             t_high = _DEFAULT_T_HIGH
             t_low = _DEFAULT_T_LOW
-            warnings_list.append(
-                f"Computed t_high ({bad_t_high:.3f}) <= t_low ({bad_t_low:.3f}) after"
-                " clamping; retaining default thresholds."
-            )
+            if not finite:
+                warnings_list.append(
+                    f"Computed threshold(s) non-finite (t_high={bad_t_high!r},"
+                    f" t_low={bad_t_low!r}); retaining default thresholds."
+                )
+            else:
+                warnings_list.append(
+                    f"Computed t_high ({bad_t_high:.3f}) <= t_low"
+                    f" ({bad_t_low:.3f}) after clamping; retaining default"
+                    " thresholds."
+                )
 
     if use_defaults and not warnings_list:
         warnings_list.append("Retaining default thresholds (0.70, 0.55).")

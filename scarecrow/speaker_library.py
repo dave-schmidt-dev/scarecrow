@@ -23,6 +23,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
@@ -109,7 +110,8 @@ class AdmitResult:
     Args:
         ok: ``True`` if the sample was accepted.
         reason: Machine-readable reason string.  One of:
-            ``"ok"``, ``"ok_evicted:<sample_id>"``,
+            ``"ok"``, ``"ok_evicted:<sample_id>"``, ``"non_finite"``
+            (embedding contained NaN/Infinity -- INV-8),
             ``"duration_below_5s"``, ``"zero_norm"``, ``"wrong_dim"``,
             ``"model_mismatch"``, ``"duplicate"`` (same ``sample_id`` --
             i.e. same name/session/embedding -- already present; a no-op,
@@ -144,16 +146,18 @@ def _cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def _normalize(v: np.ndarray) -> np.ndarray | None:
-    """L2-normalize *v*.  Returns ``None`` if the norm is zero.
+    """L2-normalize *v*.  Returns ``None`` if the norm is zero or non-finite.
 
     Args:
         v: 1-D float array.
 
     Returns:
-        Unit-norm array, or ``None`` for a zero vector.
+        Unit-norm array, or ``None`` for a zero-norm or non-finite (NaN/Infinity)
+        vector -- treated the same as a zero-norm sample so a poisoned
+        embedding is skipped rather than propagated into every cosine (INV-8).
     """
     norm = float(np.linalg.norm(v))
-    if norm <= 0.0:
+    if not np.isfinite(norm) or norm <= 0.0:
         return None
     return v / norm
 
@@ -315,6 +319,22 @@ class SpeakerLibrary:
         thresholds = data.get("thresholds", {})
         t_high = float(thresholds.get("T_high", DEFAULT_T_HIGH))
         t_low = float(thresholds.get("T_low", DEFAULT_T_LOW))
+        if not (math.isfinite(t_high) and math.isfinite(t_low)):
+            # INV-6/INV-8: a prior write somehow persisted a non-finite
+            # threshold (e.g. NaN from a poisoned calibration run) -- heal to
+            # defaults rather than silently disabling auto-suggest forever
+            # (score >= NaN is always False).
+            log.warning(
+                "SpeakerLibrary: non-finite threshold(s) T_high=%r T_low=%r in"
+                " %s -- healing to defaults (T_high=%.2f, T_low=%.2f)",
+                t_high,
+                t_low,
+                path,
+                DEFAULT_T_HIGH,
+                DEFAULT_T_LOW,
+            )
+            t_high = DEFAULT_T_HIGH
+            t_low = DEFAULT_T_LOW
         speakers = data.get("speakers", {})
 
         return cls(
@@ -353,6 +373,11 @@ class SpeakerLibrary:
 
         Raises:
             OSError: If the parent directory is not writable.
+            ValueError: If any numeric value in the library (thresholds or
+                embedding components) is NaN/Infinity -- INV-8: the library
+                never persists non-finite numeric values. This is a
+                last-resort guard; ``set_thresholds``/``admit`` should have
+                already rejected such input before it reached here.
         """
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = self._path.with_suffix(".tmp")
@@ -363,7 +388,7 @@ class SpeakerLibrary:
             "speakers": self._speakers,
         }
         with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2)
+            json.dump(data, fh, indent=2, allow_nan=False)
             fh.flush()
             os.fsync(fh.fileno())
         # Restrict before the rename lands — voice-fingerprint data should
@@ -458,7 +483,16 @@ class SpeakerLibrary:
         Args:
             t_high: New high-confidence threshold (0-1).
             t_low: New low-confidence threshold (0-1).
+
+        Raises:
+            ValueError: If either threshold is not finite (NaN/Infinity) --
+                INV-8: the library never persists non-finite numeric values.
         """
+        if not (math.isfinite(t_high) and math.isfinite(t_low)):
+            raise ValueError(
+                "SpeakerLibrary.set_thresholds: non-finite threshold(s) "
+                f"T_high={t_high!r} T_low={t_low!r} rejected (INV-8)"
+            )
         self._t_high = t_high
         self._t_low = t_low
         log.debug(
@@ -572,8 +606,35 @@ class SpeakerLibrary:
             meta: Admission metadata.
 
         Returns:
-            :class:`AdmitResult` with outcome details.
+            :class:`AdmitResult` with outcome details.  A non-finite
+            (NaN/Infinity) embedding is rejected with ``reason="non_finite"``
+            and a logged warning (INV-8) -- like the other gates it does not
+            raise, so a poisoned sidecar cannot abort a batch admission run.
+            The store's never-persist-non-finite guarantee is enforced
+            separately at the write boundary by ``save(allow_nan=False)``.
         """
+        # -- Gate: finiteness (INV-8) -- must run before the zero-norm check,
+        # since a NaN embedding's norm is itself NaN and `NaN <= 0.0` is
+        # False, so it would otherwise slip past that gate undetected.
+        # Rejected gracefully (like the sibling gates below) rather than
+        # raised: a poisoned per-session sidecar must not abort a whole batch
+        # calibration/rebuild. The store's persist-guarantee is still held by
+        # save(allow_nan=False); this gate + a warning surface the corruption
+        # (INV-6) without crashing the caller.
+        if not np.isfinite(embedding).all():
+            log.warning(
+                "SpeakerLibrary.admit: embedding for %r (session=%r) contains"
+                " non-finite values (NaN/Infinity) -- rejected (INV-8)",
+                name,
+                meta.session,
+            )
+            return AdmitResult(
+                ok=False,
+                reason="non_finite",
+                sample_id=None,
+                evicted_sample_id=None,
+            )
+
         # -- Gate: duration
         if meta.duration_s < MIN_DURATION_S:
             return AdmitResult(
