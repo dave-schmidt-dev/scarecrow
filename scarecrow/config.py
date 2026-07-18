@@ -1,5 +1,6 @@
 """Constants and default configuration."""
 
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -81,6 +82,21 @@ def _parse_segment_duration_seconds(value: str) -> int:
         raise ValueError(
             "SCARECROW_SEGMENT_DURATION_SECONDS must be a positive integer, got "
             f"{value!r}"
+        )
+    return seconds
+
+
+def _parse_pdf_render_timeout_seconds(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError as exc:
+        raise ValueError(
+            f"SCARECROW_PDF_RENDER_TIMEOUT_SECONDS must be a number, got {value!r}"
+        ) from exc
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(
+            "SCARECROW_PDF_RENDER_TIMEOUT_SECONDS must be a positive, finite "
+            f"number, got {value!r}"
         )
     return seconds
 
@@ -203,6 +219,18 @@ class Config:
             "SCARECROW_SUMMARIZER_GGUF_FILENAME", "gemma-4-26B_q4_0-it.gguf"
         )
     )
+    # Standard local-models filename: the repaired GGUF now lives on-disk at
+    # ~/models/gemma-4-repaired/<this> (root overridable via LOCAL_MODELS_DIR;
+    # see summarizer._resolve_standard_gguf). Resolved BEFORE the HF-cache
+    # glob fallback but AFTER the explicit SCARECROW_SUMMARIZER_GGUF_* config
+    # above. Distinct from SUMMARIZER_GGUF_FILENAME (the HF-artifact name used
+    # by the legacy HF-cache fallback) — do not collapse the two.
+    SUMMARIZER_GGUF_STD_FILENAME: str = field(
+        default_factory=lambda: os.environ.get(
+            "SCARECROW_SUMMARIZER_GGUF_STD_FILENAME",
+            "gemma-4-26B_q4_0-it-2026-07-15-repaired.gguf",
+        )
+    )
     # Fallback glob over the HF hub cache when the repo+file above is absent
     # (e.g. benchmark builds). Matched case-INSENSITIVELY, so this uppercase
     # "-GGUF" still finds Google's lowercase "-gguf" repo directory.
@@ -239,6 +267,14 @@ class Config:
     PDF_REPORT_ENABLED: bool = field(
         default_factory=lambda: _parse_pdf_report_enabled(
             os.environ.get("SCARECROW_PDF_REPORT_ENABLED", "true")
+        )
+    )
+
+    # Subprocess-isolated PDF render (Task 18) — hard kill timeout so a
+    # pathological/slow WeasyPrint render can't block process exit.
+    PDF_RENDER_TIMEOUT_SECONDS: float = field(
+        default_factory=lambda: _parse_pdf_render_timeout_seconds(
+            os.environ.get("SCARECROW_PDF_RENDER_TIMEOUT_SECONDS", "60.0")
         )
     )
 

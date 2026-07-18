@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import sys
+import types
 from pathlib import Path
 from typing import ClassVar
 
@@ -19,6 +20,7 @@ from scarecrow.diarizer import (
     _embeddings_path,
     _extract_segment_offsets,
     _find_speaker_at,
+    _load_segment_overrides,
     _map_speaker_label,
     _run_diarization,
     extract_speaker_samples,
@@ -27,6 +29,7 @@ from scarecrow.diarizer import (
     label_events,
     load_speaker_overrides,
     parse_speakers_note,
+    save_segment_overrides,
     save_speaker_overrides,
 )
 
@@ -843,6 +846,80 @@ class TestLabelEventsPerSegmentProvenance:
 
         assert labeled[0]["speaker"] == "Alice"
         assert labeled[1]["speaker"] == "Bob"
+
+    def test_label_events_no_flat_fallback_when_segments_file_present(
+        self, tmp_path: Path
+    ) -> None:
+        """PM-4 regression: segments_file present but missing THIS segment's
+        entry must degrade to generic labels, never borrow the flat map.
+
+        speakers_segments.json has an entry for segment 2 but not segment 1.
+        A flat speakers.json also exists and maps SPEAKER_00 to a name. Once
+        the per-segment file exists, segment 1 (which lacks its own entry)
+        must NOT fall through to the flat map — that would be a confident
+        wrong name (INV-7).
+        """
+        _write_sys_sidecar(
+            tmp_path,
+            segment=1,
+            segments=[
+                {"start": 0.0, "end": 5.0, "speaker": "SPEAKER_00"},
+                {"start": 5.0, "end": 10.0, "speaker": "SPEAKER_01"},
+            ],
+            offset=0,
+        )
+        # speakers_segments.json exists, but has no entry for segment 1.
+        (tmp_path / "speakers_segments.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "segments": {"2": {"SPEAKER_00": "Bob", "SPEAKER_01": "Alice"}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Flat speakers.json: would (wrongly) name segment 1's speakers too.
+        save_speaker_overrides(tmp_path, {"SPEAKER_00": "Alice", "SPEAKER_01": "Bob"})
+
+        events = [
+            {"type": "transcript", "elapsed": 2, "text": "hi", "source": "sys"},
+            {"type": "transcript", "elapsed": 7, "text": "hello", "source": "sys"},
+        ]
+        labeled = label_events(events, tmp_path, segment=1, segment_elapsed_offset=0)
+
+        # Must NOT be the flat-map names.
+        assert labeled[0]["speaker"] != "Alice"
+        assert labeled[1]["speaker"] != "Bob"
+        # Must degrade to generic labels instead.
+        assert labeled[0]["speaker"].startswith("Speaker ")
+        assert labeled[1]["speaker"].startswith("Speaker ")
+
+
+class TestSaveSegmentOverrides:
+    """Round-trip coverage for the shared writer/reader pair."""
+
+    def test_save_and_load_round_trip(self, tmp_path: Path) -> None:
+        save_segment_overrides(
+            tmp_path,
+            {
+                "1": {"SPEAKER_00": "Alice", "SPEAKER_01": "Bob"},
+                "2": {"SPEAKER_00": "Bob", "SPEAKER_01": "Alice"},
+            },
+        )
+        assert _load_segment_overrides(tmp_path, 1) == {
+            "SPEAKER_00": "Alice",
+            "SPEAKER_01": "Bob",
+        }
+        assert _load_segment_overrides(tmp_path, 2) == {
+            "SPEAKER_00": "Bob",
+            "SPEAKER_01": "Alice",
+        }
+
+    def test_save_writes_schema_version(self, tmp_path: Path) -> None:
+        save_segment_overrides(tmp_path, {"1": {"SPEAKER_00": "Alice"}})
+        data = json.loads((tmp_path / "speakers_segments.json").read_text())
+        assert data["version"] == 1
+        assert data["segments"] == {"1": {"SPEAKER_00": "Alice"}}
 
 
 # ---------------------------------------------------------------------------
@@ -1695,4 +1772,137 @@ class TestDiarizeSessionStaleChannelCleanup:
         assert loaded["channel"] == "mic", (
             "_load_diarization must return the fresh mic result, "
             "not the stale sys sidecar"
+        )
+
+
+# ---------------------------------------------------------------------------
+# _load_pipeline — MPS->CPU fallback and the guarded embedder device probe
+# ---------------------------------------------------------------------------
+
+
+class _FakePipelineForLoad:
+    """Stand-in for a pyannote Pipeline instance, as seen by _load_pipeline."""
+
+    def __init__(self, *, fail_mps: bool = False, embedding: object = None) -> None:
+        self._fail_mps = fail_mps
+        self.to_calls: list[str] = []
+        if embedding is not None:
+            self._embedding = embedding
+
+    def to(self, device) -> None:
+        self.to_calls.append(device.type)
+        if self._fail_mps and device.type == "mps":
+            raise RuntimeError(
+                "Placeholder storage has not been allocated on MPS device!"
+            )
+
+
+class _EmbeddingUnknownCheckpointShape:
+    """An embedder wrapper matching neither the torch (``model_``) nor the
+    ONNX (``session_``) checkpoint shape, and whose attribute access raises
+    something other than AttributeError — exercising the probe's broad
+    exception guard rather than getattr()'s built-in default handling."""
+
+    device = "unrecognized-device-repr"
+
+    def __getattr__(self, name: str):
+        if name in ("model_", "session_"):
+            raise RuntimeError(f"no attribute path for {name!r} on this checkpoint")
+        raise AttributeError(name)
+
+
+def _patch_pyannote_pipeline_cls(
+    monkeypatch: pytest.MonkeyPatch, fake_pipeline: _FakePipelineForLoad
+) -> None:
+    """Stub out ``pyannote.audio.Pipeline.from_pretrained`` at import time.
+
+    ``_load_pipeline`` does ``from pyannote.audio import Pipeline`` inside
+    the function body, so a module-level fake in ``sys.modules`` is what
+    that import statement picks up — same pattern as the ``torch`` fakes
+    above. This avoids any real model download / HF network access.
+    """
+    fake_module = types.SimpleNamespace(
+        Pipeline=types.SimpleNamespace(
+            from_pretrained=lambda model_id, token=None: fake_pipeline
+        )
+    )
+    monkeypatch.setitem(sys.modules, "pyannote.audio", fake_module)
+
+
+class TestLoadPipeline:
+    """_load_pipeline: untested MPS->CPU fallback branch + device probe."""
+
+    def test_load_pipeline_mps_to_cpu_fallback(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """.to('mps') raising RuntimeError falls back to CPU without crashing.
+
+        Covers the currently-untested except-RuntimeError branch.
+        """
+        fake_pipeline = _FakePipelineForLoad(fail_mps=True)
+        _patch_pyannote_pipeline_cls(monkeypatch, fake_pipeline)
+
+        pipeline, device_used = scarecrow.diarizer._load_pipeline("model-id", "mps")
+
+        assert device_used == "cpu"
+        assert pipeline is fake_pipeline
+        assert fake_pipeline.to_calls == ["mps", "cpu"]
+
+    def test_mps_success_stays_on_mps(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Sanity check: a successful .to('mps') is not redirected to CPU."""
+        fake_pipeline = _FakePipelineForLoad(fail_mps=False)
+        _patch_pyannote_pipeline_cls(monkeypatch, fake_pipeline)
+
+        pipeline, device_used = scarecrow.diarizer._load_pipeline("model-id", "mps")
+
+        assert device_used == "mps"
+        assert pipeline is fake_pipeline
+        assert fake_pipeline.to_calls == ["mps"]
+
+    def test_device_probe_never_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Device probe tolerates a missing/unexpected attribute path.
+
+        A checkpoint shape lacking both ``_embedding.model_`` and
+        ``_embedding.session_`` (and whose attribute access itself raises)
+        must not prevent a successful pipeline load.
+        """
+        fake_pipeline = _FakePipelineForLoad(
+            embedding=_EmbeddingUnknownCheckpointShape()
+        )
+        _patch_pyannote_pipeline_cls(monkeypatch, fake_pipeline)
+
+        pipeline, device_used = scarecrow.diarizer._load_pipeline("model-id", "mps")
+
+        assert device_used == "mps"
+        assert pipeline is fake_pipeline
+
+    def test_device_probe_missing_embedding_attribute(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A pipeline with no ``_embedding`` attribute at all still loads."""
+        fake_pipeline = _FakePipelineForLoad()
+        _patch_pyannote_pipeline_cls(monkeypatch, fake_pipeline)
+
+        pipeline, device_used = scarecrow.diarizer._load_pipeline("model-id", "mps")
+
+        assert device_used == "mps"
+        assert pipeline is fake_pipeline
+
+    def test_device_probe_logs_at_debug(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The probe logs its findings at debug level (not warning/error)."""
+        fake_pipeline = _FakePipelineForLoad(
+            embedding=_EmbeddingUnknownCheckpointShape()
+        )
+        _patch_pyannote_pipeline_cls(monkeypatch, fake_pipeline)
+
+        with caplog.at_level(logging.DEBUG, logger="scarecrow.diarizer"):
+            scarecrow.diarizer._load_pipeline("model-id", "mps")
+
+        assert any("device probe" in r.message.lower() for r in caplog.records), (
+            "Expected a debug-level device probe log record"
+        )
+        assert not any(r.levelno > logging.DEBUG for r in caplog.records), (
+            "Device probe must never log above debug"
         )

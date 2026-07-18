@@ -13,9 +13,9 @@ import numpy as np
 import pytest
 
 import scarecrow.diarizer
+from scarecrow.diarizer import _SEG_OVERRIDES_FILENAME
 from scarecrow.speaker_bootstrap import (
     _CURRENT_MODEL,
-    _SEG_PROVENANCE_FILENAME,
     CalibrationReport,
     PrecomputeOutcome,
     _audio_path_for_channel,
@@ -1243,7 +1243,7 @@ def _write_label_fixture(
 
 def _provenance(session_dir: Path) -> dict:
     """Load and return the speakers_segments.json content."""
-    p = session_dir / _SEG_PROVENANCE_FILENAME
+    p = session_dir / _SEG_OVERRIDES_FILENAME
     return json.loads(p.read_text(encoding="utf-8"))
 
 
@@ -1443,7 +1443,7 @@ class TestLabelLoop:
         assert result.segments_provenance.get("1", {}).get("SPEAKER_00") == "Mike"
         assert "SPEAKER_01" not in result.segments_provenance.get("1", {})
         # Provenance sidecar was written despite incomplete labeling
-        assert (session_dir / _SEG_PROVENANCE_FILENAME).exists()
+        assert (session_dir / _SEG_OVERRIDES_FILENAME).exists()
         # library.save() must be called even on partial/EOF exit
         assert save_called, "library.save() was not called on EOF exit"
 
@@ -1484,7 +1484,7 @@ class TestLabelLoop:
         # The second cluster was never reached — not silently added to skipped
         assert (1, "SPEAKER_01") not in result.skipped_clusters
         # Provenance sidecar written despite quit
-        assert (session_dir / _SEG_PROVENANCE_FILENAME).exists()
+        assert (session_dir / _SEG_OVERRIDES_FILENAME).exists()
         # library.save() must be called even on quit
         assert save_called, "library.save() was not called on quit"
         # quit_requested must propagate so --all-pending breaks the outer loop
@@ -1545,7 +1545,7 @@ class TestLabelLoop:
             "Ctrl-C cluster not recorded in skipped_clusters"
         )
         # Provenance sidecar written, library saved
-        assert (session_dir / _SEG_PROVENANCE_FILENAME).exists()
+        assert (session_dir / _SEG_OVERRIDES_FILENAME).exists()
         assert save_called, "library.save() was not called on KeyboardInterrupt"
         # quit_requested propagates so --all-pending breaks the outer loop
         assert result.quit_requested, (
@@ -1959,7 +1959,7 @@ class TestCalibration:
             "version": 1,
             "segments": {"1": {"SPEAKER_00": "Alice"}},
         }
-        (session_dir / _SEG_PROVENANCE_FILENAME).write_text(
+        (session_dir / _SEG_OVERRIDES_FILENAME).write_text(
             json.dumps(prov), encoding="utf-8"
         )
 
@@ -2000,7 +2000,7 @@ class TestCalibration:
             "version": 1,
             "segments": {"1": {"SPEAKER_00": "Alice", "SPEAKER_01": "Bob"}},
         }
-        (session_dir / _SEG_PROVENANCE_FILENAME).write_text(
+        (session_dir / _SEG_OVERRIDES_FILENAME).write_text(
             json.dumps(prov), encoding="utf-8"
         )
 
@@ -2065,7 +2065,7 @@ class TestCalibration:
             "version": 1,
             "segments": {"1": {"SPEAKER_00": "Alice", "SPEAKER_01": "Bob"}},
         }
-        (session_dir / _SEG_PROVENANCE_FILENAME).write_text(
+        (session_dir / _SEG_OVERRIDES_FILENAME).write_text(
             json.dumps(prov), encoding="utf-8"
         )
 
@@ -2133,7 +2133,7 @@ class TestCalibration:
             "version": 1,
             "segments": {"1": {"SPEAKER_00": "Alice", "SPEAKER_01": "Bob"}},
         }
-        (session_dir / _SEG_PROVENANCE_FILENAME).write_text(
+        (session_dir / _SEG_OVERRIDES_FILENAME).write_text(
             json.dumps(prov), encoding="utf-8"
         )
 
@@ -2334,7 +2334,7 @@ def _write_rebuild_fixture(
     # Provenance sidecar
     seg_decisions = {lbl: speaker_name for lbl in labels}
     prov = {"version": 1, "segments": {"1": seg_decisions}}
-    (session_dir / _SEG_PROVENANCE_FILENAME).write_text(
+    (session_dir / _SEG_OVERRIDES_FILENAME).write_text(
         json.dumps(prov), encoding="utf-8"
     )
 

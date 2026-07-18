@@ -1125,6 +1125,180 @@ async def test_refresh_repins_mic_by_name_after_renumber(
             assert app._mic_device_id == 1
 
 
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_refresh_rebuilds_sys_capture_with_reresolved_tap_index(
+    mock_session, mock_rec, mock_sac
+) -> None:
+    """The sys-capture rebuild after a PortAudio cycle must use the freshly
+    re-resolved tap index, not the stale pre-cycle ``tap_handle.device_index``.
+
+    Regression: ``_blocking()`` re-resolved the tap's new index via
+    ``_find_tap_index()`` but still passed the (unmodified) ``tap_handle``
+    into ``_build_recorders_for_segment()``, which read
+    ``tap_handle.device_index`` — the stale value, since that attribute is
+    only overwritten later in ``_done()``, after the rebuild already ran.
+    That mismatch is exactly what produced ``PortAudioError: Error querying
+    device 8`` in the field: the old index no longer existed post-cycle.
+    """
+    mock_sys = _mock_sys_capture()
+    mock_sac.return_value = mock_sys
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+
+    mock_sd = MagicMock()
+    mock_sd.query_devices.return_value = []  # _find_tap_index is mocked directly below
+
+    # Tap starts pinned at the stale index (8) — mirrors the real crash log.
+    stale_tap_handle = MagicMock(device_index=8, tap_id=1, aggregate_id=2)
+
+    with (
+        patch.dict("sys.modules", {"sounddevice": mock_sd}),
+        patch("scarecrow._coreaudio.list_device_ids") as mock_ids,
+        patch.object(ScarecrowApp, "_find_tap_index", return_value=5),
+    ):
+        mock_ids.return_value = [1, 2, 3, 4]  # baseline: 4 devices at record start
+        async with _sys_app(tap_handle=stale_tap_handle).run_test() as pilot:
+            await pilot.press("enter")
+            await pilot.pause(delay=0.3)
+            app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+            assert app.state is AppState.RECORDING
+            assert app._tap_handle.device_index == 8
+
+            # Ignore the SystemAudioCapture() call made by the initial
+            # start_recording() build — only the refresh rebuild matters here.
+            mock_sac.reset_mock()
+            mock_sac.return_value = mock_sys
+
+            mock_ids.return_value = [1, 2, 3]  # topology changed (BT unplug)
+            refreshed = app._sync_audio_devices_if_stale()
+            assert refreshed is True
+            await pilot.app.workers.wait_for_complete()
+
+            # The rebuild must have used the RE-RESOLVED index (5), not the
+            # stale tap_handle.device_index (8) that was still in place when
+            # _build_recorders_for_segment() ran.
+            mock_sac.assert_called_once()
+            _, kwargs = mock_sac.call_args
+            assert kwargs["device"] == 5, (
+                f"Expected re-resolved device=5, got: {mock_sac.call_args}"
+            )
+            assert app._sys_capture is not None
+
+
+# ---------------------------------------------------------------------------
+# Watchdog auto-refresh: unattended BT unplug recovers without opening the
+# Ctrl+V menu (Task 11 Edge 1)
+# ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_watchdog_triggers_full_refresh_after_unplug(
+    mock_session, mock_rec
+) -> None:
+    """_check_device_loss() drives the full refresh cycle on its own — no
+    Ctrl+V menu open required.
+
+    Regression: previously only opening the device menu called
+    ``_sync_audio_devices_if_stale()``, so an unattended session recording
+    through a Bluetooth unplug never recovered until a human intervened.
+    """
+    recorder = _mock_recorder()
+    mock_rec.return_value = recorder
+    mock_session.return_value = MagicMock()
+
+    mock_sd = MagicMock()
+    mock_sd.query_devices.return_value = []  # nothing to re-resolve
+
+    with (
+        patch.dict("sys.modules", {"sounddevice": mock_sd}),
+        patch("scarecrow._coreaudio.list_device_ids") as mock_ids,
+    ):
+        mock_ids.return_value = [1, 2, 3, 4]  # baseline: 4 devices at record start
+        app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+        app._preflight_check = lambda: True  # type: ignore[method-assign]
+        async with app.run_test() as pilot:
+            await pilot.press("enter")
+            await pilot.pause(delay=0.3)
+            assert app.state is AppState.RECORDING
+            assert app._ca_device_count == 4
+
+            seg_before = app._current_segment
+            mock_sd._terminate.reset_mock()
+            mock_sd._initialize.reset_mock()
+
+            # Bluetooth disconnect: live device count drops 4 → 3. No menu is
+            # opened — only the periodic watchdog tick runs.
+            mock_ids.return_value = [1, 2, 3]
+            app._check_device_loss()
+            await pilot.app.workers.wait_for_complete()
+
+            mock_sd._terminate.assert_called_once()
+            mock_sd._initialize.assert_called_once()
+            assert app._ca_device_count == 3
+            assert app._current_segment == seg_before + 1
+
+            events = [
+                call.args[0]
+                for call in mock_session.return_value.append_event.call_args_list
+            ]
+            assert any(e.get("type") == "audio_devices_refreshed" for e in events)
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_failed_reinit_does_not_advance_count_and_warns(
+    mock_session, mock_rec
+) -> None:
+    """A failed PortAudio re-init must not advance the staleness baseline
+    (PM-1/CR-1) and must surface a warning instead of silently treating a
+    failed refresh as done (INV-6).
+    """
+    recorder = _mock_recorder()
+    mock_rec.return_value = recorder
+    mock_session.return_value = MagicMock()
+
+    mock_sd = MagicMock()
+    mock_sd.query_devices.return_value = []
+    mock_sd._initialize.side_effect = OSError("PortAudio re-init failed")
+
+    with (
+        patch.dict("sys.modules", {"sounddevice": mock_sd}),
+        patch("scarecrow._coreaudio.list_device_ids") as mock_ids,
+    ):
+        mock_ids.return_value = [1, 2, 3, 4]
+        app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+        app._preflight_check = lambda: True  # type: ignore[method-assign]
+        async with app.run_test() as pilot:
+            await pilot.press("enter")
+            await pilot.pause(delay=0.3)
+            assert app._ca_device_count == 4
+
+            seg_before = app._current_segment
+
+            # Bluetooth disconnect, but the PortAudio cycle itself fails
+            # (e.g. a busy/unstable driver).
+            mock_ids.return_value = [1, 2, 3]
+            refreshed = app._sync_audio_devices_if_stale()
+            assert refreshed is True
+            await pilot.app.workers.wait_for_complete()
+
+            # Must NOT advance the baseline — the next tick retries instead
+            # of the failure being silently treated as "refreshed".
+            assert app._ca_device_count == 4
+            assert app._current_segment == seg_before
+            assert app._rotation_pending is False
+
+            warning_texts = [
+                call.args[0]["text"]
+                for call in mock_session.return_value.append_event.call_args_list
+                if call.args[0].get("type") == "warning"
+            ]
+            assert any("device" in text.lower() for text in warning_texts)
+
+
 # ---------------------------------------------------------------------------
 # F6: Device-loss watchdog recreates a mic recorder that failed to start
 # ---------------------------------------------------------------------------

@@ -17,7 +17,7 @@ Bug entries live inline in [HISTORY.md](HISTORY.md) under their date heading. Tw
 - `### [BUG-<slug>]` — formal bug entries; the pre-commit hook enforces that any such entry marked `- Status: squashed` must include a `- Regression test:` line referencing a test path (`tests/`) or test node (`::`).
 - `### [bug] <description>` — lightweight bug entries (lowercase); not enforced by the hook but follow the same documentation conventions.
 
-The project is closed-loop: [`INVARIANTS.md`](INVARIANTS.md) holds the system contracts (INV-1…INV-6, seeded 2026-07-01) and [`ledger.yaml`](ledger.yaml) tracks their gate-test coverage. A bug entry in an invariant's `area:` should cite it as `inv: INV-<id>` alongside `| files:` so the harvest tool can map it.
+The project is closed-loop: [`INVARIANTS.md`](INVARIANTS.md) holds the system contracts (INV-1…INV-6 seeded 2026-07-01; INV-7 — per-segment speaker provenance, a pyannote `SPEAKER_xx` ordinal is never a durable cross-segment/cross-chunk identity — added 2026-07-17) and [`ledger.yaml`](ledger.yaml) tracks their gate-test coverage. A bug entry in an invariant's `area:` should cite it as `inv: INV-<id>` alongside `| files:` so the harvest tool can map it.
 
 Future fixes must follow these rules:
 
@@ -116,9 +116,12 @@ Defaults live in `scarecrow/config.py`. Each of the following can also be overri
 | `SCARECROW_OBSIDIAN_VAULT_DIR` | Obsidian vault dir to copy summaries into; empty string or `none` (case-insensitive) disables Obsidian sync | `~/Library/Mobile Documents/iCloud~md~obsidian/Documents/Transcriptions Summaries` |
 | `SCARECROW_SUMMARIZER_BACKEND` | Summarizer backend — `gguf` (supported) or `mlx` (deprecated/unsupported) | `gguf` |
 | `SCARECROW_PDF_REPORT_ENABLED` | Generate `summary.pdf` on full quit — boolean (`true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`) | `true` |
+| `SCARECROW_PDF_RENDER_TIMEOUT_SECONDS` | Hard timeout (positive float, seconds) for the isolated WeasyPrint render subprocess; on expiry the render is killed, any stale/partial `summary.pdf` removed, and the failure surfaced | `60.0` |
 | `SCARECROW_SEGMENT_DURATION_SECONDS` | Auto-segmentation rotation interval, in seconds | `3600` (60 min) |
-| `SCARECROW_SUMMARIZER_GGUF_REPO_ID` | HuggingFace repo ID for the GGUF summarizer model | `google/gemma-4-26B-A4B-it-qat-q4_0-gguf` |
-| `SCARECROW_SUMMARIZER_GGUF_FILENAME` | GGUF filename resolved from that repo | `gemma-4-26B_q4_0-it.gguf` |
+| `SCARECROW_SUMMARIZER_GGUF_REPO_ID` | HuggingFace repo ID for the GGUF summarizer model (legacy HF-cache fallback) | `google/gemma-4-26B-A4B-it-qat-q4_0-gguf` |
+| `SCARECROW_SUMMARIZER_GGUF_FILENAME` | GGUF filename resolved from that repo (legacy HF-cache fallback) | `gemma-4-26B_q4_0-it.gguf` |
+| `SCARECROW_SUMMARIZER_GGUF_STD_FILENAME` | GGUF filename in the standard local-models directory — the primary summarizer-GGUF source, resolved at `LOCAL_MODELS_DIR/gemma-4-repaired/<this>` | `gemma-4-26B_q4_0-it-2026-07-15-repaired.gguf` |
+| `LOCAL_MODELS_DIR` | Root directory for locally-stored models, used to locate the standard-dir GGUF above | `~/models` |
 | `SCARECROW_SUMMARIZER_MLX_MODEL_ID` | MLX summarizer model ID (used when `SCARECROW_SUMMARIZER_BACKEND=mlx`) | `mlx-community/gemma-4-26b-a4b-it-4bit` |
 | `SCARECROW_TWO_COLUMN_BUCKET_SECONDS` | Two-column transcript view bucket width, in seconds | `5` |
 
@@ -185,7 +188,7 @@ On quit, Scarecrow prints session metrics (duration, word count, file sizes) to 
 
 Shutdown runs in two phases for a responsive TUI:
 - **Phase 1** (in-TUI, fast): stop microphone, flush final audio batch, close session files
-- **Phase 2** (post-TUI, terminal output): compress WAV→FLAC, speaker diarization (if `/speakers` was used), generate summary, summary/task review, then render `summary.pdf` last from the final reviewed content — a digest PDF (summary, key points, tasks, outcomes, flagged moments — not the full transcript). PDF rendering uses WeasyPrint in-process; failure is logged as a warning and never fatal.
+- **Phase 2** (post-TUI, terminal output): compress WAV→FLAC, speaker diarization (if `/speakers` was used), generate summary, summary/task review, then render `summary.pdf` last from the final reviewed content — a digest PDF (summary, key points, tasks, outcomes, flagged moments — not the full transcript). PDF rendering runs WeasyPrint in an isolated subprocess with a hard timeout (`SCARECROW_PDF_RENDER_TIMEOUT_SECONDS`, default 60s) so a pathological/slow render can't block shutdown or corrupt in-process GLib state; on timeout or a non-zero exit the stale/partial PDF is removed, a warning is logged, and a user-facing line is printed — never fatal. (On Linux the worker also caps address space via `RLIMIT_AS`; on macOS that is a no-op and the timeout+kill is the guard.)
 
 Ctrl+C uses the same cleanup path as Ctrl+Q.
 
@@ -205,7 +208,7 @@ A self-contained `summary.html` is also written alongside `summary.md` (rendered
 On full quit, a 2-4 page digest `summary.pdf` is also generated in the session directory (summary, key points, tasks, outcomes, flagged moments — not the full transcript; same dark theme), rendered via WeasyPrint after task review so it reflects the final reviewed Action Items. Config: `PDF_REPORT_ENABLED` (default `True`) in `scarecrow/config.py`, overridable via `SCARECROW_PDF_REPORT_ENABLED` (see Configuration). If PDF rendering fails, Scarecrow logs a warning and continues. Reprocess also regenerates the PDF.
 
 Two summarizer backends are available:
-- **GGUF** (default): llama-cpp-python with Google's Gemma 4 26B-A4B MoE QAT build (`google/gemma-4-26B-A4B-it-qat-q4_0-gguf`, file `gemma-4-26B_q4_0-it.gguf`). The model is resolved directly from the HuggingFace cache by repo + filename (no snapshot-hash paths), falling back to a case-insensitive glob over the cache (`SUMMARIZER_MODEL_PATTERN`) for other builds. Part of the system-wide standardization on llama.cpp; same model as before, migrated MLX → GGUF.
+- **GGUF** (default): llama-cpp-python with Google's Gemma 4 26B-A4B MoE QAT build. Resolved in order: (1) an explicit `SCARECROW_SUMMARIZER_GGUF_REPO_ID`/`_FILENAME` config, resolved from the HuggingFace cache by repo + filename (no snapshot-hash paths); (2) the **standard local-models directory** — `LOCAL_MODELS_DIR/gemma-4-repaired/<SCARECROW_SUMMARIZER_GGUF_STD_FILENAME>`, default `~/models/gemma-4-repaired/gemma-4-26B_q4_0-it-2026-07-15-repaired.gguf` — the primary on-disk source for the repaired build; (3) a case-insensitive glob over the HF cache (`SUMMARIZER_MODEL_PATTERN`), a legacy fallback for other builds. When that legacy fallback glob matches more than one candidate, selection is deterministic: full-precision weights (`bf16`/`f16`/`f32`) are deprioritized so a multi-GB file never wins over a quant, a filename containing `SUMMARIZER_GGUF_FILENAME` is preferred, then ties break alphabetically — and the ambiguity is surfaced to the user on stderr, not just logged. Part of the system-wide standardization on llama.cpp; same model as before, migrated MLX → GGUF.
 - **MLX** *(deprecated, unsupported)*: mlx-vlm with Gemma 4 26B MoE (4-bit). Superseded by the llama.cpp standardization above; under the pinned mlx-vlm 0.6.4 this path does not load the Gemma family (audio-tower weight-shape mismatch / gemma3n loader bug, verified 2026-07-16), and it is not covered by tests. Selecting it logs a warning. Use the GGUF backend.
 
 Both backends load the model in-process — no server needed. KV-cache sizing is driven by `n_ctx` (auto-computed from transcript length plus `SUMMARIZER_OUTPUT_BUDGET`); the GGUF backend uses llama.cpp's default f16 KV cache, the faithful map of the MLX default (no TurboQuant KV quantization).

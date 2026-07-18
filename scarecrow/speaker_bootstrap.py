@@ -37,8 +37,10 @@ import numpy as np
 
 from scarecrow import config as _cfg
 from scarecrow.diarizer import (
+    _SEG_OVERRIDES_FILENAME,
     _read_events,
     diarize_session,
+    save_segment_overrides,
     save_speaker_overrides,
 )
 from scarecrow.session import resolve_audio_path
@@ -555,12 +557,6 @@ def precompute_session(
 # Label session — public types
 # ---------------------------------------------------------------------------
 
-#: Filename for the per-segment provenance sidecar (CR-2).
-_SEG_PROVENANCE_FILENAME = "speakers_segments.json"
-
-#: Schema version for the per-segment provenance sidecar.
-_SEG_PROVENANCE_VERSION = 1
-
 
 @dataclass
 class LabelResult:
@@ -883,32 +879,6 @@ def _audio_path_for_channel(session_dir: Path, channel: str, seg: int) -> Path |
         Resolved :class:`~pathlib.Path` if found, otherwise ``None``.
     """
     return resolve_audio_path(session_dir, channel, seg)
-
-
-# ---------------------------------------------------------------------------
-# Label session — provenance sidecar writer (D6b / CR-2)
-# ---------------------------------------------------------------------------
-
-
-def _write_seg_provenance(
-    session_dir: Path,
-    segments_provenance: dict[str, dict[str, str]],
-) -> None:
-    """Atomically write ``speakers_segments.json`` to *session_dir*.
-
-    Args:
-        session_dir: Session directory.
-        segments_provenance: Mapping ``{seg_str: {label: name}}`` to persist.
-    """
-    payload: dict[str, Any] = {
-        "version": _SEG_PROVENANCE_VERSION,
-        "segments": segments_provenance,
-    }
-    out_path = session_dir / _SEG_PROVENANCE_FILENAME
-    tmp_path = out_path.with_suffix(".tmp")
-    tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    tmp_path.replace(out_path)
-    log.debug("Wrote per-segment provenance: %s", out_path)
 
 
 # ---------------------------------------------------------------------------
@@ -1261,7 +1231,7 @@ def label_session(
     # Write provenance sidecar (always — D6b / CR-2)
     # ------------------------------------------------------------------
 
-    _write_seg_provenance(session_dir, result.segments_provenance)
+    save_segment_overrides(session_dir, result.segments_provenance)
 
     # ------------------------------------------------------------------
     # Compute flat speakers.json (D6b)
@@ -1436,7 +1406,7 @@ def collect_labeled_embeddings(
 
         # Determine per-segment label decisions.
         # Priority: speakers_segments.json (CR-2) > flat speakers.json fallback.
-        seg_prov_path = child / _SEG_PROVENANCE_FILENAME
+        seg_prov_path = child / _SEG_OVERRIDES_FILENAME
         if seg_prov_path.exists():
             try:
                 prov = json.loads(seg_prov_path.read_text(encoding="utf-8"))
@@ -1978,7 +1948,7 @@ def _discover_pending_label_sessions(recordings_dir: Path) -> list[Path]:
     candidates = discover_sessions(recordings_dir)
     pending: list[Path] = []
     for sess in candidates:
-        if (sess / _SEG_PROVENANCE_FILENAME).exists():
+        if (sess / _SEG_OVERRIDES_FILENAME).exists():
             continue
         if has_coherent_artifacts(sess, _CURRENT_MODEL):
             pending.append(sess)

@@ -2,18 +2,26 @@
 
 After ``diarize_session()`` finishes but before summarization runs, this
 module surfaces each detected cluster with a sample utterance so the user
-can name (or rename) it. Mappings persist to ``<session>/speakers.json``
-which ``label_events()`` reads in preference to the position-order
-fallback.
+can name (or rename) it.
 
-The flow is stdin-based — same pattern as ``prompt_for_summary_review``
-in ``summary_review.py`` — and only fires when stdin is a TTY. Non-TTY
-runs (cron, headless pipelines) are a silent no-op.
+pyannote renumbers ``SPEAKER_xx`` labels independently per segment (per
+audio file) -- ``SPEAKER_00`` in segment 1 and ``SPEAKER_00`` in segment 2
+are usually different people. This module therefore reviews and admits
+**per-(segment, cluster)**, never aggregating a bare label across segments
+(INV-7). Decisions persist to ``<session>/speakers_segments.json`` (the
+authoritative, per-segment provenance that ``label_events()`` reads) and,
+only for labels named consistently in every segment they appear in, to the
+legacy flat ``<session>/speakers.json`` (backward-compat fallback).
+
+The flow is stdin-based -- same pattern as ``prompt_for_summary_review``
+in ``summary_review.py`` -- and only fires when stdin is a TTY. Non-TTY
+runs (cron, headless pipelines) are a silent no-op. Unlike the offline
+``scarecrow speakers label`` command, this live path never auto-plays audio
+snippets -- it is text/transcript only.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import sys
 from pathlib import Path
@@ -22,17 +30,19 @@ import numpy as np
 
 from scarecrow.diarizer import (
     SpeakersInfo,
-    _load_diarization,
-    extract_speaker_samples,
     find_speakers_note,
+    save_segment_overrides,
     save_speaker_overrides,
+)
+from scarecrow.speaker_bootstrap import (
+    _extract_segment_cluster_samples,
+    _get_centroid_embedding,
 )
 from scarecrow.speaker_library import SampleMeta, SpeakerLibrary
 
 log = logging.getLogger(__name__)
 
 _SAMPLE_LIMIT_CHARS = 80
-_MAX_SAMPLES = 2
 
 
 def prompt_for_speaker_review(
@@ -44,13 +54,13 @@ def prompt_for_speaker_review(
     output_fn=print,
     library: SpeakerLibrary | None = None,
 ) -> bool:
-    """Walk the user through naming each detected speaker cluster.
+    """Walk the user through naming each detected (segment, cluster) pair.
 
-    Returns True if at least one mapping was written, False if the prompt
-    was skipped (no TTY, no diarization output, user aborted, or every
-    cluster was left blank).
+    Returns True if at least one (segment, cluster) was named, False if the
+    prompt was skipped (no TTY, no diarization output, user aborted before
+    naming anything, or every cluster was left blank).
 
-    ``input_fn`` and ``output_fn`` exist for tests — production callers
+    ``input_fn`` and ``output_fn`` exist for tests -- production callers
     pass nothing and get stdin/print.
 
     ``library`` is an optional :class:`~scarecrow.speaker_library.SpeakerLibrary`
@@ -61,34 +71,34 @@ def prompt_for_speaker_review(
     if input_fn is input and not sys.stdin.isatty():
         return False
 
-    samples = extract_speaker_samples(
-        session_dir, n_segments, events, max_samples=_MAX_SAMPLES
-    )
-    if not samples:
+    seg_cluster_info = _extract_segment_cluster_samples(session_dir, n_segments, events)
+    pairs: list[tuple[int, str]] = [
+        (seg, label)
+        for seg in sorted(seg_cluster_info.keys())
+        for label in sorted(seg_cluster_info[seg].keys())
+    ]
+    if not pairs:
         return False
 
     # -- Resolve library -------------------------------------------------------
     effective_library = _resolve_library(library)
+    model_ok = effective_library is not None and effective_library.model_matches()
 
-    # -- Detect diarized channel from sidecars ---------------------------------
-    diar_channel = _detect_diar_channel(session_dir, n_segments)
+    # -- Look up each pair's OWN embedding (never a cross-segment average) ----
+    pair_embeddings: dict[tuple[int, str], np.ndarray | None] = {}
+    if model_ok:
+        for seg, label in pairs:
+            channel = seg_cluster_info[seg][label].get("channel", "sys")
+            pair_embeddings[(seg, label)] = _get_centroid_embedding(
+                session_dir, channel, seg, label
+            )
 
-    # -- Check model match before any library work -----------------------------
-    library_usable = (
-        effective_library is not None
-        and effective_library.model_matches()
-        and diar_channel is not None
+    # Only worth reloading/saving the library if at least one pair actually
+    # has an embedding to match/admit -- otherwise commit() would needlessly
+    # reload-and-overwrite the caller's in-memory library state.
+    library_usable = model_ok and any(
+        emb is not None for emb in pair_embeddings.values()
     )
-
-    # -- Pre-load embeddings sidecars if library is usable --------------------
-    emb_sidecars: dict[int, dict] | None = None
-    if library_usable:
-        emb_sidecars = _load_all_emb_sidecars(session_dir, diar_channel, n_segments)
-        if not emb_sidecars:
-            library_usable = False
-
-    sorted_labels = sorted(samples.keys())
-    prefill_position = _prefill_from_speakers_note(events, sorted_labels)
 
     output_fn("")
     output_fn("  Speaker review")
@@ -101,61 +111,78 @@ def prompt_for_speaker_review(
             "suggestions disabled (rebuild via 'scarecrow speakers rebuild')."
         )
 
+    n_segs = len({seg for seg, _ in pairs})
     output_fn(
-        f"  Diarization detected {len(sorted_labels)} speaker(s). "
+        f"  Diarization detected {len(pairs)} speaker cluster(s) across "
+        f"{n_segs} segment(s). A label like SPEAKER_00 can be a different "
+        "person in each segment, so each occurrence is reviewed on its own. "
         "Press Enter to accept a suggestion, or type a name. "
         "Empty + no suggestion = skip."
     )
 
-    # -- Build library-based suggestions for each label -----------------------
-    library_suggestions: dict[str, tuple[str, float] | None] = {}
-    if library_usable and emb_sidecars and effective_library is not None:
-        for label in sorted_labels:
-            centroid = _compute_centroid(label, emb_sidecars)
-            if centroid is None:
-                library_suggestions[label] = None
+    # -- Build library-based suggestions for each (seg, label) pair -----------
+    suggestions: dict[tuple[int, str], tuple[str, float] | None] = {}
+    if library_usable and effective_library is not None:
+        for pair in pairs:
+            emb = pair_embeddings.get(pair)
+            if emb is None:
+                suggestions[pair] = None
+                continue
+            matches = effective_library.match(emb)
+            if matches and matches[0].tier in ("high", "low"):
+                suggestions[pair] = (matches[0].name, matches[0].score)
+                log.debug(
+                    "Library suggestion for seg%d %s: %s (%.2f, %s)",
+                    pair[0],
+                    pair[1],
+                    matches[0].name,
+                    matches[0].score,
+                    matches[0].tier,
+                )
             else:
-                matches = effective_library.match(centroid)
-                if matches and matches[0].tier in ("high", "low"):
-                    library_suggestions[label] = (matches[0].name, matches[0].score)
-                    log.debug(
-                        "Library suggestion for %s: %s (%.2f, %s)",
-                        label,
-                        matches[0].name,
-                        matches[0].score,
-                        matches[0].tier,
-                    )
-                else:
-                    library_suggestions[label] = None
+                suggestions[pair] = None
 
-    mappings: dict[str, str] = {}
-    # sim_map tracks similarity-at-admission for each label accepted via library match
-    sim_map: dict[str, float | None] = {}
+    # -- Position-order prefill, computed per-segment (mirrors the per-segment
+    # fallback in diarizer._map_speaker_label -- see _prefill_from_speakers_note
+    # docstring) -------------------------------------------------------------
+    prefill: dict[tuple[int, str], str] = {}
+    for seg in sorted(seg_cluster_info.keys()):
+        seg_sorted_labels = sorted(seg_cluster_info[seg].keys())
+        for label, name in _prefill_from_speakers_note(
+            events, seg_sorted_labels
+        ).items():
+            prefill[(seg, label)] = name
 
-    for i, label in enumerate(sorted_labels):
-        data = samples[label]
+    # mappings/sim_map/segments_provenance accumulate as the loop runs so an
+    # abort mid-review still has partial data to admit/persist (minus the
+    # per-segment provenance sidecar -- PM-2, see module docstring).
+    mappings: dict[tuple[int, str], str] = {}
+    sim_map: dict[tuple[int, str], float | None] = {}
+    segments_provenance: dict[str, dict[str, str]] = {}
+
+    total = len(pairs)
+    for i, (seg, label) in enumerate(pairs):
+        data = seg_cluster_info[seg][label]
         duration = data["duration_s"]
         sample_texts = data["samples"]
 
-        # Determine suggestion: library first, then position-order
-        lib_hit = library_suggestions.get(label) if library_usable else None
+        # Determine suggestion: library first, then per-segment position-order
+        lib_hit = suggestions.get((seg, label)) if library_usable else None
         if lib_hit is not None:
             lib_name, lib_score = lib_hit
-            # Format suggestion text based on tier
             t_high = effective_library.thresholds[0]  # type: ignore[union-attr]
             if lib_score >= t_high:
                 suggestion = f"looks like {lib_name} ({lib_score:.2f})"
             else:
                 suggestion = f"possibly {lib_name} ({lib_score:.2f})"
-            # Track the raw name for actual mapping use
             suggestion_name = lib_name
         else:
-            suggestion = prefill_position.get(label, "")
+            suggestion = prefill.get((seg, label), "")
             suggestion_name = suggestion
 
         output_fn("")
         output_fn(
-            f"  [{i + 1}/{len(sorted_labels)}] {label} — "
+            f"  [seg {seg}, {i + 1}/{total}] {label} — "
             f"{_format_duration(duration)} speaking"
         )
         if sample_texts:
@@ -171,60 +198,55 @@ def prompt_for_speaker_review(
         except (EOFError, KeyboardInterrupt):
             output_fn("")
             output_fn("  Review aborted; using default cluster labels.")
-            _admit_and_save(
+            if not mappings:
+                return False
+            _admit_all(
                 session_dir,
-                n_segments,
-                diar_channel,
-                emb_sidecars,
+                seg_cluster_info,
                 mappings,
+                sim_map,
                 library_usable,
                 effective_library,
-                lib_suggestions=library_suggestions,
-                output_fn=output_fn,
+                output_fn,
             )
-            return bool(mappings) and _persist(session_dir, mappings, output_fn)
+            # PM-2: an aborted review MUST NOT write speakers_segments.json --
+            # pending-discovery (Task 2.3) relies on its absence to find this
+            # session again. The flat map may still be written for whatever
+            # was decided before the abort.
+            _persist_flat(session_dir, segments_provenance, seg_cluster_info, output_fn)
+            return True
 
         if entered:
             # User typed a name — no library-match similarity to record
             name = entered
-            sim_map[label] = None
+            sim_map[(seg, label)] = None
         elif suggestion_name:
             # User pressed Enter — accept suggestion
             name = suggestion_name
-            sim_map[label] = lib_hit[1] if lib_hit is not None else None
+            sim_map[(seg, label)] = lib_hit[1] if lib_hit is not None else None
         else:
             name = ""
 
         if name:
-            mappings[label] = name
+            mappings[(seg, label)] = name
+            segments_provenance.setdefault(str(seg), {})[label] = name
 
     if not mappings:
         return False
 
-    # Admit confirmed clusters to the library
-    if library_usable and effective_library is not None and emb_sidecars is not None:
+    _admit_all(
+        session_dir,
+        seg_cluster_info,
+        mappings,
+        sim_map,
+        library_usable,
+        effective_library,
+        output_fn,
+    )
 
-        def _do_admit(fresh: SpeakerLibrary) -> None:
-            for label, name in mappings.items():
-                _admit_cluster(
-                    session_dir=session_dir,
-                    n_segments=n_segments,
-                    diar_channel=diar_channel,  # type: ignore[arg-type]
-                    label=label,
-                    name=name,
-                    library=fresh,
-                    sim_at_admission=sim_map.get(label),
-                )
-
-        try:
-            effective_library.commit(_do_admit)
-            log.debug("Library saved after review pass for %s", session_dir.name)
-        except OSError:
-            log.warning(
-                "Failed to save speaker library after review for %s", session_dir.name
-            )
-
-    return _persist(session_dir, mappings, output_fn)
+    save_segment_overrides(session_dir, segments_provenance)
+    _persist_flat(session_dir, segments_provenance, seg_cluster_info, output_fn)
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -252,212 +274,44 @@ def _resolve_library(library: SpeakerLibrary | None) -> SpeakerLibrary | None:
 
 
 # ---------------------------------------------------------------------------
-# Channel + embeddings helpers
+# Admit-on-accept (per-(segment, cluster) — INV-7)
 # ---------------------------------------------------------------------------
 
 
-def _detect_diar_channel(session_dir: Path, n_segments: int) -> str | None:
-    """Return the diarized channel name by reading the first available sidecar."""
-    for seg in range(1, n_segments + 1):
-        diar = _load_diarization(session_dir, seg)
-        if diar is not None:
-            return diar.get("channel")
-    return None
-
-
-def _load_emb_sidecar(session_dir: Path, channel: str, seg: int) -> dict | None:
-    """Load an embeddings sidecar. Returns None if missing or malformed."""
-    if seg == 1:
-        path = session_dir / f"embeddings_{channel}.json"
-    else:
-        path = session_dir / f"embeddings_{channel}_seg{seg}.json"
-    if not path.exists():
-        return None
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        log.debug("Could not read embeddings sidecar %s: %s", path, exc)
-        return None
-
-
-def _load_all_emb_sidecars(
-    session_dir: Path, channel: str, n_segments: int
-) -> dict[int, dict]:
-    """Return {seg: sidecar} for all segments that have an embeddings sidecar."""
-    result: dict[int, dict] = {}
-    for seg in range(1, n_segments + 1):
-        sidecar = _load_emb_sidecar(session_dir, channel, seg)
-        if sidecar is not None:
-            result[seg] = sidecar
-    return result
-
-
-def _compute_centroid(label: str, emb_sidecars: dict[int, dict]) -> np.ndarray | None:
-    """Compute a mean centroid embedding for *label* across all segments.
-
-    Returns None if the label is absent in all sidecars or every row is
-    zero-norm.
-    """
-    vectors: list[np.ndarray] = []
-    for sidecar in emb_sidecars.values():
-        labels = sidecar.get("labels", [])
-        embeddings = sidecar.get("embeddings", [])
-        if label in labels:
-            idx = labels.index(label)
-            if idx < len(embeddings):
-                row = np.array(embeddings[idx], dtype=np.float64)
-                if float(np.linalg.norm(row)) > 0.0:
-                    vectors.append(row)
-
-    if not vectors:
-        return None
-    return np.mean(vectors, axis=0).astype(np.float64)
-
-
-# ---------------------------------------------------------------------------
-# Longest-occurrence helper (CR-1)
-# ---------------------------------------------------------------------------
-
-
-def _longest_occurrence_for_cluster(
+def _admit_pair(
     session_dir: Path,
-    n_segments: int,
-    cluster_label: str,
-    channel: str,
-) -> tuple[int, float, float, float] | None:
-    """Find the longest single segment occurrence of *cluster_label*.
-
-    For each segment, finds the LONGEST individual (start, end) span that
-    has this label.  Then picks the (segment, span) pair with the greatest
-    single-span duration.
-
-    Returns ``(segment, start, end, total_duration_s_in_that_segment)``
-    or ``None`` if no occurrence exists.
-
-    Args:
-        session_dir: Session directory.
-        n_segments: Number of segments.
-        cluster_label: e.g. ``"SPEAKER_00"``.
-        channel: Channel name (e.g. ``"sys"``).
-
-    Returns:
-        Tuple of ``(segment, start, end, total_duration_s)`` where
-        ``total_duration_s`` is the sum of all spans for *cluster_label*
-        in that segment (used as the admission duration).
-    """
-    best_seg: int | None = None
-    best_start: float = 0.0
-    best_end: float = 0.0
-    best_span_dur: float = 0.0
-    best_total_dur: float = 0.0
-
-    for seg in range(1, n_segments + 1):
-        from scarecrow.diarizer import _diarization_path
-
-        path = _diarization_path(session_dir, channel, seg)
-        if not path.exists():
-            continue
-        try:
-            sidecar = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-
-        spans = [
-            (float(s["start"]), float(s["end"]))
-            for s in sidecar.get("segments", [])
-            if s.get("speaker") == cluster_label
-        ]
-        if not spans:
-            continue
-
-        total = sum(end - start for start, end in spans)
-        longest_start, longest_end = max(spans, key=lambda p: p[1] - p[0])
-        span_dur = longest_end - longest_start
-
-        if span_dur > best_span_dur:
-            best_span_dur = span_dur
-            best_seg = seg
-            best_start = longest_start
-            best_end = longest_end
-            best_total_dur = total
-
-    if best_seg is None:
-        return None
-    return (best_seg, best_start, best_end, best_total_dur)
-
-
-# ---------------------------------------------------------------------------
-# Admit-on-accept
-# ---------------------------------------------------------------------------
-
-
-def _admit_cluster(
-    session_dir: Path,
-    n_segments: int,
-    diar_channel: str,
+    seg: int,
     label: str,
     name: str,
+    channel: str,
+    duration_s: float,
     library: SpeakerLibrary,
     sim_at_admission: float | None,
 ) -> None:
-    """Admit a cluster to the library using the longest-occurrence embedding.
+    """Admit ONE (segment, cluster) embedding to the library.
 
-    CR-1: one sample per accept — the embedding of the longest-duration
-    (segment, label) occurrence.
+    Mirrors ``speaker_bootstrap.label_session``'s admission step: the
+    embedding admitted is the one recorded for THIS specific (segment,
+    label) pair -- never a cross-segment centroid or "longest occurrence"
+    search across segments.
     """
-    occ = _longest_occurrence_for_cluster(session_dir, n_segments, label, diar_channel)
-    if occ is None:
+    embedding = _get_centroid_embedding(session_dir, channel, seg, label)
+    if embedding is None:
         log.warning(
-            "admit_cluster: no occurrence found for %s in %s; skipping admit",
+            "admit: no embedding for (seg %d, %s) in %s; skipping admit",
+            seg,
             label,
             session_dir.name,
         )
         return
 
-    seg, _start, _end, total_dur = occ
-
-    sidecar = _load_emb_sidecar(session_dir, diar_channel, seg)
-    if sidecar is None:
-        log.debug(
-            "admit_cluster: no embeddings sidecar for seg %d of %s; skipping admit",
-            seg,
-            session_dir.name,
-        )
-        return
-
-    labels = sidecar.get("labels", [])
-    embeddings = sidecar.get("embeddings", [])
-    if label not in labels:
-        log.debug(
-            "admit_cluster: label %s not in embeddings sidecar for seg %d of %s",
-            label,
-            seg,
-            session_dir.name,
-        )
-        return
-
-    idx = labels.index(label)
-    if idx >= len(embeddings):
-        return
-
-    embedding = np.array(embeddings[idx], dtype=np.float64)
-    if float(np.linalg.norm(embedding)) <= 0.0:
-        log.warning(
-            "admit_cluster: zero-norm embedding for %s seg %d of %s; skipping admit",
-            label,
-            seg,
-            session_dir.name,
-        )
-        return
-
-    # Build session date from directory name (YYYY-MM-DD_HH-MM-SS)
     session_name = session_dir.name
     date_str = session_name[:10] if len(session_name) >= 10 else session_name
 
     meta = SampleMeta(
         session=session_name,
         date=date_str,
-        duration_s=total_dur,
+        duration_s=duration_s,
         similarity_at_admission=sim_at_admission,
         embedding_model=library.embedding_model,
     )
@@ -465,59 +319,57 @@ def _admit_cluster(
     result = library.admit(name, embedding, meta)
     if result.ok:
         log.debug(
-            "admit_cluster: admitted sample for %r from %s seg %d (dur=%.1fs)",
+            "admit: admitted sample for %r from %s seg %d %s (dur=%.1fs)",
             name,
             session_dir.name,
             seg,
-            total_dur,
+            label,
+            duration_s,
         )
     else:
         log.info(
-            "admit_cluster: admission gated for %r from %s: %s",
+            "admit: admission gated for %r from %s seg %d %s: %s",
             name,
             session_dir.name,
+            seg,
+            label,
             result.reason,
         )
 
 
-def _admit_and_save(
+def _admit_all(
     session_dir: Path,
-    n_segments: int,
-    diar_channel: str | None,
-    emb_sidecars: dict[int, dict] | None,
-    mappings: dict[str, str],
+    seg_cluster_info: dict[int, dict[str, dict]],
+    mappings: dict[tuple[int, str], str],
+    sim_map: dict[tuple[int, str], float | None],
     library_usable: bool,
     library: SpeakerLibrary | None,
-    *,
-    lib_suggestions: dict[str, tuple[str, float] | None],
     output_fn,
 ) -> None:
-    """Admit all confirmed mappings to the library and save (used on early abort)."""
-    if not library_usable or library is None or diar_channel is None:
-        return
-    if not mappings:
+    """Admit every confirmed (segment, cluster) mapping to the library."""
+    if not library_usable or library is None or not mappings:
         return
 
     def _do_admit(fresh: SpeakerLibrary) -> None:
-        for label, name in mappings.items():
-            lib_hit = lib_suggestions.get(label)
-            sim = lib_hit[1] if (lib_hit is not None and name == lib_hit[0]) else None
-            _admit_cluster(
+        for (seg, label), name in mappings.items():
+            info = seg_cluster_info[seg][label]
+            _admit_pair(
                 session_dir=session_dir,
-                n_segments=n_segments,
-                diar_channel=diar_channel,
+                seg=seg,
                 label=label,
                 name=name,
+                channel=info.get("channel", "sys"),
+                duration_s=info["duration_s"],
                 library=fresh,
-                sim_at_admission=sim,
+                sim_at_admission=sim_map.get((seg, label)),
             )
 
     try:
         library.commit(_do_admit)
+        log.debug("Library saved after review pass for %s", session_dir.name)
     except OSError:
         log.warning(
-            "Failed to save speaker library after aborted review for %s",
-            session_dir.name,
+            "Failed to save speaker library after review for %s", session_dir.name
         )
 
 
@@ -526,14 +378,59 @@ def _admit_and_save(
 # ---------------------------------------------------------------------------
 
 
-def _persist(session_dir: Path, mappings: dict[str, str], output_fn) -> bool:
-    save_speaker_overrides(session_dir, mappings)
-    output_fn("")
-    output_fn(
-        f"  Saved {len(mappings)} speaker mapping(s) "
-        f"to {session_dir.name}/speakers.json"
-    )
-    return True
+def _persist_flat(
+    session_dir: Path,
+    segments_provenance: dict[str, dict[str, str]],
+    seg_cluster_info: dict[int, dict[str, dict]],
+    output_fn,
+) -> None:
+    """Write the legacy flat ``speakers.json`` backward-compat file.
+
+    Only labels named CONSISTENTLY in every segment they physically occur in
+    (per ``seg_cluster_info``, the ground truth) are included. A label named
+    differently across segments -- the normal case, since pyannote renumbers
+    ``SPEAKER_xx`` per segment -- or named in only some of the segments it
+    occurs in -- e.g. skipped in one segment's review -- is dropped with a
+    warning rather than picking one arbitrarily (INV-7). ``speakers_segments.json``
+    remains the authoritative, non-lossy record of every decision.
+    """
+    occurrences: dict[str, set[int]] = {}
+    for seg, labels in seg_cluster_info.items():
+        for label in labels:
+            occurrences.setdefault(label, set()).add(seg)
+
+    label_to_names: dict[str, list[tuple[int, str]]] = {}
+    for seg_str, seg_decisions in segments_provenance.items():
+        for label, name in seg_decisions.items():
+            label_to_names.setdefault(label, []).append((int(seg_str), name))
+
+    flat: dict[str, str] = {}
+    for label, seg_name_pairs in label_to_names.items():
+        named_segs = {s for s, _ in seg_name_pairs}
+        names_used = {n for _, n in seg_name_pairs}
+        occurs_in = occurrences.get(label, named_segs)
+        if named_segs >= occurs_in and len(names_used) == 1:
+            flat[label] = next(iter(names_used))
+        else:
+            parts = ", ".join(f"{n}@seg{s}" for s, n in sorted(seg_name_pairs))
+            warning = (
+                f"{label} split across segments ({parts}) "
+                f"— not written to speakers.json"
+            )
+            unnamed = occurs_in - named_segs
+            if unnamed:
+                seg_list = ", ".join(str(s) for s in sorted(unnamed))
+                warning += f"; unnamed in seg(s) {seg_list}"
+            log.warning("speaker_review: %s", warning)
+            output_fn(f"  Warning: {warning}")
+
+    if flat:
+        save_speaker_overrides(session_dir, flat)
+        output_fn("")
+        output_fn(
+            f"  Saved {len(flat)} speaker mapping(s) "
+            f"to {session_dir.name}/speakers.json"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -551,6 +448,10 @@ def _prefill_from_speakers_note(
     happen without the review pass. mic names are skipped because the
     mic side gets its name from the diarization sidecar's ``mic_speaker``
     field, not from cluster labels.
+
+    ``sorted_labels`` must be the sorted label list for a SINGLE segment --
+    callers invoke this once per segment so position-order suggestions never
+    leak across a segment boundary (INV-7).
     """
     info = find_speakers_note(events) or SpeakersInfo()
     suggestions: dict[str, str] = {}

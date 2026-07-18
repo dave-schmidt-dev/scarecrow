@@ -1005,6 +1005,21 @@ class ScarecrowApp(App[None]):
         """Detect audio device change or loss and restart stream."""
         if self.state is not AppState.RECORDING:
             return
+        # Unattended recovery (Task 11 Edge 1): try the richer device-refresh
+        # cycle first. Its on-loop staleness check is a cheap CoreAudio
+        # count compare — when nothing changed it returns False immediately.
+        # When the topology actually changed (e.g. a Bluetooth unplug), it
+        # dispatches the full off-loop PortAudio-cycle + recorder rebuild —
+        # the same recovery the Ctrl+V menu triggers today, but without
+        # requiring a human to open it. `_rotation_pending` now owns the
+        # recorders, so return and let a future tick handle anything else.
+        if self._sync_audio_devices_if_stale():
+            return
+        # Deliberately NOT widened: the callback-staleness path below (stale
+        # `seconds_since_last_callback` with an unchanged device count) still
+        # calls the plain on-loop `restart_stream()`. Routing it through the
+        # same off-loop refresh cycle is a separate, optional follow-up —
+        # out of scope for this batch.
         if self._rotation_pending:
             # A teardown/rebuild worker (device switch, rotation, sys-focus,
             # device-refresh) owns the recorders right now. Touching them here
@@ -2323,11 +2338,13 @@ class ScarecrowApp(App[None]):
                     old_sys_capture.stop()
 
             # Cycle PortAudio so it re-enumerates the live CoreAudio device list.
-            try:
-                sd._terminate()
-                sd._initialize()
-            except Exception:
-                log.exception("PortAudio re-init failed during device refresh")
+            # PM-1/CR-1: do NOT swallow this — a failed re-init must propagate
+            # (via `_run_teardown_off_loop`'s except-clause) to `_err`, not
+            # `_done`, so `_ca_device_count` is left at its stale value and the
+            # next tick retries, instead of this being silently marked
+            # "refreshed" and poisoning the staleness baseline (INV-6).
+            sd._terminate()
+            sd._initialize()
 
             # Re-resolve indices renumbered by the cycle.
             new_tap_idx = None
@@ -2341,7 +2358,10 @@ class ScarecrowApp(App[None]):
                 new_mic_device_id = self._find_input_index_by_name(sd, pinned_mic_name)
 
             mic_recorder, sys_capture = self._build_recorders_for_segment(
-                next_seg, mic_device_id=new_mic_device_id, tap_handle=tap_handle
+                next_seg,
+                mic_device_id=new_mic_device_id,
+                tap_handle=tap_handle if new_tap_idx is not None else None,
+                tap_device_index=new_tap_idx,
             )
             return new_tap_idx, new_mic_device_id, mic_recorder, sys_capture
 
@@ -2384,8 +2404,16 @@ class ScarecrowApp(App[None]):
 
         def _err(exc) -> None:
             log.exception("Audio device refresh failed", exc_info=exc)
-            self._ca_device_count = live_count
+            # PM-1/CR-1: leave `_ca_device_count` at its stale value (do NOT
+            # set it to `live_count`) — the next staleness check sees the
+            # count mismatch again and retries. Advancing it here would
+            # silently mark a failed PortAudio re-init as "refreshed",
+            # suppressing further recovery attempts.
             self._rotation_pending = False
+            self._warn_transcript(
+                "Audio device refresh failed — will retry automatically"
+            )
+            self._set_status("Audio device refresh failed", error=True)
             if on_refreshed is not None:
                 on_refreshed()
 
@@ -2609,12 +2637,24 @@ class ScarecrowApp(App[None]):
         self._run_teardown_off_loop(_blocking, _done, on_error=_err, label="sys_focus")
 
     def _build_recorders_for_segment(
-        self, segment_number: int, *, mic_device_id: int | None, tap_handle
+        self,
+        segment_number: int,
+        *,
+        mic_device_id: int | None,
+        tap_handle,
+        tap_device_index: int | None = None,
     ):
         """Worker-safe: CONSTRUCT + start() mic and (if tap) sys recorders for the
         segment; RETURN ``(mic_recorder_or_None, sys_capture_or_None)``. Assigns
         nothing to ``self`` — mute is re-applied by the on-loop completion after
         assignment.
+
+        ``tap_device_index``, if given, overrides ``tap_handle.device_index`` for
+        the sys-capture device. Callers that re-resolve the tap's index off-loop
+        (e.g. after cycling PortAudio) must pass the freshly resolved index here
+        — ``tap_handle.device_index`` itself isn't updated until the on-loop
+        completion runs, so using it directly during the same rebuild would open
+        the stale, pre-renumbering index.
 
         Tolerates individual recorder failures by logging and returning ``None``
         for that slot. Callable from a worker thread: reads only its arguments
@@ -2649,10 +2689,15 @@ class ScarecrowApp(App[None]):
         sys_capture = None
         if tap_handle is not None:
             sys_path = self._session.audio_sys_path_for_segment(segment_number)
+            device_index = (
+                tap_device_index
+                if tap_device_index is not None
+                else tap_handle.device_index
+            )
             try:
                 sys_capture = SystemAudioCapture(
                     output_path=sys_path,
-                    device=tap_handle.device_index,
+                    device=device_index,
                 )
                 sys_capture._gain = self._cfg.SYS_GAIN
                 sys_capture.start()

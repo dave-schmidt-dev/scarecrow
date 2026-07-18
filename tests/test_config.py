@@ -79,6 +79,7 @@ _OVERRIDE_ENV_VARS = (
     "SCARECROW_SUMMARIZER_GGUF_REPO_ID",
     "SCARECROW_SUMMARIZER_GGUF_FILENAME",
     "SCARECROW_SUMMARIZER_MLX_MODEL_ID",
+    "SCARECROW_PDF_RENDER_TIMEOUT_SECONDS",
 )
 
 
@@ -215,6 +216,65 @@ def test_segment_duration_seconds_non_positive_raises_value_error(
     with pytest.raises(
         ValueError,
         match="SCARECROW_SEGMENT_DURATION_SECONDS must be a positive integer",
+    ):
+        Config()
+
+
+def test_pdf_render_timeout_seconds_default_is_60() -> None:
+    assert Config().PDF_RENDER_TIMEOUT_SECONDS == 60.0
+
+
+def test_pdf_render_timeout_seconds_env_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCARECROW_PDF_RENDER_TIMEOUT_SECONDS overrides the render timeout, no rebuild."""
+    monkeypatch.setenv("SCARECROW_PDF_RENDER_TIMEOUT_SECONDS", "30")
+    assert Config().PDF_RENDER_TIMEOUT_SECONDS == 30.0
+
+
+def test_pdf_render_timeout_seconds_non_numeric_raises_value_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SCARECROW_PDF_RENDER_TIMEOUT_SECONDS", "abc")
+    with pytest.raises(
+        ValueError, match="SCARECROW_PDF_RENDER_TIMEOUT_SECONDS must be a number"
+    ):
+        Config()
+
+
+def test_pdf_render_timeout_seconds_zero_raises_value_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SCARECROW_PDF_RENDER_TIMEOUT_SECONDS", "0")
+    with pytest.raises(
+        ValueError,
+        match="SCARECROW_PDF_RENDER_TIMEOUT_SECONDS must be a positive, finite number",
+    ):
+        Config()
+
+
+def test_pdf_render_timeout_seconds_negative_raises_value_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SCARECROW_PDF_RENDER_TIMEOUT_SECONDS", "-5")
+    with pytest.raises(
+        ValueError,
+        match="SCARECROW_PDF_RENDER_TIMEOUT_SECONDS must be a positive, finite number",
+    ):
+        Config()
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
+def test_pdf_render_timeout_seconds_non_finite_raises_value_error(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    """nan/inf/-inf all parse as float() but must be rejected: subprocess.run's
+    timeout never fires for a non-finite value, defeating the PDF render
+    timeout safety net."""
+    monkeypatch.setenv("SCARECROW_PDF_RENDER_TIMEOUT_SECONDS", value)
+    with pytest.raises(
+        ValueError,
+        match="SCARECROW_PDF_RENDER_TIMEOUT_SECONDS must be a positive, finite number",
     ):
         Config()
 

@@ -233,6 +233,44 @@ def _prepare_mono_audio(audio_path: Path, tmp_dir: Path) -> Path:
     return tmp_path
 
 
+def _probe_embedder_device(pipeline: object) -> None:
+    """Log the diarization embedder's actual compute device (diagnostic only).
+
+    ``Pipeline.to(device)`` moving the top-level pipeline does not guarantee
+    every sub-model landed on that device — notably the ONNX WeSpeaker
+    embedder bundled with V3 has no MPS execution provider and silently
+    falls back to CPU even while the rest of the pipeline reports "mps".
+    This is measure-first diagnostics only: it never changes load behavior.
+
+    The attribute path to the embedder's underlying model is
+    checkpoint-specific (``model_`` for torch checkpoints, ``session_`` for
+    ONNX checkpoints), so every attribute access is best-effort. Any failure
+    here — missing attribute, unexpected shape, whatever — is swallowed and
+    logged at debug; a diagnostic must never fail the pipeline load (PM-7).
+    """
+    try:
+        embedding = getattr(pipeline, "_embedding", None)
+        if embedding is None:
+            log.debug("Device probe: pipeline has no _embedding attribute")
+            return
+
+        reported = getattr(embedding, "device", None)
+        model = getattr(embedding, "model_", None)
+        if model is not None:
+            actual = getattr(model, "device", None)
+        else:
+            session = getattr(embedding, "session_", None)
+            actual = session.get_providers() if session is not None else None
+
+        log.debug(
+            "Diarization embedder device probe: reported=%s actual=%s",
+            reported,
+            actual,
+        )
+    except Exception as exc:
+        log.debug("Device probe failed (non-fatal): %s", exc)
+
+
 def _load_pipeline(model_id: str, device: str):
     """Load pyannote diarization pipeline. Returns (pipeline, device_used)."""
     import os
@@ -252,10 +290,12 @@ def _load_pipeline(model_id: str, device: str):
     if device == "mps":
         try:
             pipeline.to(torch.device("mps"))
+            _probe_embedder_device(pipeline)
             return pipeline, "mps"
         except RuntimeError:
             log.warning("MPS failed, falling back to CPU for diarization")
             pipeline.to(torch.device("cpu"))
+            _probe_embedder_device(pipeline)
             return pipeline, "cpu"
 
     return pipeline, device
@@ -636,12 +676,19 @@ def label_events(
     mic_speaker = diar.get("mic_speaker")
     offset = diar.get("segment_elapsed_offset", segment_elapsed_offset)
     seg_overrides = _load_segment_overrides(session_dir, segment)
+    seg_file_present = (session_dir / _SEG_OVERRIDES_FILENAME).exists()
     if seg_overrides is not None:
         # Per-segment provenance is authoritative; covers all segments correctly.
         overrides: dict[str, str] | None = seg_overrides
+    elif seg_file_present:
+        # The provenance sidecar exists but has no entry for THIS segment.
+        # Never borrow another segment's (or the flat map's) names — degrade
+        # to generic labels rather than a confident wrong name (INV-7).
+        overrides = None
+        speaker_names = []
     elif segment == 1:
-        # Segment 1: the flat speakers.json label space matches pyannote's
-        # SPEAKER_xx numbering for this segment.
+        # No provenance sidecar at all. Segment 1: the flat speakers.json
+        # label space matches pyannote's SPEAKER_xx numbering for this segment.
         overrides = load_speaker_overrides(session_dir)
     else:
         # Segment >1 with no per-segment provenance: pyannote restarts its
@@ -718,6 +765,7 @@ def load_speaker_overrides(session_dir: Path) -> dict[str, str] | None:
 
 
 _SEG_OVERRIDES_FILENAME = "speakers_segments.json"
+_SEG_OVERRIDES_VERSION = 1
 
 
 def _load_segment_overrides(session_dir: Path, segment: int) -> dict[str, str] | None:
@@ -747,6 +795,23 @@ def _load_segment_overrides(session_dir: Path, segment: int) -> dict[str, str] |
         log.debug("Could not read %s: %s", path, exc)
         return None
     return seg_map.get(segment) or None
+
+
+def save_segment_overrides(
+    session_dir: Path,
+    segments_provenance: dict[str, dict[str, str]],
+) -> None:
+    """Atomically write ``speakers_segments.json`` to *session_dir*.
+
+    Args:
+        session_dir: Session directory.
+        segments_provenance: Mapping ``{seg_str: {label: name}}`` to persist.
+    """
+    payload = {"version": _SEG_OVERRIDES_VERSION, "segments": segments_provenance}
+    path = session_dir / _SEG_OVERRIDES_FILENAME
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    tmp.replace(path)
 
 
 def save_speaker_overrides(session_dir: Path, mappings: dict[str, str]) -> None:

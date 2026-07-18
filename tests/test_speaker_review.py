@@ -8,7 +8,8 @@ from unittest.mock import patch
 
 import numpy as np
 
-from scarecrow.diarizer import _diarization_path, load_speaker_overrides
+from scarecrow.diarizer import _diarization_path, label_events, load_speaker_overrides
+from scarecrow.speaker_bootstrap import _discover_pending_label_sessions
 from scarecrow.speaker_library import EMBEDDING_MODEL_ID, SampleMeta, SpeakerLibrary
 from scarecrow.speaker_review import prompt_for_speaker_review
 
@@ -508,50 +509,69 @@ def test_library_model_mismatch_warns_and_skips_admit(tmp_path: Path) -> None:
     assert reloaded.stats()["total_samples"] == 1
 
 
-def test_admit_longest_occurrence_selection(tmp_path: Path) -> None:
-    """CR-1: admit picks the segment with the longest single span for the cluster."""
+def test_admit_uses_segment_specific_embedding_no_cross_segment_selection(
+    tmp_path: Path,
+) -> None:
+    """INV-7: admission keys off THAT (segment, label)'s own embedding.
+
+    Replaces the old CR-1 "longest occurrence across segments" test, which
+    exercised exactly the cross-segment conflation this task removes: the
+    same bare label (SPEAKER_00) appears in both segments here but is a
+    DIFFERENT person in each, so each occurrence must be named and admitted
+    independently -- never merged via a cross-segment span search.
+    """
     session_dir = tmp_path / "2026-05-01_15-00-00"
     session_dir.mkdir()
 
     lib = _make_library(tmp_path)
 
-    # SPEAKER_00 in seg1: span 4s (below gate for individual span, but total=4s)
-    # SPEAKER_00 in seg2: span 10s (total=10s) → longest
+    # SPEAKER_00 and SPEAKER_01 both recur in seg2, each a different person
+    # from their seg1 namesake. All spans clear the 5s admission gate.
     seg1_segs = [
-        {"start": 0.0, "end": 4.0, "speaker": "SPEAKER_00"},
-        {"start": 4.0, "end": 10.0, "speaker": "SPEAKER_01"},
+        {"start": 0.0, "end": 6.0, "speaker": "SPEAKER_00"},
+        {"start": 6.0, "end": 12.0, "speaker": "SPEAKER_01"},
     ]
     seg2_segs = [
-        {"start": 0.0, "end": 10.0, "speaker": "SPEAKER_00"},
-        {"start": 10.0, "end": 14.0, "speaker": "SPEAKER_01"},
+        {"start": 0.0, "end": 8.0, "speaker": "SPEAKER_00"},
+        {"start": 8.0, "end": 15.0, "speaker": "SPEAKER_01"},
     ]
     _write_sidecar(session_dir, segments=seg1_segs, segment=1)
     _write_sidecar(session_dir, segments=seg2_segs, segment=2)
 
-    # Embeddings sidecars for both segments
+    # Distinct, unrelated embeddings per (segment, label) -- if admission ever
+    # picked the "wrong" segment's embedding for a name, the cosine checks
+    # below would catch it.
     vec_00_seg1 = _make_unit_vec(seed=20)
-    vec_00_seg2 = _make_unit_vec(seed=21)  # different so we can verify which was used
-    vec_01 = _make_unit_vec(seed=30)
+    vec_01_seg1 = _make_unit_vec(seed=30)
+    vec_00_seg2 = _make_unit_vec(seed=21)
+    vec_01_seg2 = _make_unit_vec(seed=31)
 
     _write_emb_sidecar(
         session_dir,
         labels=["SPEAKER_00", "SPEAKER_01"],
-        embeddings=[vec_00_seg1.tolist(), vec_01.tolist()],
+        embeddings=[vec_00_seg1.tolist(), vec_01_seg1.tolist()],
         segment=1,
     )
     _write_emb_sidecar(
         session_dir,
         labels=["SPEAKER_00", "SPEAKER_01"],
-        embeddings=[vec_00_seg2.tolist(), vec_01.tolist()],
+        embeddings=[vec_00_seg2.tolist(), vec_01_seg2.tolist()],
         segment=2,
     )
 
     events = [
         {"type": "transcript", "elapsed": 2, "text": "hi from seg1", "source": "sys"},
-        {"type": "transcript", "elapsed": 5, "text": "talk seg2", "source": "sys"},
+        {
+            "type": "transcript",
+            "elapsed": 8,
+            "text": "seg1 second speaker",
+            "source": "sys",
+        },
     ]
 
-    inp = _ScriptedInput(["Mike", "Other"])
+    # Empty library -> no suggestions -> one manual name per (seg, label),
+    # in sorted (seg, label) order: (1,00) (1,01) (2,00) (2,01).
+    inp = _ScriptedInput(["Mike", "Alice", "Priya", "Bob"])
     out = _CapturedOutput()
 
     ok = prompt_for_speaker_review(
@@ -559,30 +579,102 @@ def test_admit_longest_occurrence_selection(tmp_path: Path) -> None:
     )
     assert ok is True
 
-    # Save and inspect: Mike should have been admitted once (from seg2 embedding)
     lib.save()
     reloaded = SpeakerLibrary.load(tmp_path / "known_speakers.json")
-    mike_samples = reloaded.stats()["samples_per_speaker"].get("Mike", 0)
-    assert mike_samples == 1
+    stats = reloaded.stats()["samples_per_speaker"]
+    assert stats.get("Mike", 0) == 1
+    assert stats.get("Alice", 0) == 1
+    assert stats.get("Priya", 0) == 1
+    assert stats.get("Bob", 0) == 1
 
-    # The admitted embedding should be from seg2 (vec_00_seg2)
-    raw_sample = reloaded._speakers["Mike"][0]["embedding"]
-    admitted_vec = np.array(raw_sample)
-    # Cosine with seg2 vec should be ~1.0, with seg1 vec should be lower
-    cos_seg2 = float(
-        np.dot(
-            admitted_vec / np.linalg.norm(admitted_vec),
-            vec_00_seg2 / np.linalg.norm(vec_00_seg2),
-        )
+    def _cos(a: np.ndarray, b: np.ndarray) -> float:
+        return float(np.dot(a / np.linalg.norm(a), b / np.linalg.norm(b)))
+
+    mike_vec = np.array(reloaded._speakers["Mike"][0]["embedding"])
+    priya_vec = np.array(reloaded._speakers["Priya"][0]["embedding"])
+
+    # Mike (seg1 SPEAKER_00) admitted with the seg1 embedding, not seg2's.
+    assert _cos(mike_vec, vec_00_seg1) > 0.99
+    assert _cos(mike_vec, vec_00_seg2) < 0.99
+    # Priya (seg2 SPEAKER_00) admitted with the seg2 embedding, not seg1's.
+    assert _cos(priya_vec, vec_00_seg2) > 0.99
+    assert _cos(priya_vec, vec_00_seg1) < 0.99
+
+    # Per-segment provenance keeps the two SPEAKER_00 occurrences distinct.
+    seg_prov = json.loads((session_dir / "speakers_segments.json").read_text())
+    assert seg_prov["segments"]["1"]["SPEAKER_00"] == "Mike"
+    assert seg_prov["segments"]["2"]["SPEAKER_00"] == "Priya"
+
+    # SPEAKER_00 was named differently in each segment -> conflict -> dropped
+    # from the legacy flat map rather than aggregated into one identity.
+    flat = load_speaker_overrides(session_dir)
+    assert flat is None
+
+
+def test_two_segment_review_writes_correct_per_segment_provenance(
+    tmp_path: Path,
+) -> None:
+    """A COMPLETED 2-segment review where SPEAKER_00 is a different person in
+    segment 1 vs segment 2 must write speakers_segments.json with the correct
+    per-segment names, and must NOT aggregate the label across segments into
+    a single flat speakers.json entry (INV-7)."""
+    session_dir = tmp_path / "2026-05-01_22-00-00"
+    session_dir.mkdir()
+
+    _write_sidecar(
+        session_dir,
+        segments=[
+            {"start": 0.0, "end": 5.0, "speaker": "SPEAKER_00"},
+            {"start": 5.0, "end": 10.0, "speaker": "SPEAKER_01"},
+        ],
+        segment=1,
     )
-    cos_seg1 = float(
-        np.dot(
-            admitted_vec / np.linalg.norm(admitted_vec),
-            vec_00_seg1 / np.linalg.norm(vec_00_seg1),
-        )
+    _write_sidecar(
+        session_dir,
+        segments=[
+            {"start": 0.0, "end": 6.0, "speaker": "SPEAKER_00"},
+            {"start": 6.0, "end": 11.0, "speaker": "SPEAKER_01"},
+        ],
+        segment=2,
     )
-    assert cos_seg2 > 0.99, f"Expected seg2 embedding, got cos_seg2={cos_seg2:.4f}"
-    assert cos_seg1 < 0.99, f"Unexpectedly close to seg1, cos_seg1={cos_seg1:.4f}"
+
+    events = [
+        {
+            "type": "transcript",
+            "elapsed": 1,
+            "text": "seg1 first speaker",
+            "source": "sys",
+        },
+        {
+            "type": "transcript",
+            "elapsed": 7,
+            "text": "seg1 second speaker",
+            "source": "sys",
+        },
+    ]
+
+    # Sorted (seg, label): (1,SPEAKER_00) (1,SPEAKER_01) (2,SPEAKER_00) (2,SPEAKER_01)
+    inp = _ScriptedInput(["Alice", "Bob", "Carol", "Dave"])
+    out = _CapturedOutput()
+
+    ok = prompt_for_speaker_review(
+        session_dir, 2, events, input_fn=inp, output_fn=out, library=None
+    )
+    assert ok is True
+
+    seg_prov = json.loads((session_dir / "speakers_segments.json").read_text())
+    assert seg_prov["segments"]["1"]["SPEAKER_00"] == "Alice"
+    assert seg_prov["segments"]["1"]["SPEAKER_01"] == "Bob"
+    assert seg_prov["segments"]["2"]["SPEAKER_00"] == "Carol"
+    assert seg_prov["segments"]["2"]["SPEAKER_01"] == "Dave"
+
+    # No cross-segment aggregation: SPEAKER_00 (Alice vs Carol) and
+    # SPEAKER_01 (Bob vs Dave) both conflict across segments, so the flat
+    # backward-compat map ends up empty (file not even written).
+    assert load_speaker_overrides(session_dir) is None
+    output_text = "\n".join(out.lines)
+    assert "SPEAKER_00 split across segments" in output_text
+    assert "SPEAKER_01 split across segments" in output_text
 
 
 def test_admit_gated_by_duration_mapping_still_written(tmp_path: Path) -> None:
@@ -767,3 +859,206 @@ def test_prefill_high_confidence_suggestion_format(tmp_path: Path) -> None:
     assert re.search(r"looks like Mike \(\d+\.\d{2}\)", prompt_text), (
         f"Format mismatch: {prompt_text!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# INV-7 gate test + pending-discovery safeguard (Task 2.3)
+# ---------------------------------------------------------------------------
+
+
+def test_live_multi_segment_review_no_name_swap(tmp_path: Path) -> None:
+    """INV-7 gate test: writer (2.2) -> reader (2.1) must never let a
+    same-numbered SPEAKER_xx swap identities across segments.
+
+    Runs a COMPLETED live review across 2 segments where SPEAKER_00 is Alice
+    in segment 1 but Bob in segment 2 -- pyannote's independent per-segment
+    numbering means the same bare label is a different physical person in
+    each segment. After the review persists ``speakers_segments.json``,
+    calling ``diarizer.label_events`` for each segment independently must
+    resolve the name for THAT segment and must never carry the other
+    segment's name.
+
+    This is a negative control tying the two halves of the seam together:
+    - If the 2.2 writer aggregated by bare label instead of per (segment,
+      cluster) -- e.g. wrote a single flat SPEAKER_00 -> Alice used for both
+      segments -- segment 2's event would incorrectly read "Alice".
+    - If the 2.1 reader-guard regressed to the old bug (once
+      speakers_segments.json exists, a segment lacking its OWN entry falls
+      through to the flat speakers.json map instead of degrading to
+      generic), a missing/malformed per-segment entry would let one
+      segment's identity leak into another.
+    Either regression makes this test fail.
+    """
+    session_dir = tmp_path / "2026-05-01_23-00-00"
+    session_dir.mkdir()
+
+    _write_sidecar(
+        session_dir,
+        segments=[{"start": 0.0, "end": 5.0, "speaker": "SPEAKER_00"}],
+        segment=1,
+        offset=0,
+    )
+    _write_sidecar(
+        session_dir,
+        segments=[{"start": 0.0, "end": 5.0, "speaker": "SPEAKER_00"}],
+        segment=2,
+        offset=3600,
+    )
+
+    events = [
+        {"type": "transcript", "elapsed": 2, "text": "seg1 speaker", "source": "sys"},
+        {
+            "type": "transcript",
+            "elapsed": 3602,
+            "text": "seg2 speaker",
+            "source": "sys",
+        },
+    ]
+
+    # Sorted (seg, label) review order: (1, SPEAKER_00), (2, SPEAKER_00).
+    inp = _ScriptedInput(["Alice", "Bob"])
+    out = _CapturedOutput()
+
+    ok = prompt_for_speaker_review(
+        session_dir, 2, events, input_fn=inp, output_fn=out, library=None
+    )
+    assert ok is True
+    assert (session_dir / "speakers_segments.json").exists()
+
+    # Reader side: resolve each segment's events independently, as the real
+    # transcript-labeling pipeline does per segment.
+    labeled_seg1 = label_events(
+        [
+            {
+                "type": "transcript",
+                "elapsed": 2,
+                "text": "seg1 speaker",
+                "source": "sys",
+            }
+        ],
+        session_dir,
+        segment=1,
+        segment_elapsed_offset=0,
+    )
+    labeled_seg2 = label_events(
+        [
+            {
+                "type": "transcript",
+                "elapsed": 3602,
+                "text": "seg2 speaker",
+                "source": "sys",
+            }
+        ],
+        session_dir,
+        segment=2,
+        segment_elapsed_offset=3600,
+    )
+
+    assert labeled_seg1[0]["speaker"] == "Alice"
+    assert labeled_seg2[0]["speaker"] == "Bob"
+    # No cross-segment swap: neither segment's event carries the other name.
+    assert labeled_seg1[0]["speaker"] != "Bob"
+    assert labeled_seg2[0]["speaker"] != "Alice"
+
+
+def test_persist_flat_drops_label_unnamed_in_a_segment_it_occurs_in(
+    tmp_path: Path,
+) -> None:
+    """INV-7: a label reaches the flat speakers.json only if it was named in
+    EVERY segment it physically occurs in. Here SPEAKER_00 appears in both
+    seg1 and seg2, is SKIPPED in seg1's review, and named "Bob" in seg2's --
+    a COMPLETED (non-aborted) review. The flat map must drop SPEAKER_00
+    rather than write SPEAKER_00 -> Bob, which would leak "Bob" onto seg1's
+    occurrence for any reader that falls back to speakers.json (e.g. after
+    an aborted review elsewhere leaves speakers_segments.json absent, PM-2)."""
+    session_dir = tmp_path / "2026-05-01_23-45-00"
+    session_dir.mkdir()
+
+    _write_sidecar(
+        session_dir,
+        segments=[{"start": 0.0, "end": 5.0, "speaker": "SPEAKER_00"}],
+        segment=1,
+        offset=0,
+    )
+    _write_sidecar(
+        session_dir,
+        segments=[{"start": 0.0, "end": 5.0, "speaker": "SPEAKER_00"}],
+        segment=2,
+        offset=3600,
+    )
+
+    events = [
+        {"type": "transcript", "elapsed": 2, "text": "seg1 speaker", "source": "sys"},
+        {
+            "type": "transcript",
+            "elapsed": 3602,
+            "text": "seg2 speaker",
+            "source": "sys",
+        },
+    ]
+
+    # Sorted (seg, label) review order: (1, SPEAKER_00), (2, SPEAKER_00).
+    # seg1's SPEAKER_00 is skipped (empty, no suggestion); seg2's is named.
+    inp = _ScriptedInput(["", "Bob"])
+    out = _CapturedOutput()
+
+    ok = prompt_for_speaker_review(
+        session_dir, 2, events, input_fn=inp, output_fn=out, library=None
+    )
+
+    assert ok is True
+    saved = load_speaker_overrides(session_dir)
+    assert saved is None, (
+        "SPEAKER_00 was unnamed in seg1 but named 'Bob' in seg2; it must be "
+        "dropped from speakers.json, not leaked as SPEAKER_00->Bob"
+    )
+    output_text = "\n".join(out.lines)
+    assert "unnamed in seg" in output_text
+
+
+def test_partial_live_review_still_pending(tmp_path: Path) -> None:
+    """PM-2/SR-2: an interrupted live review is recoverable, not silently lost.
+
+    Names one cluster then hits EOF (Ctrl+D) on the second -- the same
+    partial-abort shape as ``test_prompt_eof_mid_review_persists_partial``
+    above -- but this time on a full "eligible + coherent" session on disk
+    (transcript with ``session_end``, audio file, matching diarization +
+    embeddings sidecars) so the REAL pending-discovery function used by
+    ``scarecrow speakers label --all-pending`` can evaluate it.
+
+    Even though the partial pass writes a flat ``speakers.json`` for the one
+    named cluster, the abort branch in ``prompt_for_speaker_review``
+    deliberately never calls ``save_segment_overrides`` (PM-2), so
+    ``speakers_segments.json`` stays absent. The session must therefore
+    still be reported pending by ``_discover_pending_label_sessions`` --
+    an interrupted review must be resumable offline, never dropped.
+    """
+    session_dir = tmp_path / "2026-05-01_23-30-00"
+    session_dir.mkdir()
+
+    (session_dir / "transcript.jsonl").write_text(
+        json.dumps({"type": "session_end", "elapsed": 30}) + "\n", encoding="utf-8"
+    )
+    (session_dir / "audio.wav").touch()
+
+    events = _make_two_cluster_session(session_dir)
+    _write_emb_sidecar(
+        session_dir,
+        labels=["SPEAKER_00", "SPEAKER_01"],
+        embeddings=[
+            _make_unit_vec(seed=100).tolist(),
+            _make_unit_vec(seed=101).tolist(),
+        ],
+    )
+
+    # First cluster named, second raises EOFError (Ctrl+D) -- partial abort.
+    inp = _ScriptedInput(["Mike"])
+    out = _CapturedOutput()
+
+    ok = prompt_for_speaker_review(session_dir, 1, events, input_fn=inp, output_fn=out)
+
+    assert ok is True  # partial data (flat map) was still persisted
+    assert not (session_dir / "speakers_segments.json").exists()
+
+    pending = _discover_pending_label_sessions(tmp_path)
+    assert session_dir in pending

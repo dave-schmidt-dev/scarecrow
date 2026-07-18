@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -38,7 +39,7 @@ _real_gguf = _discover_gguf()
 _integration = pytest.mark.integration
 _requires_model = pytest.mark.skipif(
     _real_gguf is None,
-    reason="GGUF model not found in HuggingFace cache",
+    reason="GGUF model not found (standard local-models dir or HuggingFace cache)",
 )
 
 # ---------------------------------------------------------------------------
@@ -57,6 +58,7 @@ def test_discover_gguf_finds_model(tmp_path: Path) -> None:
     with (
         patch("scarecrow.summarizer.Path.home", return_value=tmp_path),
         patch("scarecrow.summarizer._resolve_configured_gguf", return_value=None),
+        patch("scarecrow.summarizer._resolve_standard_gguf", return_value=None),
     ):
         result = _discover_gguf()
 
@@ -79,6 +81,7 @@ def test_discover_gguf_finds_google_lowercase_repo(tmp_path: Path) -> None:
     with (
         patch("scarecrow.summarizer.Path.home", return_value=tmp_path),
         patch("scarecrow.summarizer._resolve_configured_gguf", return_value=None),
+        patch("scarecrow.summarizer._resolve_standard_gguf", return_value=None),
     ):
         result = _discover_gguf()
 
@@ -95,6 +98,7 @@ def test_discover_gguf_skips_mmproj(tmp_path: Path) -> None:
     with (
         patch("scarecrow.summarizer.Path.home", return_value=tmp_path),
         patch("scarecrow.summarizer._resolve_configured_gguf", return_value=None),
+        patch("scarecrow.summarizer._resolve_standard_gguf", return_value=None),
     ):
         result = _discover_gguf()
 
@@ -111,6 +115,7 @@ def test_discover_gguf_skips_download_in_progress(tmp_path: Path) -> None:
     with (
         patch("scarecrow.summarizer.Path.home", return_value=tmp_path),
         patch("scarecrow.summarizer._resolve_configured_gguf", return_value=None),
+        patch("scarecrow.summarizer._resolve_standard_gguf", return_value=None),
     ):
         result = _discover_gguf()
 
@@ -121,10 +126,140 @@ def test_discover_gguf_returns_none_empty_cache(tmp_path: Path) -> None:
     with (
         patch("scarecrow.summarizer.Path.home", return_value=tmp_path),
         patch("scarecrow.summarizer._resolve_configured_gguf", return_value=None),
+        patch("scarecrow.summarizer._resolve_standard_gguf", return_value=None),
     ):
         result = _discover_gguf()
 
     assert result is None
+
+
+def test_discover_gguf_deterministic_across_two_repos(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Two repos both matching the fallback pattern must yield a stable,
+    repeatable choice, and the ambiguity must reach the user — not just
+    .logs/ — via a stderr line naming the candidates and the pick."""
+    hub_root = tmp_path / ".cache" / "huggingface" / "hub"
+
+    for repo, filename in (
+        ("models--repo-a--gemma-4-9b-it-GGUF", "model-a.gguf"),
+        ("models--repo-b--gemma-4-9b-it-GGUF", "model-b.gguf"),
+    ):
+        snapshot_dir = hub_root / repo / "snapshots" / "abc123"
+        snapshot_dir.mkdir(parents=True)
+        (snapshot_dir / filename).touch()
+
+    with (
+        patch("scarecrow.summarizer.Path.home", return_value=tmp_path),
+        patch("scarecrow.summarizer._resolve_configured_gguf", return_value=None),
+        patch("scarecrow.summarizer._resolve_standard_gguf", return_value=None),
+    ):
+        first = _discover_gguf()
+        second = _discover_gguf()
+
+    assert first is not None
+    assert first == second  # stable / repeatable across repeated calls
+    assert first.name == "model-a.gguf"  # deterministic alphabetical tie-break
+
+    captured = capsys.readouterr()
+    assert "model-a.gguf" in captured.err
+    assert "model-b.gguf" in captured.err
+
+
+def test_discover_gguf_deprioritizes_full_precision(tmp_path: Path) -> None:
+    """A full-precision sibling (bf16/f16/f32) must never win over a quant —
+    even one that would otherwise lose a plain alphabetical tie-break."""
+    hub_root = tmp_path / ".cache" / "huggingface" / "hub"
+    snapshot_dir = (
+        hub_root / "models--unsloth--gemma-4-27b-it-GGUF" / "snapshots" / "abc123"
+    )
+    snapshot_dir.mkdir(parents=True)
+    # 'model-bf16.gguf' sorts alphabetically before 'model-q4_0.gguf' ('b' <
+    # 'q'), so this only passes if full-precision deprioritization actually
+    # overrides the alphabetical fallback.
+    full_precision = snapshot_dir / "model-bf16.gguf"
+    full_precision.touch()
+    quant = snapshot_dir / "model-q4_0.gguf"
+    quant.touch()
+
+    with (
+        patch("scarecrow.summarizer.Path.home", return_value=tmp_path),
+        patch("scarecrow.summarizer._resolve_configured_gguf", return_value=None),
+        patch("scarecrow.summarizer._resolve_standard_gguf", return_value=None),
+    ):
+        result = _discover_gguf()
+
+    assert result == quant
+
+
+def test_discover_gguf_prefers_configured_token(tmp_path: Path) -> None:
+    """The configured-filename preference (rule 3b) must override the
+    alphabetical fallback — not just coincidentally align with it."""
+    hub_root = tmp_path / ".cache" / "huggingface" / "hub"
+    snapshot_dir = (
+        hub_root / "models--unsloth--gemma-4-27b-it-GGUF" / "snapshots" / "abc123"
+    )
+    snapshot_dir.mkdir(parents=True)
+    # 'aaa-other-quant.gguf' sorts alphabetically before the configured
+    # filename ('a' < 'g'), and neither is full-precision, so this only
+    # passes if the configured-token preference actually wins the tie.
+    other_quant = snapshot_dir / "aaa-other-quant.gguf"
+    other_quant.touch()
+    configured = snapshot_dir / config.SUMMARIZER_GGUF_FILENAME
+    configured.touch()
+
+    with (
+        patch("scarecrow.summarizer.Path.home", return_value=tmp_path),
+        patch("scarecrow.summarizer._resolve_configured_gguf", return_value=None),
+        patch("scarecrow.summarizer._resolve_standard_gguf", return_value=None),
+    ):
+        result = _discover_gguf()
+
+    assert result == configured
+
+
+def test_discover_gguf_prefers_standard_dir(tmp_path: Path) -> None:
+    """The standard local-models dir (_resolve_standard_gguf) sits between the
+    configured-repo resolution and the legacy HF-cache glob: it wins over the
+    HF-cache glob, but the explicit configured resolution still wins over it."""
+    models_root = tmp_path / "models"
+    std_dir = models_root / "gemma-4-repaired"
+    std_dir.mkdir(parents=True)
+    std_gguf = std_dir / config.SUMMARIZER_GGUF_STD_FILENAME
+    std_gguf.touch()
+
+    # An HF-cache candidate that would win if the standard dir weren't
+    # checked first — proves ordering, not just presence.
+    hub_root = tmp_path / ".cache" / "huggingface" / "hub"
+    snapshot_dir = (
+        hub_root / "models--unsloth--gemma-4-27b-it-GGUF" / "snapshots" / "abc123"
+    )
+    snapshot_dir.mkdir(parents=True)
+    (snapshot_dir / "model.gguf").touch()
+
+    with (
+        patch("scarecrow.summarizer.Path.home", return_value=tmp_path),
+        patch.dict(os.environ, {"LOCAL_MODELS_DIR": str(models_root)}),
+        patch("scarecrow.summarizer._resolve_configured_gguf", return_value=None),
+    ):
+        result = _discover_gguf()
+
+    assert result == std_gguf  # standard dir wins over the HF-cache glob
+
+    # The explicit configured resolution still wins over the standard dir.
+    configured_path = tmp_path / "configured.gguf"
+    configured_path.touch()
+    with (
+        patch("scarecrow.summarizer.Path.home", return_value=tmp_path),
+        patch.dict(os.environ, {"LOCAL_MODELS_DIR": str(models_root)}),
+        patch(
+            "scarecrow.summarizer._resolve_configured_gguf",
+            return_value=configured_path,
+        ),
+    ):
+        result_with_configured = _discover_gguf()
+
+    assert result_with_configured == configured_path
 
 
 def test_resolve_configured_gguf_uses_repo_and_filename(tmp_path: Path) -> None:

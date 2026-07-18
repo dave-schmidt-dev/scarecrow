@@ -1,10 +1,14 @@
-"""Tests for pdf_report — WeasyPrint-based PDF generation."""
+"""Tests for pdf_report — subprocess-isolated WeasyPrint PDF generation."""
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
+from scarecrow import pdf_report
 from scarecrow.pdf_report import render_pdf
 
 # ---------------------------------------------------------------------------
@@ -20,14 +24,156 @@ def test_render_pdf_returns_false_for_missing_html(tmp_path: Path) -> None:
     assert result is False
 
 
-def test_render_pdf_returns_false_when_weasyprint_unavailable(tmp_path: Path) -> None:
-    """render_pdf returns False gracefully when WeasyPrint cannot be imported."""
+def test_render_pdf_returns_false_when_weasyprint_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """render_pdf returns False when the worker subprocess reports WeasyPrint
+    is unavailable. The render now happens in a subprocess (see
+    ``test_render_pdf_child_renders_real_pdf`` for the real round-trip), so an
+    import failure inside the worker can only be observed at the
+    subprocess-invocation boundary — mock ``subprocess.run`` to return the
+    same non-zero exit + stderr the worker would produce for an ImportError.
+    """
     html = tmp_path / "test.html"
     html.write_text("<html><body>hi</body></html>", encoding="utf-8")
     pdf = tmp_path / "out.pdf"
-    with patch.dict("sys.modules", {"weasyprint": None}):
-        result = render_pdf(html, pdf)
+
+    def _fake_run(*args, **kwargs):
+        return subprocess.CompletedProcess(
+            args=args[0] if args else kwargs.get("args"),
+            returncode=1,
+            stdout="",
+            stderr="weasyprint unavailable: No module named 'weasyprint'",
+        )
+
+    monkeypatch.setattr(pdf_report.subprocess, "run", _fake_run)
+
+    result = render_pdf(html, pdf)
     assert result is False
+
+
+def test_render_pdf_child_renders_real_pdf(tmp_path: Path) -> None:
+    """Real subprocess round trip (no mocking): the only CI signal covering
+    the DYLD env pass-through to the worker, base_url resolution for
+    relatively-referenced assets, and the ``python -m
+    scarecrow._pdf_render_worker`` module invocation path."""
+    html = tmp_path / "test.html"
+    (tmp_path / "style.css").write_text(
+        "body{background:#0f1419;color:#f0f3f7;}", encoding="utf-8"
+    )
+    html.write_text(
+        '<!doctype html><html><head><link rel="stylesheet" href="style.css">'
+        "</head><body><h1>Scarecrow PDF test</h1>"
+        "<p>Dark theme test paragraph.</p></body></html>",
+        encoding="utf-8",
+    )
+    pdf = tmp_path / "out.pdf"
+
+    result = render_pdf(html, pdf)
+
+    assert result is True, "render_pdf returned False — check WeasyPrint output"
+    assert pdf.exists(), "PDF file was not created"
+    assert pdf.stat().st_size > 0, "PDF file is empty"
+    magic = pdf.read_bytes()[:4]
+    assert magic == b"%PDF", f"File does not start with %PDF; got {magic!r}"
+
+
+def test_render_pdf_timeout_unlinks_and_warns(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A worker timeout must unlink any stale/partial PDF, log a warning,
+    print a user-facing line on the post-exit channel, and return False
+    (INV-6: failures are always surfaced, never silently swallowed)."""
+    html = tmp_path / "test.html"
+    html.write_text("<html><body>hi</body></html>", encoding="utf-8")
+    pdf = tmp_path / "out.pdf"
+    pdf.write_bytes(b"stale partial pdf bytes")  # simulate a prior partial write
+
+    def _raise_timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(
+            cmd="scarecrow._pdf_render_worker", timeout=60.0
+        )
+
+    monkeypatch.setattr(pdf_report.subprocess, "run", _raise_timeout)
+
+    result = render_pdf(html, pdf)
+
+    assert result is False
+    assert not pdf.exists(), "stale/partial PDF must be unlinked on timeout"
+    captured = capsys.readouterr()
+    assert "⚠" in captured.out
+
+
+def test_render_pdf_subprocess_run_oserror_returns_false(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """subprocess.run raising OSError (e.g. the worker binary can't be
+    launched) must be caught, not propagated -- render_pdf returns False and
+    still surfaces the failure to the user."""
+    html = tmp_path / "test.html"
+    html.write_text("<html><body>hi</body></html>", encoding="utf-8")
+    pdf = tmp_path / "out.pdf"
+
+    def _raise_oserror(*args, **kwargs):
+        raise OSError("could not launch worker")
+
+    monkeypatch.setattr(pdf_report.subprocess, "run", _raise_oserror)
+
+    result = render_pdf(html, pdf)
+
+    assert result is False
+    captured = capsys.readouterr()
+    assert "⚠" in captured.out
+
+
+def test_render_pdf_mkdir_oserror_returns_false(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Path.mkdir raising OSError (e.g. a permission error creating the
+    destination directory) must be caught, not propagated -- render_pdf
+    returns False rather than crashing the caller."""
+    html = tmp_path / "test.html"
+    html.write_text("<html><body>hi</body></html>", encoding="utf-8")
+    pdf = tmp_path / "out.pdf"
+
+    def _raise_oserror(*args, **kwargs):
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(pdf_report.Path, "mkdir", _raise_oserror)
+
+    result = render_pdf(html, pdf)
+
+    assert result is False
+    captured = capsys.readouterr()
+    assert "⚠" in captured.out
+
+
+def test_render_pdf_nonzero_exit_unlinks(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A non-zero worker exit must unlink any stale/partial PDF, log a
+    warning, print a user-facing line, and return False."""
+    html = tmp_path / "test.html"
+    html.write_text("<html><body>hi</body></html>", encoding="utf-8")
+    pdf = tmp_path / "out.pdf"
+    pdf.write_bytes(b"stale partial pdf bytes")
+
+    def _fake_run(*args, **kwargs):
+        return subprocess.CompletedProcess(
+            args=args[0] if args else kwargs.get("args"),
+            returncode=1,
+            stdout="",
+            stderr="PDF render failed: boom",
+        )
+
+    monkeypatch.setattr(pdf_report.subprocess, "run", _fake_run)
+
+    result = render_pdf(html, pdf)
+
+    assert result is False
+    assert not pdf.exists(), "stale/partial PDF must be unlinked on worker failure"
+    captured = capsys.readouterr()
+    assert "⚠" in captured.out
 
 
 def test_render_pdf_produces_valid_pdf_file(tmp_path: Path) -> None:

@@ -45,3 +45,9 @@ area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/session.py"
 gate_test: tests/test_sys_audio.py::test_sys_write_failure_is_surfaced; tests/test_stt_backend.py::test_daemon_stt_failure_is_surfaced
 threshold: 3
 rationale: Prevents silent data loss the user only discovers later — sys-audio frame drops, ongoing transcript-write failures, a dead Process Tap, a swallowed PortAudio re-init that breaks the mic (RC6), or a daemon-only STT failure vanishing instead of surfacing (M1: scarecrow's batch STT has no in-process fallback, so a daemon failure must reach the user, never be silently dropped).
+
+### INV-7 — Speaker identity is per-segment provenance: an ephemeral per-clustering `SPEAKER_xx` ordinal is never persisted as a durable cross-segment or cross-chunk identity.
+area: ["scarecrow/speaker_review.py", "scarecrow/speaker_bootstrap.py", "scarecrow/diarizer.py"]
+gate_test: tests/test_speaker_review.py::test_live_multi_segment_review_no_name_swap
+threshold: 3
+rationale: pyannote renumbers SPEAKER_xx independently per clustering unit (segment, and any pre-chunk), so treating a bare label as a stable identity conflates unrelated speakers — producing wrong names in summaries and, worse, admitting a wrong-person embedding into the voice-fingerprint library (F9/F9b; Tasks 12 + 10b). Prevents the biometric-provenance corruption class. Added 2026-07-17 (Tier B plan, warp review CR-7).
