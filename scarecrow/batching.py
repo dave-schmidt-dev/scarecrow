@@ -710,6 +710,30 @@ class BatchCoordinator:
         self._batch_window_start = elapsed
         self._sys_batch_window_start = elapsed
 
+    def reset_mic_window(self, elapsed: int) -> None:
+        """Reset ONLY the mic window-start to *elapsed*; sys is untouched.
+
+        app.py origin: ``_switch_input_device``'s ``_done`` (2140-ish,
+        currently 1692) — unlike ``reset_windows()``, this boundary is
+        mic-only (a device switch never touches the sys capture path)."""
+        self._batch_window_start = elapsed
+
+    def swap_window(self, source: str, elapsed: int) -> int:
+        """Read-swap *source*'s window-start to *elapsed*; return the OLD value.
+
+        For ``source`` in ``{"mic", "sys"}``. app.py origin: the
+        read-swap-submit sequence at ``action_mute_mic`` (1497-1498) /
+        ``action_mute_sys`` (1527-1528) — read the current window-start,
+        overwrite it with *elapsed*, then hand the OLD value to the caller to
+        key its boundary-drain submit."""
+        if source == "mic":
+            old = self._batch_window_start
+            self._batch_window_start = elapsed
+        else:
+            old = self._sys_batch_window_start
+            self._sys_batch_window_start = elapsed
+        return old
+
     def clear_force_drain(self) -> None:
         """app.py origin: ``action_mute_mic``'s discard-pending-flag
         interaction (1961) — a stale force-drain flag must not fire after

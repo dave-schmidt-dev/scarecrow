@@ -823,6 +823,42 @@ def test_clear_force_drain() -> None:
     assert coordinator._force_mic_drain_pending is False
 
 
+def test_reset_mic_window_touches_mic_only() -> None:
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    coordinator._batch_window_start = 1
+    coordinator._sys_batch_window_start = 2
+
+    coordinator.reset_mic_window(77)
+
+    assert coordinator._batch_window_start == 77
+    assert coordinator._sys_batch_window_start == 2  # untouched — mic-only
+
+
+def test_swap_window_mic_returns_old_value_and_stores_new() -> None:
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    coordinator._batch_window_start = 5
+
+    old = coordinator.swap_window("mic", 42)
+
+    assert old == 5  # negative control: would be 42 if this returned the NEW value
+    assert coordinator._batch_window_start == 42
+    assert coordinator._sys_batch_window_start == 0  # untouched
+
+
+def test_swap_window_sys_returns_old_value_and_stores_new() -> None:
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    coordinator._sys_batch_window_start = 9
+
+    old = coordinator.swap_window("sys", 100)
+
+    assert old == 9  # negative control: would be 100 if this returned the NEW value
+    assert coordinator._sys_batch_window_start == 100
+    assert coordinator._batch_window_start == 0  # untouched
+
+
 # ---------------------------------------------------------------------------
 # shutdown(wait, grace_seconds)
 # ---------------------------------------------------------------------------

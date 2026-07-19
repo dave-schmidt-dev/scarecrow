@@ -1494,8 +1494,7 @@ class ScarecrowApp(App[None]):
             if not self._batch.has_pending():
                 audio = self._audio_recorder.drain_buffer()
                 if audio is not None and len(audio) > 0:
-                    batch_elapsed = self._batch._batch_window_start
-                    self._batch._batch_window_start = self._elapsed
+                    batch_elapsed = self._batch.swap_window("mic", self._elapsed)
                     self._batch.submit("mic", audio, batch_elapsed)
             else:
                 self._audio_recorder.drain_buffer()
@@ -1524,8 +1523,7 @@ class ScarecrowApp(App[None]):
             if not self._batch.has_pending():
                 sys_audio = self._sys_capture.drain_buffer()
                 if sys_audio is not None and len(sys_audio) > 0:
-                    sys_elapsed = self._batch._sys_batch_window_start
-                    self._batch._sys_batch_window_start = self._elapsed
+                    sys_elapsed = self._batch.swap_window("sys", self._elapsed)
                     self._batch.submit("sys", sys_audio, sys_elapsed)
             else:
                 self._sys_capture.drain_buffer()
@@ -1689,7 +1687,7 @@ class ScarecrowApp(App[None]):
             self._current_segment = next_seg
             self._batch.drop_pending()
             self._mic_device_id = device_id
-            self._batch._batch_window_start = self._elapsed
+            self._batch.reset_mic_window(self._elapsed)
             self._session.append_event(
                 {
                     "type": "input_device_changed",
