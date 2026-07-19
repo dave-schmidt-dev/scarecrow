@@ -1,0 +1,327 @@
+"""Audio-device resolution and refresh — free functions + result dataclasses.
+
+Owns the pure PortAudio/CoreAudio resolvers ``ScarecrowApp`` used to re-derive
+device identity across a PortAudio device-table cycle (a Bluetooth
+unplug/replug renumbers every index, so identity must be re-resolved by
+*name*, not index) plus the two off-loop worker-thread bodies that rebuild
+recorders after a device switch or a stale-topology refresh.
+
+Extracted from ``scarecrow/app.py`` (Phase 4 of the ScarecrowApp
+decomposition — see
+``~/Documents/Projects/.plans/scarecrow/scarecrowapp-decomposition-2026-07-18.md``
+and ``scarecrowapp-decomposition-2026-07-18-tasks.md`` Task 4.1). Behavior-
+preserving over Phase 3 (``batching.py``, commit ``3076aa5``): every function
+body is a verbatim (or near-verbatim, where explicitly noted) port of the
+app.py method it replaces — see each docstring for the exact origin line
+ranges.
+
+Textual-free (pipeline.py-style free-function module, NOT a stateful
+class): the only scarecrow-internal, always-real import is
+``scarecrow.recorder.AudioRecorder`` (constructed by ``switch_input_device``);
+``scarecrow._coreaudio`` is imported at call time inside
+``snapshot_device_count`` (matching the app.py method's own local import, and
+letting tests patch ``scarecrow._coreaudio.list_device_ids`` unchanged).
+``sounddevice`` is likewise imported at call time inside ``refresh_devices``
+(never at module level) so a test's ``sys.modules["sounddevice"]`` patch
+takes effect. ``Config``/``SystemAudioCapture`` are imported only under
+``TYPE_CHECKING`` for type hints — this module never touches Textual, an
+App, or a reactive.
+
+Push-per-call DI: every function takes its dependencies (recorders, config,
+the pending-futures snapshot, and — for ``refresh_devices`` — a
+``build_recorders`` callable) as arguments. Nothing is held across calls;
+``ScarecrowApp`` keeps ALL state (``_ca_device_count``, ``_rotation_pending``,
+``_audio_recorder``, ``_sys_capture``, ``_mic_device_id``, ...) and the
+on-loop ``_done``/``_err`` appliers that mutate it. ``_run_teardown_off_loop``
+stays the sole off-loop dispatch chokepoint (INV-3) — this module supplies
+only the blocking bodies that already ran on a worker thread pre-extraction.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from scarecrow.recorder import AudioRecorder
+
+if TYPE_CHECKING:
+    from concurrent.futures import Future
+
+    from scarecrow.config import Config
+    from scarecrow.sys_audio import SystemAudioCapture
+
+log = logging.getLogger(__name__)
+
+
+_BT_KEYWORDS = (
+    "airpod",
+    "beats",
+    "bose",
+    "jabra",
+    "sony",
+    "jbl",
+    "sennheiser",
+    "plantronics",
+    "poly",
+    "anker",
+    "nothing ear",
+    "galaxy bud",
+)
+
+
+def is_bluetooth_input() -> tuple[bool, str]:
+    """Return (is_bt, device_name) for the current default input device.
+
+    app.py origin: ``_is_bluetooth_input`` (64-108), verbatim (already a
+    module-level function pre-extraction, just relocated).
+
+    Uses system_profiler SPBluetoothDataType for reliable transport-type
+    detection; falls back to keyword matching if that fails.
+    """
+    import json as _json
+    import subprocess
+
+    import sounddevice as sd
+
+    try:
+        dev_info = sd.query_devices(sd.default.device[0])
+        dev_name: str = (
+            dev_info.get("name", "") if isinstance(dev_info, dict) else str(dev_info)
+        )
+    except Exception:
+        return False, ""
+
+    # Primary: CoreAudio transport type via system_profiler
+    try:
+        result = subprocess.run(
+            ["system_profiler", "SPBluetoothDataType", "-json"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        data = _json.loads(result.stdout)
+        bt_section = data.get("SPBluetoothDataType", [{}])[0]
+        # Devices appear under various keys; check all device_title entries
+        bt_devices = bt_section.get("device_title", [])
+        bt_names = [next(iter(d.keys())) for d in bt_devices if isinstance(d, dict)]
+        for bt_name in bt_names:
+            if dev_name.startswith(bt_name) or bt_name.startswith(dev_name):
+                return True, dev_name
+        # system_profiler succeeded but device not found in BT list
+        return False, dev_name
+    except Exception:
+        pass
+
+    # Fallback: keyword match on device name
+    low = dev_name.lower()
+    if any(kw in low for kw in _BT_KEYWORDS):
+        return True, dev_name
+    return False, dev_name
+
+
+def device_name(sd, index: int | None) -> str | None:
+    """Return the PortAudio device name for *index*, or None.
+
+    app.py origin: ``_device_name`` staticmethod (1795-1804), verbatim
+    (``self`` dropped; ``sd`` stays a plain parameter as before).
+    """
+    if index is None:
+        return None
+    try:
+        info = sd.query_devices(index)
+        return info.get("name") if isinstance(info, dict) else None
+    except Exception:
+        return None
+
+
+def find_input_index_by_name(sd, name: str) -> int | None:
+    """Return the index of an input device whose name matches *name* exactly.
+
+    app.py origin: ``_find_input_index_by_name`` staticmethod (1806-1819),
+    verbatim.
+    """
+    try:
+        for i, dev in enumerate(sd.query_devices()):
+            if (
+                isinstance(dev, dict)
+                and dev.get("max_input_channels", 0) > 0
+                and dev.get("name", "") == name
+            ):
+                return i
+    except Exception:
+        return None
+    return None
+
+
+def find_tap_index(sd) -> int | None:
+    """Return the index of the Scarecrow tap aggregate device, or None.
+
+    app.py origin: ``_find_tap_index`` staticmethod (1821-1834), verbatim.
+    """
+    try:
+        for i, dev in enumerate(sd.query_devices()):
+            if (
+                isinstance(dev, dict)
+                and dev.get("max_input_channels", 0) > 0
+                and "scarecrow tap" in dev.get("name", "").lower()
+            ):
+                return i
+    except Exception:
+        return None
+    return None
+
+
+def snapshot_device_count() -> int | None:
+    """Return the live CoreAudio device count, or None on enumeration failure.
+
+    app.py origin: ``_snapshot_device_count`` (1783-1793) — was a method that
+    WROTE ``self._ca_device_count`` directly; as a free function it RETURNS
+    the count (or ``None``) and the caller assigns it. Same try/except +
+    debug-log shape, verbatim.
+    """
+    try:
+        from scarecrow import _coreaudio
+
+        return len(_coreaudio.list_device_ids())
+    except Exception:
+        log.debug("CoreAudio enumeration failed; device baseline unset", exc_info=True)
+        return None
+
+
+@dataclass(slots=True)
+class InputSwitchResult:
+    """Outcome of ``switch_input_device``'s worker-thread body.
+
+    app.py origin: ``_switch_input_device``'s ``_done`` (1753-1770) consumes
+    only the new recorder — a thin one-field wrapper (rather than returning
+    the bare ``AudioRecorder``) so this result shape matches
+    ``DeviceRefreshResult``'s and can grow a field later without changing
+    the call signature.
+    """
+
+    mic_recorder: AudioRecorder
+
+
+def switch_input_device(
+    *,
+    new_mic_path: Path,
+    device_id: int,
+    cfg: Config,
+    mic_muted: bool,
+    pre_futures: list[Future[str | None]],
+    old_recorder: AudioRecorder,
+) -> InputSwitchResult:
+    """Worker-thread body of ``ScarecrowApp._switch_input_device``.
+
+    app.py origin: ``_switch_input_device``'s ``_blocking`` (1733-1751),
+    verbatim. Waits (bounded, ``timeout=5``) on the futures that were
+    already in flight before the caller's on-loop drain; a timeout is
+    logged and otherwise ignored (matching the original — the new recorder
+    still starts). Stops the old recorder (exceptions suppressed — a failed
+    stop must not block starting the replacement), then constructs and
+    starts a new ``AudioRecorder`` on *device_id*. ``AudioRecorder.start()``
+    is a blocking PortAudio open and RAISES on failure — that propagates
+    through ``_run_teardown_off_loop`` to the caller's ``_err``, which never
+    advances ``_mic_device_id``/``_audio_recorder``.
+    """
+    for fut in pre_futures:
+        try:
+            fut.result(timeout=5)
+        except Exception:
+            log.warning("In-flight batch timed out during device switch")
+    with contextlib.suppress(Exception):
+        old_recorder.stop()
+    new_recorder = AudioRecorder(
+        output_path=new_mic_path,
+        sample_rate=cfg.RECORDING_SAMPLE_RATE,
+        device=device_id,
+        cfg=cfg,
+    )
+    new_recorder.start()  # PortAudio open — blocking; raises on failure
+    if mic_muted:
+        new_recorder.pause()
+    return InputSwitchResult(mic_recorder=new_recorder)
+
+
+@dataclass(slots=True)
+class DeviceRefreshResult:
+    """Outcome of ``refresh_devices``'s worker-thread body.
+
+    app.py origin: ``_sync_audio_devices_if_stale``'s ``_done`` (1959-1993)
+    consumes exactly these four fields (previously an unpacked 4-tuple).
+    """
+
+    new_tap_idx: int | None
+    new_mic_device_id: int | None
+    mic_recorder: AudioRecorder | None
+    sys_capture: SystemAudioCapture | None
+
+
+def refresh_devices(
+    *,
+    old_mic_recorder: AudioRecorder | None,
+    old_sys_capture: SystemAudioCapture | None,
+    tap_handle,
+    pinned_mic_name: str | None,
+    next_seg: int,
+    build_recorders: Callable[
+        ..., tuple[AudioRecorder | None, SystemAudioCapture | None]
+    ],
+) -> DeviceRefreshResult:
+    """Worker-thread body of ``ScarecrowApp._sync_audio_devices_if_stale``.
+
+    app.py origin: ``_sync_audio_devices_if_stale``'s ``_blocking``
+    (1922-1957), verbatim except ``self._find_tap_index``/
+    ``self._find_input_index_by_name`` become direct calls to this module's
+    ``find_tap_index``/``find_input_index_by_name``, and
+    ``self._build_recorders_for_segment`` is injected as *build_recorders*
+    (that builder stays on ``ScarecrowApp`` this phase — Phase 5.1 moves it
+    to ``capture.py``).
+
+    PM-1/CR-1 (INV-6): the PortAudio re-init (``sd._terminate()`` /
+    ``sd._initialize()``) is deliberately NOT wrapped in
+    ``contextlib.suppress`` — a failure here MUST raise so it propagates
+    through ``_run_teardown_off_loop`` to the caller's ``_err``, which
+    leaves ``_ca_device_count`` at its stale value for the next tick's
+    retry, instead of this being silently marked "refreshed".
+    """
+    import sounddevice as sd
+
+    if old_mic_recorder is not None:
+        with contextlib.suppress(Exception):
+            old_mic_recorder.stop()
+    if old_sys_capture is not None:
+        with contextlib.suppress(Exception):
+            old_sys_capture.stop()
+
+    # Cycle PortAudio so it re-enumerates the live CoreAudio device list.
+    sd._terminate()
+    sd._initialize()
+
+    # Re-resolve indices renumbered by the cycle.
+    new_tap_idx = None
+    if tap_handle is not None:
+        new_tap_idx = find_tap_index(sd)
+        if new_tap_idx is None:
+            log.warning("Sys-tap device not found after refresh")
+    new_mic_device_id = None
+    if pinned_mic_name is not None:
+        # None here means the pinned mic is gone → fall back to default.
+        new_mic_device_id = find_input_index_by_name(sd, pinned_mic_name)
+
+    mic_recorder, sys_capture = build_recorders(
+        next_seg,
+        mic_device_id=new_mic_device_id,
+        tap_handle=tap_handle if new_tap_idx is not None else None,
+        tap_device_index=new_tap_idx,
+    )
+    return DeviceRefreshResult(
+        new_tap_idx=new_tap_idx,
+        new_mic_device_id=new_mic_device_id,
+        mic_recorder=mic_recorder,
+        sys_capture=sys_capture,
+    )

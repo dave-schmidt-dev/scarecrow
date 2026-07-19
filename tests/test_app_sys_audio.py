@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from scarecrow import devices
 from scarecrow.app import AppState, InfoBar, ScarecrowApp
 from scarecrow.audio_tap import AudioProcess
 from tests.helpers import _mock_recorder, _mock_sys_capture, _mock_transcriber, _sys_app
@@ -1279,7 +1280,7 @@ async def test_refresh_rebuilds_sys_capture_with_reresolved_tap_index(
     re-resolved tap index, not the stale pre-cycle ``tap_handle.device_index``.
 
     Regression: ``_blocking()`` re-resolved the tap's new index via
-    ``_find_tap_index()`` but still passed the (unmodified) ``tap_handle``
+    ``find_tap_index()`` but still passed the (unmodified) ``tap_handle``
     into ``_build_recorders_for_segment()``, which read
     ``tap_handle.device_index`` — the stale value, since that attribute is
     only overwritten later in ``_done()``, after the rebuild already ran.
@@ -1292,7 +1293,7 @@ async def test_refresh_rebuilds_sys_capture_with_reresolved_tap_index(
     mock_session.return_value = MagicMock()
 
     mock_sd = MagicMock()
-    mock_sd.query_devices.return_value = []  # _find_tap_index is mocked directly below
+    mock_sd.query_devices.return_value = []  # find_tap_index is mocked directly below
 
     # Tap starts pinned at the stale index (8) — mirrors the real crash log.
     stale_tap_handle = MagicMock(device_index=8, tap_id=1, aggregate_id=2)
@@ -1300,7 +1301,7 @@ async def test_refresh_rebuilds_sys_capture_with_reresolved_tap_index(
     with (
         patch.dict("sys.modules", {"sounddevice": mock_sd}),
         patch("scarecrow._coreaudio.list_device_ids") as mock_ids,
-        patch.object(ScarecrowApp, "_find_tap_index", return_value=5),
+        patch.object(devices, "find_tap_index", return_value=5),
     ):
         mock_ids.return_value = [1, 2, 3, 4]  # baseline: 4 devices at record start
         async with _sys_app(tap_handle=stale_tap_handle).run_test() as pilot:
@@ -1373,13 +1374,13 @@ async def test_sync_audio_devices_if_stale_ordered_call_journal(
         patch.dict("sys.modules", {"sounddevice": mock_sd}),
         patch("scarecrow._coreaudio.list_device_ids") as mock_ids,
         patch.object(
-            ScarecrowApp,
-            "_find_tap_index",
+            devices,
+            "find_tap_index",
             side_effect=_record_call_returning(journal, "re-resolve-tap", 5),
         ),
         patch.object(
-            ScarecrowApp,
-            "_find_input_index_by_name",
+            devices,
+            "find_input_index_by_name",
             side_effect=_record_call_returning(journal, "re-resolve-mic", 7),
         ),
     ):
@@ -1391,7 +1392,7 @@ async def test_sync_audio_devices_if_stale_ordered_call_journal(
             assert app.state is AppState.RECORDING
             assert app._ca_device_count == 4
 
-            app._mic_device_id = 3  # pinned mic, resolvable via _device_name
+            app._mic_device_id = 3  # pinned mic, resolvable via device_name
 
             # Journal only the REFRESH's own calls, not the initial start's.
             app._audio_recorder.drain_to_silence.side_effect = _record_call(
@@ -1444,10 +1445,11 @@ async def test_sync_audio_devices_if_stale_ordered_call_journal(
 # ---------------------------------------------------------------------------
 
 
+@patch("scarecrow.devices.AudioRecorder")
 @patch("scarecrow.app.AudioRecorder")
 @patch("scarecrow.app.Session")
 async def test_switch_input_device_opens_requested_device_id(
-    mock_session, mock_rec
+    mock_session, mock_rec, mock_switch_rec
 ) -> None:
     """The rebuilt recorder opens the EXACT requested device id.
 
@@ -1455,6 +1457,13 @@ async def test_switch_input_device_opens_requested_device_id(
     pass even if the wrong device were physically opened, since that field
     is set independently of the ``AudioRecorder(device=...)`` call — this
     inspects the actual constructor call instead.
+
+    Two DISTINCT ``AudioRecorder`` bindings are patched: the initial
+    recorder is built by ``_build_recorders_for_segment`` (still in app.py,
+    using ``scarecrow.app.AudioRecorder``), while the switch's replacement
+    recorder is built by ``devices.switch_input_device`` (using its own
+    ``scarecrow.devices.AudioRecorder`` import) — Phase 4 moved that
+    construction out of app.py.
     """
     initial_recorder = _mock_recorder()
     initial_recorder._opened_device_id = 2
@@ -1474,18 +1483,18 @@ async def test_switch_input_device_opens_requested_device_id(
 
             requested_device_id = 7
             new_recorder = _mock_recorder()
-            mock_rec.reset_mock(return_value=True, side_effect=True)
-            mock_rec.return_value = new_recorder
+            mock_switch_rec.return_value = new_recorder
 
             app._switch_input_device(requested_device_id)
             await pilot.app.workers.wait_for_complete()
 
             # The NEW recorder must have been constructed with the exact
             # requested device id — not the old one, not a default.
-            mock_rec.assert_called_once()
-            _, kwargs = mock_rec.call_args
+            mock_switch_rec.assert_called_once()
+            _, kwargs = mock_switch_rec.call_args
             assert kwargs["device"] == requested_device_id, (
-                f"Expected device={requested_device_id}, got: {mock_rec.call_args}"
+                f"Expected device={requested_device_id}, "
+                f"got: {mock_switch_rec.call_args}"
             )
             new_recorder.start.assert_called_once()
             assert app._audio_recorder is new_recorder
