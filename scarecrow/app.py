@@ -1850,28 +1850,28 @@ class ScarecrowApp(App[None]):
             self._sys_vad_transcribe()
             self._vad_transcribe()
             self.state = AppState.PAUSED
+            # Force-flush any remaining pre-pause audio that VAD couldn't
+            # drain (e.g. speech without a silence boundary). This
+            # prevents stale audio from contaminating post-resume
+            # transcription. Sys is flushed+submitted before mic (echo
+            # ordering). Each source is gated by its own per-source busy
+            # check inside _submit_batch_transcription (via
+            # _reap_source_future) rather than the shared _batch_futures
+            # set — a busy mic slot can no longer cause the sys buffer to
+            # be silently discarded, and vice versa.
+            if self._sys_capture is not None:
+                sys_audio = self._sys_capture.drain_buffer()
+                if sys_audio is not None and len(sys_audio) > 0:
+                    sys_elapsed = self._sys_batch_window_start
+                    self._sys_batch_window_start = self._elapsed
+                    self._submit_batch_transcription(
+                        sys_audio, sys_elapsed, source="sys"
+                    )
+                try:
+                    self._sys_capture.pause()
+                except Exception:
+                    log.warning("Failed to pause system audio", exc_info=True)
             if self._audio_recorder is not None:
-                # Force-flush any remaining pre-pause audio that VAD couldn't
-                # drain (e.g. speech without a silence boundary). This
-                # prevents stale audio from contaminating post-resume
-                # transcription. Sys is flushed+submitted before mic (echo
-                # ordering). Each source is gated by its own per-source busy
-                # check inside _submit_batch_transcription (via
-                # _reap_source_future) rather than the shared _batch_futures
-                # set — a busy mic slot can no longer cause the sys buffer to
-                # be silently discarded, and vice versa.
-                if self._sys_capture is not None:
-                    sys_audio = self._sys_capture.drain_buffer()
-                    if sys_audio is not None and len(sys_audio) > 0:
-                        sys_elapsed = self._sys_batch_window_start
-                        self._sys_batch_window_start = self._elapsed
-                        self._submit_batch_transcription(
-                            sys_audio, sys_elapsed, source="sys"
-                        )
-                    try:
-                        self._sys_capture.pause()
-                    except Exception:
-                        log.warning("Failed to pause system audio", exc_info=True)
                 audio = self._audio_recorder.drain_buffer()
                 if audio is not None and len(audio) > 0:
                     batch_elapsed = self._batch_window_start
@@ -1888,21 +1888,18 @@ class ScarecrowApp(App[None]):
 
         if self.state is AppState.PAUSED:
             self.state = AppState.RECORDING
-            if self._audio_recorder is not None:
-                # Only resume sources that aren't muted
-                if not self._mic_muted:
-                    try:
-                        self._audio_recorder.resume()
-                    except Exception as exc:
-                        log.exception("Failed to resume audio recorder")
-                        self._set_status(
-                            f"Could not resume recorder: {exc}", error=True
-                        )
-                if self._sys_capture is not None and not self._sys_muted:
-                    try:
-                        self._sys_capture.resume()
-                    except Exception:
-                        log.warning("Failed to resume system audio", exc_info=True)
+            # Only resume sources that aren't muted
+            if self._audio_recorder is not None and not self._mic_muted:
+                try:
+                    self._audio_recorder.resume()
+                except Exception as exc:
+                    log.exception("Failed to resume audio recorder")
+                    self._set_status(f"Could not resume recorder: {exc}", error=True)
+            if self._sys_capture is not None and not self._sys_muted:
+                try:
+                    self._sys_capture.resume()
+                except Exception:
+                    log.warning("Failed to resume system audio", exc_info=True)
             self._write_resume_marker()
             self._batch_countdown = BATCH_INTERVAL_SECONDS
             self._last_divider_elapsed = -self._cfg.DIVIDER_INTERVAL
@@ -3254,14 +3251,13 @@ class ScarecrowApp(App[None]):
             self._batch_timer.pause()
 
     def _cleanup_stop_recorder(self, include_ui: bool) -> None:
-        if self._audio_recorder is None:
-            return
-        try:
-            self._audio_recorder.stop()
-        except Exception as exc:
-            log.exception("Failed to stop audio recorder")
-            if include_ui:
-                self._show_error(f"Could not stop audio recorder: {exc}")
+        if self._audio_recorder is not None:
+            try:
+                self._audio_recorder.stop()
+            except Exception as exc:
+                log.exception("Failed to stop audio recorder")
+                if include_ui:
+                    self._show_error(f"Could not stop audio recorder: {exc}")
         if self._sys_capture is not None:
             try:
                 self._sys_capture.stop()

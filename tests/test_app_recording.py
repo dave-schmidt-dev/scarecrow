@@ -11,7 +11,13 @@ import numpy as np
 
 from scarecrow.app import AppState, ScarecrowApp
 from scarecrow.session import Session
-from tests.helpers import _app, _mock_recorder, _mock_sys_capture, _mock_transcriber
+from tests.helpers import (
+    _app,
+    _mock_recorder,
+    _mock_sys_capture,
+    _mock_transcriber,
+    _sys_app,
+)
 
 # ---------------------------------------------------------------------------
 # Stop recording transitions
@@ -717,6 +723,87 @@ async def test_pause_flushes_remaining_audio_buffer(
         assert app.state is AppState.PAUSED
         # drain_buffer must have been called to flush pre-pause audio
         mock_rec.drain_buffer.assert_called()
+
+
+# ---------------------------------------------------------------------------
+# Task 2.3 (CR-2 / D3; INV-1 + INV-4): mic-independent sys lifecycle —
+# pause/resume must not skip sys handling when mic is absent
+# ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_pause_drains_and_pauses_sys_when_mic_absent(
+    mock_session_cls, mock_recorder_cls, mock_sac_cls
+) -> None:
+    """action_pause must drain+submit and pause sys audio even when mic is
+    absent (mic=None, sys=running is reachable via
+    _build_recorders_for_segment's per-slot failure tolerance — Task 1.3(c)).
+
+    Pre-Task-2.3, the sys drain/submit/pause block was nested under
+    ``if self._audio_recorder is not None:`` alongside the mic block — with
+    mic absent, sys could never be drained or paused, leaking a running sys
+    capture across the pause boundary.
+    """
+    mock_recorder_cls.return_value = _mock_recorder()
+    mock_sys = _mock_sys_capture()
+    mock_sys.drain_to_silence.return_value = None
+    mock_sys.drain_buffer.return_value = np.zeros(4000, dtype=np.float32)
+    mock_sac_cls.return_value = mock_sys
+    mock_session_cls.return_value = MagicMock()
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        assert app.state is AppState.RECORDING
+
+        # Simulate mic construction having failed for this segment while sys
+        # succeeded — a state _build_recorders_for_segment can produce.
+        app._audio_recorder = None
+
+        app.action_pause()
+        await pilot.pause()
+
+        assert app.state is AppState.PAUSED
+        mock_sys.drain_buffer.assert_called()
+        mock_sys.pause.assert_called_once()
+
+
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_resume_resumes_sys_when_mic_absent(
+    mock_session_cls, mock_recorder_cls, mock_sac_cls
+) -> None:
+    """action_pause's resume branch must resume sys audio even when mic is
+    absent.
+
+    Pre-Task-2.3, sys resume was nested under ``if self._audio_recorder is
+    not None:`` alongside the mic resume — with mic absent, sys could never
+    be resumed after a pause.
+    """
+    mock_recorder_cls.return_value = _mock_recorder()
+    mock_sys = _mock_sys_capture()
+    mock_sac_cls.return_value = mock_sys
+    mock_session_cls.return_value = MagicMock()
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        assert app.state is AppState.RECORDING
+
+        app._audio_recorder = None
+        app.state = AppState.PAUSED
+        mock_sys.resume.reset_mock()
+
+        app.action_pause()
+        await pilot.pause()
+
+        assert app.state is AppState.RECORDING
+        mock_sys.resume.assert_called_once()
 
 
 # ---------------------------------------------------------------------------

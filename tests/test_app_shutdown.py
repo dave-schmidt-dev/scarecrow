@@ -349,6 +349,41 @@ def test_cleanup_after_exit_step_order_and_no_swallowed_errors(tmp_path: Path) -
 
 
 # ---------------------------------------------------------------------------
+# Task 2.3 (CR-2 / D3; INV-1 + INV-4): mic-independent sys lifecycle —
+# _cleanup_stop_recorder must not skip sys teardown when mic is absent
+# ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.audio_tap.destroy_system_tap")
+def test_cleanup_stop_recorder_stops_sys_and_destroys_tap_when_mic_absent(
+    mock_destroy_tap,
+) -> None:
+    """With mic=None and sys running, _cleanup_stop_recorder must still stop
+    the sys capture and destroy the Process Tap.
+
+    Regression: _build_recorders_for_segment tolerates per-slot failure
+    (Task 1.3(c)), so mic=None/sys=running is reachable in production. The
+    pre-Task-2.3 code opened with ``if self._audio_recorder is None: return``,
+    which skipped the sys ``.stop()`` and ``destroy_system_tap(...)`` calls
+    that follow — leaking the sys writer and the Process Tap forever whenever
+    mic construction failed but sys succeeded.
+    """
+    sys_capture = _mock_sys_capture()
+    tap_handle = MagicMock(device_index=3, tap_id=1, aggregate_id=2)
+
+    app = ScarecrowApp(transcriber=_mock_transcriber())
+    app._audio_recorder = None
+    app._sys_capture = sys_capture
+    app._tap_handle = tap_handle
+
+    app._cleanup_stop_recorder(include_ui=False)
+
+    sys_capture.stop.assert_called_once()
+    mock_destroy_tap.assert_called_once_with(tap_handle)
+    assert app._tap_handle is None, "tap handle must be cleared after teardown"
+
+
+# ---------------------------------------------------------------------------
 # Audit gap: _wait_for_batch_workers must not block forever
 # ---------------------------------------------------------------------------
 
