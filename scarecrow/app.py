@@ -1507,8 +1507,10 @@ class ScarecrowApp(App[None]):
                     text = executor.submit(fn, sys_audio, sys_elapsed).result(
                         timeout=30
                     )
-                except Exception:
+                except Exception as exc:
                     log.exception("Final sys batch transcription failed")
+                    if include_ui:
+                        self._show_error(f"Final sys batch transcription failed: {exc}")
                     text = None
                 if text:
                     self._record_transcript(

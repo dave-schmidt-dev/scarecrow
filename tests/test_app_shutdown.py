@@ -811,6 +811,30 @@ def test_flush_final_batch_handles_transcription_error() -> None:
     assert "GPU OOM" in errors[0]
 
 
+def test_flush_final_batch_handles_sys_transcription_error() -> None:
+    """_flush_final_batch must catch sys-branch transcription errors and surface
+    them via _show_error, mirroring the mic-branch surfacing behavior."""
+    import numpy as np
+
+    sys_capture = _mock_sys_capture()
+    sys_capture.drain_buffer.return_value = np.zeros(16000, dtype=np.float32)
+
+    transcriber = _mock_transcriber()
+    transcriber.transcribe_batch.side_effect = RuntimeError("GPU OOM")
+
+    app = ScarecrowApp(transcriber=transcriber)
+    app._sys_capture = sys_capture
+
+    errors: list[str] = []
+    app._show_error = lambda msg: errors.append(msg)  # type: ignore[method-assign]
+
+    # Must not raise
+    app._flush_final_batch(include_ui=True)
+
+    assert len(errors) == 1
+    assert "GPU OOM" in errors[0]
+
+
 # ---------------------------------------------------------------------------
 # Bug: shutdown metrics not visible — TUI exits too fast.
 # Metrics must be saved to app._shutdown_summary for __main__.py to print.
