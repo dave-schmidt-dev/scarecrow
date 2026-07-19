@@ -37,6 +37,46 @@ def test_directory_name_format(tmp_path: Path) -> None:
     session.finalize()
 
 
+def test_explicit_name_is_used_verbatim(tmp_path: Path) -> None:
+    """An explicit ``name=`` is the directory basename verbatim.
+
+    Regression (single source of truth): __main__'s startup banner and this
+    __init__ used to each call ``datetime.now()`` independently, so the path
+    the banner advertised could differ from the directory actually created by
+    a whole second when the two reads straddled a second boundary. __main__
+    now computes the timestamp ONCE and threads it in as ``name``; this pins
+    that Session honors it exactly instead of stamping its own clock read.
+    """
+    session = Session(base_dir=tmp_path, name="2026-07-19_11-24-40")
+    assert session.session_dir.name == "2026-07-19_11-24-40"
+    assert session.session_dir == tmp_path / "2026-07-19_11-24-40"
+    session.finalize()
+
+
+def test_name_none_falls_back_to_timestamp(tmp_path: Path) -> None:
+    """name=None (the default) preserves the original creation-time stamp."""
+    session = Session(base_dir=tmp_path, name=None)
+    pattern = r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$"
+    assert re.match(pattern, session.session_dir.name)
+    session.finalize()
+
+
+def test_explicit_name_collision_appends_counter(tmp_path: Path) -> None:
+    """Two sessions with the same explicit name never clobber each other.
+
+    The pre-existing FileExistsError collision guard must still fire when the
+    name is caller-supplied (not just for same-second auto-stamps), so a rare
+    same-name second launch gets a ``-N`` suffix instead of failing or reusing
+    a live directory.
+    """
+    s1 = Session(base_dir=tmp_path, name="2026-07-19_11-24-40")
+    s2 = Session(base_dir=tmp_path, name="2026-07-19_11-24-40")
+    assert s1.session_dir.name == "2026-07-19_11-24-40"
+    assert s2.session_dir.name == "2026-07-19_11-24-40-2"
+    s1.finalize()
+    s2.finalize()
+
+
 def test_audio_path(tmp_path: Path) -> None:
     """audio_path returns audio.wav inside the session directory."""
     session = Session(base_dir=tmp_path)

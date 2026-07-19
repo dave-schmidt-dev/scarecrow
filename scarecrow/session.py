@@ -56,6 +56,7 @@ class Session:
         base_dir: Path | None = None,
         *,
         cfg: Config | None = None,
+        name: str | None = None,
     ) -> None:
         if base_dir is None:
             if cfg is not None:
@@ -63,8 +64,22 @@ class Session:
             else:
                 base_dir = Path("recordings")
 
+        # ``now`` remains the real creation moment, used below for the
+        # session_start event + active-marker timestamps (audit records of when
+        # the session was actually created).
         now = datetime.now()
-        base = now.strftime("%Y-%m-%d_%H-%M-%S")
+        # Single source of truth for the session's directory *name*. The caller
+        # (``ScarecrowApp`` via ``__main__``) generates the launch timestamp
+        # ONCE and threads it in as ``name`` so the startup banner's advertised
+        # path matches the directory actually created here. Without a shared
+        # value the banner computes its own ``datetime.now()`` and this __init__
+        # computes another, so the two race across a second boundary and the
+        # banner advertises a path that never gets made. ``name=None`` (the
+        # default, e.g. tests / direct construction) preserves the original
+        # behavior of stamping the creation time into the basename. ``name``
+        # must be a single path component (no separators) — it is the sole
+        # directory basename.
+        base = name if name is not None else now.strftime("%Y-%m-%d_%H-%M-%S")
         session_dir = base_dir / base
         counter = 1
         while True:

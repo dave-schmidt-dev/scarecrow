@@ -50,6 +50,35 @@ async def test_stop_recording_transitions_to_idle(
 
 @patch("scarecrow.app.AudioRecorder")
 @patch("scarecrow.app.Session")
+async def test_start_recording_threads_session_dir_name_to_session(
+    mock_session_cls, mock_recorder_cls
+) -> None:
+    """The launch-time dir name from __main__ must reach ``Session(name=...)``.
+
+    Regression (single source of truth): the startup banner and Session each
+    computed their own ``datetime.now()``, so the advertised path could differ
+    from the created directory by a second. __main__ now threads ONE timestamp
+    as ``session_dir_name``; this pins that the app forwards it verbatim to
+    Session rather than letting Session stamp an independent clock read. Fails
+    against the old code, which called ``Session(base_dir=...)`` with no name.
+    """
+    mock_recorder_cls.return_value = _mock_recorder()
+    mock_session_cls.return_value = MagicMock()
+
+    app = ScarecrowApp(
+        transcriber=_mock_transcriber(), session_dir_name="2026-07-19_11-24-40"
+    )
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        app = pilot.app  # type: ignore[assignment]
+        app._start_recording()
+        await pilot.pause(delay=0.3)
+
+    assert mock_session_cls.call_args.kwargs.get("name") == "2026-07-19_11-24-40"
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
 async def test_stop_recording_finalizes_session(
     mock_session_cls, mock_recorder_cls
 ) -> None:

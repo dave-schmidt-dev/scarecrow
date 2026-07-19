@@ -490,9 +490,13 @@ def main() -> None:
         with contextlib.suppress(OSError):
             os.chmod(library_path, 0o600)
 
-    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    # Compute the session's directory basename ONCE here and thread it into
+    # ScarecrowApp (→ Session) below, so the path advertised on the next line
+    # is the exact directory that gets created — not a separate datetime.now()
+    # that races this one across a second boundary.
+    session_dir_name = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     print(f"  Recordings:   {recordings_dir}/", flush=True)
-    print(f"  This session: {recordings_dir}/{timestamp}/", flush=True)
+    print(f"  This session: {recordings_dir}/{session_dir_name}/", flush=True)
     print(flush=True)
 
     print("  Preparing…", flush=True)
@@ -526,6 +530,7 @@ def main() -> None:
         mic_muted=mic_muted,
         sys_muted=sys_muted,
         tap_handle=tap_handle,
+        session_dir_name=session_dir_name,
     )
     try:
         app.run()

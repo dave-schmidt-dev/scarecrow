@@ -421,9 +421,15 @@ class ScarecrowApp(App[None]):
         mic_muted: bool = False,
         sys_muted: bool = False,
         tap_handle: object | None = None,
+        session_dir_name: str | None = None,
     ) -> None:
         super().__init__()
         self._cfg = cfg or config.config
+        # Launch-time directory basename advertised by __main__'s startup
+        # banner, threaded in so the created session dir matches it exactly
+        # (single source of truth). None → Session stamps its own creation
+        # time (unchanged behavior for tests / direct construction).
+        self._session_dir_name: str | None = session_dir_name
         self._session: Session | None = None
         self._audio_recorder: AudioRecorder | None = None
         self._sys_audio_enabled = sys_audio
@@ -1266,7 +1272,10 @@ class ScarecrowApp(App[None]):
             log.warning("No tap handle — system audio disabled")
 
         try:
-            self._session = Session(base_dir=self._cfg.DEFAULT_RECORDINGS_DIR)
+            self._session = Session(
+                base_dir=self._cfg.DEFAULT_RECORDINGS_DIR,
+                name=self._session_dir_name,
+            )
         except Exception as exc:
             log.exception("Failed to create recording session directory")
             self._show_error(f"Could not create session: {exc}")
