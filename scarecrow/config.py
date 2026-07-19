@@ -71,6 +71,15 @@ def _parse_pdf_report_enabled(value: str) -> bool:
     )
 
 
+def _parse_aec_enabled(value: str) -> bool:
+    normalized = value.strip().lower()
+    if normalized in ("1", "true", "yes", "on"):
+        return True
+    if normalized in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"SCARECROW_AEC must be a boolean (true/false), got {value!r}")
+
+
 def _parse_segment_duration_seconds(value: str) -> int:
     try:
         seconds = int(value)
@@ -267,6 +276,16 @@ class Config:
     PDF_REPORT_ENABLED: bool = field(
         default_factory=lambda: _parse_pdf_report_enabled(
             os.environ.get("SCARECROW_PDF_REPORT_ENABLED", "true")
+        )
+    )
+
+    # Signal-level AEC (Stage C) — mic+tap aggregate + AEC3 cleans the mic
+    # column before STT. DEFAULT OFF until the Phase-4 owner hardware gate
+    # (per project CLAUDE.md) confirms bleed elimination on a real session.
+    # `--no-aec` (scarecrow/__main__.py) is the permanent escape hatch.
+    AEC_ENABLED: bool = field(
+        default_factory=lambda: _parse_aec_enabled(
+            os.environ.get("SCARECROW_AEC", "false")
         )
     )
 

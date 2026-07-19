@@ -378,6 +378,7 @@ recording options:
   --no-sys-audio               Disable system audio capture
   --mic-only                   Start with system audio muted
   --sys-only                   Start with microphone muted
+  --no-aec                     Disable signal-level echo cancellation
   --debug                      Raise debug.log level to DEBUG (default: WARNING)
 
 reprocess options:
@@ -442,6 +443,13 @@ def main() -> None:
     # Remove legacy flag if present
     if "--sys-audio" in sys.argv:
         sys.argv.remove("--sys-audio")
+
+    # Signal-level AEC is off by default (SCARECROW_AEC); --no-aec is the
+    # permanent escape hatch, forcing it off regardless of the env var even
+    # after the default eventually flips on (Phase 4 owner gate).
+    if "--no-aec" in sys.argv:
+        sys.argv.remove("--no-aec")
+        os.environ["SCARECROW_AEC"] = "false"
 
     # Launch with one source muted
     mic_muted = False

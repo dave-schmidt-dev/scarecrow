@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from scarecrow import config
+from scarecrow.audio_util import finalize_audio
 from scarecrow.config import Config
 
 if TYPE_CHECKING:
@@ -333,16 +334,16 @@ class AudioRecorder:
             raise
 
     def _finalize_audio(self, chunks: list[np.ndarray]) -> np.ndarray:
-        """Concatenate int16 chunks → float32, downsampled to STT rate if needed."""
-        combined = np.concatenate(chunks, axis=0).squeeze()
-        audio = combined.astype(np.float32) / 32768.0
-        if self._sample_rate != self._stt_sample_rate:
-            duration = len(audio) / self._sample_rate
-            new_length = int(duration * self._stt_sample_rate)
-            old_times = np.linspace(0, duration, num=len(audio), endpoint=False)
-            new_times = np.linspace(0, duration, num=new_length, endpoint=False)
-            audio = np.interp(new_times, old_times, audio).astype(np.float32)
-        return audio
+        """Concatenate int16 chunks → float32, downsampled to STT rate if needed.
+
+        Delegates to the shared ``finalize_audio`` (PM-5) so the resample/
+        normalize logic is not duplicated with the AEC tap capture path
+        (``scarecrow/aec_capture.py``, Stage C), which finalizes already-float32
+        audio instead of int16.
+        """
+        return finalize_audio(
+            chunks, self._sample_rate, self._stt_sample_rate, input_format="int16"
+        )
 
     def drain_buffer(self) -> np.ndarray | None:
         """Return accumulated audio since last drain, or None if empty.

@@ -12,6 +12,8 @@ Public API
 ----------
 - ``create_system_tap() -> TapHandle | None``
 - ``destroy_system_tap(handle: TapHandle) -> None``
+- ``create_mic_tap_aggregate(mic_uid) -> MicTapHandle | None``
+- ``destroy_mic_tap_aggregate(handle: MicTapHandle) -> None``
 """
 
 from __future__ import annotations
@@ -310,6 +312,279 @@ def _atexit_cleanup() -> None:
 
         with contextlib.suppress(Exception):
             destroy_system_tap(_active_handle)
+
+
+# ---------------------------------------------------------------------------
+# Mic + Process Tap aggregate (signal-level AEC — Stage C)
+# ---------------------------------------------------------------------------
+
+# Module-level safety net: tracks the active mic+tap handle so atexit can
+# clean up even if the caller never reaches its own teardown path. Separate
+# from ``_active_handle`` above (that one tracks the tap-only aggregate) since
+# the two aggregates are independent and can coexist.
+_active_mic_tap_handle: MicTapHandle | None = None
+
+
+@dataclass
+class MicTapHandle:
+    """Opaque handle for an active mic+tap aggregate device and its Process Tap.
+
+    The aggregate combines a microphone (near-end, clock master) and a
+    global system-audio Process Tap (far-end reference, drift-compensated)
+    in one private CoreAudio aggregate device, so a single
+    ``sounddevice.InputStream`` opened on it delivers mic and tap
+    frame-locked — no independent-clock-domain drift between them.
+    """
+
+    tap_id: int
+    tap_uuid: str
+    aggregate_id: int
+    aggregate_uid: str
+    aggregate_name: str
+    device_index: int
+    mic_uid: str
+    mic_channels: int
+    tap_channels: int
+
+
+def _find_device_by_uid(uid: str) -> int | None:
+    """Return the CoreAudio AudioObjectID whose device UID matches, or None.
+
+    Used to fail fast with a clear log message if ``mic_uid`` doesn't
+    resolve to a real device, rather than letting
+    ``AudioHardwareCreateAggregateDevice`` fail opaquely with the UID buried
+    in a sub-dictionary.
+    """
+    from scarecrow._coreaudio import (
+        PROP_DEVICE_UID,
+        get_string_property,
+        list_device_ids,
+    )
+
+    for device_id in list_device_ids():
+        if get_string_property(device_id, PROP_DEVICE_UID) == uid:
+            return device_id
+    return None
+
+
+def create_mic_tap_aggregate(
+    mic_uid: str = "BuiltInMicrophoneDevice",
+) -> MicTapHandle | None:
+    """Create a private aggregate combining a mic and a system-audio Process Tap.
+
+    The mic sub-device is the clock master
+    (``kAudioAggregateDeviceMainSubDeviceKey``); the tap is drift-compensated
+    (``kAudioSubTapDriftCompensationKey=1``), so the aggregate follows the
+    mic's clock and CoreAudio keeps the tap locked to it — eliminating the
+    independent-clock-domain drift between a separately-opened mic stream and
+    tap stream. Validated in the Stage C / Step 2 spike
+    (``benchmarks/aec_spike/mic_tap_aggregate.py``): instantiates cleanly,
+    ~87 ppm residual live drift, 6→0 bleed lines / 31.97 dB ERLE with AEC3.
+
+    Mirrors ``create_system_tap``'s conventions exactly (same PyObjC calls,
+    same global-stereo-mix tap description, same macOS-version guard, same
+    lazy imports) — only the aggregate description differs (adds the mic as
+    a sub-device + clock master).
+
+    Args:
+        mic_uid: CoreAudio device UID of the microphone to use as both a
+            sub-device and the clock master. Defaults to the built-in mic's
+            verified UID.
+
+    Returns:
+        A ``MicTapHandle`` on success, or ``None`` if the aggregate cannot be
+        created (wrong macOS version, missing PyObjC, ``mic_uid`` not found,
+        permission denied, aggregate device creation failure, tap format
+        unreadable, etc.). The caller should treat ``None`` as "signal-level
+        AEC unavailable" and degrade gracefully (fall back to the raw mic
+        recorder) — this function never raises.
+    """
+    global _active_mic_tap_handle
+
+    if not _check_macos_version():
+        ver = platform.mac_ver()[0] or "unknown"
+        log.warning(
+            "Mic+tap aggregate requires macOS %d.%d+ (Process Tap API). Current: %s",
+            *_MIN_MACOS,
+            ver,
+        )
+        return None
+
+    try:
+        import CoreAudio
+    except ImportError:
+        log.warning(
+            "pyobjc-framework-CoreAudio not installed — mic+tap aggregate unavailable"
+        )
+        return None
+
+    from scarecrow._coreaudio import (
+        cfarray,
+        cfarray_append,
+        cfdict,
+        cfdict_set,
+        cfnum,
+        cfstr,
+        create_aggregate_device,
+        destroy_aggregate_device,
+        get_tap_format,
+        set_device_buffer_size,
+        set_device_sample_rate,
+    )
+
+    mic_device_id = _find_device_by_uid(mic_uid)
+    if mic_device_id is None:
+        log.warning("Mic device with uid %r not found on this system", mic_uid)
+        return None
+    log.info("Mic sub-device found: id=%d uid=%s", mic_device_id, mic_uid)
+
+    # 1. Process Tap (global stereo mix) — identical to create_system_tap.
+    tap_desc = (
+        CoreAudio.CATapDescription.alloc().initStereoGlobalTapButExcludeProcesses_([])
+    )
+    tap_uuid = str(tap_desc.UUID())
+
+    status, tap_id = CoreAudio.AudioHardwareCreateProcessTap(tap_desc, None)
+    if status != 0:
+        log.warning(
+            "AudioHardwareCreateProcessTap failed (status %d) — "
+            "check System Audio Recording permission in Privacy & Security",
+            status,
+        )
+        return None
+
+    log.info("Process Tap created (id=%d, uuid=%s)", tap_id, tap_uuid)
+
+    tap_fmt = get_tap_format(tap_id)
+    if tap_fmt is None:
+        log.warning("Could not read tap format — aborting mic+tap aggregate")
+        CoreAudio.AudioHardwareDestroyProcessTap(tap_id)
+        return None
+    tap_rate, tap_channels = tap_fmt
+    log.info("Tap format: %.0f Hz, %d channel(s)", tap_rate, tap_channels)
+
+    # 2. Aggregate description: mic sub-device (clock master) + drift-
+    #    compensated tap. Unique uid/name suffix per instantiation so
+    #    sounddevice can disambiguate concurrent/rebuilt aggregates (same
+    #    rationale as create_system_tap's uid_suffix).
+    uid_suffix = uuid.uuid4().hex[:8]
+    agg_uid = f"com.scarecrow.mictap-{uid_suffix}"
+    agg_name = f"Scarecrow MicTap {uid_suffix}"
+
+    mic_subdevice_entry = cfdict()
+    cfdict_set(mic_subdevice_entry, "uid", cfstr(mic_uid))
+    subdevice_list = cfarray()
+    cfarray_append(subdevice_list, mic_subdevice_entry)
+
+    tap_entry = cfdict()
+    cfdict_set(tap_entry, "uid", cfstr(tap_uuid))
+    cfdict_set(tap_entry, "drift", cfnum(1))
+    tap_list = cfarray()
+    cfarray_append(tap_list, tap_entry)
+
+    desc = cfdict()
+    cfdict_set(desc, "uid", cfstr(agg_uid))
+    cfdict_set(desc, "name", cfstr(agg_name))
+    cfdict_set(desc, "private", cfnum(1))
+    cfdict_set(desc, "subdevices", subdevice_list)
+    cfdict_set(desc, "master", cfstr(mic_uid))
+    cfdict_set(desc, "taps", tap_list)
+    cfdict_set(desc, "tapautostart", cfnum(1))
+
+    aggregate_id = create_aggregate_device(desc)
+    if aggregate_id is None:
+        log.warning("Failed to create mic+tap aggregate device")
+        CoreAudio.AudioHardwareDestroyProcessTap(tap_id)
+        return None
+
+    log.info(
+        "Mic+tap aggregate device created (id=%d, name=%s)", aggregate_id, agg_name
+    )
+
+    # Configure aggregate sample rate and buffer size BEFORE PortAudio sees
+    # it — same rationale as create_system_tap (avoids a wrong delivered
+    # rate once opened via sounddevice).
+    set_device_sample_rate(aggregate_id, tap_rate)
+    set_device_buffer_size(aggregate_id, 1024)
+
+    # 3. Find the aggregate in sounddevice.
+    device_index = _find_sounddevice_index(aggregate_id, agg_name)
+    if device_index is None:
+        log.warning(
+            "Mic+tap aggregate device not visible to sounddevice — falling back"
+        )
+        destroy_aggregate_device(aggregate_id)
+        CoreAudio.AudioHardwareDestroyProcessTap(tap_id)
+        return None
+
+    log.info("Mic+tap aggregate visible as sounddevice index %d", device_index)
+
+    # mic_channels = total aggregate channels - tap's own channel count.
+    # Channel order is subdevices-then-taps (ch0..mic_channels-1 = mic,
+    # the rest = tap), matching the Stage C / Step 2 spike's probe result.
+    import sounddevice as sd
+
+    total_channels = int(sd.query_devices(device_index).get("max_input_channels", 0))
+    mic_channels = total_channels - tap_channels
+    if mic_channels <= 0:
+        log.warning(
+            "Mic+tap aggregate channel count %d <= tap channel count %d — "
+            "cannot determine mic channel layout, aborting",
+            total_channels,
+            tap_channels,
+        )
+        destroy_aggregate_device(aggregate_id)
+        CoreAudio.AudioHardwareDestroyProcessTap(tap_id)
+        return None
+
+    handle = MicTapHandle(
+        tap_id=tap_id,
+        tap_uuid=tap_uuid,
+        aggregate_id=aggregate_id,
+        aggregate_uid=agg_uid,
+        aggregate_name=agg_name,
+        device_index=device_index,
+        mic_uid=mic_uid,
+        mic_channels=mic_channels,
+        tap_channels=tap_channels,
+    )
+    _active_mic_tap_handle = handle
+    atexit.register(_atexit_mic_tap_cleanup)
+    return handle
+
+
+def destroy_mic_tap_aggregate(handle: MicTapHandle) -> None:
+    """Tear down a mic+tap aggregate device and its Process Tap."""
+    global _active_mic_tap_handle
+
+    try:
+        import CoreAudio
+    except ImportError:
+        log.warning("Cannot import CoreAudio for mic+tap aggregate cleanup")
+        return
+
+    from scarecrow._coreaudio import destroy_aggregate_device
+
+    # Destroy aggregate first, then tap (same order as destroy_system_tap).
+    destroy_aggregate_device(handle.aggregate_id)
+    CoreAudio.AudioHardwareDestroyProcessTap(handle.tap_id)
+    log.info(
+        "Mic+tap aggregate destroyed (tap=%d, aggregate=%d)",
+        handle.tap_id,
+        handle.aggregate_id,
+    )
+
+    if _active_mic_tap_handle is handle:
+        _active_mic_tap_handle = None
+
+
+def _atexit_mic_tap_cleanup() -> None:
+    """Safety net: destroy the active mic+tap aggregate on process exit."""
+    if _active_mic_tap_handle is not None:
+        import contextlib
+
+        with contextlib.suppress(Exception):
+            destroy_mic_tap_aggregate(_active_mic_tap_handle)
 
 
 # ---------------------------------------------------------------------------

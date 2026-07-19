@@ -15,6 +15,12 @@ dependencies = [
     "pyobjc-framework-CoreAudio>=11.0",
     "torchvision>=0.26.0",
     "weasyprint>=69.0",
+    # Signal-level AEC (Stage C) — WebRTC AEC3 via livekit's
+    # AudioProcessingModule. Spike-validated (see benchmarks/aec_spike/);
+    # graduates from `uv run --with livekit` to a real dependency here. Floored
+    # at the tested version — we rely on the AudioProcessingModule
+    # process_reverse_stream/process_stream API.
+    "livekit>=1.1.13",
     # Resident speech daemon client — scarecrow's batch STT is daemon-only (M1
     # cutover; see HISTORY.md). The editable source pin below is required (S-INV-3).
     "speech-stack",
