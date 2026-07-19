@@ -1,0 +1,4 @@
+# CR-1: audio evidence is NEVER committed (fixture is a medical session; captures contain the owner's voice)
+*.wav
+*.flac
+evidence/
