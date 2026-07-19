@@ -464,7 +464,10 @@ scarecrow/
   app.py             # Textual TUI application, VAD scheduling, echo filter wiring, notes pane
   app.tcss           # TUI stylesheet
   audio_tap.py       # macOS Process Tap API — system audio capture without BlackHole
+  batching.py        # BatchCoordinator: VAD batch drain/submit/reap orchestration (from app.py)
+  capture.py         # builds mic recorder + sys capture per segment and across rotation (from app.py)
   config.py          # constants and default configuration (VAD, summarizer, session settings)
+  devices.py         # audio-device enumeration, input-device switching, device-refresh (from app.py)
   diarizer.py        # post-session speaker diarization via pyannote-audio; label_events()
   echo_filter.py     # bidirectional echo suppression for dual-channel audio (mic ↔ sys)
   html_report.py     # renders summary.html from summary.md + transcript events (no LLM calls)
@@ -472,6 +475,7 @@ scarecrow/
   recorder.py        # sounddevice InputStream audio capture + WAV writing
   runtime.py         # local process environment and HF offline setup
   session.py         # timestamped session directories and transcript JSONL files
+  shutdown.py        # cleanup/teardown step logic driving cleanup_after_exit (from app.py)
   speaker_review.py  # interactive post-diarization speaker-cluster review (stdin/stdout injectable)
   summarizer.py      # LLM summarization (GGUF/llama.cpp default, MLX fallback); permanent-context loading
   summary_review.py  # interactive post-call summary review helpers
