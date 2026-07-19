@@ -77,3 +77,28 @@ def _redirect_recordings_dir(
     rec_root = tmp_path_factory.mktemp("recordings_root")
     monkeypatch.setenv("SCARECROW_DEFAULT_RECORDINGS_DIR", str(rec_root))
     monkeypatch.setattr(config.config, "DEFAULT_RECORDINGS_DIR", rec_root)
+
+
+@pytest.fixture(autouse=True)
+def _stable_device_topology():
+    """Freeze the live CoreAudio device count for every test in the suite.
+
+    ``ScarecrowApp._snapshot_device_count`` / ``_sync_audio_devices_if_stale``
+    call the real ``scarecrow._coreaudio.list_device_ids`` and baseline
+    against however many audio devices the host happens to report at that
+    instant. On real hardware that count can drift by one within
+    milliseconds (Bluetooth/AirPlay reconnects, Continuity Camera, etc.),
+    which intermittently trips the tick-driven staleness-refresh path in
+    ``_check_device_loss`` / ``_check_segment_boundary``. Pinning the
+    reported device count to a fixed value keeps
+    ``_sync_audio_devices_if_stale`` a deterministic no-op, eliminating a
+    flake driven by host hardware state rather than application logic (see
+    HISTORY 2026-07-18).
+
+    Tests that deliberately exercise the staleness/refresh path patch
+    ``scarecrow._coreaudio.list_device_ids`` themselves inside the test
+    body; that inner ``patch`` context manager nests around (and shadows)
+    this fixture's patch, so those tests are unaffected.
+    """
+    with patch("scarecrow._coreaudio.list_device_ids", return_value=[0, 1, 2, 3]):
+        yield
