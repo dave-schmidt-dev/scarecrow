@@ -696,18 +696,26 @@ async def test_action_sys_focus_rebuild_failure_keeps_old_handle(
         assert "Sys focus failed" in app._status_message
 
 
+@patch("scarecrow.capture.AudioRecorder")
 @patch("scarecrow.audio_tap.rebuild_system_tap")
 @patch("scarecrow.audio_tap.list_audio_processes")
 @patch("scarecrow.sys_audio.SystemAudioCapture")
 @patch("scarecrow.app.AudioRecorder")
 @patch("scarecrow.app.Session")
 async def test_action_sys_focus_rebuild_exception_recovers_recorders(
-    mock_session, mock_rec, mock_sac, mock_list, mock_rebuild
+    mock_session, mock_rec, mock_sac, mock_list, mock_rebuild, mock_capture_rec
 ) -> None:
-    """A raise from rebuild_system_tap is funneled into recovery, not raised (F5)."""
+    """A raise from rebuild_system_tap is funneled into recovery, not raised (F5).
+
+    Phase 5.1 (capture.py extraction) note: the recovery-path rebuild
+    constructs its recorder via ``scarecrow.capture.AudioRecorder`` (the
+    builder moved there); ``scarecrow.app.AudioRecorder`` still governs only
+    ``_start_recording``'s initial recorder.
+    """
     mock_sys = _mock_sys_capture()
     mock_sac.return_value = mock_sys
     mock_rec.return_value = _mock_recorder()
+    mock_capture_rec.return_value = _mock_recorder()
     session = MagicMock()
     mock_session.return_value = session
     mock_list.return_value = []
@@ -884,13 +892,14 @@ async def test_action_sys_focus_watcher_source_writes_fallback_event(
         assert "sys is now system-wide" in app._status_message
 
 
+@patch("scarecrow.capture.AudioRecorder")
 @patch("scarecrow.audio_tap.rebuild_system_tap")
 @patch("scarecrow.audio_tap.list_audio_processes")
 @patch("scarecrow.sys_audio.SystemAudioCapture")
 @patch("scarecrow.app.AudioRecorder")
 @patch("scarecrow.app.Session")
 async def test_action_sys_focus_ordered_call_journal(
-    mock_session, mock_rec, mock_sac, mock_list, mock_rebuild
+    mock_session, mock_rec, mock_sac, mock_list, mock_rebuild, mock_capture_rec
 ) -> None:
     """Pin action_sys_focus's real call order: drain sys, then mic (CR-6
     sys-before-mic ordering) -> look up the target process -> stop mic, then
@@ -899,6 +908,12 @@ async def test_action_sys_focus_ordered_call_journal(
 
     Drives the REAL ``_build_recorders_for_segment`` (not a stub) — see the
     module-level docstring on ``_journal_segment_bumps`` for why.
+
+    Phase 5.1 (capture.py extraction) note: the rebuild's recorder now
+    constructs via ``scarecrow.capture.AudioRecorder`` (the builder moved
+    there), so the "rebuild-mic" journal entry is wired through that patch
+    instead of ``scarecrow.app.AudioRecorder`` (which still governs only
+    ``_start_recording``'s initial recorder).
     """
     journal: list[str] = []
 
@@ -937,9 +952,10 @@ async def test_action_sys_focus_ordered_call_journal(
 
         new_mic = _mock_recorder()
         new_sys = _mock_sys_capture()
-        mock_rec.reset_mock(return_value=True, side_effect=True)
         mock_sac.reset_mock(return_value=True, side_effect=True)
-        mock_rec.side_effect = _record_call_returning(journal, "rebuild-mic", new_mic)
+        mock_capture_rec.side_effect = _record_call_returning(
+            journal, "rebuild-mic", new_mic
+        )
         mock_sac.side_effect = _record_call_returning(journal, "rebuild-sys", new_sys)
         new_mic.start.side_effect = _record_call(journal, "restart-mic")
         new_sys.start.side_effect = _record_call(journal, "restart-sys")
@@ -1332,11 +1348,12 @@ async def test_refresh_rebuilds_sys_capture_with_reresolved_tap_index(
             assert app._sys_capture is not None
 
 
+@patch("scarecrow.capture.AudioRecorder")
 @patch("scarecrow.sys_audio.SystemAudioCapture")
 @patch("scarecrow.app.AudioRecorder")
 @patch("scarecrow.app.Session")
 async def test_sync_audio_devices_if_stale_ordered_call_journal(
-    mock_session, mock_rec, mock_sac
+    mock_session, mock_rec, mock_sac, mock_capture_rec
 ) -> None:
     """Pin the refresh's real call order: drain -> stop (mic, then sys) ->
     cycle PortAudio -> re-resolve indices (tap, then mic) -> rebuild+restart
@@ -1350,6 +1367,12 @@ async def test_sync_audio_devices_if_stale_ordered_call_journal(
     test_refresh_rebuilds_sys_capture_with_reresolved_tap_index above). A
     reordering that rebuilds recorders before the indices are re-resolved
     must fail this test.
+
+    Phase 5.1 (capture.py extraction) note: the rebuild's recorder now
+    constructs via ``scarecrow.capture.AudioRecorder`` (the builder moved
+    there), so the "rebuild-mic" journal entry is wired through that patch
+    instead of ``scarecrow.app.AudioRecorder`` (which still governs only
+    ``_start_recording``'s initial recorder).
     """
     journal: list[str] = []
 
@@ -1403,9 +1426,8 @@ async def test_sync_audio_devices_if_stale_ordered_call_journal(
 
             new_mic = _mock_recorder()
             new_sys = _mock_sys_capture()
-            mock_rec.reset_mock(return_value=True, side_effect=True)
             mock_sac.reset_mock(return_value=True, side_effect=True)
-            mock_rec.side_effect = _record_call_returning(
+            mock_capture_rec.side_effect = _record_call_returning(
                 journal, "rebuild-mic", new_mic
             )
             mock_sac.side_effect = _record_call_returning(

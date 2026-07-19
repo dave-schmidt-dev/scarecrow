@@ -906,12 +906,21 @@ async def test_divider_appears_after_pause_resume(
 # ---------------------------------------------------------------------------
 
 
+@patch("scarecrow.capture.AudioRecorder")
 @patch("scarecrow.app.AudioRecorder")
 @patch("scarecrow.app.Session")
 async def test_finalize_rotation_passes_mic_device_to_new_recorder(
-    mock_session_cls, mock_recorder_cls
+    mock_session_cls, mock_recorder_cls, mock_capture_recorder_cls
 ) -> None:
-    """Segment rotation must forward _mic_device_id to the replacement AudioRecorder."""
+    """Segment rotation must forward _mic_device_id to the replacement AudioRecorder.
+
+    Phase 5.1 (capture.py extraction) note: the initial recorder (built by
+    ``_start_recording``, still in app.py) constructs via
+    ``scarecrow.app.AudioRecorder``; the *rotation's* replacement recorder
+    (built by ``capture.build_recorders_for_segment``) constructs via
+    ``scarecrow.capture.AudioRecorder`` — hence the two separate patches,
+    with the assertion below targeting the latter.
+    """
     device_id = 7
 
     mock_session = MagicMock()
@@ -928,9 +937,7 @@ async def test_finalize_rotation_passes_mic_device_to_new_recorder(
 
         app._mic_device_id = device_id
         app._session = mock_session
-        # Reset so only the rotation's constructor call is visible
-        mock_recorder_cls.reset_mock()
-        mock_recorder_cls.return_value = _mock_recorder()
+        mock_capture_recorder_cls.return_value = _mock_recorder()
 
         app._rotation_pending = True
         app._finalize_rotation()
@@ -940,10 +947,11 @@ async def test_finalize_rotation_passes_mic_device_to_new_recorder(
         await pilot.app.workers.wait_for_complete()
         await pilot.pause()
 
-        mock_recorder_cls.assert_called()
-        call_kw = mock_recorder_cls.call_args.kwargs
+        mock_capture_recorder_cls.assert_called()
+        call_kw = mock_capture_recorder_cls.call_args.kwargs
         assert call_kw.get("device") == device_id, (
-            f"Expected device={device_id}, got call_args={mock_recorder_cls.call_args}"
+            f"Expected device={device_id}, "
+            f"got call_args={mock_capture_recorder_cls.call_args}"
         )
 
 
@@ -952,10 +960,11 @@ async def test_finalize_rotation_passes_mic_device_to_new_recorder(
 # ---------------------------------------------------------------------------
 
 
+@patch("scarecrow.capture.AudioRecorder")
 @patch("scarecrow.app.AudioRecorder")
 @patch("scarecrow.app.Session")
 async def test_finalize_rotation_internal_step_order(
-    mock_session_cls, mock_recorder_cls, monkeypatch
+    mock_session_cls, mock_recorder_cls, mock_capture_recorder_cls, monkeypatch
 ) -> None:
     """Pin _finalize_rotation's internal step order: the old recorder must
     stop, the replacement recorders must be built, the boundary event must
@@ -969,6 +978,12 @@ async def test_finalize_rotation_internal_step_order(
     (``_build_recorders_for_segment`` is called from ``_blocking()``) and
     necessarily completes before the on-loop ``_done`` callback — which owns
     boundary-event/bump/mute-reapply/window-reset — ever runs.
+
+    Phase 5.1 (capture.py extraction) note: the rotation's replacement
+    recorder now constructs via ``scarecrow.capture.AudioRecorder`` (the
+    builder moved there); ``scarecrow.app.AudioRecorder`` still governs only
+    ``_start_recording``'s initial recorder (recorder #1, below) — hence the
+    two separate patches.
     """
     order: list[str] = []
 
@@ -1028,11 +1043,12 @@ async def test_finalize_rotation_internal_step_order(
         old_recorder = app._audio_recorder
         old_recorder.stop.side_effect = lambda: order.append("old-stop")
 
-        # Fresh mock for the *replacement* recorder built during rotation —
-        # distinct from old_recorder (the one constructed by _start_recording
-        # above), so old-stop and mute-reapply can't alias the same object.
-        mock_recorder_cls.reset_mock()
-        mock_recorder_cls.return_value = new_recorder
+        # The *replacement* recorder built during rotation now constructs via
+        # scarecrow.capture.AudioRecorder — a wholly separate mock from
+        # mock_recorder_cls (scarecrow.app.AudioRecorder, used only by
+        # old_recorder/_start_recording above), so old-stop and mute-reapply
+        # can't alias the same object.
+        mock_capture_recorder_cls.return_value = new_recorder
 
         original_build = app._build_recorders_for_segment
 
@@ -1066,7 +1082,7 @@ async def test_finalize_rotation_internal_step_order(
 
 
 @patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.capture.AudioRecorder")
 def test_build_recorders_for_segment_mic_failure_still_builds_sys(
     mock_recorder_cls, mock_sac_cls, tmp_path: Path
 ) -> None:
@@ -1077,6 +1093,12 @@ def test_build_recorders_for_segment_mic_failure_still_builds_sys(
     2.3, which will intentionally change the mic-None teardown path — this
     test makes that future change visible as a deliberate diff here rather
     than an unnoticed regression.
+
+    Phase 5.1 (capture.py extraction) note: the builder body — and its
+    ``AudioRecorder`` construction — now lives in ``scarecrow.capture``, so
+    the patch target moved from ``scarecrow.app.AudioRecorder`` accordingly
+    (mirrors ``scarecrow.devices.AudioRecorder`` in test_devices.py for the
+    Phase 4 extraction).
     """
     mock_recorder_cls.side_effect = RuntimeError("mic hardware unavailable")
     mock_sac_cls.return_value = _mock_sys_capture()
@@ -1100,12 +1122,17 @@ def test_build_recorders_for_segment_mic_failure_still_builds_sys(
 
 
 @patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.capture.AudioRecorder")
 def test_build_recorders_for_segment_sys_failure_still_builds_mic(
     mock_recorder_cls, mock_sac_cls, tmp_path: Path
 ) -> None:
     """Real builder: a sys construction failure must not stop mic from
-    building."""
+    building.
+
+    Phase 5.1 (capture.py extraction) note: patch target moved from
+    ``scarecrow.app.AudioRecorder`` to ``scarecrow.capture.AudioRecorder``
+    — see the mic-failure sibling test above for why.
+    """
     mock_recorder_cls.return_value = _mock_recorder()
     mock_sac_cls.side_effect = RuntimeError("sys tap unavailable")
 

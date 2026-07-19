@@ -27,7 +27,7 @@ from textual.widgets import Footer, Input, OptionList, Static
 from textual.widgets.option_list import Option
 from textual.worker import get_current_worker
 
-from scarecrow import config, devices
+from scarecrow import capture, config, devices
 from scarecrow.batching import BatchCoordinator, BatchCoordinatorBindings
 from scarecrow.config import Config
 from scarecrow.recorder import AudioRecorder
@@ -758,20 +758,16 @@ class ScarecrowApp(App[None]):
         next_seg = self._current_segment + 1
 
         def _blocking():
-            # Worker thread — blocking only.
-            if old_mic_recorder:
-                try:
-                    old_mic_recorder.stop()
-                except Exception:
-                    log.exception("Failed to stop mic recorder during rotation")
-            if old_sys_capture:
-                try:
-                    old_sys_capture.stop()
-                except Exception:
-                    log.exception("Failed to stop sys capture during rotation")
-            return self._build_recorders_for_segment(
-                next_seg, mic_device_id=mic_device_id, tap_handle=tap_handle
+            # Worker thread — blocking only. Body lives in capture.py.
+            built = capture.finalize_rotation_worker(
+                old_mic_recorder,
+                old_sys_capture,
+                self._build_recorders_for_segment,
+                next_seg,
+                mic_device_id,
+                tap_handle,
             )
+            return built.mic_recorder, built.sys_capture
 
         def _done(result) -> None:
             try:
@@ -2103,65 +2099,28 @@ class ScarecrowApp(App[None]):
         nothing to ``self`` — mute is re-applied by the on-loop completion after
         assignment.
 
-        ``tap_device_index``, if given, overrides ``tap_handle.device_index`` for
-        the sys-capture device. Callers that re-resolve the tap's index off-loop
-        (e.g. after cycling PortAudio) must pass the freshly resolved index here
-        — ``tap_handle.device_index`` itself isn't updated until the on-loop
-        completion runs, so using it directly during the same rebuild would open
-        the stale, pre-renumbering index.
-
-        Tolerates individual recorder failures by logging and returning ``None``
-        for that slot. Callable from a worker thread: reads only its arguments
-        plus ``self._session``/``self._cfg`` (safe — a rotation in flight holds
-        ``_rotation_pending``, which blocks any concurrent mutation of those, and
-        ``_session``/``_cfg`` are not reassigned mid-session). Used by
-        ``_finalize_rotation``, ``_sync_audio_devices_if_stale``, and
-        ``action_sys_focus`` — all three now call this directly from a worker
-        thread; there is no remaining on-loop wrapper (the last one,
-        ``_start_recorders_for_segment``, was deleted once ``action_sys_focus``
-        — its last caller — moved off-loop in stage 3).
+        Thin delegator (Phase 5.1) to ``capture.build_recorders_for_segment``,
+        which owns the actual body — see its docstring for the
+        ``tap_device_index`` override contract and per-slot failure tolerance.
+        This method's only job is supplying ``self._session``/``self._cfg``
+        (the two ``self`` reads the original method made) and unpacking the
+        returned ``capture.BuiltRecorders`` back to a bare tuple, so its three
+        existing callers (``_finalize_rotation`` via
+        ``capture.finalize_rotation_worker``, ``devices.refresh_devices``'s
+        injection, and ``action_sys_focus``) need no changes. Callable from a
+        worker thread (safe — a rotation in flight holds ``_rotation_pending``,
+        which blocks any concurrent mutation of ``_session``/``_cfg``, and
+        those attributes are not reassigned mid-session).
         """
-        from scarecrow.sys_audio import SystemAudioCapture
-
-        if self._session is None:
-            return None, None
-
-        mic_recorder: AudioRecorder | None
-        mic_path = self._session.audio_path_for_segment(segment_number)
-        try:
-            mic_recorder = AudioRecorder(
-                output_path=mic_path,
-                sample_rate=self._cfg.RECORDING_SAMPLE_RATE,
-                device=mic_device_id,
-                cfg=self._cfg,
-            )
-            mic_recorder.start()
-        except Exception:
-            log.exception("Failed to start mic recorder for segment %d", segment_number)
-            mic_recorder = None
-
-        sys_capture = None
-        if tap_handle is not None:
-            sys_path = self._session.audio_sys_path_for_segment(segment_number)
-            device_index = (
-                tap_device_index
-                if tap_device_index is not None
-                else tap_handle.device_index
-            )
-            try:
-                sys_capture = SystemAudioCapture(
-                    output_path=sys_path,
-                    device=device_index,
-                )
-                sys_capture._gain = self._cfg.SYS_GAIN
-                sys_capture.start()
-            except Exception:
-                log.exception(
-                    "Failed to start sys capture for segment %d", segment_number
-                )
-                sys_capture = None
-
-        return mic_recorder, sys_capture
+        built = capture.build_recorders_for_segment(
+            self._session,
+            self._cfg,
+            segment_number,
+            mic_device_id=mic_device_id,
+            tap_handle=tap_handle,
+            tap_device_index=tap_device_index,
+        )
+        return built.mic_recorder, built.sys_capture
 
     def _poll_sys_focus(self) -> None:
         """Poll for the focused PID exiting; fall back to system-wide after 2 misses.
