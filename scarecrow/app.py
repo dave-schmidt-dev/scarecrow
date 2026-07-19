@@ -27,7 +27,7 @@ from textual.widgets import Footer, Input, OptionList, Static
 from textual.widgets.option_list import Option
 from textual.worker import get_current_worker
 
-from scarecrow import capture, config, devices
+from scarecrow import capture, config, devices, shutdown
 from scarecrow.batching import BatchCoordinator, BatchCoordinatorBindings
 from scarecrow.config import Config
 from scarecrow.recorder import AudioRecorder
@@ -2649,33 +2649,37 @@ class ScarecrowApp(App[None]):
             f"total: {pipeline_elapsed:.1f}s"
         )
 
+    def _shutdown_context(self, include_ui: bool) -> shutdown.ShutdownContext:
+        """Build a fresh ``ShutdownContext`` snapshot of live state.
+
+        Built fresh on every call (rather than cached) so each cleanup step
+        sees whatever an earlier step in the same ``cleanup_after_exit`` pass
+        already mutated (e.g. ``stop_recorder`` runs before ``flush_audio``
+        but doesn't clear ``_audio_recorder`` itself — ``clear_recorder``
+        does, later in the same pass).
+        """
+        return shutdown.ShutdownContext(
+            batch=self._batch,
+            transcriber=self._transcriber,
+            session=self._session,
+            audio_recorder=self._audio_recorder,
+            sys_capture=self._sys_capture,
+            tap_handle=self._tap_handle,
+            tick_timer=getattr(self, "_tick_timer", None),
+            batch_timer=getattr(self, "_batch_timer", None),
+            elapsed=self._elapsed,
+            word_count=self._word_count,
+            include_ui=include_ui,
+            show_error=self._show_error,
+            record_transcript=self._record_transcript,
+        )
+
     def _cleanup_pause_timers(self) -> None:
-        if hasattr(self, "_tick_timer"):
-            self._tick_timer.pause()
-        if hasattr(self, "_batch_timer"):
-            self._batch_timer.pause()
+        shutdown.pause_timers(self._shutdown_context(include_ui=False))
 
     def _cleanup_stop_recorder(self, include_ui: bool) -> None:
-        if self._audio_recorder is not None:
-            try:
-                self._audio_recorder.stop()
-            except Exception as exc:
-                log.exception("Failed to stop audio recorder")
-                if include_ui:
-                    self._show_error(f"Could not stop audio recorder: {exc}")
-        if self._sys_capture is not None:
-            try:
-                self._sys_capture.stop()
-            except Exception:
-                log.exception("Failed to stop system audio capture")
-        if self._tap_handle is not None:
-            try:
-                from scarecrow.audio_tap import destroy_system_tap
-
-                destroy_system_tap(self._tap_handle)
-            except Exception:
-                log.exception("Failed to destroy system audio tap")
-            self._tap_handle = None
+        shutdown.stop_recorder(self._shutdown_context(include_ui))
+        self._tap_handle = None
 
     def _cleanup_flush_audio(self, include_ui: bool) -> None:
         """Wait for in-flight batch workers and flush the final audio buffer.
@@ -2684,36 +2688,7 @@ class ScarecrowApp(App[None]):
         abort the remaining cleanup steps — the finally clause in the caller's
         loop still clears _audio_recorder via _cleanup_clear_recorder.
         """
-        try:
-            self._batch.set_ignore_results(True)
-            batch_workers_finished, captured = self._batch.wait_for_workers()
-            for text, source, elapsed in captured:
-                self._record_transcript(
-                    text, elapsed, include_ui=include_ui, source=source
-                )
-            if batch_workers_finished:
-                self._batch.flush_final(
-                    self._audio_recorder, self._sys_capture, include_ui=include_ui
-                )
-            else:
-                log.warning(
-                    "Skipping final batch flush because a batch worker "
-                    "is still running after shutdown timeout"
-                )
-                if include_ui:
-                    self._show_error(
-                        "Batch worker timed out during shutdown; "
-                        "skipping final transcript flush."
-                    )
-        except BaseException as exc:
-            if isinstance(exc, KeyboardInterrupt):
-                log.warning("KeyboardInterrupt during batch flush; continuing cleanup")
-            else:
-                log.exception(
-                    "Failed while flushing batch transcription during shutdown"
-                )
-            if include_ui and isinstance(exc, Exception):
-                self._show_error(f"Could not flush final transcript batch: {exc}")
+        shutdown.flush_audio(self._shutdown_context(include_ui))
 
     def _cleanup_clear_recorder(self) -> None:
         self._audio_recorder = None
@@ -2723,44 +2698,20 @@ class ScarecrowApp(App[None]):
         # Cancel queued futures immediately, then give the running worker a
         # bounded grace period to finish. During final shutdown no new
         # executor is created, so wait=False after the grace period is safe.
-        self._batch.shutdown(wait=True, grace_seconds=10.0)
+        shutdown.shutdown_executor(self._shutdown_context(include_ui=False))
 
     def _cleanup_shutdown_transcriber(self, include_ui: bool) -> None:
-        if self._transcriber is None or not self._transcriber.is_ready:
-            return
-        try:
-            self._transcriber.shutdown(timeout=5)
-        except Exception as exc:
-            log.exception("Failed to shut down transcriber")
-            if include_ui:
-                self._show_error(f"Could not shut down transcriber: {exc}")
+        shutdown.shutdown_transcriber(self._shutdown_context(include_ui))
 
     def _cleanup_session_metrics(self) -> None:
-        if self._session is None:
-            return
-        self._session.append_event(
-            {
-                "type": "session_metrics",
-                "elapsed": self._elapsed,
-                "timestamp": datetime.now().isoformat(timespec="seconds"),
-                "word_count": self._word_count,
-            }
-        )
+        shutdown.session_metrics(self._shutdown_context(include_ui=False))
 
     def _cleanup_session_end_header(self) -> None:
-        if self._session is None:
-            return
-        self._session.write_end_header()
+        shutdown.session_end_header(self._shutdown_context(include_ui=False))
 
     def _cleanup_session_finalize(self, include_ui: bool) -> None:
-        if self._session is None:
-            return
         try:
-            self._session.finalize()
-        except Exception as exc:
-            log.exception("Failed to finalize session")
-            if include_ui:
-                self._show_error(f"Could not finalize session: {exc}")
+            shutdown.finalize_session(self._shutdown_context(include_ui))
         finally:
             self._session = None
 
