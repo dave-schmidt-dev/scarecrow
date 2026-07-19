@@ -30,7 +30,7 @@ async def test_sys_vad_calls_drain_to_silence(mock_session, mock_rec, mock_sac) 
         await pilot.pause(delay=0.3)
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         mock_sys.drain_to_silence.reset_mock()
-        app._sys_vad_transcribe()
+        app._batch._soft_drain_sys(app._sys_capture, app._elapsed)
         mock_sys.drain_to_silence.assert_called_once()
 
 
@@ -48,7 +48,7 @@ async def test_sys_vad_skips_when_no_sys_capture(mock_session, mock_rec) -> None
         await pilot.pause(delay=0.3)
         assert app._sys_capture is None
         # Must not raise
-        app._sys_vad_transcribe()
+        app._batch._soft_drain_sys(app._sys_capture, app._elapsed)
 
 
 @patch("scarecrow.sys_audio.SystemAudioCapture")
@@ -73,9 +73,9 @@ async def test_sys_vad_submits_batch_when_audio_ready(
         await pilot.pause(delay=0.3)
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         # Clear any batch futures from prior VAD polls
-        app._batch_futures.clear()
-        app._sys_vad_transcribe()
-        assert len(app._batch_futures) > 0
+        app._batch._batch_futures.clear()
+        app._batch._soft_drain_sys(app._sys_capture, app._elapsed)
+        assert len(app._batch._batch_futures) > 0
 
 
 @patch("scarecrow.sys_audio.SystemAudioCapture")
@@ -100,9 +100,9 @@ async def test_sys_vad_marks_last_sys_active_ts_on_speech_batch(
         await pilot.pause(delay=0.3)
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
 
-        app._last_sys_active_ts = None
-        app._sys_vad_transcribe()
-        assert app._last_sys_active_ts is not None, (
+        app._batch._last_sys_active_ts = None
+        app._batch._soft_drain_sys(app._sys_capture, app._elapsed)
+        assert app._batch._last_sys_active_ts is not None, (
             "Sys batch passing speech gate must mark last_sys_active_ts"
         )
 
@@ -132,9 +132,9 @@ async def test_sys_vad_does_not_mark_active_on_low_speech_batch(
         await pilot.pause(delay=0.3)
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
 
-        app._last_sys_active_ts = None
-        app._sys_vad_transcribe()
-        assert app._last_sys_active_ts is None, (
+        app._batch._last_sys_active_ts = None
+        app._batch._soft_drain_sys(app._sys_capture, app._elapsed)
+        assert app._batch._last_sys_active_ts is None, (
             "Sys batch rejected by speech gate must not mark sys active"
         )
 
@@ -213,9 +213,9 @@ async def test_force_mic_drain_set_on_speech_batch(
         await pilot.pause(delay=0.3)
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
 
-        app._force_mic_drain_pending = False
-        app._sys_vad_transcribe()
-        assert app._force_mic_drain_pending is True, (
+        app._batch._force_mic_drain_pending = False
+        app._batch._soft_drain_sys(app._sys_capture, app._elapsed)
+        assert app._batch._force_mic_drain_pending is True, (
             "Any speech-gated sys batch must set _force_mic_drain_pending"
         )
 
@@ -249,9 +249,9 @@ async def test_force_mic_drain_set_on_cap_drain(
         await pilot.pause(delay=0.3)
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
 
-        app._force_mic_drain_pending = False
-        app._sys_vad_transcribe()
-        assert app._force_mic_drain_pending is True, (
+        app._batch._force_mic_drain_pending = False
+        app._batch._soft_drain_sys(app._sys_capture, app._elapsed)
+        assert app._batch._force_mic_drain_pending is True, (
             "Cap-drain (max-buffer) sys batch must also set _force_mic_drain_pending "
             "to prevent phase-drift bleed leak"
         )
@@ -277,9 +277,9 @@ async def test_force_mic_drain_not_set_on_low_speech_batch(
         await pilot.pause(delay=0.3)
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
 
-        app._force_mic_drain_pending = False
-        app._sys_vad_transcribe()
-        assert app._force_mic_drain_pending is False, (
+        app._batch._force_mic_drain_pending = False
+        app._batch._soft_drain_sys(app._sys_capture, app._elapsed)
+        assert app._batch._force_mic_drain_pending is False, (
             "Low-speech sys batch must not set _force_mic_drain_pending"
         )
 
@@ -306,9 +306,9 @@ async def test_force_mic_drain_not_set_when_mic_muted(
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
 
         app._mic_muted = True
-        app._force_mic_drain_pending = False
-        app._sys_vad_transcribe()
-        assert app._force_mic_drain_pending is False, (
+        app._batch._force_mic_drain_pending = False
+        app._batch._soft_drain_sys(app._sys_capture, app._elapsed)
+        assert app._batch._force_mic_drain_pending is False, (
             "Flag must not be set when mic is muted"
         )
 
@@ -440,10 +440,10 @@ async def test_poll_rotation_flush_resets_pending_on_exception(
         app._rotation_poll_count = 0
         bad_future = MagicMock()
         bad_future.done.side_effect = RuntimeError("corrupt future")
-        app._mic_future = bad_future
+        app._batch._mic_future = bad_future
         # Manually trigger the poll
         app._poll_rotation_flush()
         # Clear the bad mock before event loop ticks again
-        app._mic_future = None
+        app._batch._mic_future = None
         await pilot.pause(delay=0.3)
         assert app._rotation_pending is False

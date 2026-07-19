@@ -138,19 +138,19 @@ async def test_batch_transcription_triggered_at_interval(
 
         # Clear any mic future set by a timer-triggered call during the
         # pause above — prevents _reap_source_future from returning False.
-        app._mic_future = None
+        app._batch._mic_future = None
 
         submit_calls: list[bool] = []
-        original_submit = app._submit_batch_transcription
+        original_submit = app._batch.submit
 
-        def track_submit(audio, batch_elapsed):
+        def track_submit(source, audio, elapsed):
             submit_calls.append(True)
-            return original_submit(audio, batch_elapsed)
+            return original_submit(source, audio, elapsed)
 
-        app._submit_batch_transcription = track_submit  # type: ignore[method-assign]
+        app._batch.submit = track_submit  # type: ignore[method-assign]
 
         # Fire VAD transcribe manually — simulates silence detected
-        app._vad_transcribe()
+        app._batch.poll_drain(app._audio_recorder, app._sys_capture, app._elapsed)
         await pilot.pause()
 
         assert len(submit_calls) == 1, (
@@ -181,13 +181,13 @@ async def test_batch_transcription_not_triggered_before_interval(
         assert app.state is AppState.RECORDING
 
         submit_calls: list[bool] = []
-        original_submit = app._submit_batch_transcription
+        original_submit = app._batch.submit
 
-        def track_submit(audio, batch_elapsed):
+        def track_submit(source, audio, elapsed):
             submit_calls.append(True)
-            return original_submit(audio, batch_elapsed)
+            return original_submit(source, audio, elapsed)
 
-        app._submit_batch_transcription = track_submit  # type: ignore[method-assign]
+        app._batch.submit = track_submit  # type: ignore[method-assign]
 
         # Do NOT call _vad_transcribe — just wait briefly
         await pilot.pause(delay=0.1)
@@ -234,18 +234,18 @@ async def test_vad_skips_near_silent_mic_audio(
 
         # Clear any mic future set by a timer-triggered call during the
         # pause above — ensures the skip is from the speech gate, not a busy future.
-        app._mic_future = None
+        app._batch._mic_future = None
 
         submit_calls: list[bool] = []
-        original_submit = app._submit_batch_transcription
+        original_submit = app._batch.submit
 
-        def track_submit(audio, batch_elapsed):
+        def track_submit(source, audio, elapsed):
             submit_calls.append(True)
-            return original_submit(audio, batch_elapsed)
+            return original_submit(source, audio, elapsed)
 
-        app._submit_batch_transcription = track_submit  # type: ignore[method-assign]
+        app._batch.submit = track_submit  # type: ignore[method-assign]
 
-        app._vad_transcribe()
+        app._batch.poll_drain(app._audio_recorder, app._sys_capture, app._elapsed)
         await pilot.pause()
 
         assert len(submit_calls) == 0, (
@@ -290,18 +290,18 @@ async def test_vad_low_floor_requires_higher_speech_ratio(
 
         # Clear any mic future set by a timer-triggered call during the
         # pause above — ensures the skip is from the speech gate, not a busy future.
-        app._mic_future = None
+        app._batch._mic_future = None
 
         submit_calls: list[bool] = []
-        original_submit = app._submit_batch_transcription
+        original_submit = app._batch.submit
 
-        def track_submit(audio, batch_elapsed):
+        def track_submit(source, audio, elapsed):
             submit_calls.append(True)
-            return original_submit(audio, batch_elapsed)
+            return original_submit(source, audio, elapsed)
 
-        app._submit_batch_transcription = track_submit  # type: ignore[method-assign]
+        app._batch.submit = track_submit  # type: ignore[method-assign]
 
-        app._vad_transcribe()
+        app._batch.poll_drain(app._audio_recorder, app._sys_capture, app._elapsed)
         await pilot.pause()
 
         assert len(submit_calls) == 0, (
@@ -342,18 +342,18 @@ async def test_vad_low_floor_passes_with_sufficient_speech(
 
         # Clear any mic future set by a timer-triggered call during the
         # pause above — prevents _reap_source_future from returning False.
-        app._mic_future = None
+        app._batch._mic_future = None
 
         submit_calls: list[bool] = []
-        original_submit = app._submit_batch_transcription
+        original_submit = app._batch.submit
 
-        def track_submit(audio, batch_elapsed):
+        def track_submit(source, audio, elapsed):
             submit_calls.append(True)
-            return original_submit(audio, batch_elapsed)
+            return original_submit(source, audio, elapsed)
 
-        app._submit_batch_transcription = track_submit  # type: ignore[method-assign]
+        app._batch.submit = track_submit  # type: ignore[method-assign]
 
-        app._vad_transcribe()
+        app._batch.poll_drain(app._audio_recorder, app._sys_capture, app._elapsed)
         await pilot.pause()
 
         assert len(submit_calls) == 1, (
@@ -634,10 +634,13 @@ async def test_mic_max_buffer_is_default_when_sys_silent() -> None:
 
         # No sys capture, no recent sys timestamp.
         app._sys_capture = None
-        app._last_sys_active_ts = None
+        app._batch._last_sys_active_ts = None
 
-        assert app._is_sys_active() is False
-        assert app._mic_max_buffer_seconds() == app._cfg.VAD_MAX_BUFFER_SECONDS
+        assert app._batch._is_sys_active(app._sys_capture) is False
+        assert (
+            app._batch._mic_max_buffer_seconds(app._sys_capture)
+            == app._cfg.VAD_MAX_BUFFER_SECONDS
+        )
 
 
 async def test_mic_max_buffer_shrinks_when_sys_buffer_has_audio() -> None:
@@ -649,11 +652,11 @@ async def test_mic_max_buffer_shrinks_when_sys_buffer_has_audio() -> None:
         mock_sys = MagicMock()
         mock_sys.buffer_seconds = 2.0  # currently capturing
         app._sys_capture = mock_sys
-        app._last_sys_active_ts = None  # no recent batch yet — cold start
+        app._batch._last_sys_active_ts = None  # no recent batch yet — cold start
 
-        assert app._is_sys_active() is True
+        assert app._batch._is_sys_active(app._sys_capture) is True
         assert (
-            app._mic_max_buffer_seconds()
+            app._batch._mic_max_buffer_seconds(app._sys_capture)
             == app._cfg.VAD_MAX_BUFFER_SECONDS_WHEN_SYS_ACTIVE
         )
 
@@ -668,11 +671,11 @@ async def test_mic_max_buffer_shrinks_within_grace_window() -> None:
         # Pretend a sys batch fired 2s ago (well inside the 5s grace window).
         import time as _time
 
-        app._last_sys_active_ts = _time.monotonic() - 2.0
+        app._batch._last_sys_active_ts = _time.monotonic() - 2.0
 
-        assert app._is_sys_active() is True
+        assert app._batch._is_sys_active(app._sys_capture) is True
         assert (
-            app._mic_max_buffer_seconds()
+            app._batch._mic_max_buffer_seconds(app._sys_capture)
             == app._cfg.VAD_MAX_BUFFER_SECONDS_WHEN_SYS_ACTIVE
         )
 
@@ -687,12 +690,15 @@ async def test_mic_max_buffer_returns_to_default_after_grace_expires() -> None:
         import time as _time
 
         # Last sys batch fired well past the grace window.
-        app._last_sys_active_ts = (
+        app._batch._last_sys_active_ts = (
             _time.monotonic() - app._cfg.SYS_ACTIVE_GRACE_SECONDS - 1.0
         )
 
-        assert app._is_sys_active() is False
-        assert app._mic_max_buffer_seconds() == app._cfg.VAD_MAX_BUFFER_SECONDS
+        assert app._batch._is_sys_active(app._sys_capture) is False
+        assert (
+            app._batch._mic_max_buffer_seconds(app._sys_capture)
+            == app._cfg.VAD_MAX_BUFFER_SECONDS
+        )
 
 
 @patch("scarecrow.app.AudioRecorder")
@@ -716,16 +722,16 @@ async def test_vad_transcribe_passes_shortened_max_buffer_when_sys_active(
 
         if app._batch_timer is not None:
             app._batch_timer.pause()
-        app._mic_future = None
+        app._batch._mic_future = None
 
         # Force sys-active state via the recent-batch timestamp.
         import time as _time
 
         app._sys_capture = None  # exercise the timestamp path
-        app._last_sys_active_ts = _time.monotonic()
+        app._batch._last_sys_active_ts = _time.monotonic()
 
         mock_recorder.drain_to_silence.reset_mock()
-        app._vad_transcribe()
+        app._batch.poll_drain(app._audio_recorder, app._sys_capture, app._elapsed)
         await pilot.pause()
 
         assert mock_recorder.drain_to_silence.called
@@ -760,13 +766,13 @@ async def test_vad_transcribe_passes_default_max_buffer_when_sys_silent(
 
         if app._batch_timer is not None:
             app._batch_timer.pause()
-        app._mic_future = None
+        app._batch._mic_future = None
 
         app._sys_capture = None
-        app._last_sys_active_ts = None  # sys never fired
+        app._batch._last_sys_active_ts = None  # sys never fired
 
         mock_recorder.drain_to_silence.reset_mock()
-        app._vad_transcribe()
+        app._batch.poll_drain(app._audio_recorder, app._sys_capture, app._elapsed)
         await pilot.pause()
 
         assert mock_recorder.drain_to_silence.called
@@ -806,12 +812,12 @@ async def test_force_mic_drain_causes_zero_max_buffer(
 
         if app._batch_timer is not None:
             app._batch_timer.pause()
-        app._mic_future = None
+        app._batch._mic_future = None
 
-        app._force_mic_drain_pending = True
+        app._batch._force_mic_drain_pending = True
 
         mock_recorder.drain_to_silence.reset_mock()
-        app._vad_transcribe()
+        app._batch.poll_drain(app._audio_recorder, app._sys_capture, app._elapsed)
         await pilot.pause()
 
         assert mock_recorder.drain_to_silence.called
@@ -821,7 +827,7 @@ async def test_force_mic_drain_causes_zero_max_buffer(
             "_force_mic_drain_pending is True, got "
             f"{call.kwargs.get('max_buffer_seconds')!r}"
         )
-        assert app._force_mic_drain_pending is False, (
+        assert app._batch._force_mic_drain_pending is False, (
             "_force_mic_drain_pending must be cleared after _vad_transcribe consumes it"
         )
 
@@ -853,12 +859,12 @@ async def test_force_mic_drain_flag_survives_busy_mic_future(
         # Simulate a busy mic future so _reap_source_future returns False
         busy_future = MagicMock()
         busy_future.done.return_value = False
-        app._mic_future = busy_future
+        app._batch._mic_future = busy_future
 
-        app._force_mic_drain_pending = True
+        app._batch._force_mic_drain_pending = True
 
         mock_recorder.drain_to_silence.reset_mock()
-        app._vad_transcribe()
+        app._batch.poll_drain(app._audio_recorder, app._sys_capture, app._elapsed)
         await pilot.pause()
 
         # drain_to_silence must NOT have been called (guarded by reap check)
@@ -866,7 +872,7 @@ async def test_force_mic_drain_flag_survives_busy_mic_future(
             "drain_to_silence must not be called when mic future is busy"
         )
         # Flag must still be set for next tick
-        assert app._force_mic_drain_pending is True, (
+        assert app._batch._force_mic_drain_pending is True, (
             "_force_mic_drain_pending must persist when mic future is busy"
         )
 
@@ -893,13 +899,13 @@ async def test_force_mic_drain_cleared_even_when_drain_returns_none(
 
         if app._batch_timer is not None:
             app._batch_timer.pause()
-        app._mic_future = None
+        app._batch._mic_future = None
 
-        app._force_mic_drain_pending = True
+        app._batch._force_mic_drain_pending = True
 
-        app._vad_transcribe()
+        app._batch.poll_drain(app._audio_recorder, app._sys_capture, app._elapsed)
         await pilot.pause()
 
-        assert app._force_mic_drain_pending is False, (
+        assert app._batch._force_mic_drain_pending is False, (
             "_force_mic_drain_pending must be cleared even when drain returns None"
         )

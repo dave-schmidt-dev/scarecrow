@@ -34,20 +34,20 @@ from tests.helpers import _mock_recorder, _mock_sys_capture, _sys_app
 
 
 def _track_submit_order(app: ScarecrowApp) -> list[str]:
-    """Monkeypatch app._submit_batch_transcription to record submit order.
+    """Monkeypatch app._batch.submit to record submit order.
 
     Mirrors the wrap pattern in tests/test_app_vad_events.py (~143-150):
     delegates to the original implementation so real submission still
-    happens, but records the (positional-default-or-keyword) source first.
+    happens, but records the source first.
     """
     submit_order: list[str] = []
-    original_submit = app._submit_batch_transcription
+    original_submit = app._batch.submit
 
-    def track_submit(audio, batch_elapsed, *, source="mic"):
+    def track_submit(source, audio, elapsed):
         submit_order.append(source)
-        return original_submit(audio, batch_elapsed, source=source)
+        return original_submit(source, audio, elapsed)
 
-    app._submit_batch_transcription = track_submit  # type: ignore[method-assign]
+    app._batch.submit = track_submit  # type: ignore[method-assign]
     return submit_order
 
 
@@ -249,12 +249,12 @@ async def test_pause_still_submits_sys_when_mic_slot_busy(
         assert app.state is AppState.RECORDING
 
         # Simulate a genuinely busy mic slot: an in-flight (not-done) future
-        # tracked both per-source (_mic_future) and in the legacy shared set
-        # (_batch_futures) — exactly the state a real in-flight mic batch
-        # would leave behind.
+        # tracked both per-source (_batch._mic_future) and in the coordinator's
+        # shared set (_batch._batch_futures) — exactly the state a real
+        # in-flight mic batch would leave behind.
         busy_future: Future = Future()
-        app._mic_future = busy_future
-        app._batch_futures.add(busy_future)
+        app._batch._mic_future = busy_future
+        app._batch._batch_futures.add(busy_future)
 
         submit_order = _track_submit_order(app)
 
@@ -268,18 +268,21 @@ async def test_pause_still_submits_sys_when_mic_slot_busy(
         mock_sys.drain_buffer.assert_called()
         # A NEW sys future must have been created (submission actually
         # succeeded, not just attempted).
-        assert app._sys_future is not None and app._sys_future is not busy_future
-        # Mic's slot was busy, so _submit_batch_transcription's per-source
-        # guard must have skipped the (attempted) mic resubmission — the
-        # busy future must still be the one tracked as _mic_future.
-        assert app._mic_future is busy_future, (
+        assert (
+            app._batch._sys_future is not None
+            and app._batch._sys_future is not busy_future
+        )
+        # Mic's slot was busy, so submit()'s per-source guard must have
+        # skipped the (attempted) mic resubmission — the busy future must
+        # still be the one tracked as _mic_future.
+        assert app._batch._mic_future is busy_future, (
             "Busy mic slot must be left untouched (no resubmission) while "
             "the sys buffer still gets submitted"
         )
 
         # Clean up the still-pending future so teardown doesn't warn/hang.
         busy_future.set_result("")
-        app._reap_source_future("mic")
+        app._batch._reap_source_future("mic")
 
 
 # ---------------------------------------------------------------------------
@@ -332,11 +335,11 @@ async def test_pause_sys_text_available_before_mic_echo_check(
             # bound result callback synchronously, inline, before returning.
             with lock:
                 if source == "sys":
-                    app._on_sys_batch_result("sys marker text", batch_elapsed)
+                    app._batch.on_sys_batch_result("sys marker text", batch_elapsed)
                     return "sys marker text"
-                sys_seen_before_check = bool(app._echo_filter._recent_sys)
+                sys_seen_before_check = bool(app._batch._echo_filter._recent_sys)
                 observations.append(("mic", sys_seen_before_check))
-                app._on_batch_result("mic marker text", batch_elapsed)
+                app._batch.on_batch_result("mic marker text", batch_elapsed)
                 return "mic marker text"
 
         app._transcriber.transcribe_batch.side_effect = fake_transcribe
@@ -344,7 +347,7 @@ async def test_pause_sys_text_available_before_mic_echo_check(
         app.action_pause()
         await pilot.pause()
 
-        await _wait_futures_done(pilot, app._sys_future, app._mic_future)
+        await _wait_futures_done(pilot, app._batch._sys_future, app._batch._mic_future)
 
         assert observations, "Expected the mic transcribe call to run"
         assert observations[-1] == ("mic", True), (
@@ -355,30 +358,11 @@ async def test_pause_sys_text_available_before_mic_echo_check(
 
 
 # ---------------------------------------------------------------------------
-# 6. Executor single-worker guard
-# ---------------------------------------------------------------------------
-
-
-async def test_batch_executor_is_single_worker() -> None:
-    """The batch executor must stay max_workers=1.
-
-    Echo-ordering correctness at the rotation/sys-focus/pause drain
-    boundaries depends on this: with one FIFO worker, submission order ==
-    completion order, so a plain reorder of the .submit() calls is
-    sufficient. If this is ever raised above 1, that guarantee breaks.
-    """
-    async with _sys_app().run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause()
-
-        executor = app._ensure_batch_executor()
-        assert executor._max_workers == 1, (
-            "Batch executor must remain single-worker — echo-ordering at "
-            "the drain boundaries relies on submission order == completion "
-            "order, which only holds for a single FIFO worker"
-        )
-
-
+# 6. Executor single-worker guard — MOVED to tests/test_batching.py
+# (test_ensure_executor_is_single_worker) as a Phase 3 coordinator-internal
+# concern. The executor now lives entirely on BatchCoordinator; app.py has
+# no remaining surface to assert against beyond app._batch._ensure_executor(),
+# which is exactly what the coordinator-level test already covers.
 # ---------------------------------------------------------------------------
 # 7. Steady-state VAD poll — sys submitted before mic
 # ---------------------------------------------------------------------------
@@ -414,8 +398,8 @@ async def test_vad_poll_submits_sys_before_mic(
         # (mirrors tests/test_app_vad_events.py's ~143-150 wrap pattern).
         if app._batch_timer is not None:
             app._batch_timer.pause()
-        app._mic_future = None
-        app._sys_future = None
+        app._batch._mic_future = None
+        app._batch._sys_future = None
 
         # Both sources have silence-boundary audio ready this tick.
         mock_recorder.drain_to_silence.return_value = (
@@ -533,10 +517,10 @@ async def test_flush_final_batch_pins_mic_before_sys_and_bypasses_echo_filter(
         app._transcriber.transcribe_batch.side_effect = fake_transcribe
 
         with (
-            patch.object(app._echo_filter, "record_sys") as mock_record_sys,
-            patch.object(app._echo_filter, "is_echo") as mock_is_echo,
+            patch.object(app._batch._echo_filter, "record_sys") as mock_record_sys,
+            patch.object(app._batch._echo_filter, "is_echo") as mock_is_echo,
         ):
-            app._flush_final_batch()
+            app._batch.flush_final(app._audio_recorder, app._sys_capture)
             await pilot.pause()
 
         assert call_order == ["mic", "sys"], (
@@ -585,9 +569,9 @@ async def test_vad_poll_phase_locks_mic_drain_within_same_tick(
 
         if app._batch_timer is not None:
             app._batch_timer.pause()
-        app._mic_future = None
-        app._sys_future = None
-        app._force_mic_drain_pending = False
+        app._batch._mic_future = None
+        app._batch._sys_future = None
+        app._batch._force_mic_drain_pending = False
 
         # Sys batch passes the speech gate (SYS_VAD_MIN_SPEECH_RATIO=0.05);
         # mic has nothing ready to drain — isolates the assertion to the
@@ -614,7 +598,7 @@ async def test_vad_poll_phase_locks_mic_drain_within_same_tick(
             "_force_mic_drain_pending; got "
             f"{call.kwargs.get('max_buffer_seconds')!r}"
         )
-        assert app._force_mic_drain_pending is False, (
+        assert app._batch._force_mic_drain_pending is False, (
             "_force_mic_drain_pending must be consumed (cleared) by the "
             "end of the same tick"
         )
@@ -663,8 +647,8 @@ async def test_rotate_segment_reap_busy_mic_slot_during_rotation(
 
         # Simulate a genuinely busy mic slot going into rotation.
         busy_future: Future = Future()
-        app._mic_future = busy_future
-        app._batch_futures.add(busy_future)
+        app._batch._mic_future = busy_future
+        app._batch._batch_futures.add(busy_future)
 
         submit_order = _track_submit_order(app)
 
@@ -681,15 +665,16 @@ async def test_rotate_segment_reap_busy_mic_slot_during_rotation(
             f"site even when the mic slot is busy; got {submit_order}"
         )
         mock_recorder.drain_buffer.assert_called_once()
-        assert app._mic_future is busy_future, (
+        assert app._batch._mic_future is busy_future, (
             "Busy mic future must be left untouched by rotation's "
             "per-source reap — the freshly drained mic buffer is dropped, "
             "not queued"
         )
-        assert app._sys_future is not None and app._sys_future is not busy_future, (
-            "Sys slot is free, so rotation must still submit a new sys future"
-        )
+        assert (
+            app._batch._sys_future is not None
+            and app._batch._sys_future is not busy_future
+        ), "Sys slot is free, so rotation must still submit a new sys future"
 
         # Clean up the still-pending future so teardown doesn't warn/hang.
         busy_future.set_result("")
-        app._reap_source_future("mic")
+        app._batch._reap_source_future("mic")

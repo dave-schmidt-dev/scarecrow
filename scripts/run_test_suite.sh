@@ -51,6 +51,7 @@ TEST_FILES=(
   tests/test_pipeline.py
   tests/test_session_pipeline.py
   tests/test_transcriber.py
+  tests/test_batching.py
   tests/test_stt_backend.py
   tests/test_app_infobar.py
   tests/test_app_notes.py

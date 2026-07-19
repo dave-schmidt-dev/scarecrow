@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 
 from scarecrow.app import AppState, ScarecrowApp
+from scarecrow.batching import BatchCoordinator
 from scarecrow.session import Session
 from tests.helpers import (
     _app,
@@ -190,7 +191,7 @@ async def test_stop_recording_waits_for_inflight_batch_before_finalize(
         app._audio_recorder = mock_recorder
         app.state = AppState.RECORDING
 
-        app._submit_batch_transcription(np.zeros(16000), batch_elapsed=30)
+        app._batch.submit("mic", np.zeros(16000), 30)
         releaser = threading.Thread(
             target=lambda: (time.sleep(0.1), release.set()),
             daemon=True,
@@ -266,7 +267,7 @@ async def test_on_unmount_noop_when_executor_already_cleaned() -> None:
     async with _app().run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
-        app._batch_executor = None
+        app._batch._executor = None
         app.on_unmount()  # must not raise
 
 
@@ -466,10 +467,15 @@ async def test_flush_command_drains_buffer(mock_session_cls, mock_recorder_cls) 
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         app._audio_recorder = mock_rec
         app._transcriber = transcriber
+        # BatchCoordinatorBindings captures the transcriber ONCE at
+        # ScarecrowApp construction — a post-construction swap of
+        # app._transcriber alone is never observed by the coordinator, so
+        # the binding must be updated too.
+        app._batch._bindings.transcriber = transcriber
         app.state = AppState.RECORDING
 
-        # Provide a live executor so _submit_batch_transcription can run
-        app._batch_executor = ThreadPoolExecutor(max_workers=1)
+        # Provide a live executor so submit() can run
+        app._batch._executor = ThreadPoolExecutor(max_workers=1)
 
         app._handle_flush()
         await pilot.pause(delay=0.3)
@@ -966,24 +972,35 @@ async def test_finalize_rotation_internal_step_order(
     """
     order: list[str] = []
 
-    # ``_current_segment`` and ``_batch_window_start`` are plain attribute
-    # assignments inside ``_done`` (no method call to spy on), so the bump
-    # and window-reset steps are captured via a scoped __setattr__ tap
-    # instead. `monkeypatch` restores the real ``__setattr__`` at teardown;
-    # the tap only records once `watch_target["app"]` is armed below, so it
-    # can never pick up unrelated startup attribute sets.
+    # ``_current_segment`` is a plain attribute assignment inside ``_done``
+    # (no method call to spy on), so the bump step is captured via a scoped
+    # __setattr__ tap on ScarecrowApp. ``monkeypatch`` restores the real
+    # ``__setattr__`` at teardown; the tap only records once
+    # `watch_target["app"]` is armed below, so it can never pick up
+    # unrelated startup attribute sets.
+    #
+    # The window-reset step used to be a plain `self._batch_window_start =
+    # ...` assignment on the app instance too, but Phase 3 (BatchCoordinator
+    # extraction) moved it into `self._batch.reset_windows(...)`, which sets
+    # `_batch_window_start` on the *coordinator* instance instead. A second,
+    # equally scoped tap on ``BatchCoordinator.__setattr__`` is required to
+    # keep observing it.
     original_setattr = ScarecrowApp.__setattr__
-    watch_target: dict[str, object | None] = {"app": None}
+    original_batch_setattr = BatchCoordinator.__setattr__
+    watch_target: dict[str, object | None] = {"app": None, "batch": None}
 
     def tracking_setattr(instance, name, value):
-        if instance is watch_target["app"]:
-            if name == "_current_segment":
-                order.append("bump")
-            elif name == "_batch_window_start":
-                order.append("window-reset")
+        if instance is watch_target["app"] and name == "_current_segment":
+            order.append("bump")
         original_setattr(instance, name, value)
 
+    def tracking_batch_setattr(instance, name, value):
+        if instance is watch_target["batch"] and name == "_batch_window_start":
+            order.append("window-reset")
+        original_batch_setattr(instance, name, value)
+
     monkeypatch.setattr(ScarecrowApp, "__setattr__", tracking_setattr)
+    monkeypatch.setattr(BatchCoordinator, "__setattr__", tracking_batch_setattr)
 
     mock_session = MagicMock()
     mock_session.audio_path_for_segment.return_value = Path("/tmp/step-order-seg.wav")
@@ -1026,6 +1043,7 @@ async def test_finalize_rotation_internal_step_order(
         app._build_recorders_for_segment = tracked_build  # type: ignore[method-assign]
 
         watch_target["app"] = app  # arm the __setattr__ tap
+        watch_target["batch"] = app._batch  # arm the window-reset tap
 
         app._rotation_pending = True
         app._finalize_rotation()

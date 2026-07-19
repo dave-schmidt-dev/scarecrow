@@ -399,19 +399,19 @@ async def test_wait_for_batch_workers_survives_timeout() -> None:
     async with _app().run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
-        app._batch_futures = {hung_future}
-        app._batch_executor = MagicMock()
+        app._batch._batch_futures = {hung_future}
+        app._batch._executor = MagicMock()
 
-        completed, captured = app._wait_for_batch_workers()
+        completed, captured = app._batch.wait_for_workers()
 
         assert completed is False
         assert captured == []
-        assert app._batch_futures == set()
+        assert app._batch._batch_futures == set()
         # Executor must NOT be destroyed on timeout — shutdown(wait=False) leaves
         # the old thread alive; creating a new executor would give two threads
         # hitting the Metal Device concurrently (SIGSEGV).
-        assert app._batch_executor is not None
-        assert app._ignore_batch_results is True
+        assert app._batch._executor is not None
+        assert app._batch._ignore_batch_results is True
 
 
 @patch("scarecrow.app.AudioRecorder")
@@ -440,8 +440,8 @@ async def test_stop_recording_skips_final_flush_after_batch_timeout(
         await pilot.pause(delay=0.2)
         app._audio_recorder = mock_recorder
         app._session = mock_session
-        app._batch_futures = {hung_future}
-        app._batch_executor = MagicMock()
+        app._batch._batch_futures = {hung_future}
+        app._batch._executor = MagicMock()
         app.state = AppState.RECORDING
 
         app._stop_recording()
@@ -495,7 +495,7 @@ def test_wait_for_batch_workers_captures_completed_text(tmp_path: Path) -> None:
     app._session = real_session
     app._reactive_state = AppState.RECORDING
 
-    app._submit_batch_transcription(np.zeros(16000), batch_elapsed=30)
+    app._batch.submit("mic", np.zeros(16000), 30)
     app.cleanup_after_exit()
 
     events = _read_jsonl(real_session.transcript_path)
@@ -552,7 +552,7 @@ def test_cleanup_handles_keyboard_interrupt_during_batch_wait(tmp_path: Path) ->
     app._session = real_session
     app._reactive_state = AppState.RECORDING
 
-    with patch.object(app, "_wait_for_batch_workers", side_effect=KeyboardInterrupt):
+    with patch.object(app._batch, "wait_for_workers", side_effect=KeyboardInterrupt):
         app.cleanup_after_exit()
 
     # Session must be finalized (set to None) despite the KeyboardInterrupt
@@ -576,7 +576,7 @@ def test_flush_final_batch_skips_retries(tmp_path: Path) -> None:
     app._audio_recorder = mock_recorder
     app._session = None
 
-    app._flush_final_batch(include_ui=False)
+    app._batch.flush_final(app._audio_recorder, app._sys_capture, include_ui=False)
 
     call_kwargs = mock_transcriber.transcribe_batch.call_args
     assert call_kwargs.kwargs.get("max_retries") == 0, (
@@ -590,7 +590,15 @@ def test_flush_final_batch_skips_retries(tmp_path: Path) -> None:
 
 
 def test_circuit_breaker_stops_batch_submission() -> None:
-    """_submit_batch_transcription must return False after repeated failures."""
+    """submit() must return False after repeated failures.
+
+    Patches the coordinator's own bindings (app._batch._bindings.on_warning/
+    on_status), not the app-level _warn_transcript/_set_status methods:
+    BatchCoordinatorBindings captures those callables ONCE at ScarecrowApp
+    construction time, so a post-construction method-assign on the app
+    instance is never observed by the coordinator (a real DI-timing
+    consequence of the Phase 3 extraction, not an oversight).
+    """
     mock_transcriber = _mock_transcriber()
     mock_transcriber.consecutive_failures = 3  # at or above threshold
 
@@ -598,14 +606,14 @@ def test_circuit_breaker_stops_batch_submission() -> None:
     app._reactive_state = AppState.RECORDING
 
     warned: list[str] = []
-    app._warn_transcript = lambda msg: warned.append(msg)  # type: ignore[method-assign]
-    app._set_status = lambda msg, **kw: None  # type: ignore[method-assign]
+    app._batch._bindings.on_warning = lambda msg: warned.append(msg)  # type: ignore[method-assign]
+    app._batch._bindings.on_status = lambda msg, **kw: None  # type: ignore[method-assign]
 
     audio = np.zeros(16000, dtype=np.float32)
-    result = app._submit_batch_transcription(audio, batch_elapsed=0)
+    result = app._batch.submit("mic", audio, 0)
 
     assert result is False
-    assert app._circuit_breaker_shown is True
+    assert app._batch._circuit_breaker_shown is True
     assert len(warned) == 1
     assert "Transcription unavailable" in warned[0]
 
@@ -643,12 +651,12 @@ def test_cleanup_after_exit_shuts_down_batch_executor() -> None:
     app._reactive_state = AppState.RECORDING
     app._audio_recorder = _mock_recorder()
     app._session = MagicMock()
-    app._batch_executor = mock_executor
+    app._batch._executor = mock_executor
 
     app.cleanup_after_exit()
 
     mock_executor.shutdown.assert_called_once_with(wait=True, cancel_futures=True)
-    assert app._batch_executor is None
+    assert app._batch._executor is None
 
 
 # ---------------------------------------------------------------------------
@@ -678,7 +686,7 @@ async def test_flush_does_not_lose_audio_when_batch_busy(
 
         # Signal mic is busy via the per-source future (_reap_source_future checks this)
         inflight: Future[str | None] = Future()
-        app._mic_future = inflight
+        app._batch._mic_future = inflight
 
         app._handle_flush()
         await pilot.pause()
@@ -724,7 +732,7 @@ async def test_flush_does_not_block_event_loop(
         mock_executor = MagicMock()
         mock_executor.submit.return_value = mock_future
 
-        app._batch_executor = mock_executor
+        app._batch._executor = mock_executor
 
         app._handle_flush()
         await pilot.pause()
@@ -755,27 +763,35 @@ async def test_flush_sys_failure_surfaces_warning(
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         app._audio_recorder = mock_rec
         app._transcriber = failing_transcriber
+        # BatchCoordinatorBindings captures the transcriber ONCE at
+        # ScarecrowApp construction — a post-construction swap of
+        # app._transcriber alone is never observed by the coordinator, so
+        # the binding must be updated too.
+        app._batch._bindings.transcriber = failing_transcriber
         app._sys_capture = sys_capture
         app.state = AppState.RECORDING
 
         warned: list[str] = []
-        app._warn_transcript = lambda msg: warned.append(msg)  # type: ignore[method-assign]
-        app._set_status = lambda msg, **kw: None  # type: ignore[method-assign]
+        # Same DI-timing note: on_warning/on_status are captured once at
+        # construction, so patch the coordinator's own bindings rather than
+        # the app-level _warn_transcript/_set_status methods.
+        app._batch._bindings.on_warning = lambda msg: warned.append(msg)  # type: ignore[method-assign]
+        app._batch._bindings.on_status = lambda msg, **kw: None  # type: ignore[method-assign]
 
         executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-flush")
-        app._batch_executor = executor
+        app._batch._executor = executor
 
         app._handle_flush()
 
-        sys_future = app._sys_future
+        sys_future = app._batch._sys_future
         assert sys_future is not None, "Expected sys future to be submitted"
         import contextlib
 
         with contextlib.suppress(RuntimeError):
             sys_future.result(timeout=5)
 
-        # Reaping the done future surfaces the error via _warn_transcript
-        app._reap_source_future("sys")
+        # Reaping the done future surfaces the error via on_warning
+        app._batch._reap_source_future("sys")
         await pilot.pause()
 
         assert warned, "Expected a warning about transcription failure; got none"
@@ -800,13 +816,13 @@ def test_ignore_batch_results_set_before_wait() -> None:
     flag_at_call_time: list[bool] = []
 
     def fake_wait():
-        flag_at_call_time.append(app._ignore_batch_results)
+        flag_at_call_time.append(app._batch._ignore_batch_results)
         return (True, [])
 
     # Use a ready transcriber so cleanup_after_exit doesn't short-circuit
     app = ScarecrowApp(transcriber=_mock_transcriber())
-    app._ignore_batch_results = False
-    app._wait_for_batch_workers = fake_wait  # type: ignore[method-assign]
+    app._batch._ignore_batch_results = False
+    app._batch.wait_for_workers = fake_wait  # type: ignore[method-assign]
 
     app.cleanup_after_exit()
 
@@ -837,10 +853,12 @@ def test_flush_final_batch_handles_transcription_error() -> None:
     app._audio_recorder = mock_recorder
 
     errors: list[str] = []
-    app._show_error = lambda msg: errors.append(msg)  # type: ignore[method-assign]
+    # on_error is captured once at construction — patch the coordinator's
+    # own binding rather than the app-level _show_error method.
+    app._batch._bindings.on_error = lambda msg: errors.append(msg)  # type: ignore[method-assign]
 
     # Must not raise
-    app._flush_final_batch(include_ui=True)
+    app._batch.flush_final(app._audio_recorder, app._sys_capture, include_ui=True)
 
     assert len(errors) == 1
     assert "GPU OOM" in errors[0]
@@ -861,10 +879,12 @@ def test_flush_final_batch_handles_sys_transcription_error() -> None:
     app._sys_capture = sys_capture
 
     errors: list[str] = []
-    app._show_error = lambda msg: errors.append(msg)  # type: ignore[method-assign]
+    # on_error is captured once at construction — patch the coordinator's
+    # own binding rather than the app-level _show_error method.
+    app._batch._bindings.on_error = lambda msg: errors.append(msg)  # type: ignore[method-assign]
 
     # Must not raise
-    app._flush_final_batch(include_ui=True)
+    app._batch.flush_final(app._audio_recorder, app._sys_capture, include_ui=True)
 
     assert len(errors) == 1
     assert "GPU OOM" in errors[0]
@@ -1089,7 +1109,7 @@ def test_in_flight_sys_result_keeps_source_and_elapsed(tmp_path: Path) -> None:
     app._session = real_session
     app._reactive_state = AppState.RECORDING
 
-    app._submit_batch_transcription(np.zeros(16000), batch_elapsed=42, source="sys")
+    app._batch.submit("sys", np.zeros(16000), 42)
     app.cleanup_after_exit()
 
     events = _read_jsonl(real_session.transcript_path)
@@ -1125,7 +1145,7 @@ def test_already_recorded_future_not_written_twice(tmp_path: Path) -> None:
     app._session = real_session
     app._reactive_state = AppState.RECORDING
 
-    app._submit_batch_transcription(np.zeros(16000), batch_elapsed=10, source="mic")
+    app._batch.submit("mic", np.zeros(16000), 10)
 
     # Simulate the async callback having already fired and recorded the line
     app._record_transcript("dedup text", 10, source="mic", include_ui=False)

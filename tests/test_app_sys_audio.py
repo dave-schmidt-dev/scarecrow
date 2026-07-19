@@ -196,7 +196,7 @@ async def test_sys_batch_result_records_to_echo_filter(
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
 
         thread = threading.Thread(
-            target=app._on_sys_batch_result,
+            target=app._batch.on_sys_batch_result,
             args=("hello world test", 10),
         )
         thread.start()
@@ -204,7 +204,7 @@ async def test_sys_batch_result_records_to_echo_filter(
         thread.join(timeout=1)
 
         # Echo filter should now have an entry for "hello world test"
-        assert app._echo_filter.is_echo("hello world test") is True
+        assert app._batch._echo_filter.is_echo("hello world test") is True
 
 
 @patch("scarecrow.sys_audio.SystemAudioCapture")
@@ -228,7 +228,7 @@ async def test_sys_batch_result_writes_to_view(
         app._view.reset()
 
         thread = threading.Thread(
-            target=app._on_sys_batch_result,
+            target=app._batch.on_sys_batch_result,
             args=("system audio transcript content", 5),
         )
         thread.start()
@@ -261,7 +261,7 @@ async def test_echo_filter_suppresses_duplicate(
 
         # Record the sys transcript first
         sys_thread = threading.Thread(
-            target=app._on_sys_batch_result,
+            target=app._batch.on_sys_batch_result,
             args=("remote speaker says hello world today", 5),
         )
         sys_thread.start()
@@ -270,7 +270,7 @@ async def test_echo_filter_suppresses_duplicate(
 
         # Now send same text via mic — should be suppressed by echo filter
         mic_thread = threading.Thread(
-            target=app._on_batch_result,
+            target=app._batch.on_batch_result,
             args=("remote speaker says hello world today", 5),
         )
         mic_thread.start()
