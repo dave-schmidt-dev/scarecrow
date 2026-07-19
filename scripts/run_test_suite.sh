@@ -55,6 +55,7 @@ TEST_FILES=(
   tests/test_app_infobar.py
   tests/test_app_notes.py
   tests/test_app_shutdown.py
+  tests/test_app_rotation_guard.py
   tests/test_app_recording.py
   tests/test_app_vad_events.py
   tests/test_app_echo_ordering.py

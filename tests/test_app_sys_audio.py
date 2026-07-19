@@ -3,11 +3,73 @@
 from __future__ import annotations
 
 import threading
+from contextlib import contextmanager
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from scarecrow.app import AppState, InfoBar, ScarecrowApp
 from scarecrow.audio_tap import AudioProcess
 from tests.helpers import _mock_recorder, _mock_sys_capture, _mock_transcriber, _sys_app
+
+# ---------------------------------------------------------------------------
+# Ordered-call-journal helpers (Task 1.2 C-cluster device pins).
+#
+# These record the REAL order in which production code invokes spied calls,
+# so a reordering in scarecrow/app.py — not just a changed final value —
+# makes the affected test fail. Shared by the _sync_audio_devices_if_stale
+# and action_sys_focus ordered-journal tests below.
+# ---------------------------------------------------------------------------
+
+
+def _record_call(journal: list[str], event: str):
+    """Return a Mock side_effect that appends *event* to *journal*."""
+
+    def _side_effect(*_args, **_kwargs):
+        journal.append(event)
+
+    return _side_effect
+
+
+def _record_call_returning(journal: list[str], event: str, value):
+    """Like ``_record_call``, but the side_effect returns *value*."""
+
+    def _side_effect(*_args, **_kwargs):
+        journal.append(event)
+        return value
+
+    return _side_effect
+
+
+@contextmanager
+def _journal_segment_bumps(app: ScarecrowApp, journal: list[str]):
+    """Temporarily journal every write to ``app._current_segment``.
+
+    ``_current_segment`` is a plain instance attribute (not a reactive or
+    property), so there is no production hook to spy on. This swaps the
+    instance onto a throwaway subclass that exposes it as a property
+    recording each assignment into *journal* before delegating to the
+    instance ``__dict__``, then restores the original class on exit.
+    Test-only instrumentation — makes zero edits to scarecrow/app.py.
+    """
+    original_cls = type(app)
+
+    class _SegmentJournalApp(original_cls):
+        pass
+
+    def _get(self):
+        return self.__dict__.get("_current_segment", 1)
+
+    def _set(self, value):
+        journal.append("bump-segment")
+        self.__dict__["_current_segment"] = value
+
+    _SegmentJournalApp._current_segment = property(_get, _set)
+    app.__class__ = _SegmentJournalApp
+    try:
+        yield
+    finally:
+        app.__class__ = original_cls
+
 
 # ---------------------------------------------------------------------------
 # _start_recording() with sys audio
@@ -821,6 +883,88 @@ async def test_action_sys_focus_watcher_source_writes_fallback_event(
         assert "sys is now system-wide" in app._status_message
 
 
+@patch("scarecrow.audio_tap.rebuild_system_tap")
+@patch("scarecrow.audio_tap.list_audio_processes")
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_action_sys_focus_ordered_call_journal(
+    mock_session, mock_rec, mock_sac, mock_list, mock_rebuild
+) -> None:
+    """Pin action_sys_focus's real call order: drain sys, then mic (CR-6
+    sys-before-mic ordering) -> look up the target process -> stop mic, then
+    sys -> rebuild the Process Tap -> rebuild+restart mic -> rebuild+restart
+    sys -> bump the segment counter -> append the sys_source_changed event.
+
+    Drives the REAL ``_build_recorders_for_segment`` (not a stub) — see the
+    module-level docstring on ``_journal_segment_bumps`` for why.
+    """
+    journal: list[str] = []
+
+    mock_sys = _mock_sys_capture()
+    mock_sac.return_value = mock_sys
+    mock_rec.return_value = _mock_recorder()
+    session = MagicMock()
+    mock_session.return_value = session
+
+    new_tap = MagicMock(device_index=33, tap_id=10, aggregate_id=20)
+    mock_rebuild.side_effect = _record_call_returning(journal, "rebuild-tap", new_tap)
+    fake_process = AudioProcess(
+        pid=1234,
+        bundle_id="us.zoom.xos",
+        display_name="Xos",
+        is_running_output=True,
+        audio_object_id=101,
+    )
+    mock_list.side_effect = _record_call_returning(
+        journal, "lookup-bundle", [fake_process]
+    )
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        assert app.state is AppState.RECORDING
+
+        # Journal only the ROTATION's own calls, not the initial start's.
+        app._sys_capture.drain_buffer.side_effect = _record_call(journal, "drain-sys")
+        app._audio_recorder.drain_buffer.side_effect = _record_call(
+            journal, "drain-mic"
+        )
+        app._audio_recorder.stop.side_effect = _record_call(journal, "stop-mic")
+        app._sys_capture.stop.side_effect = _record_call(journal, "stop-sys")
+
+        new_mic = _mock_recorder()
+        new_sys = _mock_sys_capture()
+        mock_rec.reset_mock(return_value=True, side_effect=True)
+        mock_sac.reset_mock(return_value=True, side_effect=True)
+        mock_rec.side_effect = _record_call_returning(journal, "rebuild-mic", new_mic)
+        mock_sac.side_effect = _record_call_returning(journal, "rebuild-sys", new_sys)
+        new_mic.start.side_effect = _record_call(journal, "restart-mic")
+        new_sys.start.side_effect = _record_call(journal, "restart-sys")
+
+        session.append_event.side_effect = _record_call(journal, "append-event")
+
+        with _journal_segment_bumps(app, journal):
+            app.action_sys_focus(1234)
+            await pilot.app.workers.wait_for_complete()
+
+        assert journal == [
+            "drain-sys",
+            "drain-mic",
+            "lookup-bundle",
+            "stop-mic",
+            "stop-sys",
+            "rebuild-tap",
+            "rebuild-mic",
+            "restart-mic",
+            "rebuild-sys",
+            "restart-sys",
+            "bump-segment",
+            "append-event",
+        ], journal
+
+
 # ─ Sys focus watcher (Task 3.2) ─
 
 
@@ -1185,6 +1329,201 @@ async def test_refresh_rebuilds_sys_capture_with_reresolved_tap_index(
                 f"Expected re-resolved device=5, got: {mock_sac.call_args}"
             )
             assert app._sys_capture is not None
+
+
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_sync_audio_devices_if_stale_ordered_call_journal(
+    mock_session, mock_rec, mock_sac
+) -> None:
+    """Pin the refresh's real call order: drain -> stop (mic, then sys) ->
+    cycle PortAudio -> re-resolve indices (tap, then mic) -> rebuild+restart
+    mic -> rebuild+restart sys -> append the transcript event -> bump the
+    segment counter.
+
+    Drives the REAL ``_build_recorders_for_segment`` (not a stub) — a
+    stubbed builder previously hid the 2026-07-17 regression where the
+    rebuild used the stale, pre-cycle tap index instead of the freshly
+    re-resolved one (see HISTORY.md and
+    test_refresh_rebuilds_sys_capture_with_reresolved_tap_index above). A
+    reordering that rebuilds recorders before the indices are re-resolved
+    must fail this test.
+    """
+    journal: list[str] = []
+
+    mock_sys = _mock_sys_capture()
+    mock_sac.return_value = mock_sys
+    mock_rec.return_value = _mock_recorder()
+    session = MagicMock()
+    mock_session.return_value = session
+
+    mock_sd = MagicMock()
+
+    def _query_devices(index=None):
+        if index is None:
+            return []
+        return {"name": "Built-in", "max_input_channels": 1}
+
+    mock_sd.query_devices.side_effect = _query_devices
+    mock_sd._terminate.side_effect = _record_call(journal, "cycle-terminate")
+    mock_sd._initialize.side_effect = _record_call(journal, "cycle-initialize")
+
+    with (
+        patch.dict("sys.modules", {"sounddevice": mock_sd}),
+        patch("scarecrow._coreaudio.list_device_ids") as mock_ids,
+        patch.object(
+            ScarecrowApp,
+            "_find_tap_index",
+            side_effect=_record_call_returning(journal, "re-resolve-tap", 5),
+        ),
+        patch.object(
+            ScarecrowApp,
+            "_find_input_index_by_name",
+            side_effect=_record_call_returning(journal, "re-resolve-mic", 7),
+        ),
+    ):
+        mock_ids.return_value = [1, 2, 3, 4]  # baseline: 4 devices at record start
+        async with _sys_app().run_test() as pilot:
+            await pilot.press("enter")
+            await pilot.pause(delay=0.3)
+            app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+            assert app.state is AppState.RECORDING
+            assert app._ca_device_count == 4
+
+            app._mic_device_id = 3  # pinned mic, resolvable via _device_name
+
+            # Journal only the REFRESH's own calls, not the initial start's.
+            app._audio_recorder.drain_to_silence.side_effect = _record_call(
+                journal, "drain"
+            )
+            app._audio_recorder.stop.side_effect = _record_call(journal, "stop-mic")
+            app._sys_capture.stop.side_effect = _record_call(journal, "stop-sys")
+
+            new_mic = _mock_recorder()
+            new_sys = _mock_sys_capture()
+            mock_rec.reset_mock(return_value=True, side_effect=True)
+            mock_sac.reset_mock(return_value=True, side_effect=True)
+            mock_rec.side_effect = _record_call_returning(
+                journal, "rebuild-mic", new_mic
+            )
+            mock_sac.side_effect = _record_call_returning(
+                journal, "rebuild-sys", new_sys
+            )
+            new_mic.start.side_effect = _record_call(journal, "restart-mic")
+            new_sys.start.side_effect = _record_call(journal, "restart-sys")
+
+            session.append_event.side_effect = _record_call(journal, "append-event")
+
+            mock_ids.return_value = [1, 2, 3]  # topology changed -> stale
+
+            with _journal_segment_bumps(app, journal):
+                refreshed = app._sync_audio_devices_if_stale()
+                await pilot.app.workers.wait_for_complete()
+
+            assert refreshed is True
+            assert journal == [
+                "drain",
+                "stop-mic",
+                "stop-sys",
+                "cycle-terminate",
+                "cycle-initialize",
+                "re-resolve-tap",
+                "re-resolve-mic",
+                "rebuild-mic",
+                "restart-mic",
+                "rebuild-sys",
+                "restart-sys",
+                "append-event",
+                "bump-segment",
+            ], journal
+
+
+# ---------------------------------------------------------------------------
+# _switch_input_device() — functional device-id verification
+# ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_switch_input_device_opens_requested_device_id(
+    mock_session, mock_rec
+) -> None:
+    """The rebuilt recorder opens the EXACT requested device id.
+
+    Regression guard: asserting only ``app._mic_device_id`` afterwards would
+    pass even if the wrong device were physically opened, since that field
+    is set independently of the ``AudioRecorder(device=...)`` call — this
+    inspects the actual constructor call instead.
+    """
+    initial_recorder = _mock_recorder()
+    initial_recorder._opened_device_id = 2
+    mock_rec.return_value = initial_recorder
+    session = MagicMock()
+    session.audio_path_for_segment.return_value = Path("/tmp/switch-seg.wav")
+    mock_session.return_value = session
+
+    with patch("sounddevice.query_devices", return_value={"name": "USB Mic"}):
+        app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+        app._preflight_check = lambda: True  # type: ignore[method-assign]
+        async with app.run_test() as pilot:
+            await pilot.press("enter")
+            await pilot.pause(delay=0.3)
+            assert app.state is AppState.RECORDING
+            assert app._audio_recorder is initial_recorder
+
+            requested_device_id = 7
+            new_recorder = _mock_recorder()
+            mock_rec.reset_mock(return_value=True, side_effect=True)
+            mock_rec.return_value = new_recorder
+
+            app._switch_input_device(requested_device_id)
+            await pilot.app.workers.wait_for_complete()
+
+            # The NEW recorder must have been constructed with the exact
+            # requested device id — not the old one, not a default.
+            mock_rec.assert_called_once()
+            _, kwargs = mock_rec.call_args
+            assert kwargs["device"] == requested_device_id, (
+                f"Expected device={requested_device_id}, got: {mock_rec.call_args}"
+            )
+            new_recorder.start.assert_called_once()
+            assert app._audio_recorder is new_recorder
+            assert app._mic_device_id == requested_device_id
+
+
+# ---------------------------------------------------------------------------
+# _snapshot_device_count() — success + exception/None-fallback branch
+# ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_snapshot_device_count_success_and_exception_fallback(
+    mock_session, mock_rec
+) -> None:
+    """Records the live CoreAudio count on success, and falls back to None
+    (rather than raising or leaving a stale value) when enumeration fails.
+    """
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+
+    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+
+        with patch("scarecrow._coreaudio.list_device_ids", return_value=[1, 2, 3]):
+            app._snapshot_device_count()
+        assert app._ca_device_count == 3
+
+        with patch(
+            "scarecrow._coreaudio.list_device_ids",
+            side_effect=OSError("CoreAudio enumeration failed"),
+        ):
+            app._snapshot_device_count()
+        assert app._ca_device_count is None
 
 
 # ---------------------------------------------------------------------------

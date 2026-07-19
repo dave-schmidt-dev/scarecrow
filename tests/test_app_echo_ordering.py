@@ -377,3 +377,319 @@ async def test_batch_executor_is_single_worker() -> None:
             "the drain boundaries relies on submission order == completion "
             "order, which only holds for a single FIFO worker"
         )
+
+
+# ---------------------------------------------------------------------------
+# 7. Steady-state VAD poll — sys submitted before mic
+# ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_vad_poll_submits_sys_before_mic(
+    mock_session, mock_rec, mock_sac
+) -> None:
+    """_on_vad_poll's steady-state VAD path (both sources have silence-boundary
+    audio ready in the same tick) must drain/submit sys before mic — the same
+    invariant as the rotate/sys-focus/pause force-flush boundaries above, but
+    exercised through the ordinary polling path rather than a drain boundary.
+    """
+    mock_recorder = _mock_recorder()
+    mock_rec.return_value = mock_recorder
+
+    mock_sys = _mock_sys_capture()
+    mock_sac.return_value = mock_sys
+
+    mock_session.return_value = MagicMock()
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        assert app.state is AppState.RECORDING
+
+        # Pause the real VAD poll timer so it doesn't race with our manual
+        # tick, and clear any futures a timer-triggered call left behind
+        # (mirrors tests/test_app_vad_events.py's ~143-150 wrap pattern).
+        if app._batch_timer is not None:
+            app._batch_timer.pause()
+        app._mic_future = None
+        app._sys_future = None
+
+        # Both sources have silence-boundary audio ready this tick.
+        mock_recorder.drain_to_silence.return_value = (
+            np.zeros(16000, dtype=np.float32),
+            [0.05] * 10,
+        )
+        mock_sys.drain_to_silence.return_value = (
+            np.zeros(16000, dtype=np.float32),
+            [0.05] * 10,
+        )
+
+        submit_order = _track_submit_order(app)
+
+        app._on_vad_poll()
+        await pilot.pause()
+
+        assert submit_order == ["sys", "mic"], (
+            f"Expected sys submitted before mic at steady-state VAD poll; "
+            f"got {submit_order}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 8. F8 / "/flush" — sys submitted before mic
+# ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_handle_flush_submits_sys_before_mic(
+    mock_session, mock_rec, mock_sac
+) -> None:
+    """_handle_flush (F8 / "/flush") must submit the sys batch before mic —
+    same sys-before-mic invariant as the other drain boundaries, applied to
+    the manual force-flush path."""
+    mock_recorder = _mock_recorder()
+    mock_recorder.drain_buffer.return_value = np.zeros(4000, dtype=np.float32)
+    mock_rec.return_value = mock_recorder
+
+    mock_sys = _mock_sys_capture()
+    mock_sys.drain_buffer.return_value = np.zeros(4000, dtype=np.float32)
+    mock_sac.return_value = mock_sys
+
+    mock_session.return_value = MagicMock()
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        assert app.state is AppState.RECORDING
+
+        submit_order = _track_submit_order(app)
+
+        app._handle_flush()
+        await pilot.pause()
+
+        assert submit_order == ["sys", "mic"], (
+            f"Expected sys submitted before mic at flush; got {submit_order}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 9. _flush_final_batch pinned AS-IS — mic before sys, echo filter bypassed
+# ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_flush_final_batch_pins_mic_before_sys_and_bypasses_echo_filter(
+    mock_session, mock_rec, mock_sac
+) -> None:
+    """_flush_final_batch (the quit-time synchronous final flush) is pinned
+    AS-IS and is the one deliberate exception to the sys-before-mic rule
+    exercised everywhere else in this file: mic flushes BEFORE sys, and both
+    calls pass emit_callback=False so record_sys/is_echo never run — the
+    echo filter is bypassed entirely at this boundary. See the comment at
+    the top of _flush_final_batch in scarecrow/app.py for why this is
+    deliberate. (The emit_callback=False pin itself is already covered by
+    test_app_shutdown.py:203-235 — this test narrows to order + echo-bypass.)
+    """
+    mock_recorder = _mock_recorder()
+    mock_recorder.drain_buffer.return_value = np.zeros(4000, dtype=np.float32)
+    mock_rec.return_value = mock_recorder
+
+    mock_sys = _mock_sys_capture()
+    mock_sys.drain_buffer.return_value = np.zeros(4000, dtype=np.float32)
+    mock_sac.return_value = mock_sys
+
+    mock_session.return_value = MagicMock()
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        assert app.state is AppState.RECORDING
+
+        call_order: list[str] = []
+
+        def fake_transcribe(
+            audio,
+            batch_elapsed,
+            *,
+            source="mic",
+            emit_callback=True,
+            max_retries=None,
+        ):
+            assert emit_callback is False, (
+                "_flush_final_batch must always pass emit_callback=False"
+            )
+            call_order.append(source)
+            return f"{source} marker text"
+
+        app._transcriber.transcribe_batch.side_effect = fake_transcribe
+
+        with (
+            patch.object(app._echo_filter, "record_sys") as mock_record_sys,
+            patch.object(app._echo_filter, "is_echo") as mock_is_echo,
+        ):
+            app._flush_final_batch()
+            await pilot.pause()
+
+        assert call_order == ["mic", "sys"], (
+            f"_flush_final_batch must flush mic before sys (pinned AS-IS, "
+            f"the opposite of every other boundary in this file); got "
+            f"{call_order}"
+        )
+        mock_record_sys.assert_not_called()
+        mock_is_echo.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# 10. Phase-lock — force_mic_drain set by sys and consumed by mic same tick
+# ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_vad_poll_phase_locks_mic_drain_within_same_tick(
+    mock_session, mock_rec, mock_sac
+) -> None:
+    """_on_vad_poll must set AND consume _force_mic_drain_pending within the
+    SAME tick: a speech-gated sys batch sets the flag (_sys_vad_transcribe,
+    ~1659-1668), and the mic drain later in that same poll consumes it
+    (_vad_transcribe, ~1566-1572), passing max_buffer_seconds=0.0 and
+    clearing the flag. Elsewhere the set and consume are only exercised in
+    isolation — test_app_sys_vad.py sets the flag directly via
+    _sys_vad_transcribe and checks it becomes True; test_app_vad_events.py
+    pre-sets the flag directly and checks _vad_transcribe's consume. This
+    test pins the same-tick causal chain through the real poll instead.
+    """
+    mock_recorder = _mock_recorder()
+    mock_rec.return_value = mock_recorder
+
+    mock_sys = _mock_sys_capture()
+    mock_sac.return_value = mock_sys
+
+    mock_session.return_value = MagicMock()
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        assert app.state is AppState.RECORDING
+
+        if app._batch_timer is not None:
+            app._batch_timer.pause()
+        app._mic_future = None
+        app._sys_future = None
+        app._force_mic_drain_pending = False
+
+        # Sys batch passes the speech gate (SYS_VAD_MIN_SPEECH_RATIO=0.05);
+        # mic has nothing ready to drain — isolates the assertion to the
+        # max_buffer_seconds kwarg _vad_transcribe passes, not to whether a
+        # buffer happens to come back.
+        mock_sys.drain_to_silence.return_value = (
+            np.zeros(16000, dtype=np.float32),
+            [0.05] * 10,
+        )
+        mock_recorder.drain_to_silence.return_value = None
+        mock_recorder.drain_to_silence.reset_mock()
+
+        app._on_vad_poll()
+        await pilot.pause()
+
+        assert mock_recorder.drain_to_silence.called, (
+            "_vad_transcribe must still run (and call drain_to_silence) "
+            "within the same tick as the sys batch that set the flag"
+        )
+        call = mock_recorder.drain_to_silence.call_args
+        assert call.kwargs.get("max_buffer_seconds") == 0.0, (
+            "mic drain must be phase-locked to max_buffer_seconds=0.0 in "
+            "the same tick a speech-gated sys batch set "
+            "_force_mic_drain_pending; got "
+            f"{call.kwargs.get('max_buffer_seconds')!r}"
+        )
+        assert app._force_mic_drain_pending is False, (
+            "_force_mic_drain_pending must be consumed (cleared) by the "
+            "end of the same tick"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 11. _reap_source_future during rotation — busy mic slot pin
+# ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_rotate_segment_reap_busy_mic_slot_during_rotation(
+    mock_session, mock_rec, mock_sac
+) -> None:
+    """_reap_source_future-during-rotation pin.
+
+    _rotate_segment sets _rotation_pending=True BEFORE reaping per-source
+    futures, then reaps unconditionally (~779-782) — _reap_source_future's
+    busy/free verdict never consults _rotation_pending. So a genuinely busy
+    mic future is left untouched by rotation exactly as it would be at any
+    other boundary: _rotate_segment still calls _submit_batch_transcription
+    for mic (the call-site order — sys then mic — is unconditional), but the
+    per-source reap inside that call fails, so the freshly drained mic
+    buffer is attempted-and-dropped rather than queued. Sys, whose slot is
+    free, still submits normally (same shape as
+    test_pause_still_submits_sys_when_mic_slot_busy above, applied to the
+    rotation boundary instead of pause).
+    """
+    mock_recorder = _mock_recorder()
+    mock_recorder.drain_buffer.return_value = np.zeros(4000, dtype=np.float32)
+    mock_rec.return_value = mock_recorder
+
+    mock_sys = _mock_sys_capture()
+    mock_sys.drain_buffer.return_value = np.zeros(4000, dtype=np.float32)
+    mock_sac.return_value = mock_sys
+
+    mock_session.return_value = MagicMock()
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        assert app.state is AppState.RECORDING
+
+        # Simulate a genuinely busy mic slot going into rotation.
+        busy_future: Future = Future()
+        app._mic_future = busy_future
+        app._batch_futures.add(busy_future)
+
+        submit_order = _track_submit_order(app)
+
+        assert app._rotation_pending is False
+        app._rotate_segment()
+        await pilot.pause()
+
+        assert app._rotation_pending is True, (
+            "_rotate_segment must set _rotation_pending unconditionally, "
+            "even with a busy mic slot"
+        )
+        assert submit_order == ["sys", "mic"], (
+            "_rotate_segment must still attempt sys before mic at the call "
+            f"site even when the mic slot is busy; got {submit_order}"
+        )
+        mock_recorder.drain_buffer.assert_called_once()
+        assert app._mic_future is busy_future, (
+            "Busy mic future must be left untouched by rotation's "
+            "per-source reap — the freshly drained mic buffer is dropped, "
+            "not queued"
+        )
+        assert app._sys_future is not None and app._sys_future is not busy_future, (
+            "Sys slot is free, so rotation must still submit a new sys future"
+        )
+
+        # Clean up the still-pending future so teardown doesn't warn/hang.
+        busy_future.set_result("")
+        app._reap_source_future("mic")

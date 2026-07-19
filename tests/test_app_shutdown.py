@@ -279,6 +279,76 @@ def test_cleanup_after_exit_is_idempotent_for_normal_quit() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Task 1.3(a): cleanup_after_exit — full 10-step order + zero swallowed errors
+# ---------------------------------------------------------------------------
+
+
+def test_cleanup_after_exit_step_order_and_no_swallowed_errors(tmp_path: Path) -> None:
+    """Pin cleanup_after_exit's exact 10-step call order, and assert the
+    per-step ``except Exception`` never fires on a normal shutdown (PM-5): a
+    mis-wired step that raises must not be silently swallowed.
+
+    Fails if any step is reordered (the ``order`` list stops matching
+    ``step_names``) OR if any step errors (``log.exception`` gets a
+    "Cleanup step %s failed" call, captured via the patched module logger).
+    """
+    from scarecrow.config import Config
+    from scarecrow.session import Session
+
+    real_session = Session(base_dir=tmp_path)
+    mock_recorder = _mock_recorder()
+    mock_transcriber = _mock_transcriber()
+
+    cfg = Config(DEFAULT_RECORDINGS_DIR=tmp_path, OBSIDIAN_VAULT_DIR=None)
+    app = ScarecrowApp(transcriber=mock_transcriber, cfg=cfg)
+    app._audio_recorder = mock_recorder
+    app._session = real_session
+    app._reactive_state = AppState.RECORDING
+
+    order: list[str] = []
+    step_names = [
+        "_cleanup_pause_timers",
+        "_cleanup_stop_recorder",
+        "_cleanup_flush_audio",
+        "_cleanup_clear_recorder",
+        "_cleanup_shutdown_executor",
+        "_cleanup_shutdown_transcriber",
+        "_cleanup_session_metrics",
+        "_cleanup_session_end_header",
+        "_cleanup_session_finalize",
+        "_cleanup_reset_state",
+    ]
+    for step_name in step_names:
+        original_step = getattr(app, step_name)
+
+        def make_wrapper(name=step_name, fn=original_step):
+            def wrapper(*args, **kwargs):
+                order.append(name)
+                return fn(*args, **kwargs)
+
+            return wrapper
+
+        setattr(app, step_name, make_wrapper())  # type: ignore[method-assign]
+
+    with patch("scarecrow.app.log") as mock_log:
+        app.cleanup_after_exit()
+
+    assert order == step_names, (
+        f"cleanup_after_exit must run its 10 steps in the pinned order; got {order}"
+    )
+
+    failed_steps = [
+        call.args[1]
+        for call in mock_log.exception.call_args_list
+        if call.args and call.args[0] == "Cleanup step %s failed"
+    ]
+    assert failed_steps == [], (
+        "A cleanup step raised and was silently swallowed by the per-step "
+        f"except Exception (PM-5): {failed_steps}"
+    )
+
+
+# ---------------------------------------------------------------------------
 # Audit gap: _wait_for_batch_workers must not block forever
 # ---------------------------------------------------------------------------
 
@@ -1233,6 +1303,7 @@ async def test_teardown_dispatched_off_event_loop(monkeypatch) -> None:
     recorded_labels = {label for label, _, _ in recorded}
     expected_labels = {
         "switch_input",
+        "finalize_rotation",
         "sync_audio_devices",
         "sys_focus",
         "discard_quit",

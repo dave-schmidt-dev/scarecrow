@@ -11,7 +11,7 @@ import numpy as np
 
 from scarecrow.app import AppState, ScarecrowApp
 from scarecrow.session import Session
-from tests.helpers import _app, _mock_recorder, _mock_transcriber
+from tests.helpers import _app, _mock_recorder, _mock_sys_capture, _mock_transcriber
 
 # ---------------------------------------------------------------------------
 # Stop recording transitions
@@ -852,3 +852,169 @@ async def test_finalize_rotation_passes_mic_device_to_new_recorder(
         assert call_kw.get("device") == device_id, (
             f"Expected device={device_id}, got call_args={mock_recorder_cls.call_args}"
         )
+
+
+# ---------------------------------------------------------------------------
+# Task 1.3(b): _finalize_rotation internal step order pin
+# ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_finalize_rotation_internal_step_order(
+    mock_session_cls, mock_recorder_cls, monkeypatch
+) -> None:
+    """Pin _finalize_rotation's internal step order: the old recorder must
+    stop, the replacement recorders must be built, the boundary event must
+    be written, the segment must bump (new recorders swapped in), current
+    mute state must be re-applied, and finally the batch/divider windows
+    reset — in that exact order.
+
+    Verified-against-source note: the true order is old-stop -> build ->
+    boundary-event -> bump -> mute-reapply -> window-reset. "build" runs
+    off-loop inside the same worker closure as old-stop
+    (``_build_recorders_for_segment`` is called from ``_blocking()``) and
+    necessarily completes before the on-loop ``_done`` callback — which owns
+    boundary-event/bump/mute-reapply/window-reset — ever runs.
+    """
+    order: list[str] = []
+
+    # ``_current_segment`` and ``_batch_window_start`` are plain attribute
+    # assignments inside ``_done`` (no method call to spy on), so the bump
+    # and window-reset steps are captured via a scoped __setattr__ tap
+    # instead. `monkeypatch` restores the real ``__setattr__`` at teardown;
+    # the tap only records once `watch_target["app"]` is armed below, so it
+    # can never pick up unrelated startup attribute sets.
+    original_setattr = ScarecrowApp.__setattr__
+    watch_target: dict[str, object | None] = {"app": None}
+
+    def tracking_setattr(instance, name, value):
+        if instance is watch_target["app"]:
+            if name == "_current_segment":
+                order.append("bump")
+            elif name == "_batch_window_start":
+                order.append("window-reset")
+        original_setattr(instance, name, value)
+
+    monkeypatch.setattr(ScarecrowApp, "__setattr__", tracking_setattr)
+
+    mock_session = MagicMock()
+    mock_session.audio_path_for_segment.return_value = Path("/tmp/step-order-seg.wav")
+    mock_session.write_segment_boundary.side_effect = lambda *a, **kw: order.append(
+        "boundary-event"
+    )
+    mock_session_cls.return_value = mock_session
+
+    new_recorder = _mock_recorder()
+    new_recorder.pause.side_effect = lambda: order.append("mute-reapply")
+    # Recorder #1 (constructed by _start_recording, below) — must be a
+    # well-formed mock (real recorder stub, not a bare MagicMock) or the
+    # InfoBar's periodic render chokes comparing MagicMock < float.
+    mock_recorder_cls.return_value = _mock_recorder()
+
+    async with _app(with_transcriber=True).run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        app._start_recording()
+        await pilot.pause(delay=0.3)
+        assert app.state is AppState.RECORDING
+
+        app._session = mock_session
+        app._mic_muted = True  # arms the mute-reapply step
+
+        old_recorder = app._audio_recorder
+        old_recorder.stop.side_effect = lambda: order.append("old-stop")
+
+        # Fresh mock for the *replacement* recorder built during rotation —
+        # distinct from old_recorder (the one constructed by _start_recording
+        # above), so old-stop and mute-reapply can't alias the same object.
+        mock_recorder_cls.reset_mock()
+        mock_recorder_cls.return_value = new_recorder
+
+        original_build = app._build_recorders_for_segment
+
+        def tracked_build(*args, **kwargs):
+            order.append("build")
+            return original_build(*args, **kwargs)
+
+        app._build_recorders_for_segment = tracked_build  # type: ignore[method-assign]
+
+        watch_target["app"] = app  # arm the __setattr__ tap
+
+        app._rotation_pending = True
+        app._finalize_rotation()
+        await pilot.app.workers.wait_for_complete()
+        await pilot.pause()
+
+    assert order == [
+        "old-stop",
+        "build",
+        "boundary-event",
+        "bump",
+        "mute-reapply",
+        "window-reset",
+    ], f"_finalize_rotation step order regressed: {order}"
+
+
+# ---------------------------------------------------------------------------
+# Task 1.3(c): _build_recorders_for_segment per-slot failure tolerance
+# ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+def test_build_recorders_for_segment_mic_failure_still_builds_sys(
+    mock_recorder_cls, mock_sac_cls, tmp_path: Path
+) -> None:
+    """Real builder: a mic construction failure must not stop sys from
+    building.
+
+    This also pins the CURRENT mic=None-on-failure behavior ahead of Task
+    2.3, which will intentionally change the mic-None teardown path — this
+    test makes that future change visible as a deliberate diff here rather
+    than an unnoticed regression.
+    """
+    mock_recorder_cls.side_effect = RuntimeError("mic hardware unavailable")
+    mock_sac_cls.return_value = _mock_sys_capture()
+
+    mock_session = MagicMock()
+    mock_session.audio_path_for_segment.return_value = tmp_path / "seg2.wav"
+    mock_session.audio_sys_path_for_segment.return_value = tmp_path / "seg2_sys.wav"
+
+    app = ScarecrowApp(transcriber=_mock_transcriber())
+    app._session = mock_session
+
+    tap_handle = MagicMock(device_index=3)
+    mic_recorder, sys_capture = app._build_recorders_for_segment(
+        2, mic_device_id=7, tap_handle=tap_handle
+    )
+
+    assert mic_recorder is None, (
+        "Mic construction failure must yield mic=None (pinned pre-Task-2.3)"
+    )
+    assert sys_capture is not None, "Sys must still build when only mic fails"
+
+
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+def test_build_recorders_for_segment_sys_failure_still_builds_mic(
+    mock_recorder_cls, mock_sac_cls, tmp_path: Path
+) -> None:
+    """Real builder: a sys construction failure must not stop mic from
+    building."""
+    mock_recorder_cls.return_value = _mock_recorder()
+    mock_sac_cls.side_effect = RuntimeError("sys tap unavailable")
+
+    mock_session = MagicMock()
+    mock_session.audio_path_for_segment.return_value = tmp_path / "seg2.wav"
+    mock_session.audio_sys_path_for_segment.return_value = tmp_path / "seg2_sys.wav"
+
+    app = ScarecrowApp(transcriber=_mock_transcriber())
+    app._session = mock_session
+
+    tap_handle = MagicMock(device_index=3)
+    mic_recorder, sys_capture = app._build_recorders_for_segment(
+        2, mic_device_id=7, tap_handle=tap_handle
+    )
+
+    assert mic_recorder is not None, "Mic must still build when only sys fails"
+    assert sys_capture is None, "Sys construction failure must yield sys=None"

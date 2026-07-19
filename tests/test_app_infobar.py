@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from textual.containers import VerticalScroll
 
@@ -244,3 +244,52 @@ async def test_daemon_busy_tick_is_visible_in_info_bar() -> None:
 
         assert bar.daemon_busy_count == 1
         assert "busy" in bar.render().plain
+
+
+# ---------------------------------------------------------------------------
+# Task 1.3(d): _sync_info_bar wiring — drive app state THROUGH the method
+# ---------------------------------------------------------------------------
+
+
+async def test_sync_info_bar_wires_app_state_through_method() -> None:
+    """_sync_info_bar must be the wiring point from app state to InfoBar
+    reactives.
+
+    The render tests above set InfoBar reactives directly, bypassing
+    _sync_info_bar entirely. This test instead sets APP state and calls
+    _sync_info_bar() itself, then asserts the InfoBar reflects it — so a
+    regression that drops or misroutes a field inside _sync_info_bar fails
+    here even though the render-level tests above would still pass.
+    """
+    async with _app(with_transcriber=True).run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause(delay=0.1)
+
+        bar = app.query_one(InfoBar)
+
+        app._reactive_state = AppState.RECORDING
+        app._elapsed = 321
+        app._word_count = 55
+        app._batch_countdown = 9
+        app._status_message = "wired"
+        app._status_is_error = True
+        app._mic_muted = True
+        app._sys_muted = True
+        app._daemon_busy_count = 6
+        app._audio_recorder = MagicMock(peak_level=0.42)
+        app._sys_capture = MagicMock(rms_level=0.24)
+
+        app._sync_info_bar()
+
+        assert bar.state is AppState.RECORDING
+        assert bar.elapsed == 321
+        assert bar.word_count == 55
+        assert bar.batch_countdown == 9
+        assert bar.status_message == "wired"
+        assert bar.status_is_error is True
+        assert bar.peak_level == 0.42
+        assert bar.sys_peak_level == 0.24
+        assert bar.has_sys_audio is True
+        assert bar.mic_muted is True
+        assert bar.sys_muted is True
+        assert bar.daemon_busy_count == 6

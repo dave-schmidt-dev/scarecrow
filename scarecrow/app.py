@@ -1459,6 +1459,14 @@ class ScarecrowApp(App[None]):
         always runs on the same OS thread. Calling transcribe_batch() directly
         on the main thread causes a Metal thread-local-state SIGSEGV.
         """
+        # DELIBERATE, pinned AS-IS (Task 1.1 characterization): mic flushes
+        # before sys here — the reverse of every other drain boundary in this
+        # file — and both calls pass emit_callback=False, bypassing the echo
+        # filter entirely (record_sys/is_echo never run). At quit time,
+        # suppressing possibly-real final words is worse than a momentary
+        # duplicate line in both columns, so that tradeoff is accepted here
+        # rather than reordered to match the other boundaries. Revisit under
+        # Task 1 / AEC.
         if self._transcriber is None:
             return
 

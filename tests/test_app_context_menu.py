@@ -4,11 +4,38 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
+import pytest
 from textual.widgets import OptionList
 
 from scarecrow.app import AppState, ContextMenuScreen, InfoBar, ScarecrowApp
 from scarecrow.audio_tap import AudioProcess
 from tests.helpers import _mock_recorder, _mock_sys_capture, _sys_app
+
+
+@pytest.fixture(autouse=True)
+def _stable_device_topology():
+    """Freeze the live CoreAudio device count for every test in this file.
+
+    ``ScarecrowApp._snapshot_device_count`` / ``_sync_audio_devices_if_stale``
+    call the real ``scarecrow._coreaudio.list_device_ids`` — it is not mocked
+    anywhere in this file — and baseline against however many audio devices
+    the host happens to report at that instant. On real hardware that count
+    can drift by one within milliseconds (Bluetooth/AirPlay reconnects,
+    Continuity Camera, etc.), which intermittently trips the tick-driven
+    staleness-refresh path in ``_check_device_loss``. That refresh then calls
+    the real (also unmocked) ``sounddevice.query_devices()`` to re-resolve the
+    sys-tap device; since no device is ever literally named "scarecrow tap" on
+    the test host, ``_find_tap_index`` returns ``None``, the refresh drops
+    ``_tap_handle``, and the sys-source menu section vanishes out from under
+    assertions in this file — a flake driven by host hardware state, not
+    application logic (see HISTORY 2026-07-18).
+
+    No test in this file exercises the staleness-refresh mechanism on
+    purpose, so pinning the reported device count to a fixed value keeps
+    ``_sync_audio_devices_if_stale`` a deterministic no-op here.
+    """
+    with patch("scarecrow._coreaudio.list_device_ids", return_value=[0, 1, 2, 3]):
+        yield
 
 
 def _option_list_ids(option_list: OptionList) -> list[str]:
@@ -613,3 +640,25 @@ async def test_handle_context_menu_malformed_sys_focus_is_silent_noop(
         with patch.object(app, "action_sys_focus") as mock_action:
             app._handle_context_menu("sys_focus:abc")
         mock_action.assert_not_called()
+
+
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_handle_context_menu_dispatches_input_device(
+    mock_session, mock_rec, mock_sac
+) -> None:
+    """Selecting 'input_device:7' calls _switch_input_device(7)."""
+    mock_sac.return_value = _mock_sys_capture()
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        assert app.state is AppState.RECORDING
+
+        with patch.object(app, "_switch_input_device") as mock_switch:
+            app._handle_context_menu("input_device:7")
+        mock_switch.assert_called_once_with(7)
