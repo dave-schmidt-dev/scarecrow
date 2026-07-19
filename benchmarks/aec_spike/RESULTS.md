@@ -58,10 +58,27 @@ Fixture A's 100% was a quiet-mic artifact (near-threshold bleed). On realistic a
 
 Three independent signals converge on the same conclusion: the lag estimator (~−1020 ppm), a blind ERLE sweep (best −1420/−1480 ppm), and bleed-count collapse (96-100%). **Verdict: DRIFT-LIMITED, not fundamental.**
 
-### Conclusion
-The AEC3 engine cancels the real echo given **clock-unified** input. The remaining risk is delivering that unification live via a **mic + process-tap CoreAudio aggregate** (`kAudioSubTapDriftCompensationKey`) — a topology with no published precedent (Stage C step 2). Bluetooth output remains out of scope (its latency is invisible below the HAL); the transcript filter stays as the floor there.
+### Step 1 conclusion
+The AEC3 engine cancels the real echo given **clock-unified** input. The remaining risk was delivering that unification live via a **mic + process-tap CoreAudio aggregate** (`kAudioSubTapDriftCompensationKey`) — a topology with no published precedent. Bluetooth output remains out of scope (its latency is invisible below the HAL); the transcript filter stays as the floor there.
 
-**Next:** Stage C step 2 — build and validate the mic+tap aggregate, then confirm the offline 96-100% reproduces live.
+## Approach 2 — Stage C, Step 2: mic+tap aggregate — VALIDATED (clock unified live)
+
+The clock-unification bet: put the built-in mic (near-end) and the system-audio Process Tap (far-end) into **one** private CoreAudio aggregate, mic as clock master (`kAudioAggregateDeviceMainSubDeviceKey`) + tap drift-compensated (`kAudioSubTapDriftCompensationKey`), so a single `sounddevice` stream delivers both **frame-locked** — removing the two-clock-domain drift structurally rather than by post-hoc correction. No published example of a mic-plus-process-tap-in-one-aggregate exists (`mic_tap_aggregate.py`).
+
+### Phase A — topology (headless probe, no playback)
+The novel aggregate **instantiates and delivers audio** (reproducible ×2): mic (`BuiltInMicrophoneDevice`, id 82) resolves as clock master; aggregate presents as **3 input channels @ 48 kHz** (ch0 = mic, ch1–2 = tap stereo); all per-channel RMS finite; clean teardown, zero leaked aggregate devices. The 3× rate-mismatch hazard that killed an *output*-sub-device aggregate did **not** recur with an *input* mic sub-device (true delivered rate 48 kHz).
+
+### Phase B — live validation (far-end over built-in speakers @ 50% vol, 30 s captures)
+| Metric | Result | Baseline |
+|---|---|---|
+| Residual clock drift | **87 ppm** | ~1020 ppm (independently-clocked paths, Step 1) — **~12× reduction** |
+| Echo-bleed lines (raw → AEC3-cleaned) | **6 → 0 (100%)** | matches Step 1 offline ceiling (96–100%) |
+| ERLE | **31.97 dB** | — |
+
+The aggregate unifies the mic/tap clock live (87 ppm ≪ AEC3's ~1020 ppm failure threshold), and AEC3 on the clock-unified stream **eliminates the echo bleed entirely** — the offline ceiling reproduces in real capture. (Post-cancellation, ~5 cleaned-mic chunks still transcribe to non-matching text: Whisper hallucination on near-silence, a known downstream artifact addressed by VAD/energy-gating, not by AEC — the *echo* itself is gone.)
+
+### Conclusion
+**Stage C (software AEC3 via the mic+tap aggregate) is PROVEN end-to-end**: engine (Step 1) + topology (Step 2 Phase A) + live clock-unification & cancellation (Step 2 Phase B) all pass. Next: Stage C Step 3 — integrate the aggregate + AEC3 into the live recording pipeline (default **off** behind `SCARECROW_AEC`/`--no-aec` until the owner hardware gate passes).
 
 ---
 
@@ -70,5 +87,6 @@ The AEC3 engine cancels the real echo given **clock-unified** input. The remaini
 - `measure.py` — ducking (K-1) and bleed (K-3) measurement runners.
 - `archive_quality.py` — VPIO archive-quality A/B (`session` guided capture + WER/embedding compare).
 - `aec3_ceiling.py` — offline AEC3 ceiling test + `--diagnose` (drift sweep).
+- `mic_tap_aggregate.py` — mic+tap aggregate spike: `probe` (Phase A topology), `drift`/`aec` (Phase B live clock-drift + AEC3 bleed).
 
 Dependencies (`pyobjc-framework-AVFoundation`, `livekit`) are spike-only via `uv run --with`, not added to `pyproject.toml`.
