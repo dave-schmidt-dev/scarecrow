@@ -54,6 +54,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from textual.timer import Timer
 
+    from scarecrow.aec_capture import EchoCancelledCapture
     from scarecrow.audio_tap import TapHandle
     from scarecrow.batching import BatchCoordinator
     from scarecrow.recorder import AudioRecorder
@@ -98,6 +99,7 @@ class ShutdownContext:
     session: Session | None
     audio_recorder: AudioRecorder | None
     sys_capture: SystemAudioCapture | None
+    stt_mic_source: AudioRecorder | EchoCancelledCapture | None
     tap_handle: TapHandle | None
     tick_timer: Timer | None
     batch_timer: Timer | None
@@ -172,7 +174,7 @@ def flush_audio(ctx: ShutdownContext) -> None:
             )
         if batch_workers_finished:
             ctx.batch.flush_final(
-                ctx.audio_recorder, ctx.sys_capture, include_ui=ctx.include_ui
+                ctx.stt_mic_source, ctx.sys_capture, include_ui=ctx.include_ui
             )
         else:
             log.warning(

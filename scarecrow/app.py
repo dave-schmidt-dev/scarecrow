@@ -28,6 +28,7 @@ from textual.widgets.option_list import Option
 from textual.worker import get_current_worker
 
 from scarecrow import capture, config, devices, shutdown
+from scarecrow.aec_capture import EchoCancelledCapture
 from scarecrow.batching import BatchCoordinator, BatchCoordinatorBindings
 from scarecrow.config import Config
 from scarecrow.recorder import AudioRecorder
@@ -432,6 +433,12 @@ class ScarecrowApp(App[None]):
         self._session_dir_name: str | None = session_dir_name
         self._session: Session | None = None
         self._audio_recorder: AudioRecorder | None = None
+        # Signal-level AEC (Stage C) — cleaned-mic capture singleton. Default
+        # off (Config.AEC_ENABLED / SCARECROW_AEC / --no-aec). When enabled and
+        # alive it becomes the STT mic source; on any failure STT falls back to
+        # the raw recorder (INV-4). Constructed in _start_recording.
+        self._aec_capture: EchoCancelledCapture | None = None
+        self._aec_enabled: bool = self._cfg.AEC_ENABLED
         self._sys_audio_enabled = sys_audio
         self._sys_capture: SystemAudioCapture | None = None
         self._transcriber: Transcriber | None = transcriber
@@ -712,7 +719,7 @@ class ScarecrowApp(App[None]):
         #    Sys submits before mic so its text is in the echo filter before
         #    mic is checked (mirrors _on_vad_poll's sys-before-mic ordering).
         self._batch.boundary_drain(
-            self._audio_recorder, self._sys_capture, self._elapsed
+            self._stt_mic_source(), self._sys_capture, self._elapsed
         )
 
         # 3. Poll for flush completion (non-blocking)
@@ -1014,7 +1021,7 @@ class ScarecrowApp(App[None]):
         # The single-worker FIFO executor preserves sys-before-mic ordering.
         # Check busy BEFORE draining so the buffer is not lost if the slot is taken.
         self._batch.boundary_drain(
-            self._audio_recorder, self._sys_capture, self._elapsed, check_busy=True
+            self._stt_mic_source(), self._sys_capture, self._elapsed, check_busy=True
         )
 
     def _handle_meeting_name(self, raw: str) -> None:
@@ -1323,6 +1330,19 @@ class ScarecrowApp(App[None]):
                 log.warning("Failed to start system audio capture", exc_info=True)
                 self._sys_capture = None
 
+        # Signal-level AEC (Stage C) — construct the cleaned-mic capture after
+        # the raw recorder + tap exist. INV-4: start() never raises; on any
+        # failure is_alive stays False and STT routes through the raw recorder
+        # for this session. AEC never blocks recording.
+        if self._aec_enabled:
+            self._aec_capture = EchoCancelledCapture(cfg=self._cfg)
+            self._aec_capture.start()
+            if self._aec_capture.is_alive:
+                log.info("Signal-level AEC active — STT routed through cleaned mic")
+            else:
+                log.warning("AEC start failed — STT stays on raw mic (INV-4)")
+                self._set_status("AEC unavailable — using raw mic")
+
         # Baseline the live CoreAudio device count so a mid-session hot-plug
         # (e.g. a Bluetooth disconnect) is detectable when the menu next opens.
         self._snapshot_device_count()
@@ -1343,6 +1363,8 @@ class ScarecrowApp(App[None]):
         # Apply initial mute state from launch flags
         if self._mic_muted and self._audio_recorder is not None:
             self._audio_recorder.pause()
+            if self._aec_capture is not None:
+                self._aec_capture.pause()
             self._write_mute_event("mic", True)
         if self._sys_muted and self._sys_capture is not None:
             self._sys_capture.pause()
@@ -1361,20 +1383,55 @@ class ScarecrowApp(App[None]):
                 }
             )
 
+    def _stt_mic_source(self) -> AudioRecorder | EchoCancelledCapture | None:
+        """Resolve which capture object feeds the STT mic slot right now.
+
+        The single chokepoint (CR-3) every mic drain routes through: the
+        AEC-cleaned capture when AEC is enabled and healthy, else the raw
+        AudioRecorder (fallback — INV-4/INV-6). One liveness check governs
+        poll, boundary, pause, flush, mute, and shutdown drains alike.
+        """
+        aec = self._aec_capture
+        if self._aec_enabled and aec is not None and aec.is_alive:
+            return aec
+        return self._audio_recorder
+
     def _on_vad_poll(self) -> None:
         """Poll for silence boundaries (parakeet backend)."""
         if self.state is AppState.RECORDING and not self._rotation_pending:
             # Sys drains first so its text is in the echo filter before
             # mic drains — mic bleed is then caught by is_echo().
             self._batch.poll_drain(
-                self._audio_recorder, self._sys_capture, self._elapsed
+                self._stt_mic_source(), self._sys_capture, self._elapsed
             )
+            # PM-3: when AEC is the live STT source, drop the raw recorder's
+            # STT buffer each tick so it stays bounded and never
+            # double-transcribes. When AEC is dead/rebuilding the raw recorder
+            # IS the fallback source — leave its buffer intact.
+            self._discard_raw_if_aec_alive()
         # Always update buffer age display (show whichever source has more)
-        rec = self._audio_recorder
+        rec = self._stt_mic_source()
         mic_buf = float(rec.buffer_seconds) if rec else 0.0
         sys_buf = float(self._sys_capture.buffer_seconds) if self._sys_capture else 0.0
         self._batch_countdown = int(max(mic_buf, sys_buf))
         self._sync_info_bar()
+
+    def _discard_raw_if_aec_alive(self) -> None:
+        """Drop the raw recorder's STT buffer when AEC is the live source (PM-3).
+
+        The raw AudioRecorder keeps capturing for the archive + meter (WR-1)
+        regardless; only its *STT* buffer (ChunkBuffer) is dropped here, and
+        only while AEC is actually the source. Draining the STT buffer does not
+        touch the archive file. No-op when AEC is dead/rebuilding so the raw
+        recorder stays a complete fallback source, or when mic-muted.
+        """
+        if not self._aec_enabled or self._mic_muted:
+            return
+        aec = self._aec_capture
+        rec = self._audio_recorder
+        if aec is not None and aec.is_alive and rec is not None:
+            with contextlib.suppress(Exception):
+                rec.drain_buffer()
 
     def action_pause(self) -> None:
         if self._rotation_pending:
@@ -1398,7 +1455,7 @@ class ScarecrowApp(App[None]):
             # set — a busy mic slot can no longer cause the sys buffer to be
             # silently discarded, and vice versa.
             self._batch.pause_drain(
-                self._audio_recorder, self._sys_capture, self._elapsed
+                self._stt_mic_source(), self._sys_capture, self._elapsed
             )
             self.state = AppState.PAUSED
             if self._sys_capture is not None:
@@ -1412,6 +1469,11 @@ class ScarecrowApp(App[None]):
                 except Exception as exc:
                     log.exception("Failed to pause audio recorder")
                     self._set_status(f"Could not pause recorder: {exc}", error=True)
+            if self._aec_capture is not None:
+                try:
+                    self._aec_capture.pause()
+                except Exception:
+                    log.warning("Failed to pause AEC capture", exc_info=True)
             self._set_status("Paused")
             self._write_pause_marker()
             return
@@ -1425,6 +1487,11 @@ class ScarecrowApp(App[None]):
                 except Exception as exc:
                     log.exception("Failed to resume audio recorder")
                     self._set_status(f"Could not resume recorder: {exc}", error=True)
+            if self._aec_capture is not None and not self._mic_muted:
+                try:
+                    self._aec_capture.resume()
+                except Exception:
+                    log.warning("Failed to resume AEC capture", exc_info=True)
             if self._sys_capture is not None and not self._sys_muted:
                 try:
                     self._sys_capture.resume()
@@ -1489,18 +1556,25 @@ class ScarecrowApp(App[None]):
             # Discard any pending force-drain; a stale flag must not fire after
             # the user unmutes (potentially much later when audio context differs).
             self._batch.clear_force_drain()
-            # Drain buffer before muting — discard if executor busy
+            # Drain buffer before muting — discard if executor busy. Routes
+            # through the resolved STT source so the cleaned buffer is submitted
+            # when AEC is live.
             self._batch.reap()
-            if not self._batch.has_pending():
-                audio = self._audio_recorder.drain_buffer()
+            src = self._stt_mic_source()
+            if src is not None and not self._batch.has_pending():
+                audio = src.drain_buffer()
                 if audio is not None and len(audio) > 0:
                     batch_elapsed = self._batch.swap_window("mic", self._elapsed)
                     self._batch.submit("mic", audio, batch_elapsed)
-            else:
-                self._audio_recorder.drain_buffer()
+            elif src is not None:
+                src.drain_buffer()
             self._audio_recorder.pause()
+            if self._aec_capture is not None:
+                self._aec_capture.pause()
         else:
             self._audio_recorder.resume()
+            if self._aec_capture is not None:
+                self._aec_capture.resume()
         self._sync_info_bar()
 
     def action_mute_sys(self) -> None:
@@ -1671,9 +1745,16 @@ class ScarecrowApp(App[None]):
         mic_muted = self._mic_muted
         cfg = self._cfg
 
+        old_aec = self._aec_capture
+        aec_enabled = self._aec_enabled
+        if aec_enabled:
+            # Fall back to raw for the brief rebuild window (rotation_pending
+            # also blocks drains). The worker owns old_aec teardown.
+            self._aec_capture = None
+
         def _blocking():
             # Worker thread — blocking only. Body lives in devices.py.
-            return devices.switch_input_device(
+            switch_result = devices.switch_input_device(
                 new_mic_path=new_mic_path,
                 device_id=device_id,
                 cfg=cfg,
@@ -1681,9 +1762,14 @@ class ScarecrowApp(App[None]):
                 pre_futures=pre_futures,
                 old_recorder=old_recorder,
             )
+            fresh_aec = self._build_fresh_aec(old_aec, aec_enabled, cfg, mic_muted)
+            return switch_result, fresh_aec
 
-        def _done(result: devices.InputSwitchResult) -> None:
+        def _done(payload: tuple) -> None:
+            result, fresh_aec = payload
             self._audio_recorder = result.mic_recorder
+            if aec_enabled:
+                self._aec_capture = fresh_aec
             self._current_segment = next_seg
             self._batch.drop_pending()
             self._mic_device_id = device_id
@@ -1802,6 +1888,13 @@ class ScarecrowApp(App[None]):
         tap_handle = self._tap_handle
         next_seg = self._current_segment + 1
 
+        old_aec = self._aec_capture
+        aec_enabled = self._aec_enabled
+        mic_muted = self._mic_muted
+        cfg = self._cfg
+        if aec_enabled:
+            self._aec_capture = None
+
         def _blocking():
             # Worker thread — blocking only. Body lives in devices.py.
             # PM-1/CR-1: a failed PortAudio re-init inside refresh_devices()
@@ -1809,7 +1902,7 @@ class ScarecrowApp(App[None]):
             # `_err`, not `_done`, so `_ca_device_count` is left at its stale
             # value and the next tick retries, instead of this being silently
             # marked "refreshed" and poisoning the staleness baseline (INV-6).
-            return devices.refresh_devices(
+            refresh_result = devices.refresh_devices(
                 old_mic_recorder=old_mic_recorder,
                 old_sys_capture=old_sys_capture,
                 tap_handle=tap_handle,
@@ -1817,8 +1910,11 @@ class ScarecrowApp(App[None]):
                 next_seg=next_seg,
                 build_recorders=self._build_recorders_for_segment,
             )
+            fresh_aec = self._build_fresh_aec(old_aec, aec_enabled, cfg, mic_muted)
+            return refresh_result, fresh_aec
 
-        def _done(result: devices.DeviceRefreshResult) -> None:
+        def _done(payload: tuple) -> None:
+            result, fresh_aec = payload
             try:
                 new_tap_idx = result.new_tap_idx
                 mic_recorder = result.mic_recorder
@@ -1844,6 +1940,8 @@ class ScarecrowApp(App[None]):
                 self._current_segment = next_seg
                 self._audio_recorder = mic_recorder
                 self._sys_capture = sys_capture
+                if aec_enabled:
+                    self._aec_capture = fresh_aec
                 if self._mic_muted and self._audio_recorder is not None:
                     self._audio_recorder.pause()
                 if self._sys_muted and self._sys_capture is not None:
@@ -1939,7 +2037,7 @@ class ScarecrowApp(App[None]):
         # docstring) — the window is reset later by _done() via
         # reset_windows().
         self._batch.boundary_drain(
-            self._audio_recorder,
+            self._stt_mic_source(),
             self._sys_capture,
             self._elapsed,
             swap_before_submit=False,
@@ -2128,6 +2226,28 @@ class ScarecrowApp(App[None]):
             tap_device_index=tap_device_index,
         )
         return built.mic_recorder, built.sys_capture
+
+    @staticmethod
+    def _build_fresh_aec(old_aec, aec_enabled, cfg, mic_muted):
+        """Stop the old AEC capture and build a FRESH one (worker-thread only).
+
+        Must be a new object, not stop()->start(): the resampler carries and
+        the AEC3 adaptive-filter state are stale for a rebuilt device. Runs off
+        the event loop (INV-3) — CoreAudio aggregate teardown/creation + stream
+        open all block. ``old_aec`` is stopped first so a later raise in the same
+        worker cannot leak its aggregate. Returns the fresh capture, or None
+        when AEC is disabled.
+        """
+        if old_aec is not None:
+            with contextlib.suppress(Exception):
+                old_aec.stop()
+        if not aec_enabled:
+            return None
+        fresh = EchoCancelledCapture(cfg=cfg)
+        fresh.start()
+        if mic_muted:
+            fresh.pause()
+        return fresh
 
     def _poll_sys_focus(self) -> None:
         """Poll for the focused PID exiting; fall back to system-wide after 2 misses.
@@ -2671,6 +2791,7 @@ class ScarecrowApp(App[None]):
             session=self._session,
             audio_recorder=self._audio_recorder,
             sys_capture=self._sys_capture,
+            stt_mic_source=self._stt_mic_source(),
             tap_handle=self._tap_handle,
             tick_timer=getattr(self, "_tick_timer", None),
             batch_timer=getattr(self, "_batch_timer", None),
@@ -2698,6 +2819,10 @@ class ScarecrowApp(App[None]):
         shutdown.flush_audio(self._shutdown_context(include_ui))
 
     def _cleanup_clear_recorder(self) -> None:
+        if self._aec_capture is not None:
+            with contextlib.suppress(Exception):
+                self._aec_capture.stop()
+            self._aec_capture = None
         self._audio_recorder = None
         self._sys_capture = None
 

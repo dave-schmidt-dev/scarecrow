@@ -30,6 +30,7 @@ def _ctx_defaults(overrides: dict) -> dict:
         session=None,
         audio_recorder=None,
         sys_capture=None,
+        stt_mic_source=None,
         tap_handle=None,
         tick_timer=None,
         batch_timer=None,
