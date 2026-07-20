@@ -983,7 +983,14 @@ class ScarecrowApp(App[None]):
             return
         device_changed = self._audio_recorder.default_device_changed
         stale = self._audio_recorder.seconds_since_last_callback
-        if not device_changed and stale < self._DEVICE_LOSS_THRESHOLD:
+
+        # CoreAudio/Bluetooth mics can yield one callback then stall for seconds
+        # while warming up. Be lenient during the first 10 seconds of the session.
+        threshold = self._DEVICE_LOSS_THRESHOLD
+        if getattr(self, "_elapsed", 10) < 10:
+            threshold = 10.0
+
+        if not device_changed and stale < threshold:
             return
         if device_changed:
             log.warning("Default audio device changed — restarting stream")

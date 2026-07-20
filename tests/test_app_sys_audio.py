@@ -373,6 +373,7 @@ async def test_check_device_loss_skips_restart_when_mic_muted(
         recorder.seconds_since_last_callback = 5.0  # > _DEVICE_LOSS_THRESHOLD (3.0)
         recorder.default_device_changed = False
         recorder.restart_stream.reset_mock()
+        app._elapsed = 15
         app._check_device_loss()
         recorder.restart_stream.assert_not_called()
 
@@ -397,6 +398,7 @@ async def test_check_device_loss_restarts_when_mic_not_muted(
         recorder.seconds_since_last_callback = 5.0  # > _DEVICE_LOSS_THRESHOLD (3.0)
         recorder.default_device_changed = False
         recorder.restart_stream.reset_mock()
+        app._elapsed = 15
         app._check_device_loss()
         recorder.restart_stream.assert_called_once()
 
@@ -1530,6 +1532,7 @@ async def test_watchdog_triggers_full_refresh_after_unplug(
             # Bluetooth disconnect: live device count drops 4 → 3. No menu is
             # opened — only the periodic watchdog tick runs.
             mock_ids.return_value = [1, 2, 3]
+            app._elapsed = 15
             app._check_device_loss()
             await pilot.app.workers.wait_for_complete()
 
@@ -1632,6 +1635,7 @@ async def test_check_device_loss_recreates_missing_mic_recorder(
         mock_recorder_cls.reset_mock()
         mock_recorder_cls.return_value = recovered_recorder
 
+        app._elapsed = 15
         app._check_device_loss()
 
         # A new AudioRecorder was built on the current segment with the right device
