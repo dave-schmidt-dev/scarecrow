@@ -280,12 +280,16 @@ class Config:
     )
 
     # Signal-level AEC (Stage C) — mic+tap aggregate + AEC3 cleans the mic
-    # column before STT. DEFAULT OFF until the Phase-4 owner hardware gate
-    # (per project CLAUDE.md) confirms bleed elimination on a real session.
-    # `--no-aec` (scarecrow/__main__.py) is the permanent escape hatch.
+    # column before STT. DEFAULT ON: after owner hardware validation (bleed
+    # eliminated on a real session, near-end speech preserved under
+    # double-talk) this replaced the transcript-level EchoFilter as the sole
+    # echo defense. `--no-aec` (scarecrow/__main__.py) is the permanent escape
+    # hatch. Note: AEC is invisible to Bluetooth-*speaker* output latency
+    # (below the HAL), so echo is uncancelled there — use built-in speakers or
+    # BT headphones (which the mic can't hear) for echo-free capture.
     AEC_ENABLED: bool = field(
         default_factory=lambda: _parse_aec_enabled(
-            os.environ.get("SCARECROW_AEC", "false")
+            os.environ.get("SCARECROW_AEC", "true")
         )
     )
 

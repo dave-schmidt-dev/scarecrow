@@ -1399,8 +1399,9 @@ class ScarecrowApp(App[None]):
     def _on_vad_poll(self) -> None:
         """Poll for silence boundaries (parakeet backend)."""
         if self.state is AppState.RECORDING and not self._rotation_pending:
-            # Sys drains first so its text is in the echo filter before
-            # mic drains — mic bleed is then caught by is_echo().
+            # Sys drains before mic (retained ordering: the sys line lands
+            # before the mic line for a given window). Mic bleed is cancelled
+            # upstream by AEC, so there is no transcript-level echo check.
             self._batch.poll_drain(
                 self._stt_mic_source(), self._sys_capture, self._elapsed
             )
@@ -1443,9 +1444,9 @@ class ScarecrowApp(App[None]):
             self._set_status("Pause skipped — rotation in progress")
             return
         if self.state is AppState.RECORDING:
-            # Sys drains first so its text is in the echo filter before mic
-            # drains — mirrors _on_vad_poll's sys-before-mic ordering so mic
-            # bleed at the pause boundary is still caught by is_echo().
+            # Sys drains before mic — mirrors _on_vad_poll's ordering (sys line
+            # before mic line for a given window). Mic bleed is cancelled
+            # upstream by AEC; no transcript-level echo check remains.
             # Force-flushes any remaining pre-pause audio that VAD couldn't
             # drain (e.g. speech without a silence boundary), preventing
             # stale audio from contaminating post-resume transcription. Sys

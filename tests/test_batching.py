@@ -57,8 +57,8 @@ class FakeTranscriber:
     """Stand-in for scarecrow.transcriber.Transcriber.
 
     Unlike the real Transcriber, this does NOT dispatch on_batch_result/
-    on_sys_batch_result itself (those are exercised directly in the echo-
-    filter-wiring tests below) — it just records calls and returns text
+    on_sys_batch_result itself (those are exercised directly in the
+    result-emission tests below) — it just records calls and returns text
     synchronously, which is all submit()/flush_final() need.
     """
 
@@ -628,42 +628,44 @@ def test_pause_drain_ignores_mute() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Echo-filter wiring — on_batch_result / on_sys_batch_result
+# on_batch_result / on_sys_batch_result — unconditional emit (mic bleed is
+# cancelled upstream at the signal level by AEC, so there is no
+# transcript-level suppression left to test here).
 # ---------------------------------------------------------------------------
 
 
-def test_on_sys_batch_result_records_and_never_suppressed() -> None:
+def test_on_sys_batch_result_always_emits() -> None:
     bindings, transcripts, *_ = _bindings()
     coordinator = BatchCoordinator(bindings)
 
     coordinator.on_sys_batch_result("hello from the remote speaker today", 5)
 
     assert transcripts == [("hello from the remote speaker today", 5, True, "sys")]
-    # Recorded into _recent_sys (verified via is_echo(), the mic-side check —
-    # a mic line with the same text would now be flagged as an echo).
-    assert coordinator._echo_filter.is_echo("hello from the remote speaker today")
 
-    # Never suppressed: even a sys line that duplicates prior MIC text still
-    # gets recorded + forwarded, unlike on_batch_result's mic-side check.
+    # Duplicate text is still forwarded — there is no suppression logic to
+    # dedupe against a prior mic line.
     coordinator.on_batch_result("original mic-only phrase right here", 1)
     coordinator.on_sys_batch_result("original mic-only phrase right here", 6)
     assert transcripts[-1] == ("original mic-only phrase right here", 6, True, "sys")
 
 
-def test_on_batch_result_suppresses_mic_echo_of_recorded_sys_text() -> None:
+def test_on_batch_result_emits_mic_text_matching_prior_sys_text() -> None:
+    """Regression: mic text must be forwarded even when it duplicates a sys
+    line transcribed just before it — AEC cancels the acoustic echo upstream,
+    so there is no transcript-level check left to suppress it here."""
     bindings, transcripts, *_ = _bindings()
     coordinator = BatchCoordinator(bindings)
 
     coordinator.on_sys_batch_result("the quick brown fox jumps over the lazy dog", 1)
     coordinator.on_batch_result("the quick brown fox jumps over the lazy dog", 2)
 
-    # Only the sys line was recorded — the mic echo was suppressed.
     assert transcripts == [
-        ("the quick brown fox jumps over the lazy dog", 1, True, "sys")
+        ("the quick brown fox jumps over the lazy dog", 1, True, "sys"),
+        ("the quick brown fox jumps over the lazy dog", 2, True, "mic"),
     ]
 
 
-def test_on_batch_result_records_non_echo_mic_text() -> None:
+def test_on_batch_result_always_emits_mic_text() -> None:
     bindings, transcripts, *_ = _bindings()
     coordinator = BatchCoordinator(bindings)
 
@@ -684,11 +686,14 @@ def test_batch_results_ignored_during_shutdown() -> None:
 
 
 # ---------------------------------------------------------------------------
-# flush_final — mic-before-sys, echo bypass, executor-thread affinity
+# flush_final — mic-before-sys order, executor-thread affinity
 # ---------------------------------------------------------------------------
 
 
-def test_flush_final_batch_mic_before_sys_and_bypasses_echo_filter() -> None:
+def test_flush_final_batch_emits_mic_and_sys() -> None:
+    """Both mic and sys are flushed and emitted directly (mic-then-sys
+    order); there is no echo filter involved at this boundary anymore —
+    mic bleed is cancelled upstream at the signal level by AEC."""
     transcriber = FakeTranscriber()
     bindings, transcripts, *_ = _bindings(transcriber=transcriber)
     coordinator = BatchCoordinator(bindings)

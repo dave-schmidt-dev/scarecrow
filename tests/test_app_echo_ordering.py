@@ -1,24 +1,22 @@
-"""Task 4.2: echo-bleed ordering stopgap (verify-then-reorder).
+"""Task 4.2: deterministic sys-before-mic display/submit ordering.
 
-The echo filter suppresses mic-column transcript lines that are acoustic
-echoes of system audio bleeding into the mic. For it to catch mic bleed, the
-SYS batch must be transcribed (recorded into the echo filter via
-``record_sys``/``on_sys_batch_result``) BEFORE the MIC batch is echo-checked
-(``is_echo``/``on_batch_result``).
+Signal-level AEC (now default-on) cancels mic echo upstream, so there is no
+more transcript-level echo filter to feed. The sys-before-mic ordering at
+each drain boundary is retained purely for deterministic display order: the
+sys column should reflect what was said before the mic response appears.
 
 Because the batch executor is a single-worker (``max_workers=1``) FIFO
 ``ThreadPoolExecutor`` whose result callback fires synchronously inline on
-the worker thread, submission order == completion order. So the fix at each
-drain boundary (segment rotation, sys-focus, pause) is a plain reorder of the
-``.submit()`` calls (sys before mic) — these tests assert that ordering, plus
-the pause boundary's per-source gating fix (a busy mic slot must not drop the
-sys buffer) and the single-worker invariant the whole scheme depends on.
+the worker thread, submission order == completion order. So the ordering fix
+at each drain boundary (segment rotation, sys-focus, pause) is a plain
+reorder of the ``.submit()`` calls (sys before mic) — these tests assert that
+ordering, plus the pause boundary's per-source gating fix (a busy mic slot
+must not drop the sys buffer) and the single-worker invariant the whole
+scheme depends on.
 """
 
 from __future__ import annotations
 
-import threading
-import time
 from concurrent.futures import Future
 from unittest.mock import MagicMock, patch
 
@@ -49,22 +47,6 @@ def _track_submit_order(app: ScarecrowApp) -> list[str]:
 
     app._batch.submit = track_submit  # type: ignore[method-assign]
     return submit_order
-
-
-async def _wait_futures_done(pilot, *futures, timeout: float = 5.0) -> None:
-    """Poll (yielding to the event loop) until all given futures are done.
-
-    A plain blocking ``future.result()`` would deadlock here: the worker
-    thread's result callback calls back into the app via
-    ``call_from_thread``, which blocks until the app's asyncio event loop
-    (this test's own thread) processes it. Polling via ``pilot.pause()``
-    keeps that loop responsive instead of blocking it.
-    """
-    deadline = time.monotonic() + timeout
-    while not all(f is None or f.done() for f in futures):
-        if time.monotonic() > deadline:
-            raise AssertionError("Batch futures did not complete in time")
-        await pilot.pause(delay=0.05)
 
 
 # ---------------------------------------------------------------------------
@@ -286,78 +268,6 @@ async def test_pause_still_submits_sys_when_mic_slot_busy(
 
 
 # ---------------------------------------------------------------------------
-# 5. Direct invariant: sys text is in the echo filter before mic is checked
-# ---------------------------------------------------------------------------
-
-
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
-async def test_pause_sys_text_available_before_mic_echo_check(
-    mock_session, mock_rec, mock_sac
-) -> None:
-    """Direct invariant (not just call order): at the pause force-flush
-    boundary, sys text must already be recorded into the echo filter
-    (``EchoFilter._recent_sys`` populated via ``_on_sys_batch_result`` ->
-    ``record_sys``) BEFORE the mic batch's echo check
-    (``_on_batch_result`` -> ``is_echo``) runs.
-
-    Exercises the REAL single-worker executor and the real
-    ``_on_sys_batch_result``/``_on_batch_result`` callback wiring by giving
-    the mocked ``Transcriber.transcribe_batch`` a side_effect that mirrors
-    the real implementation's synchronous-inline callback dispatch. This
-    survives a future change to the executor that a submit-order-only test
-    would not catch.
-    """
-    mock_recorder = _mock_recorder()
-    mock_recorder.drain_to_silence.return_value = None
-    mock_recorder.drain_buffer.return_value = np.zeros(4000, dtype=np.float32)
-    mock_rec.return_value = mock_recorder
-
-    mock_sys = _mock_sys_capture()
-    mock_sys.drain_to_silence.return_value = None
-    mock_sys.drain_buffer.return_value = np.zeros(4000, dtype=np.float32)
-    mock_sac.return_value = mock_sys
-
-    mock_session.return_value = MagicMock()
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        assert app.state is AppState.RECORDING
-
-        observations: list[tuple[str, bool]] = []
-        lock = threading.Lock()
-
-        def fake_transcribe(audio, batch_elapsed, *, source="mic"):
-            # Mirrors Transcriber.transcribe_batch's real behavior: fire the
-            # bound result callback synchronously, inline, before returning.
-            with lock:
-                if source == "sys":
-                    app._batch.on_sys_batch_result("sys marker text", batch_elapsed)
-                    return "sys marker text"
-                sys_seen_before_check = bool(app._batch._echo_filter._recent_sys)
-                observations.append(("mic", sys_seen_before_check))
-                app._batch.on_batch_result("mic marker text", batch_elapsed)
-                return "mic marker text"
-
-        app._transcriber.transcribe_batch.side_effect = fake_transcribe
-
-        app.action_pause()
-        await pilot.pause()
-
-        await _wait_futures_done(pilot, app._batch._sys_future, app._batch._mic_future)
-
-        assert observations, "Expected the mic transcribe call to run"
-        assert observations[-1] == ("mic", True), (
-            "Sys text must already be in the echo filter (_recent_sys) "
-            f"before the mic batch's on_batch_result/is_echo check runs; "
-            f"got {observations}"
-        )
-
-
-# ---------------------------------------------------------------------------
 # 6. Executor single-worker guard — MOVED to tests/test_batching.py
 # (test_ensure_executor_is_single_worker) as a Phase 3 coordinator-internal
 # concern. The executor now lives entirely on BatchCoordinator; app.py has
@@ -460,76 +370,6 @@ async def test_handle_flush_submits_sys_before_mic(
         assert submit_order == ["sys", "mic"], (
             f"Expected sys submitted before mic at flush; got {submit_order}"
         )
-
-
-# ---------------------------------------------------------------------------
-# 9. _flush_final_batch pinned AS-IS — mic before sys, echo filter bypassed
-# ---------------------------------------------------------------------------
-
-
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
-async def test_flush_final_batch_pins_mic_before_sys_and_bypasses_echo_filter(
-    mock_session, mock_rec, mock_sac
-) -> None:
-    """_flush_final_batch (the quit-time synchronous final flush) is pinned
-    AS-IS and is the one deliberate exception to the sys-before-mic rule
-    exercised everywhere else in this file: mic flushes BEFORE sys, and both
-    calls pass emit_callback=False so record_sys/is_echo never run — the
-    echo filter is bypassed entirely at this boundary. See the comment at
-    the top of _flush_final_batch in scarecrow/app.py for why this is
-    deliberate. (The emit_callback=False pin itself is already covered by
-    test_app_shutdown.py:203-235 — this test narrows to order + echo-bypass.)
-    """
-    mock_recorder = _mock_recorder()
-    mock_recorder.drain_buffer.return_value = np.zeros(4000, dtype=np.float32)
-    mock_rec.return_value = mock_recorder
-
-    mock_sys = _mock_sys_capture()
-    mock_sys.drain_buffer.return_value = np.zeros(4000, dtype=np.float32)
-    mock_sac.return_value = mock_sys
-
-    mock_session.return_value = MagicMock()
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        assert app.state is AppState.RECORDING
-
-        call_order: list[str] = []
-
-        def fake_transcribe(
-            audio,
-            batch_elapsed,
-            *,
-            source="mic",
-            emit_callback=True,
-            max_retries=None,
-        ):
-            assert emit_callback is False, (
-                "_flush_final_batch must always pass emit_callback=False"
-            )
-            call_order.append(source)
-            return f"{source} marker text"
-
-        app._transcriber.transcribe_batch.side_effect = fake_transcribe
-
-        with (
-            patch.object(app._batch._echo_filter, "record_sys") as mock_record_sys,
-            patch.object(app._batch._echo_filter, "is_echo") as mock_is_echo,
-        ):
-            app._batch.flush_final(app._audio_recorder, app._sys_capture)
-            await pilot.pause()
-
-        assert call_order == ["mic", "sys"], (
-            f"_flush_final_batch must flush mic before sys (pinned AS-IS, "
-            f"the opposite of every other boundary in this file); got "
-            f"{call_order}"
-        )
-        mock_record_sys.assert_not_called()
-        mock_is_echo.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

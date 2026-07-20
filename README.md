@@ -116,6 +116,7 @@ Defaults live in `scarecrow/config.py`. Each of the following can also be overri
 | `SCARECROW_OBSIDIAN_VAULT_DIR` | Obsidian vault dir to copy summaries into; empty string or `none` (case-insensitive) disables Obsidian sync | `~/Library/Mobile Documents/iCloud~md~obsidian/Documents/Transcriptions Summaries` |
 | `SCARECROW_SUMMARIZER_BACKEND` | Summarizer backend — `gguf` (supported) or `mlx` (deprecated/unsupported) | `gguf` |
 | `SCARECROW_PDF_REPORT_ENABLED` | Generate `summary.pdf` on full quit — boolean (`true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`) | `true` |
+| `SCARECROW_AEC` | Signal-level echo cancellation (WebRTC AEC3) on the mic column — boolean (`true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`). `--no-aec` forces it off regardless. Not effective for Bluetooth-**speaker** output (see Echo cancellation) | `true` |
 | `SCARECROW_PDF_RENDER_TIMEOUT_SECONDS` | Hard timeout (positive float, seconds) for the isolated WeasyPrint render subprocess; on expiry the render is killed, any stale/partial `summary.pdf` removed, and the failure surfaced | `60.0` |
 | `SCARECROW_SEGMENT_DURATION_SECONDS` | Auto-segmentation rotation interval, in seconds | `3600` (60 min) |
 | `SCARECROW_SUMMARIZER_GGUF_REPO_ID` | HuggingFace repo ID for the GGUF summarizer model (legacy HF-cache fallback) | `google/gemma-4-26B-A4B-it-qat-q4_0-gguf` |
@@ -308,7 +309,7 @@ The `Loading Parakeet model…` label and the corresponding portion of the overa
 
 ### Architecture
 
-Scarecrow uses the resident speech-stack daemon as its sole transcription engine. A 16kHz audio stream is buffered locally and sent to the daemon using VAD-based chunking — audio drains at natural speech pauses (1250ms+ silence), with a 30-second hard cap for continuous mic speech (shortened to 12 seconds while system audio is active). When system audio is on, mic flushes are additionally phase-locked to sys batch boundaries so the echo filter always checks mic text against already-transcribed sys audio. Polling runs every 150ms. Audio capture and the TUI run in Scarecrow; Parakeet inference runs in the daemon.
+Scarecrow uses the resident speech-stack daemon as its sole transcription engine. A 16kHz audio stream is buffered locally and sent to the daemon using VAD-based chunking — audio drains at natural speech pauses (1250ms+ silence), with a 30-second hard cap for continuous mic speech (shortened to 12 seconds while system audio is active). When system audio is on, the mic is echo-cancelled at the signal level (WebRTC AEC3) before transcription, so speaker playback doesn't bleed into the mic column (see **Echo cancellation** below). Polling runs every 150ms. Audio capture and the TUI run in Scarecrow; Parakeet inference runs in the daemon.
 
 **Hallucination prevention:** Before sending audio to the speech daemon, the local VAD checks the speech-frame ratio of drained audio — if fewer than 15% of chunks contain speech energy (`VAD_MIN_SPEECH_RATIO`), the buffer is silently dropped. After the daemon returns a transcription, a post-inference filter catches repeated-word hallucinations (e.g., "the the the the").
 
@@ -316,7 +317,13 @@ Inline notes are typed in the notes pane and submitted with Enter. The tag is de
 
 Transcript dividers show the start time of each audio batch window (not the time the model finishes processing). Dividers appear at most every 60 seconds. Consecutive batch results are joined into flowing paragraphs between dividers.
 
-**System audio capture (on by default):** Scarecrow captures system audio via the macOS Process Tap API (macOS 14.2+) and sends both channels to the speech daemon for transcription. No third-party software or Audio MIDI Setup needed. First launch prompts for System Audio Recording permission via your terminal. Mic transcripts display normally; sys transcripts show with a dim `◁` prefix. An echo filter suppresses mic duplicates when not using headphones. Per-source mute via the Audio menu (`Ctrl+V` or the `[⚙ Inputs]` chip), or by clicking the bracketed `[mic …]` / `[sys …]` meter chips in the InfoBar. **Per-process focus:** the Audio menu's `─ Sys source ─` section can scope the tap to a single running app (uses `CATapDescription(stereoMixdownOfProcesses:)`); a 2s-cadence watcher falls back to system-wide if the focused app exits. Use `--no-sys-audio` to disable.
+**System audio capture (on by default):** Scarecrow captures system audio via the macOS Process Tap API (macOS 14.2+) and sends both channels to the speech daemon for transcription. No third-party software or Audio MIDI Setup needed. First launch prompts for System Audio Recording permission via your terminal. Mic transcripts display normally; sys transcripts show with a dim `◁` prefix. Speaker echo is removed from the mic at the signal level by AEC (see **Echo cancellation** below), so playback doesn't bleed into the mic transcript. Per-source mute via the Audio menu (`Ctrl+V` or the `[⚙ Inputs]` chip), or by clicking the bracketed `[mic …]` / `[sys …]` meter chips in the InfoBar. **Per-process focus:** the Audio menu's `─ Sys source ─` section can scope the tap to a single running app (uses `CATapDescription(stereoMixdownOfProcesses:)`); a 2s-cadence watcher falls back to system-wide if the focused app exits. Use `--no-sys-audio` to disable.
+
+**Echo cancellation (AEC, on by default):** When you play audio out loud while recording, the mic picks up that speaker output and would otherwise transcribe it into the mic column as a duplicate of the system-audio transcript. Scarecrow removes this at the **signal level** with WebRTC's AEC3 canceller (via `livekit`):
+
+- The built-in mic and a system-audio Process Tap are combined into one clock-unified CoreAudio aggregate, so the two streams share a single HAL clock (residual drift measured at ~87 ppm, well under AEC3's tolerance). AEC3 uses the tap — what's actually playing — as its reference to cancel the echo from the mic *before* the cleaned mic audio is transcribed. This replaced the older transcript-level echo filter.
+- On by default (`SCARECROW_AEC=true`). `--no-aec` (or `SCARECROW_AEC=false`) disables it and records the raw mic. If AEC fails to start for any reason it falls back to the raw mic — it never blocks recording. The raw mic archive (`audio.flac`) is always the unprocessed signal; AEC only cleans the transient copy sent to transcription.
+- **Bluetooth-speaker limitation:** AEC works for the **built-in speakers**. It cannot cancel echo from a **Bluetooth speaker** — BT output latency is invisible below the audio HAL, so AEC has no accurate reference there. Use the built-in speakers, or Bluetooth **headphones** (which the mic can't hear), for echo-free capture. AEC also targets the built-in mic and does not follow a `Ctrl+V` switch to a different input device.
 
 > **Office Mode Phase 0 (experimental):** `companion/` and `scripts/tcc_spike/` contain a signed-companion TCC proof harness. They are not an Office Mode service and do not change the foreground TUI. A Developer ID target-Mac lifecycle verdict is still required before Office Mode can ship.
 
@@ -461,15 +468,16 @@ Detailed error output is written to `~/.cache/scarecrow/debug.log`. Check this f
 scarecrow/
   __main__.py        # entry point (`python -m scarecrow`), daemon readiness bootstrap, startup output
   _coreaudio.py      # low-level CoreAudio/CoreFoundation ctypes helpers (process tap, device config)
-  app.py             # Textual TUI application, VAD scheduling, echo filter wiring, notes pane
+  aec_capture.py     # signal-level AEC: mic+tap aggregate + WebRTC AEC3 echo cancellation
+  app.py             # Textual TUI application, VAD scheduling, AEC/STT source routing, notes pane
   app.tcss           # TUI stylesheet
-  audio_tap.py       # macOS Process Tap API — system audio capture without BlackHole
+  audio_tap.py       # macOS Process Tap API — system audio capture + mic+tap AEC aggregate
+  audio_util.py      # shared audio finalize (resample) + ChunkBuffer VAD-drain buffer
   batching.py        # BatchCoordinator: VAD batch drain/submit/reap orchestration (from app.py)
   capture.py         # builds mic recorder + sys capture per segment and across rotation (from app.py)
   config.py          # constants and default configuration (VAD, summarizer, session settings)
   devices.py         # audio-device enumeration, input-device switching, device-refresh (from app.py)
   diarizer.py        # post-session speaker diarization via pyannote-audio; label_events()
-  echo_filter.py     # bidirectional echo suppression for dual-channel audio (mic ↔ sys)
   html_report.py     # renders summary.html from summary.md + transcript events (no LLM calls)
   pdf_report.py      # digest summary.pdf via WeasyPrint (graceful skip on render failure)
   recorder.py        # sounddevice InputStream audio capture + WAV writing

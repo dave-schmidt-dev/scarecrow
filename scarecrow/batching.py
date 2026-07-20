@@ -1,11 +1,12 @@
-"""Batch-transcription coordination — executor, futures, echo suppression.
+"""Batch-transcription coordination — executor, futures, batch windows.
 
 ``BatchCoordinator`` owns everything ``scarecrow.app.ScarecrowApp`` used to
 track for driving batch (VAD-boundary) transcription: the single-worker
 executor, per-source in-flight futures, the batch-window bookkeeping used to
 attribute a drained buffer to the correct elapsed-time range, the
-force-mic-drain phase-lock, the circuit breaker, and the bidirectional
-``EchoFilter``.
+force-mic-drain phase-lock, and the circuit breaker. Echo is handled upstream
+at the signal level by ``scarecrow.aec_capture`` (AEC3-cleaned mic), so this
+coordinator no longer does transcript-level echo suppression.
 
 Extracted from ``scarecrow/app.py`` (Phase 3 of the ScarecrowApp
 decomposition — see
@@ -15,11 +16,10 @@ every public method's body is a verbatim (or near-verbatim, where explicitly
 noted) port of the app.py method it replaces — see the per-method docstrings
 for the exact origin line ranges.
 
-TEXTUAL-FREE (CR-7 / pipeline.py-style module pattern): the only
-scarecrow-internal import is ``scarecrow.echo_filter.EchoFilter``; everything
-else is stdlib. ``Config``/``Transcriber``/``AudioRecorder``/
-``SystemAudioCapture`` are imported only under ``TYPE_CHECKING`` for type
-hints — this module never touches Textual, an App, or a reactive.
+TEXTUAL-FREE (CR-7 / pipeline.py-style module pattern): imports only stdlib.
+``Config``/``Transcriber``/``AudioRecorder``/``SystemAudioCapture`` are
+imported only under ``TYPE_CHECKING`` for type hints — this module never
+touches Textual, an App, or a reactive.
 
 Push-per-call DI (CV-6): recorders (``mic``, ``sys_cap``) are passed as
 arguments to every drain/flush call — the coordinator never stores a
@@ -40,8 +40,6 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
-
-from scarecrow.echo_filter import EchoFilter
 
 if TYPE_CHECKING:
     from scarecrow.config import Config
@@ -101,7 +99,7 @@ class BatchCoordinatorBindings:
 
 
 class BatchCoordinator:
-    """Owns batch-transcription executor/futures/window/echo state.
+    """Owns batch-transcription executor/futures/window state.
 
     See the module docstring for extraction context. Every public method
     below documents the app.py method(s) whose body it absorbed.
@@ -125,7 +123,6 @@ class BatchCoordinator:
         self._force_mic_drain_pending: bool = False
         self._last_sys_active_ts: float | None = None
         self._circuit_breaker_shown: bool = False
-        self._echo_filter = EchoFilter()
 
     # ------------------------------------------------------------------
     # Drain entry points (poll_drain / boundary_drain / pause_drain)
@@ -147,11 +144,13 @@ class BatchCoordinator:
         finding #2 / OPEN QUESTION #2, resolved in favor of full absorption
         per the task brief).
 
-        Sys drains before mic so its text lands in the echo filter before
-        mic is checked. ``_on_vad_poll``'s own per-source mute guards
-        (``not self._sys_muted`` / ``not self._mic_muted``) move here too —
-        the RECORDING/``_rotation_pending`` gate (whether to poll at all)
-        stays in app.py.
+        Sys drains before mic (retained ordering: for a given window the sys
+        transcript line lands before the mic line; originally required so the
+        now-removed EchoFilter could match mic against already-transcribed
+        sys, which signal-level AEC makes unnecessary). ``_on_vad_poll``'s own
+        per-source mute guards (``not self._sys_muted`` / ``not
+        self._mic_muted``) move here too — the RECORDING/``_rotation_pending``
+        gate (whether to poll at all) stays in app.py.
         """
         if self._bindings.rotation_guard():
             self._warn_rotation_guard("poll_drain")
@@ -430,13 +429,14 @@ class BatchCoordinator:
         self._last_sys_active_ts = time.monotonic()
 
         # Fire the force-drain flag after every speech-gated sys batch so mic
-        # batch boundaries stay phase-locked to sys batch boundaries. The echo
-        # filter can only match mic text against sys text that has already been
-        # transcribed; letting mic batches drift out of phase with sys batches
-        # (mic 12s cap vs. sys 10s cap, 2s drift per cycle → leak every ~60s)
-        # periodically leaves the mic batch's tail uncovered and bleed leaks
-        # through. Also flushes pending bleed immediately at podcast-pause
-        # transitions.
+        # batch boundaries stay phase-locked to sys batch boundaries. This was
+        # required so the now-removed EchoFilter could match a mic batch
+        # against already-transcribed sys text; signal-level AEC makes it
+        # unnecessary. RETAINED for now (behavior-neutral) rather than re-tuning
+        # the validated VAD cadence in the same change that removed the filter —
+        # dropping the phase-lock to de-fragment mic batches is a tracked
+        # follow-up (TASKS.md). Also flushes pending audio immediately at
+        # podcast-pause transitions.
         if not self._bindings.mic_muted():
             self._force_mic_drain_pending = True
 
@@ -588,21 +588,17 @@ class BatchCoordinator:
     ) -> None:
         """Drain and transcribe remaining audio via the executor.
 
-        app.py origin: ``_flush_final_batch`` (1455-1518), verbatim.
+        app.py origin: ``_flush_final_batch`` (1455-1518).
 
         All calls go through the single-worker executor so MLX Metal
         inference always runs on the same OS thread — calling
         transcribe_batch() directly on the calling thread causes a Metal
-        thread-local-state SIGSEGV (PM-12).
-
-        DELIBERATE, pinned AS-IS (Task 1.1 characterization): mic flushes
-        before sys here — the reverse of every other drain boundary — and
-        both calls pass ``emit_callback=False``, bypassing the echo filter
-        entirely (``record_sys``/``is_echo`` never run). At quit time,
-        suppressing possibly-real final words is worse than a momentary
-        duplicate line in both columns, so that tradeoff is accepted here
-        rather than reordered to match the other boundaries. Revisit under
-        Task 1 / AEC.
+        thread-local-state SIGSEGV (PM-12). Both flushes use
+        ``emit_callback=False`` and emit synchronously here (the event loop is
+        tearing down at quit, so the async ``on_batch_result`` callback path is
+        unavailable). The mic buffer is emitted as-is: echo is cancelled
+        upstream at the signal level (AEC3, ``scarecrow.aec_capture``), so
+        there is no transcript-level suppression to run at any boundary.
         """
         transcriber = self._bindings.transcriber
         if transcriber is None:
@@ -777,13 +773,14 @@ class BatchCoordinator:
     # ------------------------------------------------------------------
 
     def on_batch_result(self, text: str, elapsed: int) -> None:
-        """app.py origin: ``_on_batch_result`` (1255-1266), verbatim."""
+        """app.py origin: ``_on_batch_result`` (1255-1266).
+
+        Mic bleed is cancelled upstream at the signal level (AEC3, see
+        ``scarecrow.aec_capture``), so there is no transcript-level echo
+        suppression here — the mic result is emitted as-is."""
         if self._ignore_batch_results:
             log.debug("Ignoring late batch result during shutdown")
             return
-        if self._echo_filter.is_echo(text):
-            return
-        self._echo_filter.record_mic(text)
         self._bindings.post_to_ui(
             functools.partial(self._bindings.on_transcript, source="mic"),
             text,
@@ -791,15 +788,9 @@ class BatchCoordinator:
         )
 
     def on_sys_batch_result(self, text: str, elapsed: int) -> None:
-        """app.py origin: ``_on_sys_batch_result`` (1268-1280), verbatim.
-
-        Never suppressed — sys is the authoritative source for system audio;
-        mic bleed is caught by ``on_batch_result``'s ``is_echo`` check
-        instead (mic transcribes faster at a lower VAD threshold, so
-        suppressing sys here would wrongly drop the real source)."""
+        """app.py origin: ``_on_sys_batch_result`` (1268-1280)."""
         if self._ignore_batch_results:
             return
-        self._echo_filter.record_sys(text)
         self._bindings.post_to_ui(
             functools.partial(self._bindings.on_transcript, source="sys"),
             text,
@@ -817,14 +808,12 @@ class BatchCoordinator:
             # thread. The Metal backend has thread-local state; calling generate()
             # from multiple threads — even serially with a lock — causes a SIGSEGV.
             #
-            # This single-worker FIFO is also why the echo-filter drain-boundary
-            # ordering in boundary_drain and pause_drain can be achieved with a
-            # plain reorder of the .submit() calls (sys before mic): with one
-            # worker, submission order == completion order, and
-            # transcribe_batch's result callback (record_sys/is_echo) fires
-            # synchronously inline on that worker thread before the next queued
-            # submission starts. If max_workers is ever raised above 1, that
-            # guarantee breaks and those call sites need an explicit wait/chain
+            # This single-worker FIFO also gives submission order == completion
+            # order (== display order): for a given window the sys transcript
+            # line lands before the mic line via the sys-before-mic .submit()
+            # ordering in boundary_drain and pause_drain. If max_workers is ever
+            # raised above 1, that guarantee breaks and those call sites need an
+            # explicit wait/chain
             # instead of a bare reorder.
             self._executor = ThreadPoolExecutor(
                 max_workers=1,

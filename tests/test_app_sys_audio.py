@@ -1,4 +1,4 @@
-"""System audio capture lifecycle, echo filter, quit paths, and launch flag tests."""
+"""System audio capture lifecycle, quit paths, and launch flag tests."""
 
 from __future__ import annotations
 
@@ -175,37 +175,8 @@ async def test_info_bar_no_sys_audio_without_capture(mock_session, mock_rec) -> 
 
 
 # ---------------------------------------------------------------------------
-# _on_sys_batch_result() and echo filter
+# _on_sys_batch_result()
 # ---------------------------------------------------------------------------
-
-
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
-async def test_sys_batch_result_records_to_echo_filter(
-    mock_session, mock_rec, mock_sac
-) -> None:
-    """_on_sys_batch_result() registers the text in the echo filter."""
-    mock_sys = _mock_sys_capture()
-    mock_sac.return_value = mock_sys
-    mock_rec.return_value = _mock_recorder()
-    mock_session.return_value = MagicMock()
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-
-        thread = threading.Thread(
-            target=app._batch.on_sys_batch_result,
-            args=("hello world test", 10),
-        )
-        thread.start()
-        await pilot.pause(delay=0.1)
-        thread.join(timeout=1)
-
-        # Echo filter should now have an entry for "hello world test"
-        assert app._batch._echo_filter.is_echo("hello world test") is True
 
 
 @patch("scarecrow.sys_audio.SystemAudioCapture")
@@ -238,49 +209,6 @@ async def test_sys_batch_result_writes_to_view(
 
         all_sys_text = " ".join(" ".join(b.sys) for b in app._view._buckets.values())
         assert "system audio transcript content" in all_sys_text
-
-
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
-async def test_echo_filter_suppresses_duplicate(
-    mock_session, mock_rec, mock_sac
-) -> None:
-    """Mic result is suppressed by echo filter when sys already recorded same text."""
-    mock_sys = _mock_sys_capture()
-    mock_sac.return_value = mock_sys
-    mock_rec.return_value = _mock_recorder()
-    mock_session.return_value = MagicMock()
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-
-        # Reset view so we start fresh
-        app._view.reset()
-
-        # Record the sys transcript first
-        sys_thread = threading.Thread(
-            target=app._batch.on_sys_batch_result,
-            args=("remote speaker says hello world today", 5),
-        )
-        sys_thread.start()
-        await pilot.pause(delay=0.1)
-        sys_thread.join(timeout=1)
-
-        # Now send same text via mic — should be suppressed by echo filter
-        mic_thread = threading.Thread(
-            target=app._batch.on_batch_result,
-            args=("remote speaker says hello world today", 5),
-        )
-        mic_thread.start()
-        await pilot.pause(delay=0.1)
-        mic_thread.join(timeout=1)
-
-        # Mic text in view should be empty — it was suppressed
-        all_mic_text = " ".join(" ".join(b.mic) for b in app._view._buckets.values())
-        assert "remote speaker says hello world today" not in all_mic_text
 
 
 # ---------------------------------------------------------------------------

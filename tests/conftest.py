@@ -102,3 +102,34 @@ def _stable_device_topology():
     """
     with patch("scarecrow._coreaudio.list_device_ids", return_value=[0, 1, 2, 3]):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _neutralize_aec():
+    """Keep the app-test suite hermetic now that AEC is default-on.
+
+    Since 2026-07-19 ``Config.AEC_ENABLED`` defaults ``True``, so a mounted
+    app's ``_start_recording`` constructs a real
+    ``scarecrow.aec_capture.EchoCancelledCapture`` — which builds a real
+    CoreAudio mic+tap aggregate (``create_mic_tap_aggregate``, TCC-gated
+    "System Audio Recording"), opens a real ``sounddevice.InputStream``, and
+    spawns the ``aec-processing`` thread. That is exactly the hidden real-
+    hardware access the other autouse guards in this file exist to prevent
+    (``livekit`` is a hard dependency, so the ImportError escape never fires).
+
+    Replace the class with an inert stand-in whose ``is_alive`` is ``False``,
+    so ``_stt_mic_source()`` falls back to the raw ``AudioRecorder`` — the same
+    STT source the suite assumed before the default flip — without ever
+    touching an audio device. ``Config.AEC_ENABLED`` itself stays ``True``
+    (``test_config_aec_flag`` asserts the default; ``app._aec_enabled`` stays
+    truthy) — only the hardware construction is stubbed.
+
+    Tests that deliberately exercise the AEC routing/rebuild paths
+    (``tests/test_app_aec_routing.py``) either assign ``app._aec_capture``
+    directly or ``patch("scarecrow.app.EchoCancelledCapture")`` inside the test
+    body; that inner patch nests around and shadows this fixture's patch, so
+    those tests are unaffected.
+    """
+    with patch("scarecrow.app.EchoCancelledCapture") as mock_aec_cls:
+        mock_aec_cls.return_value.is_alive = False
+        yield

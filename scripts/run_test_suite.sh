@@ -35,7 +35,6 @@ run_pytest() {
 # --- Run all test files in parallel ---
 TEST_FILES=(
   tests/test_app.py
-  tests/test_echo_filter.py
   tests/test_jsonl_schema.py
   tests/test_recorder.py
   tests/test_repo_policy.py

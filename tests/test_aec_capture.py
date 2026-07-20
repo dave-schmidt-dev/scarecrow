@@ -22,7 +22,7 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
-from scarecrow.aec_capture import FRAME_SAMPLES, EchoCancelledCapture
+from scarecrow.aec_capture import APM_SAMPLE_RATE, FRAME_SAMPLES, EchoCancelledCapture
 from scarecrow.audio_tap import MicTapHandle
 from scarecrow.config import Config
 
@@ -398,3 +398,75 @@ def test_stream_start_failure_falls_back(aec_env) -> None:
     assert cap.is_alive is False
     assert cap.drain_buffer() is None
     assert aec_env["destroyed"] == [aec_env["handle"]]
+
+
+# ---------------------------------------------------------------------------
+# Real AEC3 efficacy — the FakeAPM above proves the WIRING (far-before-near
+# ordering, exact 10ms framing, drain contract); this proves the ENGINE
+# actually cancels. Drives the real livekit AudioProcessingModule at
+# scarecrow's exact frame contract (APM_SAMPLE_RATE / FRAME_SAMPLES / int16 /
+# reverse-then-stream, mirroring EchoCancelledCapture._process_frame) with a
+# synthetic system-audio reference and a pure echo of it in the mic — no near
+# speech, no real audio (CR-1 safe). Full acoustic efficacy is additionally
+# owner-hardware-validated (HISTORY 2026-07-19); this locks in that a future
+# change can't silently turn AEC3 into a pass-through (e.g. a dropped
+# reverse-stream feed) without the gate catching it.
+# ---------------------------------------------------------------------------
+
+
+def test_real_aec3_attenuates_synthetic_echo() -> None:
+    """The real WebRTC AEC3 must strongly attenuate a synthetic reference echo.
+
+    Observed ERLE on this contract is ~45 dB across seeds/echo-paths; the
+    assertion floor is 20 dB (a ~25 dB margin) so it proves cancellation
+    without flaking. A regression that disconnected the far reference would
+    collapse ERLE toward 0 dB and trip this immediately.
+    """
+    rtc = pytest.importorskip("livekit.rtc", reason="livekit not installed")
+
+    seconds = 3.0
+    n = int(APM_SAMPLE_RATE * seconds)
+    rng = np.random.default_rng(20260719)
+
+    # far-end reference (system-audio stand-in): broadband noise, ~half scale
+    far = rng.standard_normal(n).astype(np.float32)
+    far /= np.max(np.abs(far)) + 1e-9
+    far *= 0.5
+    # near-end mic = pure echo of far (delayed 3 frames ~30ms, 0.6 gain); the
+    # canceller has the far reference, so ideal output is near-silence.
+    delay = 3 * FRAME_SAMPLES
+    near = np.zeros(n, dtype=np.float32)
+    near[delay:] = 0.6 * far[: n - delay]
+
+    apm = rtc.AudioProcessingModule(echo_cancellation=True)
+
+    cleaned = np.zeros(n, dtype=np.float32)
+    for i in range(n // FRAME_SAMPLES):
+        s = i * FRAME_SAMPLES
+        e = s + FRAME_SAMPLES
+        far_i16 = np.clip(far[s:e] * 32767.0, -32768, 32767).astype(np.int16)
+        near_i16 = np.clip(near[s:e] * 32767.0, -32768, 32767).astype(np.int16)
+        far_frame = rtc.AudioFrame(far_i16.tobytes(), APM_SAMPLE_RATE, 1, FRAME_SAMPLES)
+        near_frame = rtc.AudioFrame(
+            near_i16.tobytes(), APM_SAMPLE_RATE, 1, FRAME_SAMPLES
+        )
+        # far (reverse/reference) BEFORE near — the order production uses.
+        apm.process_reverse_stream(far_frame)
+        apm.process_stream(near_frame)
+        cleaned[s:e] = np.frombuffer(near_frame.data, dtype=np.int16) / 32768.0
+
+    # Measure over the final second (post-convergence for the adaptive filter).
+    tail = APM_SAMPLE_RATE
+    near_rms = float(np.sqrt(np.mean(near[-tail:] ** 2)))
+    cleaned_rms = float(np.sqrt(np.mean(cleaned[-tail:] ** 2)))
+
+    # Guard against a trivial pass: the near-end must actually carry echo.
+    assert near_rms > 0.02, f"test setup: near-end echo too weak ({near_rms:.4f})"
+
+    erle_db = 20.0 * np.log10((near_rms + 1e-12) / (cleaned_rms + 1e-12))
+    assert erle_db >= 20.0, (
+        f"AEC3 failed to cancel the reference echo: ERLE={erle_db:.1f} dB "
+        f"(near_rms={near_rms:.4f}, cleaned_rms={cleaned_rms:.5f}); "
+        "expected >= 20 dB — a collapse toward 0 dB means the far reference "
+        "is no longer reaching the canceller."
+    )

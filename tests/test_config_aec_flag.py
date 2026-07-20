@@ -1,8 +1,9 @@
-"""Unit tests for Config.AEC_ENABLED (Stage C signal-level AEC, default OFF).
+"""Unit tests for Config.AEC_ENABLED (signal-level AEC, default ON).
 
-Rollback safety for the whole Stage C feature: SCARECROW_AEC unset/false
-must keep AEC_ENABLED False so the default behavior is unchanged (INV-safe
-rollback per the integration contract's commit-sequencing note).
+Signal-level AEC replaced the old transcript-level echo suppression and is
+now the default: SCARECROW_AEC unset must leave AEC_ENABLED True.
+SCARECROW_AEC still supports an explicit opt-out (false/0) for
+rollback/debugging.
 """
 
 import pytest
@@ -10,8 +11,8 @@ import pytest
 from scarecrow.config import Config
 
 
-def test_aec_enabled_default_is_false() -> None:
-    assert Config().AEC_ENABLED is False
+def test_aec_enabled_default_is_true() -> None:
+    assert Config().AEC_ENABLED is True
 
 
 def test_aec_enabled_env_var_override_true(monkeypatch: pytest.MonkeyPatch) -> None:

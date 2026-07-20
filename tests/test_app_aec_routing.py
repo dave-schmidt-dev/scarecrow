@@ -8,10 +8,12 @@ every mic drain routes through, the per-tick raw-buffer discard guard
 teardown (CR-4). See the integration contract at
 ``~/Documents/Projects/.plans/scarecrow/signal-level-aec-2026-07-19-stepC-integration-contract.md``.
 
-The feature is additive and default-off (``Config.AEC_ENABLED`` /
-``SCARECROW_AEC``); every test here drives ``_aec_enabled``/``_aec_capture``
-directly rather than relying on environment state, so these tests are
-independent of whatever ``SCARECROW_AEC`` happens to be set to in CI.
+AEC is default-on (``Config.AEC_ENABLED`` / ``SCARECROW_AEC``) since
+2026-07-19; every test here drives ``_aec_enabled``/``_aec_capture`` directly
+rather than relying on environment state, so these tests are independent of
+whatever ``SCARECROW_AEC`` happens to be set to. (The shared ``_neutralize_aec``
+autouse fixture in ``conftest.py`` stubs the hardware-touching capture class
+for the rest of the suite; these tests override it per-test as noted above.)
 """
 
 from __future__ import annotations
@@ -556,9 +558,17 @@ async def test_switch_input_device_disabled_never_touches_aec(
     new_recorder = _mock_recorder()
     mock_switch.return_value = MagicMock(mic_recorder=new_recorder)
 
-    async with _app(with_transcriber=True).run_test() as pilot:
+    # See test_start_recording_aec_dead_falls_back_to_raw: on_mount()
+    # auto-calls _start_recording() before the pilot yields, so
+    # _aec_enabled must be set pre-mount for this "AEC disabled" scenario to
+    # actually exercise AEC never being constructed — setting it post-mount
+    # would be a no-op against the already-RECORDING guard in
+    # _start_recording().
+    app = _app(with_transcriber=True)
+    app._aec_enabled = False
+    async with app.run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        app._start_recording()
+        app._start_recording()  # no-op: on_mount already started it
         await pilot.pause(delay=0.3)
         assert app.state is AppState.RECORDING
 

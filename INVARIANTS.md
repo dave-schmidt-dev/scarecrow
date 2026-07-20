@@ -29,7 +29,7 @@ threshold: 3
 rationale: Prevents the TUI freezing (no input, no render) for seconds during stop, rotation, device switch, mute, and shutdown (the RC2 cluster of high findings).
 
 ### INV-4 — A failed `start()` releases every resource it opened before returning, and a single-item failure never destroys another item's already-good output.
-area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/app.py", "scarecrow/diarizer.py", "scarecrow/devices.py", "scarecrow/capture.py", "scarecrow/shutdown.py"]
+area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/app.py", "scarecrow/diarizer.py", "scarecrow/devices.py", "scarecrow/capture.py", "scarecrow/shutdown.py", "scarecrow/aec_capture.py"]
 gate_test: tests/test_recorder.py::test_failed_start_releases_resources
 threshold: 3
 rationale: Prevents fd/thread leaks on a failed device open, and prevents a broad `except` from wiping already-completed segments' sidecars (RC3 + RC5).
@@ -41,7 +41,7 @@ threshold: 3
 rationale: Prevents cleanup from moving an in-progress recording out from under the running process, corrupting/losing the rest of the session (2026-07-01 critical, cleanup.py:111).
 
 ### INV-6 — Dropped audio frames, transcript/recording write failures, and dead capture streams are always surfaced to the user, never silently swallowed.
-area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/session.py", "scarecrow/audio_tap.py", "scarecrow/app.py", "scarecrow/transcriber.py", "scarecrow/batching.py", "scarecrow/devices.py", "scarecrow/shutdown.py"]
+area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/session.py", "scarecrow/audio_tap.py", "scarecrow/app.py", "scarecrow/transcriber.py", "scarecrow/batching.py", "scarecrow/devices.py", "scarecrow/shutdown.py", "scarecrow/aec_capture.py"]
 gate_test: tests/test_sys_audio.py::test_sys_write_failure_is_surfaced; tests/test_stt_backend.py::test_daemon_stt_failure_is_surfaced
 threshold: 3
 rationale: Prevents silent data loss the user only discovers later — sys-audio frame drops, ongoing transcript-write failures, a dead Process Tap, a swallowed PortAudio re-init that breaks the mic (RC6), or a daemon-only STT failure vanishing instead of surfacing (M1: scarecrow's batch STT has no in-process fallback, so a daemon failure must reach the user, never be silently dropped).
