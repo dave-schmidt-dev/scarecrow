@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from scarecrow import config
-from scarecrow.audio_util import finalize_audio
+from scarecrow.audio_util import ChunkBuffer
 from scarecrow.config import Config
 
 if TYPE_CHECKING:
@@ -53,10 +53,13 @@ class AudioRecorder:
         self._paused = False
         self._lock = threading.Lock()
 
-        # In-memory buffer for batch transcription
-        self._audio_chunks: list[np.ndarray] = []
-        self._chunk_energies: list[float] = []  # RMS per chunk, for VAD
-        self._buffer_lock = threading.Lock()
+        # In-memory buffer for batch transcription — VAD-drain logic lives in
+        # ChunkBuffer (Stage C extraction) so EchoCancelledCapture's
+        # AEC-cleaned path (float32 @16k) shares it verbatim with this
+        # class's raw int16 path instead of duplicating the silence scan.
+        self._buffer = ChunkBuffer(
+            self._sample_rate, self._stt_sample_rate, input_format="int16"
+        )
         # Peak level for audio meter (updated in callback)
         self._peak_level: float = 0.0
         self._held_peak: float = 0.0
@@ -88,6 +91,25 @@ class AudioRecorder:
         # an intentional off-default selection isn't mistaken for device loss.
         self._opened_device_id: int | None = None
         self._default_at_open: int | None = None
+
+    # -- backward-compat accessors ---------------------------------------
+    # tests/test_recorder.py, tests/test_app_vad_events.py reach into these
+    # directly (e.g. ``with recorder._buffer_lock: recorder._audio_chunks
+    # .append(...)``) — kept as read-only properties over the ChunkBuffer's
+    # own state so the Stage C extraction stays behavior-preserving without
+    # editing those tests.
+
+    @property
+    def _audio_chunks(self) -> list[np.ndarray]:
+        return self._buffer._chunks
+
+    @property
+    def _chunk_energies(self) -> list[float]:
+        return self._buffer._energies
+
+    @property
+    def _buffer_lock(self) -> threading.Lock:
+        return self._buffer._lock
 
     def _callback(
         self,
@@ -156,9 +178,7 @@ class AudioRecorder:
                 # Compute RMS for VAD (pre-gain, matches FLAC replay level)
                 rms = float(np.sqrt(np.mean((raw.astype(np.float32) / 32768.0) ** 2)))
                 # Buffer for batch transcription (post-gain, as Parakeet hears)
-                with self._buffer_lock:
-                    self._audio_chunks.append(data_copy)
-                    self._chunk_energies.append(rms)
+                self._buffer.append(data_copy, rms)
 
     def _writer_loop(self) -> None:
         """Dedicated thread: pulls audio from queue, writes to SoundFile."""
@@ -295,9 +315,7 @@ class AudioRecorder:
                 self._recording = True
                 self._paused = False
 
-            with self._buffer_lock:
-                self._audio_chunks.clear()
-                self._chunk_energies.clear()
+            self._buffer.clear()
             self._stream.start()
         except Exception:
             # INV-4: failed start() must not leak the SoundFile fd or writer thread.
@@ -333,32 +351,14 @@ class AudioRecorder:
                     self._writer_thread = None
             raise
 
-    def _finalize_audio(self, chunks: list[np.ndarray]) -> np.ndarray:
-        """Concatenate int16 chunks → float32, downsampled to STT rate if needed.
-
-        Delegates to the shared ``finalize_audio`` (PM-5) so the resample/
-        normalize logic is not duplicated with the AEC tap capture path
-        (``scarecrow/aec_capture.py``, Stage C), which finalizes already-float32
-        audio instead of int16.
-        """
-        return finalize_audio(
-            chunks, self._sample_rate, self._stt_sample_rate, input_format="int16"
-        )
-
     def drain_buffer(self) -> np.ndarray | None:
         """Return accumulated audio since last drain, or None if empty.
 
         Audio is returned as float32 normalized to [-1, 1] at 16kHz
-        — ready for Parakeet with no resampling needed.
+        — ready for Parakeet with no resampling needed. Delegates to the
+        shared ``ChunkBuffer`` (Stage C extraction).
         """
-        with self._buffer_lock:
-            if not self._audio_chunks:
-                return None
-            chunks = self._audio_chunks.copy()
-            self._audio_chunks.clear()
-            self._chunk_energies.clear()
-
-        return self._finalize_audio(chunks)
+        return self._buffer.drain_buffer()
 
     def drain_to_silence(
         self,
@@ -375,7 +375,10 @@ class AudioRecorder:
 
         Returns ``(audio, chunk_energies)`` where *chunk_energies* are the
         per-chunk RMS values for the drained audio, or ``None`` if the
-        buffer is too short to act on.
+        buffer is too short to act on. Threshold defaults come from this
+        recorder's ``Config``; the scan itself is delegated to the shared
+        ``ChunkBuffer`` (Stage C extraction) so ``EchoCancelledCapture``
+        cannot drift from this behavior.
         """
         if silence_threshold is None:
             silence_threshold = self._cfg.VAD_SILENCE_THRESHOLD
@@ -384,74 +387,14 @@ class AudioRecorder:
         if max_buffer_seconds is None:
             max_buffer_seconds = self._cfg.VAD_MAX_BUFFER_SECONDS
 
-        with self._buffer_lock:
-            if not self._audio_chunks:
-                return None
-
-            n_chunks = len(self._audio_chunks)
-            # Estimate samples per chunk from first chunk
-            samples_per_chunk = len(self._audio_chunks[0])
-            total_samples = sum(len(c) for c in self._audio_chunks)
-            total_seconds = total_samples / self._sample_rate
-
-            # Need at least 0.5s of audio before we bother looking
-            if total_seconds < 0.5:
-                return None
-
-            # How many consecutive silent chunks needed
-            min_silence_samples = int(self._sample_rate * min_silence_ms / 1000)
-            _denom = max(samples_per_chunk, 1)
-            min_silent_chunks = max(1, -(-min_silence_samples // _denom))
-
-            # Scan from end backward for a silence run
-            silence_end = None
-            consecutive_silent = 0
-            for i in range(n_chunks - 1, -1, -1):
-                if self._chunk_energies[i] < silence_threshold:
-                    consecutive_silent += 1
-                    if consecutive_silent >= min_silent_chunks:
-                        # Drain up to the start of this silence run
-                        silence_start = i
-                        silence_end = silence_start
-                        break
-                else:
-                    consecutive_silent = 0
-
-            if silence_end is not None:
-                if silence_end == 0:
-                    # The silence run reaches the start of the buffer.
-                    # Trim only the leading silent chunks; keep any speech
-                    # that follows so we don't drop the user's first words.
-                    drain_end = min(consecutive_silent, n_chunks)
-                    self._audio_chunks = self._audio_chunks[drain_end:]
-                    self._chunk_energies = self._chunk_energies[drain_end:]
-                    return None
-                # Drain through the silence (include silent chunks so
-                # we don't clip words that fade into the silence gap)
-                drain_end = min(silence_end + consecutive_silent, n_chunks)
-                chunks = self._audio_chunks[:drain_end]
-                energies = list(self._chunk_energies[:drain_end])
-                self._audio_chunks = self._audio_chunks[drain_end:]
-                self._chunk_energies = self._chunk_energies[drain_end:]
-            elif total_seconds >= max_buffer_seconds:
-                # Hard drain — continuous speech exceeded max
-                chunks = self._audio_chunks.copy()
-                energies = list(self._chunk_energies)
-                self._audio_chunks.clear()
-                self._chunk_energies.clear()
-            else:
-                # Not enough silence yet, keep accumulating
-                return None
-
-        return self._finalize_audio(chunks), energies
+        return self._buffer.drain_to_silence(
+            silence_threshold, min_silence_ms, max_buffer_seconds
+        )
 
     @property
     def buffer_seconds(self) -> float:
         """Current buffer duration in seconds."""
-        with self._buffer_lock:
-            if not self._audio_chunks:
-                return 0.0
-            return sum(len(c) for c in self._audio_chunks) / self._sample_rate
+        return self._buffer.buffer_seconds
 
     def pause(self) -> None:
         with self._lock:

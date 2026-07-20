@@ -1,0 +1,447 @@
+"""Signal-level echo-cancelled mic capture (Stage C, Step 3.2).
+
+``EchoCancelledCapture`` duck-types the ``mic`` slot ``BatchCoordinator``
+expects (``drain_to_silence``/``drain_buffer``/``buffer_seconds``) so it can
+stand in for ``AudioRecorder`` on the STT path with zero coordinator changes
+— see the Step 3.0 integration contract, §1
+(``~/Documents/Projects/.plans/scarecrow/signal-level-aec-2026-07-19-stepC-integration-contract.md``).
+
+Internally: a mic+tap CoreAudio aggregate
+(``scarecrow.audio_tap.create_mic_tap_aggregate``, Step 3.1) feeds one
+persistent WebRTC AEC3 ``AudioProcessingModule`` continuously, in the audio
+callback's own cadence — 10ms frames, far-then-near, exactly as validated in
+``benchmarks/aec_spike/aec3_ceiling.py``'s ``_run_apm`` and
+``benchmarks/aec_spike/mic_tap_aggregate.py``'s ``run_aec``.
+
+This module is inert until something constructs an ``EchoCancelledCapture``
+and calls ``start()`` — nothing here runs by default. Wiring it into the STT
+mic slot (behind ``Config.AEC_ENABLED`` / ``SCARECROW_AEC``) is Step 3.3.
+
+INV-4 (never block recording): any failure to import ``livekit``, build the
+mic+tap aggregate, or open the capture stream degrades this capture to dead
+— ``is_alive`` False, ``drain_buffer``/``drain_to_silence`` return ``None``,
+``start()`` never raises. The caller falls back to the raw ``AudioRecorder``.
+"""
+
+from __future__ import annotations
+
+import atexit
+import contextlib
+import logging
+import queue
+import threading
+import time
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+from scarecrow import config
+from scarecrow.audio_tap import create_mic_tap_aggregate, destroy_mic_tap_aggregate
+from scarecrow.audio_util import ChunkBuffer
+from scarecrow.config import Config
+
+if TYPE_CHECKING:
+    import sounddevice as sd
+
+    from scarecrow.audio_tap import MicTapHandle
+
+log = logging.getLogger(__name__)
+
+# The mic+tap aggregate (Step 3.1's create_mic_tap_aggregate) is configured
+# to run at the mic's native rate -- verified 48kHz on this hardware
+# (benchmarks/aec_spike/mic_tap_aggregate.py's TARGET_SAMPLE_RATE). The
+# MicTapHandle itself doesn't carry the configured rate, so this mirrors
+# that spike constant.
+AGGREGATE_SAMPLE_RATE = 48000
+
+# WebRTC APM's native band -- also scarecrow's own STT rate (Config.SAMPLE_RATE
+# default). Matches benchmarks/aec_spike/aec3_ceiling.py's APM_SAMPLE_RATE.
+APM_SAMPLE_RATE = 16000
+FRAME_MS = 10.0
+FRAME_SAMPLES = int(APM_SAMPLE_RATE * FRAME_MS / 1000)  # 160
+
+# Liveness watchdog: no audio callback within this many seconds -> not alive.
+# Mirrors AudioRecorder.seconds_since_last_callback's staleness notion; a
+# fixed threshold (rather than a cfg field) per the integration contract
+# ("a simple >2s staleness -> not alive is fine").
+STALENESS_THRESHOLD_SECONDS = 2.0
+
+# Bounded so a stalled processing thread can't grow the callback-side queue
+# without limit -- the audio callback drops frames rather than blocking
+# (matches AudioRecorder's bounded write queue + put_nowait/suppress pattern).
+_QUEUE_MAXSIZE = 200
+
+
+class _StreamResampler:
+    """Continuous linear resampler across arbitrary block boundaries.
+
+    ``benchmarks/aec_spike``'s own ``_resample_linear`` treats each call as
+    an independent ``[0, duration)`` timeline — correct for the spike's
+    offline whole-file resamples, but applying it independently per
+    callback-block here would reintroduce a phase discontinuity at every
+    block boundary. This keeps one carry sample from the tail of the
+    previous block plus a running absolute-sample counter so consecutive
+    ``push()`` calls produce the same output a single linear resample of the
+    whole concatenated stream would.
+    """
+
+    def __init__(self, src_sr: int, dst_sr: int) -> None:
+        self._ratio = src_sr / dst_sr
+        self._carry_sample: float | None = None  # last raw sample of prior block
+        self._total_in = 0  # absolute count of samples fed so far (excl. carry)
+        self._next_out_idx = 0  # next dst-rate sample index to emit
+
+    def push(self, block: np.ndarray) -> np.ndarray:
+        """Feed one new block of src-rate float32 samples; return dst-rate audio."""
+        if len(block) == 0:
+            return np.zeros(0, dtype=np.float32)
+
+        block64 = block.astype(np.float64)
+        if self._carry_sample is None:
+            xp = np.arange(
+                self._total_in, self._total_in + len(block), dtype=np.float64
+            )
+            fp = block64
+        else:
+            xp = np.arange(
+                self._total_in - 1, self._total_in + len(block), dtype=np.float64
+            )
+            fp = np.concatenate(([self._carry_sample], block64))
+
+        last_abs = self._total_in + len(block) - 1
+        max_out_idx = int(last_abs / self._ratio)
+        if max_out_idx >= self._next_out_idx:
+            out_idx = np.arange(self._next_out_idx, max_out_idx + 1)
+            out = np.interp(out_idx * self._ratio, xp, fp).astype(np.float32)
+            self._next_out_idx = max_out_idx + 1
+        else:
+            out = np.zeros(0, dtype=np.float32)
+
+        self._carry_sample = float(block[-1])
+        self._total_in += len(block)
+        return out
+
+
+class EchoCancelledCapture:
+    """Mic+tap aggregate capture with continuous AEC3 cleaning (Stage C).
+
+    Duck-typed to the ``mic`` slot ``BatchCoordinator`` uses — see module
+    docstring. Not a drop-in for the raw archive/meter path: this writes no
+    file and exposes no ``peak_level`` (``AudioRecorder`` keeps those, WR-1).
+    """
+
+    def __init__(
+        self,
+        *,
+        mic_uid: str = "BuiltInMicrophoneDevice",
+        cfg: Config | None = None,
+    ) -> None:
+        self._mic_uid = mic_uid
+        self._cfg = cfg or config.config
+
+        # Cleaned-mic VAD buffer -- float32 @ APM_SAMPLE_RATE in, resampled
+        # to the STT rate on drain (PM-5's shared finalize_audio, via
+        # ChunkBuffer). Constructed unconditionally so drains are always
+        # safe (empty-buffer None) even if start() never succeeds (INV-4).
+        self._buffer = ChunkBuffer(
+            APM_SAMPLE_RATE, self._cfg.SAMPLE_RATE, input_format="float32"
+        )
+
+        self._handle: MicTapHandle | None = None
+        self._stream: sd.InputStream | None = None
+        self._apm = None  # rtc.AudioProcessingModule, set on successful start()
+        self._rtc = None  # the livekit.rtc module, bound lazily in start()
+
+        self._queue: queue.Queue[tuple[np.ndarray, np.ndarray] | None] | None = None
+        self._processing_thread: threading.Thread | None = None
+
+        self._near_resampler = _StreamResampler(AGGREGATE_SAMPLE_RATE, APM_SAMPLE_RATE)
+        self._far_resampler = _StreamResampler(AGGREGATE_SAMPLE_RATE, APM_SAMPLE_RATE)
+        self._near_carry = np.zeros(0, dtype=np.float32)
+        self._far_carry = np.zeros(0, dtype=np.float32)
+
+        self._mic_channels = 0
+        self._lock = threading.Lock()
+        self._paused = False
+        self._last_callback_time = 0.0
+        self._atexit_registered = False
+
+    # -- lifecycle --------------------------------------------------------
+
+    def start(self) -> None:
+        """Build the aggregate + APM and open the capture stream.
+
+        INV-4: never raises. Any failure (missing ``livekit``, aggregate
+        construction failure, stream-open failure) leaves this capture dead
+        (``is_alive`` False, drains return ``None``) so callers fall back to
+        the raw mic recorder for this session.
+        """
+        if self._stream is not None:
+            return  # already started (idempotent, mirrors AudioRecorder.start())
+
+        try:
+            from livekit import rtc
+        except ImportError:
+            log.warning(
+                "livekit not installed — signal-level AEC unavailable, "
+                "falling back to raw mic capture (INV-4)"
+            )
+            return
+        self._rtc = rtc
+
+        handle = create_mic_tap_aggregate(self._mic_uid)
+        if handle is None:
+            log.warning(
+                "mic+tap aggregate unavailable — signal-level AEC disabled "
+                "for this session, falling back to raw mic capture (INV-4)"
+            )
+            return
+
+        import sounddevice as sd
+
+        stream = None
+        try:
+            self._apm = rtc.AudioProcessingModule(echo_cancellation=True)
+            self._queue = queue.Queue(maxsize=_QUEUE_MAXSIZE)
+            self._processing_thread = threading.Thread(
+                target=self._processing_loop, name="aec-processing", daemon=True
+            )
+            self._processing_thread.start()
+
+            self._mic_channels = handle.mic_channels
+            stream = sd.InputStream(
+                device=handle.device_index,
+                samplerate=AGGREGATE_SAMPLE_RATE,
+                channels=handle.mic_channels + handle.tap_channels,
+                dtype="float32",
+                callback=self._callback,
+            )
+            stream.start()
+        except Exception:
+            log.exception(
+                "Failed to start EchoCancelledCapture — falling back to raw "
+                "mic capture (INV-4)"
+            )
+            if stream is not None:
+                with contextlib.suppress(Exception):
+                    stream.stop()
+                    stream.close()
+            self._stop_processing_thread()
+            self._apm = None
+            with contextlib.suppress(Exception):
+                destroy_mic_tap_aggregate(handle)
+            return
+
+        self._handle = handle
+        self._stream = stream
+
+        if not self._atexit_registered:
+            atexit.register(self._atexit_cleanup)
+            self._atexit_registered = True
+
+    def stop(self) -> None:
+        """Tear down the stream, processing thread, and aggregate.
+
+        Safe to call even if ``start()`` never succeeded (INV-4 dead state).
+        """
+        if self._stream is not None:
+            with contextlib.suppress(Exception):
+                self._stream.stop()
+                self._stream.close()
+            self._stream = None
+
+        self._stop_processing_thread()
+
+        if self._handle is not None:
+            with contextlib.suppress(Exception):
+                destroy_mic_tap_aggregate(self._handle)
+            self._handle = None
+
+        self._apm = None
+        self._near_carry = np.zeros(0, dtype=np.float32)
+        self._far_carry = np.zeros(0, dtype=np.float32)
+
+    def _stop_processing_thread(self) -> None:
+        if self._queue is not None:
+            with contextlib.suppress(Exception):
+                self._queue.put_nowait(None)
+        if self._processing_thread is not None:
+            self._processing_thread.join(timeout=2.0)
+            self._processing_thread = None
+        self._queue = None
+
+    def _atexit_cleanup(self) -> None:
+        """Safety net: tear down on process exit (mirrors audio_tap.py's)."""
+        with contextlib.suppress(Exception):
+            self.stop()
+
+    def pause(self) -> None:
+        """Halt buffer accumulation; keep the aggregate/stream alive (PM-6).
+
+        Cheap resume — no device churn, unlike a stop()/start() cycle.
+        """
+        with self._lock:
+            self._paused = True
+
+    def resume(self) -> None:
+        with self._lock:
+            self._paused = False
+
+    # -- capture path ------------------------------------------------------
+
+    def _callback(self, indata: np.ndarray, _frames: int, _time, status) -> None:
+        """PortAudio callback — must stay fast, no DSP here."""
+        try:
+            self._callback_inner(indata, status)
+        except Exception:
+            log.exception("Unexpected error in AEC audio callback")
+
+    def _callback_inner(self, indata: np.ndarray, status) -> None:
+        self._last_callback_time = time.monotonic()
+        if status:
+            log.warning("AEC aggregate stream status: %s", status)
+
+        with self._lock:
+            paused = self._paused
+        if paused:
+            return
+
+        mic_channels = self._mic_channels
+        mic_block = np.ascontiguousarray(
+            indata[:, :mic_channels].mean(axis=1), dtype=np.float32
+        )
+        far_block = np.ascontiguousarray(
+            indata[:, mic_channels:].mean(axis=1), dtype=np.float32
+        )
+        if self._queue is not None:
+            with contextlib.suppress(queue.Full):
+                self._queue.put_nowait((mic_block, far_block))
+
+    def _processing_loop(self) -> None:
+        q = self._queue
+        if q is None:
+            return
+        while True:
+            item = q.get()
+            try:
+                if item is None:
+                    break
+                self._process_pair(*item)
+            except Exception:
+                log.exception("AEC processing loop error")
+            finally:
+                q.task_done()
+
+    def _process_pair(self, mic_block: np.ndarray, far_block: np.ndarray) -> None:
+        near_16k = self._near_resampler.push(mic_block)
+        far_16k = self._far_resampler.push(far_block)
+        self._near_carry = np.concatenate([self._near_carry, near_16k])
+        self._far_carry = np.concatenate([self._far_carry, far_16k])
+
+        n_frames = min(len(self._near_carry), len(self._far_carry)) // FRAME_SAMPLES
+        for i in range(n_frames):
+            s = i * FRAME_SAMPLES
+            e = s + FRAME_SAMPLES
+            near_chunk = self._near_carry[s:e]
+            far_chunk = self._far_carry[s:e]
+            # 10ms guard: a non-exact-FRAME_SAMPLES AudioFrame is a Rust
+            # SIGABRT (aec3_ceiling.py's module docstring), not a catchable
+            # exception -- the slicing above guarantees exact-length frames,
+            # this is defense-in-depth against a future refactor breaking that.
+            if len(near_chunk) != FRAME_SAMPLES or len(far_chunk) != FRAME_SAMPLES:
+                raise RuntimeError(
+                    f"AEC frame guard violated: near={len(near_chunk)} "
+                    f"far={len(far_chunk)}, expected {FRAME_SAMPLES} samples "
+                    "each -- refusing to risk an APM SIGABRT"
+                )
+            self._process_frame(near_chunk, far_chunk)
+
+        used = n_frames * FRAME_SAMPLES
+        self._near_carry = self._near_carry[used:]
+        self._far_carry = self._far_carry[used:]
+
+    def _process_frame(self, near_f32: np.ndarray, far_f32: np.ndarray) -> None:
+        near_i16 = np.clip(near_f32 * 32767.0, -32768, 32767).astype(np.int16)
+        far_i16 = np.clip(far_f32 * 32767.0, -32768, 32767).astype(np.int16)
+
+        far_frame = self._rtc.AudioFrame(
+            far_i16.tobytes(), APM_SAMPLE_RATE, 1, FRAME_SAMPLES
+        )
+        near_frame = self._rtc.AudioFrame(
+            near_i16.tobytes(), APM_SAMPLE_RATE, 1, FRAME_SAMPLES
+        )
+        # far (reverse/reference stream) BEFORE near -- proven order in
+        # benchmarks/aec_spike/aec3_ceiling.py's _run_apm.
+        self._apm.process_reverse_stream(far_frame)
+        self._apm.process_stream(near_frame)
+
+        cleaned_i16 = np.frombuffer(near_frame.data, dtype=np.int16)
+        cleaned_f32 = cleaned_i16.astype(np.float32) / 32768.0
+
+        # RMS from the pre-gain cleaned signal, mirroring AudioRecorder's
+        # pre-gain RMS convention (recorder.py's _callback_inner).
+        rms = float(np.sqrt(np.mean(cleaned_f32.astype(np.float64) ** 2)))
+
+        # cfg.MIC_GAIN applied exactly as the recorder applies it (PM-8),
+        # adapted to this path's float32 domain (recorder gains in int16).
+        gain = self._cfg.MIC_GAIN
+        if gain != 1.0:
+            gained = np.clip(cleaned_f32 * gain, -1.0, 1.0).astype(np.float32)
+        else:
+            gained = cleaned_f32
+
+        self._buffer.append(gained, rms)
+
+    # -- duck-typed mic-slot surface ---------------------------------------
+
+    def drain_buffer(self) -> np.ndarray | None:
+        """Return accumulated cleaned-mic audio since the last drain.
+
+        Float32 normalized to [-1, 1] at ``cfg.SAMPLE_RATE`` — same contract
+        as ``AudioRecorder.drain_buffer``. ``None`` when empty, including
+        the INV-4 dead-capture case (nothing was ever buffered).
+        """
+        return self._buffer.drain_buffer()
+
+    def drain_to_silence(
+        self,
+        silence_threshold: float | None = None,
+        min_silence_ms: int | None = None,
+        max_buffer_seconds: float | None = None,
+    ) -> tuple[np.ndarray, list[float]] | None:
+        """Drain audio up to the most recent silence boundary.
+
+        Same contract as ``AudioRecorder.drain_to_silence`` (defaults come
+        from this capture's ``Config``); the scan itself is delegated to the
+        shared ``ChunkBuffer`` (Stage C extraction).
+        """
+        if silence_threshold is None:
+            silence_threshold = self._cfg.VAD_SILENCE_THRESHOLD
+        if min_silence_ms is None:
+            min_silence_ms = self._cfg.VAD_MIN_SILENCE_MS
+        if max_buffer_seconds is None:
+            max_buffer_seconds = self._cfg.VAD_MAX_BUFFER_SECONDS
+
+        return self._buffer.drain_to_silence(
+            silence_threshold, min_silence_ms, max_buffer_seconds
+        )
+
+    @property
+    def buffer_seconds(self) -> float:
+        return self._buffer.buffer_seconds
+
+    @property
+    def seconds_since_last_callback(self) -> float:
+        """Seconds since the last audio callback. High = device/stream loss."""
+        if self._last_callback_time == 0.0:
+            return 0.0
+        return time.monotonic() - self._last_callback_time
+
+    @property
+    def is_alive(self) -> bool:
+        """Callback-fresh ∧ stream open ∧ APM healthy (aggregate + thread up)."""
+        if self._handle is None or self._stream is None:
+            return False
+        if self._processing_thread is None or not self._processing_thread.is_alive():
+            return False
+        return self.seconds_since_last_callback < STALENESS_THRESHOLD_SECONDS

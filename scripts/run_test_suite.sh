@@ -72,6 +72,8 @@ TEST_FILES=(
   tests/test_config.py
   tests/test_config_aec_flag.py
   tests/test_audio_util.py
+  tests/test_chunk_buffer.py
+  tests/test_aec_capture.py
   tests/test_two_column_view.py
   tests/test_app_two_column.py
   tests/test_tui_snapshots.py
