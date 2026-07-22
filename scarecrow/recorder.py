@@ -85,6 +85,7 @@ class AudioRecorder:
         self._cfg = _cfg
         # Heartbeat: track last callback time to detect device loss
         self._last_callback_time: float = 0.0
+        self._first_callback_received: bool = False
         # Device change detection. _opened_device_id is the device we actually
         # opened; _default_at_open is the *system default* observed at open
         # time. The watchdog compares the current default against the latter so
@@ -127,6 +128,7 @@ class AudioRecorder:
     def _callback_inner(self, indata, _frames, _time, status):
         """Inner body of PortAudio callback (separated for safety-net wrapping)."""
         self._last_callback_time = time.monotonic()
+        self._first_callback_received = True
         if status:
             status_str = str(status).lower()
             if "input overflow" in status_str:
@@ -458,6 +460,11 @@ class AudioRecorder:
         return time.monotonic() - self._last_callback_time
 
     @property
+    def has_received_callback(self) -> bool:
+        """True if at least one audio callback has been received since start."""
+        return self._first_callback_received
+
+    @property
     def default_device_changed(self) -> bool:
         """True only if we are following the default and it has shifted.
 
@@ -508,6 +515,7 @@ class AudioRecorder:
             self._device_id if self._device_id is not None else current_default
         )
         self._default_at_open = current_default
+        self._first_callback_received = False
         self._stream.start()
         self._last_callback_time = time.monotonic()
 
