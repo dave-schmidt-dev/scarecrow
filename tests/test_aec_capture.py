@@ -15,6 +15,8 @@ paths (missing livekit, aggregate construction failure).
 
 from __future__ import annotations
 
+import logging
+import math
 import sys
 import types
 from unittest.mock import MagicMock
@@ -22,7 +24,12 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
-from scarecrow.aec_capture import APM_SAMPLE_RATE, FRAME_SAMPLES, EchoCancelledCapture
+from scarecrow.aec_capture import (
+    _STAT_LOG_FRAMES,
+    APM_SAMPLE_RATE,
+    FRAME_SAMPLES,
+    EchoCancelledCapture,
+)
 from scarecrow.audio_tap import MicTapHandle
 from scarecrow.config import Config
 
@@ -398,6 +405,111 @@ def test_stream_start_failure_falls_back(aec_env) -> None:
     assert cap.is_alive is False
     assert cap.drain_buffer() is None
     assert aec_env["destroyed"] == [aec_env["handle"]]
+
+
+# ---------------------------------------------------------------------------
+# _log_aec_health — AEC health telemetry accumulator/cadence (regression)
+#
+# No aec_env fixture needed: _log_aec_health only touches self._stat_*
+# accumulators and the logger, so it's called directly on a plain (never
+# start()'d) instance -- same pattern as test_stop_without_start_is_safe.
+# ---------------------------------------------------------------------------
+
+
+def test_log_aec_health_logs_once_per_window_and_resets_accumulators(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Cadence + accumulator-reset regression guard for ``_log_aec_health``.
+
+    Three real negative controls, each an assertion pinned to a value that
+    only holds if the corresponding statement in ``_log_aec_health`` is
+    present:
+
+    1. 299 calls -> 0 log records, the 300th -> exactly 1. Would instead log
+       on every call (300 records, not 1) if the
+       ``if self._stat_frames < _STAT_LOG_FRAMES: return`` cadence guard
+       were removed.
+    2. 5 more calls right after that first log -> still exactly 1 record
+       total. Without the ``self._stat_frames = 0`` reset at the end of
+       ``_log_aec_health``, ``_stat_frames`` stays at >= 300 and the cadence
+       check re-fires on the very next call instead of waiting out a fresh
+       300-frame window -- this would show up as 2 records here already.
+    3. Finishing that second window with SILENCE (all-zero near/far arrays)
+       logs a far_rms/near_in_rms ~= 0.0 second record. Without resetting
+       ``_stat_far_sq``/``_stat_near_in_sq``/``_stat_near_out_sq`` to 0.0,
+       window 1's loud energy (far_rms ~= 1.0) would still dominate the
+       running average (n=300 window-2 frames still summed against the
+       leftover window-1 totals), so far_rms would come out ~= 1.0, not ~= 0.
+    """
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
+
+    loud = np.full(FRAME_SAMPLES, 1.0, dtype=np.float32)
+    silent = np.zeros(FRAME_SAMPLES, dtype=np.float32)
+
+    with caplog.at_level(logging.INFO, logger="scarecrow.aec_capture"):
+        for _ in range(_STAT_LOG_FRAMES - 1):
+            cap._log_aec_health(loud, loud, 1.0)
+        assert len(caplog.records) == 0, "logged before the cadence threshold"
+
+        cap._log_aec_health(loud, loud, 1.0)
+        assert len(caplog.records) == 1
+        far_rms_1 = caplog.records[0].args[0]
+        assert far_rms_1 == pytest.approx(1.0, abs=1e-6)
+
+        # A few calls into the new window -- must NOT re-fire immediately.
+        for _ in range(5):
+            cap._log_aec_health(silent, silent, 0.0)
+        assert len(caplog.records) == 1, (
+            "_stat_frames was not reset after logging -- cadence guard "
+            "refired on the very next call"
+        )
+
+        for _ in range(_STAT_LOG_FRAMES - 5):
+            cap._log_aec_health(silent, silent, 0.0)
+        assert len(caplog.records) == 2
+
+        far_rms_2, near_in_rms_2, _near_out_rms_2, _cancel_ratio_2 = caplog.records[
+            1
+        ].args
+        assert far_rms_2 == pytest.approx(0.0, abs=1e-6), (
+            "sum accumulators were not reset -- window 1's loud energy "
+            "leaked into window 2's average"
+        )
+        assert near_in_rms_2 == pytest.approx(0.0, abs=1e-6)
+
+
+def test_log_aec_health_fresh_zero_state_logs_without_crashing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A fresh capture's first window is plausibly all-silence (no far
+    reference yet, no near speech) -- must not crash and must log a finite
+    (non-NaN/inf) cancel_ratio.
+
+    Real negative control: without the ``+ 1e-9`` epsilon in
+    ``near_out_rms_avg / (near_in_rms + 1e-9)``, an all-silent window makes
+    ``near_in_rms == 0.0``, so that division is a literal ``0.0 / 0.0`` --
+    Python raises ``ZeroDivisionError`` for float division by zero (not
+    NaN). ``_process_frame`` calls ``_log_aec_health`` after computing
+    ``rms`` but BEFORE ``self._buffer.append(...)``, so that exception would
+    drop the whole 10ms frame's cleaned audio every time a silent window
+    completes -- caught by ``_processing_loop``'s blanket except (so it
+    doesn't kill the processing thread), but silently dropping audio is
+    exactly the kind of gap this fix's telemetry exists to diagnose.
+    """
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
+    silent = np.zeros(FRAME_SAMPLES, dtype=np.float32)
+
+    with caplog.at_level(logging.INFO, logger="scarecrow.aec_capture"):
+        for _ in range(_STAT_LOG_FRAMES):
+            cap._log_aec_health(silent, silent, 0.0)  # must not raise
+
+    assert len(caplog.records) == 1
+    far_rms, near_in_rms, near_out_rms, cancel_ratio = caplog.records[0].args
+    assert far_rms == pytest.approx(0.0, abs=1e-9)
+    assert near_in_rms == pytest.approx(0.0, abs=1e-9)
+    assert near_out_rms == pytest.approx(0.0, abs=1e-9)
+    assert math.isfinite(cancel_ratio)
+    assert cancel_ratio == pytest.approx(0.0, abs=1e-6)
 
 
 # ---------------------------------------------------------------------------

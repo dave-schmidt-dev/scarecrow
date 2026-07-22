@@ -71,6 +71,13 @@ STALENESS_THRESHOLD_SECONDS = 2.0
 # (matches AudioRecorder's bounded write queue + put_nowait/suppress pattern).
 _QUEUE_MAXSIZE = 200
 
+# AEC health telemetry cadence: log the far-end level + cancellation ratio
+# once per this many 10ms frames (300 -> ~3s). Diagnostic-only (INFO, so a
+# --debug run captures it); lets a future session's H1 (dead capture) vs H2
+# (alive but ineffective far-end reference) be told apart from the log without
+# another live-hardware retest. Never affects the audio path.
+_STAT_LOG_FRAMES = 300
+
 
 class _StreamResampler:
     """Continuous linear resampler across arbitrary block boundaries.
@@ -165,6 +172,13 @@ class EchoCancelledCapture:
         self._paused = False
         self._last_callback_time = 0.0
         self._atexit_registered = False
+
+        # AEC health telemetry accumulators (sum of per-frame mean-squares over
+        # the current window) — see _STAT_LOG_FRAMES / _log_aec_health.
+        self._stat_frames = 0
+        self._stat_far_sq = 0.0
+        self._stat_near_in_sq = 0.0
+        self._stat_near_out_sq = 0.0
 
     # -- lifecycle --------------------------------------------------------
 
@@ -382,6 +396,8 @@ class EchoCancelledCapture:
         # pre-gain RMS convention (recorder.py's _callback_inner).
         rms = float(np.sqrt(np.mean(cleaned_f32.astype(np.float64) ** 2)))
 
+        self._log_aec_health(near_f32, far_f32, rms)
+
         # cfg.MIC_GAIN applied exactly as the recorder applies it (PM-8),
         # adapted to this path's float32 domain (recorder gains in int16).
         gain = self._cfg.MIC_GAIN
@@ -391,6 +407,49 @@ class EchoCancelledCapture:
             gained = cleaned_f32
 
         self._buffer.append(gained, rms)
+
+    def _log_aec_health(
+        self, near_f32: np.ndarray, far_f32: np.ndarray, near_out_rms: float
+    ) -> None:
+        """Rate-limited AEC health telemetry (H1/H2 discrimination, INFO).
+
+        Accumulates per-frame mean-squares and logs, once per
+        ``_STAT_LOG_FRAMES`` frames, the far-end reference level and the
+        cancellation ratio (near-out RMS / near-in RMS). Interpreting a future
+        session's log:
+
+        * far_rms ~ 0 while bleed is transcribed -> silent/misaligned far-end
+          reference (H2 — the AEC has nothing to cancel against);
+        * cancel_ratio ~ 1.0 while far_rms is clearly non-zero -> AEC3 alive
+          but not attenuating the echo (H2);
+        * a low cancel_ratio -> AEC is doing its job (so a bleed that session
+          is the routing/lifecycle gap, H1, not the far-end path).
+
+        Additive only: never mutates the audio path or capture state.
+        """
+        self._stat_far_sq += float(np.mean(far_f32.astype(np.float64) ** 2))
+        self._stat_near_in_sq += float(np.mean(near_f32.astype(np.float64) ** 2))
+        self._stat_near_out_sq += near_out_rms * near_out_rms
+        self._stat_frames += 1
+        if self._stat_frames < _STAT_LOG_FRAMES:
+            return
+
+        n = self._stat_frames
+        far_rms = (self._stat_far_sq / n) ** 0.5
+        near_in_rms = (self._stat_near_in_sq / n) ** 0.5
+        near_out_rms_avg = (self._stat_near_out_sq / n) ** 0.5
+        log.info(
+            "AEC health: far_rms=%.4f near_in_rms=%.4f near_out_rms=%.4f "
+            "cancel_ratio=%.3f (low=cancelling; ~1.0 with far_rms>0=not cancelling)",
+            far_rms,
+            near_in_rms,
+            near_out_rms_avg,
+            near_out_rms_avg / (near_in_rms + 1e-9),
+        )
+        self._stat_frames = 0
+        self._stat_far_sq = 0.0
+        self._stat_near_in_sq = 0.0
+        self._stat_near_out_sq = 0.0
 
     # -- duck-typed mic-slot surface ---------------------------------------
 

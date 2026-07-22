@@ -439,6 +439,16 @@ class ScarecrowApp(App[None]):
         # the raw recorder (INV-4). Constructed in _start_recording.
         self._aec_capture: EchoCancelledCapture | None = None
         self._aec_enabled: bool = self._cfg.AEC_ENABLED
+        # Backoff timestamp for the AEC dead-capture recovery rebuild
+        # (_recover_aec_if_dead). A persistently-unrecoverable aggregate must
+        # not churn a fresh CoreAudio aggregate build every tick.
+        self._last_aec_rebuild_time: float = 0.0
+        # Warn-once latch (mirrors _mic_recorder_missing): a persistently-dead
+        # aggregate retries every backoff window, but the user-visible warning
+        # and session-JSONL event must fire once per failure episode, not once
+        # per retry — otherwise a genuinely broken device spams both for the
+        # rest of the session.
+        self._aec_recovery_failing: bool = False
         self._sys_audio_enabled = sys_audio
         self._sys_capture: SystemAudioCapture | None = None
         self._transcriber: Transcriber | None = transcriber
@@ -679,6 +689,7 @@ class ScarecrowApp(App[None]):
             self._elapsed = int(time.monotonic() - self._recording_start_time)
         self._check_recorder_warnings()
         self._check_device_loss()
+        self._recover_aec_if_dead()
         if self.state is AppState.RECORDING:
             self._check_segment_boundary()
         self._sync_info_bar()
@@ -1007,6 +1018,104 @@ class ScarecrowApp(App[None]):
         except Exception as exc:
             log.exception("Failed to restart audio stream")
             self._set_status(f"Mic reconnect failed: {exc}", error=True)
+
+    def _recover_aec_if_dead(self) -> None:
+        """Rebuild the cleaned-mic capture when it has gone dead mid-session.
+
+        The missing recovery path behind the observed mic-bleed regression:
+        ``_stt_mic_source`` silently falls back to the raw (uncancelled)
+        recorder whenever ``aec.is_alive`` is False, and the ONLY paths that
+        rebuild the AEC capture (``_switch_input_device``,
+        ``_sync_audio_devices_if_stale``) require an explicit device switch or a
+        CoreAudio device-COUNT change. A plain callback-staleness stall (e.g. a
+        cold-start mic warm-up — the same event that restarts the raw recorder
+        in ``_check_device_loss``) leaves the AEC aggregate dead with the device
+        count UNCHANGED, so nothing rebuilds it and STT bleeds through the raw
+        mic until an unrelated topology change happens.
+
+        This detects a dead capture each tick and rebuilds it off-loop
+        (``_build_fresh_aec`` opens a fresh CoreAudio aggregate — must run off
+        the event loop, INV-3), mirroring the device-refresh rebuild. A rebuild
+        is a NEW instance (never stop()->start()) so the resampler carry and
+        AEC3 adaptive-filter state don't survive stale (CV-1). ``_rotation_pending``
+        serialises it against every other teardown; a time-based backoff stops a
+        persistently-unrecoverable aggregate from churning every tick. The
+        user-visible warning is latched (``_aec_recovery_failing``) so a
+        persistent failure doesn't repeat it every backoff window.
+        """
+        if not self._aec_enabled or self._mic_muted:
+            return
+        if self.state is not AppState.RECORDING or self._rotation_pending:
+            return
+        aec = self._aec_capture
+        # A live capture needs nothing. A dead one (is_alive False) OR a None
+        # left by a failed prior rebuild (_err) is recoverable — both rebuild.
+        # None only reaches here post-_err: _start_recording always assigns a
+        # (possibly dead) instance, the rebuild windows hold _rotation_pending,
+        # and shutdown pauses this timer before clearing _aec_capture. The
+        # backoff below bounds retries so a persistent failure can't churn.
+        if aec is not None and aec.is_alive:
+            # Reset here, not in _done: a rebuilt capture can construct
+            # without raising yet still go dead again shortly after (a
+            # genuine hardware wedge) — only an actual tick observing real
+            # liveness counts as "the episode ended" for the warn-once latch.
+            self._aec_recovery_failing = False
+            return
+        now = time.monotonic()
+        if now - self._last_aec_rebuild_time < self._DEVICE_LOSS_THRESHOLD:
+            return
+        self._last_aec_rebuild_time = now
+
+        # INV-6: the raw-mic fallback was silent (no poll-time warning); surface
+        # the drop so a dead AEC can't hide as clean-sounding transcription.
+        # Warn-once: only the first retry of a failure episode writes the
+        # overlay/session-JSONL warning; a persistently-dead aggregate would
+        # otherwise repeat both every backoff window for the rest of the
+        # session. Later retries still show up in debug.log at DEBUG.
+        if not self._aec_recovery_failing:
+            self._aec_recovery_failing = True
+            log.warning(
+                "Signal-level AEC went dead mid-session — STT was falling back to "
+                "the raw (uncancelled) mic; rebuilding cleaned-mic capture"
+            )
+            self._warn_transcript("Echo cancellation dropped — rebuilding cleaned mic")
+        else:
+            log.debug("AEC recovery retry (still dead since last episode start)")
+
+        old_aec = self._aec_capture
+        aec_enabled = self._aec_enabled
+        mic_muted = self._mic_muted
+        cfg = self._cfg
+        # Fall back to raw for the rebuild window (rotation_pending also blocks
+        # drains); the worker owns old_aec teardown.
+        self._rotation_pending = True
+        self._aec_capture = None
+
+        def _blocking():
+            # Worker thread — blocking only (aggregate teardown/create + stream
+            # open). Mirrors _sync_audio_devices_if_stale's AEC rebuild.
+            return self._build_fresh_aec(old_aec, aec_enabled, cfg, mic_muted)
+
+        def _done(fresh_aec) -> None:
+            self._aec_capture = fresh_aec
+            # _aec_recovery_failing is NOT reset here — construction can
+            # succeed without raising yet the fresh capture still be a dead
+            # end (bad device). The latch only clears once a later tick
+            # observes real liveness (see the is_alive early-return above).
+            self._rotation_pending = False
+
+        def _err(exc) -> None:
+            log.exception("AEC recovery rebuild failed", exc_info=exc)
+            # Stay on the raw recorder; a later tick retries (after backoff).
+            # Leave _aec_recovery_failing True — this retry attempt itself
+            # failed, so the episode is still ongoing; don't re-warn on the
+            # next one.
+            self._aec_capture = None
+            self._rotation_pending = False
+
+        self._run_teardown_off_loop(
+            _blocking, _done, on_error=_err, label="aec_recovery"
+        )
 
     def _handle_flush(self) -> None:
         """Force-flush the audio buffer immediately."""
