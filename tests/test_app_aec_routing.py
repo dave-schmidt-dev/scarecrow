@@ -18,6 +18,7 @@ for the rest of the suite; these tests override it per-test as noted above.)
 
 from __future__ import annotations
 
+import time
 import types
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -26,16 +27,25 @@ from scarecrow.app import AppState, ScarecrowApp
 from tests.helpers import _app, _mock_recorder, _mock_sys_capture
 
 
-def _mock_aec(*, is_alive: bool = True) -> MagicMock:
-    """Return a MagicMock standing in for EchoCancelledCapture's mic-slot surface."""
+def _mock_aec(
+    *, is_alive: bool = True, has_received_callback: bool = True
+) -> MagicMock:
+    """Return a MagicMock standing in for EchoCancelledCapture's mic-slot surface.
+
+    ``has_received_callback`` defaults True — the common case tests want is
+    "genuinely dead", not "still in its cold-start warm-up window"; tests for
+    the masked-liveness grace path override it explicitly.
+    """
     mock = MagicMock()
     mock.is_alive = is_alive
+    mock.has_received_callback = has_received_callback
     mock.buffer_seconds = 0.0
     mock.drain_buffer.return_value = None
     mock.drain_to_silence.return_value = None
     mock.pause.return_value = None
     mock.resume.return_value = None
     mock.stop.return_value = None
+    mock.restart_stream.return_value = None
     return mock
 
 
@@ -627,3 +637,627 @@ async def test_finalize_rotation_leaves_aec_singleton_untouched(
         # Confirms the rotation itself actually completed (not a no-op that
         # would trivially leave _aec_capture alone too).
         assert app._audio_recorder is rotated_recorder
+
+
+# ---------------------------------------------------------------------------
+# _recover_aec_if_dead — two-tier mid-session AEC recovery (regression)
+#
+# Root-cause regression for the 2026-07-22 mic-bleed session: a dead AEC
+# capture (aggregate stream stalled by a cold-start mic warm-up, device COUNT
+# unchanged) had no recovery path — _switch_input_device and
+# _sync_audio_devices_if_stale only rebuild AEC on a device switch / count
+# change. The FIRST fix (8ea48bd, reverted c1b65b3) closed that gap but always
+# did a full CoreAudio aggregate rebuild, which churns the SAME physical mic
+# sub-device the raw AudioRecorder has open on its own stream — confirmed by
+# owner hardware re-test to disrupt it, tripping _check_device_loss's own
+# restart_stream() ~3s later, which re-killed the freshly-rebuilt AEC capture:
+# a self-sustaining feedback loop (continuous warning storm, near-total
+# transcription outage).
+#
+# This suite drives the two-tier replacement: tier 1
+# (EchoCancelledCapture.restart_stream(), in-place, never touches the shared
+# aggregate) is tried first; tier 2 (the original full _build_fresh_aec
+# rebuild) is reached only when tier 1 isn't possible or itself fails, and is
+# additionally deferred while the raw recorder's own stream also looks
+# unsettled — the critical negative control below (
+# test_recover_aec_if_dead_tier2_deferred_when_raw_recorder_unsettled) proves
+# the exact mechanism that caused the reverted regression can no longer fire.
+# ---------------------------------------------------------------------------
+
+
+def _prime_dead_aec_app(
+    app: ScarecrowApp, *, has_received_callback: bool = True
+) -> MagicMock:
+    """Put ``app`` in the dead-AEC state _recover_aec_if_dead must recover.
+
+    Returns the dead capture so tests can assert what happens to it.
+    """
+    app._audio_recorder = _mock_recorder()
+    dead_aec = _mock_aec(is_alive=False, has_received_callback=has_received_callback)
+    app._aec_capture = dead_aec
+    app._aec_enabled = True
+    app._mic_muted = False
+    app._rotation_pending = False
+    app._last_aec_recovery_time = 0.0
+    app._last_aec_full_rebuild_time = 0.0
+    app._aec_started_at = 0.0
+    app.state = AppState.RECORDING
+    return dead_aec
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+async def test_recover_aec_if_dead_tier1_restarts_in_place_not_full_rebuild(
+    mock_aec_cls,
+) -> None:
+    """Primary path: a dead capture recovers via the lightweight tier-1
+    restart_stream(), NOT a full aggregate rebuild.
+
+    Without the fix, the dead capture persists forever (no recovery path) —
+    ``_stt_mic_source`` stays on the raw recorder for the whole session (the
+    observed bleed). With the OLD (reverted) fix, this would instead go
+    straight to a full rebuild (EchoCancelledCapture constructed fresh) even
+    though the existing aggregate was still perfectly good to restart against
+    — exactly the unnecessary churn that caused the regression.
+    """
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        dead_aec = _prime_dead_aec_app(app)
+        _install_sync_teardown(app)
+
+        app._recover_aec_if_dead()
+
+        dead_aec.restart_stream.assert_called_once()
+        mock_aec_cls.assert_not_called()
+        dead_aec.stop.assert_not_called()
+        assert app._aec_capture is dead_aec  # same object — not replaced
+        assert app._rotation_pending is False  # tier 1 never touches it
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+async def test_recover_aec_if_dead_noop_when_alive_and_warmed_up(mock_aec_cls) -> None:
+    """A healthy, warmed-up AEC capture is never touched."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        _prime_dead_aec_app(app)
+        live_aec = _mock_aec(is_alive=True, has_received_callback=True)
+        app._aec_capture = live_aec
+        _install_sync_teardown(app)
+
+        app._recover_aec_if_dead()
+
+        live_aec.restart_stream.assert_not_called()
+        live_aec.stop.assert_not_called()
+        mock_aec_cls.assert_not_called()
+        assert app._aec_capture is live_aec
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+async def test_recover_aec_if_dead_noop_when_muted(mock_aec_cls) -> None:
+    """Muted mic: the AEC stream is intentionally paused — do not recover."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        dead_aec = _prime_dead_aec_app(app)
+        app._mic_muted = True
+        _install_sync_teardown(app)
+
+        app._recover_aec_if_dead()
+
+        dead_aec.restart_stream.assert_not_called()
+        mock_aec_cls.assert_not_called()
+        assert app._aec_capture is dead_aec
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+async def test_recover_aec_if_dead_noop_when_rotation_pending(mock_aec_cls) -> None:
+    """A teardown/rebuild already owns the recorders — must not race it."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        dead_aec = _prime_dead_aec_app(app)
+        app._rotation_pending = True
+        _install_sync_teardown(app)
+
+        app._recover_aec_if_dead()
+
+        dead_aec.restart_stream.assert_not_called()
+        mock_aec_cls.assert_not_called()
+        assert app._aec_capture is dead_aec
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+async def test_recover_aec_if_dead_noop_when_disabled(mock_aec_cls) -> None:
+    """AEC feature off: never touch or construct AEC."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        dead_aec = _prime_dead_aec_app(app)
+        app._aec_enabled = False
+        _install_sync_teardown(app)
+
+        app._recover_aec_if_dead()
+
+        dead_aec.restart_stream.assert_not_called()
+        mock_aec_cls.assert_not_called()
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+async def test_recover_aec_if_dead_backoff_blocks_immediate_second_attempt(
+    mock_aec_cls,
+) -> None:
+    """Backoff: a persistently-dead capture must not retry every tick."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        dead_aec = _prime_dead_aec_app(app)
+        _install_sync_teardown(app)
+
+        app._recover_aec_if_dead()
+        assert dead_aec.restart_stream.call_count == 1
+
+        # Still dead immediately after (a genuine wedge). The next tick is
+        # inside the backoff window -- no second attempt is dispatched.
+        app._recover_aec_if_dead()
+
+        assert dead_aec.restart_stream.call_count == 1
+        mock_aec_cls.assert_not_called()
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+async def test_recover_aec_if_dead_falls_back_to_tier2_when_tier1_raises(
+    mock_aec_cls,
+) -> None:
+    """When restart_stream() itself raises (the aggregate is truly gone, not
+    just stalled), tier 2's full off-loop rebuild takes over."""
+    fresh_aec = _mock_aec(is_alive=True)
+    mock_aec_cls.return_value = fresh_aec
+
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        dead_aec = _prime_dead_aec_app(app)
+        dead_aec.restart_stream.side_effect = RuntimeError("no aggregate")
+        _install_sync_teardown(app)
+
+        app._recover_aec_if_dead()
+
+        dead_aec.restart_stream.assert_called_once()
+        mock_aec_cls.assert_called_once()
+        assert app._aec_capture is fresh_aec
+        assert app._rotation_pending is False
+        assert app._stt_mic_source() is fresh_aec
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+async def test_recover_aec_if_dead_tier2_used_when_aec_is_none(mock_aec_cls) -> None:
+    """A prior failed rebuild left no capture at all (aec is None) — tier 1
+    has nothing to restart against, so tier 2 rebuilds fresh directly."""
+    fresh_aec = _mock_aec(is_alive=True)
+    mock_aec_cls.return_value = fresh_aec
+
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        _prime_dead_aec_app(app)
+        app._aec_capture = None
+        _install_sync_teardown(app)
+
+        app._recover_aec_if_dead()
+
+        mock_aec_cls.assert_called_once()
+        assert app._aec_capture is fresh_aec
+        assert app._stt_mic_source() is fresh_aec
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+async def test_recover_aec_if_dead_tier2_full_rebuild_backoff_blocks_second_rebuild(
+    mock_aec_cls,
+) -> None:
+    """Tier 2 must have its OWN, much longer backoff, independent of tier 1's
+    fast entry cadence (``_last_aec_recovery_time`` / ``_DEVICE_LOSS_THRESHOLD``).
+
+    This is the missing negative control for a residual gap in the two-tier
+    fix: ``_recover_aec_if_dead`` used a SINGLE shared backoff for both tiers.
+    If ``aec`` is ``None`` on every tick (e.g. a prior tier-2 rebuild's
+    ``_err`` callback reset it, or tier 1's ``restart_stream()`` keeps
+    raising because the device is genuinely wedged) every call skips tier 1
+    entirely and falls straight through to tier 2's checks -- gated, before
+    this fix, only by the SAME 3s backoff as tier 1. Once that shared backoff
+    clears (as it does every ~3s against a persistently-dead capture), tier 2
+    would re-dispatch the disruptive full CoreAudio aggregate rebuild -- the
+    exact storm cadence that got the first fix reverted, just requiring
+    "tier 1 persistently fails" instead of "any dead detection" as the
+    trigger. The raw recorder is deliberately kept NOT stale here so the
+    separate "defer while raw recorder unsettled" guard cannot mask the gap.
+
+    Without ``_last_aec_full_rebuild_time`` / ``_AEC_FULL_REBUILD_BACKOFF``,
+    the second call below (made once tier 1's fast entry backoff has already
+    cleared, exactly as a later poll tick would) would dispatch a SECOND full
+    rebuild -- this assertion would fail against the pre-fix shared-backoff
+    code (``mock_aec_cls.call_count`` would be 2, not 1).
+    """
+    fresh_aec = _mock_aec(is_alive=True)
+    mock_aec_cls.return_value = fresh_aec
+
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        _prime_dead_aec_app(app)
+        app._aec_capture = None  # tier 1 unavailable
+        _install_sync_teardown(app)
+
+        app._recover_aec_if_dead()
+        assert mock_aec_cls.call_count == 1
+
+        # A few seconds later: the device is genuinely wedged again (aec is
+        # still None) and the raw recorder is still healthy. Tier 1's fast
+        # entry backoff has cleared -- exactly what a real ~3s-later poll
+        # tick would see -- but tier 2's own 30s backoff must still be
+        # active.
+        app._aec_capture = None
+        app._last_aec_recovery_time = 0.0
+
+        app._recover_aec_if_dead()
+
+        assert mock_aec_cls.call_count == 1  # NOT 2 -- tier 2 stayed throttled
+        assert app._aec_capture is None
+        assert app._rotation_pending is False
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+async def test_recover_aec_if_dead_gives_up_after_max_rebuild_attempts(
+    mock_aec_cls,
+) -> None:
+    """Give-up backstop (2026-07-22 architectural review of Finding 2).
+
+    Tier 2's 30s backoff prevents a STORM (the reverted regression's ~3s
+    cadence), but on its own would let a persistently-failing tier 1 (aec
+    stays None every tick -- e.g. restart_stream() doesn't actually resume
+    delivery on this hardware, or the rebuilt aggregate is genuinely bad)
+    re-churn the shared physical mic's aggregate every 30s for the REST OF
+    THE SESSION -- a slow-motion recurrence of the exact disruptive churn
+    this whole two-tier design exists to eliminate, and one that reads as
+    "occasional mystery glitches" in a log rather than a clean, diagnosable
+    give-up.
+
+    Without the backstop, the loop below would dispatch a fresh rebuild on
+    EVERY iteration forever -- ``mock_aec_cls.call_count`` would keep
+    climbing past ``_AEC_MAX_REBUILD_ATTEMPTS`` instead of stopping there.
+    """
+    fresh_aec = _mock_aec(is_alive=False)  # rebuild "succeeds" but device stays bad
+    mock_aec_cls.return_value = fresh_aec
+
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        _prime_dead_aec_app(app)
+        app._aec_capture = None  # tier 1 unavailable -> forces tier 2 every cycle
+        app._warn_transcript = MagicMock()
+        _install_sync_teardown(app)
+
+        max_attempts = app._AEC_MAX_REBUILD_ATTEMPTS
+        for _ in range(max_attempts):
+            app._recover_aec_if_dead()
+            # Simulate the freshly-rebuilt capture immediately proving dead
+            # again (bad device) and a later tick: tier 1 unavailable once
+            # more, backoffs cleared.
+            app._aec_capture = None
+            app._last_aec_recovery_time = 0.0
+            app._last_aec_full_rebuild_time = 0.0
+
+        assert mock_aec_cls.call_count == max_attempts
+        assert app._aec_full_rebuild_failures == max_attempts
+        # The gate fires on the NEXT attempt (checked before dispatch), not
+        # retroactively on the attempt that reached the count.
+        assert app._aec_recovery_abandoned is False
+
+        # One more tick: the give-up gate now fires BEFORE any further
+        # dispatch -- no 4th rebuild, one clearly distinct warning.
+        app._recover_aec_if_dead()
+
+        assert mock_aec_cls.call_count == max_attempts
+        assert app._aec_recovery_abandoned is True
+        # The give-up return must not touch _aec_capture/_rotation_pending --
+        # it's a clean no-op, not a partial rebuild attempt.
+        assert app._rotation_pending is False
+        give_up_warnings = [
+            call
+            for call in app._warn_transcript.call_args_list
+            if "rest of this session" in call.args[0]
+        ]
+        assert len(give_up_warnings) == 1
+
+        # Yet another tick, backoffs cleared again: fully short-circuited by
+        # the top-level abandoned check -- no more rebuilds, no more tier-1
+        # retries (aec is still None), no repeated give-up warning.
+        app._aec_capture = None
+        app._last_aec_recovery_time = 0.0
+        app._last_aec_full_rebuild_time = 0.0
+        app._recover_aec_if_dead()
+
+        assert mock_aec_cls.call_count == max_attempts
+        give_up_warnings = [
+            call
+            for call in app._warn_transcript.call_args_list
+            if "rest of this session" in call.args[0]
+        ]
+        assert len(give_up_warnings) == 1
+
+
+async def test_recover_aec_if_dead_tier2_deferred_when_raw_recorder_unsettled() -> None:
+    """THE CRITICAL NEGATIVE CONTROL for the 2026-07-22 regression.
+
+    Reproduces the exact confirmed feedback-loop precondition: tier 2 (the
+    disruptive full aggregate rebuild) is about to run (aec is None — tier 1
+    unavailable) at the SAME moment the raw recorder's own stream also looks
+    stale enough that ``_check_device_loss`` would independently restart it
+    on the SAME physical mic this aggregate shares. Without this guard, tier 2
+    would rebuild the aggregate right then — the exact churn that disrupted
+    the raw recorder's stream and re-killed the freshly-rebuilt AEC capture in
+    the reverted fix, a self-sustaining loop (continuous warning storm,
+    near-total transcription outage) confirmed by owner hardware re-test.
+
+    With the guard, tier 2 must be deferred (skipped) for this tick — no
+    rebuild, no aggregate churn, no race with the raw recorder's own
+    watchdog. A later tick, once the raw recorder has settled again, retries.
+    """
+    with patch("scarecrow.app.EchoCancelledCapture") as mock_aec_cls:
+        async with _app().run_test() as pilot:
+            app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+            await pilot.pause()
+
+            _prime_dead_aec_app(app)
+            app._aec_capture = None  # tier 1 unavailable -> would reach tier 2
+            # Past the 10s session cold-start grace, so the fixed 3.0s
+            # _DEVICE_LOSS_THRESHOLD (not the widened 10s one) governs both
+            # this check and the raw recorder's own _check_device_loss.
+            app._elapsed = 15
+            # The raw recorder's stream also looks stale enough that its own
+            # watchdog would restart it around now.
+            app._audio_recorder.seconds_since_last_callback = 3.5
+            _install_sync_teardown(app)
+
+            app._recover_aec_if_dead()
+
+            mock_aec_cls.assert_not_called()
+            assert app._aec_capture is None
+            assert app._rotation_pending is False
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+async def test_recover_aec_if_dead_tier1_still_runs_when_raw_recorder_unsettled(
+    mock_aec_cls,
+) -> None:
+    """Companion to the critical negative control above: tier 1 is safe to
+    run even while the raw recorder's stream also looks unsettled, because it
+    never touches the shared aggregate — only tier 2 (the disruptive full
+    rebuild) needs to be deferred in that situation."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        dead_aec = _prime_dead_aec_app(app)
+        app._elapsed = 15
+        app._audio_recorder.seconds_since_last_callback = 3.5
+        _install_sync_teardown(app)
+
+        app._recover_aec_if_dead()
+
+        dead_aec.restart_stream.assert_called_once()
+        mock_aec_cls.assert_not_called()
+        assert app._aec_capture is dead_aec
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+async def test_recover_aec_if_dead_warns_once_across_persistent_failure(
+    mock_aec_cls,
+) -> None:
+    """A persistently-dead aggregate must warn once per failure episode, not
+    once per retry — and only a later tick observing REAL liveness (is_alive
+    AND has_received_callback) clears the latch."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        dead_aec = _prime_dead_aec_app(app)
+        _install_sync_teardown(app)
+        app._warn_transcript = MagicMock()
+
+        app._recover_aec_if_dead()
+        assert app._warn_transcript.call_count == 1
+        assert app._aec_recovery_failing is True
+        assert dead_aec.restart_stream.call_count == 1
+
+        # Second attempt, a LATER tick: both the entry backoff AND this
+        # instance's own warm-up grace (reset by tier 1's restart_stream()
+        # above -- a fresh restart gets a fresh warm-up window, same as any
+        # other (re)start) have elapsed. Still dead -> must NOT re-warn.
+        app._last_aec_recovery_time = 0.0
+        app._aec_started_at = time.monotonic() - 20.0
+        app._recover_aec_if_dead()
+        assert dead_aec.restart_stream.call_count == 2
+        assert app._warn_transcript.call_count == 1
+
+        # Recovery actually lands: a later tick observes real liveness.
+        dead_aec.is_alive = True
+        dead_aec.has_received_callback = True
+        app._recover_aec_if_dead()
+        assert app._aec_recovery_failing is False
+
+        # New episode: dead again -> warns again (latch was cleared above).
+        # Grace must be past again too (same reasoning as above).
+        dead_aec.is_alive = False
+        app._last_aec_recovery_time = 0.0
+        app._aec_started_at = time.monotonic() - 20.0
+        app._recover_aec_if_dead()
+        assert app._warn_transcript.call_count == 2
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+async def test_recover_aec_if_dead_no_recovery_within_cold_start_grace(
+    mock_aec_cls,
+) -> None:
+    """A capture that looks alive (is_alive True) but has never produced a
+    callback yet is a normal cold start within the grace window — must not
+    be touched."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        _prime_dead_aec_app(app)
+        warming_up = _mock_aec(is_alive=True, has_received_callback=False)
+        app._aec_capture = warming_up
+        app._aec_started_at = time.monotonic()  # just started
+        _install_sync_teardown(app)
+
+        app._recover_aec_if_dead()
+
+        warming_up.restart_stream.assert_not_called()
+        mock_aec_cls.assert_not_called()
+        assert app._aec_capture is warming_up
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+async def test_recover_aec_if_dead_recovers_masked_stuck_capture_past_grace(
+    mock_aec_cls,
+) -> None:
+    """The masked-liveness case: is_alive reads True purely because
+    seconds_since_last_callback's 0.0 sentinel never went stale (zero
+    callbacks ever) -- once the cold-start grace has elapsed with STILL no
+    callback, this must be treated as dead and recovered, not left alone
+    forever."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        _prime_dead_aec_app(app)
+        stuck = _mock_aec(is_alive=True, has_received_callback=False)
+        app._aec_capture = stuck
+        app._elapsed = 15  # past the session cold-start window
+        app._aec_started_at = time.monotonic() - 5.0  # past the 3.0s grace too
+        _install_sync_teardown(app)
+
+        app._recover_aec_if_dead()
+
+        stuck.restart_stream.assert_called_once()
+        mock_aec_cls.assert_not_called()
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+async def test_recover_aec_if_dead_no_recovery_when_stale_within_warm_up_grace(
+    mock_aec_cls,
+) -> None:
+    """Regression (bug-hunter finding, medium-high severity): the cold-start
+    grace was ASYMMETRIC. It only applied inside the ``if aec.is_alive:``
+    branch, so a capture that WAS alive (received a real callback) and then
+    went stale -- ``is_alive`` reading False, the FAR more common
+    one-callback-then-stall warm-up pattern that trips
+    ``EchoCancelledCapture``'s own fixed ``STALENESS_THRESHOLD_SECONDS``
+    (which has no cold-start widening) -- skipped the grace entirely and was
+    recovered almost immediately (first call has ``_last_aec_recovery_time
+    == 0.0``, so even the 3.0s entry backoff doesn't block it).
+
+    ``_check_device_loss`` already documents and tolerates this exact
+    pattern for the raw recorder for the first 10s of a session ("CoreAudio/
+    Bluetooth mics can yield one callback then stall for seconds while
+    warming up"). Without this fix, the AEC path would fire tier 1 within
+    ~2s of a completely normal warm-up, resetting the capture's own warm-up
+    clock and emitting a false "Echo cancellation dropped" warning -- and on
+    slow-warming hardware, repeated restarts could prevent AEC from ever
+    finishing warm-up for the whole session.
+    """
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        # _prime_dead_aec_app already builds is_alive=False,
+        # has_received_callback=True -- the "was alive, got a callback, then
+        # stalled" shape this test targets.
+        stalled = _prime_dead_aec_app(app)
+        app._aec_started_at = time.monotonic()  # just (re)started -- within grace
+        _install_sync_teardown(app)
+
+        app._recover_aec_if_dead()
+
+        stalled.restart_stream.assert_not_called()
+        mock_aec_cls.assert_not_called()
+        assert app._aec_capture is stalled
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+async def test_recover_aec_if_dead_recovers_stale_capture_past_warm_up_grace(
+    mock_aec_cls,
+) -> None:
+    """Companion to the warm-up-grace test above: the grace only DELAYS
+    recovery of a genuine mid-session death, it doesn't mask it forever --
+    once this instance's own warm-up grace has elapsed, the SAME
+    ``is_alive=False, has_received_callback=True`` capture must still be
+    recovered via tier 1."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        stalled = _prime_dead_aec_app(app)
+        app._elapsed = 15  # past the session cold-start window
+        app._aec_started_at = time.monotonic() - 5.0  # past the 3.0s grace too
+        _install_sync_teardown(app)
+
+        app._recover_aec_if_dead()
+
+        stalled.restart_stream.assert_called_once()
+        mock_aec_cls.assert_not_called()
+
+
+@patch("scarecrow._coreaudio.list_device_ids")
+@patch("scarecrow.app.EchoCancelledCapture")
+async def test_tick_drives_aec_recovery_via_tier1_for_dead_capture(
+    mock_aec_cls, mock_list_ids
+) -> None:
+    """Wiring guard: the live poll loop ``_tick`` must invoke recovery.
+
+    All the other recover tests call ``_recover_aec_if_dead`` directly, so
+    they stay green even if the ``self._recover_aec_if_dead()`` call is
+    dropped from ``_tick`` — leaving the fix dead code and the bleed silently
+    restored. This test drives the real ``_tick`` in the exact 12-52s failure
+    shape: device topology stable (so ``_sync_audio_devices_if_stale``
+    returns False) and the raw recorder healthy (so ``_check_device_loss``
+    early-returns without restarting), with only the AEC capture dead.
+    Recovery must still fire, via tier 1 (no full rebuild).
+    """
+    mock_list_ids.return_value = [0, 1, 2, 3, 4]
+
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        dead_aec = _prime_dead_aec_app(app)
+        app._recording_start_time = time.monotonic()  # _elapsed ~= 0
+        app._ca_device_count = 5  # matches len(mock_list_ids) -> topology unchanged
+        session = MagicMock()
+        session.write_failed = False
+        app._session = session
+        _install_sync_teardown(app)
+
+        # Pre-condition: dead AEC -> STT silently on the raw mic (the bug).
+        assert app._stt_mic_source() is app._audio_recorder
+
+        app._tick()
+
+        # _check_device_loss took the healthy-recorder early return (no
+        # restart) and recovery still ran off the same tick, via tier 1.
+        app._audio_recorder.restart_stream.assert_not_called()
+        dead_aec.restart_stream.assert_called_once()
+        mock_aec_cls.assert_not_called()
+        assert app._aec_capture is dead_aec

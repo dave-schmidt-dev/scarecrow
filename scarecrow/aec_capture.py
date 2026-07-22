@@ -164,6 +164,13 @@ class EchoCancelledCapture:
         self._lock = threading.Lock()
         self._paused = False
         self._last_callback_time = 0.0
+        # Tracks whether at least one stream callback has arrived since the
+        # current stream was (re)started -- mirrors AudioRecorder's
+        # _first_callback_received (recorder.py). Needed because
+        # seconds_since_last_callback returns 0.0 (not "stale") while this is
+        # still False, which would otherwise let is_alive read True forever
+        # for a stream that never produces a single callback.
+        self._first_callback_received = False
         self._atexit_registered = False
 
     # -- lifecycle --------------------------------------------------------
@@ -261,6 +268,63 @@ class EchoCancelledCapture:
         self._near_carry = np.zeros(0, dtype=np.float32)
         self._far_carry = np.zeros(0, dtype=np.float32)
 
+    def restart_stream(self) -> None:
+        """Reopen the capture stream in place, on the SAME existing aggregate.
+
+        Lightweight recovery for a same-topology callback-staleness stall
+        (e.g. a cold-start mic warm-up stalling the stream) -- mirrors
+        ``AudioRecorder.restart_stream()`` (recorder.py), which closes and
+        reopens only its own ``sd.InputStream``, not the physical device.
+
+        Deliberately does NOT call ``destroy_mic_tap_aggregate`` /
+        ``create_mic_tap_aggregate``: the 2026-07-22 postmortem (see
+        ``ScarecrowApp._recover_aec_if_dead``) confirmed that rebuilding the
+        mic+tap CoreAudio aggregate churns the SAME physical built-in mic
+        sub-device the raw ``AudioRecorder`` has open on its own independent
+        PortAudio stream, disrupting it and triggering a self-sustaining
+        recovery feedback loop between the two watchdogs. Reopening only
+        this capture's stream against the aggregate that already exists
+        avoids that class of disruption entirely.
+
+        Raises ``RuntimeError`` if there is no aggregate to reopen against
+        (``start()`` never succeeded, or ``stop()`` already tore it down) --
+        callers must fall back to a full rebuild (``stop()`` + a fresh
+        ``EchoCancelledCapture``) in that case. The processing thread, APM,
+        and resampler carries are untouched -- only the audio stream feeding
+        them is cycled.
+        """
+        if self._handle is None:
+            raise RuntimeError(
+                "EchoCancelledCapture.restart_stream: no aggregate to reopen "
+                "against (start() never succeeded or stop() already ran)"
+            )
+
+        import sounddevice as sd
+
+        if self._stream is not None:
+            with contextlib.suppress(Exception):
+                self._stream.stop()
+                self._stream.close()
+            self._stream = None
+
+        stream = sd.InputStream(
+            device=self._handle.device_index,
+            samplerate=AGGREGATE_SAMPLE_RATE,
+            channels=self._handle.mic_channels + self._handle.tap_channels,
+            dtype="float32",
+            callback=self._callback,
+        )
+        # Assign BEFORE start(): if start() raises, self._stream must still
+        # reference the constructed (if unstarted) stream so a subsequent
+        # stop() -- e.g. the tier-2 rebuild's old_aec.stop() teardown, when
+        # this raise sends the caller down that fallback path -- actually
+        # closes it instead of leaking the PortAudio handle in an orphaned
+        # local variable.
+        self._stream = stream
+        self._first_callback_received = False
+        stream.start()
+        self._last_callback_time = time.monotonic()
+
     def _stop_processing_thread(self) -> None:
         if self._queue is not None:
             with contextlib.suppress(Exception):
@@ -298,6 +362,7 @@ class EchoCancelledCapture:
 
     def _callback_inner(self, indata: np.ndarray, status) -> None:
         self._last_callback_time = time.monotonic()
+        self._first_callback_received = True
         if status:
             log.warning("AEC aggregate stream status: %s", status)
 
@@ -436,6 +501,18 @@ class EchoCancelledCapture:
         if self._last_callback_time == 0.0:
             return 0.0
         return time.monotonic() - self._last_callback_time
+
+    @property
+    def has_received_callback(self) -> bool:
+        """True if at least one stream callback has arrived since (re)start.
+
+        Mirrors ``AudioRecorder.has_received_callback``. Lets a caller
+        distinguish "never warmed up yet" from "was alive, now dead" --
+        ``seconds_since_last_callback`` reads 0.0 (not stale) the entire time
+        this is False, which would otherwise mask an eternally-stuck cold
+        start as indefinitely healthy.
+        """
+        return self._first_callback_received
 
     @property
     def is_alive(self) -> bool:

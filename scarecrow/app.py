@@ -439,6 +439,53 @@ class ScarecrowApp(App[None]):
         # the raw recorder (INV-4). Constructed in _start_recording.
         self._aec_capture: EchoCancelledCapture | None = None
         self._aec_enabled: bool = self._cfg.AEC_ENABLED
+        # Monotonic timestamp of the last (re)start of the current
+        # _aec_capture instance (initial start, tier-1 restart_stream, or a
+        # tier-2 rebuild) -- lets _recover_aec_if_dead's cold-start grace
+        # apply to THIS instance's own warm-up window, not just the overall
+        # session's _elapsed. Set in _start_recording and every place a fresh
+        # _aec_capture is installed.
+        self._aec_started_at: float = 0.0
+        # Backoff timestamp gating entry into _recover_aec_if_dead and tier 1
+        # (the cheap, non-disruptive EchoCancelledCapture.restart_stream()).
+        self._last_aec_recovery_time: float = 0.0
+        # Separate, deliberately much longer backoff for tier 2 (the
+        # disruptive full CoreAudio aggregate rebuild via _build_fresh_aec).
+        # Kept independent of tier 1's fast _DEVICE_LOSS_THRESHOLD cadence so
+        # a persistently-failing tier 1 (or aec is None, so tier 1 never even
+        # runs) can't cause tier 2 to retry on that same short cadence — the
+        # exact mechanism that caused the reverted regression (8ea48bd /
+        # c1b65b3): tier 2 churning the shared aggregate every ~3s.
+        self._last_aec_full_rebuild_time: float = 0.0
+        # Warn-once latch (mirrors _mic_recorder_missing): a persistently-dead
+        # aggregate retries every backoff window, but the user-visible warning
+        # and session-JSONL event must fire once per failure episode, not once
+        # per retry — otherwise a genuinely broken device spams both for the
+        # rest of the session.
+        self._aec_recovery_failing: bool = False
+        # Give-up backstop (2026-07-22 architectural review): counts
+        # consecutive tier-2 rebuilds that have NOT (yet) resulted in a
+        # confirmed-alive capture. Incremented right before each tier-2
+        # dispatch; reset to 0 only on confirmed real liveness (the exact
+        # same branch that clears _aec_recovery_failing above) — NOT merely
+        # on a fresh capture being installed, since tier 2's _done callback
+        # can install a capture that never becomes alive (bad device). If
+        # tier 1's core assumption is wrong on this hardware (restart_stream()
+        # doesn't actually resume delivery, or the aggregate is genuinely
+        # gone) every recovery attempt falls through to tier 2; without this
+        # backstop it would keep re-churning the shared physical mic's
+        # aggregate every _AEC_FULL_REBUILD_BACKOFF seconds for the rest of
+        # the session — a slow-motion recurrence of the exact disruption this
+        # whole two-tier design exists to eliminate.
+        self._aec_full_rebuild_failures: int = 0
+        # Separate warn-once latch for the give-up state itself (distinct
+        # from _aec_recovery_failing, which tracks "currently in a dead
+        # episode" and keeps getting cleared/reset across episodes). This one
+        # is permanent for the rest of the session once set, with a
+        # deliberately distinct message so the transcript/log reads
+        # unambiguously as "recovery gave up" rather than another ordinary
+        # dead-episode warning.
+        self._aec_recovery_abandoned: bool = False
         self._sys_audio_enabled = sys_audio
         self._sys_capture: SystemAudioCapture | None = None
         self._transcriber: Transcriber | None = transcriber
@@ -592,6 +639,14 @@ class ScarecrowApp(App[None]):
         return True
 
     _DEVICE_LOSS_THRESHOLD: ClassVar[float] = 3.0  # seconds without callback
+    # Deliberately >> _DEVICE_LOSS_THRESHOLD: tier 2 rebuilds the CoreAudio
+    # aggregate and must not retry on the same fast cadence tier 1 uses.
+    _AEC_FULL_REBUILD_BACKOFF: ClassVar[float] = 30.0  # seconds
+    # Give-up backstop: after this many consecutive tier-2 rebuilds that never
+    # reach a confirmed-alive capture, _recover_aec_if_dead stops attempting
+    # recovery for the rest of the session instead of re-churning the shared
+    # aggregate every _AEC_FULL_REBUILD_BACKOFF seconds indefinitely.
+    _AEC_MAX_REBUILD_ATTEMPTS: ClassVar[int] = 3
     OVERLAY_MAX_LINES: ClassVar[int] = (
         30  # internal cap; CSS max-height bounds visible rows
     )
@@ -679,6 +734,7 @@ class ScarecrowApp(App[None]):
             self._elapsed = int(time.monotonic() - self._recording_start_time)
         self._check_recorder_warnings()
         self._check_device_loss()
+        self._recover_aec_if_dead()
         if self.state is AppState.RECORDING:
             self._check_segment_boundary()
         self._sync_info_bar()
@@ -1007,6 +1063,250 @@ class ScarecrowApp(App[None]):
         except Exception as exc:
             log.exception("Failed to restart audio stream")
             self._set_status(f"Mic reconnect failed: {exc}", error=True)
+
+    def _recover_aec_if_dead(self) -> None:
+        """Recover the cleaned-mic AEC capture when it has gone dead mid-session.
+
+        Two-tier design (2026-07-22 postmortem, TASKS.md Task 5.3). The FIRST
+        fix attempt (``8ea48bd``, reverted ``c1b65b3``) always did a full
+        CoreAudio aggregate rebuild (``destroy_mic_tap_aggregate`` ->
+        ``create_mic_tap_aggregate``) on any dead capture. Owner hardware
+        re-test found that rebuild churns the SAME physical built-in mic
+        sub-device the raw ``AudioRecorder`` has open on its own independent
+        PortAudio stream — disrupting it, which tripped ``_check_device_loss``'s
+        own ``restart_stream()`` ~3s later, which re-killed the freshly-rebuilt
+        AEC capture: a self-sustaining feedback loop (continuous warning
+        storm, near-total transcription outage for the rest of the session).
+
+        Tier 1 (default, on-loop, cheap): ``EchoCancelledCapture.restart_stream()``
+        reopens ONLY the AEC's own audio stream against the aggregate that
+        already exists — the aggregate device itself is never torn down or
+        recreated, so it cannot disrupt the raw recorder's stream on the
+        shared mic. Mirrors ``_check_device_loss`` calling the raw recorder's
+        ``restart_stream()`` directly, on-loop, for the identical class of
+        same-topology callback-staleness stall.
+
+        Tier 2 (fallback, off-loop): the original full ``_build_fresh_aec``
+        rebuild. Reached ONLY when there's no aggregate to restart against
+        (``aec is None``) or tier 1's ``restart_stream()`` itself raises.
+        Serialized against every other teardown by ``_rotation_pending`` and
+        throttled by its OWN, much longer backoff (``_last_aec_full_rebuild_time``
+        / ``_AEC_FULL_REBUILD_BACKOFF``, 30s) — deliberately independent of
+        tier 1's fast ``_DEVICE_LOSS_THRESHOLD`` cadence, so a persistently-
+        failing tier 1 (or ``aec is None``, meaning tier 1 never even runs)
+        can't cause tier 2 to retry on that same short cadence. Without this
+        separate backoff, a genuinely-wedged AEC (tier 1 permanently
+        unavailable/failing) would re-trigger the full rebuild every time the
+        shared ``_last_aec_recovery_time`` backoff elapses (~3s) — the exact
+        storm cadence that caused the reverted regression, just gated by
+        "tier 1 persistently fails" instead of "any dead detection". Tier 2
+        is additionally DEFERRED (not just throttled) for one tick while the
+        raw recorder's own stream also looks unsettled, to avoid dispatching
+        the disruptive aggregate rebuild at the exact moment
+        ``_check_device_loss`` might independently restart the raw stream on
+        the same shared mic (the confirmed feedback-loop trigger).
+
+        Cold-start / warm-up grace: mirrors ``_check_device_loss``'s 10s
+        leniency during the first 10 seconds of a session — CoreAudio/
+        Bluetooth mics can yield one callback then stall for seconds while
+        warming up, on the identical shared-mic hardware the raw recorder's
+        watchdog already tolerates. Applied uniformly to BOTH ways a capture
+        can be "not yet proven alive": ``is_alive`` reading False (the normal
+        one-callback-then-stall pattern tripping ``EchoCancelledCapture``'s
+        own fixed ``STALENESS_THRESHOLD_SECONDS``, which has no cold-start
+        widening of its own) and ``is_alive`` reading True but masked (no
+        callback has EVER arrived, so ``seconds_since_last_callback``'s 0.0
+        sentinel never trips staleness — mirrored from ``AudioRecorder``,
+        added ahead of this fix in ``858253a``). Treating only the masked
+        case leniently (and not the far more common "stalled after one
+        callback" case) would fire tier 1 within ~2s of a normal warm-up,
+        resetting the capture's own warm-up clock and potentially never
+        letting it finish settling. Only a capture that is BOTH ``is_alive``
+        AND has received a real callback counts as proven alive; past the
+        grace window, anything else is treated as needing recovery.
+
+        Give-up backstop (2026-07-22 architectural review): tier 2's 30s
+        backoff prevents a STORM, but on its own would let a persistently-
+        failing tier 1 (or ``aec`` staying ``None``) re-churn the shared
+        aggregate every 30s for the rest of the session — a slow-motion
+        recurrence of the exact disruption this whole design exists to
+        eliminate, and one that reads as "occasional mystery glitches" in a
+        log rather than a clean, diagnosable give-up. ``_aec_full_rebuild_failures``
+        counts consecutive tier-2 rebuilds that never reached a confirmed-alive
+        capture; once it reaches ``_AEC_MAX_REBUILD_ATTEMPTS``, recovery is
+        abandoned for the rest of THIS session (``_aec_recovery_abandoned``) —
+        no more tier-1 retries, no more tier-2 rebuilds, one clearly distinct
+        warning. Only confirmed real liveness (the same branch that clears
+        ``_aec_recovery_failing``) resets the counter; a genuinely new session
+        (``_start_recording``) resets both it and the abandon latch.
+        """
+        if not self._aec_enabled or self._mic_muted:
+            return
+        if self.state is not AppState.RECORDING or self._rotation_pending:
+            return
+        if self._aec_recovery_abandoned:
+            # Recovery permanently gave up earlier this session (see the
+            # give-up backstop below) — no more tier-1 retries, no more
+            # tier-2 rebuilds. Stay on the raw mic for the rest of the
+            # session; only a genuinely new session (_start_recording)
+            # clears this latch.
+            return
+
+        aec = self._aec_capture
+        now = time.monotonic()
+        # Same widened cold-start threshold _check_device_loss uses for the
+        # raw recorder — reused here both for THIS capture's own warm-up
+        # grace and (below) to tell whether the raw recorder's stream also
+        # currently looks unsettled.
+        threshold = self._DEVICE_LOSS_THRESHOLD
+        if getattr(self, "_elapsed", 10) < 10:
+            threshold = 10.0
+
+        if aec is not None:
+            if aec.is_alive and aec.has_received_callback:
+                # Real liveness observed (not just the 0.0-callback mask,
+                # and not just is_alive with no confirmed callback) — this
+                # ends the failure episode so a FUTURE dead spell warns again
+                # rather than staying silently latched. Also the ONLY place
+                # the give-up backstop's counter resets: a rebuilt capture
+                # that's confirmed alive means tier 2 actually worked this
+                # time, so a future dead spell gets the full attempt budget
+                # again rather than inheriting a stale near-exhausted count.
+                self._aec_recovery_failing = False
+                self._aec_full_rebuild_failures = 0
+                return
+            # Not yet proven alive — either not is_alive (the normal
+            # one-callback-then-stall warm-up pattern tripping the fixed
+            # STALENESS_THRESHOLD_SECONDS) or is_alive-but-masked (no
+            # callback ever arrived). Both get the SAME cold-start/warm-up
+            # grace against THIS instance's own start time.
+            if now - self._aec_started_at < threshold:
+                # Still within this instance's own warm-up window — be
+                # lenient rather than treat a normal cold start as dead.
+                return
+            # else: grace elapsed and still not proven alive — fall through
+            # and recover.
+
+        if now - self._last_aec_recovery_time < self._DEVICE_LOSS_THRESHOLD:
+            return
+        self._last_aec_recovery_time = now
+
+        # INV-6: the raw-mic fallback was silent (no poll-time warning); surface
+        # the drop so a dead AEC can't hide as clean-sounding transcription.
+        # Warn-once: only the first retry of a failure episode writes the
+        # overlay/session-JSONL warning; a persistently-dead aggregate would
+        # otherwise repeat it every backoff window for the rest of the session.
+        if not self._aec_recovery_failing:
+            self._aec_recovery_failing = True
+            log.warning(
+                "Signal-level AEC went dead mid-session — STT was falling back "
+                "to the raw (uncancelled) mic; attempting recovery"
+            )
+            self._warn_transcript("Echo cancellation dropped — recovering cleaned mic")
+        else:
+            log.debug("AEC recovery retry (still dead since last episode start)")
+
+        # Tier 1: lightweight in-place stream restart. Only possible when
+        # there's an existing aggregate to restart against.
+        if aec is not None:
+            try:
+                aec.restart_stream()
+            except Exception:
+                log.exception(
+                    "AEC tier-1 restart_stream failed — falling back to a full rebuild"
+                )
+            else:
+                self._aec_started_at = now
+                return
+
+        # Tier 2: full off-loop aggregate rebuild — only reached when tier 1
+        # isn't possible (no aggregate) or itself failed. Gated by its OWN,
+        # deliberately much longer backoff — see class docstring note above
+        # and _AEC_FULL_REBUILD_BACKOFF's definition. This must NOT reuse
+        # _last_aec_recovery_time/_DEVICE_LOSS_THRESHOLD: those gate entry
+        # into this method (and tier 1) on tier 1's fast cadence, and a
+        # persistently-failing tier 1 (or aec is None) would otherwise let
+        # tier 2 fire on that same ~3s cadence — the reverted regression.
+        if now - self._last_aec_full_rebuild_time < self._AEC_FULL_REBUILD_BACKOFF:
+            log.debug("AEC tier-2 rebuild throttled by full-rebuild backoff")
+            return
+
+        if (
+            self._audio_recorder is not None
+            and self._audio_recorder.seconds_since_last_callback >= threshold
+        ):
+            # The raw recorder's own watchdog (_check_device_loss) is stale
+            # enough to restart its own stream on the SAME physical mic this
+            # aggregate shares — rebuilding the aggregate concurrently is the
+            # confirmed feedback-loop mechanism. Defer; a later tick retries
+            # once the raw recorder has settled (or been restarted itself).
+            log.debug(
+                "AEC tier-2 rebuild deferred — raw recorder stream also unsettled"
+            )
+            return
+
+        # Give-up backstop (2026-07-22 architectural review): if this many
+        # consecutive tier-2 rebuilds have already happened without ever
+        # reaching a confirmed-alive capture, tier 1's core assumption is
+        # likely wrong for this hardware (restart_stream() doesn't actually
+        # resume delivery) or the device itself is bad — either way, keep
+        # rebuilding the shared aggregate every _AEC_FULL_REBUILD_BACKOFF
+        # seconds for the rest of the session would just be a slower-motion
+        # recurrence of the exact disruptive churn this two-tier design
+        # exists to eliminate. Give up cleanly instead: stay on the raw mic,
+        # warn once with a message distinct from the ordinary dead-episode
+        # warning above so the transcript/log is unambiguous that recovery
+        # gave up rather than went silently quiet.
+        if self._aec_full_rebuild_failures >= self._AEC_MAX_REBUILD_ATTEMPTS:
+            if not self._aec_recovery_abandoned:
+                self._aec_recovery_abandoned = True
+                log.warning(
+                    "Signal-level AEC failed to recover after %d rebuild "
+                    "attempts — staying on raw mic for the rest of this "
+                    "session",
+                    self._aec_full_rebuild_failures,
+                )
+                self._warn_transcript(
+                    "Echo cancellation failed to recover after multiple "
+                    "attempts — staying on raw mic for the rest of this "
+                    "session"
+                )
+            return
+
+        old_aec = self._aec_capture
+        aec_enabled = self._aec_enabled
+        mic_muted = self._mic_muted
+        cfg = self._cfg
+        # Fall back to raw for the rebuild window (rotation_pending also
+        # blocks drains); the worker owns old_aec teardown.
+        self._rotation_pending = True
+        self._aec_capture = None
+        self._last_aec_full_rebuild_time = now
+        self._aec_full_rebuild_failures += 1
+
+        def _blocking():
+            # Worker thread — blocking only (aggregate teardown/create + stream
+            # open). Mirrors _sync_audio_devices_if_stale's AEC rebuild.
+            return self._build_fresh_aec(old_aec, aec_enabled, cfg, mic_muted)
+
+        def _done(fresh_aec) -> None:
+            self._aec_capture = fresh_aec
+            self._aec_started_at = time.monotonic()
+            # _aec_recovery_failing is NOT reset here — construction can
+            # succeed without raising yet the fresh capture still be a dead
+            # end (bad device). The latch only clears once a later tick
+            # observes real liveness (see the is_alive early-return above).
+            self._rotation_pending = False
+
+        def _err(exc) -> None:
+            log.exception("AEC recovery rebuild failed", exc_info=exc)
+            # Stay on the raw recorder; a later tick retries (after backoff).
+            self._aec_capture = None
+            self._rotation_pending = False
+
+        self._run_teardown_off_loop(
+            _blocking, _done, on_error=_err, label="aec_recovery"
+        )
 
     def _handle_flush(self) -> None:
         """Force-flush the audio buffer immediately."""
@@ -1344,6 +1644,13 @@ class ScarecrowApp(App[None]):
         if self._aec_enabled:
             self._aec_capture = EchoCancelledCapture(cfg=self._cfg)
             self._aec_capture.start()
+            self._aec_started_at = time.monotonic()
+            self._aec_recovery_failing = False
+            # A brand-new session gets a clean slate on the give-up backstop
+            # too — it is scoped to the CURRENT session's recovery attempts,
+            # not persisted across sessions.
+            self._aec_full_rebuild_failures = 0
+            self._aec_recovery_abandoned = False
             if self._aec_capture.is_alive:
                 log.info("Signal-level AEC active — STT routed through cleaned mic")
             else:
@@ -1778,6 +2085,7 @@ class ScarecrowApp(App[None]):
             self._audio_recorder = result.mic_recorder
             if aec_enabled:
                 self._aec_capture = fresh_aec
+                self._aec_started_at = time.monotonic()
             self._current_segment = next_seg
             self._batch.drop_pending()
             self._mic_device_id = device_id
@@ -1950,6 +2258,7 @@ class ScarecrowApp(App[None]):
                 self._sys_capture = sys_capture
                 if aec_enabled:
                     self._aec_capture = fresh_aec
+                    self._aec_started_at = time.monotonic()
                 if self._mic_muted and self._audio_recorder is not None:
                     self._audio_recorder.pause()
                 if self._sys_muted and self._sys_capture is not None:

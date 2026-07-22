@@ -123,9 +123,13 @@ def aec_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setitem(sys.modules, "sounddevice", fake_sd)
 
     handle = _fake_handle()
-    monkeypatch.setattr(
-        "scarecrow.aec_capture.create_mic_tap_aggregate", lambda mic_uid: handle
-    )
+    created: list[str] = []
+
+    def _create(mic_uid: str) -> MicTapHandle:
+        created.append(mic_uid)
+        return handle
+
+    monkeypatch.setattr("scarecrow.aec_capture.create_mic_tap_aggregate", _create)
     destroyed: list[MicTapHandle] = []
     monkeypatch.setattr(
         "scarecrow.aec_capture.destroy_mic_tap_aggregate",
@@ -137,6 +141,7 @@ def aec_env(monkeypatch: pytest.MonkeyPatch):
         "fake_sd": fake_sd,
         "apm_holder": apm_holder,
         "destroyed": destroyed,
+        "created": created,
     }
 
 
@@ -193,6 +198,167 @@ def test_start_is_idempotent(aec_env) -> None:
 def test_stop_without_start_is_safe() -> None:
     cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
     cap.stop()  # must not raise
+
+
+# ---------------------------------------------------------------------------
+# has_received_callback — cold-start / masked-liveness primitive
+# ---------------------------------------------------------------------------
+
+
+def test_has_received_callback_false_until_first_callback(aec_env) -> None:
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
+    cap.start()
+
+    assert cap.has_received_callback is False
+
+    callback = _get_callback(aec_env["fake_sd"])
+    _push_random_block(callback, 4096, seed=1)
+
+    assert cap.has_received_callback is True
+    cap.stop()
+
+
+def test_has_received_callback_false_before_start() -> None:
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
+    assert cap.has_received_callback is False
+
+
+# ---------------------------------------------------------------------------
+# restart_stream() — lightweight in-place recovery (tier 1)
+#
+# Root-cause regression guard for the 2026-07-22 mid-session AEC recovery
+# postmortem: the first fix attempt (8ea48bd, reverted c1b65b3) always did a
+# full aggregate rebuild (destroy_mic_tap_aggregate -> create_mic_tap_aggregate)
+# to recover a dead capture, which churned the SAME physical mic sub-device
+# the raw AudioRecorder has open on its own stream and triggered a
+# self-sustaining recovery feedback loop between the two watchdogs.
+# restart_stream() must reopen ONLY this capture's own audio stream against
+# the aggregate that already exists -- never touching
+# create_mic_tap_aggregate/destroy_mic_tap_aggregate.
+# ---------------------------------------------------------------------------
+
+
+def test_restart_stream_never_touches_the_aggregate(aec_env) -> None:
+    """The critical negative control: restart_stream() must NOT rebuild the
+    CoreAudio aggregate.
+
+    Without a correct restart_stream() (e.g. if it fell back to
+    destroy_mic_tap_aggregate + create_mic_tap_aggregate like the reverted
+    fix's full rebuild did), ``destroyed`` and ``created`` would each show a
+    second entry here -- that churn is exactly the confirmed feedback-loop
+    trigger this fix exists to avoid.
+    """
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
+    cap.start()
+    assert len(aec_env["created"]) == 1
+
+    cap.restart_stream()
+
+    assert aec_env["created"] == [cap._mic_uid], "aggregate was recreated"
+    assert aec_env["destroyed"] == [], "aggregate was torn down"
+    cap.stop()
+
+
+def test_restart_stream_opens_a_new_stream_on_same_device(aec_env) -> None:
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
+    cap.start()
+    old_stream = cap._stream
+
+    cap.restart_stream()
+
+    assert aec_env["fake_sd"].InputStream.call_count == 2
+    _, kwargs = aec_env["fake_sd"].InputStream.call_args
+    assert kwargs["device"] == aec_env["handle"].device_index
+    assert old_stream.started is False
+    assert old_stream.closed is True
+    assert cap._stream is not old_stream
+    assert cap._stream.started is True
+    cap.stop()
+
+
+def test_restart_stream_resets_first_callback_received(aec_env) -> None:
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
+    cap.start()
+    callback = _get_callback(aec_env["fake_sd"])
+    _push_random_block(callback, 4096, seed=2)
+    assert cap.has_received_callback is True
+
+    cap.restart_stream()
+
+    assert cap.has_received_callback is False
+    new_callback = _get_callback(aec_env["fake_sd"])
+    _push_random_block(new_callback, 4096, seed=3)
+    assert cap.has_received_callback is True
+    cap.stop()
+
+
+def test_restart_stream_is_alive_immediately_after(aec_env) -> None:
+    """A fresh restart must read alive right away (a real, non-zero
+    timestamp), not stale -- mirrors AudioRecorder.restart_stream()."""
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
+    cap.start()
+
+    cap.restart_stream()
+
+    assert cap.is_alive is True
+    cap.stop()
+
+
+def test_restart_stream_without_prior_start_raises(aec_env) -> None:
+    """No aggregate to reopen against -- the caller must fall back to a full
+    rebuild instead (see ScarecrowApp._recover_aec_if_dead tier 2)."""
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
+
+    with pytest.raises(RuntimeError):
+        cap.restart_stream()
+
+    assert aec_env["fake_sd"].InputStream.call_count == 0
+
+
+def test_restart_stream_after_stop_raises(aec_env) -> None:
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
+    cap.start()
+    cap.stop()
+
+    with pytest.raises(RuntimeError):
+        cap.restart_stream()
+
+
+def test_restart_stream_start_failure_leaves_stream_assigned_for_cleanup(
+    aec_env,
+) -> None:
+    """A ``stream.start()`` failure must not orphan the constructed stream.
+
+    Regression guard: ``self._stream`` must be assigned BEFORE ``start()`` is
+    called so a raise there still leaves a reference a later ``stop()`` can
+    close -- without this ordering, the constructed (unstarted) PortAudio
+    stream would be lost in a local variable with nothing to close it.
+    """
+
+    class ExplodingOnStart(FakeInputStream):
+        def start(self) -> None:
+            raise RuntimeError("device gone")
+
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
+    cap.start()
+
+    aec_env["fake_sd"].InputStream.side_effect = lambda **kwargs: ExplodingOnStart(
+        **kwargs
+    )
+    with pytest.raises(RuntimeError):
+        cap.restart_stream()
+
+    assert cap._stream is not None, "constructed stream was not retained"
+    # is_alive itself is masked True here (seconds_since_last_callback's 0.0
+    # sentinel, no callback ever received) -- has_received_callback is the
+    # primitive that tells the real story, exactly why
+    # ScarecrowApp._recover_aec_if_dead consults it too.
+    assert cap.has_received_callback is False
+
+    cap.stop()  # must not raise, and must actually close the orphaned stream
+
+    assert cap._stream is None
+    assert aec_env["destroyed"] == [aec_env["handle"]]
 
 
 # ---------------------------------------------------------------------------
