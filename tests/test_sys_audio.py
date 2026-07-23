@@ -2,6 +2,7 @@
 
 import queue
 import threading
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -953,3 +954,197 @@ def test_sys_frames_dropped_counts_queue_full_when_paused(
     capture._callback_inner(indata, status=None)
 
     assert capture.frames_dropped >= 1
+
+
+# ---------------------------------------------------------------------------
+# Liveness / staleness watchdog primitives
+# (is_alive / has_received_callback / seconds_since_last_callback)
+# ---------------------------------------------------------------------------
+
+
+def test_sys_is_alive_false_before_any_callback(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """Before start() there is no stream and no callback: is_alive is False,
+    has_received_callback is False, and seconds_since_last_callback reads its
+    0.0 sentinel."""
+    from scarecrow.sys_audio import SystemAudioCapture
+
+    capture = SystemAudioCapture(output_path, device=0)
+
+    assert capture.is_alive is False
+    assert capture.has_received_callback is False
+    assert capture.seconds_since_last_callback == 0.0
+
+
+def test_sys_has_received_callback_false_until_first_callback(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """start() resets the flag; the first callback flips it True."""
+    from scarecrow.sys_audio import SystemAudioCapture
+
+    capture = SystemAudioCapture(output_path, device=0)
+    capture.start()
+
+    assert capture.has_received_callback is False
+
+    capture._callback(np.zeros((1024, 2), dtype="int16"), 1024, None, None)
+
+    assert capture.has_received_callback is True
+    capture.stop()
+
+
+def test_sys_is_alive_true_within_threshold_then_false_when_stale(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """is_alive is True after a fresh callback, False once the last callback
+    ages past the staleness threshold."""
+    from scarecrow.sys_audio import STALENESS_THRESHOLD_SECONDS, SystemAudioCapture
+
+    capture = SystemAudioCapture(output_path, device=0)
+    capture.start()
+
+    # A callback marks the stream fresh -> alive.
+    capture._callback(np.zeros((1024, 2), dtype="int16"), 1024, None, None)
+    assert capture.has_received_callback is True
+    assert capture.is_alive is True
+
+    # Back-date the last callback beyond the staleness window (non-zero, so it
+    # does not hit the 0.0 sentinel) -> not alive.
+    capture._last_callback_time = time.monotonic() - (STALENESS_THRESHOLD_SECONDS + 1.0)
+    assert capture.is_alive is False
+
+    capture.stop()
+
+
+# ---------------------------------------------------------------------------
+# restart_stream — in-place stream-only recovery (INV-4 assign-before-start)
+# ---------------------------------------------------------------------------
+
+
+def test_sys_restart_stream_opens_against_passed_device(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """restart_stream opens the new stream on the caller-supplied device_index
+    (NOT self._device), reusing start()'s samplerate/channels/dtype, and
+    updates self._device to follow the move."""
+    from scarecrow.sys_audio import SystemAudioCapture
+
+    mock_sd_module, _ = mock_sd
+    capture = SystemAudioCapture(output_path, device=0)
+    capture.start()
+    assert mock_sd_module.InputStream.call_count == 1
+
+    capture.restart_stream(device_index=7)
+
+    assert mock_sd_module.InputStream.call_count == 2
+    kwargs = mock_sd_module.InputStream.call_args.kwargs
+    assert kwargs["device"] == 7  # caller-supplied, not the original 0
+    assert kwargs["samplerate"] == 48000
+    assert kwargs["channels"] == 2
+    assert kwargs["dtype"] == "int16"
+    assert capture._device == 7  # updated to follow the device
+    capture.stop()
+
+
+def test_sys_restart_stream_resets_start_monotonic(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """restart_stream re-stamps the existing _start_monotonic field (Done-when
+    requirement). A sentinel the monotonic clock can never return proves it
+    actually changed, robust to coarse clock resolution."""
+    from scarecrow.sys_audio import SystemAudioCapture
+
+    capture = SystemAudioCapture(output_path, device=0)
+    capture.start()
+
+    capture._start_monotonic = -999.0
+    capture.restart_stream(device_index=0)
+
+    assert capture._start_monotonic != -999.0
+    assert capture._start_monotonic > 0.0
+    capture.stop()
+
+
+def test_sys_restart_stream_resets_first_callback_received(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """restart_stream clears has_received_callback; a callback on the restarted
+    stream flips it back True."""
+    from scarecrow.sys_audio import SystemAudioCapture
+
+    capture = SystemAudioCapture(output_path, device=0)
+    capture.start()
+    capture._callback(np.zeros((1024, 2), dtype="int16"), 1024, None, None)
+    assert capture.has_received_callback is True
+
+    capture.restart_stream(device_index=0)
+    assert capture.has_received_callback is False
+
+    capture._callback(np.zeros((1024, 2), dtype="int16"), 1024, None, None)
+    assert capture.has_received_callback is True
+    capture.stop()
+
+
+def test_sys_restart_stream_is_alive_false_until_new_callback_proves_revival(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """restart_stream deliberately does NOT reset _last_callback_time (unlike
+    EchoCancelledCapture.restart_stream): is_alive has no thread/handle
+    fallback here, so stamping it fresh on restart would read a still-dead
+    stream as alive for a full staleness window. is_alive must stay False
+    right after restart_stream from a stale state, and only flip True once a
+    genuine callback arrives on the new stream."""
+    from scarecrow.sys_audio import STALENESS_THRESHOLD_SECONDS, SystemAudioCapture
+
+    capture = SystemAudioCapture(output_path, device=0)
+    capture.start()
+    capture._callback(np.zeros((1024, 2), dtype="int16"), 1024, None, None)
+    assert capture.is_alive is True
+
+    # Age the capture past staleness before restarting.
+    capture._last_callback_time = time.monotonic() - (STALENESS_THRESHOLD_SECONDS + 1.0)
+    assert capture.is_alive is False
+
+    capture.restart_stream(device_index=0)
+    assert capture.is_alive is False, (
+        "restart alone must not mask a dead stream as alive"
+    )
+
+    capture._callback(np.zeros((1024, 2), dtype="int16"), 1024, None, None)
+    assert capture.is_alive is True
+    capture.stop()
+
+
+def test_sys_restart_stream_start_failure_leaves_stream_assigned_for_cleanup(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """INV-4: a stream.start() failure during restart must not orphan the
+    constructed stream. self._stream must be assigned BEFORE .start() so a
+    later stop() can still close it -- without that ordering the constructed
+    (unstarted) PortAudio handle would be lost in a local variable. Mirrors
+    test_aec_capture.py's counterpart in spirit.
+    """
+    from scarecrow.sys_audio import SystemAudioCapture
+
+    _, mock_stream = mock_sd
+    capture = SystemAudioCapture(output_path, device=0)
+    capture.start()
+
+    # The next stream constructs fine but explodes on start().
+    mock_stream.start.side_effect = RuntimeError("device gone")
+
+    with pytest.raises(RuntimeError, match="device gone"):
+        capture.restart_stream(device_index=5)
+
+    # The constructed (unstarted) stream must be retained for cleanup.
+    assert capture._stream is not None, "constructed stream was not retained"
+    # No callback ever arrived on the new stream -- has_received_callback is the
+    # primitive that tells the real story (is_alive is masked by the recent
+    # start() timestamp).
+    assert capture.has_received_callback is False
+
+    # stop() must not raise and must actually close the retained stream.
+    mock_stream.start.side_effect = None
+    capture.stop()
+    mock_stream.close.assert_called()

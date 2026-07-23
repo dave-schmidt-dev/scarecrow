@@ -4,6 +4,10 @@ Captures system audio for archival (WAV) and exposes drain methods for
 VAD-driven transcription, mirroring AudioRecorder's buffer interface.
 Stereo input is downmixed to mono for Parakeet.
 
+This capture's open stream can be silently killed by a PortAudio re-init
+elsewhere in the process (``sd._terminate()``/``sd._initialize()``); re-verify
+that hazard with ``scripts/repro_portaudio_reinit_kills_streams.py``.
+
 # TODO: extract shared AudioBuffer with recorder.py
 """
 
@@ -25,6 +29,11 @@ if TYPE_CHECKING:
     import soundfile as sf
 
 log = logging.getLogger(__name__)
+
+# Liveness watchdog: no audio callback within this many seconds -> not alive.
+# Mirrors EchoCancelledCapture.STALENESS_THRESHOLD_SECONDS (aec_capture.py) --
+# a fixed threshold (not a cfg field) is fine for the "stream went dead" check.
+STALENESS_THRESHOLD_SECONDS = 2.0
 
 
 def find_system_audio_device(name: str = "BlackHole") -> int | None:
@@ -80,6 +89,11 @@ class SystemAudioCapture:
         self._rms_decay: float = 0.05
         self._gain: float = 1.0
         self._start_monotonic: float = 0.0
+        # Liveness state: timestamp of the most recent callback and whether any
+        # callback has arrived since (re)start. A later watchdog reads these via
+        # is_alive/has_received_callback to recover a silently-dead stream.
+        self._last_callback_time: float = 0.0
+        self._first_callback_received: bool = False
 
         # Durable-close contract (INV-2: one owner closes; INV-1: no read until closed)
         self._writer_join_timeout: float = 5.0
@@ -158,6 +172,8 @@ class SystemAudioCapture:
                 self._paused = False
 
             self._start_monotonic = time.monotonic()
+            self._last_callback_time = time.monotonic()
+            self._first_callback_received = False
             self._stream.start()
         except Exception:
             # INV-4: failed start() must not leak the SoundFile fd or writer thread.
@@ -209,6 +225,54 @@ class SystemAudioCapture:
                 self._writer_thread = None
 
         return self._output_path
+
+    def restart_stream(self, device_index: int) -> None:
+        """Reopen the capture stream in place against ``device_index``.
+
+        Lightweight recovery for a callback-staleness stall (the stream stopped
+        delivering callbacks without raising). Closes the current stream and
+        opens a fresh ``sd.InputStream`` on the caller-supplied device, using
+        the same sample rate / channels / dtype as ``start()``. Mirrors
+        ``AudioRecorder.restart_stream()`` and
+        ``EchoCancelledCapture.restart_stream()``.
+
+        The caller passes ``device_index`` rather than reusing ``self._device``
+        so recovery can follow a device that has moved to a new sounddevice
+        index. The writer thread and its SoundFile are left untouched -- only
+        the audio stream feeding them is cycled.
+        """
+        import sounddevice as sd
+
+        if self._stream is not None:
+            with contextlib.suppress(Exception):
+                self._stream.stop()
+                self._stream.close()
+            self._stream = None
+
+        stream = sd.InputStream(
+            samplerate=self._sample_rate,
+            channels=self._channels,
+            dtype="int16",
+            device=device_index,
+            callback=self._callback,
+        )
+        # Assign BEFORE start(): if start() raises, self._stream must still
+        # reference the constructed (if unstarted) stream so a subsequent
+        # stop() actually closes it instead of leaking the PortAudio handle in
+        # an orphaned local variable (INV-4 -- the same ordering bug already
+        # found and fixed in EchoCancelledCapture.restart_stream).
+        self._stream = stream
+        self._device = device_index
+        self._first_callback_received = False
+        self._start_monotonic = time.monotonic()
+        # Deliberately NOT resetting _last_callback_time here (unlike
+        # EchoCancelledCapture.restart_stream): is_alive has no thread/handle
+        # fallback on this class, so stamping it fresh would read the
+        # restarted stream as alive for a full staleness window even if the
+        # restart itself didn't actually revive it -- masking a still-dead
+        # stream from a watchdog. Leaving it stale means is_alive only flips
+        # True once a real post-restart callback arrives.
+        stream.start()
 
     @property
     def is_durably_closed(self) -> bool:
@@ -362,6 +426,37 @@ class SystemAudioCapture:
                 return 0.0
             return sum(len(c) for c in self._audio_chunks) / self._sample_rate
 
+    @property
+    def seconds_since_last_callback(self) -> float:
+        """Seconds since the last audio callback. High = stream/device loss."""
+        if self._last_callback_time == 0.0:
+            return 0.0
+        return time.monotonic() - self._last_callback_time
+
+    @property
+    def has_received_callback(self) -> bool:
+        """True if at least one stream callback has arrived since (re)start.
+
+        Lets a caller tell "never warmed up yet" apart from "was alive, now
+        dead": ``seconds_since_last_callback`` returns its 0.0 sentinel the
+        whole time this is False, which would otherwise let ``is_alive`` read
+        True forever for a stream that never produced a single callback.
+        """
+        return self._first_callback_received
+
+    @property
+    def is_alive(self) -> bool:
+        """Stream open ∧ a callback arrived within the staleness window.
+
+        SystemAudioCapture has no processing thread or CoreAudio handle to
+        check (unlike EchoCancelledCapture), so liveness is simply: the stream
+        is open and callbacks are still fresh.
+        """
+        return (
+            self._stream is not None
+            and self.seconds_since_last_callback < STALENESS_THRESHOLD_SECONDS
+        )
+
     # -- Private (audio callback + writer) ------------------------------------
 
     def _callback(
@@ -382,6 +477,12 @@ class SystemAudioCapture:
             log.warning("sys audio device status: %s", status)
 
         with self._lock:
+            # Liveness: a callback fired -> the stream is delivering audio.
+            # Bumped under self._lock (same convention as _held_peak/_held_rms)
+            # and before the recording/paused early-returns so staleness
+            # reflects stream health, not recording state.
+            self._last_callback_time = time.monotonic()
+            self._first_callback_received = True
             if not self._recording:
                 return
             if self._paused:

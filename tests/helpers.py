@@ -18,10 +18,17 @@ def _mock_sys_capture() -> MagicMock:
     # attributes leaking into _check_recorder_warnings' `frames_dropped > 0`.
     mock.disk_write_failed = False
     mock.frames_dropped = 0
+    # _check_sys_capture_loss liveness surface — default "healthy" so tests
+    # not exercising that watchdog aren't affected (mirrors _mock_aec's
+    # is_alive/has_received_callback defaults in test_app_aec_routing.py).
+    mock.is_alive = True
+    mock.has_received_callback = True
+    mock._start_monotonic = 0.0
     mock.start.return_value = None
     mock.stop.return_value = None
     mock.pause.return_value = None
     mock.resume.return_value = None
+    mock.restart_stream.return_value = None
     mock.drain_to_silence.return_value = None
     mock.drain_buffer.return_value = None
     return mock

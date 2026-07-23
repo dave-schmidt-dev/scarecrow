@@ -24,7 +24,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from scarecrow.app import AppState, ScarecrowApp
-from tests.helpers import _app, _mock_recorder, _mock_sys_capture
+from tests.helpers import _app, _mock_recorder, _mock_sys_capture, _mock_transcriber
 
 
 def _mock_aec(
@@ -438,6 +438,36 @@ async def test_start_recording_aec_alive_becomes_stt_source(
         assert app.state is AppState.RECORDING
         assert app._aec_capture is live_aec
         assert app._stt_mic_source() is live_aec
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_start_recording_passes_preset_mic_tap_handle_to_aec(
+    mock_session_cls, mock_recorder_cls, mock_aec_cls
+) -> None:
+    """The pre-built mic_tap_handle (2026-07-22 sys-audio-silence fix —
+    created in __main__ before any sounddevice stream opens) must be
+    threaded through to EchoCancelledCapture's construction as-is, and
+    consumed (cleared to None) so nothing later could reuse a one-shot
+    startup handle."""
+    mock_session_cls.return_value = MagicMock()
+    mock_recorder_cls.return_value = _mock_recorder()
+    live_aec = _mock_aec(is_alive=True)
+    mock_aec_cls.return_value = live_aec
+
+    sentinel_handle = object()
+    app = ScarecrowApp(transcriber=_mock_transcriber(), mic_tap_handle=sentinel_handle)
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    app._aec_enabled = True
+    async with app.run_test() as pilot:
+        app = pilot.app  # type: ignore[assignment]
+        app._start_recording()  # no-op: on_mount already started it
+        await pilot.pause(delay=0.3)
+
+        _, kwargs = mock_aec_cls.call_args
+        assert kwargs["mic_tap_handle"] is sentinel_handle
+        assert app._mic_tap_handle is None
 
 
 # ---------------------------------------------------------------------------

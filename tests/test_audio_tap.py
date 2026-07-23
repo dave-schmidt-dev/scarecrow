@@ -542,6 +542,100 @@ def test_create_system_tap_consecutive_calls_produce_different_names() -> None:
 
 
 # ---------------------------------------------------------------------------
+# revalidate_tap_index() — 2026-07-22 sys-audio-silence follow-up
+#
+# Creating the mic+tap aggregate right after the system tap can force its
+# own PortAudio re-init (fresh UUID, essentially never already cached),
+# which rebuilds PortAudio's ENTIRE device list — silently renumbering the
+# system tap's already-resolved device_index too. revalidate_tap_index()
+# re-scans by name (no re-init of its own) to catch and correct this.
+# ---------------------------------------------------------------------------
+
+
+def test_revalidate_returns_same_handle_when_index_still_correct() -> None:
+    from scarecrow.audio_tap import revalidate_tap_index
+
+    handle = TapHandle(
+        tap_id=1, aggregate_id=2, device_index=0, device_name="Scarecrow Tap abc123"
+    )
+
+    def _query(index=None):
+        if index is None:
+            return [{"name": "Scarecrow Tap abc123", "max_input_channels": 2}]
+        # revalidate_tap_index must only ever use the no-arg (full-list) form
+        # of query_devices(). Querying by a stale/out-of-range index raises
+        # PortAudioError against real sounddevice (confirmed empirically) --
+        # it does not return gracefully -- so the indexed form must never be
+        # called here.
+        raise AssertionError("revalidate_tap_index must not query by index")
+
+    with patch("sounddevice.query_devices", side_effect=_query):
+        result = revalidate_tap_index(handle)
+
+    assert result is handle
+
+
+def test_revalidate_relocates_index_after_renumbering() -> None:
+    """The core regression guard: index 1 now belongs to a DIFFERENT device
+    (e.g. the freshly created mic+tap aggregate) — the tap itself moved to
+    index 2. revalidate_tap_index must find it there, not trust index 1."""
+    from scarecrow.audio_tap import revalidate_tap_index
+
+    handle = TapHandle(
+        tap_id=1, aggregate_id=2, device_index=1, device_name="Scarecrow Tap abc123"
+    )
+    # List position == device index, matching real sounddevice.query_devices()
+    # semantics (enumerate() below relies on that).
+    device_list = [
+        {"name": "Built-in Microphone", "max_input_channels": 1},
+        {"name": "Scarecrow MicTap xyz789", "max_input_channels": 3},  # now at 1
+        {"name": "Scarecrow Tap abc123", "max_input_channels": 2},  # relocated to 2
+    ]
+
+    def _query(index=None):
+        if index is None:
+            return device_list
+        raise AssertionError("revalidate_tap_index must not query by index")
+
+    with patch("sounddevice.query_devices", side_effect=_query):
+        result = revalidate_tap_index(handle)
+
+    assert result is not None
+    assert result.device_index == 2
+    assert result.device_name == "Scarecrow Tap abc123"
+    assert result.tap_id == handle.tap_id
+    assert result.aggregate_id == handle.aggregate_id
+
+
+def test_revalidate_returns_none_when_device_vanished() -> None:
+    """Regression guard for the query_devices(index) hazard: a stale index
+    past the end of a SHRUNKEN device list (e.g. a device unplugged in the
+    window between resolution and revalidation) must degrade to None, not
+    raise. Real sounddevice.query_devices(index) raises PortAudioError for
+    an out-of-range index rather than returning gracefully -- confirmed
+    empirically -- so query_devices is patched to match that behavior here
+    instead of the no-op dict the original (buggy) version of this test used."""
+    import sounddevice as sd
+
+    from scarecrow.audio_tap import revalidate_tap_index
+
+    handle = TapHandle(
+        tap_id=1, aggregate_id=2, device_index=7, device_name="Scarecrow Tap abc123"
+    )
+    device_list = [{"name": "Built-in Microphone", "max_input_channels": 1}]
+
+    def _query(index=None):
+        if index is None:
+            return device_list
+        raise sd.PortAudioError(f"Error querying device {index}")
+
+    with patch("sounddevice.query_devices", side_effect=_query):
+        result = revalidate_tap_index(handle)
+
+    assert result is None
+
+
+# ---------------------------------------------------------------------------
 # _lookup_running_app_name() — AppKit import failure degrades gracefully
 # ---------------------------------------------------------------------------
 

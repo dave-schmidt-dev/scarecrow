@@ -135,9 +135,17 @@ class EchoCancelledCapture:
         *,
         mic_uid: str = "BuiltInMicrophoneDevice",
         cfg: Config | None = None,
+        mic_tap_handle: MicTapHandle | None = None,
     ) -> None:
         self._mic_uid = mic_uid
         self._cfg = cfg or config.config
+        # Pre-built handle (created before any sounddevice stream opened —
+        # see __main__.py / ScarecrowApp._start_recording). Consumed by the
+        # first start() call and cleared; a caller that doesn't supply one
+        # (e.g. _build_fresh_aec's mid-session rebuild, or a direct/test
+        # construction) gets today's unchanged behavior: start() builds its
+        # own aggregate via create_mic_tap_aggregate().
+        self._preset_handle = mic_tap_handle
 
         # Cleaned-mic VAD buffer -- float32 @ APM_SAMPLE_RATE in, resampled
         # to the STT rate on drain (PM-5's shared finalize_audio, via
@@ -178,6 +186,12 @@ class EchoCancelledCapture:
     def start(self) -> None:
         """Build the aggregate + APM and open the capture stream.
 
+        Uses the preset ``mic_tap_handle`` from ``__init__`` if one was
+        given (the startup path — see ``ScarecrowApp._start_recording``),
+        otherwise builds a fresh aggregate here via
+        ``create_mic_tap_aggregate`` (the mid-session rebuild path, e.g.
+        ``ScarecrowApp._build_fresh_aec``).
+
         INV-4: never raises. Any failure (missing ``livekit``, aggregate
         construction failure, stream-open failure) leaves this capture dead
         (``is_alive`` False, drains return ``None``) so callers fall back to
@@ -196,7 +210,11 @@ class EchoCancelledCapture:
             return
         self._rtc = rtc
 
-        handle = create_mic_tap_aggregate(self._mic_uid)
+        if self._preset_handle is not None:
+            handle = self._preset_handle
+            self._preset_handle = None
+        else:
+            handle = create_mic_tap_aggregate(self._mic_uid)
         if handle is None:
             log.warning(
                 "mic+tap aggregate unavailable — signal-level AEC disabled "
@@ -279,12 +297,19 @@ class EchoCancelledCapture:
         Deliberately does NOT call ``destroy_mic_tap_aggregate`` /
         ``create_mic_tap_aggregate``: the 2026-07-22 postmortem (see
         ``ScarecrowApp._recover_aec_if_dead``) confirmed that rebuilding the
-        mic+tap CoreAudio aggregate churns the SAME physical built-in mic
-        sub-device the raw ``AudioRecorder`` has open on its own independent
-        PortAudio stream, disrupting it and triggering a self-sustaining
-        recovery feedback loop between the two watchdogs. Reopening only
-        this capture's stream against the aggregate that already exists
-        avoids that class of disruption entirely.
+        mic+tap CoreAudio aggregate calls ``create_mic_tap_aggregate`` ->
+        ``_find_sounddevice_index``, which -- whenever the brand-new
+        aggregate (always a fresh UID) isn't yet in PortAudio's cached device
+        list -- forces a full ``sd._terminate()``/``sd._initialize()``
+        cycle. That reinit silently kills ANY other already-open
+        ``sounddevice`` stream in the process (proven directly: a stream's
+        callback simply stops firing, no exception, no status flag) --
+        not just the raw ``AudioRecorder``'s, but ``SystemAudioCapture``'s
+        independent stream too -- disrupting whichever ones happen to be
+        open at that moment and triggering a self-sustaining recovery
+        feedback loop between their watchdogs. Reopening only this
+        capture's stream against the aggregate that already exists avoids
+        that class of disruption entirely.
 
         Raises ``RuntimeError`` if there is no aggregate to reopen against
         (``start()`` never succeeded, or ``stop()`` already tore it down) --

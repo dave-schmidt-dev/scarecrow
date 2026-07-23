@@ -40,6 +40,11 @@ class TapHandle:
     tap_id: int  # AudioObjectID from AudioHardwareCreateProcessTap
     aggregate_id: int  # AudioObjectID from AudioHardwareCreateAggregateDevice
     device_index: int  # sounddevice device index
+    # PortAudio device name backing device_index, e.g. "Scarecrow Tap ab12cd34".
+    # Empty for handles built without it (older call sites, most tests) --
+    # only needed by revalidate_tap_index. Defaulted so those call sites
+    # don't need updating.
+    device_name: str = ""
 
 
 def _check_macos_version() -> bool:
@@ -77,6 +82,8 @@ def _find_sounddevice_index(aggregate_id: int, name: str) -> int | None:
 
     # Device not found — PortAudio cached its device list before the
     # aggregate was created.  Force a full re-init to pick up the new device.
+    # NOTE: this re-init silently kills any other open sounddevice.InputStream
+    # in the process; re-verify with scripts/repro_portaudio_reinit_kills_streams.py.
     log.debug("Device '%s' not in PortAudio cache, forcing re-init", name)
     try:
         sd._terminate()
@@ -86,6 +93,60 @@ def _find_sounddevice_index(aggregate_id: int, name: str) -> int | None:
         return None
 
     return _scan()
+
+
+def revalidate_tap_index(handle: TapHandle) -> TapHandle | None:
+    """Re-check ``handle.device_index`` against the current device list.
+
+    ``_find_sounddevice_index``'s re-init (``sd._terminate()``/``sd._initialize()``)
+    rebuilds PortAudio's ENTIRE device list, which can silently renumber a
+    device index resolved *before* the re-init -- including one belonging to
+    an unrelated aggregate created earlier in the same startup sequence.
+    Confirmed via headless repro (2026-07-22 sys-audio-silence follow-up):
+    creating the system tap first, then the mic+tap aggregate, left the
+    system tap's already-resolved index pointing at the NEW mic+tap device
+    instead, with the tap silently relocated elsewhere.
+
+    Call this after creating a second aggregate (e.g. the mic+tap
+    aggregate) whose own index resolution may have forced a re-init. No
+    re-init is forced here -- by the time this runs, the other aggregate's
+    creation has already produced a fresh, complete device list, so a plain
+    re-scan by name is enough to relocate (or confirm) ``handle``.
+
+    Returns the same handle if ``device_index`` is still correct, an
+    updated handle (new ``device_index``) if it moved, or ``None`` if the
+    device can no longer be found at all (should not normally happen, since
+    the aggregate itself hasn't been destroyed).
+    """
+    import dataclasses
+
+    import sounddevice as sd
+
+    # Always scan the no-arg device list rather than querying
+    # handle.device_index directly: a stale index past the end of a
+    # shrunken list raises PortAudioError (confirmed empirically) instead of
+    # returning gracefully, which would crash startup instead of degrading.
+    for i, dev in enumerate(sd.query_devices()):
+        if (
+            dev.get("max_input_channels", 0) > 0
+            and dev.get("name") == handle.device_name
+        ):
+            if i == handle.device_index:
+                return handle
+            log.warning(
+                "Tap device '%s' index moved from %d to %d "
+                "(a later PortAudio re-init reshuffled indices)",
+                handle.device_name,
+                handle.device_index,
+                i,
+            )
+            return dataclasses.replace(handle, device_index=i)
+
+    log.warning(
+        "Tap device '%s' no longer found after re-init -- degrading",
+        handle.device_name,
+    )
+    return None
 
 
 def create_system_tap(focus_pid: int | None = None) -> TapHandle | None:
@@ -241,6 +302,7 @@ def create_system_tap(focus_pid: int | None = None) -> TapHandle | None:
         tap_id=tap_id,
         aggregate_id=aggregate_id,
         device_index=device_index,
+        device_name=agg_name,
     )
     _active_handle = handle
     atexit.register(_atexit_cleanup)

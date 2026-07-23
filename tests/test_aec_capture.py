@@ -201,6 +201,76 @@ def test_stop_without_start_is_safe() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Preset mic_tap_handle — startup pre-build path (2026-07-22 sys-audio-silence
+# fix). ScarecrowApp/__main__ builds the mic+tap aggregate BEFORE any
+# sounddevice stream opens and hands it in here, so start() must use it
+# as-is rather than calling create_mic_tap_aggregate() itself — that call's
+# own PortAudio re-init can silently kill other already-open streams
+# (raw mic, system tap) once a session is underway.
+# ---------------------------------------------------------------------------
+
+
+def _preset_handle() -> MicTapHandle:
+    return MicTapHandle(
+        tap_id=10,
+        tap_uuid="preset-tap-uuid",
+        aggregate_id=20,
+        aggregate_uid="com.scarecrow.mictap-preset",
+        aggregate_name="Scarecrow MicTap preset",
+        device_index=7,
+        mic_uid="BuiltInMicrophoneDevice",
+        mic_channels=MIC_CHANNELS,
+        tap_channels=TAP_CHANNELS,
+    )
+
+
+def test_start_with_preset_handle_skips_create_mic_tap_aggregate(aec_env) -> None:
+    preset = _preset_handle()
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000), mic_tap_handle=preset)
+
+    cap.start()
+
+    assert aec_env["created"] == [], "create_mic_tap_aggregate must not be called"
+    assert cap.is_alive
+    _, kwargs = aec_env["fake_sd"].InputStream.call_args
+    assert kwargs["device"] == preset.device_index
+    cap.stop()
+
+
+def test_start_with_preset_handle_consumes_it_once(aec_env) -> None:
+    """The preset handle is one-shot: start() clears it after use so nothing
+    downstream can accidentally reuse an already-consumed handle."""
+    preset = _preset_handle()
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000), mic_tap_handle=preset)
+
+    cap.start()
+
+    assert cap._preset_handle is None
+    cap.stop()
+
+
+def test_stop_destroys_preset_handle(aec_env) -> None:
+    preset = _preset_handle()
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000), mic_tap_handle=preset)
+    cap.start()
+
+    cap.stop()
+
+    assert aec_env["destroyed"] == [preset]
+
+
+def test_no_preset_handle_falls_back_to_create_mic_tap_aggregate(aec_env) -> None:
+    """No preset given (mid-session rebuild / direct construction) — today's
+    unchanged behavior: start() builds its own aggregate."""
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
+
+    cap.start()
+
+    assert aec_env["created"] == [cap._mic_uid]
+    cap.stop()
+
+
+# ---------------------------------------------------------------------------
 # has_received_callback — cold-start / masked-liveness primitive
 # ---------------------------------------------------------------------------
 

@@ -105,6 +105,141 @@ def test_main_finally_uses_app_cleanup_hook(tmp_path: Path) -> None:
     fake_app.post_exit_cleanup.assert_called_once_with()
 
 
+def test_main_builds_mic_tap_aggregate_before_scarecrow_app(tmp_path: Path) -> None:
+    """The mic+tap aggregate (signal-level AEC) must be built and its
+    sounddevice index resolved BEFORE ScarecrowApp is constructed — i.e.
+    before any sounddevice stream can be opened.
+
+    Regression guard (2026-07-22 sys-audio-silence postmortem): building
+    this aggregate later, inside ScarecrowApp._start_recording (after the
+    raw mic + system-tap streams are already open), lets
+    create_mic_tap_aggregate's own PortAudio index-resolution reinit
+    silently kill those already-open streams with no error surfaced. This
+    asserts the ORDERING invariant via call-order tracking, not just that
+    the call happens somewhere.
+    """
+    from scarecrow import __main__
+
+    call_order: list[str] = []
+    sentinel_handle = object()
+
+    def _fake_create_mic_tap(*args, **kwargs):
+        call_order.append("create_mic_tap_aggregate")
+        return sentinel_handle
+
+    fake_transcriber = MagicMock()
+    fake_transcriber.prepare.return_value = None
+    fake_transcriber.preload_batch_model.return_value = None
+    fake_app = MagicMock()
+    fake_app.run.side_effect = KeyboardInterrupt()
+    fake_app._discard_mode = False
+    fake_app._shutdown_summary = ""
+
+    def _fake_app_ctor(*args, **kwargs):
+        call_order.append("ScarecrowApp")
+        return fake_app
+
+    with (
+        patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
+        patch("scarecrow.__main__.Path.home", return_value=tmp_path),
+        patch("scarecrow.audio_tap.create_system_tap", return_value=None),
+        patch(
+            "scarecrow.audio_tap.create_mic_tap_aggregate",
+            side_effect=_fake_create_mic_tap,
+        ),
+        patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
+        patch("scarecrow.app.ScarecrowApp", side_effect=_fake_app_ctor) as mock_app_cls,
+        patch("scarecrow.__main__._wait_for_enter_or_timeout"),
+    ):
+        __main__.main()
+
+    assert call_order == ["create_mic_tap_aggregate", "ScarecrowApp"], (
+        "mic+tap aggregate must be fully built before ScarecrowApp is "
+        f"constructed, got order: {call_order}"
+    )
+    _, kwargs = mock_app_cls.call_args
+    assert kwargs["mic_tap_handle"] is sentinel_handle
+
+
+def test_main_revalidates_tap_handle_after_mic_tap_creation(tmp_path: Path) -> None:
+    """tap_handle must be re-validated AFTER create_mic_tap_aggregate() runs,
+    and the REVALIDATED handle (not the original) must reach ScarecrowApp.
+
+    Regression guard (2026-07-22 sys-audio-silence follow-up): creating the
+    mic+tap aggregate can force its own PortAudio re-init, which rebuilds
+    the device list and can silently renumber the system tap's
+    already-resolved device_index. Confirmed via headless repro: an index
+    resolved before that re-init pointed at the WRONG (new) device
+    afterward. revalidate_tap_index() must run between the two creates and
+    ScarecrowApp, and its result — not the stale original — must be used.
+    """
+    from scarecrow import __main__
+    from scarecrow.audio_tap import TapHandle
+
+    call_order: list[str] = []
+    original_handle = TapHandle(
+        tap_id=1, aggregate_id=2, device_index=7, device_name="Scarecrow Tap orig"
+    )
+    revalidated_handle = TapHandle(
+        tap_id=1, aggregate_id=2, device_index=8, device_name="Scarecrow Tap orig"
+    )
+
+    def _fake_create_system_tap(*args, **kwargs):
+        call_order.append("create_system_tap")
+        return original_handle
+
+    def _fake_create_mic_tap(*args, **kwargs):
+        call_order.append("create_mic_tap_aggregate")
+        return object()
+
+    def _fake_revalidate(handle):
+        call_order.append("revalidate_tap_index")
+        assert handle is original_handle
+        return revalidated_handle
+
+    fake_transcriber = MagicMock()
+    fake_transcriber.prepare.return_value = None
+    fake_transcriber.preload_batch_model.return_value = None
+    fake_app = MagicMock()
+    fake_app.run.side_effect = KeyboardInterrupt()
+    fake_app._discard_mode = False
+    fake_app._shutdown_summary = ""
+
+    def _fake_app_ctor(*args, **kwargs):
+        call_order.append("ScarecrowApp")
+        return fake_app
+
+    with (
+        patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
+        patch("scarecrow.__main__.Path.home", return_value=tmp_path),
+        patch(
+            "scarecrow.audio_tap.create_system_tap",
+            side_effect=_fake_create_system_tap,
+        ),
+        patch(
+            "scarecrow.audio_tap.create_mic_tap_aggregate",
+            side_effect=_fake_create_mic_tap,
+        ),
+        patch(
+            "scarecrow.audio_tap.revalidate_tap_index",
+            side_effect=_fake_revalidate,
+        ),
+        patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
+        patch("scarecrow.app.ScarecrowApp", side_effect=_fake_app_ctor) as mock_app_cls,
+        patch("scarecrow.__main__._wait_for_enter_or_timeout"),
+    ):
+        __main__.main()
+
+    assert call_order == [
+        "create_system_tap",
+        "create_mic_tap_aggregate",
+        "revalidate_tap_index",
+        "ScarecrowApp",
+    ], f"got order: {call_order}"
+    _, kwargs = mock_app_cls.call_args
+    assert kwargs["tap_handle"] is revalidated_handle
+
+
 def test_main_calls_preload_batch_model(tmp_path: Path) -> None:
     """main() must call transcriber.preload_batch_model() during startup."""
     from scarecrow import __main__

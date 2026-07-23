@@ -422,6 +422,7 @@ class ScarecrowApp(App[None]):
         mic_muted: bool = False,
         sys_muted: bool = False,
         tap_handle: object | None = None,
+        mic_tap_handle: object | None = None,
         session_dir_name: str | None = None,
     ) -> None:
         super().__init__()
@@ -488,6 +489,15 @@ class ScarecrowApp(App[None]):
         self._aec_recovery_abandoned: bool = False
         self._sys_audio_enabled = sys_audio
         self._sys_capture: SystemAudioCapture | None = None
+        # _check_sys_capture_loss's own recovery state — mirrors the AEC
+        # tier-1 fields above (backoff timestamp, warn-once latch, give-up
+        # counter/abandon latch), scoped to the standalone sys-only Process
+        # Tap capture instead of the mic+tap aggregate. See Task A.2 in
+        # .plans/scarecrow/sys-audio-silent-death-fix-2026-07-23-tasks.md.
+        self._last_sys_capture_recovery_time: float = 0.0
+        self._sys_capture_recovery_failing: bool = False
+        self._sys_capture_recovery_failures: int = 0
+        self._sys_capture_recovery_abandoned: bool = False
         self._transcriber: Transcriber | None = transcriber
         self._status_message: str = ""
         self._status_is_error = False
@@ -537,6 +547,14 @@ class ScarecrowApp(App[None]):
         )
         self._sys_device_id: int | None = None
         self._tap_handle = tap_handle  # TapHandle from audio_tap.py (pre-created)
+        # MicTapHandle from audio_tap.py, pre-created in __main__ (before any
+        # sounddevice stream opens) so EchoCancelledCapture.start() doesn't
+        # have to build it itself mid-_start_recording, after the raw mic and
+        # sys-tap streams already exist. Consumed (set to None) the first
+        # time _start_recording constructs an EchoCancelledCapture — it's a
+        # one-shot handle for THIS process's first session only; any later
+        # rebuild (_build_fresh_aec) always builds its own fresh aggregate.
+        self._mic_tap_handle = mic_tap_handle
         self._sys_focus_pid: int | None = None  # None = system-wide; writer: Task 3.1
         self._mic_device_id: int | None = None  # tracks active mic device for menu
         # CoreAudio device count at the last PortAudio (re)sync. CoreAudio is
@@ -647,6 +665,12 @@ class ScarecrowApp(App[None]):
     # recovery for the rest of the session instead of re-churning the shared
     # aggregate every _AEC_FULL_REBUILD_BACKOFF seconds indefinitely.
     _AEC_MAX_REBUILD_ATTEMPTS: ClassVar[int] = 3
+    # Give-up backstop for _check_sys_capture_loss, mirroring
+    # _AEC_MAX_REBUILD_ATTEMPTS. Single-tier (revalidate_tap_index +
+    # restart_stream only, no full CoreAudio tap rebuild — see that
+    # method's docstring), so this counts consecutive recovery attempts,
+    # not rebuild dispatches.
+    _SYS_CAPTURE_MAX_RECOVERY_ATTEMPTS: ClassVar[int] = 3
     OVERLAY_MAX_LINES: ClassVar[int] = (
         30  # internal cap; CSS max-height bounds visible rows
     )
@@ -734,6 +758,7 @@ class ScarecrowApp(App[None]):
             self._elapsed = int(time.monotonic() - self._recording_start_time)
         self._check_recorder_warnings()
         self._check_device_loss()
+        self._check_sys_capture_loss()
         self._recover_aec_if_dead()
         if self.state is AppState.RECORDING:
             self._check_segment_boundary()
@@ -1064,6 +1089,148 @@ class ScarecrowApp(App[None]):
             log.exception("Failed to restart audio stream")
             self._set_status(f"Mic reconnect failed: {exc}", error=True)
 
+    def _check_sys_capture_loss(self) -> None:
+        """Recover the standalone sys-audio capture when it has gone dead mid-session.
+
+        2026-07-23 sys-audio-silent-death fix, Task A.2. Root cause: the
+        standalone sys-only Process Tap (``self._tap_handle`` /
+        ``self._sys_capture``, used for archival) is rebuilt differently from
+        the mic+tap AEC aggregate on a mid-session device-topology refresh.
+        ``_sync_audio_devices_if_stale`` runs ``devices.refresh_devices()``
+        (which opens a fresh sys stream against a re-resolved index) and THEN
+        ``_build_fresh_aec()`` — whose new ``EchoCancelledCapture`` typically
+        constructs a brand-new mic+tap aggregate not yet in PortAudio's
+        device cache, forcing a SECOND ``sd._terminate()``/``sd._initialize()``
+        cycle. That second re-init silently kills every other already-open
+        ``sounddevice`` stream in the process (proven by
+        ``scripts/repro_portaudio_reinit_kills_streams.py``) — including the
+        sys stream ``refresh_devices()`` just opened moments earlier. The raw
+        mic recorder suffers the identical kill but recovers because
+        ``_check_device_loss`` is already wired into ``_tick`` and calls its
+        own ``restart_stream()``; the sys capture had no equivalent watchdog,
+        so once killed it stayed silent for the rest of the session (owner
+        hardware test, 2026-07-23, ``audio_sys_seg3.flac`` = 114-byte empty
+        FLAC container).
+
+        Single-tier recovery (deliberately, unlike AEC's two-tier design):
+        ``revalidate_tap_index(self._tap_handle)`` re-scans the tap's
+        PortAudio index by name (cheap, on-loop, no CoreAudio object
+        touched) and ``SystemAudioCapture.restart_stream()`` reopens ONLY
+        the sys capture's own stream against that index — mirroring
+        ``_check_device_loss`` calling the raw recorder's ``restart_stream()``
+        directly for the identical class of same-topology callback-staleness
+        stall. There is no tier-2 full tap rebuild here: nothing else shares
+        this tap's CoreAudio object the way the raw mic shares AEC's
+        aggregate, so there is no disruptive-churn hazard to defer against,
+        and the plan deliberately scopes a full ``rebuild_system_tap()``
+        escalation out of this task pending the owner hardware re-test
+        (Task A.3) confirming whether the lighter recovery is sufficient.
+
+        Cold-start / warm-up grace: mirrors ``_check_device_loss``'s and
+        ``_recover_aec_if_dead``'s 10s leniency during the first 10 seconds
+        of a session, applied against THIS capture instance's own
+        ``_start_monotonic`` (per-instance only — deliberately NOT also
+        gated on session ``_elapsed``; the two are mutually exclusive and
+        only the per-instance one is correct once the capture has already
+        been restarted mid-session).
+
+        Give-up backstop: mirrors ``_aec_full_rebuild_failures`` /
+        ``_AEC_MAX_REBUILD_ATTEMPTS`` / ``_aec_recovery_abandoned``. Counts
+        consecutive recovery attempts (revalidate+restart, or a failed
+        revalidate alone) that have not yet reached a confirmed-alive
+        capture; once it reaches ``_SYS_CAPTURE_MAX_RECOVERY_ATTEMPTS``,
+        recovery is abandoned for the rest of THIS session — no more
+        attempts, one clearly distinct warning naming the audio menu as a
+        manual fallback (SR-4: a named scope boundary, not a dead end).
+        Only confirmed real liveness resets the counter; ``_start_recording``
+        resets both it and the abandon latch for a genuinely new session.
+        """
+        if self.state is not AppState.RECORDING or self._rotation_pending:
+            return
+        if self._sys_muted:
+            return
+        if self._sys_capture_recovery_abandoned:
+            return
+
+        sys_capture = self._sys_capture
+        if sys_capture is None:
+            return
+
+        now = time.monotonic()
+        # Same widened cold-start threshold _check_device_loss/
+        # _recover_aec_if_dead use, applied to this capture's own start time.
+        threshold = self._DEVICE_LOSS_THRESHOLD
+        if getattr(self, "_elapsed", 10) < 10:
+            threshold = 10.0
+
+        if sys_capture.is_alive and sys_capture.has_received_callback:
+            self._sys_capture_recovery_failing = False
+            self._sys_capture_recovery_failures = 0
+            return
+        if now - sys_capture._start_monotonic < threshold:
+            # Still within this instance's own warm-up window.
+            return
+
+        if now - self._last_sys_capture_recovery_time < self._DEVICE_LOSS_THRESHOLD:
+            return
+        self._last_sys_capture_recovery_time = now
+
+        # INV-6: surface the drop so a silently-dead sys capture can't hide
+        # as a clean-looking (but empty) archive. Warn-once per episode.
+        if not self._sys_capture_recovery_failing:
+            self._sys_capture_recovery_failing = True
+            log.warning(
+                "System audio capture went dead mid-session — attempting recovery"
+            )
+            self._warn_transcript("System audio dropped — recovering capture")
+        else:
+            log.debug(
+                "Sys capture recovery retry (still dead since last episode start)"
+            )
+
+        if (
+            self._sys_capture_recovery_failures
+            >= self._SYS_CAPTURE_MAX_RECOVERY_ATTEMPTS
+        ):
+            if not self._sys_capture_recovery_abandoned:
+                self._sys_capture_recovery_abandoned = True
+                log.warning(
+                    "System audio failed to recover after %d attempts — "
+                    "staying silent for the rest of this session",
+                    self._sys_capture_recovery_failures,
+                )
+                self._warn_transcript(
+                    "System audio failed to recover after multiple attempts — "
+                    "reselecting the source from the audio menu (Ctrl+V) may "
+                    "recover it"
+                )
+            return
+        self._sys_capture_recovery_failures += 1
+
+        if self._tap_handle is None:
+            return
+
+        from scarecrow.audio_tap import revalidate_tap_index
+
+        new_handle = revalidate_tap_index(self._tap_handle)
+        if new_handle is None:
+            # PM-4: a failed revalidation is NOT a device index to restart
+            # against — counted above as a failed attempt; skip the restart
+            # this tick and retry (subject to backoff) on a later one.
+            return
+        self._tap_handle = new_handle
+        # Keep _sys_device_id in lockstep with the handle (matches the two
+        # other index-update sites, _sync_audio_devices_if_stale and
+        # action_sys_focus) — otherwise a moved tap index stays excluded
+        # from the Ctrl+V mic menu's name filter under its OLD index while
+        # that index has since become a real, selectable mic.
+        self._sys_device_id = new_handle.device_index
+
+        try:
+            sys_capture.restart_stream(new_handle.device_index)
+        except Exception:
+            log.exception("Sys capture restart_stream failed")
+
     def _recover_aec_if_dead(self) -> None:
         """Recover the cleaned-mic AEC capture when it has gone dead mid-session.
 
@@ -1071,12 +1238,21 @@ class ScarecrowApp(App[None]):
         fix attempt (``8ea48bd``, reverted ``c1b65b3``) always did a full
         CoreAudio aggregate rebuild (``destroy_mic_tap_aggregate`` ->
         ``create_mic_tap_aggregate``) on any dead capture. Owner hardware
-        re-test found that rebuild churns the SAME physical built-in mic
-        sub-device the raw ``AudioRecorder`` has open on its own independent
-        PortAudio stream — disrupting it, which tripped ``_check_device_loss``'s
+        re-test found that rebuild disrupts the raw ``AudioRecorder``'s own
+        independent PortAudio stream — which tripped ``_check_device_loss``'s
         own ``restart_stream()`` ~3s later, which re-killed the freshly-rebuilt
         AEC capture: a self-sustaining feedback loop (continuous warning
         storm, near-total transcription outage for the rest of the session).
+        Root cause, confirmed later (2026-07-22 sys-audio-silence
+        investigation): ``create_mic_tap_aggregate``'s new (always
+        fresh-UID) aggregate is typically not yet in PortAudio's cached
+        device list, so ``_find_sounddevice_index`` forces a full
+        ``sd._terminate()``/``sd._initialize()`` cycle — and that reinit
+        silently kills EVERY other already-open ``sounddevice`` stream in
+        the process (proven by direct repro), not specifically "the same
+        physical mic sub-device". It happened to hit the raw recorder here;
+        the same mechanism was later found to just as easily kill
+        ``SystemAudioCapture``'s independent stream instead.
 
         Tier 1 (default, on-loop, cheap): ``EchoCancelledCapture.restart_stream()``
         reopens ONLY the AEC's own audio stream against the aggregate that
@@ -1636,13 +1812,24 @@ class ScarecrowApp(App[None]):
             except Exception:
                 log.warning("Failed to start system audio capture", exc_info=True)
                 self._sys_capture = None
+            # A brand-new session gets a clean slate on the sys-capture
+            # give-up backstop too — scoped to THIS session's recovery
+            # attempts, not persisted across sessions (mirrors the AEC
+            # give-up reset below).
+            self._last_sys_capture_recovery_time = 0.0
+            self._sys_capture_recovery_failing = False
+            self._sys_capture_recovery_failures = 0
+            self._sys_capture_recovery_abandoned = False
 
         # Signal-level AEC (Stage C) — construct the cleaned-mic capture after
         # the raw recorder + tap exist. INV-4: start() never raises; on any
         # failure is_alive stays False and STT routes through the raw recorder
         # for this session. AEC never blocks recording.
         if self._aec_enabled:
-            self._aec_capture = EchoCancelledCapture(cfg=self._cfg)
+            self._aec_capture = EchoCancelledCapture(
+                cfg=self._cfg, mic_tap_handle=self._mic_tap_handle
+            )
+            self._mic_tap_handle = None  # one-shot: consumed above
             self._aec_capture.start()
             self._aec_started_at = time.monotonic()
             self._aec_recovery_failing = False

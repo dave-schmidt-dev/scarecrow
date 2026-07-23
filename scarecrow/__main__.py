@@ -473,6 +473,41 @@ def main() -> None:
             sys_audio = False  # degrade to mic-only
 
     from scarecrow import config
+
+    # Signal-level AEC's mic+tap aggregate must ALSO be created here, before
+    # any sounddevice stream opens — same rationale as the system tap above.
+    # Built later (inside ScarecrowApp._start_recording, which by then has
+    # already opened the raw-mic and system-tap streams), its own PortAudio
+    # index resolution can force a device re-init that silently kills those
+    # already-open streams with no error surfaced anywhere (2026-07-22
+    # sys-audio-silence postmortem: debug.log showed "Device '...' not in
+    # PortAudio cache, forcing re-init" from THIS aggregate's construction,
+    # immediately followed by system audio going permanently silent for the
+    # rest of the session). Building it here, before either of those streams
+    # exists, means any re-init this triggers has nothing live to kill.
+    mic_tap_attempted = config.config.AEC_ENABLED
+    mic_tap_handle = None
+    if mic_tap_attempted:
+        from scarecrow.audio_tap import create_mic_tap_aggregate
+
+        mic_tap_handle = create_mic_tap_aggregate()
+
+    # Creating the mic+tap aggregate above may have forced its own PortAudio
+    # re-init (fresh UUID, essentially never already cached — see the
+    # comment above). That re-init rebuilds PortAudio's device list from
+    # scratch, which can silently renumber tap_handle's already-resolved
+    # device_index too (confirmed via headless repro 2026-07-22: a system
+    # tap resolved at index 7 ended up with index 7 reassigned to the NEW
+    # mic+tap device, with the tap itself silently relocated to index 8 —
+    # opening tap_handle.device_index unchanged would have recorded the
+    # WRONG device with no error surfaced). Revalidate rather than trust it.
+    if tap_handle is not None and mic_tap_attempted:
+        from scarecrow.audio_tap import revalidate_tap_index
+
+        tap_handle = revalidate_tap_index(tap_handle)
+        if tap_handle is None:
+            sys_audio = False  # degrade to mic-only; tap vanished post-reinit
+
     from scarecrow.app import ScarecrowApp
     from scarecrow.speaker_library import SpeakerLibrary
     from scarecrow.transcriber import Transcriber
@@ -538,6 +573,7 @@ def main() -> None:
         mic_muted=mic_muted,
         sys_muted=sys_muted,
         tap_handle=tap_handle,
+        mic_tap_handle=mic_tap_handle,
         session_dir_name=session_dir_name,
     )
     try:
