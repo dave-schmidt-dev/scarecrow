@@ -742,14 +742,11 @@ def run_aec(args: argparse.Namespace) -> int:
             transcriber, cleaned, APM_SAMPLE_RATE, DEFAULT_BLEED_CHUNK_S
         )
 
-        from scarecrow.echo_filter import EchoFilter
-
-        echo_filter = EchoFilter()
         raw_bleed, raw_near_end, _raw_starts = _classify_bleed(
-            echo_filter, raw_chunks, tap_chunks, DEFAULT_BLEED_CHUNK_S
+            raw_chunks, tap_chunks, DEFAULT_BLEED_CHUNK_S
         )
         cleaned_bleed, cleaned_near_end, _cleaned_starts = _classify_bleed(
-            echo_filter, cleaned_chunks, tap_chunks, DEFAULT_BLEED_CHUNK_S
+            cleaned_chunks, tap_chunks, DEFAULT_BLEED_CHUNK_S
         )
         erle = _erle_db(raw_for_compare, cleaned)
 
