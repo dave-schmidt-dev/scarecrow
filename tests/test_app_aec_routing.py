@@ -523,6 +523,74 @@ async def test_switch_input_device_rebuilds_aec_with_new_identity(
         old_mock.stop.assert_called_once()
 
 
+@patch("sounddevice.query_devices", return_value={"name": "Test Mic"})
+@patch("scarecrow.devices.switch_input_device")
+@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_switch_input_device_clears_maturity_clock_for_fresh_aec(
+    mock_session_cls,
+    mock_recorder_cls,
+    mock_aec_cls,
+    mock_switch,
+    _mock_query_devices,
+) -> None:
+    """Finding 1 (2026-07-23 review), AEC side: an input-device switch installs
+    a FRESH AEC capture, so its maturity clock (``_aec_alive_since``) must be
+    nulled at the install site. Otherwise the fresh instance inherits the old
+    capture's already-matured stamp, and its very first alive tick zeroes the
+    tier-1 flap give-up budget (``_aec_recovery_failures``) — re-arming the
+    never-give-up storm the flap-aware reset exists to end.
+
+    Mirror of ``test_refresh_clears_maturity_clock_for_fresh_sys_capture`` for
+    the AEC watchdog. Negative-controlled: removing the input-switch reset
+    (``app.py`` line 2395) makes this fail — a matured clock survives the swap.
+    """
+    mock_session = MagicMock()
+    mock_session.audio_path_for_segment.return_value = Path("/tmp/switch-seg.wav")
+    mock_session_cls.return_value = mock_session
+    mock_recorder_cls.return_value = _mock_recorder()
+
+    fresh_aec = _mock_aec(is_alive=True)
+    mock_aec_cls.return_value = fresh_aec
+    mock_switch.return_value = MagicMock(mic_recorder=_mock_recorder())
+
+    async with _app(with_transcriber=True).run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        app._start_recording()
+        await pilot.pause(delay=0.3)
+        assert app.state is AppState.RECORDING
+
+        app._aec_capture = _mock_aec(is_alive=True)
+        app._aec_enabled = True
+        app._rotation_pending = False
+        # Distinct from the switch target so the no-op guard doesn't short it.
+        app._audio_recorder._opened_device_id = 1
+        _install_sync_teardown(app)
+
+        # Recovery storm in flight: the give-up budget is partly consumed (2 of
+        # 3) and the OLD instance's maturity clock is a stale, already-matured
+        # leftover about to be carried across the rebuild.
+        app._aec_recovery_failing = True
+        app._aec_recovery_failures = 2
+        app._aec_alive_since = time.monotonic() - (app._RECOVERY_STABLE_SECONDS + 5.0)
+
+        app._switch_input_device(2)
+        assert app._aec_capture is fresh_aec
+
+        # Invariant: the fresh instance carries no matured clock — either cleared
+        # (None) or freshly restarted by a watchdog tick, never still matured.
+        ais = app._aec_alive_since
+        assert ais is None or (time.monotonic() - ais) < app._RECOVERY_STABLE_SECONDS
+
+        # Behavioral consequence: a single alive tick on the fresh instance must
+        # NOT reset the tier-1 flap give-up budget — it only STARTS a new clock.
+        # (Pre-fix, the inherited matured clock zeroed failures here.)
+        app._recover_aec_if_dead()
+        assert app._aec_recovery_failures == 2
+        assert app._aec_recovery_failing is True
+
+
 @patch("scarecrow.devices.device_name")
 @patch("scarecrow._coreaudio.list_device_ids")
 @patch("scarecrow.devices.refresh_devices")
@@ -1026,6 +1094,66 @@ async def test_recover_aec_if_dead_gives_up_after_max_rebuild_attempts(
         assert len(give_up_warnings) == 1
 
 
+@patch("scarecrow.app.EchoCancelledCapture")
+async def test_recover_aec_if_dead_gives_up_when_tier1_flaps(mock_aec_cls) -> None:
+    """Flap give-up for tier 1 (2026-07-23 BT-output-switch storm).
+
+    The reverted-then-fixed storms all lived in tier 2; this one lives ENTIRELY
+    in tier 1. After a Bluetooth output switch, ``restart_stream()`` kept
+    briefly reviving the capture (real callbacks resume) only for it to die
+    again ~2s later -- sys and AEC recovery killing each other's Process-Tap
+    aggregate stream in a ping-pong. Each brief revival reset the give-up
+    budget on the pre-fix code, so recovery never gave up and tier 2 (the only
+    path that HAD a give-up counter) was never reached: a warning storm with
+    no natural end.
+
+    This drives that exact flap -- dead -> tier-1 restart -> brief revival that
+    never lasts ``_RECOVERY_STABLE_SECONDS`` -> dead again -- and asserts
+    recovery is now abandoned via the tier-1 counter, WITHOUT ever escalating
+    to a tier-2 full rebuild. Against the pre-fix code (no tier-1 give-up at
+    all, instant reset on any alive tick) ``_aec_recovery_abandoned`` never
+    becomes True and this fails.
+    """
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        dead_aec = _prime_dead_aec_app(
+            app
+        )  # is_alive=False, has_received_callback=True
+        _install_sync_teardown(app)
+        app._warn_transcript = MagicMock()
+
+        # More cycles than the cap so the loop covers the give-up tick; it
+        # breaks as soon as recovery is abandoned.
+        for _ in range(app._AEC_MAX_RECOVERY_ATTEMPTS + 2):
+            if app._aec_recovery_abandoned:
+                break
+            # Dead -> a real tier-1 restart is dispatched (restart_stream is a
+            # no-op mock that returns without raising).
+            dead_aec.is_alive = False
+            app._last_aec_recovery_time = 0.0  # clear the tier-1 entry backoff
+            app._aec_started_at = time.monotonic() - 20.0  # past warm-up grace
+            app._recover_aec_if_dead()
+            # Brief revival: alive, but for far less than _RECOVERY_STABLE_SECONDS
+            # (test time barely advances), so the stability clock never matures
+            # and the give-up budget is NOT reset.
+            dead_aec.is_alive = True
+            app._recover_aec_if_dead()
+
+        assert app._aec_recovery_abandoned is True
+        # The flap must give up within tier 1 -- it must NEVER escalate to a
+        # tier-2 full CoreAudio aggregate rebuild (the disruptive churn this
+        # whole design exists to avoid).
+        mock_aec_cls.assert_not_called()
+        give_up_warnings = [
+            call
+            for call in app._warn_transcript.call_args_list
+            if "kept dropping" in call.args[0]
+        ]
+        assert len(give_up_warnings) == 1
+
+
 async def test_recover_aec_if_dead_tier2_deferred_when_raw_recorder_unsettled() -> None:
     """THE CRITICAL NEGATIVE CONTROL for the 2026-07-22 regression.
 
@@ -1120,9 +1248,13 @@ async def test_recover_aec_if_dead_warns_once_across_persistent_failure(
         assert dead_aec.restart_stream.call_count == 2
         assert app._warn_transcript.call_count == 1
 
-        # Recovery actually lands: a later tick observes real liveness.
+        # Recovery actually lands and HOLDS: the capture stays alive past
+        # _RECOVERY_STABLE_SECONDS (a sustained recovery, not a brief flap),
+        # so the warn-once latch clears. A brief revival would NOT clear it —
+        # see test_recover_aec_if_dead_gives_up_when_tier1_flaps.
         dead_aec.is_alive = True
         dead_aec.has_received_callback = True
+        app._aec_alive_since = time.monotonic() - (app._RECOVERY_STABLE_SECONDS + 1.0)
         app._recover_aec_if_dead()
         assert app._aec_recovery_failing is False
 

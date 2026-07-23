@@ -479,6 +479,20 @@ class ScarecrowApp(App[None]):
         # the session — a slow-motion recurrence of the exact disruption this
         # whole two-tier design exists to eliminate.
         self._aec_full_rebuild_failures: int = 0
+        # Tier-1 flap counter (2026-07-23 BT-switch storm). Tier 1's cheap
+        # restart_stream() is the ONLY path the flap ever exercises (tier 2
+        # never fires), so the tier-2 counter above stayed 0 while the storm
+        # ran forever. This counts consecutive tier-1 restarts that never let
+        # the capture stay alive _RECOVERY_STABLE_SECONDS; at
+        # _AEC_MAX_RECOVERY_ATTEMPTS it trips _aec_recovery_abandoned. Reset
+        # (with the other give-up state) only on a SUSTAINED-alive tick.
+        self._aec_recovery_failures: int = 0
+        # Monotonic time the current _aec_capture instance was first observed
+        # confirmed-alive in its current alive-run (None while dead / not yet
+        # proven alive). Gates the give-up-counter reset: only an alive-run
+        # lasting >= _RECOVERY_STABLE_SECONDS clears the budget, so a flap
+        # (brief revival then re-death) cannot reset it.
+        self._aec_alive_since: float | None = None
         # Separate warn-once latch for the give-up state itself (distinct
         # from _aec_recovery_failing, which tracks "currently in a dead
         # episode" and keeps getting cleared/reset across episodes). This one
@@ -498,6 +512,10 @@ class ScarecrowApp(App[None]):
         self._sys_capture_recovery_failing: bool = False
         self._sys_capture_recovery_failures: int = 0
         self._sys_capture_recovery_abandoned: bool = False
+        # Sys-capture analogue of _aec_alive_since (see above): gates the
+        # sys give-up-counter reset on a SUSTAINED alive-run so a flap can't
+        # keep resetting _sys_capture_recovery_failures to 0.
+        self._sys_capture_alive_since: float | None = None
         self._transcriber: Transcriber | None = transcriber
         self._status_message: str = ""
         self._status_is_error = False
@@ -671,6 +689,26 @@ class ScarecrowApp(App[None]):
     # method's docstring), so this counts consecutive recovery attempts,
     # not rebuild dispatches.
     _SYS_CAPTURE_MAX_RECOVERY_ATTEMPTS: ClassVar[int] = 3
+    # Flap-aware give-up (2026-07-23 BT-output-switch storm). After a
+    # Bluetooth output-route switch, sys-capture and AEC recovery were each
+    # observed to briefly succeed (real callbacks resume) then die again every
+    # ~2-4s, forever — the two Process-Tap aggregate streams killing each
+    # other's stream on restart in a ping-pong (raw mic, a plain device,
+    # unaffected). The give-up counters above reset on ANY confirmed-alive
+    # tick, so a flap reset them every cycle and NEVER reached the cap: the
+    # storm had no natural end. Fix: only reset a give-up counter after the
+    # capture has been *continuously* confirmed-alive for this long. A brief
+    # blip (a flap) never matures the clock, so repeated flapping still climbs
+    # to the cap and degrades cleanly; a genuine recovery trivially sustains
+    # it. Comfortably longer than a flap's brief-alive window (bounded by the
+    # ~2-4s cross-restart cadence).
+    _RECOVERY_STABLE_SECONDS: ClassVar[float] = 8.0
+    # Give-up cap for _recover_aec_if_dead's TIER 1 (mirrors
+    # _AEC_MAX_REBUILD_ATTEMPTS for tier 2, which the flap never reaches).
+    # After this many tier-1 restarts that each briefly revive the capture but
+    # never let it stay alive _RECOVERY_STABLE_SECONDS, recovery is abandoned
+    # for the session — the raw mic is the stable fallback.
+    _AEC_MAX_RECOVERY_ATTEMPTS: ClassVar[int] = 3
     OVERLAY_MAX_LINES: ClassVar[int] = (
         30  # internal cap; CSS max-height bounds visible rows
     )
@@ -876,6 +914,10 @@ class ScarecrowApp(App[None]):
                 self._current_segment = next_seg
                 self._audio_recorder = mic_recorder
                 self._sys_capture = sys_capture
+                # Fresh sys instance: clear its per-instance alive-run clock so
+                # a matured _sys_capture_alive_since from the replaced instance
+                # can't reset the give-up budget on the new one's first tick.
+                self._sys_capture_alive_since = None
 
                 # Re-apply current mute state (builder doesn't — it's worker-safe
                 # and touches no self.* state).
@@ -1142,8 +1184,15 @@ class ScarecrowApp(App[None]):
         recovery is abandoned for the rest of THIS session — no more
         attempts, one clearly distinct warning naming the audio menu as a
         manual fallback (SR-4: a named scope boundary, not a dead end).
-        Only confirmed real liveness resets the counter; ``_start_recording``
-        resets both it and the abandon latch for a genuinely new session.
+        The counter resets only after a SUSTAINED alive-run
+        (``_sys_capture_alive_since`` held ``_RECOVERY_STABLE_SECONDS``), NOT
+        on the first alive tick: the 2026-07-23 BT-output-switch storm made
+        this capture flap (briefly revive after each restart, then die again
+        within a couple seconds — sys and AEC recovery killing each other's
+        Process-Tap aggregate stream), and an instant reset let each brief
+        revival zero the counter so it never gave up. A genuine recovery
+        stays alive and resets the budget; ``_start_recording`` resets both
+        it and the abandon latch for a genuinely new session.
         """
         if self.state is not AppState.RECORDING or self._rotation_pending:
             return
@@ -1164,9 +1213,22 @@ class ScarecrowApp(App[None]):
             threshold = 10.0
 
         if sys_capture.is_alive and sys_capture.has_received_callback:
-            self._sys_capture_recovery_failing = False
-            self._sys_capture_recovery_failures = 0
+            # Flap-aware reset (2026-07-23 BT-switch storm): a brief revival
+            # that dies again within _RECOVERY_STABLE_SECONDS must NOT clear
+            # the give-up budget, or a capture that keeps flapping every few
+            # seconds resets the counter every cycle and never gives up. Only
+            # a SUSTAINED alive-run clears it.
+            if self._sys_capture_alive_since is None:
+                self._sys_capture_alive_since = now
+                if self._sys_capture_recovery_failing:
+                    log.debug("Sys capture confirmed alive after recovery attempt")
+            elif now - self._sys_capture_alive_since >= self._RECOVERY_STABLE_SECONDS:
+                self._sys_capture_recovery_failing = False
+                self._sys_capture_recovery_failures = 0
             return
+        # Not alive this tick — restart the stability clock so a later brief
+        # revival counts from scratch (a flap never matures the clock).
+        self._sys_capture_alive_since = None
         if now - sys_capture._start_monotonic < threshold:
             # Still within this instance's own warm-up window.
             return
@@ -1312,9 +1374,24 @@ class ScarecrowApp(App[None]):
         capture; once it reaches ``_AEC_MAX_REBUILD_ATTEMPTS``, recovery is
         abandoned for the rest of THIS session (``_aec_recovery_abandoned``) —
         no more tier-1 retries, no more tier-2 rebuilds, one clearly distinct
-        warning. Only confirmed real liveness (the same branch that clears
-        ``_aec_recovery_failing``) resets the counter; a genuinely new session
-        (``_start_recording``) resets both it and the abandon latch.
+        warning.
+
+        Flap give-up (2026-07-23 BT-output-switch storm): the tier-2 backstop
+        above only fires when tier 2 is reached, but a Bluetooth output-route
+        switch produced a failure mode that lives ENTIRELY in tier 1 — sys and
+        AEC recovery each killing the OTHER Process-Tap aggregate's stream on
+        restart, so each capture briefly revives (real callbacks) then dies
+        again every ~2-4s, forever, purely via tier-1 ``restart_stream()``.
+        Because the reset above used to fire on ANY confirmed-alive tick, each
+        brief revival reset the budget and recovery never gave up. Two changes
+        close this: (1) the give-up counters reset ONLY after a SUSTAINED
+        alive-run (``_aec_alive_since`` held ``_RECOVERY_STABLE_SECONDS``), so
+        a flap can't reset them; (2) ``_aec_recovery_failures`` counts tier-1
+        restarts that never stayed alive, and at ``_AEC_MAX_RECOVERY_ATTEMPTS``
+        trips the same abandon latch. A genuine recovery (stays alive) matures
+        the clock and keeps its full budget; a genuinely-later unrelated death
+        still starts from a clean count. A new session (``_start_recording``)
+        resets all give-up state.
         """
         if not self._aec_enabled or self._mic_muted:
             return
@@ -1341,16 +1418,27 @@ class ScarecrowApp(App[None]):
         if aec is not None:
             if aec.is_alive and aec.has_received_callback:
                 # Real liveness observed (not just the 0.0-callback mask,
-                # and not just is_alive with no confirmed callback) — this
-                # ends the failure episode so a FUTURE dead spell warns again
-                # rather than staying silently latched. Also the ONLY place
-                # the give-up backstop's counter resets: a rebuilt capture
-                # that's confirmed alive means tier 2 actually worked this
-                # time, so a future dead spell gets the full attempt budget
-                # again rather than inheriting a stale near-exhausted count.
-                self._aec_recovery_failing = False
-                self._aec_full_rebuild_failures = 0
+                # and not just is_alive with no confirmed callback). The give-
+                # up counters reset ONLY after a SUSTAINED alive-run of
+                # _RECOVERY_STABLE_SECONDS, not on the first alive tick:
+                # otherwise a flap (brief revival then re-death every ~2-4s,
+                # the 2026-07-23 BT-switch storm) resets the budget every
+                # cycle and recovery never gives up. A capture that recovers
+                # and STAYS alive matures the clock and gets its full attempt
+                # budget back; a genuinely-later unrelated death still starts
+                # from a clean count (the reset's original purpose is kept).
+                if self._aec_alive_since is None:
+                    self._aec_alive_since = now
+                    if self._aec_recovery_failing:
+                        log.debug("AEC confirmed alive after recovery attempt")
+                elif now - self._aec_alive_since >= self._RECOVERY_STABLE_SECONDS:
+                    self._aec_recovery_failing = False
+                    self._aec_recovery_failures = 0
+                    self._aec_full_rebuild_failures = 0
                 return
+            # Not alive this tick — restart the stability clock (a flap never
+            # matures it).
+            self._aec_alive_since = None
             # Not yet proven alive — either not is_alive (the normal
             # one-callback-then-stall warm-up pattern tripping the fixed
             # STALENESS_THRESHOLD_SECONDS) or is_alive-but-masked (no
@@ -1385,6 +1473,29 @@ class ScarecrowApp(App[None]):
         # Tier 1: lightweight in-place stream restart. Only possible when
         # there's an existing aggregate to restart against.
         if aec is not None:
+            # Flap give-up (2026-07-23 BT-switch storm): tier 1's restart keeps
+            # briefly reviving the capture, only for it to die again within
+            # _RECOVERY_STABLE_SECONDS (sys and AEC recoveries killing each
+            # other's aggregate stream in a ~2s ping-pong). Such restarts never
+            # mature the stability clock above, so _aec_recovery_failures climbs
+            # instead of resetting. Once it hits the cap, stop churning the
+            # aggregate — the raw mic is the stable fallback — and warn once
+            # with a message distinct from the ordinary dead-episode warning.
+            # (Tier 2 has its OWN give-up counter; the flap never reaches it.)
+            if self._aec_recovery_failures >= self._AEC_MAX_RECOVERY_ATTEMPTS:
+                if not self._aec_recovery_abandoned:
+                    self._aec_recovery_abandoned = True
+                    log.warning(
+                        "Signal-level AEC kept dropping after %d recovery "
+                        "attempts (never stayed alive) — staying on raw mic "
+                        "for the rest of this session",
+                        self._aec_recovery_failures,
+                    )
+                    self._warn_transcript(
+                        "Echo cancellation kept dropping — staying on raw mic "
+                        "for the rest of this session"
+                    )
+                return
             try:
                 aec.restart_stream()
             except Exception:
@@ -1392,6 +1503,7 @@ class ScarecrowApp(App[None]):
                     "AEC tier-1 restart_stream failed — falling back to a full rebuild"
                 )
             else:
+                self._aec_recovery_failures += 1
                 self._aec_started_at = now
                 return
 
@@ -1468,6 +1580,10 @@ class ScarecrowApp(App[None]):
         def _done(fresh_aec) -> None:
             self._aec_capture = fresh_aec
             self._aec_started_at = time.monotonic()
+            # Fresh instance: its alive-run clock starts empty so it can't
+            # inherit a matured _aec_alive_since from the replaced instance and
+            # reset the give-up budget on its very first alive tick.
+            self._aec_alive_since = None
             # _aec_recovery_failing is NOT reset here — construction can
             # succeed without raising yet the fresh capture still be a dead
             # end (bad device). The latch only clears once a later tick
@@ -1820,6 +1936,7 @@ class ScarecrowApp(App[None]):
             self._sys_capture_recovery_failing = False
             self._sys_capture_recovery_failures = 0
             self._sys_capture_recovery_abandoned = False
+            self._sys_capture_alive_since = None
 
         # Signal-level AEC (Stage C) — construct the cleaned-mic capture after
         # the raw recorder + tap exist. INV-4: start() never raises; on any
@@ -1837,6 +1954,8 @@ class ScarecrowApp(App[None]):
             # too — it is scoped to the CURRENT session's recovery attempts,
             # not persisted across sessions.
             self._aec_full_rebuild_failures = 0
+            self._aec_recovery_failures = 0
+            self._aec_alive_since = None
             self._aec_recovery_abandoned = False
             if self._aec_capture.is_alive:
                 log.info("Signal-level AEC active — STT routed through cleaned mic")
@@ -2273,6 +2392,7 @@ class ScarecrowApp(App[None]):
             if aec_enabled:
                 self._aec_capture = fresh_aec
                 self._aec_started_at = time.monotonic()
+                self._aec_alive_since = None  # fresh instance
             self._current_segment = next_seg
             self._batch.drop_pending()
             self._mic_device_id = device_id
@@ -2443,9 +2563,11 @@ class ScarecrowApp(App[None]):
                 self._current_segment = next_seg
                 self._audio_recorder = mic_recorder
                 self._sys_capture = sys_capture
+                self._sys_capture_alive_since = None  # fresh instance
                 if aec_enabled:
                     self._aec_capture = fresh_aec
                     self._aec_started_at = time.monotonic()
+                    self._aec_alive_since = None  # fresh instance
                 if self._mic_muted and self._audio_recorder is not None:
                     self._audio_recorder.pause()
                 if self._sys_muted and self._sys_capture is not None:
@@ -2619,6 +2741,7 @@ class ScarecrowApp(App[None]):
                 self._current_segment = next_seg
                 self._audio_recorder = mic_recorder
                 self._sys_capture = sys_capture
+                self._sys_capture_alive_since = None  # fresh instance
                 if self._mic_muted and self._audio_recorder is not None:
                     self._audio_recorder.pause()
                 if self._sys_muted and self._sys_capture is not None:

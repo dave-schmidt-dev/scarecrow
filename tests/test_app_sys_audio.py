@@ -1285,6 +1285,82 @@ async def test_refresh_rebuilds_sys_capture_with_reresolved_tap_index(
             assert app._sys_capture is not None
 
 
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_refresh_clears_maturity_clock_for_fresh_sys_capture(
+    mock_session, mock_rec, mock_sac
+) -> None:
+    """A device-refresh rebuild installs a FRESH sys capture, so its maturity
+    clock (``_sys_capture_alive_since``) must be nulled at the install site —
+    otherwise the fresh instance inherits the OLD instance's matured timestamp
+    and the very first alive tick wrongly zeroes the recovery give-up budget.
+
+    Regression (2026-07-23 review, Finding 1): a topology change *mid recovery
+    storm* rebuilds the capture. If the stale, already-matured
+    ``_sys_capture_alive_since`` survives the swap, ``_check_sys_capture_loss``
+    sees ``now - alive_since >= _RECOVERY_STABLE_SECONDS`` on the fresh
+    instance's very first tick and resets ``_sys_capture_recovery_failures`` to
+    0 — re-arming a recovery loop the give-up backstop had been counting down,
+    the same never-give-up failure mode the flap-aware reset was added to stop.
+    The fix nulls the clock alongside the instance assignment so the fresh
+    capture must earn a full sustained alive-run before its budget resets.
+    """
+    mock_sys = _mock_sys_capture()
+    mock_sac.return_value = mock_sys
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+
+    mock_sd = MagicMock()
+    mock_sd.query_devices.return_value = []  # find_tap_index is mocked directly
+
+    tap_handle = MagicMock(device_index=8, tap_id=1, aggregate_id=2)
+
+    with (
+        patch.dict("sys.modules", {"sounddevice": mock_sd}),
+        patch("scarecrow._coreaudio.list_device_ids") as mock_ids,
+        patch.object(devices, "find_tap_index", return_value=5),
+    ):
+        mock_ids.return_value = [1, 2, 3, 4]  # baseline: 4 devices at record start
+        async with _sys_app(tap_handle=tap_handle).run_test() as pilot:
+            await pilot.press("enter")
+            await pilot.pause(delay=0.3)
+            app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+            assert app.state is AppState.RECORDING
+
+            # Simulate a recovery storm in flight: the give-up budget is partly
+            # consumed (2 of 3), and the OLD instance's maturity clock is a
+            # stale, already-matured leftover about to be carried across the
+            # rebuild. Only a genuine sustained alive-run should reset the
+            # budget — a rebuilt instance must not inherit that maturity.
+            app._sys_capture_recovery_failing = True
+            app._sys_capture_recovery_failures = 2
+            app._sys_capture_alive_since = time.monotonic() - (
+                app._RECOVERY_STABLE_SECONDS + 5.0
+            )
+
+            # Topology change -> device refresh -> rebuild installs a fresh
+            # capture (mock_sys) in the _done() callback.
+            mock_ids.return_value = [1, 2, 3]  # BT unplug: topology changed
+            assert app._sync_audio_devices_if_stale() is True
+            await pilot.app.workers.wait_for_complete()
+
+            # Invariant: the fresh instance must NOT carry a matured clock. It is
+            # either cleared (None) or, if a watchdog tick already ran, freshly
+            # restarted (< the stable window) — never still matured.
+            ais = app._sys_capture_alive_since
+            assert (
+                ais is None or (time.monotonic() - ais) < app._RECOVERY_STABLE_SECONDS
+            )
+
+            # Behavioral consequence: a single alive tick on the fresh instance
+            # must NOT reset the give-up budget — it only STARTS a new clock.
+            # (Pre-fix, the inherited matured clock zeroed failures here.)
+            app._check_sys_capture_loss()
+            assert app._sys_capture_recovery_failures == 2
+            assert app._sys_capture_recovery_failing is True
+
+
 @patch("scarecrow.capture.AudioRecorder")
 @patch("scarecrow.sys_audio.SystemAudioCapture")
 @patch("scarecrow.app.AudioRecorder")
@@ -1981,8 +2057,8 @@ async def test_check_sys_capture_loss_gives_up_after_max_attempts(
 async def test_check_sys_capture_loss_resets_failures_on_confirmed_alive(
     mock_revalidate,
 ) -> None:
-    """Real liveness observed on a later tick clears the give-up counter and
-    the warn-once latch -- a FUTURE dead spell warns and counts again."""
+    """A SUSTAINED alive-run clears the give-up counter and the warn-once
+    latch -- but a brief flap-revival does NOT (2026-07-23 BT-switch storm)."""
     async with _app().run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
@@ -1994,15 +2070,77 @@ async def test_check_sys_capture_loss_resets_failures_on_confirmed_alive(
         assert app._sys_capture_recovery_failures == 1
         assert app._sys_capture_recovery_failing is True
 
-        # A later tick observes the capture is now genuinely alive (e.g. the
-        # restart from a previous attempt actually worked).
+        # A BRIEF revival (alive for less than _RECOVERY_STABLE_SECONDS) must
+        # NOT clear the budget -- otherwise a flapping capture resets every
+        # cycle and never gives up.
         dead.is_alive = True
         dead.has_received_callback = True
+        app._check_sys_capture_loss()
+        assert app._sys_capture_recovery_failures == 1
+        assert app._sys_capture_recovery_failing is True
 
+        # Once the capture has stayed alive past _RECOVERY_STABLE_SECONDS (a
+        # genuine, sustained recovery), the budget and warn-once latch clear --
+        # a FUTURE dead spell warns and counts again.
+        app._sys_capture_alive_since = time.monotonic() - (
+            app._RECOVERY_STABLE_SECONDS + 1.0
+        )
         app._check_sys_capture_loss()
 
         assert app._sys_capture_recovery_failures == 0
         assert app._sys_capture_recovery_failing is False
+
+
+@patch("scarecrow.audio_tap.revalidate_tap_index")
+async def test_check_sys_capture_loss_gives_up_when_recovery_flaps(
+    mock_revalidate,
+) -> None:
+    """Flap give-up (2026-07-23 BT-output-switch storm).
+
+    After a Bluetooth output switch the sys capture flapped: it briefly revived
+    after each ``restart_stream()`` (real callbacks resume) then died again ~2s
+    later -- sys and AEC recovery killing each other's Process-Tap aggregate
+    stream. Because the give-up counter reset on ANY confirmed-alive tick, each
+    brief revival zeroed it, so it never reached
+    ``_SYS_CAPTURE_MAX_RECOVERY_ATTEMPTS`` and the warning storm had no natural
+    end. Now the counter only resets after a SUSTAINED alive-run, so a flap
+    still climbs to the cap and gives up cleanly.
+
+    Against the pre-fix code (instant reset), ``_sys_capture_recovery_abandoned``
+    never becomes True and this fails.
+    """
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        dead = _prime_dead_sys_capture_app(app)
+        app._warn_transcript = MagicMock()
+        # revalidate always succeeds, so each attempt performs a REAL restart
+        # (a genuine flap, not the revalidate-failure give-up path).
+        mock_revalidate.side_effect = lambda handle: handle
+
+        # More cycles than the cap so the loop reaches the give-up tick; it
+        # breaks as soon as recovery is abandoned.
+        for _ in range(app._SYS_CAPTURE_MAX_RECOVERY_ATTEMPTS + 2):
+            if app._sys_capture_recovery_abandoned:
+                break
+            dead.is_alive = False
+            dead.has_received_callback = True
+            app._last_sys_capture_recovery_time = 0.0  # clear backoff
+            app._check_sys_capture_loss()
+            # Brief revival -- alive for far less than _RECOVERY_STABLE_SECONDS
+            # (test time barely advances), so the stability clock never matures
+            # and the give-up budget is NOT reset.
+            dead.is_alive = True
+            app._check_sys_capture_loss()
+
+        assert app._sys_capture_recovery_abandoned is True
+        give_up_warnings = [
+            call
+            for call in app._warn_transcript.call_args_list
+            if "multiple attempts" in call.args[0]
+        ]
+        assert len(give_up_warnings) == 1
 
 
 @patch("scarecrow._coreaudio.list_device_ids")
