@@ -60,6 +60,11 @@ def _mock_recorder() -> MagicMock:
     mock._last_warning = None
     mock._disk_write_failed = False
     mock.default_device_changed = False
+    # _check_device_loss liveness surface — default "healthy" so tests not
+    # exercising that watchdog aren't affected (mirrors _mock_sys_capture's
+    # is_alive/has_received_callback/_start_monotonic defaults).
+    mock.has_received_callback = True
+    mock._start_monotonic = 0.0
     mock.start.return_value = None
     mock.stop.return_value = MagicMock()
     mock.drain_to_silence.return_value = None

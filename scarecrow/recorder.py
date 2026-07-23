@@ -86,6 +86,13 @@ class AudioRecorder:
         # Heartbeat: track last callback time to detect device loss
         self._last_callback_time: float = 0.0
         self._first_callback_received: bool = False
+        # Per-instance warm-up clock, stamped fresh in start()/restart_stream().
+        # Mirrors SystemAudioCapture._start_monotonic / EchoCancelledCapture's
+        # _aec_started_at — lets a watchdog give a just-(re)started stream its
+        # own grace window instead of relying on seconds_since_last_callback,
+        # which reads a masked 0.0 sentinel until the first real callback ever
+        # arrives (see has_received_callback).
+        self._start_monotonic: float = 0.0
         # Device change detection. _opened_device_id is the device we actually
         # opened; _default_at_open is the *system default* observed at open
         # time. The watchdog compares the current default against the latter so
@@ -317,6 +324,7 @@ class AudioRecorder:
                 self._recording = True
                 self._paused = False
 
+            self._start_monotonic = time.monotonic()
             self._buffer.clear()
             self._stream.start()
         except Exception:
@@ -516,6 +524,7 @@ class AudioRecorder:
         )
         self._default_at_open = current_default
         self._first_callback_received = False
+        self._start_monotonic = time.monotonic()
         self._stream.start()
         self._last_callback_time = time.monotonic()
 

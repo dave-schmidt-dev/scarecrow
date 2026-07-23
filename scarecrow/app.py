@@ -1042,7 +1042,35 @@ class ScarecrowApp(App[None]):
                 )
 
     def _check_device_loss(self) -> None:
-        """Detect audio device change or loss and restart stream."""
+        """Detect audio device change or loss and restart stream.
+
+        2026-07-23 follow-up (TASKS.md): wires ``has_received_callback`` into
+        the liveness decision, mirroring ``_check_sys_capture_loss`` /
+        ``_recover_aec_if_dead`` — both require ``is_alive/has_received_
+        callback``-style proof before treating a capture as healthy, because
+        ``seconds_since_last_callback`` returns a hardcoded ``0.0`` sentinel
+        (masked as "not stale") until the very first real callback arrives
+        (see ``AudioRecorder.seconds_since_last_callback``). Without this,
+        a mic that never produces a single callback — dead from the start —
+        looks permanently healthy and this watchdog never fires.
+
+        This is NOT a naive port of the AEC/sys AND-gate: ``AudioRecorder``
+        has no ``is_alive`` and, unlike ``SystemAudioCapture.restart_stream``,
+        its own ``restart_stream()`` DOES stamp ``_last_callback_time`` to a
+        real timestamp (recorder.py), so ``stale`` alone already self-resolves
+        correctly after any restart. But ``restart_stream()`` also resets
+        ``has_received_callback`` to False, and real callbacks take a moment
+        to resume — a literal ``stale < threshold and has_received_callback``
+        gate would flag that gap as loss on the very next tick and restart
+        again, storming forever. The fix mirrors the OTHER half of the AEC/
+        sys pattern instead: a per-instance warm-up clock
+        (``AudioRecorder._start_monotonic``, stamped fresh in ``start()``/
+        ``restart_stream()``) gives an unproven stream the same widened
+        ``threshold`` grace before it's flagged, exactly as
+        ``_check_sys_capture_loss`` grades against ``sys_capture.
+        _start_monotonic``. Once ``has_received_callback`` is True, behavior
+        is unchanged from before this fix (plain staleness check).
+        """
         if self.state is not AppState.RECORDING:
             return
         # Unattended recovery (Task 11 Edge 1): try the richer device-refresh
@@ -1106,6 +1134,7 @@ class ScarecrowApp(App[None]):
             return
         device_changed = self._audio_recorder.default_device_changed
         stale = self._audio_recorder.seconds_since_last_callback
+        has_callback = self._audio_recorder.has_received_callback
 
         # CoreAudio/Bluetooth mics can yield one callback then stall for seconds
         # while warming up. Be lenient during the first 10 seconds of the session.
@@ -1113,11 +1142,26 @@ class ScarecrowApp(App[None]):
         if getattr(self, "_elapsed", 10) < 10:
             threshold = 10.0
 
-        if not device_changed and stale < threshold:
+        if not device_changed and stale < threshold and has_callback:
             return
+        if not device_changed and not has_callback:
+            # Not yet proven alive this instance (mirrors _check_sys_capture_
+            # loss's cold-start grace) — grade against this recorder's own
+            # warm-up clock rather than `stale`, which is masked to 0.0 until
+            # the first real callback ever arrives.
+            now = time.monotonic()
+            if now - self._audio_recorder._start_monotonic < threshold:
+                return
         if device_changed:
             log.warning("Default audio device changed — restarting stream")
             self._warn_transcript("Audio device changed — switching to new default mic")
+        elif not has_callback:
+            log.warning(
+                "No audio callback received within %.1fs of stream start — "
+                "attempting stream restart",
+                threshold,
+            )
+            self._warn_transcript("Audio device lost — reconnecting to default mic")
         else:
             log.warning(
                 "No audio callback for %.1fs — attempting stream restart",

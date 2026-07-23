@@ -411,6 +411,201 @@ async def test_check_device_loss_restarts_when_mic_not_muted(
 
 
 # ---------------------------------------------------------------------------
+# _check_device_loss() has_received_callback wiring (TASKS.md line ~63).
+#
+# Mirrors the masked-liveness / warm-up-grace tests in
+# test_app_aec_routing.py's _recover_aec_if_dead suite, adapted for
+# AudioRecorder's own structural difference: unlike SystemAudioCapture,
+# AudioRecorder.restart_stream() DOES stamp _last_callback_time to a real
+# timestamp (recorder.py), so `stale` alone already self-resolves after any
+# restart -- the fix instead needs a per-instance warm-up clock
+# (AudioRecorder._start_monotonic, new) to avoid a restart-storm regression,
+# not a naive `stale < threshold and has_received_callback` AND-gate.
+# ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_check_device_loss_never_warmed_up_within_cold_start_grace(
+    mock_session, mock_rec
+) -> None:
+    """A recorder that has never produced a callback yet, within its own
+    warm-up window, is a normal cold start -- must not be touched."""
+    recorder = _mock_recorder()
+    mock_rec.return_value = recorder
+    mock_session.return_value = MagicMock()
+
+    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        assert app.state is AppState.RECORDING
+
+        recorder.has_received_callback = False
+        recorder.seconds_since_last_callback = 0.0  # masked sentinel
+        recorder.default_device_changed = False
+        recorder._start_monotonic = time.monotonic()  # just started
+        recorder.restart_stream.reset_mock()
+        app._elapsed = 2  # within the session's own 10s cold-start grace
+        app._check_device_loss()
+
+        recorder.restart_stream.assert_not_called()
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_check_device_loss_recovers_masked_stuck_recorder_past_grace(
+    mock_session, mock_rec
+) -> None:
+    """THE REGRESSION TEST for TASKS.md's has_received_callback gap.
+
+    seconds_since_last_callback returns a hardcoded 0.0 sentinel (masked as
+    "not stale") until the very first real callback ever arrives -- a mic
+    that never produces a single callback looked permanently healthy under
+    the pre-fix `stale < threshold` check alone: 0.0 < 3.0 is always True,
+    no matter how much real time passes or what _elapsed is. Against that
+    pre-fix code, this assertion fails -- restart_stream() would never be
+    called no matter how long ago the recorder started. With the fix, a
+    per-instance warm-up clock (_start_monotonic, deliberately NOT session
+    _elapsed -- see the companion "past_warm_up_grace_after_restart" test
+    below for why session-level grace alone is wrong for a mid-session
+    restart) governs instead: once THIS instance's own grace has elapsed
+    with still no callback, it is correctly treated as dead and recovered.
+    """
+    recorder = _mock_recorder()
+    mock_rec.return_value = recorder
+    mock_session.return_value = MagicMock()
+
+    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        assert app.state is AppState.RECORDING
+
+        recorder.has_received_callback = False
+        recorder.seconds_since_last_callback = 0.0  # masked sentinel -- forever
+        recorder.default_device_changed = False
+        # Session-level _elapsed deliberately kept LOW (still "early" in the
+        # session) to prove the PER-INSTANCE clock governs, not _elapsed --
+        # mirrors test_check_sys_capture_loss_recovers_past_warm_up_grace.
+        # Backdated past even the WIDENED 10.0s cold-start threshold.
+        recorder._start_monotonic = time.monotonic() - 11.0
+        recorder.restart_stream.reset_mock()
+        app._elapsed = 2
+        app._check_device_loss()
+
+        recorder.restart_stream.assert_called_once()
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_check_device_loss_no_restart_storm_immediately_after_restart(
+    mock_session, mock_rec
+) -> None:
+    """Negative control for a naive has_received_callback AND-gate.
+
+    AudioRecorder.restart_stream() resets BOTH has_received_callback to
+    False AND _last_callback_time to a real (non-masked) timestamp --
+    unlike SystemAudioCapture, whose restart_stream() deliberately leaves
+    _last_callback_time stale. A literal `stale < threshold and
+    has_received_callback` gate, with no per-instance grace, would treat
+    that reset has_received_callback as "not proven alive" on the very next
+    tick and restart AGAIN immediately -- storming forever, since every
+    restart just re-triggers the same condition. The per-instance
+    _start_monotonic clock (also stamped fresh in restart_stream()) must
+    give the freshly-restarted stream the same grace a genuine cold start
+    gets, or this test fails (restart_stream called a second time).
+    """
+    recorder = _mock_recorder()
+    mock_rec.return_value = recorder
+    mock_session.return_value = MagicMock()
+
+    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        assert app.state is AppState.RECORDING
+
+        # Simulate the instant right after restart_stream() returned: fresh
+        # warm-up clock, no callback proven yet, but seconds_since_last_
+        # callback is also small/real (restart_stream stamps a real
+        # timestamp, unlike SystemAudioCapture).
+        recorder.has_received_callback = False
+        recorder.seconds_since_last_callback = 0.05
+        recorder.default_device_changed = False
+        recorder._start_monotonic = time.monotonic()
+        recorder.restart_stream.reset_mock()
+        app._elapsed = 15  # a mid-session restart, not a fresh session start
+        app._check_device_loss()
+
+        recorder.restart_stream.assert_not_called()
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_check_device_loss_recovers_stale_recorder_past_warm_up_grace(
+    mock_session, mock_rec
+) -> None:
+    """Companion to the restart-storm negative control: the grace only
+    DELAYS recovery of a genuine post-restart death, it doesn't mask it
+    forever -- once this instance's own warm-up window has elapsed with
+    still no callback, it must still be recovered."""
+    recorder = _mock_recorder()
+    mock_rec.return_value = recorder
+    mock_session.return_value = MagicMock()
+
+    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        assert app.state is AppState.RECORDING
+
+        recorder.has_received_callback = False
+        recorder.seconds_since_last_callback = 3.5  # itself past threshold too
+        recorder.default_device_changed = False
+        recorder._start_monotonic = time.monotonic() - 5.0  # past the 3.0s grace
+        recorder.restart_stream.reset_mock()
+        app._elapsed = 15
+        app._check_device_loss()
+
+        recorder.restart_stream.assert_called_once()
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_check_device_loss_device_changed_restarts_regardless_of_callback_state(
+    mock_session, mock_rec
+) -> None:
+    """default_device_changed must still trigger an unconditional restart --
+    the has_received_callback gate only governs the staleness-detection
+    path, not the (unrelated) device-change path."""
+    recorder = _mock_recorder()
+    mock_rec.return_value = recorder
+    mock_session.return_value = MagicMock()
+
+    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        assert app.state is AppState.RECORDING
+
+        recorder.has_received_callback = False  # would otherwise be graced
+        recorder.seconds_since_last_callback = 0.0
+        recorder.default_device_changed = True
+        recorder._start_monotonic = time.monotonic()  # fresh -- irrelevant here
+        recorder.restart_stream.reset_mock()
+        app._elapsed = 15
+        app._check_device_loss()
+
+        recorder.restart_stream.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
 # Launch flags: --mic-only / --sys-only (initial mute state)
 # ---------------------------------------------------------------------------
 
@@ -2243,6 +2438,196 @@ async def test_tick_recovers_mic_sys_and_aec_independently_after_shared_kill(
         assert app._aec_recovery_abandoned is False
         assert app._sys_capture_recovery_failures == 1
         assert app._aec_full_rebuild_failures == 0
+
+
+# ---------------------------------------------------------------------------
+# TASKS.md re-verification: AEC tier-2 rebuild colliding with sys recovery
+# on the same tick (post-e276573 flap-aware give-up). The stale note this
+# replaces reasoned "sys's give-up counter resets on every confirmed-alive
+# tick, so it can't reach give-up from this alone" -- true before e276573,
+# false after (the counter now resets only after a SUSTAINED alive-run of
+# _RECOVERY_STABLE_SECONDS). Re-derived against CURRENT code below.
+# ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.audio_tap.revalidate_tap_index")
+@patch("scarecrow.app.EchoCancelledCapture")
+async def test_check_sys_capture_loss_recovers_after_aec_tier2_rebuild_collision(
+    mock_aec_cls, mock_revalidate
+) -> None:
+    """Positive pin: a single AEC-tier2/sys-restart collision is benign.
+
+    ``_recover_aec_if_dead``'s tier-2 deferral guard (app.py, near "AEC
+    tier-2 rebuild deferred") only checks the RAW recorder's own staleness
+    before dispatching the disruptive full aggregate rebuild -- it has no
+    way to know the standalone sys capture might be mid-recovery on the very
+    same tick. In production this collision is real: ``_tick()`` runs
+    ``_check_sys_capture_loss()`` before ``_recover_aec_if_dead()``, so a
+    sys ``restart_stream()`` that just revived the capture can be silently
+    undone moments later by tier 2's ``create_mic_tap_aggregate()``
+    cache-miss reinit -- the same ``sd._terminate()``/``sd._initialize()``
+    mechanism proven (``scripts/repro_portaudio_reinit_kills_streams.py``)
+    to silently kill every other open ``sounddevice`` stream in the process.
+
+    This is NOT a negative control for the reset-semantics change itself --
+    a single collision recovers under both the pre- and post-``e276573``
+    counter semantics. Its job is to pin the ACTUAL current-code behavior:
+    the collision costs sys exactly one extra failed-attempt entry, never
+    strands it, and the counter still reaches a clean reset once the second,
+    uncontested attempt sticks for a sustained ``_RECOVERY_STABLE_SECONDS``.
+    Tier 2 cannot re-fire again before that happens -- it has its own
+    independent ``_AEC_FULL_REBUILD_BACKOFF`` (30s), far longer than sys's
+    recovery-and-stabilize window (``_DEVICE_LOSS_THRESHOLD`` +
+    ``_RECOVERY_STABLE_SECONDS`` ~= 11s). Extending the tier-2 deferral
+    guard to also check sys's staleness (the fix TASKS.md's stale note
+    contemplated) is therefore NOT needed for this interaction.
+    """
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        dead_sys = _prime_dead_sys_capture_app(app)
+        app._mic_muted = False
+        app._aec_capture = None  # tier 1 unavailable -> tier 2 fires directly
+        app._aec_enabled = True
+        app._last_aec_recovery_time = 0.0
+        app._last_aec_full_rebuild_time = 0.0
+        app._aec_started_at = 0.0
+
+        mock_revalidate.side_effect = lambda handle: handle
+
+        def _construct_and_collide(*, cfg):
+            # Models the confirmed real mechanism: tier 2's cache-miss reinit
+            # silently kills every other open sounddevice stream, including
+            # the sys capture's stream sys just (re)opened moments earlier.
+            # has_received_callback is deliberately left untouched -- a real
+            # reinit-kill just stops callbacks arriving, it doesn't run
+            # SystemAudioCapture.restart_stream() (that only resets on an
+            # explicit restart, per sys_audio.py's has_received_callback).
+            dead_sys.is_alive = False
+            fresh = MagicMock()
+            fresh.start.return_value = None
+            return fresh
+
+        mock_aec_cls.side_effect = _construct_and_collide
+
+        # Tick N: sys is dead -- recovers via its own restart_stream().
+        app._check_sys_capture_loss()
+        assert app._sys_capture_recovery_failures == 1
+        dead_sys.restart_stream.assert_called_once()
+
+        # The revival lands (a real callback would confirm it) -- right
+        # before AEC's tier-2 rebuild fires later in the SAME tick.
+        dead_sys.is_alive = True
+        dead_sys.has_received_callback = True
+
+        app._recover_aec_if_dead()
+        await pilot.app.workers.wait_for_complete()
+
+        mock_aec_cls.assert_called_once()
+        assert dead_sys.is_alive is False  # collision landed, as in production
+
+        # Tick N+1: sys is dead again (via the collision) -- recovers via a
+        # SECOND, uncontested attempt. Tier 2 will not fire again for 30s.
+        app._last_sys_capture_recovery_time = 0.0  # clear backoff
+        app._check_sys_capture_loss()
+        assert app._sys_capture_recovery_failures == 2
+        assert dead_sys.restart_stream.call_count == 2
+        assert app._sys_capture_recovery_abandoned is False
+
+        # This second recovery sticks and stays alive for a full
+        # _RECOVERY_STABLE_SECONDS -- the give-up budget resets cleanly.
+        dead_sys.is_alive = True
+        dead_sys.has_received_callback = True
+        app._sys_capture_alive_since = time.monotonic() - (
+            app._RECOVERY_STABLE_SECONDS + 1.0
+        )
+        app._check_sys_capture_loss()
+
+        assert app._sys_capture_recovery_failures == 0
+        assert app._sys_capture_recovery_failing is False
+        assert app._sys_capture_recovery_abandoned is False
+
+
+@patch("scarecrow.audio_tap.revalidate_tap_index")
+@patch("scarecrow.app.EchoCancelledCapture")
+async def test_check_sys_capture_loss_gives_up_under_repeated_aec_tier2_collisions(
+    mock_aec_cls, mock_revalidate
+) -> None:
+    """Idealized/compressed pin for the give-up counter's own correctness.
+
+    NOT achievable under real constants -- included as a worst-case pin in
+    case the constants ever change. Real tier 2 is throttled to once per
+    ``_AEC_FULL_REBUILD_BACKOFF`` (30s), while a full sys recovery-and-
+    stabilize cycle takes roughly ``_DEVICE_LOSS_THRESHOLD +
+    _RECOVERY_STABLE_SECONDS`` (~11s) -- sys always gets ample quiet time to
+    mature its alive-run and reset well before tier 2 could fire again. This
+    test manually clears BOTH tiers' backoffs every iteration to force the
+    collision on EVERY attempt, verifying the give-up backstop still trips
+    cleanly under that artificial worst case: the counter advances exactly
+    once per ``_check_sys_capture_loss()`` attempt (no double-counting from
+    the collision), ``_rotation_pending`` never stays wedged True, and
+    exactly one give-up warning fires -- not a storm of repeated warnings.
+    """
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        dead_sys = _prime_dead_sys_capture_app(app)
+        app._warn_transcript = MagicMock()
+        app._mic_muted = False
+        app._aec_capture = None
+        app._aec_enabled = True
+        app._last_aec_recovery_time = 0.0
+        app._last_aec_full_rebuild_time = 0.0
+        app._aec_started_at = 0.0
+
+        mock_revalidate.side_effect = lambda handle: handle
+
+        def _construct_and_collide(*, cfg):
+            dead_sys.is_alive = False
+            fresh = MagicMock()
+            fresh.start.return_value = None
+            return fresh
+
+        mock_aec_cls.side_effect = _construct_and_collide
+
+        max_attempts = app._SYS_CAPTURE_MAX_RECOVERY_ATTEMPTS
+        for _ in range(max_attempts):
+            dead_sys.is_alive = False
+            app._last_sys_capture_recovery_time = 0.0
+            app._check_sys_capture_loss()
+
+            # Compressed worst case: force tier 2 to fire again THIS
+            # iteration (real code throttles it to once per 30s) and
+            # collide with sys's fresh restart before any tick ever
+            # observes the revival.
+            app._aec_capture = None
+            app._last_aec_recovery_time = 0.0
+            app._last_aec_full_rebuild_time = 0.0
+            app._recover_aec_if_dead()
+            await pilot.app.workers.wait_for_complete()
+
+        assert mock_revalidate.call_count == max_attempts
+        assert mock_aec_cls.call_count == max_attempts  # collided every time
+        assert app._sys_capture_recovery_failures == max_attempts
+        assert app._sys_capture_recovery_abandoned is False  # fires on the NEXT attempt
+
+        app._last_sys_capture_recovery_time = 0.0
+        app._check_sys_capture_loss()
+
+        assert app._sys_capture_recovery_abandoned is True
+        assert (
+            app._sys_capture_recovery_failures == max_attempts
+        )  # frozen, not double-counted
+        assert dead_sys.restart_stream.call_count == max_attempts
+        assert app._rotation_pending is False
+        give_up_warnings = [
+            call
+            for call in app._warn_transcript.call_args_list
+            if "multiple attempts" in call.args[0]
+        ]
+        assert len(give_up_warnings) == 1
 
 
 def test_check_recorder_warnings_surfaces_sys_frames_dropped() -> None:
