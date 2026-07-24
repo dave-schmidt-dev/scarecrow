@@ -602,6 +602,10 @@ class ScarecrowApp(App[None]):
         self._overlay_lines: list[Text] = []
         self._last_overlay_key: tuple[str, str] | None = None
         self._last_overlay_count: int = 0
+        # Grid re-pin poll state (see _repin_grid_after_overlay_reflow).
+        self._grid_repin_pending: bool = False
+        self._grid_repin_ticks: int = 0
+        self._grid_repin_last_max: float = -1.0
 
     def compose(self) -> ComposeResult:
         yield InfoBar(id="info-bar")
@@ -729,6 +733,15 @@ class ScarecrowApp(App[None]):
     )
 
     _SCROLL_FOLLOW_TOLERANCE: ClassVar[float] = 3.0
+    # Grid re-pin poll bounds (see _repin_grid_after_overlay_reflow). The
+    # overlay's height:auto reflow can settle a variable number of refresh
+    # ticks after an overlay write, so a fixed defer count would just narrow
+    # the race window (Fix 2's failure mode) rather than close it. Re-pin on
+    # each refresh until max_scroll_y stops growing. MIN guards against a
+    # pre-layout stale read that momentarily looks settled; MAX bounds the
+    # chain so a pathological layout can never loop forever.
+    _GRID_REPIN_MIN_TICKS: ClassVar[int] = 3
+    _GRID_REPIN_MAX_TICKS: ClassVar[int] = 8
 
     def _refresh_grid(self, *, force_follow: bool = False) -> None:
         """Re-render the two_column grid Static from the current TwoColumnView state.
@@ -852,7 +865,67 @@ class ScarecrowApp(App[None]):
         with contextlib.suppress(NoMatches):
             self.query_one("#overlay", VerticalScroll).scroll_end(animate=False)
 
-        self.call_after_refresh(lambda: self._refresh_grid(force_follow=was_following))
+        # Re-pin the grid to bottom once the overlay's reflow settles. Scheduling
+        # (call_after_refresh) touches no DOM and cannot raise NoMatches; the
+        # poll method guards its own query_one, so no contextlib.suppress here.
+        if was_following:
+            self._schedule_grid_repin()
+
+    def _schedule_grid_repin(self) -> None:
+        """Arm the grid re-pin poll if one is not already running.
+
+        Coalesces a burst of overlay writes onto a single poll chain so N
+        back-to-back ``_write_overlay`` calls do not each spawn a competing
+        chain.
+        """
+        if self._grid_repin_pending:
+            return
+        self._grid_repin_pending = True
+        self._grid_repin_ticks = 0
+        self._grid_repin_last_max = -1.0
+        self.call_after_refresh(self._repin_grid_after_overlay_reflow)
+
+    def _repin_grid_after_overlay_reflow(self) -> None:
+        """Re-pin the grid to bottom after the overlay's reflow has settled.
+
+        The overlay panel is ``height: auto`` capped at ``max-height: 12``
+        (app.tcss), so an overlay write grows it over a *variable* number of
+        refresh ticks; the grid pane's ``max_scroll_y`` only reaches its final
+        value once that reflow lands. Textual drains ``call_after_refresh``
+        callbacks in ``Screen._on_timer_update`` and only runs layout there if
+        ``_layout_required`` is already set — but the overlay's ``Static.update``
+        posts its layout-dirty flag on a different queue with no ordering
+        guarantee, so a single deferred re-pin routinely fires one tick before
+        the reflow and ``scroll_end()`` lands on a stale (smaller) ``max_scroll_y``.
+        Once that gap exceeds ``_SCROLL_FOLLOW_TOLERANCE`` the next ordinary
+        ``_refresh_grid`` reads ``was_at_bottom = False`` and auto-follow silently
+        disengages (plan §5 / CR-2).
+
+        Fix: re-pin on each refresh and reschedule until ``max_scroll_y`` stops
+        growing, so the final ``scroll_end`` reads the settled geometry. Bounded
+        by ``_GRID_REPIN_MIN_TICKS`` (a stale pre-layout read cannot look settled
+        early) and ``_GRID_REPIN_MAX_TICKS`` (the chain always terminates).
+        """
+        self._grid_repin_ticks += 1
+        try:
+            scroll = self.query_one("#grid-scroll", VerticalScroll)
+        except NoMatches:
+            self._grid_repin_pending = False
+            return
+        current_max = scroll.max_scroll_y
+        # force_follow re-renders + re-pins; prune_oldest inside is a no-op once
+        # bucket_count <= cap, so re-pinning a few times per burst is cheap and
+        # the existing overlay→grid refresh coupling stays intact.
+        self._refresh_grid(force_follow=True)
+        settled = (
+            self._grid_repin_ticks >= self._GRID_REPIN_MIN_TICKS
+            and current_max <= self._grid_repin_last_max
+        )
+        if settled or self._grid_repin_ticks >= self._GRID_REPIN_MAX_TICKS:
+            self._grid_repin_pending = False
+            return
+        self._grid_repin_last_max = current_max
+        self.call_after_refresh(self._repin_grid_after_overlay_reflow)
 
     def _clear_overlay(self) -> None:
         """Drop the overlay's accumulated content. Used by _start_recording."""

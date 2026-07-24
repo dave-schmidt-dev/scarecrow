@@ -6,6 +6,9 @@ was removed in Wave 2).
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+from unittest import mock
+
 import pytest
 from textual.containers import VerticalScroll
 from textual.css.query import NoMatches
@@ -18,6 +21,34 @@ from scarecrow.config import Config
 def _make_cfg() -> Config:
     """Build a default Config() instance (two-column is the only mode)."""
     return Config()
+
+
+class _FakeScrollGeometry:
+    """Stands in for ``#grid-scroll`` with test-controlled ``max_scroll_y`` timing.
+
+    Models the overlay's ``height: auto`` CSS reflow (see
+    ``_repin_grid_after_overlay_reflow``'s docstring) as a value that grows over
+    a few simulated ticks before settling, advanced only via ``advance_tick()``
+    -- never on a bare read -- so a test can drive the exact number of reads
+    between reflow steps instead of racing real Pilot/asyncio scheduling.
+    """
+
+    def __init__(self, growth: list[float]) -> None:
+        self._growth = growth
+        self._idx = 0
+        self.scroll_y = 0.0
+        self.pinned_at: list[float] = []
+
+    def advance_tick(self) -> None:
+        self._idx = min(self._idx + 1, len(self._growth) - 1)
+
+    @property
+    def max_scroll_y(self) -> float:
+        return self._growth[self._idx]
+
+    def scroll_end(self, *, animate: bool = False) -> None:
+        self.pinned_at.append(self.max_scroll_y)
+        self.scroll_y = self.max_scroll_y
 
 
 async def test_compose_yields_grid_and_overlay_in_two_column_mode() -> None:
@@ -279,15 +310,20 @@ async def test_refresh_grid_force_follow_scrolls_to_end_regardless_of_position()
 
 
 async def test_overlay_burst_growth_keeps_grid_pinned_to_bottom() -> None:
-    """Reproduces the burst-growth timing bug (plan §5 / CR-2): the overlay
-    panel is ``height: auto`` capped at ``max-height: 12`` (app.tcss), so
-    writing several overlay lines in one batch shrinks the grid pane's ``1fr``
-    viewport, which only grows the grid's ``max_scroll_y`` *after* Textual's
-    CSS reflow completes. A same-tick ``was_at_bottom`` recomputation inside
-    ``_write_overlay`` would read stale geometry and the grid would visibly
-    drift away from the bottom. This can only be exercised end-to-end via a
-    live Pilot app — a direct ``_refresh_grid(force_follow=True)`` unit call
-    can't reproduce a CSS-reflow-timing defect.
+    """End-to-end smoke test: after a burst write and enough refresh ticks to
+    fully drain the re-pin poll, the grid ends up pinned at the bottom.
+
+    This does NOT by itself discriminate the poll-based fix from the
+    single-``call_after_refresh`` bug it replaces: draining enough
+    ``pilot.pause()`` cycles lets Textual's CSS reflow settle regardless of
+    which code last called ``scroll_end()``, so both the buggy and fixed
+    implementations converge to green here once fully drained (measured
+    50/50 for each during development). See
+    ``test_grid_repin_poll_converges_where_single_defer_goes_stale`` for the
+    actual discriminator, which drives the poll's tick loop directly against
+    controlled geometry. This test is kept as a fixture check that the real
+    Pilot/CSS reflow path exercises ``_write_overlay`` -> ``_schedule_grid_repin``
+    -> ``scroll_end`` without error.
     """
     app = ScarecrowApp(cfg=_make_cfg())
     async with app.run_test() as pilot:
@@ -305,9 +341,72 @@ async def test_overlay_burst_growth_keeps_grid_pinned_to_bottom() -> None:
         # go to actually shift the grid's max_scroll_y.
         for i in range(8):
             app._write_overlay(f"burst note {i}")
-        await pilot.pause()
+        for _ in range(app._GRID_REPIN_MAX_TICKS + 2):
+            await pilot.pause()
 
         assert scroll.is_vertical_scroll_end
+
+
+async def test_grid_repin_poll_converges_where_single_defer_goes_stale() -> None:
+    """Deterministic discriminator for the Fix-2 re-pin poll (plan §5 / CR-2).
+
+    Drives ``_repin_grid_after_overlay_reflow``'s own tick loop directly
+    against a ``_FakeScrollGeometry`` whose ``max_scroll_y`` grows for a few
+    reads before settling, with ``call_after_refresh`` stubbed out so no real
+    Textual scheduling is involved -- the reflow-lag timing is fully under
+    this test's control, so it can't flake the way a live-Pilot geometry
+    assertion does (see the smoke test above).
+
+    Contrast: the original Fix 2 code re-pinned via a single deferred
+    ``_refresh_grid(force_follow=...)`` call. Reproducing that call against
+    the same growth sequence, then letting the reflow continue afterward with
+    no further re-pin, pins to the first (pre-reflow) reading -- reproducing
+    the bug this poll replaces: once the reflow finishes growing
+    ``max_scroll_y``, the gap versus the stale pinned ``scroll_y`` exceeds
+    ``_SCROLL_FOLLOW_TOLERANCE``, so the next ordinary ``_refresh_grid()``
+    reads ``was_at_bottom = False`` and auto-follow silently disengages.
+    """
+    app = ScarecrowApp(cfg=_make_cfg())
+    growth = [10.0, 10.0, 14.0, 18.0, 18.0, 18.0, 18.0, 18.0]
+
+    def _fake_query_one(fake_scroll):
+        def _query_one(selector, *_args, **_kwargs):
+            if selector == "#grid-scroll":
+                return fake_scroll
+            if selector == "#grid":
+                return SimpleNamespace(update=lambda *_a, **_k: None)
+            raise NoMatches(selector)
+
+        return _query_one
+
+    # --- Poll-based fix: re-pins every tick until max_scroll_y stops growing.
+    polled = _FakeScrollGeometry(growth)
+    with (
+        mock.patch.object(app, "query_one", side_effect=_fake_query_one(polled)),
+        mock.patch.object(app, "call_after_refresh", lambda _cb: None),
+    ):
+        app._schedule_grid_repin()
+        ticks = 0
+        while app._grid_repin_pending and ticks <= app._GRID_REPIN_MAX_TICKS:
+            app._repin_grid_after_overlay_reflow()
+            polled.advance_tick()
+            ticks += 1
+
+    assert not app._grid_repin_pending  # settled on its own, not the MAX_TICKS backstop
+    assert polled.pinned_at[-1] == growth[-1]
+    assert polled.max_scroll_y - polled.scroll_y == 0
+
+    # --- Contrast: reproduce the original single-defer bug against the same
+    # growth sequence and confirm this test would have failed it.
+    single = _FakeScrollGeometry(growth)
+    with mock.patch.object(app, "query_one", side_effect=_fake_query_one(single)):
+        app._refresh_grid(force_follow=True)
+    for _ in range(len(growth) - 1):
+        single.advance_tick()
+
+    assert single.pinned_at == [growth[0]]
+    distance = single.max_scroll_y - single.scroll_y
+    assert distance > app._SCROLL_FOLLOW_TOLERANCE
 
 
 async def test_action_clear_overlay_empties_overlay_lines() -> None:
