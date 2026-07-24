@@ -314,14 +314,24 @@ async def test_vad_low_floor_requires_higher_speech_ratio(
 async def test_vad_low_floor_passes_with_sufficient_speech(
     mock_session_cls, mock_recorder_cls
 ) -> None:
-    """Low-floor path proceeds when enough chunks have detectable speech.
+    """Low-floor path proceeds once VAD_LOW_FLOOR_STREAK consecutive drains
+    qualify — a SINGLE qualifying drain no longer submits immediately
+    (streak-tightening fix: continuous low-level noise/residual bleed can
+    clear this ratio-based gate on every drain, which is indistinguishable
+    from real quiet speech at the single-buffer level; see
+    ``VAD_LOW_FLOOR_STREAK`` in config.py and
+    ``BatchCoordinator._soft_drain_mic``'s accumulator).
 
     Simulates a phone call with genuine speech: 40% of chunks above the
-    low floor, which exceeds the 2x ratio (30%).
+    low floor, which exceeds the 2x ratio (30%), sustained across the
+    default streak requirement of 2 consecutive drains.
     """
     mock_recorder = _mock_recorder()
-    # 4 out of 10 chunks above low_floor (40%), 6 below
-    energies = [0.002] * 4 + [0.0005] * 6
+    # energy_floor = 0.003 * 0.5 = 0.0015; low_floor = 0.003 * 0.15 = 0.00045.
+    # 4 out of 10 chunks (0.001) clear low_floor but NOT energy_floor, so the
+    # primary gate fails (speech_ratio 0%) and the low-floor path is entered;
+    # low_ratio 40% exceeds the 2x ratio (30%), so the low-floor path passes.
+    energies = [0.001] * 4 + [0.0001] * 6
     mock_recorder.drain_to_silence.return_value = (
         np.zeros(16000, dtype=np.float32),
         energies,
@@ -343,6 +353,11 @@ async def test_vad_low_floor_passes_with_sufficient_speech(
         # Clear any mic future set by a timer-triggered call during the
         # pause above — prevents _reap_source_future from returning False.
         app._batch._mic_future = None
+        # Also clear the low-floor streak accumulator: the qualifying
+        # energies above mean any timer-triggered poll during the pause
+        # above may already have primed the streak — reset to a clean
+        # baseline so this test controls the streak count precisely.
+        app._batch._clear_low_floor_accumulator()
 
         submit_calls: list[bool] = []
         original_submit = app._batch.submit
@@ -353,11 +368,23 @@ async def test_vad_low_floor_passes_with_sufficient_speech(
 
         app._batch.submit = track_submit  # type: ignore[method-assign]
 
+        # First qualifying drain: accumulates only, must NOT submit yet.
+        app._batch.poll_drain(app._audio_recorder, app._sys_capture, app._elapsed)
+        await pilot.pause()
+
+        assert len(submit_calls) == 0, (
+            "A single low-floor-qualifying drain must not submit immediately"
+            " — it must accumulate until VAD_LOW_FLOOR_STREAK is reached"
+        )
+
+        # Second consecutive qualifying drain completes the default streak
+        # (VAD_LOW_FLOOR_STREAK=2) and submits the accumulated audio.
         app._batch.poll_drain(app._audio_recorder, app._sys_capture, app._elapsed)
         await pilot.pause()
 
         assert len(submit_calls) == 1, (
-            "Low-floor path must proceed when speech ratio exceeds 2x threshold"
+            "Low-floor path must proceed once the streak reaches "
+            "VAD_LOW_FLOOR_STREAK consecutive qualifying drains"
         )
 
 

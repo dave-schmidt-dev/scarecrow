@@ -16,10 +16,13 @@ every public method's body is a verbatim (or near-verbatim, where explicitly
 noted) port of the app.py method it replaces — see the per-method docstrings
 for the exact origin line ranges.
 
-TEXTUAL-FREE (CR-7 / pipeline.py-style module pattern): imports only stdlib.
-``Config``/``Transcriber``/``AudioRecorder``/``SystemAudioCapture`` are
-imported only under ``TYPE_CHECKING`` for type hints — this module never
-touches Textual, an App, or a reactive.
+TEXTUAL-FREE (CR-7 / pipeline.py-style module pattern): imports only stdlib
+plus ``numpy`` (needed to concatenate accumulated low-floor-rescue buffers
+in ``_soft_drain_mic``, added for the low-floor streak fix — see
+``VAD_LOW_FLOOR_STREAK`` in config.py). ``Config``/``Transcriber``/
+``AudioRecorder``/``SystemAudioCapture`` are imported only under
+``TYPE_CHECKING`` for type hints — this module never touches Textual, an
+App, or a reactive.
 
 Push-per-call DI (CV-6): recorders (``mic``, ``sys_cap``) are passed as
 arguments to every drain/flush call — the coordinator never stores a
@@ -39,6 +42,8 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
+
+import numpy as np
 
 if TYPE_CHECKING:
     from scarecrow.config import Config
@@ -120,6 +125,15 @@ class BatchCoordinator:
         self._sys_batch_window_start: int = 0
         self._ignore_batch_results: bool = False
         self._circuit_breaker_shown: bool = False
+        # Low-floor rescue streak accumulator (mic-only — see
+        # _soft_drain_mic). AudioRecorder.drain_to_silence() is destructive,
+        # so audio that qualifies for the low-floor rescue but hasn't yet
+        # cleared VAD_LOW_FLOOR_STREAK consecutive drains is accumulated
+        # here rather than discarded or submitted early — otherwise the
+        # leading edge of a genuine quiet utterance would be silently lost.
+        self._low_floor_pending_audio: list[np.ndarray] = []
+        self._low_floor_pending_elapsed: int | None = None
+        self._low_floor_streak: int = 0
 
     # ------------------------------------------------------------------
     # Drain entry points (poll_drain / boundary_drain / pause_drain)
@@ -259,7 +273,26 @@ class BatchCoordinator:
                 self.submit("sys", sys_audio, sys_elapsed)
         if mic is not None:
             audio = mic.drain_buffer()
-            if audio is not None and len(audio) > 0:
+            # Stage 1 (_soft_drain_mic above) may have left a low-floor
+            # streak mid-accumulation (e.g. paused before it reached
+            # VAD_LOW_FLOOR_STREAK) — merge it into this stage's hard-drain
+            # remainder rather than letting it survive the pause (Finding
+            # 1's higher-harm pause variant: without this, the streak
+            # would otherwise glue pre-pause and post-pause audio together
+            # under a stale timestamp on the far side of an arbitrarily
+            # long gap). See _take_low_floor_pending().
+            pending = self._take_low_floor_pending()
+            if pending is not None:
+                pending_audio, pending_elapsed = pending
+                audio = (
+                    np.concatenate([pending_audio, audio])
+                    if audio is not None and len(audio) > 0
+                    else pending_audio
+                )
+                batch_elapsed = pending_elapsed
+                self._batch_window_start = elapsed
+                self.submit("mic", audio, batch_elapsed)
+            elif audio is not None and len(audio) > 0:
                 batch_elapsed = self._batch_window_start
                 self._batch_window_start = elapsed
                 self.submit("mic", audio, batch_elapsed)
@@ -284,7 +317,31 @@ class BatchCoordinator:
                 self.submit("sys", sys_audio, sys_elapsed)
         if mic is not None and not self._bindings.mic_muted():
             audio = mic.drain_buffer()
-            if audio is not None and len(audio) > 0:
+            # Merge (never bare-clear) any in-progress low-floor streak
+            # into this boundary's own fresh mic remainder (bug-hunter
+            # review 2026-07-24, Finding 1). A SEPARATE submit was
+            # considered (as originally directed) but rejected here: this
+            # method drains+submits unconditionally (no busy check), so a
+            # prior separate submit would occupy the single-worker mic
+            # slot and cause THIS method's own fresh-remainder submit to
+            # be silently dropped via the pre-existing PM-7 busy-slot
+            # behavior, every time a streak was pending — trading the
+            # Finding 1 bug for a new, deterministic one. Merging avoids
+            # that collision entirely and is always safe (see
+            # _take_low_floor_pending()'s contiguity note).
+            pending = self._take_low_floor_pending()
+            if pending is not None:
+                pending_audio, pending_elapsed = pending
+                audio = (
+                    np.concatenate([pending_audio, audio])
+                    if audio is not None and len(audio) > 0
+                    else pending_audio
+                )
+                batch_elapsed = pending_elapsed
+                if swap_before_submit:
+                    self._batch_window_start = elapsed
+                self.submit("mic", audio, batch_elapsed)
+            elif audio is not None and len(audio) > 0:
                 batch_elapsed = self._batch_window_start
                 if swap_before_submit:
                     self._batch_window_start = elapsed
@@ -311,11 +368,34 @@ class BatchCoordinator:
         if not self._reap_source_future("mic"):
             if self._bindings.on_status is not None:
                 self._bindings.on_status("Flush queued — mic still transcribing")
+            # A busy mic slot means we don't touch mic.drain_buffer() at
+            # all this call, so any pending low-floor streak is untouched
+            # too — it simply carries forward to be picked up normally by
+            # the next drain, exactly like the buffered recorder audio
+            # this status message already describes as "queued". No
+            # separate handling needed (bug-hunter review 2026-07-24,
+            # Finding 1).
             return
 
         if mic is not None:
             audio = mic.drain_buffer()
-            if audio is not None and len(audio) > 0:
+            # Merge any in-progress low-floor streak into this flush's own
+            # mic remainder rather than bare-clearing it (Finding 1) — see
+            # _take_low_floor_pending(). Safe here (unlike a separate
+            # submit) because we've already confirmed the mic slot is free
+            # via the busy check above.
+            pending = self._take_low_floor_pending()
+            if pending is not None:
+                pending_audio, pending_elapsed = pending
+                audio = (
+                    np.concatenate([pending_audio, audio])
+                    if audio is not None and len(audio) > 0
+                    else pending_audio
+                )
+                batch_elapsed = pending_elapsed
+                self._batch_window_start = elapsed
+                self.submit("mic", audio, batch_elapsed)
+            elif audio is not None and len(audio) > 0:
                 batch_elapsed = self._batch_window_start
                 self._batch_window_start = elapsed
                 self.submit("mic", audio, batch_elapsed)
@@ -350,6 +430,21 @@ class BatchCoordinator:
         # The low-floor path requires a HIGHER speech ratio (2x) because
         # weak signals need more evidence of real speech to avoid sending
         # near-silence to Parakeet (which hallucinates on it).
+        #
+        # A single low-floor-qualifying drain is NOT trusted on its own
+        # (BUG, live session 2026-07): continuous low-level noise/residual
+        # bleed can clear this ratio-based gate on EVERY drain, which from
+        # any one buffer's perspective is indistinguishable from genuine
+        # quiet speech — a live --debug session showed this branch firing
+        # on 100% of drains for an entire ~101s session while Parakeet
+        # hallucinated filler tokens ("mm", "mhm", ...) on the admitted
+        # near-silence. VAD_LOW_FLOOR_STREAK consecutive qualifying drains
+        # are now required before the rescue actually submits. Audio is
+        # accumulated (never discarded) across the streak in
+        # ``self._low_floor_pending_audio`` — drain_to_silence() already
+        # destructively removed it from the recorder's buffer, so silently
+        # dropping it here would truncate the leading edge of any real
+        # quiet utterance, not just delay it.
         cfg = self._bindings.cfg
         if chunk_energies:
             energy_floor = cfg.VAD_SILENCE_THRESHOLD * 0.5
@@ -366,16 +461,187 @@ class BatchCoordinator:
                         speech_ratio * 100,
                         cfg.VAD_MIN_SPEECH_RATIO * 100,
                     )
+                    # A genuine silence gap invalidates whatever was
+                    # accumulating — same reasoning as the real-speech
+                    # clear below, in reverse.
+                    self._clear_low_floor_accumulator()
                     return
+
+                if self._low_floor_streak == 0:
+                    # First qualifying drain of a new streak: capture the
+                    # window-start BEFORE it advances, mirroring
+                    # batch_elapsed's role below — this is what the
+                    # eventual submit (whenever the streak completes) will
+                    # use as its window-start.
+                    self._low_floor_pending_elapsed = self._batch_window_start
+                self._batch_window_start = elapsed
+                self._low_floor_pending_audio.append(audio)
+                self._low_floor_streak += 1
                 log.debug(
-                    "Low-signal audio (primary=%.0f%%, low=%.0f%%) — proceeding",
+                    "Low-signal audio (primary=%.0f%%, low=%.0f%%) — "
+                    "accumulating (streak %d/%d)",
                     speech_ratio * 100,
                     low_ratio * 100,
+                    self._low_floor_streak,
+                    cfg.VAD_LOW_FLOOR_STREAK,
                 )
+                if self._low_floor_streak >= cfg.VAD_LOW_FLOOR_STREAK:
+                    streak = self._low_floor_streak
+                    pending = self._take_low_floor_pending()
+                    assert pending is not None  # streak >= 1 guarantees this
+                    pending_audio, pending_elapsed = pending
+                    log.debug(
+                        "Low-floor streak confirmed (%d consecutive drains) "
+                        "— submitting concatenated buffer",
+                        streak,
+                    )
+                    self.submit("mic", pending_audio, pending_elapsed)
+                return
 
-        batch_elapsed = self._batch_window_start
+        # Primary gate passed, or chunk_energies was empty so no gate
+        # applies at all. Consecutive drains are CONTIGUOUS in the
+        # recorder's stream (drain_to_silence()/drain_buffer() only ever
+        # return the tail left after the previous drain — see
+        # audio_util.py), so an in-progress low-floor streak is the
+        # genuine quiet leading edge of THIS SAME utterance, not unrelated
+        # noise (bug-hunter review 2026-07-24, Finding 1b — a bare clear
+        # here was silently dropping that leading edge, the exact harm
+        # this design is supposed to avoid). Prepend it instead, and stamp
+        # the submission with the streak's earlier window-start rather
+        # than this drain's.
+        pending = self._take_low_floor_pending()
+        if pending is not None:
+            pending_audio, pending_elapsed = pending
+            audio = np.concatenate([pending_audio, audio])
+            batch_elapsed = pending_elapsed
+        else:
+            batch_elapsed = self._batch_window_start
         self._batch_window_start = elapsed
         self.submit("mic", audio, batch_elapsed)
+
+    def _clear_low_floor_accumulator(self) -> None:
+        """Discard any in-progress low-floor rescue streak (mic-only).
+
+        Called ONLY when a genuine silence gap invalidates the streak (the
+        "Skipping low-speech buffer" branch above) — that's real negative
+        evidence the accumulated audio wasn't speech, so dropping it here
+        is correct. Every OTHER site that used to call this directly now
+        goes through ``_take_low_floor_pending()`` / ``submit()`` instead
+        (bug-hunter review 2026-07-24, Findings 1/1b/2): a real-speech
+        drain, a boundary drain, a pause, or shutdown must not silently
+        discard unconfirmed low-floor audio — only silence may."""
+        self._low_floor_pending_audio = []
+        self._low_floor_pending_elapsed = None
+        self._low_floor_streak = 0
+
+    def _take_low_floor_pending(self) -> tuple[np.ndarray, int] | None:
+        """Pop and clear any in-progress low-floor streak.
+
+        Returns the streak's concatenated audio plus its earliest
+        window-start (the first qualifying drain's ``_batch_window_start``
+        — see ``_soft_drain_mic``), or ``None`` if no streak is pending.
+
+        Shared by every site that must not let a streak survive past it
+        (bug-hunter review 2026-07-24, Findings 1/1b/2): the streak's
+        audio is always chronologically earlier than and contiguous with
+        whatever mic audio a caller drains next (``drain_to_silence()``/
+        ``drain_buffer()`` only ever return the tail left after the
+        previous drain), so callers MERGE this into their own
+        about-to-submit audio rather than treat it as an independently
+        timestamped batch — see ``_soft_drain_mic``'s primary-gate-pass
+        branch above, the boundary/pause/``flush_final`` call sites below,
+        and ``_flush_low_floor_boundary()`` (the one exception — no
+        accompanying audio exists at a ``reset_windows``/
+        ``reset_mic_window`` identity boundary, so it submits standalone).
+        """
+        if self._low_floor_streak == 0:
+            return None
+        pending_audio = np.concatenate(self._low_floor_pending_audio)
+        pending_elapsed = self._low_floor_pending_elapsed
+        self._clear_low_floor_accumulator()
+        assert pending_elapsed is not None  # streak > 0 guarantees this
+        return pending_audio, pending_elapsed
+
+    def _flush_low_floor_boundary(self) -> None:
+        """Submit any in-progress low-floor streak standalone, at an
+        IDENTITY boundary (segment rotation / device switch / device
+        refresh — ``reset_windows()``/``reset_mic_window()``'s only
+        callers). There's no accompanying mic audio at these boundaries
+        to merge into (unlike every other flush site), so the pending
+        buffer is submitted alone via ``_take_low_floor_pending()``.
+
+        Deliberately DISCARDS rather than retries if the mic slot is busy
+        right now (``submit()`` returns False) — unlike every other site.
+        Carrying an unconfirmed streak across an identity boundary is
+        precisely the "stale low-floor audio bleeds across a device/
+        rotation boundary" hazard ``reset_windows``/``reset_mic_window``
+        exist to prevent (see ``VAD_LOW_FLOOR_STREAK`` in config.py); a
+        rare, small loss here is preferable to reintroducing that hazard.
+        This is the one deliberate exception to "never silently drop
+        unconfirmed low-floor audio" (bug-hunter review 2026-07-24,
+        directive on reset_windows()/reset_mic_window()).
+        """
+        pending = self._take_low_floor_pending()
+        if pending is None:
+            return
+        pending_audio, pending_elapsed = pending
+        if not self.submit("mic", pending_audio, pending_elapsed):
+            log.warning(
+                "Low-floor streak discarded at identity boundary "
+                "(mic slot busy) — %d samples lost",
+                len(pending_audio),
+            )
+
+    def merge_low_floor_pending(
+        self, audio: np.ndarray | None
+    ) -> tuple[np.ndarray, int] | None:
+        """Merge any in-progress low-floor streak into *audio* for a
+        drain-and-submit call site that lives outside this class's own
+        drain methods (currently: ``action_mute_mic``'s pre-mute drain,
+        app.py — bug-hunter review round 2 2026-07-24, Finding 1: mute is
+        a drain/gap boundary of the same class as pause, and left
+        unfixed would strand a pending streak across the mute gap, later
+        gluing pre-mute and post-mute audio together under a stale
+        timestamp).
+
+        Returns ``(merged_audio, batch_elapsed)`` — using the streak's
+        earlier window-start when a streak was pending, else *audio*
+        paired with the current (not-yet-swapped) mic window-start — or
+        ``None`` if there is neither a pending streak nor any *audio* to
+        submit. Reading the window-start here rather than taking it as a
+        caller-supplied fallback means the caller can defer its
+        ``swap_window()`` call until it knows a submission is actually
+        happening, preserving the existing invariant that the window
+        only advances alongside a real submit. Contiguity holds by the
+        same reasoning as ``_take_low_floor_pending()``: the streak's
+        audio is always chronologically earlier than whatever the caller
+        just drained. Callers remain responsible for their own
+        window-advance and ``submit()`` call, same division of labor as
+        every other call site in this class."""
+        pending = self._take_low_floor_pending()
+        if pending is None:
+            if audio is None or len(audio) == 0:
+                return None
+            return audio, self._batch_window_start
+        pending_audio, pending_elapsed = pending
+        merged = (
+            np.concatenate([pending_audio, audio])
+            if audio is not None and len(audio) > 0
+            else pending_audio
+        )
+        return merged, pending_elapsed
+
+    def discard_low_floor_pending(self) -> None:
+        """Discard (not flush) any in-progress low-floor streak.
+
+        Public wrapper over ``_clear_low_floor_accumulator()`` for
+        ``action_mute_mic``'s busy-executor branch (app.py): that branch
+        already discards its own freshly-drained mic audio when the
+        executor is busy (pre-existing "discard if executor busy"
+        policy, not introduced by this fix) — a pending low-floor streak
+        gets the same treatment for consistency, rather than surviving
+        the mute gap to be incorrectly glued to post-unmute audio later."""
+        self._clear_low_floor_accumulator()
 
     def _soft_drain_sys(self, sys_cap: SystemAudioCapture | None, elapsed: int) -> None:
         """app.py origin: ``_sys_vad_transcribe`` (1628-1682), less the
@@ -585,8 +851,23 @@ class BatchCoordinator:
         # Flush mic.
         if mic is not None:
             audio = mic.drain_buffer()
-            if audio is not None and len(audio) > 0:
+            # A low-floor streak mid-accumulation at shutdown must not be
+            # silently lost (bug-hunter review 2026-07-24, Finding 2) —
+            # merge it into whatever mic.drain_buffer() returns, same
+            # mechanic as every other flush site. See
+            # _take_low_floor_pending().
+            pending = self._take_low_floor_pending()
+            if pending is not None:
+                pending_audio, pending_elapsed = pending
+                audio = (
+                    np.concatenate([pending_audio, audio])
+                    if audio is not None and len(audio) > 0
+                    else pending_audio
+                )
+                batch_elapsed = pending_elapsed
+            else:
                 batch_elapsed = self._batch_window_start
+            if audio is not None and len(audio) > 0:
                 try:
                     fn = functools.partial(
                         transcriber.transcribe_batch,
@@ -678,7 +959,15 @@ class BatchCoordinator:
     def reset_windows(self, elapsed: int) -> None:
         """app.py origin: ``_finalize_rotation._done`` (889-890) and
         ``_sync_audio_devices_if_stale``'s ``_done`` (2404-2405) — both reset
-        both window starts to the segment/refresh boundary's elapsed time."""
+        both window starts to the segment/refresh boundary's elapsed time.
+
+        Also FLUSHES any in-progress low-floor rescue streak (mic-only —
+        see ``_soft_drain_mic``) via ``_flush_low_floor_boundary()``:
+        stale pre-boundary low-floor audio must not bleed across a
+        segment rotation, but it also must not be silently discarded if
+        it can be submitted instead (bug-hunter review 2026-07-24,
+        Finding 1)."""
+        self._flush_low_floor_boundary()
         self._batch_window_start = elapsed
         self._sys_batch_window_start = elapsed
 
@@ -687,7 +976,14 @@ class BatchCoordinator:
 
         app.py origin: ``_switch_input_device``'s ``_done`` (2140-ish,
         currently 1692) — unlike ``reset_windows()``, this boundary is
-        mic-only (a device switch never touches the sys capture path)."""
+        mic-only (a device switch never touches the sys capture path).
+
+        Also FLUSHES any in-progress low-floor rescue streak via
+        ``_flush_low_floor_boundary()``: stale pre-boundary low-floor
+        audio must not bleed across a device switch, but it also must not
+        be silently discarded if it can be submitted instead (bug-hunter
+        review 2026-07-24, Finding 1)."""
+        self._flush_low_floor_boundary()
         self._batch_window_start = elapsed
 
     def swap_window(self, source: str, elapsed: int) -> int:

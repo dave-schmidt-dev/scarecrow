@@ -147,6 +147,15 @@ class Config:
     # giant batch — an accepted degradation in that explicit debug-only mode.
     VAD_POLL_INTERVAL_MS: int = 150  # how often to check for silence
     VAD_MIN_SPEECH_RATIO: float = 0.15
+    # Consecutive low-floor-qualifying drains required before the low-floor
+    # rescue (see batching.py's _soft_drain_mic) actually submits to STT.
+    # Continuous low-level noise/residual bleed can clear the rescue's
+    # ratio-based gate on EVERY drain (observed live: 100% of mic drains for
+    # a full session), which is indistinguishable from a single buffer's
+    # perspective; requiring sustained evidence across multiple consecutive
+    # drains separates that from real, multi-second quiet speech without
+    # guessing a new energy threshold.
+    VAD_LOW_FLOOR_STREAK: int = 2
 
     # System audio VAD — Process Tap values (2026-04-07).
     # Process Tap level varies with system volume slider, so absolute RMS

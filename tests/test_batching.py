@@ -13,6 +13,8 @@ import time
 from concurrent.futures import Future
 from unittest.mock import MagicMock
 
+import numpy as np
+
 from scarecrow.batching import BatchCoordinator, BatchCoordinatorBindings
 from scarecrow.config import Config
 
@@ -368,6 +370,504 @@ def test_poll_drain_low_speech_ratio_is_skipped() -> None:
     coordinator.poll_drain(mic, None, elapsed=5)
 
     assert order == []
+
+
+# ---------------------------------------------------------------------------
+# _soft_drain_mic — low-floor rescue streak (VAD_LOW_FLOOR_STREAK)
+#
+# Regression coverage for the 2026-07 live-session hallucination bug: the
+# low-floor rescue fired on 100% of mic drains for an entire ~101s session
+# (primary speech-ratio ~0-12%, low-floor ratio ~87-100%), and Parakeet
+# hallucinated filler tokens on the admitted near-silence. The fix requires
+# VAD_LOW_FLOOR_STREAK (default 2) consecutive qualifying drains before the
+# rescue submits, accumulating (never discarding) audio across the streak
+# since AudioRecorder.drain_to_silence() is destructive.
+# ---------------------------------------------------------------------------
+
+
+def test_soft_drain_mic_low_floor_single_drain_does_not_submit_immediately() -> None:
+    """Core regression: a single low-floor-qualifying drain reproducing the
+    live failure mode (primary~0%, low~100%) must NOT submit — it must only
+    accumulate. This is the exact shape that fired on every drain in the
+    live session."""
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    order = _track_submit_order(coordinator)
+    audio = np.full(10, 0.1, dtype=np.float32)
+    # energy_floor = 0.003 * 0.5 = 0.0015; low_floor = 0.003 * 0.15 = 0.00045.
+    # 0.001 is below energy_floor (primary=0%) but above low_floor (low=100%).
+    mic = FakeRecorder(drain_to_silence_result=(audio, [0.001] * 10))
+
+    coordinator.poll_drain(mic, None, elapsed=5)
+
+    assert order == []
+    assert coordinator._mic_future is None
+    assert coordinator._low_floor_streak == 1
+    assert len(coordinator._low_floor_pending_audio) == 1
+    assert np.array_equal(coordinator._low_floor_pending_audio[0], audio)
+
+
+def test_soft_drain_mic_low_floor_streak_submits_concatenated_audio() -> None:
+    """VAD_LOW_FLOOR_STREAK (default 2) consecutive qualifying drains result
+    in exactly one submit(), with audio equal to the concatenation of both
+    drains and batch_elapsed equal to the window-start captured at the
+    FIRST drain of the streak (not the second/last)."""
+    transcriber = FakeTranscriber()
+    bindings, *_ = _bindings(transcriber=transcriber)
+    coordinator = BatchCoordinator(bindings)
+    coordinator._batch_window_start = 3  # distinct from either drain's `elapsed`
+    audio1 = np.full(10, 0.1, dtype=np.float32)
+    audio2 = np.full(10, 0.2, dtype=np.float32)
+    mic = FakeRecorder(drain_to_silence_result=(audio1, [0.001] * 10))
+
+    coordinator.poll_drain(mic, None, elapsed=5)
+    assert coordinator._mic_future is None  # streak 1/2 — nothing submitted yet
+
+    mic.drain_to_silence_result = (audio2, [0.001] * 10)
+    coordinator.poll_drain(mic, None, elapsed=10)
+
+    assert coordinator._mic_future is not None
+    _wait(coordinator._mic_future)
+    assert len(transcriber.calls) == 1
+    call = transcriber.calls[0]
+    assert np.array_equal(call["audio"], np.concatenate([audio1, audio2]))
+    # The FIRST drain's window-start (3), not the second drain's `elapsed` (10).
+    assert call["batch_elapsed"] == 3
+    # Accumulator fully reset after the streak-confirmed submit.
+    assert coordinator._low_floor_streak == 0
+    assert coordinator._low_floor_pending_audio == []
+    assert coordinator._low_floor_pending_elapsed is None
+    # The window-start still advances to the LAST drain's elapsed, bounding
+    # the next drain's window correctly.
+    assert coordinator._batch_window_start == 10
+
+
+def test_soft_drain_mic_primary_pass_mid_streak_prepends_pending_audio() -> None:
+    """A primary-threshold-passing drain occurring mid-streak submits
+    IMMEDIATELY, but must PREPEND (not discard) the in-progress low-floor
+    accumulation — the accumulated audio is the contiguous quiet leading
+    edge of this same utterance (drain_to_silence()/drain_buffer() only
+    ever return the tail left after the previous drain), so silently
+    dropping it here would truncate that leading edge (bug-hunter review
+    2026-07-24, Finding 1b — this replaces an earlier version of this test
+    that asserted the OLD, now-fixed, discard-on-real-speech behavior).
+    The submitted batch_elapsed must be the STREAK's earlier window-start,
+    not the intervening one."""
+    transcriber = FakeTranscriber()
+    bindings, *_ = _bindings(transcriber=transcriber)
+    coordinator = BatchCoordinator(bindings)
+    low_audio = np.full(10, 0.05, dtype=np.float32)
+    real_audio = np.full(10, 0.9, dtype=np.float32)
+    mic = FakeRecorder(drain_to_silence_result=(low_audio, [0.001] * 10))
+
+    coordinator.poll_drain(mic, None, elapsed=5)  # streak 1/2, accumulates
+    assert coordinator._low_floor_streak == 1
+    assert coordinator._low_floor_pending_elapsed == 0  # default _batch_window_start
+
+    mic.drain_to_silence_result = (real_audio, [0.01] * 10)  # primary gate passes
+    coordinator.poll_drain(mic, None, elapsed=10)
+
+    assert coordinator._mic_future is not None
+    _wait(coordinator._mic_future)
+    assert len(transcriber.calls) == 1
+    assert np.array_equal(
+        transcriber.calls[0]["audio"], np.concatenate([low_audio, real_audio])
+    )
+    # The streak's earlier window-start (0), not the intervening drain's
+    # elapsed (5) or this drain's elapsed (10).
+    assert transcriber.calls[0]["batch_elapsed"] == 0
+    assert coordinator._low_floor_streak == 0
+    assert coordinator._low_floor_pending_audio == []
+    assert coordinator._low_floor_pending_elapsed is None
+    assert coordinator._batch_window_start == 10
+
+    # A later low-floor-qualifying drain starts a FRESH streak at 1 — it
+    # does not resume or inherit the already-submitted accumulation.
+    mic.drain_to_silence_result = (low_audio, [0.001] * 10)
+    coordinator.poll_drain(mic, None, elapsed=15)
+    assert coordinator._low_floor_streak == 1
+    assert len(transcriber.calls) == 1  # no new submit yet
+
+
+def test_soft_drain_mic_low_floor_fail_clears_accumulator() -> None:
+    """A drain that fails even the low-floor check discards any in-progress
+    streak/accumulator — accumulated audio does not survive a genuine
+    silence gap."""
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    low_audio = np.full(10, 0.05, dtype=np.float32)
+    mic = FakeRecorder(drain_to_silence_result=(low_audio, [0.001] * 10))
+
+    coordinator.poll_drain(mic, None, elapsed=5)  # streak 1/2
+    assert coordinator._low_floor_streak == 1
+
+    mic.drain_to_silence_result = (low_audio, [0.0] * 10)  # fails even low-floor
+    coordinator.poll_drain(mic, None, elapsed=10)
+
+    assert coordinator._low_floor_streak == 0
+    assert coordinator._low_floor_pending_audio == []
+    assert coordinator._low_floor_pending_elapsed is None
+    assert coordinator._mic_future is None  # never submitted
+
+
+def test_reset_windows_flushes_low_floor_accumulator() -> None:
+    """reset_windows() (segment rotation / device-refresh boundary) must
+    FLUSH (submit) a pending low-floor streak, not silently discard it —
+    the streak's audio is unconfirmed-but-not-yet-disproven, same as
+    anywhere else (bug-hunter review 2026-07-24, Finding 1). Only a
+    genuinely busy mic slot may still cause a loss here (see
+    _flush_low_floor_boundary()'s docstring) — not exercised by this test,
+    which has a free slot."""
+    transcriber = FakeTranscriber()
+    bindings, *_ = _bindings(transcriber=transcriber)
+    coordinator = BatchCoordinator(bindings)
+    pending_audio = np.full(4, 0.1, dtype=np.float32)
+    coordinator._low_floor_pending_audio = [pending_audio]
+    coordinator._low_floor_pending_elapsed = 3
+    coordinator._low_floor_streak = 1
+
+    coordinator.reset_windows(50)
+
+    assert coordinator._low_floor_pending_audio == []
+    assert coordinator._low_floor_pending_elapsed is None
+    assert coordinator._low_floor_streak == 0
+    assert coordinator._mic_future is not None
+    _wait(coordinator._mic_future)
+    assert len(transcriber.calls) == 1
+    assert np.array_equal(transcriber.calls[0]["audio"], pending_audio)
+    assert transcriber.calls[0]["batch_elapsed"] == 3
+    assert coordinator._batch_window_start == 50
+    assert coordinator._sys_batch_window_start == 50
+
+
+def test_reset_mic_window_flushes_low_floor_accumulator() -> None:
+    """reset_mic_window() (device-switch boundary) must FLUSH (submit) a
+    pending low-floor streak, not silently discard it — same reasoning as
+    reset_windows() above (bug-hunter review 2026-07-24, Finding 1)."""
+    transcriber = FakeTranscriber()
+    bindings, *_ = _bindings(transcriber=transcriber)
+    coordinator = BatchCoordinator(bindings)
+    pending_audio = np.full(4, 0.1, dtype=np.float32)
+    coordinator._low_floor_pending_audio = [pending_audio]
+    coordinator._low_floor_pending_elapsed = 3
+    coordinator._low_floor_streak = 1
+
+    coordinator.reset_mic_window(50)
+
+    assert coordinator._low_floor_pending_audio == []
+    assert coordinator._low_floor_pending_elapsed is None
+    assert coordinator._low_floor_streak == 0
+    assert coordinator._mic_future is not None
+    _wait(coordinator._mic_future)
+    assert len(transcriber.calls) == 1
+    assert np.array_equal(transcriber.calls[0]["audio"], pending_audio)
+    assert transcriber.calls[0]["batch_elapsed"] == 3
+    assert coordinator._batch_window_start == 50
+
+
+def test_reset_windows_discards_low_floor_accumulator_if_mic_slot_busy() -> None:
+    """The one deliberate exception: if the mic slot is genuinely busy
+    when reset_windows() fires, the pending streak is discarded rather
+    than carried across the identity boundary (see
+    _flush_low_floor_boundary()'s docstring) — carrying it forward would
+    reintroduce the exact "stale low-floor audio bleeds across a
+    rotation/device-switch boundary" hazard this reset hook exists to
+    prevent."""
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    busy_future: Future = Future()  # never completed — mic slot stays busy
+    coordinator._mic_future = busy_future
+    coordinator._batch_futures.add(busy_future)
+    pending_audio = np.full(4, 0.1, dtype=np.float32)
+    coordinator._low_floor_pending_audio = [pending_audio]
+    coordinator._low_floor_pending_elapsed = 3
+    coordinator._low_floor_streak = 1
+
+    coordinator.reset_windows(50)
+
+    assert coordinator._low_floor_pending_audio == []
+    assert coordinator._low_floor_pending_elapsed is None
+    assert coordinator._low_floor_streak == 0
+    # Still busy — nothing new was submitted (the pending audio was
+    # discarded, not queued behind the busy future).
+    assert coordinator._mic_future is busy_future
+    busy_future.set_result(None)  # let the never-collected future clean up
+
+
+def test_boundary_drain_unconditional_mid_streak_merges_with_fresh_remainder() -> None:
+    """boundary_drain() (check_busy=False — segment rotation / sys-focus)
+    must not let a pending low-floor streak survive past it (bug-hunter
+    review 2026-07-24, Finding 1). When the boundary's own
+    mic.drain_buffer() also returns fresh audio, the two are MERGED into
+    a single submission — not two separate submits, as originally
+    directed — because this method drains+submits unconditionally with
+    no busy check, so a prior separate submit would occupy the
+    single-worker mic slot and cause this method's own fresh-remainder
+    submit to be silently dropped via the pre-existing PM-7 busy-slot
+    behavior every time. See _boundary_drain_unconditional's inline
+    comment for the full reasoning behind this deviation."""
+    transcriber = FakeTranscriber()
+    bindings, *_ = _bindings(transcriber=transcriber)
+    coordinator = BatchCoordinator(bindings)
+    pending_audio = np.full(4, 0.1, dtype=np.float32)
+    fresh_audio = np.full(6, 0.2, dtype=np.float32)
+    coordinator._low_floor_pending_audio = [pending_audio]
+    coordinator._low_floor_pending_elapsed = 3
+    coordinator._low_floor_streak = 1
+    mic = FakeRecorder(drain_buffer_result=fresh_audio)
+
+    coordinator.boundary_drain(mic, None, elapsed=20)
+
+    assert coordinator._low_floor_streak == 0
+    assert coordinator._low_floor_pending_audio == []
+    assert coordinator._low_floor_pending_elapsed is None
+    assert coordinator._mic_future is not None
+    _wait(coordinator._mic_future)
+    assert len(transcriber.calls) == 1
+    assert np.array_equal(
+        transcriber.calls[0]["audio"], np.concatenate([pending_audio, fresh_audio])
+    )
+    assert transcriber.calls[0]["batch_elapsed"] == 3
+    assert coordinator._batch_window_start == 20
+
+
+def test_boundary_drain_unconditional_no_fresh_remainder_flushes_standalone() -> None:
+    """Same boundary as above, but the recorder has nothing fresh to
+    drain right now — the pending streak must still be flushed on its
+    own, not left to survive the boundary."""
+    transcriber = FakeTranscriber()
+    bindings, *_ = _bindings(transcriber=transcriber)
+    coordinator = BatchCoordinator(bindings)
+    pending_audio = np.full(4, 0.1, dtype=np.float32)
+    coordinator._low_floor_pending_audio = [pending_audio]
+    coordinator._low_floor_pending_elapsed = 3
+    coordinator._low_floor_streak = 1
+    mic = FakeRecorder(drain_buffer_result=None)
+
+    coordinator.boundary_drain(mic, None, elapsed=20)
+
+    assert coordinator._low_floor_streak == 0
+    assert coordinator._mic_future is not None
+    _wait(coordinator._mic_future)
+    assert len(transcriber.calls) == 1
+    assert np.array_equal(transcriber.calls[0]["audio"], pending_audio)
+    assert transcriber.calls[0]["batch_elapsed"] == 3
+
+
+def test_boundary_drain_checked_mid_streak_merges_with_fresh_remainder() -> None:
+    """boundary_drain(check_busy=True) (``_handle_flush``) reproduces
+    Finding 1's exact repro shape: a pending low-floor streak plus a
+    fresh remainder drained by the flush must merge into one correctly
+    (non-stale) timestamped submission — not survive to combine with a
+    LATER poll's audio under a stale elapsed."""
+    transcriber = FakeTranscriber()
+    bindings, *_ = _bindings(transcriber=transcriber)
+    coordinator = BatchCoordinator(bindings)
+    pending_audio = np.full(4, 0.1, dtype=np.float32)
+    fresh_audio = np.full(6, 0.2, dtype=np.float32)
+    coordinator._low_floor_pending_audio = [pending_audio]
+    coordinator._low_floor_pending_elapsed = 3
+    coordinator._low_floor_streak = 1
+    mic = FakeRecorder(drain_buffer_result=fresh_audio)
+
+    coordinator.boundary_drain(mic, None, elapsed=20, check_busy=True)
+
+    assert coordinator._low_floor_streak == 0
+    assert coordinator._mic_future is not None
+    _wait(coordinator._mic_future)
+    assert len(transcriber.calls) == 1
+    assert np.array_equal(
+        transcriber.calls[0]["audio"], np.concatenate([pending_audio, fresh_audio])
+    )
+    assert transcriber.calls[0]["batch_elapsed"] == 3
+
+    # A SUBSEQUENT low-floor-qualifying poll starts a genuinely fresh
+    # streak — it must not resume or combine with the already-flushed
+    # accumulation (this is the exact stale-timestamp splice Finding 1
+    # described, now precluded by the flush above).
+    low_audio = np.full(10, 0.05, dtype=np.float32)
+    mic2 = FakeRecorder(drain_to_silence_result=(low_audio, [0.001] * 10))
+    coordinator.poll_drain(mic2, None, elapsed=25)
+    assert coordinator._low_floor_streak == 1
+    assert coordinator._low_floor_pending_elapsed == 20  # this drain's own window-start
+    assert len(transcriber.calls) == 1  # no new submit yet
+
+
+def test_boundary_drain_checked_busy_mic_slot_leaves_accumulator_untouched() -> None:
+    """A busy mic slot at a checked boundary (``_handle_flush``) must
+    defer (show "queued" status) WITHOUT touching mic.drain_buffer() at
+    all — so a pending low-floor streak is simply left untouched too,
+    safely carrying forward to be picked up by the next normal drain (no
+    merge, no loss, no special-case handling needed here)."""
+    bindings, _transcripts, _warnings, _errors, statuses = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    busy_future: Future = Future()  # never completed — mic slot stays busy
+    coordinator._mic_future = busy_future
+    coordinator._batch_futures.add(busy_future)
+    pending_audio = np.full(4, 0.1, dtype=np.float32)
+    coordinator._low_floor_pending_audio = [pending_audio]
+    coordinator._low_floor_pending_elapsed = 3
+    coordinator._low_floor_streak = 1
+    mic = FakeRecorder(drain_buffer_result=np.full(6, 0.2, dtype=np.float32))
+
+    coordinator.boundary_drain(mic, None, elapsed=20, check_busy=True)
+
+    assert mic.drain_buffer_calls == 0  # never touched — deferred before draining
+    assert coordinator._low_floor_streak == 1
+    assert len(coordinator._low_floor_pending_audio) == 1
+    assert np.array_equal(coordinator._low_floor_pending_audio[0], pending_audio)
+    assert any("mic still transcribing" in msg for msg, _ in statuses)
+    busy_future.set_result(None)  # let the never-collected future clean up
+
+
+def test_pause_drain_mid_streak_flushes_accumulator_not_glued_across_pause() -> None:
+    """pause_drain()'s Stage 2 hard-flush must flush a low-floor streak
+    left pending going into the call rather than let it survive the
+    pause — otherwise a LATER post-resume drain would glue pre-pause and
+    post-pause audio together under a stale (pre-pause) timestamp across
+    an arbitrarily long gap (bug-hunter review 2026-07-24, Finding 1's
+    higher-harm pause variant)."""
+    transcriber = FakeTranscriber()
+    bindings, *_ = _bindings(transcriber=transcriber)
+    coordinator = BatchCoordinator(bindings)
+    pending_audio = np.full(4, 0.1, dtype=np.float32)
+    coordinator._low_floor_pending_audio = [pending_audio]
+    coordinator._low_floor_pending_elapsed = 3
+    coordinator._low_floor_streak = 1
+    # Stage 1's own _soft_drain_mic call must not further disturb the
+    # pre-set streak — drain_to_silence_result=None makes it a no-op, and
+    # drain_buffer_result=None means Stage 2 has no fresh remainder either
+    # (isolates this test to the accumulator-survival question).
+    mic = FakeRecorder(drain_to_silence_result=None, drain_buffer_result=None)
+
+    coordinator.pause_drain(mic, None, elapsed=20)
+
+    assert coordinator._low_floor_streak == 0
+    assert coordinator._low_floor_pending_audio == []
+    assert coordinator._mic_future is not None
+    _wait(coordinator._mic_future)
+    assert len(transcriber.calls) == 1
+    assert np.array_equal(transcriber.calls[0]["audio"], pending_audio)
+    assert transcriber.calls[0]["batch_elapsed"] == 3
+
+
+def test_flush_final_mid_streak_prepends_pending_audio_not_lost() -> None:
+    """flush_final() (shutdown) must not silently drop a low-floor streak
+    left mid-accumulation — merge it into whatever mic.drain_buffer()
+    returns, same mechanic as every other flush site (bug-hunter review
+    2026-07-24, Finding 2)."""
+    transcriber = FakeTranscriber()
+    bindings, transcripts, *_ = _bindings(transcriber=transcriber)
+    coordinator = BatchCoordinator(bindings)
+    pending_audio = np.full(4, 0.1, dtype=np.float32)
+    fresh_audio = np.full(6, 0.2, dtype=np.float32)
+    coordinator._low_floor_pending_audio = [pending_audio]
+    coordinator._low_floor_pending_elapsed = 3
+    coordinator._low_floor_streak = 1
+    mic = FakeRecorder(drain_buffer_result=fresh_audio)
+
+    coordinator.flush_final(mic, None)
+
+    assert coordinator._low_floor_streak == 0
+    assert len(transcriber.calls) == 1
+    assert np.array_equal(
+        transcriber.calls[0]["audio"], np.concatenate([pending_audio, fresh_audio])
+    )
+    assert transcriber.calls[0]["batch_elapsed"] == 3
+    assert transcripts == [("mic text", 3, True, "mic")]
+
+
+# ---------------------------------------------------------------------------
+# merge_low_floor_pending() / discard_low_floor_pending() — the public
+# primitives used by app.py's action_mute_mic() (bug-hunter review round 2
+# 2026-07-24, Finding 1: mute is a drain/gap boundary of the same class as
+# pause/rotation/shutdown and must not strand a pending streak either).
+# ---------------------------------------------------------------------------
+
+
+def test_merge_low_floor_pending_with_streak_and_fresh_audio() -> None:
+    """A pending streak plus fresh audio merge into one buffer, stamped
+    with the streak's earlier elapsed rather than the caller's fallback."""
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    pending_audio = np.full(4, 0.1, dtype=np.float32)
+    fresh_audio = np.full(6, 0.2, dtype=np.float32)
+    coordinator._low_floor_pending_audio = [pending_audio]
+    coordinator._low_floor_pending_elapsed = 3
+    coordinator._low_floor_streak = 1
+
+    result = coordinator.merge_low_floor_pending(fresh_audio)
+
+    assert result is not None
+    merged_audio, elapsed = result
+    assert np.array_equal(merged_audio, np.concatenate([pending_audio, fresh_audio]))
+    assert elapsed == 3
+    assert coordinator._low_floor_streak == 0
+    assert coordinator._low_floor_pending_audio == []
+
+
+def test_merge_low_floor_pending_with_streak_and_no_fresh_audio() -> None:
+    """A pending streak with no accompanying fresh audio (e.g. drain_buffer
+    returned None) still returns the pending audio alone, not lost."""
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    pending_audio = np.full(4, 0.1, dtype=np.float32)
+    coordinator._low_floor_pending_audio = [pending_audio]
+    coordinator._low_floor_pending_elapsed = 3
+    coordinator._low_floor_streak = 1
+
+    result = coordinator.merge_low_floor_pending(None)
+
+    assert result is not None
+    merged_audio, elapsed = result
+    assert np.array_equal(merged_audio, pending_audio)
+    assert elapsed == 3
+
+
+def test_merge_low_floor_pending_no_streak_passes_through_fresh_audio() -> None:
+    """No streak pending: fresh audio passes through unchanged, stamped
+    with the current (not-yet-swapped) mic window-start — the caller is
+    expected to call swap_window() itself only once it knows a submit is
+    actually happening, so the window only advances alongside a real
+    submit."""
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    coordinator._batch_window_start = 42
+    fresh_audio = np.full(6, 0.2, dtype=np.float32)
+
+    result = coordinator.merge_low_floor_pending(fresh_audio)
+
+    assert result is not None
+    merged_audio, elapsed = result
+    assert np.array_equal(merged_audio, fresh_audio)
+    assert elapsed == 42
+
+
+def test_merge_low_floor_pending_no_streak_no_audio_returns_none() -> None:
+    """Nothing pending and nothing fresh: nothing to submit."""
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+
+    assert coordinator.merge_low_floor_pending(None) is None
+
+
+def test_discard_low_floor_pending_clears_without_submitting() -> None:
+    """discard_low_floor_pending() drops the streak silently — no submit,
+    mirroring action_mute_mic()'s pre-existing busy-executor discard
+    policy for its own fresh audio."""
+    transcriber = FakeTranscriber()
+    bindings, *_ = _bindings(transcriber=transcriber)
+    coordinator = BatchCoordinator(bindings)
+    coordinator._low_floor_pending_audio = [np.full(4, 0.1, dtype=np.float32)]
+    coordinator._low_floor_pending_elapsed = 3
+    coordinator._low_floor_streak = 1
+
+    coordinator.discard_low_floor_pending()
+
+    assert coordinator._low_floor_streak == 0
+    assert coordinator._low_floor_pending_audio == []
+    assert coordinator._low_floor_pending_elapsed is None
+    assert len(transcriber.calls) == 0
 
 
 def test_poll_drain_mic_always_uses_default_max_buffer() -> None:

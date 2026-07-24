@@ -2419,16 +2419,22 @@ class ScarecrowApp(App[None]):
         if self._mic_muted:
             # Drain buffer before muting — discard if executor busy. Routes
             # through the resolved STT source so the cleaned buffer is submitted
-            # when AEC is live.
+            # when AEC is live. Also resolves any in-progress low-floor rescue
+            # streak (bug-hunter review round 2 2026-07-24, Finding 1) —
+            # mute is a drain/gap boundary of the same class as pause, so a
+            # pending streak must not survive the mute gap unresolved.
             self._batch.reap()
             src = self._stt_mic_source()
             if src is not None and not self._batch.has_pending():
                 audio = src.drain_buffer()
-                if audio is not None and len(audio) > 0:
-                    batch_elapsed = self._batch.swap_window("mic", self._elapsed)
-                    self._batch.submit("mic", audio, batch_elapsed)
+                merged = self._batch.merge_low_floor_pending(audio)
+                if merged is not None:
+                    merged_audio, batch_elapsed = merged
+                    self._batch.swap_window("mic", self._elapsed)
+                    self._batch.submit("mic", merged_audio, batch_elapsed)
             elif src is not None:
                 src.drain_buffer()
+                self._batch.discard_low_floor_pending()
             self._audio_recorder.pause()
             if self._aec_capture is not None:
                 self._aec_capture.pause()

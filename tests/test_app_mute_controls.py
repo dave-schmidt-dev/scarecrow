@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
+import numpy as np
+
 from scarecrow.app import AppState, InfoBar, ScarecrowApp
 from tests.helpers import _mock_recorder, _mock_sys_capture, _mock_transcriber, _sys_app
 
@@ -211,3 +213,121 @@ async def test_info_bar_reflects_mic_muted(mock_session, mock_rec) -> None:
         await pilot.pause()
         bar = app.query_one(InfoBar)
         assert bar.mic_muted is True
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_mute_mic_no_streak_no_audio_leaves_window_untouched(
+    mock_session, mock_rec
+) -> None:
+    """No pending streak and an empty pre-mute drain: nothing is submitted,
+    and the mic window-start must NOT advance either — regression guard for
+    a scope-creep bug caught during Finding-1's fix, where swap_window() was
+    briefly called unconditionally and silently moved the window forward
+    even when nothing was submitted."""
+    recorder = _mock_recorder()  # drain_buffer() defaults to None
+    mock_rec.return_value = recorder
+    mock_session.return_value = MagicMock()
+
+    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+
+        original_window_start = app._batch._batch_window_start
+        submit_calls: list[tuple] = []
+        app._batch.submit = lambda *a, **k: submit_calls.append((a, k))  # type: ignore[method-assign]
+
+        app.action_mute_mic()
+
+        assert submit_calls == []
+        assert app._batch._batch_window_start == original_window_start
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_mute_mic_merges_pending_low_floor_streak(mock_session, mock_rec) -> None:
+    """action_mute_mic() must not strand a pending low-floor rescue streak
+    across the mute gap (bug-hunter review round 2 2026-07-24, Finding 1 —
+    mute is a drain/gap boundary of the same class as pause; left unfixed,
+    a pending streak would survive an arbitrarily long mute gap and later
+    glue pre-mute and post-mute audio together under a stale timestamp).
+
+    A pending streak plus a fresh pre-mute remainder must merge into one
+    submission, contiguous-audio-first, stamped with the streak's earlier
+    window-start."""
+    recorder = _mock_recorder()
+    fresh_audio = np.full(6, 0.2, dtype=np.float32)
+    recorder.drain_buffer.return_value = fresh_audio
+    mock_rec.return_value = recorder
+    mock_session.return_value = MagicMock()
+
+    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+
+        pending_audio = np.full(4, 0.1, dtype=np.float32)
+        app._batch._low_floor_pending_audio = [pending_audio]
+        app._batch._low_floor_pending_elapsed = 3
+        app._batch._low_floor_streak = 1
+
+        submit_calls: list[tuple] = []
+        original_submit = app._batch.submit
+
+        def track_submit(source, audio, elapsed):
+            submit_calls.append((source, audio, elapsed))
+            return original_submit(source, audio, elapsed)
+
+        app._batch.submit = track_submit  # type: ignore[method-assign]
+
+        app.action_mute_mic()
+
+        assert app._batch._low_floor_streak == 0
+        assert app._batch._low_floor_pending_audio == []
+        assert len(submit_calls) == 1
+        source, audio, elapsed = submit_calls[0]
+        assert source == "mic"
+        assert np.array_equal(audio, np.concatenate([pending_audio, fresh_audio]))
+        assert elapsed == 3  # the streak's earlier window-start, not swap_window's
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_mute_mic_discards_pending_low_floor_streak_when_executor_busy(
+    mock_session, mock_rec
+) -> None:
+    """Mirrors this call site's pre-existing "discard fresh audio if the
+    executor is busy" policy: a pending low-floor streak gets the same
+    treatment (discarded, not stranded to be incorrectly glued to
+    post-unmute audio later) rather than silently surviving the mute gap."""
+    recorder = _mock_recorder()
+    recorder.drain_buffer.return_value = np.full(6, 0.2, dtype=np.float32)
+    mock_rec.return_value = recorder
+    mock_session.return_value = MagicMock()
+
+    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+
+        app._batch._low_floor_pending_audio = [np.full(4, 0.1, dtype=np.float32)]
+        app._batch._low_floor_pending_elapsed = 3
+        app._batch._low_floor_streak = 1
+
+        # Force the busy-executor branch (has_pending() -> True) without a
+        # real in-flight transcription.
+        from concurrent.futures import Future
+
+        busy_future: Future = Future()
+        app._batch._mic_future = busy_future
+        app._batch._batch_futures.add(busy_future)
+
+        app.action_mute_mic()
+
+        assert app._batch._low_floor_streak == 0
+        assert app._batch._low_floor_pending_audio == []
+        busy_future.set_result(None)
