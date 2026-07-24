@@ -52,6 +52,11 @@ select = [
     "SIM",  # flake8-simplify
     "RUF",  # ruff-specific
 ]
+# "×" (U+00D7 MULTIPLICATION SIGN) is used deliberately in the overlay's
+# repeat-count suffix (e.g. "(×3)", scarecrow/app.py _write_overlay) — not a
+# copy-paste homoglyph accident, so exempt it from RUF001/002/003 instead of
+# suppressing the rule wholesale.
+allowed-confusables = ["×"]
 
 [tool.ruff.lint.per-file-ignores]
 # html_report.py embeds large CSS + JS string literals and an HTML template

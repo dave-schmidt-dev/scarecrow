@@ -587,6 +587,8 @@ class ScarecrowApp(App[None]):
         # Two-column live-TUI state.
         self._view = TwoColumnView(bucket_seconds=self._cfg.TWO_COLUMN_BUCKET_SECONDS)
         self._overlay_lines: list[Text] = []
+        self._last_overlay_key: tuple[str, str] | None = None
+        self._last_overlay_count: int = 0
 
     def compose(self) -> ComposeResult:
         yield InfoBar(id="info-bar")
@@ -715,7 +717,7 @@ class ScarecrowApp(App[None]):
 
     _SCROLL_FOLLOW_TOLERANCE: ClassVar[float] = 3.0
 
-    def _refresh_grid(self) -> None:
+    def _refresh_grid(self, *, force_follow: bool = False) -> None:
         """Re-render the two_column grid Static from the current TwoColumnView state.
 
         Caps bucket_count via prune_oldest before render to bound memory at long
@@ -726,6 +728,12 @@ class ScarecrowApp(App[None]):
         the audio menu, focus shifts, layout reflow during a sys-side batch arrival)
         that otherwise unstick auto-follow.  This is the plan §7 fallback for
         Textual's unreliable ``anchor()`` re-engagement after ``Static.update()``.
+
+        ``force_follow`` skips the ``was_at_bottom`` recomputation entirely and
+        scrolls straight to the end.  Used by ``_write_overlay`` (Fix 2): by the
+        time its ``call_after_refresh`` callback runs, the overlay's own reflow
+        has already grown the grid's ``max_scroll_y``, so recomputing distance
+        from bottom here would read a stale/wrong value.
         """
         cap = RICHLOG_MAX_LINES // 4
         if self._view.bucket_count > cap:
@@ -733,13 +741,14 @@ class ScarecrowApp(App[None]):
         was_at_bottom = True
         try:
             scroll = self.query_one("#grid-scroll", VerticalScroll)
-            distance_from_bottom = scroll.max_scroll_y - scroll.scroll_y
-            was_at_bottom = distance_from_bottom <= self._SCROLL_FOLLOW_TOLERANCE
+            if not force_follow:
+                distance_from_bottom = scroll.max_scroll_y - scroll.scroll_y
+                was_at_bottom = distance_from_bottom <= self._SCROLL_FOLLOW_TOLERANCE
         except NoMatches:
             scroll = None
         with contextlib.suppress(NoMatches):
             self.query_one("#grid", Static).update(self._view.render())
-        if was_at_bottom and scroll is not None:
+        if (force_follow or was_at_bottom) and scroll is not None:
             scroll.scroll_end(animate=False)
 
     def _emit_banner(
@@ -761,21 +770,66 @@ class ScarecrowApp(App[None]):
         self._view.add_banner(text, elapsed=elapsed)
         self._refresh_grid()
 
-    def _write_overlay(self, content: str | Text, *, style: str | None = None) -> None:
+    def _write_overlay(
+        self,
+        content: str | Text,
+        *,
+        style: str | None = None,
+        source_label: str | None = None,
+    ) -> None:
         """Append a line to the overlay panel (help, warnings, errors, banner art).
 
         Appends to self._overlay_lines and re-renders the #overlay-content Static.
 
         Strings are interpreted as Rich markup via Text.from_markup so existing
         callers passing ``[dim]...[/dim]`` etc. keep working.
+
+        ``source_label`` (e.g. ``"warn"``, ``"error"``, ``"note:{tag}"``) opts a
+        caller into Fix 1's dedup: consecutive lines sharing the same label and
+        message body coalesce into one line with a ``(×N)`` suffix instead of
+        repeating. Callers that omit it (banner art, help text, etc.) are never
+        deduped.
+
+        Also implements Fix 2: the grid's ``max_scroll_y`` only grows once the
+        overlay's own reflow completes, so the pre-write follow state is
+        snapshotted here and restored via a post-refresh ``force_follow`` call
+        rather than trusting a same-tick recomputation.
         """
+        try:
+            grid_scroll = self.query_one("#grid-scroll", VerticalScroll)
+            was_following = (
+                grid_scroll.max_scroll_y - grid_scroll.scroll_y
+            ) <= self._SCROLL_FOLLOW_TOLERANCE
+        except NoMatches:
+            was_following = False
+
         if isinstance(content, str):
             rendered: Text = Text.from_markup(content)
         else:
             rendered = content
         if style:
             rendered.stylize(style)
-        self._overlay_lines.append(rendered)
+
+        if source_label is None:
+            self._overlay_lines.append(rendered)
+            self._last_overlay_key = None
+            self._last_overlay_count = 0
+        else:
+            plain = rendered.plain
+            if source_label != "error" and " — " in plain:
+                body = plain.split(" — ", 1)[1]
+            else:
+                body = plain
+            key = (source_label, body)
+            if key == self._last_overlay_key:
+                self._last_overlay_count += 1
+                rendered.append(f" (×{self._last_overlay_count})")
+                self._overlay_lines[-1] = rendered
+            else:
+                self._overlay_lines.append(rendered)
+                self._last_overlay_key = key
+                self._last_overlay_count = 1
+
         if len(self._overlay_lines) > self.OVERLAY_MAX_LINES:
             self._overlay_lines = self._overlay_lines[-self.OVERLAY_MAX_LINES :]
         with contextlib.suppress(NoMatches):
@@ -785,9 +839,13 @@ class ScarecrowApp(App[None]):
         with contextlib.suppress(NoMatches):
             self.query_one("#overlay", VerticalScroll).scroll_end(animate=False)
 
+        self.call_after_refresh(lambda: self._refresh_grid(force_follow=was_following))
+
     def _clear_overlay(self) -> None:
         """Drop the overlay's accumulated content. Used by _start_recording."""
         self._overlay_lines.clear()
+        self._last_overlay_key = None
+        self._last_overlay_count = 0
         with contextlib.suppress(NoMatches):
             self.query_one("#overlay-content", Static).update("")
 
@@ -997,7 +1055,7 @@ class ScarecrowApp(App[None]):
             f"[bold yellow][WARNING][/bold yellow]"
             f" [dim]{timestamp}[/dim] \u2014 {message}"
         )
-        self._write_overlay(styled_line)
+        self._write_overlay(styled_line, source_label="warn")
         if self._session is not None:
             self._session.append_event(
                 {
@@ -1746,7 +1804,9 @@ class ScarecrowApp(App[None]):
             log.error("UI error before mount: %s", message)
             return
         log.error("%s", message)
-        self._write_overlay(f"[bold red]Error:[/bold red] {escape(message)}")
+        self._write_overlay(
+            f"[bold red]Error:[/bold red] {escape(message)}", source_label="error"
+        )
 
     def _post_to_ui(self, callback, *args) -> None:
         try:
