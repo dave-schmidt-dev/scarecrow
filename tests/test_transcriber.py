@@ -313,6 +313,101 @@ def test_transcribe_batch_respects_max_retries_zero() -> None:
     mock_sleep.assert_not_called()
 
 
+def test_is_hallucination_repeated_token_unaffected() -> None:
+    """Existing repeated-token check must still catch 'the the the the'."""
+    assert Transcriber._is_hallucination("the the the the") is True
+    assert Transcriber._is_hallucination("this is a real sentence") is False
+
+
+def test_is_hallucination_rejects_standalone_you_variants() -> None:
+    """A full transcript exactly 'you' (any case/punctuation) is a hallucination."""
+    for text in ("you", "You", "you.", "YOU?", "  you  ", "You!"):
+        assert Transcriber._is_hallucination(text) is True, repr(text)
+
+
+def test_is_hallucination_does_not_reject_excluded_meaningful_utterances() -> None:
+    """okay/yeah/bye/thank you are real complete utterances, never blacklisted."""
+    for text in (
+        "okay",
+        "Okay.",
+        "yeah",
+        "Yeah!",
+        "bye",
+        "Bye.",
+        "thank you",
+        "Thank you.",
+    ):
+        assert Transcriber._is_hallucination(text) is False, repr(text)
+
+
+def test_is_hallucination_does_not_reject_you_as_substring() -> None:
+    """'you' inside a longer, real sentence must NOT be treated as a hallucination.
+
+    This is the critical discrimination test: a naive/buggy implementation using
+    substring matching (e.g. ``any(word in text.lower() for word in blacklist)`` or
+    ``"you" in text.lower()``) would incorrectly flag this sentence as a
+    hallucination, since "you" appears as a substring of "thank you for calling".
+    The correct implementation compares the ENTIRE normalized transcript against
+    the blacklist, so only an exact, whole-transcript match is rejected.
+    """
+    for text in (
+        "thank you for calling",
+        "I hope you have a great day",
+        "you know what I mean",
+    ):
+        assert Transcriber._is_hallucination(text) is False, repr(text)
+
+
+def test_transcribe_batch_drops_you_hallucination_for_mic_source() -> None:
+    """transcribe_batch(source='mic') must drop a standalone 'you' hallucination."""
+    mic_results: list[tuple[str, int]] = []
+
+    t = Transcriber(
+        TranscriberBindings(
+            on_batch_result=lambda text, elapsed: mic_results.append((text, elapsed))
+        )
+    )
+    t._ready = True
+    t._model_manager = MagicMock()
+
+    with patch.object(t, "_transcribe_parakeet", return_value="You."):
+        text = t.transcribe_batch(
+            np.zeros(16000, dtype=np.float32),
+            batch_elapsed=10,
+            source="mic",
+        )
+
+    assert text == ""
+    assert mic_results == []
+
+
+def test_transcribe_batch_drops_you_hallucination_for_sys_source() -> None:
+    """transcribe_batch(source='sys') must drop the same standalone 'you' hallucination
+    identically to the mic path — both call sites share transcribe_batch() via
+    functools.partial(transcriber.transcribe_batch, source=source) in batching.py."""
+    sys_results: list[tuple[str, int]] = []
+
+    t = Transcriber(
+        TranscriberBindings(
+            on_sys_batch_result=lambda text, elapsed: sys_results.append(
+                (text, elapsed)
+            )
+        )
+    )
+    t._ready = True
+    t._model_manager = MagicMock()
+
+    with patch.object(t, "_transcribe_parakeet", return_value="You."):
+        text = t.transcribe_batch(
+            np.zeros(16000, dtype=np.float32),
+            batch_elapsed=10,
+            source="sys",
+        )
+
+    assert text == ""
+    assert sys_results == []
+
+
 def test_batch_passes_audio_directly_at_16khz() -> None:
     """Batch transcription passes 16kHz audio directly to the parakeet backend."""
     # Create 1 second of 16kHz audio

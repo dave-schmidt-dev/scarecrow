@@ -109,11 +109,22 @@ class Transcriber:
             model=self._cfg.PARAKEET_MODEL,
         )["text"]
 
+    # Narrow, closed list of full-transcript hallucination fragments on
+    # low-signal audio. Deliberately excludes "two" (a real word, a
+    # plausible short answer), "mm"/"mm ah mmhmm" (backchannel assent, same
+    # category as "yeah"), and "okay"/"yeah"/"bye"/"thank you" — all are
+    # real, meaningful standalone utterances on either side of a call, and
+    # dropping them would silently lose real conversation, not just noise.
+    _HALLUCINATION_BLACKLIST = frozenset({"you"})
+
     @staticmethod
     def _is_hallucination(text: str) -> bool:
         """Detect repeated-token hallucination (e.g., 'the the the the')."""
         words = text.split()
-        return len(words) >= 3 and len(set(w.lower() for w in words)) == 1
+        if len(words) >= 3 and len(set(w.lower() for w in words)) == 1:
+            return True
+        normalized = text.strip().strip(".,!?").strip().lower()
+        return normalized in Transcriber._HALLUCINATION_BLACKLIST
 
     def transcribe_batch(
         self,
