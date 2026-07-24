@@ -46,26 +46,6 @@ def test_two_column_bucket_seconds_empty_string_raises_value_error(
         Config()
 
 
-def test_mic_cap_exceeds_sys_cap() -> None:
-    """Invariant: mic VAD max-buffer (sys-active variant) MUST be strictly
-    greater than sys VAD max-buffer.
-
-    If mic drains before sys, the echo filter has no sys content in
-    _recent_sys yet and mic bleed leaks through (duplicate transcripts in
-    both columns). Observed 2026-06-09 when this invariant was briefly
-    violated; see HISTORY.md.
-    """
-    cfg = Config()
-    assert (
-        cfg.VAD_MAX_BUFFER_SECONDS_WHEN_SYS_ACTIVE > cfg.SYS_VAD_MAX_BUFFER_SECONDS
-    ), (
-        f"VAD_MAX_BUFFER_SECONDS_WHEN_SYS_ACTIVE="
-        f"{cfg.VAD_MAX_BUFFER_SECONDS_WHEN_SYS_ACTIVE} must exceed "
-        f"SYS_VAD_MAX_BUFFER_SECONDS={cfg.SYS_VAD_MAX_BUFFER_SECONDS} so sys "
-        "drains first and populates the echo filter before mic checks it"
-    )
-
-
 # ---------------------------------------------------------------------------
 # Task 6.2 — runtime overrides for user-facing settings
 # ---------------------------------------------------------------------------

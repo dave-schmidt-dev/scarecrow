@@ -3,10 +3,10 @@
 ``BatchCoordinator`` owns everything ``scarecrow.app.ScarecrowApp`` used to
 track for driving batch (VAD-boundary) transcription: the single-worker
 executor, per-source in-flight futures, the batch-window bookkeeping used to
-attribute a drained buffer to the correct elapsed-time range, the
-force-mic-drain phase-lock, and the circuit breaker. Echo is handled upstream
-at the signal level by ``scarecrow.aec_capture`` (AEC3-cleaned mic), so this
-coordinator no longer does transcript-level echo suppression.
+attribute a drained buffer to the correct elapsed-time range, and the circuit
+breaker. Echo is handled upstream at the signal level by
+``scarecrow.aec_capture`` (AEC3-cleaned mic), so this coordinator no longer
+does transcript-level echo suppression.
 
 Extracted from ``scarecrow/app.py`` (Phase 3 of the ScarecrowApp
 decomposition — see
@@ -34,7 +34,6 @@ from __future__ import annotations
 import functools
 import logging
 import threading
-import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
@@ -120,8 +119,6 @@ class BatchCoordinator:
         self._batch_window_start: int = 0
         self._sys_batch_window_start: int = 0
         self._ignore_batch_results: bool = False
-        self._force_mic_drain_pending: bool = False
-        self._last_sys_active_ts: float | None = None
         self._circuit_breaker_shown: bool = False
 
     # ------------------------------------------------------------------
@@ -139,10 +136,9 @@ class BatchCoordinator:
         app.py origin: ``_on_vad_poll`` (1821-1829) — this absorbs the FULL
         bodies of ``_vad_transcribe`` (1568-1626) and ``_sys_vad_transcribe``
         (1628-1682), not just their reap/submit/window tail: the
-        speech-ratio gates, the force-mic-drain phase-lock, and the
-        sys-active mic-buffer-cap shrink all move too (phase3-touchpoints.md
-        finding #2 / OPEN QUESTION #2, resolved in favor of full absorption
-        per the task brief).
+        speech-ratio gates move too (phase3-touchpoints.md finding #2 / OPEN
+        QUESTION #2, resolved in favor of full absorption per the task
+        brief).
 
         Sys drains before mic (retained ordering: for a given window the sys
         transcript line lands before the mic line; originally required so the
@@ -158,7 +154,7 @@ class BatchCoordinator:
         if sys_cap is not None and not self._bindings.sys_muted():
             self._soft_drain_sys(sys_cap, elapsed)
         if not self._bindings.mic_muted():
-            self._soft_drain_mic(mic, sys_cap, elapsed)
+            self._soft_drain_mic(mic, elapsed)
 
     def boundary_drain(
         self,
@@ -252,7 +248,7 @@ class BatchCoordinator:
         """
         # Stage 1: soft drain (unconditional — no mute check).
         self._soft_drain_sys(sys_cap, elapsed)
-        self._soft_drain_mic(mic, sys_cap, elapsed)
+        self._soft_drain_mic(mic, elapsed)
 
         # Stage 2: force-flush. Sys before mic.
         if sys_cap is not None:
@@ -327,24 +323,18 @@ class BatchCoordinator:
     def _soft_drain_mic(
         self,
         mic: AudioRecorder | None,
-        sys_cap: SystemAudioCapture | None,
         elapsed: int,
     ) -> None:
-        """app.py origin: ``_vad_transcribe`` (1568-1626), verbatim."""
+        """app.py origin: ``_vad_transcribe`` (1568-1626), less the
+        force-drain phase-lock and sys-active buffer-cap shrink (retired —
+        both were EchoFilter-era vestiges; see ``VAD_MAX_BUFFER_SECONDS`` in
+        config.py)."""
         if mic is None or self._bindings.transcriber is None:
             return
         if not self._reap_source_future("mic"):
             return
 
-        if self._force_mic_drain_pending:
-            self._force_mic_drain_pending = False
-            # Force-flush pending bleed. max_buffer_seconds=0.0 makes
-            # drain_to_silence hard-drain when no silence boundary exists;
-            # if one does exist it drains up to it, leaving fresh user speech
-            # accumulating. Buffers <0.5s are skipped by drain_to_silence itself.
-            max_buf = 0.0
-        else:
-            max_buf = self._mic_max_buffer_seconds(sys_cap)
+        max_buf = self._bindings.cfg.VAD_MAX_BUFFER_SECONDS
         result = mic.drain_to_silence(max_buffer_seconds=max_buf)
         if result is None:
             return
@@ -388,7 +378,9 @@ class BatchCoordinator:
         self.submit("mic", audio, batch_elapsed)
 
     def _soft_drain_sys(self, sys_cap: SystemAudioCapture | None, elapsed: int) -> None:
-        """app.py origin: ``_sys_vad_transcribe`` (1628-1682), verbatim."""
+        """app.py origin: ``_sys_vad_transcribe`` (1628-1682), less the
+        sys-active-timestamp bookkeeping and force-drain flag (retired —
+        both were EchoFilter-era vestiges)."""
         if sys_cap is None or self._bindings.transcriber is None:
             return
         if not self._reap_source_future("sys"):
@@ -423,22 +415,6 @@ class BatchCoordinator:
                     energy_floor,
                 )
                 return
-
-        # Sys passed the speech gate — mark sys as active so the next mic
-        # drain shrinks its max-buffer (see _mic_max_buffer_seconds).
-        self._last_sys_active_ts = time.monotonic()
-
-        # Fire the force-drain flag after every speech-gated sys batch so mic
-        # batch boundaries stay phase-locked to sys batch boundaries. This was
-        # required so the now-removed EchoFilter could match a mic batch
-        # against already-transcribed sys text; signal-level AEC makes it
-        # unnecessary. RETAINED for now (behavior-neutral) rather than re-tuning
-        # the validated VAD cadence in the same change that removed the filter —
-        # dropping the phase-lock to de-fragment mic batches is a tracked
-        # follow-up (TASKS.md). Also flushes pending audio immediately at
-        # podcast-pause transitions.
-        if not self._bindings.mic_muted():
-            self._force_mic_drain_pending = True
 
         batch_elapsed = self._sys_batch_window_start
         self._sys_batch_window_start = elapsed
@@ -730,12 +706,6 @@ class BatchCoordinator:
             self._sys_batch_window_start = elapsed
         return old
 
-    def clear_force_drain(self) -> None:
-        """app.py origin: ``action_mute_mic``'s discard-pending-flag
-        interaction (1961) — a stale force-drain flag must not fire after
-        the user unmutes, potentially much later when audio context differs."""
-        self._force_mic_drain_pending = False
-
     def shutdown(self, *, wait: bool = True, grace_seconds: float = 10.0) -> None:
         """Shut down the batch executor.
 
@@ -820,34 +790,6 @@ class BatchCoordinator:
                 thread_name_prefix="batch-transcribe",
             )
         return self._executor
-
-    def _is_sys_active(self, sys_cap: SystemAudioCapture | None) -> bool:
-        """Sys currently capturing speech, or did so within the grace window.
-
-        app.py origin: ``_is_sys_active`` (1548-1560), verbatim except
-        *sys_cap* is threaded in as an argument (push-per-call DI, CV-6)
-        instead of being read off ``self._sys_capture``.
-
-        Real-time signal (current sys buffer) covers the cold-start window
-        before the first sys batch fires. The recent-batch timestamp covers
-        brief inter-batch gaps.
-        """
-        if sys_cap is not None and sys_cap.buffer_seconds > 0.5:
-            return True
-        if self._last_sys_active_ts is None:
-            return False
-        age = time.monotonic() - self._last_sys_active_ts
-        return age < self._bindings.cfg.SYS_ACTIVE_GRACE_SECONDS
-
-    def _mic_max_buffer_seconds(self, sys_cap: SystemAudioCapture | None) -> int:
-        """Mic VAD hard-drain cap, shortened while sys is active.
-
-        app.py origin: ``_mic_max_buffer_seconds`` (1562-1566), verbatim
-        (see ``_is_sys_active`` for the *sys_cap* threading note).
-        """
-        if self._is_sys_active(sys_cap):
-            return self._bindings.cfg.VAD_MAX_BUFFER_SECONDS_WHEN_SYS_ACTIVE
-        return self._bindings.cfg.VAD_MAX_BUFFER_SECONDS
 
     def _warn_rotation_guard(self, site: str) -> None:
         """CV-2 tripwire fired: a teardown worker owns the recorders right

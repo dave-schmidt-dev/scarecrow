@@ -370,77 +370,38 @@ def test_poll_drain_low_speech_ratio_is_skipped() -> None:
     assert order == []
 
 
-def test_poll_drain_sys_speech_gate_marks_active_and_sets_force_drain() -> None:
+def test_poll_drain_mic_always_uses_default_max_buffer() -> None:
+    """`_soft_drain_mic` always hard-drains at `VAD_MAX_BUFFER_SECONDS`,
+    whether or not sys audio is currently active — the sys-active
+    buffer-cap shrink is retired."""
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    sys_cap = FakeRecorder(drain_to_silence_result=None, buffer_seconds=5.0)
+    mic = FakeRecorder(drain_to_silence_result=None)
+
+    coordinator.poll_drain(mic, sys_cap, elapsed=5)
+
+    assert mic.drain_to_silence_calls == [
+        {"max_buffer_seconds": bindings.cfg.VAD_MAX_BUFFER_SECONDS}
+    ]
+
+
+def test_poll_drain_sys_speech_gate_does_not_force_zero_max_buffer_on_mic() -> None:
+    """A speech-gated sys batch must not cause the next mic drain to
+    hard-flush — the force-mic-drain phase-lock is retired; mic always uses
+    its own VAD_MAX_BUFFER_SECONDS cadence regardless of sys activity."""
     bindings, *_ = _bindings()
     coordinator = BatchCoordinator(bindings)
     sys_cap = FakeRecorder(
         drain_to_silence_result=(AUDIO, [0.02] * 10), buffer_seconds=0.0
     )
-
-    coordinator.poll_drain(None, sys_cap, elapsed=5)
-
-    assert coordinator._last_sys_active_ts is not None
-    assert coordinator._force_mic_drain_pending is True
-
-
-def test_poll_drain_force_mic_drain_forces_zero_max_buffer_and_clears_flag() -> None:
-    bindings, *_ = _bindings()
-    coordinator = BatchCoordinator(bindings)
-    coordinator._force_mic_drain_pending = True
     mic = FakeRecorder(drain_to_silence_result=None)
 
-    coordinator.poll_drain(mic, None, elapsed=5)
+    coordinator.poll_drain(mic, sys_cap, elapsed=5)
 
-    assert mic.drain_to_silence_calls == [{"max_buffer_seconds": 0.0}]
-    assert coordinator._force_mic_drain_pending is False
-
-
-# ---------------------------------------------------------------------------
-# _mic_max_buffer_seconds / _is_sys_active
-# ---------------------------------------------------------------------------
-
-
-def test_mic_max_buffer_default_when_sys_silent() -> None:
-    bindings, *_ = _bindings()
-    coordinator = BatchCoordinator(bindings)
-
-    assert (
-        coordinator._mic_max_buffer_seconds(None) == bindings.cfg.VAD_MAX_BUFFER_SECONDS
-    )
-
-
-def test_mic_max_buffer_shrinks_when_sys_buffer_has_audio() -> None:
-    bindings, *_ = _bindings()
-    coordinator = BatchCoordinator(bindings)
-    sys_cap = FakeRecorder(buffer_seconds=1.0)
-
-    assert (
-        coordinator._mic_max_buffer_seconds(sys_cap)
-        == bindings.cfg.VAD_MAX_BUFFER_SECONDS_WHEN_SYS_ACTIVE
-    )
-
-
-def test_mic_max_buffer_shrinks_within_grace_window_after_sys_batch() -> None:
-    bindings, *_ = _bindings()
-    coordinator = BatchCoordinator(bindings)
-    coordinator._last_sys_active_ts = time.monotonic()
-
-    assert (
-        coordinator._mic_max_buffer_seconds(None)
-        == bindings.cfg.VAD_MAX_BUFFER_SECONDS_WHEN_SYS_ACTIVE
-    )
-
-
-def test_mic_max_buffer_returns_to_default_after_grace_expires() -> None:
-    bindings, *_ = _bindings()
-    coordinator = BatchCoordinator(bindings)
-    coordinator._last_sys_active_ts = (
-        time.monotonic() - bindings.cfg.SYS_ACTIVE_GRACE_SECONDS - 1.0
-    )
-
-    assert (
-        coordinator._mic_max_buffer_seconds(None) == bindings.cfg.VAD_MAX_BUFFER_SECONDS
-    )
+    assert mic.drain_to_silence_calls == [
+        {"max_buffer_seconds": bindings.cfg.VAD_MAX_BUFFER_SECONDS}
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -792,7 +753,7 @@ def test_wait_for_workers_survives_timeout() -> None:
 
 
 # ---------------------------------------------------------------------------
-# set_ignore_results / reset_windows / clear_force_drain
+# set_ignore_results / reset_windows
 # ---------------------------------------------------------------------------
 
 
@@ -816,16 +777,6 @@ def test_reset_windows() -> None:
 
     assert coordinator._batch_window_start == 77
     assert coordinator._sys_batch_window_start == 77
-
-
-def test_clear_force_drain() -> None:
-    bindings, *_ = _bindings()
-    coordinator = BatchCoordinator(bindings)
-    coordinator._force_mic_drain_pending = True
-
-    coordinator.clear_force_drain()
-
-    assert coordinator._force_mic_drain_pending is False
 
 
 def test_reset_mic_window_touches_mic_only() -> None:

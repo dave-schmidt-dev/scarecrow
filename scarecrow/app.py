@@ -2218,9 +2218,6 @@ class ScarecrowApp(App[None]):
         self._write_mute_event("mic", self._mic_muted)
         self._write_mute_status("mic", self._mic_muted)
         if self._mic_muted:
-            # Discard any pending force-drain; a stale flag must not fire after
-            # the user unmutes (potentially much later when audio context differs).
-            self._batch.clear_force_drain()
             # Drain buffer before muting — discard if executor busy. Routes
             # through the resolved STT source so the cleaned buffer is submitted
             # when AEC is live.
