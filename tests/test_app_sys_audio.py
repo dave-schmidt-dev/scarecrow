@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from contextlib import contextmanager
@@ -2650,3 +2651,179 @@ def test_check_recorder_warnings_surfaces_sys_frames_dropped() -> None:
     # One-time guard: a second poll must not warn again.
     app._check_recorder_warnings()
     assert len(warned) == 1
+
+
+# ---------------------------------------------------------------------------
+# _check_sys_capture_loss — Task B.1/B.2 structured transition/restart-call
+# logging (2026-07-23 BT-switch diagnostics). Schema: every new line reads
+# "watchdog tag=<sys|aec> event=<alive_flip|restart_call> ... t=<float>",
+# where ``t`` is ``time.monotonic()`` formatted to ms precision (``%.3f``)
+# and ``alive_flip`` lines additionally carry ``from=<bool> to=<bool>``.
+# Mirrors the AEC-side suite in test_app_aec_routing.py. The final test here
+# additionally drives ``_recover_aec_if_dead`` to prove the two watchdogs'
+# independent log lines share one sortable timeline (the suspected
+# BT-switch flap scenario: sys and AEC recovery interleaving).
+# ---------------------------------------------------------------------------
+
+
+def _watchdog_field(message: str, field: str) -> str:
+    """Extract ``field``'s value from a space-delimited ``key=value`` log line."""
+    for token in message.split():
+        if token.startswith(f"{field}="):
+            return token[len(field) + 1 :]
+    raise AssertionError(f"field {field!r} not found in {message!r}")
+
+
+@patch("scarecrow.audio_tap.revalidate_tap_index")
+async def test_check_sys_capture_loss_restart_call_log_schema(
+    mock_revalidate, caplog
+) -> None:
+    """Task B.2: the restart-call log line fires the instant restart_stream()
+    is called and carries the documented schema (tag=sys,
+    event=restart_call, a parseable monotonic timestamp)."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        dead = _prime_dead_sys_capture_app(app)
+        new_handle = MagicMock(device_index=9, device_name=app._tap_handle.device_name)
+        mock_revalidate.return_value = new_handle
+
+        before = time.monotonic()
+        with caplog.at_level(logging.DEBUG, logger="scarecrow.app"):
+            app._check_sys_capture_loss()
+        after = time.monotonic()
+
+        dead.restart_stream.assert_called_once()
+        restart_lines = [
+            r.getMessage()
+            for r in caplog.records
+            if "event=restart_call" in r.getMessage()
+        ]
+        assert len(restart_lines) == 1, restart_lines
+        msg = restart_lines[0]
+        assert _watchdog_field(msg, "tag") == "sys"
+        t = float(_watchdog_field(msg, "t"))
+        # %.3f rounds to the nearest ms, so the parsed value can land a hair
+        # below an unrounded `before` sampled just before the call -- widen
+        # by 1ms to absorb that rounding, not a real ordering violation.
+        assert before - 0.001 <= t <= after + 0.001
+
+
+@patch("scarecrow.audio_tap.revalidate_tap_index")
+async def test_check_sys_capture_loss_alive_flip_log_transition_only(
+    mock_revalidate, caplog
+) -> None:
+    """Task B.2: the alive_flip line fires exactly once per True<->False
+    transition of the "proven alive" reading, never on repeated
+    steady-state ticks where nothing changes."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        dead = _prime_dead_sys_capture_app(app)  # is_alive=False to start
+        mock_revalidate.return_value = app._tap_handle
+
+        with caplog.at_level(logging.DEBUG, logger="scarecrow.app"):
+            # First-ever tick: no prior recorded state, so this is NOT a
+            # flip (nothing to flip FROM) even though a real recovery
+            # attempt (restart_call) fires.
+            app._check_sys_capture_loss()
+            assert not any("event=alive_flip" in r.getMessage() for r in caplog.records)
+
+            # Revives: False->True IS a real flip -- exactly one line.
+            dead.is_alive = True
+            app._check_sys_capture_loss()
+            flip_lines = [
+                r.getMessage()
+                for r in caplog.records
+                if "event=alive_flip" in r.getMessage()
+            ]
+            assert len(flip_lines) == 1, flip_lines
+            assert _watchdog_field(flip_lines[0], "from") == "False"
+            assert _watchdog_field(flip_lines[0], "to") == "True"
+
+            # Repeated steady-state ticks, still alive, no state change:
+            # must NOT add any more alive_flip or restart_call lines.
+            for _ in range(4):
+                app._check_sys_capture_loss()
+
+            flip_lines_after = [
+                r.getMessage()
+                for r in caplog.records
+                if "event=alive_flip" in r.getMessage()
+            ]
+            restart_lines_after = [
+                r.getMessage()
+                for r in caplog.records
+                if "event=restart_call" in r.getMessage()
+            ]
+            assert len(flip_lines_after) == 1  # unchanged from above
+            assert len(restart_lines_after) == 1  # only the very first attempt
+
+
+async def test_watchdog_logs_correlate_across_sys_and_aec_by_timestamp(
+    caplog,
+) -> None:
+    """Task B.2: sys and AEC watchdog log lines are tagged and timestamped so
+    an operator reading debug.log from a live session can reconstruct their
+    interleaved firing order -- the suspected BT-switch flap scenario where
+    both watchdogs restart on the same tick.
+
+    Drives both ``_check_sys_capture_loss`` and ``_recover_aec_if_dead``
+    directly (mirroring how ``_tick`` calls both watchdogs in sequence) and
+    confirms both watchdogs' restart_call lines carry the tag/timestamp
+    fields needed to interleave them.
+    """
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        _prime_dead_sys_capture_app(app)
+        new_handle = MagicMock(device_index=9, device_name=app._tap_handle.device_name)
+
+        # A minimal EchoCancelledCapture-shaped double -- avoids importing
+        # test_app_aec_routing.py's `_mock_aec` to keep the two test modules
+        # independent; this watchdog only touches is_alive/
+        # has_received_callback/restart_stream.
+        dead_aec = MagicMock()
+        dead_aec.is_alive = False
+        dead_aec.has_received_callback = True
+        dead_aec.restart_stream.return_value = None
+        app._aec_capture = dead_aec
+        app._aec_enabled = True
+        app._mic_muted = False
+        app._last_aec_recovery_time = 0.0
+        app._last_aec_full_rebuild_time = 0.0
+        app._aec_started_at = 0.0
+
+        with (
+            patch("scarecrow.audio_tap.revalidate_tap_index") as mock_revalidate,
+            caplog.at_level(logging.DEBUG, logger="scarecrow.app"),
+        ):
+            mock_revalidate.return_value = new_handle
+            # Both watchdogs fire their restart_call on the SAME tick, the
+            # way _tick calls _check_sys_capture_loss then _recover_aec_if_dead.
+            app._check_sys_capture_loss()
+            app._recover_aec_if_dead()
+
+        dead_aec.restart_stream.assert_called_once()
+
+        watchdog_lines = [
+            r.getMessage()
+            for r in caplog.records
+            if r.getMessage().startswith("watchdog tag=")
+        ]
+        by_tag = {
+            _watchdog_field(m, "tag"): m
+            for m in watchdog_lines
+            if "event=restart_call" in m
+        }
+        assert set(by_tag) == {"sys", "aec"}
+
+        # Both lines carry a numeric timestamp field usable to interleave
+        # them on one timeline -- the whole point of the correlation.
+        timestamps = {tag: float(_watchdog_field(m, "t")) for tag, m in by_tag.items()}
+        # Sequential same-tick calls on a monotonic clock: sys fired first
+        # (called first above), so its timestamp must not be LATER than aec's.
+        assert timestamps["sys"] <= timestamps["aec"]

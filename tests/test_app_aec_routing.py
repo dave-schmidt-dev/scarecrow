@@ -18,6 +18,7 @@ for the rest of the suite; these tests override it per-test as noted above.)
 
 from __future__ import annotations
 
+import logging
 import time
 import types
 from pathlib import Path
@@ -1423,3 +1424,143 @@ async def test_tick_drives_aec_recovery_via_tier1_for_dead_capture(
         dead_aec.restart_stream.assert_called_once()
         mock_aec_cls.assert_not_called()
         assert app._aec_capture is dead_aec
+
+
+# ---------------------------------------------------------------------------
+# _recover_aec_if_dead — Task B.1/B.2 structured transition/restart-call
+# logging (2026-07-23 BT-switch diagnostics). Schema: every new line reads
+# "watchdog tag=<sys|aec> event=<alive_flip|restart_call> ... t=<float>",
+# where ``t`` is ``time.monotonic()`` formatted to ms precision (``%.3f``)
+# and ``alive_flip`` lines additionally carry ``from=<bool> to=<bool>``. See
+# the mirrored ``_check_sys_capture_loss`` suite in test_app_sys_audio.py,
+# whose cross-watchdog correlation test proves the sys/AEC lines share one
+# sortable timeline.
+# ---------------------------------------------------------------------------
+
+
+def _watchdog_field(message: str, field: str) -> str:
+    """Extract ``field``'s value from a space-delimited ``key=value`` log line."""
+    for token in message.split():
+        if token.startswith(f"{field}="):
+            return token[len(field) + 1 :]
+    raise AssertionError(f"field {field!r} not found in {message!r}")
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+async def test_recover_aec_if_dead_restart_call_log_schema(
+    mock_aec_cls, caplog
+) -> None:
+    """Task B.2: the restart-call log line fires the instant restart_stream()
+    is called and carries the documented schema (tag=aec,
+    event=restart_call, a parseable monotonic timestamp)."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        dead_aec = _prime_dead_aec_app(app)
+        _install_sync_teardown(app)
+
+        before = time.monotonic()
+        with caplog.at_level(logging.DEBUG, logger="scarecrow.app"):
+            app._recover_aec_if_dead()
+        after = time.monotonic()
+
+        dead_aec.restart_stream.assert_called_once()
+        restart_lines = [
+            r.getMessage()
+            for r in caplog.records
+            if "event=restart_call" in r.getMessage()
+        ]
+        assert len(restart_lines) == 1, restart_lines
+        msg = restart_lines[0]
+        assert _watchdog_field(msg, "tag") == "aec"
+        t = float(_watchdog_field(msg, "t"))
+        # %.3f rounds to the nearest ms, so the parsed value can land a hair
+        # below an unrounded `before` sampled just before the call -- widen
+        # by 1ms to absorb that rounding, not a real ordering violation.
+        assert before - 0.001 <= t <= after + 0.001
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+async def test_recover_aec_if_dead_alive_flip_log_transition_only(
+    mock_aec_cls, caplog
+) -> None:
+    """Task B.2: the alive_flip line fires exactly once per True<->False
+    transition of the "proven alive" reading, never on repeated
+    steady-state ticks where nothing changes."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        dead_aec = _prime_dead_aec_app(app)  # is_alive=False to start
+        _install_sync_teardown(app)
+
+        with caplog.at_level(logging.DEBUG, logger="scarecrow.app"):
+            # First-ever tick: no prior recorded state, so this is NOT a
+            # flip (nothing to flip FROM) even though a real recovery
+            # attempt (restart_call) fires.
+            app._recover_aec_if_dead()
+            assert not any("event=alive_flip" in r.getMessage() for r in caplog.records)
+
+            # Revives: False->True IS a real flip -- exactly one line.
+            dead_aec.is_alive = True
+            app._recover_aec_if_dead()
+            flip_lines = [
+                r.getMessage()
+                for r in caplog.records
+                if "event=alive_flip" in r.getMessage()
+            ]
+            assert len(flip_lines) == 1, flip_lines
+            assert _watchdog_field(flip_lines[0], "from") == "False"
+            assert _watchdog_field(flip_lines[0], "to") == "True"
+
+            # Repeated steady-state ticks, still alive, no state change:
+            # must NOT add any more alive_flip or restart_call lines.
+            for _ in range(4):
+                app._recover_aec_if_dead()
+
+            flip_lines_after = [
+                r.getMessage()
+                for r in caplog.records
+                if "event=alive_flip" in r.getMessage()
+            ]
+            restart_lines_after = [
+                r.getMessage()
+                for r in caplog.records
+                if "event=restart_call" in r.getMessage()
+            ]
+            assert len(flip_lines_after) == 1  # unchanged from above
+            assert len(restart_lines_after) == 1  # only the very first attempt
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+async def test_recover_aec_if_dead_watchdog_log_timestamps_monotonic(
+    mock_aec_cls, caplog
+) -> None:
+    """Task B.2: timestamps on a sequence of watchdog events are
+    monotonically non-decreasing, so a human reading debug.log can order
+    them on one timeline."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        dead_aec = _prime_dead_aec_app(app)
+        _install_sync_teardown(app)
+
+        with caplog.at_level(logging.DEBUG, logger="scarecrow.app"):
+            app._recover_aec_if_dead()  # event: restart_call
+            dead_aec.is_alive = True
+            app._recover_aec_if_dead()  # event: alive_flip False->True
+            dead_aec.is_alive = False
+            app._last_aec_recovery_time = 0.0
+            app._aec_started_at = time.monotonic() - 20.0
+            app._recover_aec_if_dead()  # events: alive_flip True->False, restart_call
+
+        watchdog_lines = [
+            r.getMessage()
+            for r in caplog.records
+            if r.getMessage().startswith("watchdog tag=aec")
+        ]
+        assert len(watchdog_lines) >= 3, watchdog_lines
+        timestamps = [float(_watchdog_field(m, "t")) for m in watchdog_lines]
+        assert timestamps == sorted(timestamps)

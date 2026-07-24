@@ -493,6 +493,15 @@ class ScarecrowApp(App[None]):
         # lasting >= _RECOVERY_STABLE_SECONDS clears the budget, so a flap
         # (brief revival then re-death) cannot reset it.
         self._aec_alive_since: float | None = None
+        # Task B.1 (2026-07-23 BT-switch diagnostics, structured transition
+        # logging): the PREVIOUS tick's combined "proven alive" reading
+        # (``is_alive and has_received_callback``) for the current
+        # ``_aec_capture`` instance, so ``_recover_aec_if_dead`` can detect a
+        # True<->False flip and log it exactly once per transition instead of
+        # every steady-state tick. None until the first tick observes either
+        # state — a None->True/False first observation is not itself logged
+        # as a "flip" (there is no prior state to flip from).
+        self._aec_last_alive_state: bool | None = None
         # Separate warn-once latch for the give-up state itself (distinct
         # from _aec_recovery_failing, which tracks "currently in a dead
         # episode" and keeps getting cleared/reset across episodes). This one
@@ -516,6 +525,10 @@ class ScarecrowApp(App[None]):
         # sys give-up-counter reset on a SUSTAINED alive-run so a flap can't
         # keep resetting _sys_capture_recovery_failures to 0.
         self._sys_capture_alive_since: float | None = None
+        # Task B.1 analogue of ``_aec_last_alive_state`` (see above), scoped
+        # to the standalone sys capture: lets ``_check_sys_capture_loss``
+        # detect an ``is_alive`` flip for transition-only diagnostic logging.
+        self._sys_capture_last_alive_state: bool | None = None
         self._transcriber: Transcriber | None = transcriber
         self._status_message: str = ""
         self._status_is_error = False
@@ -1315,6 +1328,22 @@ class ScarecrowApp(App[None]):
             threshold = 10.0
 
         if sys_capture.is_alive and sys_capture.has_received_callback:
+            # Task B.1 (2026-07-23 BT-switch diagnostics): transition-only
+            # is_alive-flip logging. Fires once, only on a False->True flip
+            # of the combined "proven alive" reading -- never on every
+            # steady-state alive tick, and distinct in wording from the
+            # "confirmed alive" line below. Schema: tag=<sys|aec>
+            # event=alive_flip from=<bool> to=<bool> t=<time.monotonic()
+            # seconds, ms precision> -- lets this watchdog's and the AEC
+            # watchdog's independent log lines be interleaved on one
+            # timeline by timestamp. See _recover_aec_if_dead's mirrored
+            # block for the AEC-side analogue.
+            if self._sys_capture_last_alive_state is False:
+                log.debug(
+                    "watchdog tag=sys event=alive_flip from=False to=True t=%.3f",
+                    now,
+                )
+            self._sys_capture_last_alive_state = True
             # Flap-aware reset (2026-07-23 BT-switch storm): a brief revival
             # that dies again within _RECOVERY_STABLE_SECONDS must NOT clear
             # the give-up budget, or a capture that keeps flapping every few
@@ -1328,8 +1357,15 @@ class ScarecrowApp(App[None]):
                 self._sys_capture_recovery_failing = False
                 self._sys_capture_recovery_failures = 0
             return
-        # Not alive this tick — restart the stability clock so a later brief
-        # revival counts from scratch (a flap never matures the clock).
+        # Not alive this tick — transition-only flip logging (see above),
+        # then restart the stability clock so a later brief revival counts
+        # from scratch (a flap never matures the clock).
+        if self._sys_capture_last_alive_state is True:
+            log.debug(
+                "watchdog tag=sys event=alive_flip from=True to=False t=%.3f",
+                now,
+            )
+        self._sys_capture_last_alive_state = False
         self._sys_capture_alive_since = None
         if now - sys_capture._start_monotonic < threshold:
             # Still within this instance's own warm-up window.
@@ -1390,6 +1426,11 @@ class ScarecrowApp(App[None]):
         # that index has since become a real, selectable mic.
         self._sys_device_id = new_handle.device_index
 
+        # Task B.1: distinct "restart attempted" event, logged the instant
+        # restart_stream() is called (not "confirmed alive" -- that's the
+        # separate line above, fired on a LATER tick once liveness is
+        # actually observed). Same schema as the alive-flip lines above.
+        log.debug("watchdog tag=sys event=restart_call t=%.3f", now)
         try:
             sys_capture.restart_stream(new_handle.device_index)
         except Exception:
@@ -1519,6 +1560,19 @@ class ScarecrowApp(App[None]):
 
         if aec is not None:
             if aec.is_alive and aec.has_received_callback:
+                # Task B.1 (2026-07-23 BT-switch diagnostics): transition-only
+                # is_alive-flip logging, mirroring _check_sys_capture_loss's
+                # block (same schema: tag=<sys|aec> event=alive_flip
+                # from=<bool> to=<bool> t=<time.monotonic(), ms precision>).
+                # Fires once, only on a False->True flip -- never on every
+                # steady-state alive tick -- and is distinct in wording from
+                # the "confirmed alive" line below.
+                if self._aec_last_alive_state is False:
+                    log.debug(
+                        "watchdog tag=aec event=alive_flip from=False to=True t=%.3f",
+                        now,
+                    )
+                self._aec_last_alive_state = True
                 # Real liveness observed (not just the 0.0-callback mask,
                 # and not just is_alive with no confirmed callback). The give-
                 # up counters reset ONLY after a SUSTAINED alive-run of
@@ -1538,8 +1592,14 @@ class ScarecrowApp(App[None]):
                     self._aec_recovery_failures = 0
                     self._aec_full_rebuild_failures = 0
                 return
-            # Not alive this tick — restart the stability clock (a flap never
-            # matures it).
+            # Not alive this tick — transition-only flip logging (see above),
+            # then restart the stability clock (a flap never matures it).
+            if self._aec_last_alive_state is True:
+                log.debug(
+                    "watchdog tag=aec event=alive_flip from=True to=False t=%.3f",
+                    now,
+                )
+            self._aec_last_alive_state = False
             self._aec_alive_since = None
             # Not yet proven alive — either not is_alive (the normal
             # one-callback-then-stall warm-up pattern tripping the fixed
@@ -1598,6 +1658,11 @@ class ScarecrowApp(App[None]):
                         "for the rest of this session"
                     )
                 return
+            # Task B.1: distinct "restart attempted" event, logged the
+            # instant restart_stream() is called -- not "confirmed alive"
+            # (the separate line above, fired on a LATER tick once liveness
+            # is actually observed). Same schema as the alive-flip lines.
+            log.debug("watchdog tag=aec event=restart_call t=%.3f", now)
             try:
                 aec.restart_stream()
             except Exception:
