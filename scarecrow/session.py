@@ -122,6 +122,13 @@ class Session:
                 "schema_version": 1,
                 "timestamp": now.isoformat(timespec="seconds"),
                 "session_dir": str(self._session_dir),
+                # 2026-07-24: recorded so a post-incident transcript read can
+                # tell whether STT was fed the AEC-cleaned stream or the raw
+                # AudioRecorder without guessing — the archived .flac is
+                # always the pre-cancellation signal (EchoCancelledCapture
+                # writes no file of its own), so this is otherwise
+                # unrecoverable after the fact.
+                "aec_enabled": cfg.AEC_ENABLED if cfg is not None else None,
             }
         )
         with contextlib.suppress(OSError):

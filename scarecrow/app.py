@@ -2123,6 +2123,7 @@ class ScarecrowApp(App[None]):
             self._session = Session(
                 base_dir=self._cfg.DEFAULT_RECORDINGS_DIR,
                 name=self._session_dir_name,
+                cfg=self._cfg,
             )
         except Exception as exc:
             log.exception("Failed to create recording session directory")

@@ -20,7 +20,13 @@ from unittest.mock import MagicMock
 # ---------------------------------------------------------------------------
 
 REQUIRED_FIELDS: dict[str, set[str]] = {
-    "session_start": {"type", "schema_version", "timestamp", "session_dir"},
+    "session_start": {
+        "type",
+        "schema_version",
+        "timestamp",
+        "session_dir",
+        "aec_enabled",
+    },
     "session_end": {"type", "timestamp"},
     "transcript": {"type", "elapsed", "timestamp", "text"},
     "divider": {"type", "elapsed", "timestamp"},

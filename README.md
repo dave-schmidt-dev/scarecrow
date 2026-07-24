@@ -361,7 +361,7 @@ On an unclean shutdown (crash, force-kill, disk full), three additional artifact
 Each line in `transcript.jsonl` is a JSON object with a `type` field:
 
 ```jsonl
-{"type":"session_start","schema_version":1,"timestamp":"2026-03-28T14:30:00","session_dir":"/path/to/session"}
+{"type":"session_start","schema_version":1,"timestamp":"2026-03-28T14:30:00","session_dir":"/path/to/session","aec_enabled":true}
 {"type":"recording_start","elapsed":0,"timestamp":"2026-03-28T14:30:01"}
 {"type":"transcript","elapsed":5,"timestamp":"2026-03-28T14:30:05","text":"Transcribed speech appears here."}
 {"type":"transcript","elapsed":10,"timestamp":"2026-03-28T14:30:10","text":"System audio text.","source":"sys"}
