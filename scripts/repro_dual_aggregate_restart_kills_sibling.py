@@ -46,6 +46,7 @@ template script draws around ``sd._terminate()``/``sd._initialize()``.)
 from __future__ import annotations
 
 import contextlib
+import os
 import threading
 import time
 from typing import TYPE_CHECKING
@@ -55,7 +56,11 @@ if TYPE_CHECKING:
 
     from scarecrow.audio_tap import MicTapHandle
 
-_INTERVAL_SECONDS = 1.5
+# Settle/observe window per phase. These Process-Tap aggregates deliver callbacks
+# only when audio buffers are available (bursty, not a fixed cadence), so a window
+# too short can misread a live-but-sparse aggregate as dead (before==0 ->
+# INCONCLUSIVE). Overridable for a spike via REPRO_INTERVAL_SECONDS.
+_INTERVAL_SECONDS = float(os.environ.get("REPRO_INTERVAL_SECONDS", "1.5"))
 
 
 class _CallbackCounter:
