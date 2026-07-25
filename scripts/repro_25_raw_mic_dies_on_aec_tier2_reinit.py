@@ -32,20 +32,27 @@ operation in turn and measures whether the RAW mic keeps delivering:
 Observed (2026-07-25, this hardware, reproduced 2/2):
   A LIVE  B LIVE  C LIVE  D DEAD (stale 0.0s -> 3.1s)  E RECOVERED (stale -> 0.0s)
 
-  => #25's raw silence is caused by the TIER-2 full rebuild
-     (``create_mic_tap_aggregate`` -> ``_find_sounddevice_index`` cache-miss ->
-     ``sd._terminate()/_initialize()``), NOT the tier-1 flap or the give-up
-     itself. The kill is RECOVERABLE by a single ``AudioRecorder.restart_stream()``
-     -- so the rest-of-session silence is the raw ``_check_device_loss`` watchdog
-     NOT firing/surviving after an AEC-rebuild reinit, not an unrecoverable stream.
+  => a TIER-2 full rebuild (``create_mic_tap_aggregate`` ->
+     ``_find_sounddevice_index`` cache-miss -> ``sd._terminate()/_initialize()``)
+     silently kills the raw stream, and it is RECOVERABLE by a single
+     ``AudioRecorder.restart_stream()``. This is a genuine LATENT HAZARD.
 
-Still open (do NOT over-read a green run): this forces the tier-2 reinit
-DIRECTLY. It does NOT prove which production path fires that rebuild in the
-field #25 sequence -- a PURE tier-1 flap give-up does not escalate to tier-2
-(see ``test_recover_aec_if_dead_gives_up_when_tier1_flaps``). Leading unproven
-hypothesis: a BT/topology switch -> ``_sync_audio_devices_if_stale`` ->
-``_build_fresh_aec`` -> tier-2 rebuild. The reinit is also PortAudio-cache-state
-dependent (fires only on a cache-miss UID), matching #25's intermittence.
+CORRECTION (field evidence, 2026-07-25 — do NOT over-read this as #25's cause):
+the actual #25 session ``~/recordings/2026-07-24_17-19-32`` REFUTES the above as
+its cause. Its ``transcript.jsonl`` shows give-up via the TIER-1 FLAP at 20s (no
+tier-2 rebuild -- a pure tier-1 flap does not escalate; see
+``test_recover_aec_if_dead_gives_up_when_tier1_flaps``), and its ``audio.flac`` is
+a COMPLETE 45.86s recording -> the raw stream stayed ALIVE all session, it did
+NOT die. That session ran on pre-``a027f82`` code; its silence is better
+explained by the flap-window mis-routing ``a027f82`` already fixed. So this
+script proves a real latent hazard, but #25's real open question is whether it
+still occurs on current code AT ALL -- needs a FRESH ``--debug`` capture.
+
+Also still open: this forces the tier-2 reinit DIRECTLY and does NOT prove which
+production path would fire it in a field sequence. Leading unproven trigger
+hypothesis (for the hazard, not #25): a BT/topology switch ->
+``_sync_audio_devices_if_stale`` -> ``_build_fresh_aec`` -> tier-2 rebuild. The
+reinit is PortAudio-cache-state dependent (fires only on a cache-miss UID).
 
 Diagnostic, not a test: never asserts or raises on the outcome. A non-repro on
 some machine/OS/PortAudio version is a fact to report, not a script failure.
