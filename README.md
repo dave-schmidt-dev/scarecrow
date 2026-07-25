@@ -423,6 +423,10 @@ uv run vulture scarecrow/ vulture_whitelist.py --min-confidence=80 --ignore-name
 **Do not run `pytest` directly** — always use `bash scripts/run_test_suite.sh`. The suite runner isolates each test file in its own subprocess to handle PortAudio teardown cleanly and mirrors the macOS Homebrew GLib loader fallback used at application startup.
 Some MLX-backed dependencies can abort the interpreter during Metal device initialization on misconfigured hosts; setup smoke tests avoid importing those modules in-process and verify package discoverability instead.
 
+`tests/test_functional_transcription.py` drives the real audio→transcript pipeline headlessly by injecting synthetic PCM through the actual PortAudio callbacks, so the real VAD/`ChunkBuffer`/hallucination-filter/source-routing logic runs unmodified — only the neural RPC seam (`speech_stack.client.stt_pcm`) is stubbed. It validates the software pipeline only (VAD, batching, hallucination filter, source routing, mute/pause, transcript schema) — never hardware failure modes. It's part of the default suite via `run_test_suite.sh`.
+
+Separately, opt-in hardware-touching diagnostics live under `scripts/repro_*.py` (e.g. `repro_portaudio_reinit_kills_streams.py`, `repro_25_raw_mic_dies_on_aec_tier2_reinit.py`) — human-run, never asserting/failing, and not part of the pytest gate.
+
 Pre-commit hooks run ruff (lint + format) and vulture automatically.
 
 When fixing bugs, add a bug entry under the current date in `HISTORY.md` (either `### [BUG-<slug>]` or `### [bug] <description>`) and add or extend the matching regression test in the same change.
