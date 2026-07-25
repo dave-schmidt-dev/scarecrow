@@ -125,6 +125,28 @@ async def test_stt_mic_source_falls_back_to_raw_when_aec_dead() -> None:
         assert app._stt_mic_source() is recorder
 
 
+async def test_stt_mic_source_raw_when_aec_alive_but_never_warmed_up() -> None:
+    """Regression (2026-07-24, session 17-19-32): a capture that was reopened
+    but "never stayed alive" reads is_alive True (restart_stream stamps
+    _last_callback_time = now, so staleness < 2s) while has_received_callback
+    is still False. Routing on is_alive alone sent STT to that dead capture
+    (no audio) and — via _discard_raw_if_aec_alive — wiped the raw fallback
+    every tick, silencing the mic for the rest of the session. STT routing
+    must use the SAME is_alive AND has_received_callback predicate the
+    recovery watchdog (_recover_aec_if_dead) uses, and fall back to raw."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        recorder = _mock_recorder()
+        aec = _mock_aec(is_alive=True, has_received_callback=False)
+        app._audio_recorder = recorder
+        app._aec_capture = aec
+        app._aec_enabled = True
+
+        assert app._stt_mic_source() is recorder
+
+
 async def test_stt_mic_source_falls_back_to_raw_when_aec_capture_is_none() -> None:
     """AEC enabled but never constructed/already torn down -> raw fallback."""
     async with _app().run_test() as pilot:
@@ -169,6 +191,31 @@ async def test_discard_raw_noop_when_aec_dead() -> None:
 
         recorder = _mock_recorder()
         aec = _mock_aec(is_alive=False)
+        app._audio_recorder = recorder
+        app._aec_capture = aec
+        app._aec_enabled = True
+        app._mic_muted = False
+
+        app._discard_raw_if_aec_alive()
+
+        assert recorder.drain_buffer.call_count == 0
+
+
+async def test_discard_raw_noop_when_aec_alive_but_never_warmed_up() -> None:
+    """Regression (2026-07-24, session 17-19-32): the raw buffer is the ONLY
+    fallback while a reopened capture is is_alive True but has_received_callback
+    False (restart_stream stamps _last_callback_time = now, masking staleness).
+    Wiping the raw buffer every tick in that window — as the old is_alive-only
+    guard did — leaves STT nothing to read once _stt_mic_source also (wrongly)
+    routes to the not-yet-warm capture: total mic silence for the session.
+    The discard guard must use the same is_alive AND has_received_callback
+    predicate as _recover_aec_if_dead / _stt_mic_source and stay a no-op."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        recorder = _mock_recorder()
+        aec = _mock_aec(is_alive=True, has_received_callback=False)
         app._audio_recorder = recorder
         app._aec_capture = aec
         app._aec_enabled = True

@@ -510,6 +510,13 @@ class ScarecrowApp(App[None]):
         # unambiguously as "recovery gave up" rather than another ordinary
         # dead-episode warning.
         self._aec_recovery_abandoned: bool = False
+        # Diagnostic (#25, 2026-07-24): remember which mic source
+        # ``_stt_mic_source`` last resolved to so it can log a DEBUG line only
+        # when the routing FLIPS (aec<->raw), not every VAD tick. Lets a
+        # ``--debug`` capture show exactly when STT hands off to the raw
+        # fallback after an AEC give-up, and each capture's liveness at that
+        # instant — the evidence the 17-19-32 log lacked.
+        self._stt_source_kind: str | None = None
         self._sys_audio_enabled = sys_audio
         self._sys_capture: SystemAudioCapture | None = None
         # _check_sys_capture_loss's own recovery state — mirrors the AEC
@@ -2216,6 +2223,10 @@ class ScarecrowApp(App[None]):
         )
         self._recording_start_time = time.monotonic()
         self._elapsed = 0
+        # Fresh session: force the next _stt_mic_source call to log its
+        # resolution (#25 diagnostic), even if the last session ended on the
+        # same source kind.
+        self._stt_source_kind = None
         self._batch.reset_windows(0)
         self._batch_countdown = BATCH_INTERVAL_SECONDS
         self._word_count = 0
@@ -2253,11 +2264,55 @@ class ScarecrowApp(App[None]):
         AEC-cleaned capture when AEC is enabled and healthy, else the raw
         AudioRecorder (fallback — INV-4/INV-6). One liveness check governs
         poll, boundary, pause, flush, mute, and shutdown drains alike.
+
+        Liveness is ``is_alive AND has_received_callback`` — the SAME compound
+        predicate ``_recover_aec_if_dead`` uses (see there, ~line 1635, and
+        the note at ``__init__``). ``is_alive`` alone is not sufficient:
+        ``restart_stream()`` stamps ``_last_callback_time = now`` before any
+        real callback arrives, so a capture that was reopened but "never
+        stayed alive" reads ``is_alive`` True (staleness < 2s) while
+        ``has_received_callback`` is still False. During the active-recovery
+        FLAP (each ~2s window right after a ``restart_stream`` call), routing
+        on ``is_alive`` alone handed STT that not-yet-warm capture — no audio —
+        AND let ``_discard_raw_if_aec_alive`` wipe the raw fallback each tick.
+        Matching the watchdog's predicate closes that flap-window hazard.
+
+        NOTE (#25, still open): this does NOT by itself explain the
+        rest-of-session mic silence observed in ``17-19-32``. After the tier-1
+        give-up, ``restart_stream`` stops being called, ``_last_callback_time``
+        ages past the 2s staleness threshold within seconds, and ``is_alive``
+        goes False — so the OLD ``is_alive``-only predicate already routed to
+        the raw recorder through the silent stretch, yet the mic produced zero
+        frames. The remaining suspect is the raw ``AudioRecorder`` itself
+        delivering nothing once the shared VPIO aggregate has failed; the
+        source-flip DEBUG log below is instrumentation to settle that on the
+        next ``--debug`` capture.
         """
         aec = self._aec_capture
-        if self._aec_enabled and aec is not None and aec.is_alive:
-            return aec
-        return self._audio_recorder
+        if (
+            self._aec_enabled
+            and aec is not None
+            and aec.is_alive
+            and aec.has_received_callback
+        ):
+            resolved: AudioRecorder | EchoCancelledCapture | None = aec
+            kind = "aec"
+        else:
+            resolved = self._audio_recorder
+            kind = "raw"
+        if kind != self._stt_source_kind:
+            rec = self._audio_recorder
+            log.debug(
+                "STT mic source -> %s (aec: alive=%s callback=%s | "
+                "raw: callback=%s stale=%.2fs)",
+                kind,
+                None if aec is None else aec.is_alive,
+                None if aec is None else aec.has_received_callback,
+                None if rec is None else rec.has_received_callback,
+                -1.0 if rec is None else rec.seconds_since_last_callback,
+            )
+            self._stt_source_kind = kind
+        return resolved
 
     def _on_vad_poll(self) -> None:
         """Poll for silence boundaries (parakeet backend)."""
@@ -2288,12 +2343,25 @@ class ScarecrowApp(App[None]):
         only while AEC is actually the source. Draining the STT buffer does not
         touch the archive file. No-op when AEC is dead/rebuilding so the raw
         recorder stays a complete fallback source, or when mic-muted.
+
+        Liveness must match ``_stt_mic_source`` exactly (``is_alive AND
+        has_received_callback``): if this wipes the raw buffer while
+        ``_stt_mic_source`` has already fallen back to the raw recorder, the
+        fallback source is destroyed every tick and the mic goes silent
+        (2026-07-24 bug — see ``_stt_mic_source``). Only wipe the raw buffer
+        while the AEC is genuinely delivering audio and therefore genuinely
+        the STT source.
         """
         if not self._aec_enabled or self._mic_muted:
             return
         aec = self._aec_capture
         rec = self._audio_recorder
-        if aec is not None and aec.is_alive and rec is not None:
+        if (
+            aec is not None
+            and aec.is_alive
+            and aec.has_received_callback
+            and rec is not None
+        ):
             with contextlib.suppress(Exception):
                 rec.drain_buffer()
 
