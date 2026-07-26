@@ -1286,6 +1286,18 @@ class ScarecrowApp(App[None]):
         device_changed = self._audio_recorder.default_device_changed
         stale = self._audio_recorder.seconds_since_last_callback
         has_callback = self._audio_recorder.has_received_callback
+        # #34 fast-detect: a PortAudio reinit (forced by create_mic_tap_
+        # aggregate/create_system_tap on a device-cache miss, audio_tap.py)
+        # can kill this raw stream during the tier-2 AEC rebuild path
+        # (_recover_aec_if_dead) without changing the net device count —
+        # the aggregate it creates AND destroys nets zero, so the topology-
+        # rebuild early-return above never fires and this plain-restart
+        # branch is the only recovery. is_stream_dead probes .active and
+        # catches that case immediately instead of waiting out `threshold`
+        # below. Additive only: a slow-but-alive stream (.active==True,
+        # no exception) still gets stream_dead=False and is still governed
+        # by the ordinary staleness threshold beneath it.
+        stream_dead = self._audio_recorder.is_stream_dead
 
         # CoreAudio/Bluetooth mics can yield one callback then stall for seconds
         # while warming up. Be lenient during the first 10 seconds of the session.
@@ -1293,9 +1305,14 @@ class ScarecrowApp(App[None]):
         if getattr(self, "_elapsed", 10) < 10:
             threshold = 10.0
 
-        if not device_changed and stale < threshold and has_callback:
+        if (
+            not device_changed
+            and stale < threshold
+            and has_callback
+            and not stream_dead
+        ):
             return
-        if not device_changed and not has_callback:
+        if not device_changed and not has_callback and not stream_dead:
             # Not yet proven alive this instance (mirrors _check_sys_capture_
             # loss's cold-start grace) — grade against this recorder's own
             # warm-up clock rather than `stale`, which is masked to 0.0 until
@@ -1306,6 +1323,12 @@ class ScarecrowApp(App[None]):
         if device_changed:
             log.warning("Default audio device changed — restarting stream")
             self._warn_transcript("Audio device changed — switching to new default mic")
+        elif stream_dead:
+            log.warning(
+                "Raw mic stream pointer invalid (PortAudio reinit) — "
+                "restarting immediately"
+            )
+            self._warn_transcript("Audio device lost — reconnecting to default mic")
         elif not has_callback:
             log.warning(
                 "No audio callback received within %.1fs of stream start — "

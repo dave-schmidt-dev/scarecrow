@@ -473,6 +473,40 @@ class AudioRecorder:
         return self._first_callback_received
 
     @property
+    def is_stream_dead(self) -> bool:
+        """True if the underlying PortAudio stream pointer is invalid.
+
+        A ``sd._terminate()``/``sd._initialize()`` re-init — forced elsewhere
+        in the process by ``create_mic_tap_aggregate``/``create_system_tap``
+        on a device-cache miss (audio_tap.py) — silently kills every OTHER
+        open ``sounddevice.InputStream`` in the process: the callback just
+        stops, with no exception and no status. Probing ``.active`` on a
+        stream killed this way raises ``sd.PortAudioError`` (``[PaErrorCode
+        -9988] "Invalid stream pointer"``) immediately, unlike waiting for
+        ``seconds_since_last_callback`` to cross the staleness threshold. A
+        healthy stream — or one that's merely slow/still warming up —
+        returns True/False from ``.active`` without raising, so this
+        uniquely identifies the dead-pointer case.
+
+        Returns:
+            False if the stream was never started (``self._stream is None``)
+            or ``.active`` answered without raising. True if ``.active``
+            raised ``sd.PortAudioError``.
+        """
+        if self._stream is None:
+            return False
+        import sounddevice as sd
+
+        try:
+            _ = self._stream.active
+        except sd.PortAudioError as exc:
+            logging.getLogger(__name__).warning(
+                "Raw mic stream pointer invalid (PortAudio reinit): %s", exc
+            )
+            return True
+        return False
+
+    @property
     def default_device_changed(self) -> bool:
         """True only if we are following the default and it has shifted.
 

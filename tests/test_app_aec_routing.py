@@ -24,7 +24,11 @@ import types
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+import sounddevice as sd
+
 from scarecrow.app import AppState, ScarecrowApp
+from scarecrow.recorder import AudioRecorder
 from tests.helpers import _app, _mock_recorder, _mock_sys_capture, _mock_transcriber
 
 
@@ -1611,3 +1615,196 @@ async def test_recover_aec_if_dead_watchdog_log_timestamps_monotonic(
         assert len(watchdog_lines) >= 3, watchdog_lines
         timestamps = [float(_watchdog_field(m, "t")) for m in watchdog_lines]
         assert timestamps == sorted(timestamps)
+
+
+# ---------------------------------------------------------------------------
+# #34 fast-detect: AudioRecorder.is_stream_dead wired into _check_device_loss
+#
+# The direct _check_device_loss() tests live in test_app_sys_audio.py (the
+# @patch("scarecrow.app.AudioRecorder") + run_test() + set-recorder-attrs +
+# app._check_device_loss() idiom below is copied from there), not in this
+# file -- placed here anyway per this change's file-scope constraint.
+# ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_check_device_loss_stream_dead_restarts_despite_sub_threshold_staleness(
+    mock_session, mock_rec
+) -> None:
+    """is_stream_dead=True must fast-restart even though staleness and
+    has_received_callback both look healthy -- the PortAudio-reinit-kill
+    case this fix exists for (app.py's tier-2 AEC rebuild path nets zero
+    device-count change, so the topology-rebuild path never fires and this
+    is the only recovery)."""
+    recorder = _mock_recorder()
+    mock_rec.return_value = recorder
+    mock_session.return_value = MagicMock()
+
+    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        assert app.state is AppState.RECORDING
+
+        recorder.is_stream_dead = True
+        recorder.seconds_since_last_callback = 0.5  # well under threshold
+        recorder.has_received_callback = True
+        recorder.default_device_changed = False
+        recorder.restart_stream.reset_mock()
+        app._elapsed = 15
+        app._check_device_loss()
+
+        recorder.restart_stream.assert_called_once()
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_check_device_loss_stream_dead_bypasses_cold_start_grace(
+    mock_session, mock_rec
+) -> None:
+    """is_stream_dead=True must fast-restart even during the recorder's own
+    cold-start warm-up window (never-proven-alive grace), not just the
+    ordinary staleness path."""
+    recorder = _mock_recorder()
+    mock_rec.return_value = recorder
+    mock_session.return_value = MagicMock()
+
+    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        assert app.state is AppState.RECORDING
+
+        recorder.is_stream_dead = True
+        recorder.has_received_callback = False
+        recorder.seconds_since_last_callback = 0.0  # masked sentinel
+        recorder.default_device_changed = False
+        recorder._start_monotonic = time.monotonic()  # just started -- in grace
+        recorder.restart_stream.reset_mock()
+        app._elapsed = 15
+        app._check_device_loss()
+
+        recorder.restart_stream.assert_called_once()
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_check_device_loss_stream_not_dead_healthy_path_unchanged(
+    mock_session, mock_rec
+) -> None:
+    """is_stream_dead=False must leave the healthy early-return alone --
+    additive-only, no restart when nothing is actually wrong."""
+    recorder = _mock_recorder()
+    mock_rec.return_value = recorder
+    mock_session.return_value = MagicMock()
+
+    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        assert app.state is AppState.RECORDING
+
+        recorder.is_stream_dead = False
+        recorder.seconds_since_last_callback = 0.5
+        recorder.has_received_callback = True
+        recorder.default_device_changed = False
+        recorder.restart_stream.reset_mock()
+        app._elapsed = 15
+        app._check_device_loss()
+
+        recorder.restart_stream.assert_not_called()
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_check_device_loss_stream_not_dead_staleness_path_preserved(
+    mock_session, mock_rec
+) -> None:
+    """Regression guard: is_stream_dead=False with staleness past threshold
+    must still restart via the pre-existing plain-staleness path."""
+    recorder = _mock_recorder()
+    mock_rec.return_value = recorder
+    mock_session.return_value = MagicMock()
+
+    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        assert app.state is AppState.RECORDING
+
+        recorder.is_stream_dead = False
+        recorder.seconds_since_last_callback = 5.0  # > _DEVICE_LOSS_THRESHOLD (3.0)
+        recorder.has_received_callback = True
+        recorder.default_device_changed = False
+        recorder.restart_stream.reset_mock()
+        app._elapsed = 15
+        app._check_device_loss()
+
+        recorder.restart_stream.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# #34 fast-detect: AudioRecorder.is_stream_dead property itself
+#
+# tests/test_recorder.py is AudioRecorder's usual home, but this change's
+# file-scope constraint keeps everything in this file instead.
+# ---------------------------------------------------------------------------
+
+
+class _StreamStub:
+    """Stand-in for sd.InputStream: controls what .active does on access."""
+
+    def __init__(
+        self, *, active: bool = False, raises: Exception | None = None
+    ) -> None:
+        self._active = active
+        self._raises = raises
+
+    @property
+    def active(self) -> bool:
+        if self._raises is not None:
+            raise self._raises
+        return self._active
+
+
+def test_is_stream_dead_false_when_never_started(tmp_path: Path) -> None:
+    """No stream yet (_stream is None) is 'not started', not 'invalid' --
+    the caller's existing None-handling owns that case."""
+    recorder = AudioRecorder(tmp_path / "audio.wav")
+    assert recorder.is_stream_dead is False
+
+
+def test_is_stream_dead_false_when_active_answers_without_raising(
+    tmp_path: Path,
+) -> None:
+    """A healthy (or merely slow-but-alive) stream's .active answers True
+    without raising -- not dead."""
+    recorder = AudioRecorder(tmp_path / "audio.wav")
+    recorder._stream = _StreamStub(active=True)
+    assert recorder.is_stream_dead is False
+
+
+def test_is_stream_dead_true_when_active_raises_portaudioerror(
+    tmp_path: Path,
+) -> None:
+    """The fast-detect signal itself: a PortAudio reinit leaves the stream
+    pointer invalid, so probing .active raises PortAudioError."""
+    recorder = AudioRecorder(tmp_path / "audio.wav")
+    recorder._stream = _StreamStub(
+        raises=sd.PortAudioError("[PaErrorCode -9988] Invalid stream pointer")
+    )
+    assert recorder.is_stream_dead is True
+
+
+def test_is_stream_dead_does_not_swallow_other_exceptions(tmp_path: Path) -> None:
+    """Only sd.PortAudioError is caught -- any other exception from .active
+    is a real bug and must propagate, not be silently treated as 'dead'."""
+    recorder = AudioRecorder(tmp_path / "audio.wav")
+    recorder._stream = _StreamStub(raises=RuntimeError("boom"))
+    with pytest.raises(RuntimeError):
+        _ = recorder.is_stream_dead
