@@ -48,6 +48,9 @@ realtimesst.log
 scarecrow_debug.log
 keys.log
 
+# Rotating file logs + local repro artifacts (RotatingFileHandler, per project convention)
+.logs/
+
 # Permanent summarizer context (personal name/role hints; per-user)
 prompts/permanent-context.md
 
