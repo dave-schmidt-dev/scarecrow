@@ -575,6 +575,7 @@ def main() -> None:
         tap_handle=tap_handle,
         mic_tap_handle=mic_tap_handle,
         session_dir_name=session_dir_name,
+        debug=debug_mode,
     )
     try:
         app.run()

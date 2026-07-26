@@ -1618,6 +1618,110 @@ async def test_recover_aec_if_dead_watchdog_log_timestamps_monotonic(
 
 
 # ---------------------------------------------------------------------------
+# action_force_aec_giveup / action_sys_focus(force=...) — hidden --debug
+# keybinding that forces the REAL sys-focus-rotation PortAudio reinit on
+# demand, so bug #25 / the #34 latent hazard can be reproduced without
+# hand-switching audio outputs. Deliberately does NOT fake any give-up state
+# (no ``_aec_recovery_abandoned``/``_aec_recovery_failures`` writes, no
+# give-up warning) — it only calls the unmodified ``action_sys_focus`` with
+# ``force=True``, so any give-up must emerge from the real watchdog observing
+# real stream death.
+# ---------------------------------------------------------------------------
+
+
+async def test_action_force_aec_giveup_noop_when_not_debug() -> None:
+    """Default construction (_debug=False): the action must be a hard no-op,
+    never reaching action_sys_focus at all."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        assert app._debug is False
+        app.state = AppState.RECORDING
+        app.action_sys_focus = MagicMock()  # type: ignore[method-assign]
+
+        app.action_force_aec_giveup()
+
+        app.action_sys_focus.assert_not_called()
+
+
+async def test_action_force_aec_giveup_forces_rebuild_when_debug() -> None:
+    """--debug launched + RECORDING: forces action_sys_focus at the CURRENT
+    focus pid with force=True and source="debug" — the exact call that skips
+    only the same-target no-op and reproduces the real reinit."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        app._debug = True
+        app.state = AppState.RECORDING
+        app._session = MagicMock()
+        app._tap_handle = MagicMock()
+        app._sys_focus_pid = 456
+        app.action_sys_focus = MagicMock()  # type: ignore[method-assign]
+
+        app.action_force_aec_giveup()
+
+        app.action_sys_focus.assert_called_once_with(456, source="debug", force=True)
+
+
+async def test_action_sys_focus_force_skips_same_target_guard() -> None:
+    """Locks Edit 2's guard change: force=True must proceed PAST the
+    same-target (CR-6) no-op, while the default (force=False) behavior is
+    unchanged — still a no-op when pid == _sys_focus_pid."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        app.state = AppState.RECORDING
+        app._session = MagicMock()
+        app._tap_handle = MagicMock()
+        app._sys_focus_pid = 456
+        app._rotation_pending = False
+        app._current_segment = 0
+        app._audio_recorder = _mock_recorder()
+        app._sys_capture = _mock_sys_capture()
+        app._aec_capture = None
+        app._aec_enabled = False
+        # Stop everything past the guards from doing real CoreAudio/thread
+        # work — _run_teardown_off_loop dispatches the blocking rebuild to a
+        # worker thread in the real implementation; a bare MagicMock never
+        # invokes blocking_fn at all. _batch.reap()/.pending()/.boundary_drain()
+        # only need to not raise.
+        app._run_teardown_off_loop = MagicMock()  # type: ignore[method-assign]
+        app._batch = MagicMock()
+
+        app.action_sys_focus(456, force=True)
+
+        assert app._rotation_pending is True
+        app._run_teardown_off_loop.assert_called_once()
+
+        # Contrast: a fresh app in the same shape, WITHOUT force, must return
+        # early at the same-target guard — no rotation, no teardown dispatch.
+        async with _app().run_test() as pilot2:
+            app2: ScarecrowApp = pilot2.app  # type: ignore[assignment]
+            await pilot2.pause()
+
+            app2.state = AppState.RECORDING
+            app2._session = MagicMock()
+            app2._tap_handle = MagicMock()
+            app2._sys_focus_pid = 456
+            app2._rotation_pending = False
+            app2._current_segment = 0
+            app2._audio_recorder = _mock_recorder()
+            app2._sys_capture = _mock_sys_capture()
+            app2._aec_capture = None
+            app2._aec_enabled = False
+            app2._run_teardown_off_loop = MagicMock()  # type: ignore[method-assign]
+            app2._batch = MagicMock()
+
+            app2.action_sys_focus(456)
+
+            assert app2._rotation_pending is False
+            app2._run_teardown_off_loop.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
 # #34 fast-detect: AudioRecorder.is_stream_dead wired into _check_device_loss
 #
 # The direct _check_device_loss() tests live in test_app_sys_audio.py (the

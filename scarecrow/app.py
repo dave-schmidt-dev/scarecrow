@@ -393,6 +393,9 @@ class ScarecrowApp(App[None]):
         Binding("ctrl+q", "quit", "Quit", show=True),
         Binding("ctrl+shift+q", "quick_quit", "Quick Quit", show=True),
         Binding("ctrl+shift+d", "discard_quit", "Discard", show=True),
+        Binding(
+            "ctrl+shift+g", "force_aec_giveup", "Force AEC give-up (debug)", show=False
+        ),
     ]
 
     # VAD sensitivity presets: input gain multiplier
@@ -424,6 +427,7 @@ class ScarecrowApp(App[None]):
         tap_handle: object | None = None,
         mic_tap_handle: object | None = None,
         session_dir_name: str | None = None,
+        debug: bool = False,
     ) -> None:
         super().__init__()
         self._cfg = cfg or config.config
@@ -432,6 +436,9 @@ class ScarecrowApp(App[None]):
         # (single source of truth). None → Session stamps its own creation
         # time (unchanged behavior for tests / direct construction).
         self._session_dir_name: str | None = session_dir_name
+        # --debug launch flag; gates hidden debug-only keybindings (e.g.
+        # force-AEC-give-up). Default False for tests / direct construction.
+        self._debug: bool = debug
         self._session: Session | None = None
         self._audio_recorder: AudioRecorder | None = None
         # Signal-level AEC (Stage C) — cleaned-mic capture singleton. Default
@@ -2937,7 +2944,43 @@ class ScarecrowApp(App[None]):
         )
         return True
 
-    def action_sys_focus(self, pid: int | None, *, source: str = "user") -> None:
+    def action_force_aec_giveup(self) -> None:
+        """DEBUG-only: force the sys-focus-rotation PortAudio reinit on demand.
+
+        Reproduces the field trigger for bug #25 / the #34 latent hazard without
+        hand-switching audio outputs: forces a real ``rebuild_system_tap`` with a
+        fresh-UID aggregate, whose ``sd._terminate()/_initialize()`` reinit
+        silently kills every open PortAudio stream (the running AEC aggregate) —
+        exactly as a live sys-focus rotation does. Press ~3-4 times, a couple of
+        seconds apart, until the AEC gives up ("staying on raw mic..."); then
+        speak to verify the raw mic still captures your voice.
+
+        Deliberately fakes NOTHING: any give-up emerges from the real stream
+        death observed by the existing watchdog, so a "voice captured" result is
+        honest. No-op unless launched with --debug.
+        """
+        if not self._debug:
+            return
+        if self.state is not AppState.RECORDING:
+            self._set_status("Force give-up: not recording", error=True)
+            return
+        log.debug(
+            "watchdog tag=debug event=force_aec_giveup sys_focus_pid=%s "
+            "rotation_pending=%s aec_failures=%d",
+            self._sys_focus_pid,
+            self._rotation_pending,
+            self._aec_recovery_failures,
+        )
+        self._set_status("DEBUG: forcing sys-tap reinit (watch for AEC give-up)")
+        # Reuse the exact production rotation machinery at the CURRENT focus;
+        # force=True skips only the same-target no-op so the fresh-UID reinit
+        # fires. Everything downstream (flap detection, give-up, route-to-raw)
+        # runs through the unmodified path.
+        self.action_sys_focus(self._sys_focus_pid, source="debug", force=True)
+
+    def action_sys_focus(
+        self, pid: int | None, *, source: str = "user", force: bool = False
+    ) -> None:
         """Switch the system-audio Process Tap to focus a PID (or None for global mix).
 
         Mirrors ``_switch_input_device``'s drain/wait/stop/rebuild/restart pattern,
@@ -2956,7 +2999,12 @@ class ScarecrowApp(App[None]):
         Args:
             pid: PID to focus on, or ``None`` to restore the global system mix.
             source: ``"user"`` for menu-initiated, ``"watcher"`` for Task 3.2's
-                process-exit fallback (different transcript event type).
+                process-exit fallback (different transcript event type),
+                ``"debug"`` for the force-give-up keybinding (treated as a
+                normal source change; the label is recorded in the event).
+            force: when True, rebuild the tap even if pid is unchanged
+                (debug-only: reproduces the sys-focus-rotation PortAudio reinit
+                on demand).
         """
         from scarecrow.audio_tap import (
             list_audio_processes,
@@ -2968,8 +3016,8 @@ class ScarecrowApp(App[None]):
             return
         if self._session is None or self._tap_handle is None:
             return
-        if pid == self._sys_focus_pid:
-            return  # CR-6 no-op
+        if pid == self._sys_focus_pid and not force:
+            return  # CR-6 no-op (skipped when force=True for the debug rebuild)
         if self._rotation_pending:
             log.info("Sys focus skipped — rotation already pending")
             return

@@ -47,6 +47,7 @@ _ = (
     ScarecrowApp.watch_state,
     ScarecrowApp.action_pause,
     ScarecrowApp.action_quit,
+    ScarecrowApp.action_force_aec_giveup,
     ScarecrowApp.on_input_submitted,
     ScarecrowApp._NOTE_PREFIXES,
     ScarecrowApp.on_unmount,
