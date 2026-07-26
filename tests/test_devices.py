@@ -549,3 +549,100 @@ def test_refresh_devices_ordered_call_journal() -> None:
         "re-resolve-mic",
         "build",
     ]
+
+
+def test_refresh_devices_skip_reinit_true_skips_portaudio_cycle() -> None:
+    """When ``skip_reinit=True`` the sd._terminate/_initialize pair must be
+    skipped entirely — only stop-old-recorders, re-resolve, and build execute."""
+    old_mic = _mock_recorder()
+    old_sys = _mock_sys_capture()
+    sd = _make_sd()
+    build_recorders = MagicMock(return_value=(_mock_recorder(), _mock_sys_capture()))
+
+    with patch.dict("sys.modules", {"sounddevice": sd}):
+        result = devices.refresh_devices(
+            old_mic_recorder=old_mic,
+            old_sys_capture=old_sys,
+            tap_handle=None,
+            pinned_mic_name=None,
+            next_seg=3,
+            build_recorders=build_recorders,
+            skip_reinit=True,
+        )
+
+    old_mic.stop.assert_called_once()
+    old_sys.stop.assert_called_once()
+    sd._terminate.assert_not_called()
+    sd._initialize.assert_not_called()
+    assert result.mic_recorder is not None
+    assert result.sys_capture is not None
+
+
+def test_refresh_devices_skip_reinit_false_default_still_cycles_portaudio() -> None:
+    """Behavioral identity: ``skip_reinit=False`` (the default) must still
+    call ``sd._terminate`` and ``sd._initialize``, preserving the existing
+    PortAudio cycle path for callers that haven't opted into the fast-path."""
+    old_mic = _mock_recorder()
+    old_sys = _mock_sys_capture()
+    sd = _make_sd()
+    build_recorders = MagicMock(return_value=(_mock_recorder(), _mock_sys_capture()))
+
+    with patch.dict("sys.modules", {"sounddevice": sd}):
+        devices.refresh_devices(
+            old_mic_recorder=old_mic,
+            old_sys_capture=old_sys,
+            tap_handle=None,
+            pinned_mic_name=None,
+            next_seg=3,
+            build_recorders=build_recorders,
+        )
+
+    sd._terminate.assert_called_once()
+    sd._initialize.assert_called_once()
+
+
+def test_refresh_devices_skip_reinit_honored_with_tap_and_mic_present() -> None:
+    """Verify ``skip_reinit=True`` is honored end-to-end in the full resync
+    path (tap handle + pinned mic present, old recorders stopped, fresh
+    indices re-resolved).
+
+    CV-4 coupling (documented here, not enforced): the correctness of
+    ``skip_reinit`` depends on the caller having minted a fresh CoreAudio
+    aggregate UUID.  If a future naming-scheme change accidentally reuses a
+    cached/old UUID, this fast-path would act on a stale aggregate and
+    produce incorrect results.  There is no in-process test for this bound
+    provisioning because CoreAudio device enumeration is hardware-side."""
+    old_mic = _mock_recorder()
+    old_sys = _mock_sys_capture()
+    tap_handle = MagicMock(device_index=8)
+    sd = _make_sd(
+        query_devices_return=[
+            {"name": "Built-in Microphone", "max_input_channels": 1},
+            {"name": "Scarecrow Tap", "max_input_channels": 2},
+        ]
+    )
+    build_recorders = MagicMock(return_value=(_mock_recorder(), _mock_sys_capture()))
+
+    with patch.dict("sys.modules", {"sounddevice": sd}):
+        result = devices.refresh_devices(
+            old_mic_recorder=old_mic,
+            old_sys_capture=old_sys,
+            tap_handle=tap_handle,
+            pinned_mic_name="Built-in Microphone",
+            next_seg=5,
+            build_recorders=build_recorders,
+            skip_reinit=True,
+        )
+
+    old_mic.stop.assert_called_once()
+    old_sys.stop.assert_called_once()
+    sd._terminate.assert_not_called()
+    sd._initialize.assert_not_called()
+    assert result.new_tap_idx == 1
+    assert result.new_mic_device_id == 0
+    build_recorders.assert_called_once_with(
+        5,
+        mic_device_id=0,
+        tap_handle=tap_handle,
+        tap_device_index=1,
+    )

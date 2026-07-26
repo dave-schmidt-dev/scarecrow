@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 from scarecrow import devices
 from scarecrow.app import AppState, InfoBar, ScarecrowApp
 from scarecrow.audio_tap import AudioProcess
+from scarecrow.devices import DeviceRefreshResult
 from tests.helpers import (
     _app,
     _mock_recorder,
@@ -2827,3 +2828,316 @@ async def test_watchdog_logs_correlate_across_sys_and_aec_by_timestamp(
         # Sequential same-tick calls on a monotonic clock: sys fired first
         # (called first above), so its timestamp must not be LATER than aec's.
         assert timestamps["sys"] <= timestamps["aec"]
+
+
+# ---------------------------------------------------------------------------
+# Task B.3 -- sys-audio silent death fix: _blocking() reorder tests
+# ---------------------------------------------------------------------------
+
+
+def _vc_ok_aec() -> MagicMock:
+    """Return an AEC-shaped MagicMock safe for the VAD poll timer."""
+    mock = MagicMock()
+    mock.is_alive = True
+    mock.has_received_callback = True
+    mock.buffer_seconds = 0.0
+    mock.drain_to_silence.return_value = None
+    mock.drain_buffer.return_value = None
+    mock.pause.return_value = None
+    mock.resume.return_value = None
+    mock.stop.return_value = None
+    return mock
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.audio_tap.destroy_mic_tap_aggregate")
+@patch("scarecrow.audio_tap.create_mic_tap_aggregate")
+@patch("scarecrow.devices.refresh_devices")
+@patch("scarecrow.capture.AudioRecorder")
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_task_b3_call_order_create_tap_then_refresh_then_aec(
+    mock_session,
+    mock_rec,
+    mock_sac,
+    mock_capture_rec,
+    mock_refresh_devices,
+    mock_create_mta,
+    mock_destroy_mta,
+    mock_aec_cls,
+) -> None:
+    """Task B.3 call-order regression: create_mic_tap_aggregate ->
+    refresh_devices(skip_reinit=True) -> EchoCancelledCapture(mic_tap_handle=...).
+
+    A reordering that calls refresh_devices BEFORE the aggregate is created
+    (or that fails to pass skip_reinit/mic_tap_handle) must fail this test.
+    """
+    journal: list[str] = []
+
+    mock_sys = _mock_sys_capture()
+    mock_sac.return_value = mock_sys
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+    # AEC mock safe for VAD timer during startup.
+    mock_aec_cls.return_value = _vc_ok_aec()
+
+    new_mic = _mock_recorder()
+    new_sys = _mock_sys_capture()
+    mock_refresh_devices.side_effect = _record_call_returning(
+        journal,
+        "refresh_devices",
+        DeviceRefreshResult(
+            new_tap_idx=3,
+            new_mic_device_id=None,
+            mic_recorder=new_mic,
+            sys_capture=new_sys,
+        ),
+    )
+
+    fake_handle = MagicMock()
+    mock_create_mta.side_effect = _record_call_returning(
+        journal, "create_mic_tap_aggregate", fake_handle
+    )
+
+    with (
+        patch("scarecrow._coreaudio.list_device_ids") as mock_ids,
+        patch.dict("sys.modules", {"sounddevice": MagicMock()}),
+    ):
+        mock_ids.return_value = [1, 2, 3, 4]
+        async with _sys_app().run_test() as pilot:
+            await pilot.press("enter")
+            await pilot.pause(delay=0.3)
+            app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+            assert app.state is AppState.RECORDING
+            assert app._ca_device_count == 4
+
+            # Clear the startup EchoCancelledCapture call.
+            mock_aec_cls.reset_mock()
+            fake_aec = _vc_ok_aec()
+            mock_aec_cls.side_effect = _record_call_returning(
+                journal, "EchoCancelledCapture", fake_aec
+            )
+
+            app._aec_enabled = True
+            app._mic_muted = False
+            app._aec_capture = _vc_ok_aec()
+
+            mock_ids.return_value = [1, 2, 3]  # topology changed -> stale
+
+            refreshed = app._sync_audio_devices_if_stale()
+            await pilot.app.workers.wait_for_complete()
+
+            assert refreshed is True
+            assert journal == [
+                "create_mic_tap_aggregate",
+                "refresh_devices",
+                "EchoCancelledCapture",
+            ], journal
+
+    mock_refresh_devices.assert_called_once()
+    _, kwargs = mock_refresh_devices.call_args
+    assert kwargs["skip_reinit"] is True, (
+        f"Expected skip_reinit=True, got {kwargs.get('skip_reinit')}"
+    )
+
+    mock_aec_cls.assert_called_once()
+    _, aec_kwargs = mock_aec_cls.call_args
+    assert "mic_tap_handle" in aec_kwargs, (
+        "EchoCancelledCapture must be called with mic_tap_handle=..."
+    )
+    assert aec_kwargs["mic_tap_handle"] is fake_handle
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.audio_tap.destroy_mic_tap_aggregate")
+@patch("scarecrow.audio_tap.create_mic_tap_aggregate")
+@patch("scarecrow.devices.refresh_devices")
+@patch("scarecrow.capture.AudioRecorder")
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_task_b3_cr4_destroys_orphaned_aggregate_on_create_raise(
+    mock_session,
+    mock_rec,
+    mock_sac,
+    mock_capture_rec,
+    mock_refresh_devices,
+    mock_create_mta,
+    mock_destroy_mta,
+    mock_aec_cls,
+) -> None:
+    """Task B.3 CR-4: destroy_mic_tap_aggregate is called when
+    create_mic_tap_aggregate() raises, preventing an orphaned aggregate.
+    """
+    mock_sys = _mock_sys_capture()
+    mock_sac.return_value = mock_sys
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+    mock_aec_cls.return_value = _vc_ok_aec()
+
+    new_mic = _mock_recorder()
+    new_sys = _mock_sys_capture()
+    mock_refresh_devices.return_value = DeviceRefreshResult(
+        new_tap_idx=3,
+        new_mic_device_id=None,
+        mic_recorder=new_mic,
+        sys_capture=new_sys,
+    )
+
+    mock_create_mta.side_effect = RuntimeError("aggregate creation failed")
+
+    with (
+        patch("scarecrow._coreaudio.list_device_ids") as mock_ids,
+        patch.dict("sys.modules", {"sounddevice": MagicMock()}),
+    ):
+        mock_ids.return_value = [1, 2, 3, 4]
+        async with _sys_app().run_test() as pilot:
+            await pilot.press("enter")
+            await pilot.pause(delay=0.3)
+            app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+            assert app.state is AppState.RECORDING
+
+            mock_aec_cls.reset_mock()
+            app._aec_enabled = True
+            app._mic_muted = False
+            app._aec_capture = _vc_ok_aec()
+
+            mock_ids.return_value = [1, 2, 3]  # topology changed
+
+            refreshed = app._sync_audio_devices_if_stale()
+            await pilot.app.workers.wait_for_complete()
+
+            assert refreshed is True
+
+    mock_destroy_mta.assert_called_once()
+    mock_aec_cls.assert_not_called()
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.audio_tap.destroy_mic_tap_aggregate")
+@patch("scarecrow.audio_tap.create_mic_tap_aggregate")
+@patch("scarecrow.devices.refresh_devices")
+@patch("scarecrow.capture.AudioRecorder")
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_task_b3_cr4_destroys_aggregate_on_refresh_raise(
+    mock_session,
+    mock_rec,
+    mock_sac,
+    mock_capture_rec,
+    mock_refresh_devices,
+    mock_create_mta,
+    mock_destroy_mta,
+    mock_aec_cls,
+) -> None:
+    """Task B.3 CR-4: destroy_mic_tap_aggregate is called when
+    create_mic_tap_aggregate() succeeds but refresh_devices() raises --
+    the preset aggregate must not leak.
+    """
+    fake_handle = MagicMock()
+
+    mock_sys = _mock_sys_capture()
+    mock_sac.return_value = mock_sys
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+    mock_aec_cls.return_value = _vc_ok_aec()
+
+    mock_create_mta.return_value = fake_handle
+    mock_refresh_devices.side_effect = RuntimeError("PortAudio reinit failed")
+
+    with (
+        patch("scarecrow._coreaudio.list_device_ids") as mock_ids,
+        patch.dict("sys.modules", {"sounddevice": MagicMock()}),
+    ):
+        mock_ids.return_value = [1, 2, 3, 4]
+        async with _sys_app().run_test() as pilot:
+            await pilot.press("enter")
+            await pilot.pause(delay=0.3)
+            app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+            assert app.state is AppState.RECORDING
+
+            mock_aec_cls.reset_mock()
+            app._aec_enabled = True
+            app._mic_muted = False
+            app._aec_capture = _vc_ok_aec()
+
+            mock_ids.return_value = [1, 2, 3]  # topology changed
+
+            refreshed = app._sync_audio_devices_if_stale()
+            await pilot.app.workers.wait_for_complete()
+
+            assert refreshed is True
+
+    mock_destroy_mta.assert_called_once_with(fake_handle)
+    mock_aec_cls.assert_not_called()
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.audio_tap.destroy_mic_tap_aggregate")
+@patch("scarecrow.audio_tap.create_mic_tap_aggregate")
+@patch("scarecrow.devices.refresh_devices")
+@patch("scarecrow.capture.AudioRecorder")
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_task_b3_cv2_no_silent_retry_when_aggregate_returns_none(
+    mock_session,
+    mock_rec,
+    mock_sac,
+    mock_capture_rec,
+    mock_refresh_devices,
+    mock_create_mta,
+    mock_destroy_mta,
+    mock_aec_cls,
+) -> None:
+    """Task B.3 CV-2: EchoCancelledCapture is NOT called when
+    create_mic_tap_aggregate() returns None and AEC is enabled --
+    prevents the internal aggregate retry from killing live streams.
+    """
+    mock_sys = _mock_sys_capture()
+    mock_sac.return_value = mock_sys
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+    mock_aec_cls.return_value = _vc_ok_aec()
+
+    new_mic = _mock_recorder()
+    new_sys = _mock_sys_capture()
+    mock_refresh_devices.return_value = DeviceRefreshResult(
+        new_tap_idx=3,
+        new_mic_device_id=None,
+        mic_recorder=new_mic,
+        sys_capture=new_sys,
+    )
+
+    mock_create_mta.return_value = None
+
+    with (
+        patch("scarecrow._coreaudio.list_device_ids") as mock_ids,
+        patch.dict("sys.modules", {"sounddevice": MagicMock()}),
+    ):
+        mock_ids.return_value = [1, 2, 3, 4]
+        async with _sys_app().run_test() as pilot:
+            await pilot.press("enter")
+            await pilot.pause(delay=0.3)
+            app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+            assert app.state is AppState.RECORDING
+
+            mock_aec_cls.reset_mock()
+            app._aec_enabled = True
+            app._mic_muted = False
+            app._aec_capture = _vc_ok_aec()
+
+            mock_ids.return_value = [1, 2, 3]  # topology changed
+
+            refreshed = app._sync_audio_devices_if_stale()
+            await pilot.app.workers.wait_for_complete()
+
+            assert refreshed is True
+            assert app._aec_capture is None, (
+                "CV-2 guard must leave _aec_capture=None when fresh_aec is None"
+            )
+
+    mock_aec_cls.assert_not_called()
+    mock_destroy_mta.assert_not_called()

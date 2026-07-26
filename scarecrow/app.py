@@ -2862,22 +2862,92 @@ class ScarecrowApp(App[None]):
         if aec_enabled:
             self._aec_capture = None
 
+        from scarecrow.audio_tap import (
+            create_mic_tap_aggregate,
+            destroy_mic_tap_aggregate,
+        )
+
+        if aec_enabled:
+            # Pre-import CoreAudio on the main loop so that
+            # create_mic_tap_aggregate()'s worker-thread ``import CoreAudio``
+            # is a cached no-op.  The first-time PyObjC init sequence
+            # (objc._objc → Foundation → CoreAudio) must not run from a
+            # non-main thread — it hits the "Reload of objc._objc detected"
+            # guard in environments where PyObjC's native modules were never
+            # loaded on the main thread (e.g. test runners without livekit).
+            try:
+                import CoreAudio  # noqa: F401
+            except Exception:
+                log.debug("CoreAudio pre-import failed — worker thread will retry")
+
         def _blocking():
-            # Worker thread — blocking only. Body lives in devices.py.
-            # PM-1/CR-1: a failed PortAudio re-init inside refresh_devices()
-            # must propagate (via `_run_teardown_off_loop`'s except-clause) to
-            # `_err`, not `_done`, so `_ca_device_count` is left at its stale
-            # value and the next tick retries, instead of this being silently
-            # marked "refreshed" and poisoning the staleness baseline (INV-6).
-            refresh_result = devices.refresh_devices(
-                old_mic_recorder=old_mic_recorder,
-                old_sys_capture=old_sys_capture,
-                tap_handle=tap_handle,
-                pinned_mic_name=pinned_mic_name,
-                next_seg=next_seg,
-                build_recorders=self._build_recorders_for_segment,
+            # Worker thread — blocking only.  Task B.3 reorder (2026-07-26):
+            # build mic+tap aggregate -> skip PortAudio cycle -> build fresh AEC.
+            #
+            # 1.  Stop old AEC first — an old aggregate must not coexist with a
+            #     new one during the rebuild window.
+            if old_aec is not None:
+                with contextlib.suppress(Exception):
+                    old_aec.stop()
+
+            # 2.  If AEC is enabled, build the mic+tap aggregate BEFORE cycling
+            #     PortAudio.  The fresh aggregate UUID survives the cycle and the
+            #     preset handle bypasses EchoCancelledCapture's own aggregate
+            #     creation, avoiding a second aggregate that would trigger another
+            #     PortAudio reinit and kill the just-reopened streams (CV-2).
+            preset_handle = None
+            if aec_enabled:
+                try:
+                    preset_handle = create_mic_tap_aggregate()
+                except Exception:
+                    log.exception("Mic+tap aggregate creation failed")
+                    # CR-4: create_mic_tap_aggregate() internalizes most
+                    # cleanup on failure.  The handle is None here (the
+                    # assignment above never executed), so this is a defensive
+                    # no-op — but it matches the analogous cleanup path below
+                    # at the refresh_devices failure site.
+                    with contextlib.suppress(Exception):
+                        destroy_mic_tap_aggregate(preset_handle)
+                    preset_handle = None
+
+            # 3.  Refresh devices, skipping the PortAudio reinit when we have
+            #     a fresh handle to reuse (the aggregate was just created above
+            #     with a unique UUID — PortAudio doesn't need to re-enumerate).
+            #     PM-1/CR-1: a failed PortAudio re-init inside refresh_devices()
+            #     must propagate (via `_run_teardown_off_loop`'s except-clause) to
+            #     `_err`, not `_done`, so `_ca_device_count` is left at its stale
+            #     value and the next tick retries (INV-6).
+            try:
+                refresh_result = devices.refresh_devices(
+                    old_mic_recorder=old_mic_recorder,
+                    old_sys_capture=old_sys_capture,
+                    tap_handle=tap_handle,
+                    pinned_mic_name=pinned_mic_name,
+                    next_seg=next_seg,
+                    build_recorders=self._build_recorders_for_segment,
+                    skip_reinit=preset_handle is not None,
+                )
+            except Exception:
+                # CR-4: if refresh_devices() failed after we acquired a preset
+                # handle, clean it up so it doesn't leak.
+                if preset_handle is not None:
+                    with contextlib.suppress(Exception):
+                        destroy_mic_tap_aggregate(preset_handle)
+                raise
+
+            # 4.  CV-2: if aggregate creation failed (preset_handle is None) but
+            #     AEC is enabled AND streams are already live from refresh_devices,
+            #     do NOT let _build_fresh_aec fall through to
+            #     EchoCancelledCapture.start()'s own internal aggregate retry —
+            #     that would create a second aggregate and trigger a PortAudio
+            #     reinit that kills the just-reopened streams.  Leave AEC None
+            #     this cycle; _recover_aec_if_dead will detect and recover.
+            if aec_enabled and preset_handle is None:
+                return refresh_result, None
+
+            fresh_aec = self._build_fresh_aec(
+                None, aec_enabled, cfg, mic_muted, mic_tap_handle=preset_handle
             )
-            fresh_aec = self._build_fresh_aec(old_aec, aec_enabled, cfg, mic_muted)
             return refresh_result, fresh_aec
 
         def _done(payload: tuple) -> None:
@@ -2908,7 +2978,7 @@ class ScarecrowApp(App[None]):
                 self._audio_recorder = mic_recorder
                 self._sys_capture = sys_capture
                 self._sys_capture_alive_since = None  # fresh instance
-                if aec_enabled:
+                if fresh_aec is not None:
                     self._aec_capture = fresh_aec
                     self._aec_started_at = time.monotonic()
                     self._aec_alive_since = None  # fresh instance
@@ -3240,7 +3310,7 @@ class ScarecrowApp(App[None]):
         return built.mic_recorder, built.sys_capture
 
     @staticmethod
-    def _build_fresh_aec(old_aec, aec_enabled, cfg, mic_muted):
+    def _build_fresh_aec(old_aec, aec_enabled, cfg, mic_muted, *, mic_tap_handle=None):
         """Stop the old AEC capture and build a FRESH one (worker-thread only).
 
         Must be a new object, not stop()->start(): the resampler carries and
@@ -3249,13 +3319,22 @@ class ScarecrowApp(App[None]):
         open all block. ``old_aec`` is stopped first so a later raise in the same
         worker cannot leak its aggregate. Returns the fresh capture, or None
         when AEC is disabled.
+
+        When ``mic_tap_handle`` is supplied, it is passed through to
+        ``EchoCancelledCapture`` so the AEC reuses a pre-built mic-tap aggregate
+        instead of creating its own, avoiding a second CoreAudio aggregate
+        creation that would trigger a PortAudio reinit and silently kill any
+        other open streams.
         """
         if old_aec is not None:
             with contextlib.suppress(Exception):
                 old_aec.stop()
         if not aec_enabled:
             return None
-        fresh = EchoCancelledCapture(cfg=cfg)
+        if mic_tap_handle is not None:
+            fresh = EchoCancelledCapture(mic_tap_handle=mic_tap_handle, cfg=cfg)
+        else:
+            fresh = EchoCancelledCapture(cfg=cfg)
         fresh.start()
         if mic_muted:
             fresh.pause()

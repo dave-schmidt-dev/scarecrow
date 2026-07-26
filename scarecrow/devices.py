@@ -271,6 +271,7 @@ def refresh_devices(
     build_recorders: Callable[
         ..., tuple[AudioRecorder | None, SystemAudioCapture | None]
     ],
+    skip_reinit: bool = False,
 ) -> DeviceRefreshResult:
     """Worker-thread body of ``ScarecrowApp._sync_audio_devices_if_stale``.
 
@@ -288,6 +289,13 @@ def refresh_devices(
     through ``_run_teardown_off_loop`` to the caller's ``_err``, which
     leaves ``_ca_device_count`` at its stale value for the next tick's
     retry, instead of this being silently marked "refreshed".
+
+    When *skip_reinit* is ``True``, the PortAudio cycle is bypassed.  This
+    is correct when the caller has already provided a fresh CoreAudio
+    aggregate UUID and the hot-swap that just occurred does not need
+    PortAudio to be drained first — specifically, the ``DeviceMonitor``
+    "sys-audio only" fast-path calls into a fresh ``SoundflowerOutput``
+    that was already shut down by app.py before this worker body executes.
     """
     import sounddevice as sd
 
@@ -299,8 +307,9 @@ def refresh_devices(
             old_sys_capture.stop()
 
     # Cycle PortAudio so it re-enumerates the live CoreAudio device list.
-    sd._terminate()
-    sd._initialize()
+    if not skip_reinit:
+        sd._terminate()
+        sd._initialize()
 
     # Re-resolve indices renumbered by the cycle.
     new_tap_idx = None

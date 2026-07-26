@@ -425,6 +425,38 @@ def test_build_fresh_aec_enabled_with_old_and_muted_stops_builds_pauses(
     assert result is fresh
 
 
+@patch("scarecrow.app.EchoCancelledCapture")
+def test_build_fresh_aec_supplied_handle_passed_to_aec(mock_aec_cls) -> None:
+    fresh = _mock_aec(is_alive=True)
+    mock_aec_cls.return_value = fresh
+    cfg = MagicMock()
+    sentinel_handle = object()
+
+    result = ScarecrowApp._build_fresh_aec(
+        None, True, cfg, False, mic_tap_handle=sentinel_handle
+    )
+
+    mock_aec_cls.assert_called_once_with(mic_tap_handle=sentinel_handle, cfg=cfg)
+    fresh.start.assert_called_once()
+    assert result is fresh
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+def test_build_fresh_aec_default_handle_is_none_constructs_without_kwarg(
+    mock_aec_cls,
+) -> None:
+    fresh = _mock_aec(is_alive=True)
+    mock_aec_cls.return_value = fresh
+    cfg = MagicMock()
+
+    result = ScarecrowApp._build_fresh_aec(None, True, cfg, False)
+
+    mock_aec_cls.assert_called_once_with(cfg=cfg)
+    fresh.start.assert_called_once()
+    fresh.pause.assert_not_called()
+    assert result is fresh
+
+
 # ---------------------------------------------------------------------------
 # INV-4 fallback — _start_recording's AEC construction (Step 3.4)
 # ---------------------------------------------------------------------------
@@ -646,6 +678,7 @@ async def test_switch_input_device_clears_maturity_clock_for_fresh_aec(
 @patch("scarecrow.devices.device_name")
 @patch("scarecrow._coreaudio.list_device_ids")
 @patch("scarecrow.devices.refresh_devices")
+@patch("scarecrow.audio_tap.create_mic_tap_aggregate")
 @patch("scarecrow.app.EchoCancelledCapture")
 @patch("scarecrow.app.AudioRecorder")
 @patch("scarecrow.app.Session")
@@ -653,6 +686,7 @@ async def test_sync_audio_devices_stale_rebuilds_aec_with_new_identity(
     mock_session_cls,
     mock_recorder_cls,
     mock_aec_cls,
+    mock_create_mta,
     mock_refresh,
     mock_list_ids,
     mock_device_name,
@@ -666,6 +700,11 @@ async def test_sync_audio_devices_stale_rebuilds_aec_with_new_identity(
 
     fresh_aec = _mock_aec(is_alive=True)
     mock_aec_cls.return_value = fresh_aec
+
+    # Task B.3: create_mic_tap_aggregate is now called inside _blocking()
+    # before refresh_devices.  Return a preset handle so the CV-2 guard
+    # doesn't prevent AEC construction.
+    mock_create_mta.return_value = MagicMock()
 
     new_mic_recorder = _mock_recorder()
     mock_refresh.return_value = MagicMock(
