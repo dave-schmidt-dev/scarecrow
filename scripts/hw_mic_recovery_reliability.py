@@ -106,6 +106,7 @@ from typing import TYPE_CHECKING
 from scarecrow.app import ScarecrowApp
 from scarecrow.audio_tap import create_mic_tap_aggregate, destroy_mic_tap_aggregate
 from scarecrow.transcriber import Transcriber
+from tests.functional_harness import _LogCapture
 
 if TYPE_CHECKING:
     from scarecrow.audio_tap import MicTapHandle
@@ -145,24 +146,6 @@ def _live_ca_device_count() -> int | None:
 
 class _AggregateUnavailableError(RuntimeError):
     """create_mic_tap_aggregate() returned None — TCC/aggregate unavailable."""
-
-
-class _LogCapture(logging.Handler):
-    """Captures scarecrow.* log records so cycles can report which recovery
-    path the app's own watchdog actually took (plain restart vs. the
-    heavier device-topology rebuild) — see module docstring."""
-
-    def __init__(self) -> None:
-        super().__init__(level=logging.INFO)
-        self.records: list[tuple[float, str, str, str]] = []
-
-    def emit(self, record: logging.LogRecord) -> None:
-        self.records.append(
-            (time.monotonic(), record.levelname, record.name, record.getMessage())
-        )
-
-    def since(self, t0: float) -> list[tuple[float, str, str, str]]:
-        return [r for r in self.records if r[0] >= t0]
 
 
 @dataclasses.dataclass
