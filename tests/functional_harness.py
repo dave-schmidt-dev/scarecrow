@@ -99,21 +99,35 @@ def _fake_stt(audio, *, sample_rate=None, model=None, **_params):
 
 
 def _real_recorder_factory(*args, **kwargs):
-    """``@patch("scarecrow.app.AudioRecorder")`` side_effect.
+    """``@patch(...AudioRecorder)`` side_effect, shared by both patch sites
+    (``scarecrow.app.AudioRecorder`` and ``scarecrow.capture.AudioRecorder``
+    -- see ``_functional_app``'s docstring on why both are patched).
 
     Constructs a REAL ``AudioRecorder`` so its ``_callback``/energy/VAD/
     ``ChunkBuffer`` all run for real (calling ``._callback()`` directly is
-    an established pattern -- ``tests/test_recorder.py:194``). Only
-    ``.start()``/``.stop()`` are stubbed so no real
+    an established pattern -- ``tests/test_recorder.py:194``). ``.start()``/
+    ``.stop()``/``.restart_stream()`` are all stubbed so no real
     ``sounddevice.InputStream`` ever opens. ``.start()`` would normally flip
     ``_recording`` True before ``_callback_inner`` will buffer anything --
     since the stub is a no-op, flip it here instead.
+
+    ``restart_stream`` stub (testing-harness D.1/D.2): a real ``_tick()``
+    firing under thread contention (e.g. during segment rotation's
+    ``@work(thread=True)`` worker) calls ``_check_device_loss()``, which
+    grades this recorder's warm-up clock as "never warmed up" (``.start()``
+    never stamps ``_start_monotonic`` since it's a no-op) and calls
+    ``recorder.restart_stream()``. Left unstubbed, that opens a REAL,
+    never-torn-down ``sd.InputStream`` -- confirmed empirically (D.1 spike)
+    to cause escalating latency and an eventual SIGSEGV. Stubbing it here,
+    mirroring the ``.start``/``.stop`` pattern, closes that hole regardless
+    of which timer race exposes it.
     """
     rec = _RealAudioRecorder(*args, **kwargs)
     rec.start = MagicMock(name="AudioRecorder.start (stub)")
     rec.stop = MagicMock(
         name="AudioRecorder.stop (stub)", return_value=rec._output_path
     )
+    rec.restart_stream = MagicMock(name="AudioRecorder.restart_stream (stub)")
     rec._recording = True
     return rec
 
@@ -155,8 +169,8 @@ async def _functional_app(*, sys_audio: bool = False):
         topology to query);
       - a REAL, neutered ``AudioRecorder`` (and, when ``sys_audio``, a REAL
         neutered ``SystemAudioCapture``) so ``_callback``/VAD/
-        ``ChunkBuffer`` all run for real -- only ``.start()``/``.stop()``
-        are stubbed.
+        ``ChunkBuffer`` all run for real -- only ``.start()``/``.stop()``/
+        ``.restart_stream()`` are stubbed.
 
     Deliberately does NOT touch ``app._aec_enabled`` or install a live AEC
     mock: the autouse ``_neutralize_aec`` fixture (``tests/conftest.py``)
@@ -164,16 +178,29 @@ async def _functional_app(*, sys_audio: bool = False):
     ``_stt_mic_source()`` always falls back to the raw recorder here (see
     ``test_aec_dead_routes_to_raw_and_transcribes``).
 
+    Patches ``AudioRecorder`` at BOTH its ``scarecrow.app`` import site (the
+    initial recorder, constructed in ``ScarecrowApp.__init__``) AND its
+    ``scarecrow.capture`` import site (testing-harness D.2): segment
+    rotation rebuilds the recorder through
+    ``capture.build_recorders_for_segment``, which constructs
+    ``AudioRecorder`` via ``scarecrow/capture.py``'s own module-level import,
+    not app.py's -- patching only the app.py site would leave a rotated-in
+    recorder real and unstubbed, opening a genuine ``sd.InputStream`` the
+    moment rotation's off-loop worker calls its real ``.start()``.
+
     Pauses ``_tick_timer`` (and ``_batch_timer``, the VAD-poll interval)
     right after mount. ``_tick_timer`` drives ``_check_device_loss()``,
     which grades the mic recorder's ``_start_monotonic`` warm-up clock --
     never stamped here since ``.start()`` is stubbed -- so a real tick would
-    treat the recorder as perpetually "never warmed up" and call its REAL,
-    unstubbed ``restart_stream()`` (a genuine ``sd.InputStream`` open) the
-    moment 10s of wall-clock elapses, breaking hermeticity. Draining is
-    driven exclusively through the hard contract's ``app._on_vad_poll()``
-    call anyway, so ``_batch_timer`` firing on its own would only be
-    redundant background noise.
+    treat the recorder as perpetually "never warmed up" and call
+    ``restart_stream()`` the moment 10s of wall-clock elapses. That alone
+    doesn't break hermeticity anymore -- ``_real_recorder_factory`` stubs
+    ``restart_stream`` too (testing-harness D.1/D.2: a real ``_tick()`` can
+    still slip through under thread contention despite this pause/resume
+    sequencing being a race, not a guarantee -- see the stub's own
+    docstring) -- but draining is still driven exclusively through the hard
+    contract's ``app._on_vad_poll()`` call, so ``_batch_timer`` firing on
+    its own would only be redundant background noise.
     """
     transcriber = Transcriber()
     transcriber.prepare()
@@ -181,6 +208,7 @@ async def _functional_app(*, sys_audio: bool = False):
     patches = [
         patch("scarecrow.transcriber.client.stt_pcm", side_effect=_fake_stt),
         patch("scarecrow.app.AudioRecorder", side_effect=_real_recorder_factory),
+        patch("scarecrow.capture.AudioRecorder", side_effect=_real_recorder_factory),
     ]
     tap_handle = None
     if sys_audio:

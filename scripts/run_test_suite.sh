@@ -59,6 +59,7 @@ TEST_FILES=(
   tests/test_app_shutdown.py
   tests/test_shutdown_steps.py
   tests/test_app_rotation_guard.py
+  tests/test_app_segment_rotation.py
   tests/test_app_recording.py
   tests/test_app_pause_resume.py
   tests/test_app_vad_events.py
