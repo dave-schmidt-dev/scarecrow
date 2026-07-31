@@ -41,3 +41,45 @@ def test_aec_enabled_invalid_raises_value_error(
     monkeypatch.setenv("SCARECROW_AEC", "maybe")
     with pytest.raises(ValueError, match="SCARECROW_AEC must be a boolean"):
         Config()
+
+
+def test_aec_capture_corpus_default_is_false() -> None:
+    assert Config().AEC_CAPTURE_CORPUS is False
+
+
+def test_aec_capture_corpus_env_var_override_true(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SCARECROW_AEC_CAPTURE_CORPUS", "true")
+    assert Config().AEC_CAPTURE_CORPUS is True
+
+
+def test_aec_capture_corpus_env_var_override_1(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SCARECROW_AEC_CAPTURE_CORPUS", "1")
+    assert Config().AEC_CAPTURE_CORPUS is True
+
+
+def test_aec_capture_corpus_env_var_override_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SCARECROW_AEC_CAPTURE_CORPUS", "false")
+    assert Config().AEC_CAPTURE_CORPUS is False
+
+
+def test_aec_capture_corpus_env_var_override_0(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SCARECROW_AEC_CAPTURE_CORPUS", "0")
+    assert Config().AEC_CAPTURE_CORPUS is False
+
+
+def test_aec_capture_corpus_invalid_raises_value_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SCARECROW_AEC_CAPTURE_CORPUS", "maybe")
+    with pytest.raises(
+        ValueError, match="SCARECROW_AEC_CAPTURE_CORPUS must be a boolean"
+    ):
+        Config()

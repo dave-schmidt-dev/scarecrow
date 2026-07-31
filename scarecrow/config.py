@@ -80,6 +80,17 @@ def _parse_aec_enabled(value: str) -> bool:
     raise ValueError(f"SCARECROW_AEC must be a boolean (true/false), got {value!r}")
 
 
+def _parse_aec_capture_corpus(value: str) -> bool:
+    normalized = value.strip().lower()
+    if normalized in ("1", "true", "yes", "on"):
+        return True
+    if normalized in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"SCARECROW_AEC_CAPTURE_CORPUS must be a boolean (true/false), got {value!r}"
+    )
+
+
 def _parse_segment_duration_seconds(value: str) -> int:
     try:
         seconds = int(value)
@@ -291,6 +302,14 @@ class Config:
     AEC_ENABLED: bool = field(
         default_factory=lambda: _parse_aec_enabled(
             os.environ.get("SCARECROW_AEC", "true")
+        )
+    )
+
+    # Opt-in debug/diagnostic flag to gate post-AEC corpus capture hooks.
+    # OFF by default so existing behavior remains unchanged.
+    AEC_CAPTURE_CORPUS: bool = field(
+        default_factory=lambda: _parse_aec_capture_corpus(
+            os.environ.get("SCARECROW_AEC_CAPTURE_CORPUS", "false")
         )
     )
 
