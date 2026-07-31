@@ -4,8 +4,8 @@ Drives the real segment-rotation timer chain
 (``_rotate_segment`` -> ``_poll_rotation_flush`` -> ``_finalize_rotation`` ->
 off-loop ``@work(thread=True)`` worker -> ``call_from_thread`` completion)
 headlessly to deterministic completion, using the mechanism the D.1
-feasibility spike (``scripts/_spike_rotation_d1.py``, throwaway, not
-imported here) proved works: fabricate the elapsed-time condition and call
+feasibility spike (a throwaway script, since removed after this test
+subsumed it) proved works: fabricate the elapsed-time condition and call
 the SAME production entry point ``_tick()`` would call
 (``_check_segment_boundary()``), then resolve the rest of the chain via a
 bounded ``pilot.pause()`` loop -- never ``asyncio.sleep``, never

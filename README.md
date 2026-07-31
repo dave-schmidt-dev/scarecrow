@@ -428,6 +428,18 @@ Some MLX-backed dependencies can abort the interpreter during Metal device initi
 
 Separately, opt-in hardware-touching diagnostics live under `scripts/repro_*.py` (e.g. `repro_portaudio_reinit_kills_streams.py`, `repro_25_raw_mic_dies_on_aec_tier2_reinit.py`) — human-run, never asserting/failing, and not part of the pytest gate.
 
+### AEC echo-cancellation efficacy analysis
+
+The `SCARECROW_AEC_CAPTURE_CORPUS` flag plus `scripts/efficacy_hallucination_corpus.py` measure how often the speech model hallucinates filler tokens (`mm`/`mmhmm`/`mhm`) on post-AEC near-silence — the audio the live pipeline must avoid transcribing.
+
+1. **Harvest** (owner hardware): run labeled sessions with capture on —
+   `SCARECROW_AEC_CAPTURE_CORPUS=true .venv/bin/python -m scarecrow --debug` — which writes one post-AEC `.wav` per session to `.logs/aec-corpus/`. Then hand-label each clip in `.logs/aec-corpus/labels.json` as `EXPECTED_SILENCE` (no near-end speech; any transcript is a hallucination) or `EXPECTED_SPEECH`.
+2. **Analyze** (opt-in, real speech daemon, not in the hermetic gate — mirrors `benchmarks/`):
+   - `--mode a` (default): raw propensity. Replays each clip through `scripts/corpus_replay.py`'s `CorpusReplayMic` (a real `ChunkBuffer` fed at the live 150 ms VAD-poll cadence) and decodes every drained buffer **ungated** via the daemon. Counts non-empty transcripts on `EXPECTED_SILENCE` clips.
+   - `--mode b [--streak S | --sweep]`: replays through the **real** `BatchCoordinator` VAD gate (`_soft_drain_mic`) so only submissions that survive the speech-ratio + `VAD_LOW_FLOOR_STREAK` gate are counted — the A/B for tuning the streak knob (`SCARECROW_VAD_LOW_FLOOR_STREAK`). At streak 1 (passthrough) mode (b) reproduces mode (a) exactly, confirming the replay seam is faithful.
+
+The corpus-schema check refuses a degenerate corpus (zero clips, or a single label) before counting. The hermetic tests for the seam, schema check, and streak override are in the default gate; the analysis script itself is not (it loads the real model).
+
 Pre-commit hooks run ruff (lint + format) and vulture automatically.
 
 When fixing bugs, add a bug entry under the current date in `HISTORY.md` (either `### [BUG-<slug>]` or `### [bug] <description>`) and add or extend the matching regression test in the same change.
