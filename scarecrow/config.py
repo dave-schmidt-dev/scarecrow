@@ -106,6 +106,20 @@ def _parse_segment_duration_seconds(value: str) -> int:
     return seconds
 
 
+def _parse_vad_low_floor_streak(value: str) -> int:
+    try:
+        streak = int(value)
+    except ValueError as exc:
+        raise ValueError(
+            f"SCARECROW_VAD_LOW_FLOOR_STREAK must be an integer, got {value!r}"
+        ) from exc
+    if streak <= 0:
+        raise ValueError(
+            f"SCARECROW_VAD_LOW_FLOOR_STREAK must be a positive integer, got {value!r}"
+        )
+    return streak
+
+
 def _parse_pdf_render_timeout_seconds(value: str) -> float:
     try:
         seconds = float(value)
@@ -166,7 +180,11 @@ class Config:
     # perspective; requiring sustained evidence across multiple consecutive
     # drains separates that from real, multi-second quiet speech without
     # guessing a new energy threshold.
-    VAD_LOW_FLOOR_STREAK: int = 2
+    VAD_LOW_FLOOR_STREAK: int = field(
+        default_factory=lambda: _parse_vad_low_floor_streak(
+            os.environ.get("SCARECROW_VAD_LOW_FLOOR_STREAK", "2")
+        )
+    )
 
     # System audio VAD — Process Tap values (2026-04-07).
     # Process Tap level varies with system volume slider, so absolute RMS
