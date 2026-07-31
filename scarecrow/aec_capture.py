@@ -31,6 +31,8 @@ import logging
 import queue
 import threading
 import time
+import wave
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -70,6 +72,22 @@ STALENESS_THRESHOLD_SECONDS = 2.0
 # without limit -- the audio callback drops frames rather than blocking
 # (matches AudioRecorder's bounded write queue + put_nowait/suppress pattern).
 _QUEUE_MAXSIZE = 200
+
+# Same bounded-queue rationale as _QUEUE_MAXSIZE, for the opt-in post-AEC
+# corpus-capture hand-off (Config.AEC_CAPTURE_CORPUS, task A.2): a slow disk
+# write on the dedicated "aec-corpus-writer" thread must never back up the
+# aec-processing thread -- put_nowait + suppress(queue.Full) drops frames
+# instead of blocking.
+_CORPUS_QUEUE_MAXSIZE = 512
+
+
+def _corpus_sink_dir() -> Path:
+    """Repo-root ``.logs/aec-corpus/`` -- the post-AEC capture corpus sink.
+
+    A function (not a module-level constant) so tests can monkeypatch it to
+    a temp directory without touching the real gitignored ``.logs/`` tree.
+    """
+    return Path(__file__).resolve().parent.parent / ".logs" / "aec-corpus"
 
 
 class _StreamResampler:
@@ -163,6 +181,13 @@ class EchoCancelledCapture:
         self._queue: queue.Queue[tuple[np.ndarray, np.ndarray] | None] | None = None
         self._processing_thread: threading.Thread | None = None
 
+        # Opt-in post-AEC corpus capture (Config.AEC_CAPTURE_CORPUS, task
+        # A.2) -- inactive (both None) unless the flag is on at start().
+        # Runs on its OWN dedicated thread/queue, never inline on
+        # aec-processing -- see _start_corpus_writer/_corpus_writer_loop.
+        self._corpus_queue: queue.Queue[np.ndarray | None] | None = None
+        self._corpus_thread: threading.Thread | None = None
+
         self._near_resampler = _StreamResampler(AGGREGATE_SAMPLE_RATE, APM_SAMPLE_RATE)
         self._far_resampler = _StreamResampler(AGGREGATE_SAMPLE_RATE, APM_SAMPLE_RATE)
         self._near_carry = np.zeros(0, dtype=np.float32)
@@ -232,6 +257,9 @@ class EchoCancelledCapture:
                 target=self._processing_loop, name="aec-processing", daemon=True
             )
             self._processing_thread.start()
+
+            if self._cfg.AEC_CAPTURE_CORPUS:
+                self._start_corpus_writer()
 
             self._mic_channels = handle.mic_channels
             stream = sd.InputStream(
@@ -359,6 +387,77 @@ class EchoCancelledCapture:
             self._processing_thread = None
         self._queue = None
 
+        # Mirrors the aec-processing teardown above -- no-op (both already
+        # None) when AEC_CAPTURE_CORPUS was never on for this session.
+        if self._corpus_queue is not None:
+            with contextlib.suppress(Exception):
+                self._corpus_queue.put_nowait(None)
+        if self._corpus_thread is not None:
+            self._corpus_thread.join(timeout=2.0)
+            self._corpus_thread = None
+        self._corpus_queue = None
+
+    def _start_corpus_writer(self) -> None:
+        """Start the dedicated ``aec-corpus-writer`` thread (opt-in).
+
+        Best-effort (INV-6): a failure to create the sink dir or start the
+        thread is logged and swallowed -- a corpus-capture problem must
+        never prevent or degrade the primary AEC capture path. On failure
+        both members are left/reset to None, so the ``_process_frame``
+        hand-off guard (``is not None``) stays a correct no-op.
+        """
+        try:
+            sink_dir = _corpus_sink_dir()
+            sink_dir.mkdir(parents=True, exist_ok=True)
+            self._corpus_queue = queue.Queue(maxsize=_CORPUS_QUEUE_MAXSIZE)
+            self._corpus_thread = threading.Thread(
+                target=self._corpus_writer_loop,
+                args=(sink_dir,),
+                name="aec-corpus-writer",
+                daemon=True,
+            )
+            self._corpus_thread.start()
+        except Exception:
+            log.exception(
+                "Failed to start AEC corpus-capture writer -- continuing "
+                "without corpus capture (INV-6)"
+            )
+            self._corpus_queue = None
+            self._corpus_thread = None
+
+    def _corpus_writer_loop(self, sink_dir: Path) -> None:
+        """Blocking-consume post-AEC frames onto a per-session ``.wav`` sink.
+
+        Runs entirely on the dedicated ``aec-corpus-writer`` thread --
+        NEVER inline on ``aec-processing``. A straightforward
+        open-write-per-session sink; durable ``.tmp``-rename close is a
+        later task (A.3), not implemented here.
+        """
+        q = self._corpus_queue
+        if q is None:
+            return
+
+        sink_path = sink_dir / f"aec-corpus-{time.strftime('%Y%m%dT%H%M%S')}.wav"
+        try:
+            with wave.open(str(sink_path), "wb") as wav_file:
+                wav_file.setnchannels(1)
+                wav_file.setsampwidth(2)  # int16 PCM
+                wav_file.setframerate(APM_SAMPLE_RATE)
+
+                while True:
+                    item = q.get()
+                    try:
+                        if item is None:
+                            break
+                        pcm16 = np.clip(item * 32767.0, -32768, 32767).astype(np.int16)
+                        wav_file.writeframes(pcm16.tobytes())
+                    except Exception:
+                        log.exception("AEC corpus writer error")
+                    finally:
+                        q.task_done()
+        except Exception:
+            log.exception("AEC corpus writer failed for sink %s", sink_path)
+
     def _atexit_cleanup(self) -> None:
         """Safety net: tear down on process exit (mirrors audio_tap.py's)."""
         with contextlib.suppress(Exception):
@@ -479,6 +578,15 @@ class EchoCancelledCapture:
             gained = np.clip(cleaned_f32 * gain, -1.0, 1.0).astype(np.float32)
         else:
             gained = cleaned_f32
+
+        # Opt-in post-AEC corpus capture (Config.AEC_CAPTURE_CORPUS, task
+        # A.2): non-blocking hand-off to the dedicated aec-corpus-writer
+        # thread -- .copy() because `gained` may alias a reused frame
+        # buffer, and suppress(queue.Full) so a slow writer can never back
+        # up this (aec-processing) thread.
+        if self._corpus_queue is not None:
+            with contextlib.suppress(queue.Full):
+                self._corpus_queue.put_nowait(gained.copy())
 
         self._buffer.append(gained, rms)
 

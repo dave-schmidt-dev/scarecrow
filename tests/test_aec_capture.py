@@ -637,6 +637,63 @@ def test_stream_start_failure_falls_back(aec_env) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Opt-in post-AEC corpus capture hook (Config.AEC_CAPTURE_CORPUS, task A.2)
+# ---------------------------------------------------------------------------
+
+
+def test_capture_hook_noop_when_disabled(aec_env, tmp_path, monkeypatch) -> None:
+    """Flag off (default): no corpus thread/queue, nothing written."""
+    monkeypatch.setattr("scarecrow.aec_capture._corpus_sink_dir", lambda: tmp_path)
+    cfg = Config(SAMPLE_RATE=16000)
+    assert cfg.AEC_CAPTURE_CORPUS is False
+    cap = EchoCancelledCapture(cfg=cfg)
+
+    cap.start()
+
+    assert cap._corpus_queue is None
+    assert cap._corpus_thread is None
+
+    callback = _get_callback(aec_env["fake_sd"])
+    _push_random_block(callback, 4096, seed=7)
+    _drain_queue(cap)
+
+    assert cap._corpus_queue is None
+    assert list(tmp_path.iterdir()) == []
+    cap.stop()
+
+
+def test_capture_hook_writer_on_own_thread_when_enabled(
+    aec_env, tmp_path, monkeypatch
+) -> None:
+    """Flag on: writer runs on its own thread and a frame reaches the sink."""
+    monkeypatch.setattr("scarecrow.aec_capture._corpus_sink_dir", lambda: tmp_path)
+    cfg = Config(SAMPLE_RATE=16000, AEC_CAPTURE_CORPUS=True)
+    cap = EchoCancelledCapture(cfg=cfg)
+
+    cap.start()
+
+    assert cap._corpus_queue is not None
+    assert cap._corpus_thread is not None
+    assert cap._corpus_thread.name == "aec-corpus-writer"
+    assert cap._corpus_thread.name != cap._processing_thread.name
+
+    callback = _get_callback(aec_env["fake_sd"])
+    _push_random_block(callback, 4096, seed=8)
+    _drain_queue(cap)
+    cap._corpus_queue.join()
+
+    cap.stop()
+
+    assert cap._corpus_queue is None
+    assert cap._corpus_thread is None
+
+    sink_files = list(tmp_path.iterdir())
+    assert len(sink_files) == 1
+    assert sink_files[0].suffix == ".wav"
+    assert sink_files[0].stat().st_size > 0
+
+
+# ---------------------------------------------------------------------------
 # Real AEC3 efficacy — the FakeAPM above proves the WIRING (far-before-near
 # ordering, exact 10ms framing, drain contract); this proves the ENGINE
 # actually cancels. Drives the real livekit AudioProcessingModule at
