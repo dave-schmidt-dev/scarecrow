@@ -88,6 +88,7 @@ TEST_FILES=(
   tests/test_cleanup.py
   tests/test_tcc_spike_harness.py
   tests/test_functional_transcription.py
+  tests/test_speech_stack_smoke.py
 )
 
 PER_TEST_TIMEOUT=120  # seconds per test file
