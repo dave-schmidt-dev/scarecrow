@@ -131,6 +131,27 @@ class ChunkBuffer:
 
         return self._finalize(chunks)
 
+    def drain_buffer_with_energies(self) -> tuple[np.ndarray, list[float]] | None:
+        """Flush-all drain, same as ``drain_buffer``, but also returns the
+        per-chunk RMS energies that ``drain_buffer`` discards.
+
+        Returns ``(audio, chunk_energies)`` — one energy value per input
+        chunk, in order — or ``None`` if the buffer is empty. Audio matches
+        ``drain_buffer``'s format/rate contract (mirrors
+        ``SystemAudioCapture.drain_buffer_with_energies`` — same sibling
+        convention: a new method, not a return-shape change to
+        ``drain_buffer``, so no existing caller needs to change).
+        """
+        with self._lock:
+            if not self._chunks:
+                return None
+            chunks = self._chunks.copy()
+            energies = list(self._energies)
+            self._chunks.clear()
+            self._energies.clear()
+
+        return self._finalize(chunks), energies
+
     def drain_to_silence(
         self,
         silence_threshold: float,

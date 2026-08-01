@@ -67,6 +67,86 @@ def test_drain_buffer_resamples_when_rates_differ() -> None:
 
 
 # ---------------------------------------------------------------------------
+# drain_buffer_with_energies
+# ---------------------------------------------------------------------------
+
+
+def test_drain_buffer_with_energies_returns_audio_and_one_energy_per_chunk() -> None:
+    buf = ChunkBuffer(16000, 16000, input_format="int16")
+    chunk = np.full((1600, 1), 16384, dtype=np.int16)
+    buf.append(chunk.copy(), 0.5)
+    buf.append(chunk.copy(), 0.75)
+    buf.append(chunk.copy(), 0.25)
+
+    result = buf.drain_buffer_with_energies()
+    assert result is not None
+    audio, energies = result
+    assert audio.dtype == np.float32
+    assert np.allclose(audio, 0.5, atol=1e-4)
+    assert len(audio) == 1600 * 3
+    assert energies == [0.5, 0.75, 0.25]
+
+
+def test_drain_buffer_with_energies_returns_none_when_empty() -> None:
+    buf = ChunkBuffer(16000, 16000, input_format="int16")
+    assert buf.drain_buffer_with_energies() is None
+
+
+def test_drain_buffer_with_energies_clears_completely() -> None:
+    buf = ChunkBuffer(16000, 16000, input_format="int16")
+    buf.append(np.ones((1024, 1), dtype=np.int16) * 100, 0.1)
+
+    first = buf.drain_buffer_with_energies()
+    assert first is not None
+    second = buf.drain_buffer_with_energies()
+    assert second is None
+
+
+def test_drain_buffer_with_energies_float32_input_format() -> None:
+    buf = ChunkBuffer(16000, 16000, input_format="float32")
+    buf.append(np.full((1600,), 0.25, dtype=np.float32), 0.1)
+
+    result = buf.drain_buffer_with_energies()
+    assert result is not None
+    audio, energies = result
+    assert audio.dtype == np.float32
+    assert np.allclose(audio, 0.25, atol=1e-6)
+    assert energies == [0.1]
+
+
+def test_drain_buffer_with_energies_resamples_when_rates_differ() -> None:
+    buf = ChunkBuffer(48000, 16000, input_format="float32")
+    buf.append(np.zeros((48000,), dtype=np.float32), 0.0)
+
+    result = buf.drain_buffer_with_energies()
+    assert result is not None
+    audio, energies = result
+    assert len(audio) == pytest.approx(16000, rel=0.01)
+    assert energies == [0.0]
+
+
+def test_drain_buffer_unchanged_after_adding_drain_buffer_with_energies() -> None:
+    """Regression guard: drain_buffer() behavior/return-shape is untouched by
+    the new drain_buffer_with_energies() method (Option B — new method, not a
+    return-shape change to the existing one)."""
+    buf = ChunkBuffer(16000, 16000, input_format="int16")
+    chunk = np.full((1600, 1), 16384, dtype=np.int16)
+    buf.append(chunk.copy(), 0.5)
+    buf.append(chunk.copy(), 0.75)
+
+    audio = buf.drain_buffer()
+    assert audio is not None
+    assert isinstance(audio, np.ndarray)
+    assert audio.dtype == np.float32
+    assert len(audio) == 1600 * 2
+    assert np.allclose(audio, 0.5, atol=1e-4)
+
+    # Fully drained -- no leftover state, same as before this method existed.
+    assert buf.drain_buffer() is None
+    assert buf.buffer_seconds == 0.0
+
+
+# ---------------------------------------------------------------------------
 # buffer_seconds / clear
 # ---------------------------------------------------------------------------
 
