@@ -524,6 +524,12 @@ class ScarecrowApp(App[None]):
         # fallback after an AEC give-up, and each capture's liveness at that
         # instant — the evidence the 17-19-32 log lacked.
         self._stt_source_kind: str | None = None
+        # PM-3 flush-on-handoff (2026-08-01 bugfix): set for exactly one
+        # ``_discard_raw_if_aec_alive`` tick when ``_stt_mic_source`` flips
+        # raw->aec, so the raw buffer's un-submitted fallback-window audio
+        # is flushed through the normal mic submit path instead of being
+        # silently dropped. See ``_discard_raw_if_aec_alive`` docstring.
+        self._pending_raw_flush: bool = False
         self._sys_audio_enabled = sys_audio
         self._sys_capture: SystemAudioCapture | None = None
         # _check_sys_capture_loss's own recovery state — mirrors the AEC
@@ -2536,6 +2542,7 @@ class ScarecrowApp(App[None]):
         # resolution (#25 diagnostic), even if the last session ended on the
         # same source kind.
         self._stt_source_kind = None
+        self._pending_raw_flush = False
         self._batch.reset_windows(0)
         self._batch_countdown = BATCH_INTERVAL_SECONDS
         self._word_count = 0
@@ -2620,6 +2627,12 @@ class ScarecrowApp(App[None]):
                 None if rec is None else rec.has_received_callback,
                 -1.0 if rec is None else rec.seconds_since_last_callback,
             )
+            if kind == "aec" and self._stt_source_kind == "raw":
+                # PM-3 flush-on-handoff: the raw recorder was just the STT
+                # source and may hold un-submitted fallback-window audio
+                # (AEC never saw it). Flush it once via
+                # _discard_raw_if_aec_alive instead of discarding it.
+                self._pending_raw_flush = True
             self._stt_source_kind = kind
         return resolved
 
@@ -2660,6 +2673,17 @@ class ScarecrowApp(App[None]):
         (2026-07-24 bug — see ``_stt_mic_source``). Only wipe the raw buffer
         while the AEC is genuinely delivering audio and therefore genuinely
         the STT source.
+
+        Flush-on-handoff (2026-08-01 bugfix): on the ONE tick right after
+        ``_stt_mic_source`` flips raw->aec (``_pending_raw_flush``), the raw
+        buffer holds whatever fallback-window audio accumulated while AEC was
+        still warming up — AEC never captured it, so a plain discard here was
+        genuine data loss (the owner's 2026-08-01 manual test lost ~20s of
+        speech this way — see TASKS.md). That one buffer is submitted through
+        the normal mic path instead of dropped. Every subsequent tick (flag
+        already consumed) goes back to a plain discard: once AEC is the
+        settled source, the raw buffer only mirrors what AEC already
+        captured, and submitting it too would double-transcribe.
         """
         if not self._aec_enabled or self._mic_muted:
             return
@@ -2671,6 +2695,19 @@ class ScarecrowApp(App[None]):
             and aec.has_received_callback
             and rec is not None
         ):
+            if self._pending_raw_flush:
+                self._pending_raw_flush = False
+                audio = None
+                with contextlib.suppress(Exception):
+                    audio = rec.drain_buffer()
+                if audio is not None and len(audio) > 0:
+                    log.info(
+                        "AEC handoff — flushing %d raw fallback samples "
+                        "through mic submit instead of discarding (PM-3)",
+                        len(audio),
+                    )
+                    self._batch.submit("mic", audio, self._elapsed)
+                return
             with contextlib.suppress(Exception):
                 rec.drain_buffer()
 
