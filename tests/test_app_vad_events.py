@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 
 from scarecrow.app import AppState, InfoBar, ScarecrowApp
+from scarecrow.config import Config
 from tests.helpers import _app, _mock_recorder, _mock_transcriber
 
 # ---------------------------------------------------------------------------
@@ -323,8 +324,9 @@ async def test_vad_low_floor_passes_with_sufficient_speech(
     ``BatchCoordinator._soft_drain_mic``'s accumulator).
 
     Simulates a phone call with genuine speech: 40% of chunks above the
-    low floor, which exceeds the 2x ratio (30%), sustained across the
-    default streak requirement of 2 consecutive drains.
+    low floor, which exceeds the 2x ratio (30%), sustained across an
+    explicit VAD_LOW_FLOOR_STREAK=2 override (decoupled from whatever the
+    shipped default currently is).
     """
     mock_recorder = _mock_recorder()
     # energy_floor = 0.003 * 0.5 = 0.0015; low_floor = 0.003 * 0.15 = 0.00045.
@@ -341,7 +343,8 @@ async def test_vad_low_floor_passes_with_sufficient_speech(
 
     transcriber = _mock_transcriber()
 
-    async with ScarecrowApp(transcriber=transcriber).run_test() as pilot:
+    cfg = Config(VAD_LOW_FLOOR_STREAK=2)
+    async with ScarecrowApp(transcriber=transcriber, cfg=cfg).run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         app._start_recording()
         await pilot.pause(delay=0.3)
@@ -377,8 +380,8 @@ async def test_vad_low_floor_passes_with_sufficient_speech(
             " — it must accumulate until VAD_LOW_FLOOR_STREAK is reached"
         )
 
-        # Second consecutive qualifying drain completes the default streak
-        # (VAD_LOW_FLOOR_STREAK=2) and submits the accumulated audio.
+        # Second consecutive qualifying drain completes the overridden
+        # streak (VAD_LOW_FLOOR_STREAK=2) and submits the accumulated audio.
         app._batch.poll_drain(app._audio_recorder, app._sys_capture, app._elapsed)
         await pilot.pause()
 

@@ -1,10 +1,15 @@
 """A2.6 — hermetic smoke test for the exact candidate env-var combination.
 
-BUILD-ONLY (Cluster 2 plan, Task A2.6): this file does NOT change any
-``Config`` default and does NOT touch ``scarecrow/batching.py``. It exists
-to pre-verify, hermetically, the exact one-line env-var override the
-owner's manual verification procedure (see
-``scripts/fixtures/aec-corpus/A2.6-activation-readiness.md``) will run:
+Originally BUILD-ONLY (Cluster 2 plan, Task A2.6): this file did not change
+any ``Config`` default and did not touch ``scarecrow/batching.py`` — it
+pre-verified, hermetically, the exact one-line env-var override ahead of
+the owner's manual verification procedure (see
+``scripts/fixtures/aec-corpus/A2.6-activation-readiness.md``). The owner
+ran that manual test on 2026-08-01 and confirmed the mic-side result;
+``Config``'s shipped defaults were then flipped to these candidate values.
+This file still exercises the real env-var parsing path (as opposed to
+``Config(...)`` dataclass kwargs elsewhere), which remains useful coverage
+independent of activation state:
 
     SCARECROW_VAD_LOW_FLOOR_STREAK=4 SCARECROW_VAD_MIC_ABS_ENERGY_FLOOR=0.002 <launch>
 
@@ -154,14 +159,15 @@ def test_candidate_env_pair_loads_both_values_via_real_env_parsing(
     assert cfg.VAD_MIC_ABS_ENERGY_FLOOR == 0.002
 
 
-def test_shipped_defaults_unchanged_when_candidate_env_not_set() -> None:
+def test_shipped_defaults_match_activated_candidate_when_env_not_set() -> None:
     """Belt-and-suspenders: absent the env vars, Config() still resolves to
-    today's shipped defaults -- confirms this smoke test's own env-var
-    manipulation can't leak into a false "defaults changed" reading."""
+    today's shipped defaults (the A2.6-activated candidate values) --
+    confirms this smoke test's own env-var manipulation can't leak into a
+    false "defaults changed" reading."""
     cfg = Config()
 
-    assert cfg.VAD_LOW_FLOOR_STREAK == 2
-    assert cfg.VAD_MIC_ABS_ENERGY_FLOOR == 0.0
+    assert cfg.VAD_LOW_FLOOR_STREAK == 4
+    assert cfg.VAD_MIC_ABS_ENERGY_FLOOR == 0.002
 
 
 # ---------------------------------------------------------------------------
@@ -248,14 +254,15 @@ def test_candidate_streak_requires_four_consecutive_drains(
     assert coordinator._low_floor_streak == 0
 
 
-def test_shipped_default_streak_would_have_submitted_after_two(
+def test_lower_streak_value_would_have_submitted_after_two(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Contrast case, no env vars set: proves the streak difference the
-    candidate config introduces is real, not a fixture artifact -- the
-    exact same energy shape submits after 2 drains under today's shipped
-    default instead of 4."""
-    cfg = Config()  # shipped default: VAD_LOW_FLOOR_STREAK == 2
+    """Contrast case, explicit override (no longer the shipped default,
+    which is now 4 same as the candidate): proves the streak difference
+    the activated config introduces is real, not a fixture artifact -- the
+    exact same energy shape submits after 2 drains at streak=2 instead
+    of 4."""
+    cfg = Config(VAD_LOW_FLOOR_STREAK=2)
     transcriber = FakeTranscriber()
     bindings, _statuses = _bindings(cfg, transcriber)
     coordinator = BatchCoordinator(bindings)

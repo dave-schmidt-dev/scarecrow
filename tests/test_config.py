@@ -260,11 +260,10 @@ def test_pdf_render_timeout_seconds_non_finite_raises_value_error(
         Config()
 
 
-def test_vad_mic_abs_energy_floor_default_is_zero() -> None:
-    """Default 0.0 is inert: RMS energy is always >= 0, so a 0.0 floor never
-    rejects a buffer. This field is scaffolding only (Task A1.2) -- nothing
-    reads it yet."""
-    assert Config().VAD_MIC_ABS_ENERGY_FLOOR == 0.0
+def test_vad_mic_abs_energy_floor_default_is_activated_value() -> None:
+    """Shipped default (Cluster 2 A2.6 activation, 2026-08-01): 0.002,
+    validated via A1.4/A1.5 measurement + owner manual test."""
+    assert Config().VAD_MIC_ABS_ENERGY_FLOOR == 0.002
 
 
 def test_vad_mic_abs_energy_floor_env_override(

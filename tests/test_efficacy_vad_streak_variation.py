@@ -24,8 +24,10 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("SCARECROW_VAD_LOW_FLOOR_STREAK", raising=False)
 
 
-def test_vad_low_floor_streak_default_is_2() -> None:
-    assert Config().VAD_LOW_FLOOR_STREAK == 2
+def test_vad_low_floor_streak_default_is_activated_value() -> None:
+    """Shipped default (Cluster 2 A2.6 activation, 2026-08-01): 4,
+    validated via A1.4/A1.5 measurement + owner manual test."""
+    assert Config().VAD_LOW_FLOOR_STREAK == 4
 
 
 def test_vad_low_floor_streak_env_var_override(

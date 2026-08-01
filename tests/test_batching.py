@@ -432,12 +432,15 @@ def test_soft_drain_mic_low_floor_single_drain_does_not_submit_immediately() -> 
 
 
 def test_soft_drain_mic_low_floor_streak_submits_concatenated_audio() -> None:
-    """VAD_LOW_FLOOR_STREAK (default 2) consecutive qualifying drains result
+    """VAD_LOW_FLOOR_STREAK=2 (explicit override, decoupled from whatever
+    the shipped default currently is) consecutive qualifying drains result
     in exactly one submit(), with audio equal to the concatenation of both
     drains and batch_elapsed equal to the window-start captured at the
     FIRST drain of the streak (not the second/last)."""
     transcriber = FakeTranscriber()
-    bindings, *_ = _bindings(transcriber=transcriber)
+    bindings, *_ = _bindings(
+        transcriber=transcriber, cfg=Config(VAD_LOW_FLOOR_STREAK=2)
+    )
     coordinator = BatchCoordinator(bindings)
     coordinator._batch_window_start = 3  # distinct from either drain's `elapsed`
     audio1 = np.full(10, 0.1, dtype=np.float32)
@@ -1427,11 +1430,12 @@ def test_mic_abs_floor_gate_helper_empty_chunk_energies_passes_through() -> None
 
 
 def test_mic_abs_floor_gate_helper_default_floor_is_true_noop() -> None:
-    """At the shipped default (0.0) even an all-zero-energy buffer must
-    pass through unfiltered — MEAN of non-negative RMS values is always
+    """At floor=0.0 (explicit override — no longer the shipped default
+    since A2.6 activation) even an all-zero-energy buffer must pass
+    through unfiltered — MEAN of non-negative RMS values is always
     >= 0, so `mean < 0.0` can never be true (A1.2's own inertness
     argument, see VAD_MIC_ABS_ENERGY_FLOOR's docstring in config.py)."""
-    bindings, _, _, _, statuses = _bindings()  # default Config(), floor=0.0
+    bindings, _, _, _, statuses = _bindings(cfg=Config(VAD_MIC_ABS_ENERGY_FLOOR=0.0))
     coordinator = BatchCoordinator(bindings)
 
     result = coordinator._mic_abs_floor_gate_helper(AUDIO, [0.0] * 10)
@@ -1659,15 +1663,17 @@ def test_flush_final_mic_flush_not_gated_by_a13() -> None:
 
 
 def test_mic_abs_floor_gate_is_noop_at_default_across_all_wired_sites() -> None:
-    """Real bleed-magnitude chunk energies still submit unchanged at the
-    default floor (0.0) at every site the gate is wired into."""
+    """Real bleed-magnitude chunk energies still submit unchanged at
+    floor=0.0 (explicit override — no longer the shipped default since
+    A2.6 activation) at every site the gate is wired into."""
     bleed_energies = _mic_bleed_energies()
     audio = np.full(10, 0.1, dtype=np.float32)
+    disabled_cfg = Config(VAD_MIC_ABS_ENERGY_FLOOR=0.0)
 
     # poll_drain / _soft_drain_mic — needs a ratio-passing magnitude to
     # reach the primary-gate-passed branch where the abs-floor gate lives
     # (the two tiers are independent gates, exercised separately above).
-    bindings, *_ = _bindings()
+    bindings, *_ = _bindings(cfg=disabled_cfg)
     coordinator = BatchCoordinator(bindings)
     mic = FakeRecorder(drain_to_silence_result=(audio, [0.01] * 10))
     coordinator.poll_drain(mic, None, elapsed=5)
@@ -1675,7 +1681,7 @@ def test_mic_abs_floor_gate_is_noop_at_default_across_all_wired_sites() -> None:
     assert coordinator._mic_abs_floor_suppressed_count == 0
 
     # pause_drain Stage 2
-    bindings2, *_ = _bindings()
+    bindings2, *_ = _bindings(cfg=disabled_cfg)
     coordinator2 = BatchCoordinator(bindings2)
     mic2 = FakeRecorder(
         drain_to_silence_result=None,
@@ -1686,7 +1692,7 @@ def test_mic_abs_floor_gate_is_noop_at_default_across_all_wired_sites() -> None:
     assert coordinator2._mic_abs_floor_suppressed_count == 0
 
     # _boundary_drain_unconditional
-    bindings3, *_ = _bindings()
+    bindings3, *_ = _bindings(cfg=disabled_cfg)
     coordinator3 = BatchCoordinator(bindings3)
     mic3 = FakeRecorder(drain_buffer_with_energies_result=(audio, bleed_energies))
     coordinator3.boundary_drain(mic3, None, elapsed=10)
@@ -1694,7 +1700,7 @@ def test_mic_abs_floor_gate_is_noop_at_default_across_all_wired_sites() -> None:
     assert coordinator3._mic_abs_floor_suppressed_count == 0
 
     # _boundary_drain_checked
-    bindings4, *_ = _bindings()
+    bindings4, *_ = _bindings(cfg=disabled_cfg)
     coordinator4 = BatchCoordinator(bindings4)
     mic4 = FakeRecorder(drain_buffer_with_energies_result=(audio, bleed_energies))
     coordinator4.boundary_drain(mic4, None, elapsed=10, check_busy=True)
@@ -1813,23 +1819,20 @@ def test_soft_drain_mic_profiles_clear_primary_gate_and_have_nonzero_mean() -> N
         )
 
 
-def test_soft_drain_mic_abs_floor_disabled_default_matches_pre_a13_baseline() -> None:
-    """CV-8 / A1.6: at the actual shipped default (`VAD_MIC_ABS_ENERGY_
-    FLOOR=0.0`, not overridden), draining each varied synthetic profile
-    through `poll_drain` -> `_soft_drain_mic` submits IDENTICALLY to the
-    independently-derived pre-A1.3 primary-gate-only decision, for every
-    profile in the table — and `_mic_abs_floor_suppressed_count` never
-    moves off 0. This is the direct regression guard: if the shipped
-    default were ever accidentally raised above ~0.0004 ("minimal_pass",
-    this table's smallest profile mean — chosen specifically BELOW the
-    A1.4/A1.5-validated candidate value 0.002, so this guard also catches
-    that specific candidate-leaks-into-default regression, not just an
-    arbitrary positive floor), or the gate's comparison operator were
+def test_soft_drain_mic_abs_floor_disabled_matches_pre_a13_baseline() -> None:
+    """CV-8 / A1.6: at floor=0.0 (explicit override — this was the shipped
+    default pre-A2.6; the shipped default is now the A1.4/A1.5-validated
+    0.002), draining each varied synthetic profile through `poll_drain` ->
+    `_soft_drain_mic` submits IDENTICALLY to the independently-derived
+    pre-A1.3 primary-gate-only decision, for every profile in the table —
+    and `_mic_abs_floor_suppressed_count` never moves off 0. This is the
+    direct regression guard: if the gate were disabled (floor=0.0) but
+    still suppressed something, or the gate's comparison operator were
     inverted (`<` -> `>`/`>=`), at least one profile here would newly
     suppress and this test would fail — see
     test_soft_drain_mic_abs_floor_flipped_comparison_would_be_caught below
     for that inversion proven directly rather than asserted."""
-    cfg = Config()  # real shipped defaults, NOT overridden
+    cfg = Config(VAD_MIC_ABS_ENERGY_FLOOR=0.0)  # explicit disabled override
     audio = np.full(10, 0.1, dtype=np.float32)
 
     for name, energies in _A16_ENERGY_PROFILES.items():

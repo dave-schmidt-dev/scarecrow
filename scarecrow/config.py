@@ -197,7 +197,7 @@ class Config:
     # guessing a new energy threshold.
     VAD_LOW_FLOOR_STREAK: int = field(
         default_factory=lambda: _parse_vad_low_floor_streak(
-            os.environ.get("SCARECROW_VAD_LOW_FLOOR_STREAK", "2")
+            os.environ.get("SCARECROW_VAD_LOW_FLOOR_STREAK", "4")
         )
     )
     # Absolute per-buffer aggregate-energy floor for the mic gate (Cluster 2
@@ -218,7 +218,7 @@ class Config:
     # unless A1.4's own A/B measurement says otherwise.
     VAD_MIC_ABS_ENERGY_FLOOR: float = field(
         default_factory=lambda: _parse_vad_mic_abs_energy_floor(
-            os.environ.get("SCARECROW_VAD_MIC_ABS_ENERGY_FLOOR", "0.0")
+            os.environ.get("SCARECROW_VAD_MIC_ABS_ENERGY_FLOOR", "0.002")
         )
     )
 
