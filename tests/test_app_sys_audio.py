@@ -1080,14 +1080,15 @@ async def test_action_sys_focus_ordered_call_journal(
         assert app.state is AppState.RECORDING
 
         # Journal only the ROTATION's own calls, not the initial start's.
-        # B1.3: action_sys_focus's boundary drain now calls
-        # drain_buffer_with_energies() for sys (drain_buffer() stays mic-only
-        # here) — journal the actually-invoked method so this ordering pin
-        # tracks real production behavior.
+        # B1.3/A1.3: action_sys_focus's boundary drain now calls
+        # drain_buffer_with_energies() for BOTH sys and mic (A1.3 mirrored
+        # B1.3's mic-only-with-drain_buffer() state) — journal the
+        # actually-invoked method so this ordering pin tracks real
+        # production behavior.
         app._sys_capture.drain_buffer_with_energies.side_effect = _record_call(
             journal, "drain-sys"
         )
-        app._audio_recorder.drain_buffer.side_effect = _record_call(
+        app._audio_recorder.drain_buffer_with_energies.side_effect = _record_call(
             journal, "drain-mic"
         )
         app._audio_recorder.stop.side_effect = _record_call(journal, "stop-mic")

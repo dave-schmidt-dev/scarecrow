@@ -89,6 +89,16 @@ def _mock_recorder() -> MagicMock:
     mock.stop.return_value = MagicMock()
     mock.drain_to_silence.return_value = None
     mock.drain_buffer.return_value = None
+    # A1.3: pause_drain/_boundary_drain_unconditional/_boundary_drain_checked
+    # now drain mic via drain_buffer_with_energies() instead of drain_buffer()
+    # too (mirrors B1.3's identical sys fix above — flush_final's mic flush
+    # is the one deliberate exception, still drain_buffer(), see
+    # batching.py). Default to "no buffered audio" so tests that don't
+    # specifically exercise the A1.3 gate behave exactly as they did when
+    # these sites called drain_buffer() — a bare MagicMock auto-attribute
+    # would otherwise return a truthy, non-unpackable Mock and crash
+    # _mic_abs_floor_gate_helper's callers.
+    mock.drain_buffer_with_energies.return_value = None
     return mock
 
 

@@ -716,7 +716,12 @@ async def test_flush_does_not_block_event_loop(
 ) -> None:
     """/flush must fire-and-forget to the executor — no .result() on the event loop."""
     mock_rec = _mock_recorder()
-    mock_rec.drain_buffer.return_value = np.zeros(16000, dtype=np.float32)
+    # A1.3: _handle_flush's boundary_drain_checked now drains mic via
+    # drain_buffer_with_energies() instead of drain_buffer().
+    mock_rec.drain_buffer_with_energies.return_value = (
+        np.zeros(16000, dtype=np.float32),
+        [1.0] * 10,
+    )
     mock_recorder_cls.return_value = mock_rec
     mock_session_cls.return_value = MagicMock()
 

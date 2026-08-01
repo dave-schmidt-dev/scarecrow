@@ -486,7 +486,12 @@ async def test_rapid_pause_resume_state_sequence(
 async def test_flush_command_drains_buffer(mock_session_cls, mock_recorder_cls) -> None:
     """_handle_flush must drain the audio buffer and submit transcription."""
     mock_rec = _mock_recorder()
-    mock_rec.drain_buffer.return_value = np.ones(16000, dtype=np.float32)
+    # A1.3: _handle_flush's boundary_drain_checked now drains mic via
+    # drain_buffer_with_energies() instead of drain_buffer().
+    mock_rec.drain_buffer_with_energies.return_value = (
+        np.ones(16000, dtype=np.float32),
+        [1.0] * 10,
+    )
     mock_recorder_cls.return_value = mock_rec
     mock_session_cls.return_value = MagicMock()
 
@@ -509,7 +514,7 @@ async def test_flush_command_drains_buffer(mock_session_cls, mock_recorder_cls) 
         app._handle_flush()
         await pilot.pause(delay=0.3)
 
-        mock_rec.drain_buffer.assert_called_once()
+        mock_rec.drain_buffer_with_energies.assert_called_once()
         transcriber.transcribe_batch.assert_called_once()
 
 
@@ -739,9 +744,11 @@ async def test_pause_flushes_remaining_audio_buffer(
     mock_rec = _mock_recorder()
     # drain_to_silence returns None (no silence boundary found)
     mock_rec.drain_to_silence.return_value = None
-    # drain_buffer returns leftover speech audio
+    # drain_buffer_with_energies returns leftover speech audio — A1.3:
+    # pause_drain's Stage 2 force-flush now drains mic via
+    # drain_buffer_with_energies() instead of drain_buffer().
     leftover = np.zeros(8000, dtype=np.float32)
-    mock_rec.drain_buffer.return_value = leftover
+    mock_rec.drain_buffer_with_energies.return_value = (leftover, [1.0] * 10)
     mock_recorder_cls.return_value = mock_rec
     mock_session_cls.return_value = MagicMock()
 
@@ -756,8 +763,9 @@ async def test_pause_flushes_remaining_audio_buffer(
         await pilot.pause()
 
         assert app.state is AppState.PAUSED
-        # drain_buffer must have been called to flush pre-pause audio
-        mock_rec.drain_buffer.assert_called()
+        # drain_buffer_with_energies must have been called to flush
+        # pre-pause audio (A1.3: mic Stage 2 no longer uses drain_buffer()).
+        mock_rec.drain_buffer_with_energies.assert_called()
 
 
 # ---------------------------------------------------------------------------

@@ -140,6 +140,14 @@ class BatchCoordinator:
         # B1-confirmed INV-6 aggregate-surfacing design. Sys-only; sys has
         # no low-floor tier so this is a plain counter, not a streak.
         self._sys_suppressed_count: int = 0
+        # A1.3: aggregate near-silence suppression counter for the mic
+        # abs-energy-floor gate (_mic_abs_floor_gate_helper) — mic-side
+        # mirror of the above, same B1-confirmed INV-6 aggregate-surfacing
+        # design. A THIRD, additional gate layered on top of the existing
+        # two-tier low-floor rescue/streak system (_low_floor_streak et
+        # al., below) — not a replacement for it. See
+        # _mic_abs_floor_gate_helper's docstring.
+        self._mic_abs_floor_suppressed_count: int = 0
 
     # ------------------------------------------------------------------
     # Drain entry points (poll_drain / boundary_drain / pause_drain)
@@ -281,7 +289,19 @@ class BatchCoordinator:
                     self._sys_batch_window_start = elapsed
                     self.submit("sys", sys_audio, sys_elapsed)
         if mic is not None:
-            audio = mic.drain_buffer()
+            # A1.3: drain_buffer_with_energies() (not the plain
+            # drain_buffer()) so the abs-floor gate below has chunk
+            # energies to compute MEAN over. Gated BEFORE the low-floor
+            # pending merge — only this fresh increment is subject to
+            # suppression; a pending streak, if any, is untouched and
+            # still submits via the merge branches below (see
+            # _mic_abs_floor_gate_helper's docstring).
+            mic_result = mic.drain_buffer_with_energies()
+            if mic_result is not None:
+                audio, chunk_energies = mic_result
+                audio = self._mic_abs_floor_gate_helper(audio, chunk_energies)
+            else:
+                audio = None
             # Stage 1 (_soft_drain_mic above) may have left a low-floor
             # streak mid-accumulation (e.g. paused before it reached
             # VAD_LOW_FLOOR_STREAK) — merge it into this stage's hard-drain
@@ -328,7 +348,16 @@ class BatchCoordinator:
                         self._sys_batch_window_start = elapsed
                     self.submit("sys", sys_audio, sys_elapsed)
         if mic is not None and not self._bindings.mic_muted():
-            audio = mic.drain_buffer()
+            # A1.3: drain_buffer_with_energies() so the abs-floor gate has
+            # chunk energies to compute MEAN over — gated BEFORE the
+            # low-floor pending merge below, same reasoning as pause_drain
+            # Stage 2 (see _mic_abs_floor_gate_helper's docstring).
+            mic_result = mic.drain_buffer_with_energies()
+            if mic_result is not None:
+                audio, chunk_energies = mic_result
+                audio = self._mic_abs_floor_gate_helper(audio, chunk_energies)
+            else:
+                audio = None
             # Merge (never bare-clear) any in-progress low-floor streak
             # into this boundary's own fresh mic remainder (bug-hunter
             # review 2026-07-24, Finding 1). A SEPARATE submit was
@@ -393,7 +422,16 @@ class BatchCoordinator:
             return
 
         if mic is not None:
-            audio = mic.drain_buffer()
+            # A1.3: drain_buffer_with_energies() so the abs-floor gate has
+            # chunk energies to compute MEAN over — gated BEFORE the
+            # low-floor pending merge below, same reasoning as pause_drain
+            # Stage 2 (see _mic_abs_floor_gate_helper's docstring).
+            mic_result = mic.drain_buffer_with_energies()
+            if mic_result is not None:
+                audio, chunk_energies = mic_result
+                audio = self._mic_abs_floor_gate_helper(audio, chunk_energies)
+            else:
+                audio = None
             # Merge any in-progress low-floor streak into this flush's own
             # mic remainder rather than bare-clearing it (Finding 1) — see
             # _take_low_floor_pending(). Safe here (unlike a separate
@@ -524,15 +562,31 @@ class BatchCoordinator:
         # this design is supposed to avoid). Prepend it instead, and stamp
         # the submission with the streak's earlier window-start rather
         # than this drain's.
+        #
+        # A1.3: the abs-floor gate runs on THIS drain's own audio/
+        # chunk_energies BEFORE the pending-streak merge below — it never
+        # touches the pending streak itself (that machinery, above, is a
+        # separate tier the gate does not replace). A suppression here
+        # zeroes out just the fresh increment; the existing merge branches
+        # already treat a None/empty `audio` correctly (pending-alone
+        # submit, or no submit at all if nothing is pending either) — see
+        # _mic_abs_floor_gate_helper's docstring.
+        audio = self._mic_abs_floor_gate_helper(audio, chunk_energies)
         pending = self._take_low_floor_pending()
         if pending is not None:
             pending_audio, pending_elapsed = pending
-            audio = np.concatenate([pending_audio, audio])
+            audio = (
+                np.concatenate([pending_audio, audio])
+                if audio is not None and len(audio) > 0
+                else pending_audio
+            )
             batch_elapsed = pending_elapsed
-        else:
+            self._batch_window_start = elapsed
+            self.submit("mic", audio, batch_elapsed)
+        elif audio is not None and len(audio) > 0:
             batch_elapsed = self._batch_window_start
-        self._batch_window_start = elapsed
-        self.submit("mic", audio, batch_elapsed)
+            self._batch_window_start = elapsed
+            self.submit("mic", audio, batch_elapsed)
 
     def _clear_low_floor_accumulator(self) -> None:
         """Discard any in-progress low-floor rescue streak (mic-only).
@@ -769,6 +823,78 @@ class BatchCoordinator:
                 self._bindings.on_status(
                     f"Suppressed {self._sys_suppressed_count} near-silence "
                     "sys buffer(s)"
+                )
+            return None
+        return audio
+
+    def _mic_abs_floor_gate_helper(
+        self, audio: np.ndarray, chunk_energies: list[float]
+    ) -> np.ndarray | None:
+        """Binary near-silence gate for the mic force-flush/boundary call sites.
+
+        A1.3 (``cluster-2-vad-stt-hallucination-2026-07-31.md`` §1.4, mic
+        mirror of B1.3's ``_sys_gate_helper`` above): unlike sys, mic
+        already has a two-tier low-floor rescue/streak system (see
+        ``_soft_drain_mic`` and ``_low_floor_pending_audio``/
+        ``_low_floor_streak``/``_take_low_floor_pending`` below) — this is
+        a THIRD, ADDITIONAL check layered on top, not a replacement. It
+        never sees or touches the low-floor-pending accumulator; every
+        call site runs it ONLY on the freshly drained increment, before
+        that increment is merged with any pending streak (see each call
+        site's comment).
+
+        Compares the freshly drained buffer's MEAN aggregate chunk energy
+        — ``sum(chunk_energies) / len(chunk_energies)`` — against
+        ``Config.VAD_MIC_ABS_ENERGY_FLOOR``, deliberately MEAN rather than
+        PEAK/max_e (unlike ``_sys_gate_helper``'s ratio-based check, and
+        unlike the unused peak-style code this file used to have): A0.5a's
+        energy-separability diagnostic (``scripts/fixtures/aec-corpus/
+        A0.5a-energy-separability-verdict.md``) found per-buffer MEAN
+        cleanly separates continuous AEC bleed from real quiet speech at
+        production near-silence-buffer granularity (fixed-window control:
+        bleed MEAN max 0.003716 vs speech MEAN min 0.001160, J=0.95, zero
+        false positives at 95% speech retention), while PEAK leaks ~2% of
+        bleed through at the same granularity.
+
+        At the shipped default (``VAD_MIC_ABS_ENERGY_FLOOR`` = 0.0) this is
+        a true no-op: a MEAN of non-negative RMS values is always >= 0.0,
+        so ``mean_energy < 0.0`` can never be true — see the field's own
+        docstring in config.py (A1.2).
+
+        Returns *audio* unchanged if it should be submitted, or ``None``
+        if it should be suppressed — callers must treat a ``None`` return
+        exactly like ``drain_buffer()`` returning empty (no submit, no
+        window-start advance; the existing pending-merge branches at each
+        call site already handle a None/empty `audio` correctly).
+
+        B1-confirmed INV-6 design (mirrors ``_sys_gate_helper``): AGGREGATE
+        surfacing only, never per-drop. A suppression increments
+        ``self._mic_abs_floor_suppressed_count`` and emits the running
+        total via ``on_status`` once per suppression event.
+
+        Empty ``chunk_energies`` passes through unfiltered rather than
+        suppressing or crashing — defensive only, same ``if
+        chunk_energies:`` no-op convention used elsewhere in this file.
+        """
+        if len(audio) == 0:
+            return None
+        if not chunk_energies:
+            return audio
+        cfg = self._bindings.cfg
+        mean_energy = sum(chunk_energies) / len(chunk_energies)
+        if mean_energy < cfg.VAD_MIC_ABS_ENERGY_FLOOR:
+            self._mic_abs_floor_suppressed_count += 1
+            log.debug(
+                "Suppressing near-silence mic buffer via abs-floor gate "
+                "(mean=%.6f < floor=%.6f, total suppressed=%d)",
+                mean_energy,
+                cfg.VAD_MIC_ABS_ENERGY_FLOOR,
+                self._mic_abs_floor_suppressed_count,
+            )
+            if self._bindings.on_status is not None:
+                self._bindings.on_status(
+                    f"Suppressed {self._mic_abs_floor_suppressed_count} "
+                    "near-silence mic buffer(s)"
                 )
             return None
         return audio
@@ -1017,6 +1143,42 @@ class BatchCoordinator:
         executor = self._ensure_executor()
 
         # Flush mic.
+        #
+        # A1.3 (2026-08-01): deliberately NOT run through
+        # _mic_abs_floor_gate_helper, unlike pause_drain/
+        # _boundary_drain_unconditional/_boundary_drain_checked — mirrors
+        # B1.3's identical exemption for the sys flush just below, and for
+        # the SAME two reasons, verified fresh for mic rather than assumed:
+        # (1) this is the shutdown-only tail — its one real caller is
+        # __main__.py's ``finally`` block via ``app.cleanup_after_exit()``
+        # (default ``include_ui=False``), invoked AFTER ``_deferred_quit``
+        # has already called ``self.exit()`` on the SAME Textual app
+        # instance that owns this mic recorder — i.e. by the time this
+        # runs, the app is unmounted and ``on_status`` -> ``_set_status``
+        # -> ``_sync_info_bar`` early-returns on ``not self.is_mounted``,
+        # so gating here would increment the counter and log.debug but
+        # never reach the user — exactly the silent-loss INV-6 gap this
+        # task exists to close, not a fix. There IS a second, mounted-app
+        # code path in principle — ``ScarecrowApp._stop_recording()`` calls
+        # ``cleanup_after_exit(include_ui=True)`` directly, which would flow
+        # through this method while the app is still live — but it is
+        # confirmed unreachable in current production code: no key binding,
+        # no other call site references it anywhere in scarecrow/ (grepped
+        # 2026-08-01), it is exercised only by tests calling it directly.
+        # The old ``_deferred_quit`` code path that used to call it was
+        # replaced (see the comment at _deferred_quit, ~line 4006-4011) with
+        # a bare ``self.exit()`` specifically to stop blocking the Textual
+        # event loop. So the unmount premise holds for every reachable
+        # production path today; if ``_stop_recording`` is ever wired back
+        # to a live action, this exemption must be re-checked. (2) A
+        # false-suppress here is also permanent (last chance, no next poll
+        # tick), unlike the other three gated sites where a suppressed/busy
+        # buffer just waits for the next drain. Both reasons are independent
+        # of WHICH source is being flushed (mic and sys share this exact
+        # call — see below), so the sys-side reasoning carries over
+        # unchanged; kept on plain ``drain_buffer()`` (not
+        # ``drain_buffer_with_energies()``) since there is no gate to
+        # feed chunk_energies to here.
         if mic is not None:
             audio = mic.drain_buffer()
             # A low-floor streak mid-accumulation at shutdown must not be

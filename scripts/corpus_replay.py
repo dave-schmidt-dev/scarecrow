@@ -120,7 +120,8 @@ class CorpusReplayMic:
 
     Duck-typed to the ``AudioRecorder`` / ``EchoCancelledCapture`` surface
     ``scarecrow.batching`` drives (``drain_to_silence`` / ``drain_buffer`` /
-    ``buffer_seconds``) — see the module docstring.
+    ``drain_buffer_with_energies`` / ``buffer_seconds``) — see the module
+    docstring.
 
     Frames are split up front at construction, but NOT appended to the
     owned ``ChunkBuffer`` immediately — see the module docstring's
@@ -238,6 +239,20 @@ class CorpusReplayMic:
     def drain_buffer(self) -> np.ndarray | None:
         """Return accumulated audio since the last drain, or None if empty."""
         return self._buffer.drain_buffer()
+
+    def drain_buffer_with_energies(self) -> tuple[np.ndarray, list[float]] | None:
+        """Flush-all drain, same as ``drain_buffer``, but also returns the
+        per-chunk RMS energies that ``drain_buffer`` discards.
+
+        Same contract as ``AudioRecorder.drain_buffer_with_energies`` (A1.1/
+        A1.3) — delegates to the shared real ``ChunkBuffer``, so
+        ``scarecrow.batching``'s pause_drain Stage 2 / both boundary_drain
+        variants (now routed through this method instead of the plain
+        ``drain_buffer()`` as of A1.3's mic abs-floor gate) can drive this
+        class unmodified, same PM-3 faithfulness goal as every other method
+        here.
+        """
+        return self._buffer.drain_buffer_with_energies()
 
     def drain_to_silence(
         self,

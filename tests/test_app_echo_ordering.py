@@ -62,7 +62,14 @@ async def test_rotate_segment_submits_sys_before_mic(
 ) -> None:
     """_rotate_segment must submit the sys batch before the mic batch."""
     mock_recorder = _mock_recorder()
-    mock_recorder.drain_buffer.return_value = np.zeros(4000, dtype=np.float32)
+    # A1.3: _rotate_segment's boundary_drain now drains mic via
+    # drain_buffer_with_energies() too (real-speech energies here so the
+    # new abs-floor gate is a no-op and this test's ordering assertion is
+    # unaffected by it) — mirrors the sys change just below.
+    mock_recorder.drain_buffer_with_energies.return_value = (
+        np.zeros(4000, dtype=np.float32),
+        [1.0] * 10,
+    )
     mock_rec.return_value = mock_recorder
 
     mock_sys = _mock_sys_capture()
@@ -110,7 +117,13 @@ async def test_sys_focus_submits_sys_before_mic(
 ) -> None:
     """action_sys_focus must submit the sys batch before the mic batch."""
     mock_recorder = _mock_recorder()
-    mock_recorder.drain_buffer.return_value = np.zeros(4000, dtype=np.float32)
+    # A1.3: _boundary_drain_unconditional (action_sys_focus) now drains mic
+    # via drain_buffer_with_energies() too — real-speech energies keep this
+    # ordering test unaffected by the new abs-floor gate.
+    mock_recorder.drain_buffer_with_energies.return_value = (
+        np.zeros(4000, dtype=np.float32),
+        [1.0] * 10,
+    )
     mock_rec.return_value = mock_recorder
 
     mock_sys = _mock_sys_capture()
@@ -172,7 +185,13 @@ async def test_pause_submits_sys_before_mic(mock_session, mock_rec, mock_sac) ->
     ordering under test from the mid-pause silence-boundary drains."""
     mock_recorder = _mock_recorder()
     mock_recorder.drain_to_silence.return_value = None
-    mock_recorder.drain_buffer.return_value = np.zeros(4000, dtype=np.float32)
+    # A1.3: pause_drain's Stage 2 force-flush now drains mic via
+    # drain_buffer_with_energies() too — real-speech energies keep this
+    # ordering test unaffected by the new abs-floor gate.
+    mock_recorder.drain_buffer_with_energies.return_value = (
+        np.zeros(4000, dtype=np.float32),
+        [1.0] * 10,
+    )
     mock_rec.return_value = mock_recorder
 
     mock_sys = _mock_sys_capture()
@@ -231,8 +250,12 @@ async def test_pause_still_submits_sys_when_mic_slot_busy(
     mock_recorder.drain_to_silence.return_value = None
     # Mic force-flush return value is irrelevant to this assertion (the mic
     # slot is busy so _submit_batch_transcription will skip it either way),
-    # but give it something to drain to mirror a realistic busy state.
-    mock_recorder.drain_buffer.return_value = np.zeros(4000, dtype=np.float32)
+    # but give it something to drain to mirror a realistic busy state. A1.3:
+    # pause_drain Stage 2 now drains mic via drain_buffer_with_energies().
+    mock_recorder.drain_buffer_with_energies.return_value = (
+        np.zeros(4000, dtype=np.float32),
+        [1.0] * 10,
+    )
     mock_rec.return_value = mock_recorder
 
     mock_sys = _mock_sys_capture()
@@ -369,7 +392,13 @@ async def test_handle_flush_submits_sys_before_mic(
     same sys-before-mic invariant as the other drain boundaries, applied to
     the manual force-flush path."""
     mock_recorder = _mock_recorder()
-    mock_recorder.drain_buffer.return_value = np.zeros(4000, dtype=np.float32)
+    # A1.3: _handle_flush's boundary_drain(check_busy=True) now drains mic
+    # via drain_buffer_with_energies() too — real-speech energies keep this
+    # ordering test unaffected by the new abs-floor gate.
+    mock_recorder.drain_buffer_with_energies.return_value = (
+        np.zeros(4000, dtype=np.float32),
+        [1.0] * 10,
+    )
     mock_rec.return_value = mock_recorder
 
     mock_sys = _mock_sys_capture()
@@ -426,7 +455,13 @@ async def test_rotate_segment_reap_busy_mic_slot_during_rotation(
     rotation boundary instead of pause).
     """
     mock_recorder = _mock_recorder()
-    mock_recorder.drain_buffer.return_value = np.zeros(4000, dtype=np.float32)
+    # A1.3: _rotate_segment's boundary_drain now drains mic via
+    # drain_buffer_with_energies() too — real-speech energies keep this
+    # test's busy-mic-slot assertion unaffected by the new abs-floor gate.
+    mock_recorder.drain_buffer_with_energies.return_value = (
+        np.zeros(4000, dtype=np.float32),
+        [1.0] * 10,
+    )
     mock_rec.return_value = mock_recorder
 
     mock_sys = _mock_sys_capture()
@@ -466,7 +501,7 @@ async def test_rotate_segment_reap_busy_mic_slot_during_rotation(
             "_rotate_segment must still attempt sys before mic at the call "
             f"site even when the mic slot is busy; got {submit_order}"
         )
-        mock_recorder.drain_buffer.assert_called_once()
+        mock_recorder.drain_buffer_with_energies.assert_called_once()
         assert app._batch._mic_future is busy_future, (
             "Busy mic future must be left untouched by rotation's "
             "per-source reap — the freshly drained mic buffer is dropped, "

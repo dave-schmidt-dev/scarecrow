@@ -201,21 +201,21 @@ class Config:
         )
     )
     # Absolute per-buffer aggregate-energy floor for the mic gate (Cluster 2
-    # Task A1.2) -- scaffolding only, NOT wired into any gating logic yet
-    # (that's A1.3/batching.py). Default 0.0 is a true no-op: drained-buffer
-    # RMS energy is always >= 0, so a floor of 0.0 can never reject a
-    # buffer regardless of which per-buffer aggregate statistic the eventual
-    # gate compares against it -- adding this field changes no behavior.
+    # Task A1.2). Wired into gating logic by A1.3 (batching.py's
+    # ``BatchCoordinator._mic_abs_floor_gate_helper``, mic-side mirror of
+    # the sys ``_sys_gate_helper`` from B1.3). Default 0.0 is a true no-op:
+    # drained-buffer RMS energy is always >= 0, so a floor of 0.0 can never
+    # reject a buffer regardless of which per-buffer aggregate statistic
+    # the gate compares against it -- the default ships inert.
     # A0.5a's energy-separability diagnostic (fixed-window, length-matched
     # control, see scripts/fixtures/aec-corpus/A0.5a-energy-separability-
     # verdict.md) found per-buffer MEAN energy separates continuous AEC
     # bleed from real quiet speech much more cleanly than PEAK/max_e at this
     # granularity (bleed window MEAN max 0.003716 vs speech window MEAN min
     # 0.001160, J=0.95, zero false positives at 95% speech retention; PEAK's
-    # best split still leaks ~2% bleed) -- whichever task picks the
-    # statistic this floor is compared against (A1.3 wiring / A1.4
-    # measurement) should prefer MEAN per that finding unless A1.4's own A/B
-    # measurement says otherwise.
+    # best split still leaks ~2% bleed) -- A1.3's gate compares against
+    # MEAN per that finding (``sum(chunk_energies) / len(chunk_energies)``)
+    # unless A1.4's own A/B measurement says otherwise.
     VAD_MIC_ABS_ENERGY_FLOOR: float = field(
         default_factory=lambda: _parse_vad_mic_abs_energy_floor(
             os.environ.get("SCARECROW_VAD_MIC_ABS_ENERGY_FLOOR", "0.0")

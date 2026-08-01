@@ -370,6 +370,22 @@ class AudioRecorder:
         """
         return self._buffer.drain_buffer()
 
+    def drain_buffer_with_energies(self) -> tuple[np.ndarray, list[float]] | None:
+        """Flush-all drain, same as ``drain_buffer``, but also returns the
+        per-chunk RMS energies that ``drain_buffer`` discards.
+
+        Returns ``(audio, chunk_energies)`` — one energy value per input
+        chunk, in order — or ``None`` if the buffer is empty. Audio matches
+        ``drain_buffer``'s format/rate contract. Delegates to the shared
+        ``ChunkBuffer`` (A1.1) — mirrors ``SystemAudioCapture``'s sibling
+        method. Not a return-shape change to ``drain_buffer``; added (A1.3)
+        so the mic abs-energy-floor gate (``BatchCoordinator.
+        _mic_abs_floor_gate_helper``) has chunk energies to gate on at the
+        call sites that previously used the plain ``drain_buffer()``
+        (pause_drain Stage 2 / boundary_drain's two variants).
+        """
+        return self._buffer.drain_buffer_with_energies()
+
     def drain_to_silence(
         self,
         silence_threshold: float | None = None,

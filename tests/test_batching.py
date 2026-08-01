@@ -52,16 +52,17 @@ class FakeRecorder:
         return self.drain_buffer_result
 
     def drain_buffer_with_energies(self):
-        """B1.3: the sys force-flush call sites (pause_drain Stage 2,
-        _boundary_drain_unconditional, _boundary_drain_checked) drain via
-        this method now instead of drain_buffer() (drain_buffer() stays in
-        use for mic everywhere, and for sys only at flush_final, which
-        B1.3 deliberately leaves ungated — see batching.py).
+        """B1.3/A1.3: the sys AND mic force-flush call sites (pause_drain
+        Stage 2, _boundary_drain_unconditional, _boundary_drain_checked)
+        drain via this method now instead of drain_buffer() — B1.3 wired
+        sys first, A1.3 mirrored it for mic. drain_buffer() stays in use
+        only at flush_final, for BOTH sources, which both B1.3 (sys) and
+        A1.3 (mic) deliberately leave ungated — see batching.py.
 
         If drain_buffer_with_energies_result is set explicitly, it wins.
         Otherwise falls back to (drain_buffer_result, real-speech-passing
         energies) — or None if drain_buffer_result is also None — so every
-        pre-B1.3 test that only ever set drain_buffer_result keeps
+        pre-B1.3/A1.3 test that only ever set drain_buffer_result keeps
         exercising "real speech, submit unchanged" without per-test edits.
         """
         self.drain_buffer_with_energies_calls += 1
@@ -1055,7 +1056,9 @@ def test_boundary_drain_checked_ignores_mute() -> None:
 
     coordinator.boundary_drain(mic, sys_cap, elapsed=10, check_busy=True)
 
-    assert mic.drain_buffer_calls == 1
+    # A1.3: mic drains via drain_buffer_with_energies() now too (so the
+    # abs-floor gate has chunk energies to gate on), same as sys since B1.3.
+    assert mic.drain_buffer_with_energies_calls == 1
     assert sys_cap.drain_buffer_with_energies_calls == 1
 
 
@@ -1107,7 +1110,8 @@ def test_pause_drain_ignores_mute() -> None:
 
     coordinator.pause_drain(mic, sys_cap, elapsed=20)
 
-    assert mic.drain_buffer_calls == 1
+    # A1.3: mic Stage 2 drains via drain_buffer_with_energies() now too.
+    assert mic.drain_buffer_with_energies_calls == 1
     assert sys_cap.drain_buffer_with_energies_calls == 1
 
 
@@ -1327,6 +1331,375 @@ def test_flush_final_sys_flush_not_gated_by_b13() -> None:
     assert sys_cap.drain_buffer_with_energies_calls == 0
     assert coordinator._sys_suppressed_count == 0
     assert [t[3] for t in transcripts] == ["sys"]
+
+
+# ---------------------------------------------------------------------------
+# A1.3 — _mic_abs_floor_gate_helper: mic-side mirror of B1.3's
+# _sys_gate_helper (above). A THIRD, ADDITIONAL check layered on top of the
+# existing two-tier low-floor rescue/streak system (_soft_drain_mic /
+# _low_floor_pending_audio et al., tested extensively earlier in this file)
+# — not a replacement for it. Compares MEAN aggregate chunk energy (not
+# peak) against Config.VAD_MIC_ABS_ENERGY_FLOOR, per A0.5a's
+# energy-separability diagnostic. Wired into poll_drain (_soft_drain_mic's
+# primary-gate-passed branch), pause_drain Stage 2, and both
+# boundary_drain variants. flush_final's mic flush is deliberately NOT
+# routed through this helper, for the same reasons B1.3 exempted
+# flush_final's sys flush (verified fresh for mic, not assumed) — see the
+# comment at that call site in batching.py and the regression test at the
+# end of this section.
+# ---------------------------------------------------------------------------
+
+
+def _mic_bleed_energies() -> list[float]:
+    return [0.0015] * 10  # MEAN 0.0015 — below a 0.002 test floor
+
+
+def _mic_speech_energies() -> list[float]:
+    return [0.02] * 10  # MEAN 0.02 — comfortably above a 0.002 test floor
+
+
+def _cfg_with_mic_abs_floor(floor: float) -> Config:
+    return Config(VAD_MIC_ABS_ENERGY_FLOOR=floor)
+
+
+def test_mic_abs_floor_gate_helper_suppresses_near_silence_and_surfaces_aggregate() -> (
+    None
+):
+    bindings, _, _, _, statuses = _bindings(cfg=_cfg_with_mic_abs_floor(0.002))
+    coordinator = BatchCoordinator(bindings)
+
+    result = coordinator._mic_abs_floor_gate_helper(AUDIO, _mic_bleed_energies())
+
+    assert result is None
+    assert coordinator._mic_abs_floor_suppressed_count == 1
+    assert statuses == [("Suppressed 1 near-silence mic buffer(s)", False)]
+
+
+def test_mic_abs_floor_gate_helper_counter_accumulates_across_calls() -> None:
+    """AGGREGATE, not per-drop (B1-confirmed design, mirrors sys) — a
+    repeat suppression bumps the same running counter rather than
+    resetting or staying silent on the 2nd+ occurrence."""
+    bindings, _, _, _, statuses = _bindings(cfg=_cfg_with_mic_abs_floor(0.002))
+    coordinator = BatchCoordinator(bindings)
+
+    coordinator._mic_abs_floor_gate_helper(AUDIO, _mic_bleed_energies())
+    coordinator._mic_abs_floor_gate_helper(AUDIO, _mic_bleed_energies())
+
+    assert coordinator._mic_abs_floor_suppressed_count == 2
+    assert [s[0] for s in statuses] == [
+        "Suppressed 1 near-silence mic buffer(s)",
+        "Suppressed 2 near-silence mic buffer(s)",
+    ]
+
+
+def test_mic_abs_floor_gate_helper_passes_through_real_speech_unchanged() -> None:
+    bindings, _, _, _, statuses = _bindings(cfg=_cfg_with_mic_abs_floor(0.002))
+    coordinator = BatchCoordinator(bindings)
+
+    result = coordinator._mic_abs_floor_gate_helper(AUDIO, _mic_speech_energies())
+
+    assert result is AUDIO
+    assert coordinator._mic_abs_floor_suppressed_count == 0
+    assert statuses == []
+
+
+def test_mic_abs_floor_gate_helper_empty_audio_returns_none() -> None:
+    bindings, *_ = _bindings(cfg=_cfg_with_mic_abs_floor(0.002))
+    coordinator = BatchCoordinator(bindings)
+
+    result = coordinator._mic_abs_floor_gate_helper([], _mic_speech_energies())
+
+    assert result is None
+    assert coordinator._mic_abs_floor_suppressed_count == 0
+
+
+def test_mic_abs_floor_gate_helper_empty_chunk_energies_passes_through() -> None:
+    """Defensive-only case (a real capture always populates one energy per
+    chunk) — mirrors the `if chunk_energies:` no-op convention used
+    elsewhere in this file: no gate data means no gating."""
+    bindings, *_ = _bindings(cfg=_cfg_with_mic_abs_floor(0.002))
+    coordinator = BatchCoordinator(bindings)
+
+    result = coordinator._mic_abs_floor_gate_helper(AUDIO, [])
+
+    assert result is AUDIO
+    assert coordinator._mic_abs_floor_suppressed_count == 0
+
+
+def test_mic_abs_floor_gate_helper_default_floor_is_true_noop() -> None:
+    """At the shipped default (0.0) even an all-zero-energy buffer must
+    pass through unfiltered — MEAN of non-negative RMS values is always
+    >= 0, so `mean < 0.0` can never be true (A1.2's own inertness
+    argument, see VAD_MIC_ABS_ENERGY_FLOOR's docstring in config.py)."""
+    bindings, _, _, _, statuses = _bindings()  # default Config(), floor=0.0
+    coordinator = BatchCoordinator(bindings)
+
+    result = coordinator._mic_abs_floor_gate_helper(AUDIO, [0.0] * 10)
+
+    assert result is AUDIO
+    assert coordinator._mic_abs_floor_suppressed_count == 0
+    assert statuses == []
+
+
+# ---------------------------------------------------------------------------
+# A1.3 — site wiring. Each of the 4 gated sites (poll/_soft_drain_mic's
+# primary-gate-passed branch, pause Stage 2, both boundary variants): a
+# near-silence mic buffer suppresses (no submit, window-start unchanged,
+# counter increments, exactly one on_status) and a real-speech mic buffer
+# still submits exactly as before this change. flush_final is covered
+# separately below (deliberately NOT gated).
+# ---------------------------------------------------------------------------
+
+
+def test_poll_drain_mic_abs_floor_gate_suppresses_primary_pass_buffer() -> None:
+    """The abs-floor gate applies at _soft_drain_mic's PRIMARY-gate-passed
+    branch — proving the two tiers are independent: a buffer whose chunk
+    energies clear the existing ratio-based low-floor tier outright (never
+    even entering that nested branch) can still be suppressed by the
+    abs-floor gate on MEAN aggregate energy."""
+    bindings, _, _, _, statuses = _bindings(cfg=_cfg_with_mic_abs_floor(0.003))
+    coordinator = BatchCoordinator(bindings)
+    audio = np.full(10, 0.1, dtype=np.float32)
+    # energy_floor for the ratio gate = VAD_SILENCE_THRESHOLD*0.5 = 0.0015;
+    # every chunk here (0.002) clears it, so speech_ratio = 1.0 passes the
+    # PRIMARY ratio gate outright. MEAN energy (0.002) is still below this
+    # test's 0.003 abs floor, though — a different, independent statistic.
+    mic = FakeRecorder(drain_to_silence_result=(audio, [0.002] * 10))
+
+    coordinator.poll_drain(mic, None, elapsed=5)
+
+    assert coordinator._mic_future is None
+    assert coordinator._mic_abs_floor_suppressed_count == 1
+    assert statuses == [("Suppressed 1 near-silence mic buffer(s)", False)]
+    # Suppressed at the abs-floor stage, not the low-floor streak stage —
+    # the low-floor accumulator was never entered/touched.
+    assert coordinator._low_floor_streak == 0
+    assert coordinator._low_floor_pending_audio == []
+
+
+def test_poll_drain_mic_abs_floor_gate_still_submits_real_speech() -> None:
+    bindings, *_ = _bindings(cfg=_cfg_with_mic_abs_floor(0.003))
+    coordinator = BatchCoordinator(bindings)
+    audio = np.full(10, 0.1, dtype=np.float32)
+    mic = FakeRecorder(drain_to_silence_result=(audio, [0.01] * 10))
+
+    coordinator.poll_drain(mic, None, elapsed=5)
+
+    assert coordinator._mic_future is not None
+    assert coordinator._mic_abs_floor_suppressed_count == 0
+
+
+def test_pause_drain_mic_suppresses_near_silence_buffer() -> None:
+    bindings, _, _, _, statuses = _bindings(cfg=_cfg_with_mic_abs_floor(0.002))
+    coordinator = BatchCoordinator(bindings)
+    coordinator._batch_window_start = 4
+    order = _track_submit_order(coordinator)
+    mic = FakeRecorder(
+        drain_to_silence_result=None,
+        drain_buffer_with_energies_result=(AUDIO, _mic_bleed_energies()),
+    )
+    sys_cap = FakeRecorder(drain_to_silence_result=None, drain_buffer_result=None)
+
+    coordinator.pause_drain(mic, sys_cap, elapsed=20)
+
+    assert "mic" not in order
+    assert coordinator._mic_abs_floor_suppressed_count == 1
+    assert statuses == [("Suppressed 1 near-silence mic buffer(s)", False)]
+    # Suppressed — window-start must NOT advance.
+    assert coordinator._batch_window_start == 4
+
+
+def test_pause_drain_mic_still_submits_real_speech() -> None:
+    bindings, *_ = _bindings(cfg=_cfg_with_mic_abs_floor(0.002))
+    coordinator = BatchCoordinator(bindings)
+    order = _track_submit_order(coordinator)
+    mic = FakeRecorder(
+        drain_to_silence_result=None,
+        drain_buffer_with_energies_result=(AUDIO, _mic_speech_energies()),
+    )
+    sys_cap = FakeRecorder(drain_to_silence_result=None, drain_buffer_result=None)
+
+    coordinator.pause_drain(mic, sys_cap, elapsed=20)
+
+    assert order == ["mic"]
+    assert coordinator._mic_abs_floor_suppressed_count == 0
+    assert coordinator._batch_window_start == 20
+
+
+def test_boundary_drain_unconditional_mic_suppresses_near_silence_buffer() -> None:
+    bindings, _, _, _, statuses = _bindings(cfg=_cfg_with_mic_abs_floor(0.002))
+    coordinator = BatchCoordinator(bindings)
+    coordinator._batch_window_start = 4
+    order = _track_submit_order(coordinator)
+    mic = FakeRecorder(drain_buffer_with_energies_result=(AUDIO, _mic_bleed_energies()))
+
+    coordinator.boundary_drain(mic, None, elapsed=10)
+
+    assert "mic" not in order
+    assert coordinator._mic_abs_floor_suppressed_count == 1
+    assert statuses == [("Suppressed 1 near-silence mic buffer(s)", False)]
+    assert coordinator._batch_window_start == 4
+
+
+def test_boundary_drain_unconditional_mic_still_submits_real_speech() -> None:
+    bindings, *_ = _bindings(cfg=_cfg_with_mic_abs_floor(0.002))
+    coordinator = BatchCoordinator(bindings)
+    order = _track_submit_order(coordinator)
+    mic = FakeRecorder(
+        drain_buffer_with_energies_result=(AUDIO, _mic_speech_energies())
+    )
+
+    coordinator.boundary_drain(mic, None, elapsed=10)
+
+    assert order == ["mic"]
+    assert coordinator._mic_abs_floor_suppressed_count == 0
+    assert coordinator._batch_window_start == 10
+
+
+def test_boundary_drain_checked_mic_suppresses_near_silence_buffer() -> None:
+    bindings, _, _, _, statuses = _bindings(cfg=_cfg_with_mic_abs_floor(0.002))
+    coordinator = BatchCoordinator(bindings)
+    coordinator._batch_window_start = 4
+    order = _track_submit_order(coordinator)
+    mic = FakeRecorder(drain_buffer_with_energies_result=(AUDIO, _mic_bleed_energies()))
+
+    coordinator.boundary_drain(mic, None, elapsed=10, check_busy=True)
+
+    assert "mic" not in order
+    assert coordinator._mic_abs_floor_suppressed_count == 1
+    assert statuses == [("Suppressed 1 near-silence mic buffer(s)", False)]
+    assert coordinator._batch_window_start == 4
+
+
+def test_boundary_drain_checked_mic_still_submits_real_speech() -> None:
+    bindings, *_ = _bindings(cfg=_cfg_with_mic_abs_floor(0.002))
+    coordinator = BatchCoordinator(bindings)
+    order = _track_submit_order(coordinator)
+    mic = FakeRecorder(
+        drain_buffer_with_energies_result=(AUDIO, _mic_speech_energies())
+    )
+
+    coordinator.boundary_drain(mic, None, elapsed=10, check_busy=True)
+
+    assert order == ["mic"]
+    assert coordinator._mic_abs_floor_suppressed_count == 0
+    assert coordinator._batch_window_start == 10
+
+
+def test_mic_abs_floor_gate_suppression_preserves_pending_low_floor_streak() -> None:
+    """A near-silence FRESH increment suppressed by the abs-floor gate
+    must not touch — let alone discard — an already-accumulating
+    low-floor streak: the streak's own audio still submits on schedule,
+    standalone, exactly as it would if the fresh drain had returned
+    nothing at all (mirrors
+    test_boundary_drain_unconditional_no_fresh_remainder_flushes_standalone).
+    This is the invariant _mic_abs_floor_gate_helper's docstring calls
+    out: ONLY the fresh increment is gated, the low-floor pending tier is
+    untouched."""
+    transcriber = FakeTranscriber()
+    bindings, *_ = _bindings(
+        transcriber=transcriber, cfg=_cfg_with_mic_abs_floor(0.002)
+    )
+    coordinator = BatchCoordinator(bindings)
+    pending_audio = np.full(4, 0.1, dtype=np.float32)
+    coordinator._low_floor_pending_audio = [pending_audio]
+    coordinator._low_floor_pending_elapsed = 3
+    coordinator._low_floor_streak = 1
+    fresh_audio = np.full(6, 0.2, dtype=np.float32)
+    mic = FakeRecorder(
+        drain_buffer_with_energies_result=(fresh_audio, _mic_bleed_energies())
+    )
+
+    coordinator.boundary_drain(mic, None, elapsed=20)
+
+    assert coordinator._low_floor_streak == 0
+    assert coordinator._low_floor_pending_audio == []
+    assert coordinator._mic_abs_floor_suppressed_count == 1
+    assert coordinator._mic_future is not None
+    _wait(coordinator._mic_future)
+    assert len(transcriber.calls) == 1
+    # Only the pending streak's audio submitted — the suppressed fresh
+    # increment was NOT appended to it.
+    assert np.array_equal(transcriber.calls[0]["audio"], pending_audio)
+    assert transcriber.calls[0]["batch_elapsed"] == 3
+
+
+def test_flush_final_mic_flush_not_gated_by_a13() -> None:
+    """A1.3 deliberately leaves flush_final's mic flush ungated — mirrors
+    B1.3's identical sys exemption, for the same reasons re-verified for
+    mic (see the comment on that call site in batching.py): on_status is
+    inert by the time this runs (flush_final's real caller runs after
+    ScarecrowApp has already exit()ed/unmounted) and a false-suppress here
+    is permanent (no next poll tick). Uses an extreme floor (999.0, which
+    would suppress literally any real buffer if the gate were wired here)
+    to prove the site is truly ungated, not merely passing by chance —
+    and pins the still-raw drain_buffer() call so a future edit can't
+    silently route this site through _mic_abs_floor_gate_helper without
+    deliberately revisiting that decision."""
+    bindings, transcripts, *_ = _bindings(cfg=_cfg_with_mic_abs_floor(999.0))
+    coordinator = BatchCoordinator(bindings)
+    mic = FakeRecorder(drain_buffer_result=AUDIO)
+
+    coordinator.flush_final(mic, None)
+
+    assert mic.drain_buffer_calls == 1
+    assert mic.drain_buffer_with_energies_calls == 0
+    assert coordinator._mic_abs_floor_suppressed_count == 0
+    assert [t[3] for t in transcripts] == ["mic"]
+
+
+# ---------------------------------------------------------------------------
+# A1.3 — narrow no-op-at-default proof. Full A1.6 hermetic coverage is a
+# separate task; this pins A1.3's own wiring point specifically: the
+# abs-floor gate must not change submission shape at any of the 4 sites it
+# touches when VAD_MIC_ABS_ENERGY_FLOOR is at its shipped default (0.0),
+# and A0.6's boundary-replay driver separately confirms this holds against
+# the pinned A0.3 corpus fixture end-to-end.
+# ---------------------------------------------------------------------------
+
+
+def test_mic_abs_floor_gate_is_noop_at_default_across_all_wired_sites() -> None:
+    """Real bleed-magnitude chunk energies still submit unchanged at the
+    default floor (0.0) at every site the gate is wired into."""
+    bleed_energies = _mic_bleed_energies()
+    audio = np.full(10, 0.1, dtype=np.float32)
+
+    # poll_drain / _soft_drain_mic — needs a ratio-passing magnitude to
+    # reach the primary-gate-passed branch where the abs-floor gate lives
+    # (the two tiers are independent gates, exercised separately above).
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    mic = FakeRecorder(drain_to_silence_result=(audio, [0.01] * 10))
+    coordinator.poll_drain(mic, None, elapsed=5)
+    assert coordinator._mic_future is not None
+    assert coordinator._mic_abs_floor_suppressed_count == 0
+
+    # pause_drain Stage 2
+    bindings2, *_ = _bindings()
+    coordinator2 = BatchCoordinator(bindings2)
+    mic2 = FakeRecorder(
+        drain_to_silence_result=None,
+        drain_buffer_with_energies_result=(audio, bleed_energies),
+    )
+    coordinator2.pause_drain(mic2, None, elapsed=20)
+    assert coordinator2._mic_future is not None
+    assert coordinator2._mic_abs_floor_suppressed_count == 0
+
+    # _boundary_drain_unconditional
+    bindings3, *_ = _bindings()
+    coordinator3 = BatchCoordinator(bindings3)
+    mic3 = FakeRecorder(drain_buffer_with_energies_result=(audio, bleed_energies))
+    coordinator3.boundary_drain(mic3, None, elapsed=10)
+    assert coordinator3._mic_future is not None
+    assert coordinator3._mic_abs_floor_suppressed_count == 0
+
+    # _boundary_drain_checked
+    bindings4, *_ = _bindings()
+    coordinator4 = BatchCoordinator(bindings4)
+    mic4 = FakeRecorder(drain_buffer_with_energies_result=(audio, bleed_energies))
+    coordinator4.boundary_drain(mic4, None, elapsed=10, check_busy=True)
+    assert coordinator4._mic_future is not None
+    assert coordinator4._mic_abs_floor_suppressed_count == 0
 
 
 # ---------------------------------------------------------------------------

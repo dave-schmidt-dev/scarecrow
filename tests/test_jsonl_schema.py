@@ -205,6 +205,12 @@ async def test_pause_event_schema(tmp_path: Path) -> None:
 
     session = Session(base_dir=tmp_path)
     mock_rec = MagicMock()
+    # A1.3: pause_drain's Stage 2 force-flush now drains mic via
+    # drain_buffer_with_energies() — a bare MagicMock auto-attribute
+    # returns a truthy, non-unpackable Mock and crashes the gate's caller,
+    # so give it an explicit "no buffered audio" default (mirrors
+    # tests/helpers.py's _mock_recorder()).
+    mock_rec.drain_buffer_with_energies.return_value = None
 
     app = ScarecrowApp()
     async with app.run_test() as pilot:
@@ -236,6 +242,9 @@ async def test_resume_event_schema(tmp_path: Path) -> None:
 
     session = Session(base_dir=tmp_path)
     mock_rec = MagicMock()
+    # A1.3: see test_pause_event_schema above — defensive default in case
+    # this toggle path ever reaches pause_drain's mic Stage 2.
+    mock_rec.drain_buffer_with_energies.return_value = None
 
     app = ScarecrowApp()
     async with app.run_test() as pilot:
