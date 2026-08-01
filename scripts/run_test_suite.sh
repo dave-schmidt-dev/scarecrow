@@ -101,6 +101,7 @@ TEST_FILES=(
   tests/test_efficacy_knob_sweep.py
   tests/test_efficacy_boundary_drain_driver.py
   tests/test_efficacy_baseline_fixture.py
+  tests/test_a26_activation_candidate_smoke.py
 )
 
 PER_TEST_TIMEOUT=120  # seconds per test file
