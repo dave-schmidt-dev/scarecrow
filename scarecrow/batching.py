@@ -77,8 +77,9 @@ class BatchCoordinatorBindings:
     # ScarecrowApp._record_transcript(text, batch_elapsed=None, *,
     # include_ui=True, source="mic") — records one finished transcript line.
     on_transcript: Callable[..., None]
-    # ScarecrowApp._warn_transcript(message) — non-fatal warning surfacing.
-    on_warning: Callable[[str], None]
+    # ScarecrowApp._warn_transcript(message, *, dedup_key=None) — non-fatal
+    # warning surfacing; dedup_key folds same-category warnings into one line.
+    on_warning: Callable[..., None]
     # ScarecrowApp._show_error(message) — DISTINCT from on_warning. Used only
     # by flush_final's exception path (gated by include_ui at the call site).
     on_error: Callable[[str], None]
@@ -651,7 +652,19 @@ class BatchCoordinator:
             return
         if not self._reap_source_future("sys"):
             return
+        self._drain_sys_gate_and_submit(sys_cap, elapsed)
 
+    def _drain_sys_gate_and_submit(
+        self, sys_cap: SystemAudioCapture, elapsed: int
+    ) -> None:
+        """Shared drain_to_silence + speech-ratio-gate + submit tail for sys.
+
+        Factored out of ``_soft_drain_sys`` (behavior-preserving — same
+        body, unchanged) so ``drain_sys_before_teardown`` (A.2) can reuse
+        the identical VAD policy without duplicating it. Assumes the caller
+        has already confirmed the sys future slot is free (via
+        ``_reap_source_future("sys")``) — this method does not check it.
+        """
         cfg = self._bindings.cfg
         result = sys_cap.drain_to_silence(
             silence_threshold=cfg.SYS_VAD_SILENCE_THRESHOLD,
@@ -685,6 +698,87 @@ class BatchCoordinator:
         batch_elapsed = self._sys_batch_window_start
         self._sys_batch_window_start = elapsed
         self.submit("sys", audio, batch_elapsed)
+
+    def drain_sys_before_teardown(
+        self, sys_cap: SystemAudioCapture | None, elapsed: int
+    ) -> None:
+        """Drain + submit the sys VAD tail before the caller stops *sys_cap*.
+
+        app.py origin: new call added to ``_sync_audio_devices_if_stale``
+        (A.2, plan decision PM-2) — the ONE site that actually tears down
+        sys capture, since ``devices.refresh_devices`` stops
+        ``old_sys_capture`` moments after the worker thread carrying this
+        drain's caller is dispatched off-loop.
+
+        Task-gate finding (A.2): sys audio's raw PCM IS durably archived to
+        disk regardless (``SystemAudioCapture``'s own writer thread mirrors
+        ``AudioRecorder``'s — see ``audio_sys_seg{n}.wav``), so this is not
+        about losing bytes. But sys's TRANSCRIPT reaches disk ONLY through
+        this drain_to_silence -> speech-gate -> submit path — nothing ever
+        re-transcribes the archival WAV. So skipping this drain before a
+        sys-capture swap is a permanent, silent transcript loss (INV-6), not
+        a merely-delayed one: the ``SystemAudioCapture`` instance holding
+        the buffered chunks is discarded once ``refresh_devices`` returns,
+        taking any un-drained ``_audio_chunks`` with it.
+
+        Reuses ``_soft_drain_sys``'s exact drain-to-silence + speech-ratio
+        gate (``_drain_sys_gate_and_submit`` — kept as-is, do not widen it),
+        but diverges from ``_soft_drain_sys`` in the one respect that
+        matters at a teardown boundary: ``_soft_drain_sys`` is a routine
+        poll, so a busy sys slot just silently skips and retries next tick;
+        here there is no next tick, so a busy slot instead surfaces the
+        buffered duration via ``on_warning`` (INV-6) rather than losing it
+        without a trace.
+
+        MIC IS NOT TOUCHED here — sys-only by design (PM-2). The parked
+        "2a-boundary-drain-parity" fix drained BOTH mic and sys at this same
+        boundary and failed owner hardware Check 1 on 2026-07-18 (returning
+        to Mac speakers produced duplicate speech on both channels),
+        root-caused to the mic side. Sys is safe where mic was not because
+        nothing else ever re-derives sys's transcript from its archival WAV
+        — submitting sys's tail here cannot double-submit anything, unlike
+        mic (see ``_switch_input_device``'s drain-and-discard, which stays
+        deliberately unsubmitted for exactly that reason).
+        """
+        if sys_cap is None or self._bindings.transcriber is None:
+            return
+
+        if not self._reap_source_future("sys"):
+            buffered = float(sys_cap.buffer_seconds)
+            if buffered > 0:
+                self._bindings.on_warning(
+                    f"Dropped ~{buffered:.1f}s of system audio at device "
+                    "refresh — transcription still running",
+                    dedup_key="sys-drop-refresh",
+                )
+            return
+
+        self._drain_sys_gate_and_submit(sys_cap, elapsed)
+
+        # INV-6 surfacing (A.2 follow-up, review 2026-07-31): the gate above
+        # only submits up to a silence boundary (or the max-buffer cap).
+        # ``drain_to_silence`` returns None — draining nothing — when there is
+        # no >=SYS_VAD_MIN_SILENCE_MS silent run and the buffer is under the
+        # cap, i.e. a continuous, above-threshold (speech-like) far-end
+        # utterance still in progress; near-silence instead forms its own
+        # boundary, gets drained, and is dropped by the speech-ratio gate,
+        # leaving only a sub-floor residual. So whatever remains buffered at
+        # or above SYS_VAD_MIN_BUFFER_SECONDS (the same floor drain_to_silence
+        # itself will act on) is continuous in-progress speech about to die
+        # silently when refresh_devices stops old_sys_capture — surface it
+        # rather than swallow it (the exact INV-6 loss item 4 targets).
+        #
+        # This SURFACES only. RECOVERING the tail would require hard-draining
+        # past the speech-ratio gate, which PM-8 forbids (do not widen the
+        # gate) — that accept-vs-recover call is an owner decision pinned to
+        # the D-a hardware session, not made here.
+        residual = float(sys_cap.buffer_seconds)
+        if residual >= self._bindings.cfg.SYS_VAD_MIN_BUFFER_SECONDS:
+            self._bindings.on_warning(
+                f"Dropped ~{residual:.1f}s of in-progress system audio at "
+                "device refresh (no silence boundary to transcribe on)",
+                dedup_key="sys-drop-refresh",
+            )
 
     # ------------------------------------------------------------------
     # Submit / reap / future-state

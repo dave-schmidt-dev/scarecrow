@@ -199,6 +199,70 @@ async def test_write_overlay_dedup_does_not_coalesce_across_source_labels() -> N
         assert "×" not in str(app._overlay_lines[-1])
 
 
+# ---------------------------------------------------------------------------
+# dedup_key: coalesce same-category warnings whose message text varies
+# (D-a follow-up: the sys-audio "Dropped ~X.Xs..." drops were stacking one
+# line per event because the "~X.Xs" duration made every body unique).
+# ---------------------------------------------------------------------------
+
+
+async def test_write_overlay_dedup_key_coalesces_varying_messages() -> None:
+    """Consecutive warnings sharing a dedup_key collapse into a single
+    '(×N)' line even though their message bodies differ — this is the exact
+    sys-audio drop case, where the '~X.Xs' figure changes every event.
+
+    Without a dedup_key these would key on their (differing) bodies and
+    stack as separate lines (see the guard test below). The displayed line
+    also tracks the most-recent message text, so the count annotates the
+    latest event rather than freezing on the first.
+    """
+    app = ScarecrowApp(cfg=_make_cfg())
+    async with app.run_test() as pilot:
+        base_count = len(app._overlay_lines)
+        app._warn_transcript(
+            "Dropped ~6.0s of in-progress system audio at device refresh",
+            dedup_key="sys-drop-refresh",
+        )
+        await pilot.pause()
+        app._warn_transcript(
+            "Dropped ~5.2s of in-progress system audio at device refresh",
+            dedup_key="sys-drop-refresh",
+        )
+        await pilot.pause()
+        app._warn_transcript(
+            "Dropped ~2.2s of in-progress system audio at device refresh",
+            dedup_key="sys-drop-refresh",
+        )
+        await pilot.pause()
+
+        # Three varying-magnitude drops → one coalesced line, not three.
+        assert len(app._overlay_lines) == base_count + 1
+        last = str(app._overlay_lines[-1])
+        assert last.endswith("(×3)")
+        # The line reflects the latest event's magnitude, not the first.
+        assert "~2.2s" in last
+        assert "~6.0s" not in last
+
+
+async def test_write_overlay_without_dedup_key_still_stacks_varying_bodies() -> None:
+    """Regression guard: the same varying-magnitude drop messages, routed
+    WITHOUT a dedup_key, key on their differing bodies and therefore stack
+    as separate lines. This is the pre-fix behaviour the dedup_key path
+    exists to replace — asserting it here proves the coalescing above is a
+    property of the key, not of the message text happening to match.
+    """
+    app = ScarecrowApp(cfg=_make_cfg())
+    async with app.run_test() as pilot:
+        base_count = len(app._overlay_lines)
+        app._warn_transcript("Dropped ~6.0s of in-progress system audio")
+        await pilot.pause()
+        app._warn_transcript("Dropped ~5.2s of in-progress system audio")
+        await pilot.pause()
+
+        assert len(app._overlay_lines) == base_count + 2
+        assert "×" not in str(app._overlay_lines[-1])
+
+
 async def test_clear_overlay_resets_dedup_state() -> None:
     """_clear_overlay() resets dedup state so a line after a clear does not
     spuriously coalesce with pre-clear state.

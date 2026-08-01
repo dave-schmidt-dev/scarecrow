@@ -5,9 +5,12 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from concurrent.futures import Future
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import numpy as np
 
 from scarecrow import devices
 from scarecrow.app import AppState, InfoBar, ScarecrowApp
@@ -1565,10 +1568,11 @@ async def test_refresh_clears_maturity_clock_for_fresh_sys_capture(
 async def test_sync_audio_devices_if_stale_ordered_call_journal(
     mock_session, mock_rec, mock_sac, mock_capture_rec
 ) -> None:
-    """Pin the refresh's real call order: drain -> stop (mic, then sys) ->
-    cycle PortAudio -> re-resolve indices (tap, then mic) -> rebuild+restart
-    mic -> rebuild+restart sys -> append the transcript event -> bump the
-    segment counter.
+    """Pin the refresh's real call order: drain sys, then mic (A.2 adds the
+    sys-side drain+submit ahead of the pre-existing mic drain-and-discard) ->
+    stop (mic, then sys) -> cycle PortAudio -> re-resolve indices (tap, then
+    mic) -> rebuild+restart mic -> rebuild+restart sys -> append the
+    transcript event -> bump the segment counter.
 
     Drives the REAL ``_build_recorders_for_segment`` (not a stub) — a
     stubbed builder previously hid the 2026-07-17 regression where the
@@ -1628,8 +1632,14 @@ async def test_sync_audio_devices_if_stale_ordered_call_journal(
             app._mic_device_id = 3  # pinned mic, resolvable via device_name
 
             # Journal only the REFRESH's own calls, not the initial start's.
+            # A.2: sys's drain_to_silence returns None here (default mock),
+            # so _drain_sys_gate_and_submit early-returns without a submit —
+            # only the call itself is journaled.
+            app._sys_capture.drain_to_silence.side_effect = _record_call(
+                journal, "drain-sys"
+            )
             app._audio_recorder.drain_to_silence.side_effect = _record_call(
-                journal, "drain"
+                journal, "drain-mic"
             )
             app._audio_recorder.stop.side_effect = _record_call(journal, "stop-mic")
             app._sys_capture.stop.side_effect = _record_call(journal, "stop-sys")
@@ -1656,7 +1666,8 @@ async def test_sync_audio_devices_if_stale_ordered_call_journal(
 
             assert refreshed is True
             assert journal == [
-                "drain",
+                "drain-sys",
+                "drain-mic",
                 "stop-mic",
                 "stop-sys",
                 "cycle-terminate",
@@ -1670,6 +1681,242 @@ async def test_sync_audio_devices_if_stale_ordered_call_journal(
                 "append-event",
                 "bump-segment",
             ], journal
+
+
+# ---------------------------------------------------------------------------
+# _sync_audio_devices_if_stale() — A.2 sys-only drain+submit at the device-
+# refresh teardown boundary (PM-2, INV-6). Regression: the refresh boundary
+# used to never drain sys at all — any speech buffered in _sys_capture's VAD
+# accumulator at the moment of a topology change was silently discarded when
+# old_sys_capture was replaced. Ported (sys-side only) from the parked
+# "2a-boundary-drain-parity" patch, adapted from that patch's drain_buffer
+# hard-drain to _soft_drain_sys's drain_to_silence + speech-ratio gate — 2a
+# drained BOTH mic and sys and failed owner hardware Check 1 on 2026-07-18
+# (duplicate speech on both channels on return to Mac speakers); A.2 narrows
+# to sys only, so the mic-side tests from that patch are deliberately NOT
+# ported here.
+# ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_sync_audio_devices_if_stale_submits_drained_sys_audio(
+    mock_session, mock_rec, mock_sac
+) -> None:
+    """A.2 trap: the refresh boundary must SUBMIT the drained sys buffer
+    (via ``BatchCoordinator.drain_sys_before_teardown``), not merely call
+    ``drain_to_silence`` and discard the result — and not skip sys entirely.
+
+    Negative control: reverting ``_sync_audio_devices_if_stale`` to drop the
+    sys drain call added by A.2 makes ``submit_spy`` see zero calls, failing
+    this test.
+    """
+    mock_rec.return_value = _mock_recorder()  # mic buffer empty (default None)
+    mock_sys = _mock_sys_capture()
+    # Left at the _mock_sys_capture() default (None) until AFTER the initial
+    # pause below — the 150ms VAD poll (VAD_POLL_INTERVAL_MS) fires during
+    # that 0.3s window and would otherwise drain+submit this same canned
+    # tuple itself (via the coordinator's real, not-yet-spied submit()),
+    # racing this test's own drain on the sys future slot.
+    drained_audio = np.ones(4000, dtype=np.float32)
+    mock_sac.return_value = mock_sys
+    mock_session.return_value = MagicMock()
+
+    mock_sd = MagicMock()
+    mock_sd.query_devices.return_value = []
+
+    with (
+        patch.dict("sys.modules", {"sounddevice": mock_sd}),
+        patch("scarecrow._coreaudio.list_device_ids") as mock_ids,
+    ):
+        mock_ids.return_value = [1, 2, 3, 4]
+        async with _sys_app().run_test() as pilot:
+            await pilot.press("enter")
+            await pilot.pause(delay=0.3)
+            app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+            assert app.state is AppState.RECORDING
+
+            # Arm the drain now, only just before exercising the refresh —
+            # see the comment above for why this can't be set up-front.
+            # Energies well above the (silence_threshold * 0.5) speech-gate
+            # floor, so the speech-ratio gate in _drain_sys_gate_and_submit
+            # passes.
+            mock_sys.drain_to_silence.return_value = (drained_audio, [1.0, 1.0, 1.0])
+
+            submit_spy = MagicMock(return_value=True)
+            app._batch.submit = submit_spy  # type: ignore[method-assign]
+            # A.2's warning goes through the coordinator's OWN bindings
+            # (BatchCoordinatorBindings.on_warning), captured at __init__
+            # time — reassigning app._warn_transcript post-construction
+            # would NOT be seen here (see BatchCoordinatorBindings'
+            # docstring "footgun" note; test_app_shutdown.py's on_warning
+            # tests patch the same way).
+            warn_spy = MagicMock()
+            app._batch._bindings.on_warning = warn_spy  # type: ignore[method-assign]
+
+            mock_ids.return_value = [1, 2, 3]  # topology changed -> stale
+            refreshed = app._sync_audio_devices_if_stale()
+            assert refreshed is True
+
+            # Submission happens synchronously on-loop before the off-loop
+            # teardown worker runs.
+            submit_spy.assert_called_once()
+            args, _kwargs = submit_spy.call_args
+            assert args[0] == "sys"
+            assert args[1] is drained_audio, (
+                "The drained sys buffer must be the exact object submitted "
+                "for transcription — a reverted A.2 never drains/submits "
+                "sys at this boundary at all."
+            )
+            warn_spy.assert_not_called()
+
+            await pilot.app.workers.wait_for_complete()
+
+
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_sync_audio_devices_if_stale_surfaces_drop_on_busy_sys(
+    mock_session, mock_rec, mock_sac
+) -> None:
+    """INV-6 (sys half): when the sys worker slot is busy at the device-
+    refresh boundary, the drop must be surfaced via ``_warn_transcript``
+    instead of silently vanishing when ``old_sys_capture`` is torn down —
+    and the busy buffer must NOT be submitted.
+
+    Negative control: reverting A.2's sys drain call means sys is never
+    even inspected at this boundary, so ``warn_spy`` sees zero calls and
+    this test fails.
+    """
+    mock_rec.return_value = _mock_recorder()  # mic buffer empty (default None)
+    mock_sys = _mock_sys_capture()
+    mock_sys.buffer_seconds = 1.7
+    mock_sac.return_value = mock_sys
+    mock_session.return_value = MagicMock()
+
+    mock_sd = MagicMock()
+    mock_sd.query_devices.return_value = []
+
+    with (
+        patch.dict("sys.modules", {"sounddevice": mock_sd}),
+        patch("scarecrow._coreaudio.list_device_ids") as mock_ids,
+    ):
+        mock_ids.return_value = [1, 2, 3, 4]
+        async with _sys_app().run_test() as pilot:
+            await pilot.press("enter")
+            await pilot.pause(delay=0.3)
+            app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+            assert app.state is AppState.RECORDING
+
+            # A real, never-resolved Future pinned to the sys slot — mirrors
+            # a batch that is still transcribing.
+            pending = Future()
+            app._batch._sys_future = pending
+            app._batch._batch_futures.add(pending)
+
+            submit_spy = MagicMock(return_value=True)
+            app._batch.submit = submit_spy  # type: ignore[method-assign]
+            # See the sibling test above for why this patches the
+            # coordinator's own bindings rather than app._warn_transcript.
+            warn_spy = MagicMock()
+            app._batch._bindings.on_warning = warn_spy  # type: ignore[method-assign]
+            # The 150ms VAD poll has already been calling drain_to_silence
+            # (harmlessly returning None) during the pause above — reset so
+            # the assertion below reflects only this call.
+            mock_sys.drain_to_silence.reset_mock()
+
+            mock_ids.return_value = [1, 2, 3]
+            refreshed = app._sync_audio_devices_if_stale()
+            assert refreshed is True
+
+            submit_spy.assert_not_called()
+            warn_spy.assert_called_once()
+            (message,), kwargs = warn_spy.call_args
+            assert "1.7" in message and "system" in message.lower(), message
+            # Same coalesce key as the free-slot residual path so both
+            # device-refresh drop variants fold into one line (D-a UI fix).
+            assert kwargs.get("dedup_key") == "sys-drop-refresh", kwargs
+            # The busy branch must not have attempted drain_to_silence — the
+            # slot is busy, so there is nothing to gate/submit; the buffer
+            # is left in place (the old capture is discarded moments later
+            # by refresh_devices regardless).
+            mock_sys.drain_to_silence.assert_not_called()
+
+            await pilot.app.workers.wait_for_complete()
+
+
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_sync_audio_devices_if_stale_surfaces_residual_speech_on_free_sys(
+    mock_session, mock_rec, mock_sac
+) -> None:
+    """INV-6 (sys half, free-slot residual): when the sys slot is FREE at the
+    device-refresh boundary but ``drain_to_silence`` returns None — an
+    in-progress far-end utterance with no silence boundary yet — the buffered
+    tail about to die with ``old_sys_capture`` must be SURFACED via
+    ``on_warning`` (not silently swallowed), and nothing must be submitted
+    (recovering it would require hard-draining past the speech-ratio gate,
+    which PM-8 forbids — an owner call pinned to D-a).
+
+    The discriminator is the post-drain ``buffer_seconds``: a residual at or
+    above ``SYS_VAD_MIN_BUFFER_SECONDS`` is continuous above-threshold speech
+    (near-silence would have formed its own boundary and been gate-dropped to
+    a sub-floor remnant instead).
+
+    Negative control: reverting A.2's residual-surfacing block makes
+    ``warn_spy`` see zero calls, failing this test. Sibling
+    ``..._submits_drained_sys_audio`` (residual 0.0) guards the inverse — no
+    spurious warn when the buffer was fully drained.
+    """
+    mock_rec.return_value = _mock_recorder()  # mic buffer empty (default None)
+    mock_sys = _mock_sys_capture()
+    # >= SYS_VAD_MIN_BUFFER_SECONDS (2.0): continuous in-progress speech left
+    # buffered after a boundary-less drain.
+    mock_sys.buffer_seconds = 3.4
+    mock_sac.return_value = mock_sys
+    mock_session.return_value = MagicMock()
+
+    mock_sd = MagicMock()
+    mock_sd.query_devices.return_value = []
+
+    with (
+        patch.dict("sys.modules", {"sounddevice": mock_sd}),
+        patch("scarecrow._coreaudio.list_device_ids") as mock_ids,
+    ):
+        mock_ids.return_value = [1, 2, 3, 4]
+        async with _sys_app().run_test() as pilot:
+            await pilot.press("enter")
+            await pilot.pause(delay=0.3)
+            app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+            assert app.state is AppState.RECORDING
+
+            # No silence boundary to transcribe on -> drain yields nothing,
+            # so the gate submits nothing and the buffer stays put.
+            mock_sys.drain_to_silence.return_value = None
+
+            submit_spy = MagicMock(return_value=True)
+            app._batch.submit = submit_spy  # type: ignore[method-assign]
+            # See sibling tests for why this patches the coordinator's own
+            # bindings rather than app._warn_transcript.
+            warn_spy = MagicMock()
+            app._batch._bindings.on_warning = warn_spy  # type: ignore[method-assign]
+
+            mock_ids.return_value = [1, 2, 3]  # topology changed -> stale
+            refreshed = app._sync_audio_devices_if_stale()
+            assert refreshed is True
+
+            # Nothing submittable (no boundary), but the drop is surfaced.
+            submit_spy.assert_not_called()
+            warn_spy.assert_called_once()
+            (message,), kwargs = warn_spy.call_args
+            assert "3.4" in message and "system" in message.lower(), message
+            # Coalesce key so repeated device-refresh drops fold into one
+            # (×N) overlay line instead of stacking (D-a UI-clutter fix).
+            assert kwargs.get("dedup_key") == "sys-drop-refresh", kwargs
+
+            await pilot.app.workers.wait_for_complete()
 
 
 # ---------------------------------------------------------------------------
@@ -2440,6 +2687,182 @@ async def test_tick_recovers_mic_sys_and_aec_independently_after_shared_kill(
         assert app._aec_recovery_abandoned is False
         assert app._sys_capture_recovery_failures == 1
         assert app._aec_full_rebuild_failures == 0
+
+
+# ---------------------------------------------------------------------------
+# Task B.1 — signature-scoped restart mutex + settle-grace. Damps the
+# within-tick ping-pong CV-1 (above) exercises the shared-kill side of:
+# restarting one Process-Tap aggregate (sys / aec) HAL-kills the OTHER's
+# stream, so a sys restart early in a tick can kill a currently-alive AEC,
+# whose watchdog would then restart it later in the SAME tick. A watchdog
+# defers ONE tick (full no-op — no backoff stamp, no give-up increment, no
+# warn) only when the sibling aggregate restarted earlier this tick AND this
+# aggregate was alive at tick start (the mutual-kill signature); an
+# independent death (already dead at tick start) is never deferred, which is
+# what keeps CV-1 itself green.
+# ---------------------------------------------------------------------------
+
+
+class _FlipAliveAEC:
+    """A minimal AEC-capture stand-in whose ``is_alive`` flips when killed.
+
+    A plain ``MagicMock`` with ``is_alive`` set as a static attribute can't
+    model "alive at tick-top snapshot, dead moments later after the sibling
+    sys restart" causally -- this makes ``is_alive`` a real property so the
+    kill can be wired via ``dead_sys.restart_stream.side_effect``.
+    """
+
+    def __init__(self) -> None:
+        self._alive = True
+        self.has_received_callback = True
+        self.restart_stream = MagicMock()
+
+    @property
+    def is_alive(self) -> bool:
+        return self._alive
+
+
+@patch("scarecrow._coreaudio.list_device_ids")
+@patch("scarecrow.audio_tap.revalidate_tap_index")
+async def test_tick_defers_aec_restart_when_sys_restart_kills_it_same_tick(
+    mock_revalidate, mock_list_ids
+) -> None:
+    """Test A -- mutual-kill deferred (integration via real _tick, CAUSAL kill).
+
+    The sys restart HAL-kills the (currently alive) AEC stream within the
+    same tick. Because AEC was alive at tick start and sys restarted first,
+    the settle-grace defers the AEC watchdog's restart this tick as a full
+    no-op -- no backoff stamp, no give-up increment, no warn -- so it can
+    retry, unpunished, next tick.
+    """
+    mock_list_ids.return_value = [0, 1, 2, 3, 4]
+    mock_revalidate.side_effect = lambda handle: handle
+
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        dead_sys = _prime_dead_sys_capture_app(app)
+        app._ca_device_count = 5  # matches len(mock_list_ids) -> topology unchanged
+        app._recording_start_time = time.monotonic() - 20.0  # bypass warm-up grace
+
+        dead_mic = app._audio_recorder
+        dead_mic.default_device_changed = False
+        dead_mic.seconds_since_last_callback = 0.0  # healthy raw mic, stays out of it
+
+        aec = _FlipAliveAEC()
+        app._aec_capture = aec
+        app._aec_enabled = True
+        app._mic_muted = False
+        app._last_aec_recovery_time = 0.0
+        app._aec_started_at = 0.0
+        # Mutual kill: the sys restart HAL-kills the (currently alive) AEC stream.
+        dead_sys.restart_stream.side_effect = lambda idx: setattr(aec, "_alive", False)
+
+        session = MagicMock()
+        session.write_failed = False
+        app._session = session
+
+        app._tick()
+
+        aec.restart_stream.assert_not_called()  # deferred
+        dead_sys.restart_stream.assert_called_once()  # sys DID restart (the killer)
+        assert app._aec_recovery_failures == 0  # counter untouched (CV-3)
+        assert app._last_aec_recovery_time == 0.0  # backoff NOT stamped (CV-2/3)
+        assert app._aec_recovery_failing is False  # no episode/warn (CV-3)
+        assert (
+            "sys" in app._tick_restarted_aggregates
+        )  # ledger recorded the sys restart
+        assert app._tick_start_alive["aec"] is True  # snapshot saw AEC alive at start
+
+
+async def test_recover_aec_if_dead_does_not_defer_independent_death() -> None:
+    """Test B -- independent AEC death NOT deferred (the CV-1 discriminator).
+
+    Even though the sibling sys capture restarted this tick, an AEC that was
+    ALREADY dead at tick start is an independent death, not a mutual kill --
+    the watchdog must still restart it.
+    """
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        app._recording_start_time = time.monotonic() - 20.0
+        app._elapsed = 15
+        app.state = AppState.RECORDING
+        app._rotation_pending = False
+
+        # aec dead at tick start (independent), even though sys restarted this tick
+        app._tick_restarted_aggregates = {"sys"}
+        app._tick_start_alive = {"sys": False, "aec": False}
+        aec = MagicMock()
+        aec.is_alive = False
+        aec.has_received_callback = True
+        aec.restart_stream.return_value = None
+        app._aec_capture = aec
+        app._aec_enabled = True
+        app._mic_muted = False
+        app._aec_started_at = 0.0
+        app._last_aec_recovery_time = 0.0
+
+        app._recover_aec_if_dead()
+
+        # independent death -> restarts, NOT deferred
+        aec.restart_stream.assert_called_once()
+
+
+@patch("scarecrow._coreaudio.list_device_ids")
+@patch("scarecrow.audio_tap.revalidate_tap_index")
+async def test_tick_snapshots_liveness_and_resets_ledger(
+    mock_revalidate, mock_list_ids
+) -> None:
+    """Test C -- _tick populates the snapshot + resets the ledger (wiring pin).
+
+    Without this, Test A's precondition ("sibling restarted THIS tick") would
+    be vacuous -- _tick must actually take a fresh snapshot and clear the
+    per-tick ledger every tick, before any watchdog runs.
+    """
+    mock_list_ids.return_value = [0, 1, 2, 3, 4]
+    mock_revalidate.side_effect = lambda handle: handle
+
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        app._audio_recorder = _mock_recorder()
+        app._audio_recorder.default_device_changed = False
+        app._audio_recorder.seconds_since_last_callback = 0.0
+        app._ca_device_count = 5
+        app._recording_start_time = time.monotonic() - 20.0
+
+        live_sys = _mock_sys_capture()
+        live_sys.is_alive = True
+        live_sys.has_received_callback = True
+        app._sys_capture = live_sys
+        app._sys_muted = False
+        app._sys_capture_recovery_abandoned = False
+
+        live_aec = MagicMock()
+        live_aec.is_alive = True
+        live_aec.has_received_callback = True
+        app._aec_capture = live_aec
+        app._aec_enabled = True
+        app._mic_muted = False
+
+        session = MagicMock()
+        session.write_failed = False
+        app._session = session
+
+        # stale ledger from a prior tick must be cleared
+        app._tick_restarted_aggregates = {"aec", "sys"}
+
+        app._tick()
+
+        assert app._tick_start_alive["aec"] is True  # fresh snapshot reflects live AEC
+        assert app._tick_start_alive["sys"] is True
+        assert (
+            app._tick_restarted_aggregates == set()
+        )  # ledger reset (healthy tick, no restarts)
 
 
 # ---------------------------------------------------------------------------

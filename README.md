@@ -444,6 +444,10 @@ Pre-commit hooks run ruff (lint + format) and vulture automatically.
 
 When fixing bugs, add a bug entry under the current date in `HISTORY.md` (either `### [BUG-<slug>]` or `### [bug] <description>`) and add or extend the matching regression test in the same change.
 
+### Commit discipline
+
+Changes that affect **observable behavior** — audio quality, TUI rendering, hardware/device interaction — are not committed until they have been validated in a live `--debug` hardware session. Hermetic (non-observable) changes commit once the test suite is green. Roadmap and future work live in `TASKS.md`, never in scattered notes or memory files.
+
 ### Git hooks
 
 Install the repo hooks after syncing the environment:

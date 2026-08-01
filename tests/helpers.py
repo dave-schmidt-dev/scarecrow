@@ -71,6 +71,11 @@ def _mock_recorder() -> MagicMock:
     # and force an unwanted restart in every test that doesn't set this
     # explicitly.
     mock.is_stream_dead = False
+    # #37 fast-detect surface — default "positively active" so tests not
+    # exercising the callback_stalled branch aren't affected. Combined with
+    # the seconds_since_last_callback=0.0 default above (< _CALLBACK_STALL_
+    # THRESHOLD), callback_stalled stays False by default regardless.
+    mock.is_stream_active = True
     mock.start.return_value = None
     mock.stop.return_value = MagicMock()
     mock.drain_to_silence.return_value = None

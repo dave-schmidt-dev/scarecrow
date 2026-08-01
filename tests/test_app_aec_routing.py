@@ -67,7 +67,7 @@ def _install_sync_teardown(app: ScarecrowApp) -> None:
     off-loop dispatch would run them.
     """
 
-    def _sync(self, blocking_fn, on_complete, *, on_error=None, label=""):
+    def _sync(self, blocking_fn, on_complete, *, on_error=None, discard=None, label=""):
         try:
             result = blocking_fn()
         except Exception as exc:
@@ -1951,3 +1951,179 @@ def test_is_stream_dead_does_not_swallow_other_exceptions(tmp_path: Path) -> Non
     recorder._stream = _StreamStub(raises=RuntimeError("boom"))
     with pytest.raises(RuntimeError):
         _ = recorder.is_stream_dead
+
+
+# ---------------------------------------------------------------------------
+# #37 fast-detect: AudioRecorder.is_stream_active property itself
+#
+# Complement of is_stream_dead above -- covers the VALID-pointer case
+# (.active answers without raising) rather than the invalid-pointer/raise
+# case. Same _StreamStub, same file-scope constraint as #34's property tests.
+# ---------------------------------------------------------------------------
+
+
+def test_is_stream_active_false_when_never_started(tmp_path: Path) -> None:
+    """No stream yet (_stream is None) reports not-active, not 'dead'."""
+    recorder = AudioRecorder(tmp_path / "audio.wav")
+    assert recorder.is_stream_active is False
+
+
+def test_is_stream_active_true_on_a_mock_active_stream(tmp_path: Path) -> None:
+    """A stream whose .active answers True without raising is active."""
+    recorder = AudioRecorder(tmp_path / "audio.wav")
+    recorder._stream = _StreamStub(active=True)
+    assert recorder.is_stream_active is True
+
+
+def test_is_stream_active_false_when_active_answers_false(tmp_path: Path) -> None:
+    """.active answering False without raising is reported verbatim."""
+    recorder = AudioRecorder(tmp_path / "audio.wav")
+    recorder._stream = _StreamStub(active=False)
+    assert recorder.is_stream_active is False
+
+
+def test_is_stream_active_false_when_active_raises_portaudioerror(
+    tmp_path: Path,
+) -> None:
+    """The raise case is is_stream_dead's job to report, not this one's --
+    is_stream_active swallows the same PortAudioError and reports False."""
+    recorder = AudioRecorder(tmp_path / "audio.wav")
+    recorder._stream = _StreamStub(
+        raises=sd.PortAudioError("[PaErrorCode -9988] Invalid stream pointer")
+    )
+    assert recorder.is_stream_active is False
+
+
+# ---------------------------------------------------------------------------
+# #37 fast-detect: callback_stalled wired into _check_device_loss
+#
+# Complement of #34 above: is_stream_dead covers the INVALID-pointer case
+# (.active raises). This covers the VALID-pointer case -- .active reports
+# True but no callback has arrived in _CALLBACK_STALL_THRESHOLD (1.0s,
+# strictly less than _DEVICE_LOSS_THRESHOLD's 3.0s) -- so the wedged/stalled
+# device is caught faster than the slow staleness path.
+# ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_check_device_loss_callback_stalled_restarts_past_stall_threshold(
+    mock_session, mock_rec
+) -> None:
+    """cessation classified: has_callback True, is_stream_active True,
+    is_stream_dead False, stale >= _CALLBACK_STALL_THRESHOLD, post-warm-up
+    -- restart_stream() IS called via the callback_stalled branch, well
+    before the slower _DEVICE_LOSS_THRESHOLD (3.0s) would ever fire."""
+    recorder = _mock_recorder()
+    mock_rec.return_value = recorder
+    mock_session.return_value = MagicMock()
+
+    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        assert app.state is AppState.RECORDING
+
+        recorder.has_received_callback = True
+        recorder.is_stream_dead = False
+        recorder.is_stream_active = True
+        recorder.seconds_since_last_callback = 1.5  # >= 1.0, well < 3.0
+        recorder.default_device_changed = False
+        recorder.restart_stream.reset_mock()
+        app._elapsed = 15  # past the 10s warm-up window
+        app._check_device_loss()
+
+        recorder.restart_stream.assert_called_once()
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_check_device_loss_callback_stalled_not_misclassified_below_threshold(
+    mock_session, mock_rec
+) -> None:
+    """normal gap NOT misclassified: same setup but stale strictly below
+    _CALLBACK_STALL_THRESHOLD -- a normal, healthy callback gap must not
+    trip the fast-detect branch."""
+    recorder = _mock_recorder()
+    mock_rec.return_value = recorder
+    mock_session.return_value = MagicMock()
+
+    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        assert app.state is AppState.RECORDING
+
+        recorder.has_received_callback = True
+        recorder.is_stream_dead = False
+        recorder.is_stream_active = True
+        recorder.seconds_since_last_callback = 0.5  # < 1.0 -- healthy gap
+        recorder.default_device_changed = False
+        recorder.restart_stream.reset_mock()
+        app._elapsed = 15
+        app._check_device_loss()
+
+        recorder.restart_stream.assert_not_called()
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_check_device_loss_callback_stalled_suppressed_during_warm_up(
+    mock_session, mock_rec
+) -> None:
+    """warm-up suppression: cessation conditions otherwise met but within
+    the session's <10s warm-up window -- must NOT restart. BT mics
+    legitimately stall for seconds while warming up."""
+    recorder = _mock_recorder()
+    mock_rec.return_value = recorder
+    mock_session.return_value = MagicMock()
+
+    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        assert app.state is AppState.RECORDING
+
+        recorder.has_received_callback = True
+        recorder.is_stream_dead = False
+        recorder.is_stream_active = True
+        recorder.seconds_since_last_callback = 5.0  # would classify post-warm-up
+        recorder.default_device_changed = False
+        recorder.restart_stream.reset_mock()
+        app._elapsed = 5  # still within the 10s warm-up window
+        app._check_device_loss()
+
+        recorder.restart_stream.assert_not_called()
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_check_device_loss_stream_dead_still_restarts_alongside_callback_stalled(
+    mock_session, mock_rec
+) -> None:
+    """#34 still distinct: is_stream_dead=True still restarts via its own
+    branch (ordered before callback_stalled) even when is_stream_active is
+    left at its mock default -- the two signals don't regress each other."""
+    recorder = _mock_recorder()
+    mock_rec.return_value = recorder
+    mock_session.return_value = MagicMock()
+
+    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        assert app.state is AppState.RECORDING
+
+        recorder.has_received_callback = True
+        recorder.is_stream_dead = True  # #34's own signal
+        recorder.seconds_since_last_callback = 0.1  # sub-threshold for both
+        recorder.default_device_changed = False
+        recorder.restart_stream.reset_mock()
+        app._elapsed = 15
+        app._check_device_loss()
+
+        recorder.restart_stream.assert_called_once()

@@ -507,6 +507,39 @@ class AudioRecorder:
         return False
 
     @property
+    def is_stream_active(self) -> bool:
+        """True if the underlying PortAudio stream positively reports active.
+
+        This is the complement of ``is_stream_dead`` (#34), not an
+        alternative to it: ``is_stream_dead`` covers the INVALID-pointer
+        case where ``.active`` RAISES ``sd.PortAudioError`` (killed by an
+        external ``sd._terminate()``/``sd._initialize()`` reinit).
+        This property covers the case ``is_stream_dead`` structurally
+        cannot express — a stream whose pointer is still VALID
+        (``.active`` answers without raising) but which has stopped
+        delivering callbacks, e.g. a wedged/stalled device or driver
+        stall (#37). Callers pair this with ``seconds_since_last_
+        callback``/``has_received_callback`` to detect that cessation
+        faster than waiting out the full device-loss staleness
+        threshold. Pure read, no side effects.
+
+        Returns:
+            ``self._stream.active`` when the stream exists and answers
+            without raising. False if the stream was never started
+            (``self._stream is None``) or if ``.active`` raised
+            ``sd.PortAudioError`` — that raise case is ``is_stream_dead``'s
+            job to report, not this one's.
+        """
+        if self._stream is None:
+            return False
+        import sounddevice as sd
+
+        try:
+            return bool(self._stream.active)
+        except sd.PortAudioError:
+            return False
+
+    @property
     def default_device_changed(self) -> bool:
         """True only if we are following the default and it has shifted.
 

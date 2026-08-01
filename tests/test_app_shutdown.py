@@ -1198,7 +1198,9 @@ async def test_teardown_dispatched_off_event_loop(monkeypatch) -> None:
     recorded: list[tuple[str, int | None, int | None]] = []
     orig = ScarecrowApp._run_teardown_off_loop
 
-    def instrumented(self, blocking_fn, on_complete, *, on_error=None, label=""):
+    def instrumented(
+        self, blocking_fn, on_complete, *, on_error=None, discard=None, label=""
+    ):
         state: dict[str, int | None] = {"blocking_ident": None}
 
         def wrapped_blocking():
@@ -1218,12 +1220,15 @@ async def test_teardown_dispatched_off_event_loop(monkeypatch) -> None:
 
         # Delegate to the ORIGINAL (still @work(thread=True)-decorated)
         # helper so the real worker dispatch still happens — only the two
-        # callbacks are instrumented.
+        # callbacks are instrumented. `discard` (A.1b) is forwarded
+        # unchanged — this test only cares about thread-identity of
+        # blocking_fn/on_complete/on_error, not discard behavior itself.
         return orig(
             self,
             wrapped_blocking,
             wrapped_complete,
             on_error=wrapped_error,
+            discard=discard,
             label=label,
         )
 
