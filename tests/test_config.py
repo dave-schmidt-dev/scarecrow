@@ -60,6 +60,7 @@ _OVERRIDE_ENV_VARS = (
     "SCARECROW_SUMMARIZER_GGUF_FILENAME",
     "SCARECROW_SUMMARIZER_MLX_MODEL_ID",
     "SCARECROW_PDF_RENDER_TIMEOUT_SECONDS",
+    "SCARECROW_VAD_MIC_ABS_ENERGY_FLOOR",
 )
 
 
@@ -255,6 +256,56 @@ def test_pdf_render_timeout_seconds_non_finite_raises_value_error(
     with pytest.raises(
         ValueError,
         match="SCARECROW_PDF_RENDER_TIMEOUT_SECONDS must be a positive, finite number",
+    ):
+        Config()
+
+
+def test_vad_mic_abs_energy_floor_default_is_zero() -> None:
+    """Default 0.0 is inert: RMS energy is always >= 0, so a 0.0 floor never
+    rejects a buffer. This field is scaffolding only (Task A1.2) -- nothing
+    reads it yet."""
+    assert Config().VAD_MIC_ABS_ENERGY_FLOOR == 0.0
+
+
+def test_vad_mic_abs_energy_floor_env_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCARECROW_VAD_MIC_ABS_ENERGY_FLOOR overrides the floor, no rebuild."""
+    monkeypatch.setenv("SCARECROW_VAD_MIC_ABS_ENERGY_FLOOR", "0.0025")
+    assert Config().VAD_MIC_ABS_ENERGY_FLOOR == 0.0025
+
+
+def test_vad_mic_abs_energy_floor_non_numeric_raises_value_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SCARECROW_VAD_MIC_ABS_ENERGY_FLOOR", "abc")
+    with pytest.raises(
+        ValueError, match="SCARECROW_VAD_MIC_ABS_ENERGY_FLOOR must be a number"
+    ):
+        Config()
+
+
+def test_vad_mic_abs_energy_floor_negative_raises_value_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SCARECROW_VAD_MIC_ABS_ENERGY_FLOOR", "-0.001")
+    with pytest.raises(
+        ValueError,
+        match="SCARECROW_VAD_MIC_ABS_ENERGY_FLOOR must be a non-negative, finite "
+        "number",
+    ):
+        Config()
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
+def test_vad_mic_abs_energy_floor_non_finite_raises_value_error(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("SCARECROW_VAD_MIC_ABS_ENERGY_FLOOR", value)
+    with pytest.raises(
+        ValueError,
+        match="SCARECROW_VAD_MIC_ABS_ENERGY_FLOOR must be a non-negative, finite "
+        "number",
     ):
         Config()
 
