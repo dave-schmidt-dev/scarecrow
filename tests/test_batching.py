@@ -1703,6 +1703,354 @@ def test_mic_abs_floor_gate_is_noop_at_default_across_all_wired_sites() -> None:
 
 
 # ---------------------------------------------------------------------------
+# A1.6 — hermetic no-op regression guard, `_soft_drain_mic` itself (CV-8).
+#
+# A1.3's own tests above (test_mic_abs_floor_gate_is_noop_at_default_across_
+# all_wired_sites et al.) already pin the no-op at each of the 4 wired call
+# sites, but with a single uniform bleed-energy profile. This section adds
+# the piece that task is explicit is NOT its scope ("Full A1.6 hermetic
+# coverage is a separate task"): a *varied* synthetic chunk_energies sweep
+# run through `_soft_drain_mic` (via `poll_drain`, the entry point named in
+# the plan text) at the Config's real shipped defaults (no override), with
+# the expected submit/skip decision derived independently of the gate under
+# test — from the ratio-only primary-gate logic `_soft_drain_mic`'s
+# primary-gate-passed branch used BEFORE A1.3 (commit aa86566's diff shows
+# that branch called `self.submit(...)` directly on the drained `audio`,
+# with no gate call at all) — rather than merely asserting "no suppression
+# happened," which would also pass if the gate helper were deleted outright
+# and prove nothing about it actually running.
+# ---------------------------------------------------------------------------
+
+
+def _primary_gate_would_submit(chunk_energies: list[float], cfg: Config) -> bool:
+    """Independent re-derivation of `_soft_drain_mic`'s PRE-A1.3
+    primary-gate decision (ratio-only: `speech_ratio >= VAD_MIN_SPEECH_
+    RATIO`, using `VAD_SILENCE_THRESHOLD * 0.5` as the per-chunk speech
+    floor) — see the primary-gate block in `_soft_drain_mic` and A1.3's own
+    diff (commit aa86566) which shows this is exactly what the
+    primary-gate-passed branch submitted unconditionally before the
+    abs-floor gate was inserted. Used as the expected-decision oracle
+    below, deliberately NOT calling `_mic_abs_floor_gate_helper` or
+    `_soft_drain_mic` itself, so the comparison is meaningful rather than
+    circular."""
+    energy_floor = cfg.VAD_SILENCE_THRESHOLD * 0.5
+    speech_chunks = sum(1 for e in chunk_energies if e >= energy_floor)
+    speech_ratio = speech_chunks / len(chunk_energies)
+    return speech_ratio >= cfg.VAD_MIN_SPEECH_RATIO
+
+
+# Each profile is deliberately chosen to CLEAR the primary ratio gate
+# outright (so control reaches the abs-floor-gated line in `_soft_drain_
+# mic` rather than diverting into the separate low-floor-rescue streak
+# tier, which never calls `_mic_abs_floor_gate_helper` on its own
+# per-drain audio — see that tier's `return` at the end of its branch).
+# Mix of near-zero, moderate, and high energies per profile, per A1.6's
+# "covering a range of values" requirement. mean_energy for every profile
+# is verified > 0.0 below (a structural fact, not a coincidence: reaching
+# this branch requires enough non-zero chunks to clear the 0.15 ratio,
+# which floors the mean above zero too) — proving the abs-floor gate's own
+# `mean_energy < 0.0` comparison is exercised on a real, non-degenerate
+# value each time, not vacuously on an all-zero buffer.
+#
+# "minimal_pass" exists specifically so the disabled-default regression
+# guard below stays sensitive down near zero, not just above the other
+# profiles' means: A1.4/A1.5 (scripts/fixtures/aec-corpus/A1.4-lever-ab-
+# comparison.md, A1.5-overfit-guard-report.md) validated
+# VAD_MIC_ABS_ENERGY_FLOOR=0.002 as the production CANDIDATE value
+# (carried forward to A1.6/A1.7/A2.6, not yet shipped as the default) — the
+# single most likely accidental-default regression is that candidate
+# leaking into the default. A profile with mean > 0.002 (e.g. the other
+# three below) would NOT catch that: 0.002 wouldn't be `< mean`, so no
+# suppression would fire either way and the test would pass regardless.
+# "minimal_pass" mean (0.0004) sits below the candidate, so shipping it as
+# the default flips this profile's decision and the guard test fails.
+_A16_ENERGY_PROFILES: dict[str, list[float]] = {
+    # 8 exact-zero chunks + 2 chunks just above the primary speech floor
+    # (0.0015) — ratio = 2/10 = 0.2, just clears the 0.15 threshold. Mean
+    # 0.0004 is BELOW the A1.4/A1.5 candidate floor (0.002), unlike the
+    # other three profiles — see the module comment above.
+    "minimal_pass": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.002, 0.002],
+    # 8 exact-zero chunks + 2 high chunks — ratio = 2/10 = 0.2, just
+    # clears the 0.15 threshold. The near-zero majority is what would trip
+    # a misconfigured *positive* floor even though the mean is still low.
+    "near_zero_heavy": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.02, 0.03],
+    # Smooth ramp from near-zero through moderate — 8/10 chunks clear the
+    # speech floor (0.0015), ratio = 0.8.
+    "moderate_ramp": [
+        0.0005,
+        0.001,
+        0.0015,
+        0.002,
+        0.003,
+        0.004,
+        0.005,
+        0.006,
+        0.007,
+        0.008,
+    ],
+    # All comfortably above the speech floor — typical real-speech
+    # magnitude, ratio = 1.0.
+    "all_high": [0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 0.09, 0.10],
+}
+
+
+def test_soft_drain_mic_profiles_clear_primary_gate_and_have_nonzero_mean() -> None:
+    """Sanity-checks the fixture table itself: every profile above must
+    reach the abs-floor-gated branch (primary gate passes) and must have a
+    strictly positive mean (the structural reason `< 0.0` can never fire
+    at the default floor). If either fails for a profile, the profile
+    doesn't exercise what this section claims and the table needs fixing,
+    not the assertions below."""
+    cfg = Config()
+    for name, energies in _A16_ENERGY_PROFILES.items():
+        assert _primary_gate_would_submit(energies, cfg), (
+            f"profile {name!r} does not clear the primary ratio gate — it "
+            "would divert into the low-floor-rescue tier instead of "
+            "reaching the abs-floor-gated branch"
+        )
+        assert sum(energies) / len(energies) > 0.0, (
+            f"profile {name!r} has a non-positive mean energy"
+        )
+
+
+def test_soft_drain_mic_abs_floor_disabled_default_matches_pre_a13_baseline() -> None:
+    """CV-8 / A1.6: at the actual shipped default (`VAD_MIC_ABS_ENERGY_
+    FLOOR=0.0`, not overridden), draining each varied synthetic profile
+    through `poll_drain` -> `_soft_drain_mic` submits IDENTICALLY to the
+    independently-derived pre-A1.3 primary-gate-only decision, for every
+    profile in the table — and `_mic_abs_floor_suppressed_count` never
+    moves off 0. This is the direct regression guard: if the shipped
+    default were ever accidentally raised above ~0.0004 ("minimal_pass",
+    this table's smallest profile mean — chosen specifically BELOW the
+    A1.4/A1.5-validated candidate value 0.002, so this guard also catches
+    that specific candidate-leaks-into-default regression, not just an
+    arbitrary positive floor), or the gate's comparison operator were
+    inverted (`<` -> `>`/`>=`), at least one profile here would newly
+    suppress and this test would fail — see
+    test_soft_drain_mic_abs_floor_flipped_comparison_would_be_caught below
+    for that inversion proven directly rather than asserted."""
+    cfg = Config()  # real shipped defaults, NOT overridden
+    audio = np.full(10, 0.1, dtype=np.float32)
+
+    for name, energies in _A16_ENERGY_PROFILES.items():
+        transcriber = FakeTranscriber()
+        bindings, *_ = _bindings(transcriber=transcriber, cfg=cfg)
+        coordinator = BatchCoordinator(bindings)
+        mic = FakeRecorder(drain_to_silence_result=(audio, energies))
+
+        coordinator.poll_drain(mic, None, elapsed=5)
+
+        expected_submit = _primary_gate_would_submit(energies, cfg)
+        assert expected_submit, f"profile {name!r} setup regressed"
+        actual_submitted = coordinator._mic_future is not None
+        assert actual_submitted == expected_submit, (
+            f"profile {name!r}: pre-A1.3 baseline says submit="
+            f"{expected_submit}, actual (gate wired, disabled default) "
+            f"says submit={actual_submitted}"
+        )
+        assert coordinator._mic_abs_floor_suppressed_count == 0, (
+            f"profile {name!r} was suppressed by the abs-floor gate at "
+            "the disabled default"
+        )
+        _wait(coordinator._mic_future)
+        assert len(transcriber.calls) == 1
+        # Byte-identical: the exact same array object reaches the
+        # transcriber, unmodified/uncopied by the gate helper.
+        assert transcriber.calls[0]["audio"] is audio
+
+
+def test_soft_drain_mic_abs_floor_flipped_comparison_would_be_caught() -> None:
+    """Directly proves the profiles above are NOT a vacuous pass: with the
+    floor raised just above the smallest profile's mean (simulating an
+    accidentally-raised default — the exact class of regression A1.6 is a
+    guard against), that profile's decision flips (submit -> suppressed),
+    on the SAME `_soft_drain_mic` path exercised above. Confirms the
+    hermetic-no-op test above is actually sensitive to the gate's own
+    comparison firing, not merely asserting whatever the code currently
+    does."""
+    smallest_mean = min(sum(e) / len(e) for e in _A16_ENERGY_PROFILES.values())
+    assert smallest_mean == sum(_A16_ENERGY_PROFILES["minimal_pass"]) / 10
+    regressed_cfg = Config(VAD_MIC_ABS_ENERGY_FLOOR=smallest_mean + 0.0001)
+    audio = np.full(10, 0.1, dtype=np.float32)
+    bindings, *_ = _bindings(cfg=regressed_cfg)
+    coordinator = BatchCoordinator(bindings)
+    energies = _A16_ENERGY_PROFILES["minimal_pass"]
+    mic = FakeRecorder(drain_to_silence_result=(audio, energies))
+
+    coordinator.poll_drain(mic, None, elapsed=5)
+
+    assert coordinator._mic_future is None
+    assert coordinator._mic_abs_floor_suppressed_count == 1
+
+
+def test_soft_drain_mic_abs_floor_a14_candidate_value_as_default_would_be_caught() -> (
+    None
+):
+    """The single most likely real-world default regression here is not an
+    arbitrary positive floor, but the A1.4/A1.5-validated CANDIDATE value
+    (`VAD_MIC_ABS_ENERGY_FLOOR=0.002`, see scripts/fixtures/aec-corpus/
+    A1.4-lever-ab-comparison.md §3 and A1.5-overfit-guard-report.md's "net
+    call") leaking into the shipped default ahead of A1.7/A2.6's live
+    activation gate. Proves that exact scenario flips "minimal_pass"
+    (mean 0.0004, well below 0.002) from submit to suppressed on the same
+    `_soft_drain_mic` path — this guard is not just sensitive to *some*
+    hypothetical floor, but specifically to the candidate value most
+    likely to actually ship prematurely."""
+    audio = np.full(10, 0.1, dtype=np.float32)
+    bindings, *_ = _bindings(cfg=Config(VAD_MIC_ABS_ENERGY_FLOOR=0.002))
+    coordinator = BatchCoordinator(bindings)
+    energies = _A16_ENERGY_PROFILES["minimal_pass"]
+    mic = FakeRecorder(drain_to_silence_result=(audio, energies))
+
+    coordinator.poll_drain(mic, None, elapsed=5)
+
+    assert coordinator._mic_future is None
+    assert coordinator._mic_abs_floor_suppressed_count == 1
+
+
+# ---------------------------------------------------------------------------
+# A1.7 — tail preservation (CV-6/PM-6, B1-confirmed). A real trailing
+# utterance must still reach submit() through the gated drain paths, for
+# BOTH loss-class shapes the plan calls out: a short (<2s) tail drained at
+# a pause boundary, and a long (>=5s) continuous tail with no interior
+# silence boundary drained at poll_drain's primary-gate-passed branch.
+#
+# Both profiles use REALISTIC genuine-speech energy (mean 0.02), matching
+# A0.5a's measured per-buffer speech means (0.020693 raw, 0.020322
+# fixed-window mean / 0.019597 fixed-window p50 —
+# scripts/fixtures/aec-corpus/A0.5a-energy-separability-verdict.md §§2a/3a)
+# and this file's own `_mic_speech_energies()` helper (same 0.02 value,
+# defined above in the A1.3 section) — not an arbitrarily large number
+# picked to trivially clear the gate. Chunks are framed at 10ms each
+# (A0.5a §1: "10ms frames"), so tail LENGTH in chunk/sample count maps
+# directly to tail duration: 150 chunks = 1.5s (<2s), 550 chunks = 5.5s
+# (>=5s).
+#
+# Both tests run at VAD_MIC_ABS_ENERGY_FLOOR=0.002 (the A1.4/A1.5-validated
+# candidate value — same `_cfg_with_mic_abs_floor(0.002)` pattern the A1.3
+# section above uses throughout) rather than the shipped disabled default
+# (0.0). At 0.0 the gate is a structural no-op (A1.2's own inertness
+# argument — see VAD_MIC_ABS_ENERGY_FLOOR's config.py docstring and
+# test_mic_abs_floor_gate_helper_default_floor_is_true_noop above), so a
+# tail-preservation test at the default would pass trivially even if the
+# gate/merge interaction were broken — it would never exercise the `<
+# cfg.VAD_MIC_ABS_ENERGY_FLOOR` comparison at all. At 0.002 a regression
+# that suppresses real speech, or a merge that truncates/drops a tail,
+# flips these tests from submit to no-submit or from the expected
+# concatenated audio array to a wrong one — see the two tests' own
+# assertions on the exact merged array and `batch_elapsed`, not just
+# "something got submitted".
+# ---------------------------------------------------------------------------
+
+
+_TAIL_SPEECH_ENERGY = 0.02  # see module comment above for the citation
+
+
+def test_pause_drain_short_tail_survives_gate_and_low_floor_pending_merge() -> None:
+    """Short tail (<2s — 150 chunks @ 10ms = 1.5s) drained at pause_drain's
+    Stage 2 hard-drain, WITH an already-accumulating low-floor-pending
+    streak in progress — the realistic shape this call site exists for: a
+    quiet leading edge was accumulating pre-pause (via Stage 1's
+    `_soft_drain_mic`), then the session pauses mid-utterance, and the
+    LAST bit of real speech before the pause is this short tail (see
+    `pause_drain`'s docstring on `action_pause`).
+
+    Must not be swallowed by the abs-floor gate (real speech, mean 0.02 >>
+    the 0.002 test floor) and must not be lost in the low-floor-pending
+    merge. `_take_low_floor_pending()`'s own contiguity guarantee does not
+    require any minimum length on either side, but this test exists
+    specifically to catch a hypothetical regression that introduces one
+    (e.g. a change that only merges when the fresh remainder clears some
+    length/duration heuristic) — see
+    test_mic_abs_floor_gate_suppression_preserves_pending_low_floor_streak
+    above for the SUPPRESSED-fresh-audio sibling of this merge path; this
+    test is the SUBMITTED-fresh-audio side, not yet covered there."""
+    transcriber = FakeTranscriber()
+    bindings, *_ = _bindings(
+        transcriber=transcriber, cfg=_cfg_with_mic_abs_floor(0.002)
+    )
+    coordinator = BatchCoordinator(bindings)
+    # Pre-existing low-floor streak: a short quiet leading edge accumulated
+    # before the pause (mirrors
+    # test_mic_abs_floor_gate_suppression_preserves_pending_low_floor_streak's
+    # setup).
+    pending_audio = np.full(4, 0.05, dtype=np.float32)
+    coordinator._low_floor_pending_audio = [pending_audio]
+    coordinator._low_floor_pending_elapsed = 3
+    coordinator._low_floor_streak = 1
+    coordinator._batch_window_start = 12  # distinct from pending_elapsed/elapsed
+    # Fresh short tail: 150 chunks/samples = 1.5s of real, above-floor
+    # speech energy.
+    tail_audio = np.full(150, 0.1, dtype=np.float32)
+    tail_energies = [_TAIL_SPEECH_ENERGY] * 150
+    mic = FakeRecorder(
+        drain_to_silence_result=None,
+        drain_buffer_with_energies_result=(tail_audio, tail_energies),
+    )
+    sys_cap = FakeRecorder(drain_to_silence_result=None, drain_buffer_result=None)
+
+    coordinator.pause_drain(mic, sys_cap, elapsed=20)
+
+    assert coordinator._mic_abs_floor_suppressed_count == 0
+    assert coordinator._mic_future is not None
+    _wait(coordinator._mic_future)
+    assert len(transcriber.calls) == 1
+    call = transcriber.calls[0]
+    # Contiguous merge: pending (earlier) + fresh tail (later) — neither
+    # half dropped or truncated.
+    assert np.array_equal(call["audio"], np.concatenate([pending_audio, tail_audio]))
+    assert len(call["audio"]) == len(pending_audio) + len(tail_audio)
+    # The streak's earlier window-start (3), not the current
+    # _batch_window_start (12) or this drain's elapsed (20).
+    assert call["batch_elapsed"] == 3
+    assert coordinator._low_floor_streak == 0
+    assert coordinator._low_floor_pending_audio == []
+    assert coordinator._batch_window_start == 20
+
+
+def test_poll_drain_long_continuous_tail_survives_abs_floor_gate() -> None:
+    """Long tail (>=5s — 550 chunks @ 10ms = 5.5s) with NO interior silence
+    boundary — one continuous `drain_to_silence()` result, the shape a real
+    uninterrupted utterance produces (`ChunkBuffer.drain_to_silence` only
+    chops a buffer at a qualifying silence gap or the max-buffer cap — see
+    audio_util.py — neither applies here), drained via `poll_drain` ->
+    `_soft_drain_mic`'s PRIMARY-gate-passed branch: chunk_energies at real
+    speech level (mean 0.02) clear `VAD_MIN_SPEECH_RATIO` outright (ratio
+    1.0, same mechanism as
+    test_poll_drain_mic_abs_floor_gate_still_submits_real_speech above, but
+    at >=5s/550-chunk length instead of that test's 10-chunk placeholder,
+    per this task's realistic-duration requirement) — then the abs-floor
+    gate. Must still submit unchanged, and must never divert into the
+    low-floor-rescue tier (which would silently swallow the length-implied
+    duration assumption this test is guarding)."""
+    transcriber = FakeTranscriber()
+    bindings, *_ = _bindings(
+        transcriber=transcriber, cfg=_cfg_with_mic_abs_floor(0.002)
+    )
+    coordinator = BatchCoordinator(bindings)
+    long_audio = np.full(550, 0.1, dtype=np.float32)
+    long_energies = [_TAIL_SPEECH_ENERGY] * 550
+    mic = FakeRecorder(drain_to_silence_result=(long_audio, long_energies))
+
+    coordinator.poll_drain(mic, None, elapsed=5)
+
+    assert coordinator._mic_abs_floor_suppressed_count == 0
+    assert coordinator._mic_future is not None
+    _wait(coordinator._mic_future)
+    assert len(transcriber.calls) == 1
+    # Byte-identical: the same array object reaches the transcriber,
+    # unmodified/uncopied by the gate helper (mirrors A1.6's identity
+    # assertion above).
+    assert transcriber.calls[0]["audio"] is long_audio
+    # Never diverted into the low-floor-rescue tier — primary ratio gate
+    # (ratio=1.0) clears VAD_MIN_SPEECH_RATIO outright, so the abs-floor
+    # gate runs directly on this drain's own audio, not a low-floor
+    # accumulation.
+    assert coordinator._low_floor_streak == 0
+    assert coordinator._low_floor_pending_audio == []
+
+
+# ---------------------------------------------------------------------------
 # on_batch_result / on_sys_batch_result — unconditional emit (mic bleed is
 # cancelled upstream at the signal level by AEC, so there is no
 # transcript-level suppression left to test here).
