@@ -66,7 +66,14 @@ async def test_rotate_segment_submits_sys_before_mic(
     mock_rec.return_value = mock_recorder
 
     mock_sys = _mock_sys_capture()
-    mock_sys.drain_buffer.return_value = np.zeros(4000, dtype=np.float32)
+    # B1.3: _rotate_segment's boundary_drain now drains sys via
+    # drain_buffer_with_energies() (real-speech energies here so the near-
+    # silence gate is a no-op and this test's ordering assertion is
+    # unaffected by it).
+    mock_sys.drain_buffer_with_energies.return_value = (
+        np.zeros(4000, dtype=np.float32),
+        [1.0] * 10,
+    )
     mock_sac.return_value = mock_sys
 
     mock_session_obj = MagicMock()
@@ -107,7 +114,13 @@ async def test_sys_focus_submits_sys_before_mic(
     mock_rec.return_value = mock_recorder
 
     mock_sys = _mock_sys_capture()
-    mock_sys.drain_buffer.return_value = np.zeros(4000, dtype=np.float32)
+    # B1.3: _boundary_drain_unconditional (action_sys_focus) now drains sys
+    # via drain_buffer_with_energies() — real-speech energies keep this
+    # ordering test unaffected by the new near-silence gate.
+    mock_sys.drain_buffer_with_energies.return_value = (
+        np.zeros(4000, dtype=np.float32),
+        [1.0] * 10,
+    )
     mock_sac.return_value = mock_sys
 
     mock_session.return_value = MagicMock()
@@ -164,7 +177,13 @@ async def test_pause_submits_sys_before_mic(mock_session, mock_rec, mock_sac) ->
 
     mock_sys = _mock_sys_capture()
     mock_sys.drain_to_silence.return_value = None
-    mock_sys.drain_buffer.return_value = np.zeros(4000, dtype=np.float32)
+    # B1.3: pause_drain's Stage 2 force-flush now drains sys via
+    # drain_buffer_with_energies() — real-speech energies keep this ordering
+    # test unaffected by the new near-silence gate.
+    mock_sys.drain_buffer_with_energies.return_value = (
+        np.zeros(4000, dtype=np.float32),
+        [1.0] * 10,
+    )
     mock_sac.return_value = mock_sys
 
     mock_session.return_value = MagicMock()
@@ -219,7 +238,10 @@ async def test_pause_still_submits_sys_when_mic_slot_busy(
     mock_sys = _mock_sys_capture()
     mock_sys.drain_to_silence.return_value = None
     sys_leftover = np.zeros(4000, dtype=np.float32)
-    mock_sys.drain_buffer.return_value = sys_leftover
+    # B1.3: pause_drain's Stage 2 force-flush now drains sys via
+    # drain_buffer_with_energies() — real-speech energies keep this test's
+    # busy-mic-slot assertion unaffected by the new near-silence gate.
+    mock_sys.drain_buffer_with_energies.return_value = (sys_leftover, [1.0] * 10)
     mock_sac.return_value = mock_sys
 
     mock_session.return_value = MagicMock()
@@ -247,7 +269,7 @@ async def test_pause_still_submits_sys_when_mic_slot_busy(
             "SYS batch must still be submitted at pause even when the MIC "
             f"slot is busy; got submit_order={submit_order}"
         )
-        mock_sys.drain_buffer.assert_called()
+        mock_sys.drain_buffer_with_energies.assert_called()
         # A NEW sys future must have been created (submission actually
         # succeeded, not just attempted).
         assert (
@@ -351,7 +373,13 @@ async def test_handle_flush_submits_sys_before_mic(
     mock_rec.return_value = mock_recorder
 
     mock_sys = _mock_sys_capture()
-    mock_sys.drain_buffer.return_value = np.zeros(4000, dtype=np.float32)
+    # B1.3: _handle_flush's boundary_drain(check_busy=True) now drains sys
+    # via drain_buffer_with_energies() — real-speech energies keep this
+    # ordering test unaffected by the new near-silence gate.
+    mock_sys.drain_buffer_with_energies.return_value = (
+        np.zeros(4000, dtype=np.float32),
+        [1.0] * 10,
+    )
     mock_sac.return_value = mock_sys
 
     mock_session.return_value = MagicMock()
@@ -402,7 +430,13 @@ async def test_rotate_segment_reap_busy_mic_slot_during_rotation(
     mock_rec.return_value = mock_recorder
 
     mock_sys = _mock_sys_capture()
-    mock_sys.drain_buffer.return_value = np.zeros(4000, dtype=np.float32)
+    # B1.3: _rotate_segment's boundary_drain now drains sys via
+    # drain_buffer_with_energies() — real-speech energies keep this test's
+    # busy-mic-slot assertion unaffected by the new near-silence gate.
+    mock_sys.drain_buffer_with_energies.return_value = (
+        np.zeros(4000, dtype=np.float32),
+        [1.0] * 10,
+    )
     mock_sac.return_value = mock_sys
 
     mock_session.return_value = MagicMock()

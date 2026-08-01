@@ -757,7 +757,13 @@ async def test_flush_sys_failure_surfaces_warning(
     failing_transcriber.transcribe_batch.side_effect = RuntimeError("GPU OOM")
 
     sys_capture = _mock_sys_capture()
-    sys_capture.drain_buffer.return_value = np.zeros(16000, dtype=np.float32)
+    # B1.3: _handle_flush's boundary_drain(check_busy=True) now drains sys
+    # via drain_buffer_with_energies() — real-speech energies keep this
+    # failure-surfacing test unaffected by the new near-silence gate.
+    sys_capture.drain_buffer_with_energies.return_value = (
+        np.zeros(16000, dtype=np.float32),
+        [1.0] * 10,
+    )
 
     async with _app(with_transcriber=True).run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]

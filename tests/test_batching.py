@@ -31,13 +31,16 @@ class FakeRecorder:
         *,
         drain_to_silence_result=None,
         drain_buffer_result=None,
+        drain_buffer_with_energies_result=None,
         buffer_seconds: float = 0.0,
     ) -> None:
         self.drain_to_silence_result = drain_to_silence_result
         self.drain_buffer_result = drain_buffer_result
+        self.drain_buffer_with_energies_result = drain_buffer_with_energies_result
         self.buffer_seconds = buffer_seconds
         self.drain_to_silence_calls: list[dict] = []
         self.drain_buffer_calls = 0
+        self.drain_buffer_with_energies_calls = 0
         self.paused = False
 
     def drain_to_silence(self, **kwargs):
@@ -47,6 +50,26 @@ class FakeRecorder:
     def drain_buffer(self):
         self.drain_buffer_calls += 1
         return self.drain_buffer_result
+
+    def drain_buffer_with_energies(self):
+        """B1.3: the sys force-flush call sites (pause_drain Stage 2,
+        _boundary_drain_unconditional, _boundary_drain_checked) drain via
+        this method now instead of drain_buffer() (drain_buffer() stays in
+        use for mic everywhere, and for sys only at flush_final, which
+        B1.3 deliberately leaves ungated — see batching.py).
+
+        If drain_buffer_with_energies_result is set explicitly, it wins.
+        Otherwise falls back to (drain_buffer_result, real-speech-passing
+        energies) — or None if drain_buffer_result is also None — so every
+        pre-B1.3 test that only ever set drain_buffer_result keeps
+        exercising "real speech, submit unchanged" without per-test edits.
+        """
+        self.drain_buffer_with_energies_calls += 1
+        if self.drain_buffer_with_energies_result is not None:
+            return self.drain_buffer_with_energies_result
+        if self.drain_buffer_result is None:
+            return None
+        return self.drain_buffer_result, [1.0] * 10
 
     def pause(self) -> None:
         self.paused = True
@@ -967,7 +990,7 @@ def test_boundary_drain_respects_mute() -> None:
     coordinator.boundary_drain(mic, sys_cap, elapsed=10)
 
     assert mic.drain_buffer_calls == 0
-    assert sys_cap.drain_buffer_calls == 1
+    assert sys_cap.drain_buffer_with_energies_calls == 1
 
 
 def test_boundary_drain_busy_slot_drops_silently() -> None:
@@ -1033,7 +1056,7 @@ def test_boundary_drain_checked_ignores_mute() -> None:
     coordinator.boundary_drain(mic, sys_cap, elapsed=10, check_busy=True)
 
     assert mic.drain_buffer_calls == 1
-    assert sys_cap.drain_buffer_calls == 1
+    assert sys_cap.drain_buffer_with_energies_calls == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1085,7 +1108,225 @@ def test_pause_drain_ignores_mute() -> None:
     coordinator.pause_drain(mic, sys_cap, elapsed=20)
 
     assert mic.drain_buffer_calls == 1
+    assert sys_cap.drain_buffer_with_energies_calls == 1
+
+
+# ---------------------------------------------------------------------------
+# B1.3 — _sys_gate_helper: near-silence gate for the sys force-flush sites
+# (pause_drain Stage 2, _boundary_drain_unconditional,
+# _boundary_drain_checked). Sys has no low-floor tier / pending-merge (that
+# machinery is mic-only, see _soft_drain_mic) — a plain accept/suppress
+# check reusing _drain_sys_gate_and_submit's exact speech-ratio gate.
+# flush_final's sys flush is deliberately NOT routed through this helper —
+# see the comment at that call site in batching.py and the regression test
+# at the end of this section.
+# ---------------------------------------------------------------------------
+
+
+def _silence_energies() -> list[float]:
+    return [0.0] * 10  # speech_ratio 0.0 — below SYS_VAD_MIN_SPEECH_RATIO
+
+
+def _speech_energies() -> list[float]:
+    return [1.0] * 10  # speech_ratio 1.0 — comfortably passes the gate
+
+
+def test_sys_gate_helper_suppresses_near_silence_and_surfaces_aggregate() -> None:
+    bindings, _, _, _, statuses = _bindings()
+    coordinator = BatchCoordinator(bindings)
+
+    result = coordinator._sys_gate_helper(AUDIO, _silence_energies())
+
+    assert result is None
+    assert coordinator._sys_suppressed_count == 1
+    assert statuses == [("Suppressed 1 near-silence sys buffer(s)", False)]
+
+
+def test_sys_gate_helper_counter_accumulates_across_calls() -> None:
+    """AGGREGATE, not per-drop (B1-confirmed design) — a repeat suppression
+    bumps the same running counter rather than resetting or staying silent
+    on the 2nd+ occurrence."""
+    bindings, _, _, _, statuses = _bindings()
+    coordinator = BatchCoordinator(bindings)
+
+    coordinator._sys_gate_helper(AUDIO, _silence_energies())
+    coordinator._sys_gate_helper(AUDIO, _silence_energies())
+
+    assert coordinator._sys_suppressed_count == 2
+    assert [s[0] for s in statuses] == [
+        "Suppressed 1 near-silence sys buffer(s)",
+        "Suppressed 2 near-silence sys buffer(s)",
+    ]
+
+
+def test_sys_gate_helper_passes_through_real_speech_unchanged() -> None:
+    bindings, _, _, _, statuses = _bindings()
+    coordinator = BatchCoordinator(bindings)
+
+    result = coordinator._sys_gate_helper(AUDIO, _speech_energies())
+
+    assert result is AUDIO
+    assert coordinator._sys_suppressed_count == 0
+    assert statuses == []
+
+
+def test_sys_gate_helper_empty_audio_returns_none() -> None:
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+
+    result = coordinator._sys_gate_helper([], _speech_energies())
+
+    assert result is None
+    assert coordinator._sys_suppressed_count == 0
+
+
+def test_sys_gate_helper_empty_chunk_energies_passes_through() -> None:
+    """Defensive-only case (a real capture always populates one energy per
+    chunk — see drain_buffer_with_energies) — mirrors the `if
+    chunk_energies:` no-op convention _drain_sys_gate_and_submit/
+    _soft_drain_mic already use elsewhere in this file: no gate data means
+    no gating, not a crash and not a suppression."""
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+
+    result = coordinator._sys_gate_helper(AUDIO, [])
+
+    assert result is AUDIO
+    assert coordinator._sys_suppressed_count == 0
+
+
+# ---------------------------------------------------------------------------
+# B1.3 — site wiring. Each of the 3 gated sites: a near-silence sys buffer
+# suppresses (no submit, window-start unchanged, counter increments, exactly
+# one on_status) and a real-speech sys buffer still submits exactly as
+# before this change.
+# ---------------------------------------------------------------------------
+
+
+def test_pause_drain_sys_suppresses_near_silence_buffer() -> None:
+    bindings, _, _, _, statuses = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    coordinator._sys_batch_window_start = 4
+    order = _track_submit_order(coordinator)
+    mic = FakeRecorder(drain_to_silence_result=None, drain_buffer_result=None)
+    sys_cap = FakeRecorder(
+        drain_to_silence_result=None,
+        drain_buffer_with_energies_result=(AUDIO, _silence_energies()),
+    )
+
+    coordinator.pause_drain(mic, sys_cap, elapsed=20)
+
+    assert "sys" not in order
+    assert coordinator._sys_suppressed_count == 1
+    assert statuses == [("Suppressed 1 near-silence sys buffer(s)", False)]
+    # Suppressed — window-start must NOT advance (mirrors
+    # _drain_sys_gate_and_submit's return-before-swap).
+    assert coordinator._sys_batch_window_start == 4
+
+
+def test_pause_drain_sys_still_submits_real_speech() -> None:
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    order = _track_submit_order(coordinator)
+    mic = FakeRecorder(drain_to_silence_result=None, drain_buffer_result=None)
+    sys_cap = FakeRecorder(
+        drain_to_silence_result=None,
+        drain_buffer_with_energies_result=(AUDIO, _speech_energies()),
+    )
+
+    coordinator.pause_drain(mic, sys_cap, elapsed=20)
+
+    assert order == ["sys"]
+    assert coordinator._sys_suppressed_count == 0
+    assert coordinator._sys_batch_window_start == 20
+
+
+def test_boundary_drain_unconditional_sys_suppresses_near_silence_buffer() -> None:
+    bindings, _, _, _, statuses = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    coordinator._sys_batch_window_start = 4
+    order = _track_submit_order(coordinator)
+    mic = FakeRecorder(drain_buffer_result=None)
+    sys_cap = FakeRecorder(
+        drain_buffer_with_energies_result=(AUDIO, _silence_energies())
+    )
+
+    coordinator.boundary_drain(mic, sys_cap, elapsed=10)
+
+    assert "sys" not in order
+    assert coordinator._sys_suppressed_count == 1
+    assert statuses == [("Suppressed 1 near-silence sys buffer(s)", False)]
+    assert coordinator._sys_batch_window_start == 4
+
+
+def test_boundary_drain_unconditional_sys_still_submits_real_speech() -> None:
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    order = _track_submit_order(coordinator)
+    mic = FakeRecorder(drain_buffer_result=None)
+    sys_cap = FakeRecorder(
+        drain_buffer_with_energies_result=(AUDIO, _speech_energies())
+    )
+
+    coordinator.boundary_drain(mic, sys_cap, elapsed=10)
+
+    assert order == ["sys"]
+    assert coordinator._sys_suppressed_count == 0
+    assert coordinator._sys_batch_window_start == 10
+
+
+def test_boundary_drain_checked_sys_suppresses_near_silence_buffer() -> None:
+    bindings, _, _, _, statuses = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    coordinator._sys_batch_window_start = 4
+    order = _track_submit_order(coordinator)
+    mic = FakeRecorder(drain_buffer_result=None)
+    sys_cap = FakeRecorder(
+        drain_buffer_with_energies_result=(AUDIO, _silence_energies())
+    )
+
+    coordinator.boundary_drain(mic, sys_cap, elapsed=10, check_busy=True)
+
+    assert "sys" not in order
+    assert coordinator._sys_suppressed_count == 1
+    assert statuses == [("Suppressed 1 near-silence sys buffer(s)", False)]
+    assert coordinator._sys_batch_window_start == 4
+
+
+def test_boundary_drain_checked_sys_still_submits_real_speech() -> None:
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    order = _track_submit_order(coordinator)
+    mic = FakeRecorder(drain_buffer_result=None)
+    sys_cap = FakeRecorder(
+        drain_buffer_with_energies_result=(AUDIO, _speech_energies())
+    )
+
+    coordinator.boundary_drain(mic, sys_cap, elapsed=10, check_busy=True)
+
+    assert order == ["sys"]
+    assert coordinator._sys_suppressed_count == 0
+    assert coordinator._sys_batch_window_start == 10
+
+
+def test_flush_final_sys_flush_not_gated_by_b13() -> None:
+    """B1.3 deliberately leaves flush_final's sys flush ungated — see the
+    comment on that call site in batching.py: on_status is inert by the
+    time this runs (flush_final's real caller runs after ScarecrowApp has
+    already exit()ed/unmounted), so gating there would create a silent,
+    unsurfaced drop instead of fixing one. Pins the still-raw drain_buffer()
+    call so a future edit can't silently route this site through
+    _sys_gate_helper without deliberately revisiting that decision."""
+    bindings, transcripts, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    sys_cap = FakeRecorder(drain_buffer_result=AUDIO)
+
+    coordinator.flush_final(None, sys_cap)
+
     assert sys_cap.drain_buffer_calls == 1
+    assert sys_cap.drain_buffer_with_energies_calls == 0
+    assert coordinator._sys_suppressed_count == 0
+    assert [t[3] for t in transcripts] == ["sys"]
 
 
 # ---------------------------------------------------------------------------

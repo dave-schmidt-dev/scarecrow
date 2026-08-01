@@ -372,6 +372,94 @@ def test_drain_buffer_returns_none_when_empty(
 
 
 # ---------------------------------------------------------------------------
+# Transcription buffer — drain_buffer_with_energies
+# ---------------------------------------------------------------------------
+
+
+def test_drain_buffer_with_energies_returns_all_audio_and_energies(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """drain_buffer_with_energies returns all buffered audio plus exactly
+    one energy value per chunk (matching input chunk count)."""
+    capture = _make_capture(output_path, mock_sd, mock_sf)
+
+    sample_rate = 48000
+    chunk_a = np.zeros(sample_rate // 2, dtype=np.int16)  # 0.5s
+    chunk_b = np.zeros(sample_rate // 2, dtype=np.int16)  # 0.5s
+    with capture._buffer_lock:
+        capture._audio_chunks.append(chunk_a)
+        capture._chunk_energies.append(0.01)
+        capture._audio_chunks.append(chunk_b)
+        capture._chunk_energies.append(0.02)
+
+    result = capture.drain_buffer_with_energies()
+
+    assert result is not None
+    audio, energies = result
+    assert audio.dtype == np.float32
+    # 1 second total at 16kHz = 16000 samples (allow ±1 for rounding)
+    assert abs(len(audio) - 16000) <= 1
+    assert energies == [0.01, 0.02]
+
+
+def test_drain_buffer_with_energies_clears_buffer(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """drain_buffer_with_energies clears _audio_chunks and _chunk_energies
+    after returning (flush-all semantics)."""
+    capture = _make_capture(output_path, mock_sd, mock_sf)
+
+    chunk = np.zeros(4800, dtype=np.int16)
+    with capture._buffer_lock:
+        capture._audio_chunks.append(chunk)
+        capture._chunk_energies.append(0.03)
+
+    result = capture.drain_buffer_with_energies()
+
+    assert result is not None
+    assert capture._audio_chunks == []
+    assert capture._chunk_energies == []
+
+
+def test_drain_buffer_with_energies_returns_none_when_empty(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """drain_buffer_with_energies returns None when there is no accumulated
+    audio."""
+    capture = _make_capture(output_path, mock_sd, mock_sf)
+
+    result = capture.drain_buffer_with_energies()
+
+    assert result is None
+
+
+def test_drain_buffer_unchanged_by_sibling_method(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """drain_buffer's own return shape/behavior is unaffected by the new
+    drain_buffer_with_energies method existing alongside it."""
+    capture = _make_capture(output_path, mock_sd, mock_sf)
+
+    sample_rate = 48000
+    n_samples = sample_rate
+    rng = np.random.default_rng(42)
+    chunk = rng.integers(-1000, 1000, size=n_samples, dtype=np.int16)
+
+    with capture._buffer_lock:
+        capture._audio_chunks.append(chunk)
+        capture._chunk_energies.append(0.05)
+
+    result = capture.drain_buffer()
+
+    assert result is not None
+    assert isinstance(result, np.ndarray)  # not a tuple — unchanged shape
+    assert result.dtype == np.float32
+    assert abs(len(result) - 16000) <= 1
+    assert capture._audio_chunks == []
+    assert capture._chunk_energies == []
+
+
+# ---------------------------------------------------------------------------
 # Transcription buffer — buffer_seconds
 # ---------------------------------------------------------------------------
 

@@ -784,7 +784,13 @@ async def test_pause_drains_and_pauses_sys_when_mic_absent(
     mock_recorder_cls.return_value = _mock_recorder()
     mock_sys = _mock_sys_capture()
     mock_sys.drain_to_silence.return_value = None
-    mock_sys.drain_buffer.return_value = np.zeros(4000, dtype=np.float32)
+    # B1.3: pause_drain's Stage 2 force-flush now drains sys via
+    # drain_buffer_with_energies() — real-speech energies keep this test
+    # unaffected by the new near-silence gate.
+    mock_sys.drain_buffer_with_energies.return_value = (
+        np.zeros(4000, dtype=np.float32),
+        [1.0] * 10,
+    )
     mock_sac_cls.return_value = mock_sys
     mock_session_cls.return_value = MagicMock()
 
@@ -802,7 +808,7 @@ async def test_pause_drains_and_pauses_sys_when_mic_absent(
         await pilot.pause()
 
         assert app.state is AppState.PAUSED
-        mock_sys.drain_buffer.assert_called()
+        mock_sys.drain_buffer_with_energies.assert_called()
         mock_sys.pause.assert_called_once()
 
 

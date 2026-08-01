@@ -31,6 +31,15 @@ def _mock_sys_capture() -> MagicMock:
     mock.restart_stream.return_value = None
     mock.drain_to_silence.return_value = None
     mock.drain_buffer.return_value = None
+    # B1.3: pause_drain/_boundary_drain_unconditional/_boundary_drain_checked
+    # now drain sys via drain_buffer_with_energies() instead of drain_buffer()
+    # (flush_final's sys flush is the one deliberate exception — still
+    # drain_buffer(), see batching.py). Default to "no buffered audio" so
+    # tests that don't specifically exercise the B1.3 gate behave exactly as
+    # they did when these sites called drain_buffer() — a bare MagicMock
+    # auto-attribute would otherwise return a truthy, non-unpackable Mock and
+    # crash _sys_gate_helper's callers.
+    mock.drain_buffer_with_energies.return_value = None
     return mock
 
 

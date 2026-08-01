@@ -354,6 +354,25 @@ class SystemAudioCapture:
 
         return self._finalize_audio(chunks)
 
+    def drain_buffer_with_energies(self) -> tuple[np.ndarray, list[float]] | None:
+        """Flush-all drain, same as ``drain_buffer``, but also returns the
+        per-chunk RMS energies that ``drain_buffer`` discards.
+
+        Returns ``(audio, chunk_energies)`` — one energy value per input
+        chunk, in order — or ``None`` if the buffer is empty. Audio is
+        returned as float32 normalized to [-1, 1] at 16kHz, matching
+        ``drain_buffer``.
+        """
+        with self._buffer_lock:
+            if not self._audio_chunks:
+                return None
+            chunks = self._audio_chunks.copy()
+            energies = list(self._chunk_energies)
+            self._audio_chunks.clear()
+            self._chunk_energies.clear()
+
+        return self._finalize_audio(chunks), energies
+
     def drain_to_silence(
         self,
         silence_threshold: float = 0.01,

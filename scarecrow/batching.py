@@ -135,6 +135,11 @@ class BatchCoordinator:
         self._low_floor_pending_audio: list[np.ndarray] = []
         self._low_floor_pending_elapsed: int | None = None
         self._low_floor_streak: int = 0
+        # B1.3: aggregate near-silence suppression counter for the sys
+        # force-flush gate (_sys_gate_helper) — see its docstring for the
+        # B1-confirmed INV-6 aggregate-surfacing design. Sys-only; sys has
+        # no low-floor tier so this is a plain counter, not a streak.
+        self._sys_suppressed_count: int = 0
 
     # ------------------------------------------------------------------
     # Drain entry points (poll_drain / boundary_drain / pause_drain)
@@ -267,11 +272,14 @@ class BatchCoordinator:
 
         # Stage 2: force-flush. Sys before mic.
         if sys_cap is not None:
-            sys_audio = sys_cap.drain_buffer()
-            if sys_audio is not None and len(sys_audio) > 0:
-                sys_elapsed = self._sys_batch_window_start
-                self._sys_batch_window_start = elapsed
-                self.submit("sys", sys_audio, sys_elapsed)
+            sys_result = sys_cap.drain_buffer_with_energies()
+            if sys_result is not None:
+                sys_audio, sys_chunk_energies = sys_result
+                sys_audio = self._sys_gate_helper(sys_audio, sys_chunk_energies)
+                if sys_audio is not None and len(sys_audio) > 0:
+                    sys_elapsed = self._sys_batch_window_start
+                    self._sys_batch_window_start = elapsed
+                    self.submit("sys", sys_audio, sys_elapsed)
         if mic is not None:
             audio = mic.drain_buffer()
             # Stage 1 (_soft_drain_mic above) may have left a low-floor
@@ -310,12 +318,15 @@ class BatchCoordinator:
         self._reap_source_future("sys")
         self.reap()
         if sys_cap is not None and not self._bindings.sys_muted():
-            sys_audio = sys_cap.drain_buffer()
-            if sys_audio is not None and len(sys_audio) > 0:
-                sys_elapsed = self._sys_batch_window_start
-                if swap_before_submit:
-                    self._sys_batch_window_start = elapsed
-                self.submit("sys", sys_audio, sys_elapsed)
+            sys_result = sys_cap.drain_buffer_with_energies()
+            if sys_result is not None:
+                sys_audio, sys_chunk_energies = sys_result
+                sys_audio = self._sys_gate_helper(sys_audio, sys_chunk_energies)
+                if sys_audio is not None and len(sys_audio) > 0:
+                    sys_elapsed = self._sys_batch_window_start
+                    if swap_before_submit:
+                        self._sys_batch_window_start = elapsed
+                    self.submit("sys", sys_audio, sys_elapsed)
         if mic is not None and not self._bindings.mic_muted():
             audio = mic.drain_buffer()
             # Merge (never bare-clear) any in-progress low-floor streak
@@ -360,11 +371,14 @@ class BatchCoordinator:
                 if self._bindings.on_status is not None:
                     self._bindings.on_status("Flush queued — sys still transcribing")
             else:
-                sys_audio = sys_cap.drain_buffer()
-                if sys_audio is not None and len(sys_audio) > 0:
-                    sys_elapsed = self._sys_batch_window_start
-                    self._sys_batch_window_start = elapsed
-                    self.submit("sys", sys_audio, sys_elapsed)
+                sys_result = sys_cap.drain_buffer_with_energies()
+                if sys_result is not None:
+                    sys_audio, sys_chunk_energies = sys_result
+                    sys_audio = self._sys_gate_helper(sys_audio, sys_chunk_energies)
+                    if sys_audio is not None and len(sys_audio) > 0:
+                        sys_elapsed = self._sys_batch_window_start
+                        self._sys_batch_window_start = elapsed
+                        self.submit("sys", sys_audio, sys_elapsed)
 
         if not self._reap_source_future("mic"):
             if self._bindings.on_status is not None:
@@ -699,6 +713,66 @@ class BatchCoordinator:
         self._sys_batch_window_start = elapsed
         self.submit("sys", audio, batch_elapsed)
 
+    def _sys_gate_helper(
+        self, audio: np.ndarray, chunk_energies: list[float]
+    ) -> np.ndarray | None:
+        """Binary near-silence gate for the sys force-flush call sites.
+
+        B1.3 (``cluster-2-vad-stt-hallucination-2026-07-31.md`` §1.3):
+        sys has no low-floor tier and no pending-merge (unlike the mic
+        side's ``_soft_drain_mic`` machinery), so this is a plain
+        accept/suppress check — it reuses the exact same speech-ratio
+        gate ``_drain_sys_gate_and_submit`` already applies to the soft
+        (VAD-boundary) sys path, so a force-flushed near-silence buffer
+        (pause/boundary/mute-adjacent) gets the same treatment a
+        soft-drained one would, instead of always being force-submitted
+        unfiltered as it was before this change.
+
+        Returns *audio* unchanged if it should be submitted, or ``None``
+        if it should be suppressed — callers must treat a ``None`` return
+        exactly like ``drain_buffer()`` returning empty (no submit, no
+        window-start advance).
+
+        B1-confirmed INV-6 design: a VAD-gated near-silence buffer IS a
+        dropped frame and must be surfaced, but AGGREGATE only, never
+        per-drop (the observed ~89-buffer baseline would flood the status
+        line). A suppression increments ``self._sys_suppressed_count`` and
+        emits the running total via ``on_status`` once per suppression
+        event — the aggregate is what makes repeated calls non-spammy,
+        not a throttle on the calls themselves.
+
+        Empty ``chunk_energies`` passes through unfiltered rather than
+        suppressing or crashing — defensive only (a real capture always
+        returns one energy per chunk; see ``drain_buffer_with_energies``),
+        mirroring the ``if chunk_energies:`` no-op convention
+        ``_drain_sys_gate_and_submit``/``_soft_drain_mic`` already use
+        elsewhere in this file for the same "no gate data" case.
+        """
+        if len(audio) == 0:
+            return None
+        if not chunk_energies:
+            return audio
+        cfg = self._bindings.cfg
+        energy_floor = cfg.SYS_VAD_SILENCE_THRESHOLD * 0.5
+        speech_chunks = sum(1 for e in chunk_energies if e >= energy_floor)
+        speech_ratio = speech_chunks / len(chunk_energies)
+        if speech_ratio < cfg.SYS_VAD_MIN_SPEECH_RATIO:
+            self._sys_suppressed_count += 1
+            log.debug(
+                "Suppressing near-silence sys force-flush buffer "
+                "(%.0f%% < %.0f%%, total suppressed=%d)",
+                speech_ratio * 100,
+                cfg.SYS_VAD_MIN_SPEECH_RATIO * 100,
+                self._sys_suppressed_count,
+            )
+            if self._bindings.on_status is not None:
+                self._bindings.on_status(
+                    f"Suppressed {self._sys_suppressed_count} near-silence "
+                    "sys buffer(s)"
+                )
+            return None
+        return audio
+
     def drain_sys_before_teardown(
         self, sys_cap: SystemAudioCapture | None, elapsed: int
     ) -> None:
@@ -982,6 +1056,23 @@ class BatchCoordinator:
                     )
 
         # Flush sys audio.
+        #
+        # B1.3 (2026-08-01): deliberately NOT run through _sys_gate_helper,
+        # unlike pause_drain/_boundary_drain_unconditional/
+        # _boundary_drain_checked. This is the shutdown-only tail: its one
+        # real caller is __main__.py's ``finally`` block, which calls
+        # ``app.cleanup_after_exit()`` (default ``include_ui=False``) AFTER
+        # ``_deferred_quit`` has already called ``self.exit()`` — i.e. the
+        # Textual app is unmounted by the time this runs. ``on_status`` ->
+        # ``ScarecrowApp._set_status`` -> ``_sync_info_bar`` early-returns
+        # on ``not self.is_mounted``, so at this call site the gate's
+        # on_status surfacing is inert: the counter would increment and
+        # log.debug would fire, but nothing reaches the user — exactly the
+        # silent-loss INV-6 gap this task exists to close, not a fix. A
+        # false-suppress here is also permanent (last chance, no next
+        # tick), unlike the other three sites where a busy/false-suppressed
+        # buffer just waits for the next poll. Matches the plan's own
+        # "shutdown may be exempt" note (CR-5/CV-6/PM-6).
         if sys_cap is not None:
             sys_audio = sys_cap.drain_buffer()
             if sys_audio is not None and len(sys_audio) > 0:

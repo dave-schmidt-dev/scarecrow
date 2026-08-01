@@ -96,6 +96,8 @@ TEST_FILES=(
   tests/test_efficacy_corpus_schema.py
   tests/test_corpus_replay_seam.py
   tests/test_efficacy_vad_streak_variation.py
+  tests/test_efficacy_speech_preservation.py
+  tests/test_efficacy_knob_sweep.py
 )
 
 PER_TEST_TIMEOUT=120  # seconds per test file
