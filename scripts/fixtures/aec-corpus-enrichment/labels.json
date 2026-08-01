@@ -1,0 +1,10 @@
+{
+  "_comment": "Task A1.5 (Cluster 2) synthetic enrichment corpus -- the B2/A0.4-RESOLVED-to-synthetic-fallback held-out set. PROVISIONAL, not real hardware-captured enrichment; must be revisited before certification/A2.6 sign-off (see README.md). All 5 clips are derived from the 3 pinned scripts/fixtures/aec-corpus/ clips via documented gain/segment transforms in generate_clips.py -- distinct per-buffer energy patterns from their sources, not bit-identical or trivial copies. EXPECTED_SILENCE = no real near-end speech present, any non-empty STT output is a hallucination fragment. EXPECTED_SPEECH = near-end talker present (attenuated or trimmed, but genuine recorded speech), transcript expected. enrichment-speech-quieter.wav (gain x0.10) was added post-advisor-review specifically to probe the recall MARGIN near the 0.002 candidate floor rather than relying solely on enrichment-speech-quiet.wav's more comfortable x0.15 margin.",
+  "labels": {
+    "enrichment-bleed-shifted.wav": "EXPECTED_SILENCE",
+    "enrichment-bleed-quiet-segment.wav": "EXPECTED_SILENCE",
+    "enrichment-speech-quiet.wav": "EXPECTED_SPEECH",
+    "enrichment-speech-segment.wav": "EXPECTED_SPEECH",
+    "enrichment-speech-quieter.wav": "EXPECTED_SPEECH"
+  }
+}
