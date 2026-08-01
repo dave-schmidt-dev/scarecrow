@@ -98,6 +98,7 @@ TEST_FILES=(
   tests/test_efficacy_vad_streak_variation.py
   tests/test_efficacy_speech_preservation.py
   tests/test_efficacy_knob_sweep.py
+  tests/test_efficacy_boundary_drain_driver.py
 )
 
 PER_TEST_TIMEOUT=120  # seconds per test file
