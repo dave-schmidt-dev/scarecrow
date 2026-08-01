@@ -104,10 +104,28 @@ suppressed. It is additive -- reported as an extra section in
 ``_print_report``'s output, computed from data both modes already collect,
 with no change to any existing count.
 
+Pinned reproducibility fixture (Task A0.3, B3/CR-3/CV-7): ``.logs/aec-corpus``
+is gitignored/ephemeral, so every historical count in this docstring and in
+the Cluster 2 plan doc was only ever reproducible by whoever happened to
+still have that local harvest. ``FIXTURE_CORPUS_DIR``
+(``scripts/fixtures/aec-corpus/``) is a checked-in, byte-identical copy of
+that harvest's 3 usable clips (2 ``EXPECTED_SILENCE`` + 1
+``EXPECTED_SPEECH``; the 44-byte empty near-only run is omitted, matching
+``load_labeled_clips``'s zero-frame skip) -- run
+``--corpus-dir scripts/fixtures/aec-corpus`` against it instead of the
+gitignored dir to get a baseline anyone can reproduce from a fresh clone.
+See ``scripts/fixtures/aec-corpus/README.md`` for the validity rule (a run
+is valid iff every ``ClipResult.skipped_buffer_count`` is 0 -- see
+``BufferResult.skipped``'s docstring for what a skip means) and the actual
+recorded mode (a)/(b) numbers against this fixture, with provenance for
+each.
+
 Usage:
     .venv/bin/python scripts/efficacy_hallucination_corpus.py
     .venv/bin/python scripts/efficacy_hallucination_corpus.py \\
         --corpus-dir .logs/aec-corpus
+    .venv/bin/python scripts/efficacy_hallucination_corpus.py \\
+        --corpus-dir scripts/fixtures/aec-corpus   # pinned baseline (A0.3)
     .venv/bin/python scripts/efficacy_hallucination_corpus.py --verbose
     .venv/bin/python scripts/efficacy_hallucination_corpus.py --mode b
     .venv/bin/python scripts/efficacy_hallucination_corpus.py --mode b \\
@@ -135,6 +153,15 @@ from corpus_replay import CorpusReplayMic
 
 DEFAULT_CORPUS_DIR = Path(".logs/aec-corpus")
 LABELS_FILENAME = "labels.json"
+
+# Task A0.3 (B3/CR-3/CV-7): checked-in reproducibility fixture -- a
+# byte-identical copy of 3 clips from the gitignored/ephemeral
+# DEFAULT_CORPUS_DIR harvest (verified via `shasum -a 256` at commit time;
+# see scripts/fixtures/aec-corpus/README.md for the validity rule and the
+# recorded baseline numbers). Not the default -- opt in via
+# `--corpus-dir scripts/fixtures/aec-corpus` -- so DEFAULT_CORPUS_DIR keeps
+# pointing at whatever the operator has actually harvested locally.
+FIXTURE_CORPUS_DIR = Path("scripts/fixtures/aec-corpus")
 
 EXPECTED_SILENCE = "EXPECTED_SILENCE"
 EXPECTED_SPEECH = "EXPECTED_SPEECH"

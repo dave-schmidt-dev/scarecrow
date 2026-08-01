@@ -56,11 +56,23 @@ reimplement any drain/silence-scan logic itself.
 Importable with NO model load and NO CoreAudio access: only stdlib, numpy,
 and read-only imports of ``scarecrow.aec_capture`` (module-level constants
 only — its CoreAudio/livekit calls live inside methods this module never
-calls), ``scarecrow.audio_util``, and ``scarecrow.config``.
+calls), ``scarecrow.audio_util``, ``scarecrow.sys_audio`` (also
+import-safe — see ``CorpusReplaySysCapture``'s docstring), and
+``scarecrow.config``.
+
+Task B3.1 adds ``CorpusReplaySysCapture``, the sys-side counterpart to
+``CorpusReplayMic``: it duck-types (by subclassing, see its docstring)
+``scarecrow.sys_audio.SystemAudioCapture`` the same way ``CorpusReplayMic``
+duck-types ``AudioRecorder``/``EchoCancelledCapture``, so a replayed clip can
+drive ``scarecrow.batching``'s sys drain call sites
+(``poll_drain``/``pause_drain``/``boundary_drain``/``flush_final``) through
+the real ``drain_buffer``/``drain_buffer_with_energies``/``drain_to_silence``
+algorithms, unmodified.
 """
 
 from __future__ import annotations
 
+import threading
 import wave
 from collections.abc import Iterator
 from pathlib import Path
@@ -71,11 +83,12 @@ import numpy as np
 from scarecrow import config as _config_module
 from scarecrow.aec_capture import APM_SAMPLE_RATE, FRAME_MS, FRAME_SAMPLES
 from scarecrow.audio_util import ChunkBuffer
+from scarecrow.sys_audio import SystemAudioCapture
 
 if TYPE_CHECKING:
     from scarecrow.config import Config
 
-__all__ = ["CorpusReplayMic", "load_corpus_clip"]
+__all__ = ["CorpusReplayMic", "CorpusReplaySysCapture", "load_corpus_clip"]
 
 
 def load_corpus_clip(path: Path) -> tuple[np.ndarray, int]:
@@ -310,3 +323,246 @@ class CorpusReplayMic:
         tail = self.drain_buffer()
         if tail is not None and len(tail) > 0:
             yield tail, []
+
+
+# Sys-side callback "block" convention this replay uses for chunking fed
+# audio into ``_audio_chunks``/``_chunk_energies``. Unlike mic
+# (``scarecrow.aec_capture.FRAME_SAMPLES`` — a fixed 10ms/160-sample AEC
+# frame constant), ``SystemAudioCapture`` has NO fixed chunk-size constant
+# of its own: its real chunks are whatever blocksize PortAudio's
+# ``InputStream`` callback happens to deliver, which is device-dependent
+# and not configured anywhere in ``sys_audio.py`` (no ``blocksize=`` kwarg
+# is passed to ``sd.InputStream`` — see its ``start()``/``restart_stream()``).
+# 100ms mirrors the chunk size ``tests/test_sys_audio.py``'s own
+# ``drain_to_silence`` fixtures already use for this exact reason
+# (``test_drain_to_silence_finds_boundary``'s ``chunk_samples = 4800`` @
+# 48kHz == 100ms) — an established project convention for a synthetic sys
+# chunk size, not a real device constant.
+_SYS_CHUNK_MS = 100.0
+
+
+class CorpusReplaySysCapture(SystemAudioCapture):
+    """Fake sys-slot that replays a pre-recorded clip through a real
+    ``SystemAudioCapture`` transcription buffer.
+
+    Duck-typed to the ``SystemAudioCapture`` surface ``scarecrow.batching``
+    drives (``drain_buffer`` / ``drain_buffer_with_energies`` /
+    ``drain_to_silence`` — see ``_soft_drain_sys``, ``_drain_sys_gate_and_submit``,
+    ``pause_drain``, ``_boundary_drain_unconditional``,
+    ``_boundary_drain_checked``, ``flush_final`` in ``scarecrow/batching.py``)
+    — sibling to ``CorpusReplayMic`` above, same PM-3 faithfulness goal
+    (drive the REAL production drain algorithm, never reimplement it here).
+
+    UNLIKE ``CorpusReplayMic`` (which composes over a real ``ChunkBuffer`` —
+    the shared component ``AudioRecorder``/``EchoCancelledCapture`` both
+    delegate to), ``SystemAudioCapture`` owns its transcription buffer
+    directly: ``_audio_chunks``/``_chunk_energies``/``_buffer_lock`` are
+    plain instance attributes, and ``drain_buffer``/
+    ``drain_buffer_with_energies``/``drain_to_silence``/``_finalize_audio``
+    are ordinary bound methods on ``SystemAudioCapture`` itself (see
+    ``sys_audio.py``'s own "TODO: extract shared AudioBuffer with
+    recorder.py" — this class predates that refactor). There is no
+    ``ChunkBuffer``-equivalent component to compose over here.
+
+    So this class SUBCLASSES ``SystemAudioCapture`` instead, and
+    deliberately never calls ``SystemAudioCapture.__init__`` (which opens a
+    real ``sounddevice.InputStream`` + ``soundfile.SoundFile`` — hardware
+    and disk this harness must never touch). ``__init__`` below hand-sets
+    only the five instance attributes ``drain_buffer``/
+    ``drain_buffer_with_energies``/``drain_to_silence``/``_finalize_audio``
+    actually read, confirmed by reading every line of those four methods in
+    ``sys_audio.py``: ``_audio_chunks``, ``_chunk_energies``,
+    ``_buffer_lock``, ``_sample_rate``, ``_stt_sample_rate`` — no stream, no
+    device, no writer thread, no output path is ever touched. Every drain
+    call on an instance of this class is then LITERALLY
+    ``SystemAudioCapture``'s own inherited bound method — zero
+    reimplementation, zero drift risk if ``sys_audio.py``'s drain logic
+    changes (a future signature/behavior change either still works
+    unmodified here, via inheritance, or breaks loudly with an
+    ``AttributeError`` on a genuinely new dependency, never a silent
+    divergence). This also means ``drain_to_silence``'s ``min_buffer_seconds``
+    guard (and its other three params) need no manual forwarding at all —
+    inheritance carries the exact real signature and defaults verbatim.
+
+    Import-safety note: ``scarecrow.sys_audio`` only imports
+    ``sounddevice``/``soundfile`` inside methods this class never calls
+    (``__init__``, ``start``, ``restart_stream``) — see its
+    ``TYPE_CHECKING``-only imports at module scope — so importing
+    ``SystemAudioCapture`` here, and subclassing it, requires neither
+    package to be installed, matching this module's own "NO model load and
+    NO CoreAudio access at import time" invariant.
+
+    Unlike ``CorpusReplayMic``, which feeds frames incrementally by design
+    (see its module-docstring "DEVIATION" section — a whole-clip preload
+    drains as a single giant buffer, defeating the point of that harness),
+    this class defaults to an eager, ``preload=True`` full-clip load: the
+    Task A0.6 event driver (``_replay_clip_with_injected_drain``) only ever
+    calls ``feed_next_interval()`` on the *mic* slot it drives — *sys_cap*
+    is passed through untouched to whichever ``_DRAIN_DISPATCH`` entry fires
+    (confirmed by reading ``scripts/efficacy_hallucination_corpus.py``: no
+    call site ever invokes a feed/append method on *sys_cap*) — so a sys
+    replay driven through that shared driver must already hold its audio
+    before the driver runs, exactly like
+    ``tests/test_efficacy_boundary_drain_driver.py``'s ``_mock_sys_capture()``
+    fixture, whose ``drain_buffer_with_energies`` is stubbed with a static
+    ``.return_value`` set up front. ``preload=False``
+    is available for a future incremental-feed use (e.g. Task B3.2's sys
+    gate measurement, mirroring ``CorpusReplayMic.iter_drained_buffers``) —
+    call ``feed_next_interval()`` directly in that mode.
+    """
+
+    def __init__(
+        self,
+        clip: str | Path | np.ndarray,
+        cfg: Config | None = None,
+        *,
+        sample_rate: int = APM_SAMPLE_RATE,
+        chunk_ms: float = _SYS_CHUNK_MS,
+        preload: bool = True,
+    ) -> None:
+        """Build a replay sys-capture from a corpus clip.
+
+        Args:
+            clip: Either a path to a 16-bit PCM mono WAV clip at
+                *sample_rate*, or an already-decoded float32 ``[-1, 1]``
+                numpy array assumed to already be at *sample_rate*.
+            cfg: Config to source ``VAD_POLL_INTERVAL_MS`` from for
+                ``feed_next_interval()``'s default cadence — the SAME
+                interval drives both sys and mic ticks in the live app
+                (``scarecrow.batching.poll_drain`` drains sys then mic
+                every tick). Defaults to the shared module-level
+                ``scarecrow.config.config``.
+            sample_rate: Both the assumed input rate AND the internal
+                ``_sample_rate``/``_stt_sample_rate`` this replay reports —
+                keeping them equal means ``_finalize_audio``'s own
+                ``if self._sample_rate != self._stt_sample_rate`` guard
+                never resamples, the same "src == dst, no resample" trick
+                ``CorpusReplayMic`` uses and for the identical reason:
+                resampling here would corrupt the very samples a
+                downstream efficacy measurement depends on. Defaults to
+                ``APM_SAMPLE_RATE`` (16kHz) since that's what a
+                ``CorpusReplayMic``-shaped clip is already at; a real
+                ``SystemAudioCapture`` typically runs its device at 48kHz
+                and downsamples on drain, but no real sys corpus (recorded
+                at any rate) exists in this project yet — see B3.2.
+            chunk_ms: Simulated per-callback chunk size in milliseconds —
+                see ``_SYS_CHUNK_MS``'s module-level comment for why this
+                is a harness convention, not a real device constant.
+            preload: If True (default), the entire clip is appended to the
+                buffer immediately — see the class docstring for why this
+                is the right default for driving
+                ``_replay_clip_with_injected_drain``. If False, nothing is
+                appended at construction; call ``feed_next_interval()``
+                to push batches in incrementally.
+
+        Raises:
+            ValueError: if a WAV clip's sample rate does not match
+                *sample_rate* — resampling here would corrupt the corpus,
+                so a mismatched-rate file is refused rather than silently
+                resampled (mirrors ``CorpusReplayMic``'s same guard).
+        """
+        # Deliberately NOT calling SystemAudioCapture.__init__ — see the
+        # class docstring's import-safety / no-hardware rationale.
+        self._audio_chunks: list[np.ndarray] = []
+        self._chunk_energies: list[float] = []
+        self._buffer_lock = threading.Lock()
+        self._sample_rate = sample_rate
+        self._stt_sample_rate = sample_rate
+
+        self._cfg = cfg or _config_module.config
+        self._chunk_samples = max(1, round(sample_rate * chunk_ms / 1000))
+
+        if isinstance(clip, np.ndarray):
+            audio = np.asarray(clip, dtype=np.float32)
+        else:
+            audio, clip_sample_rate = load_corpus_clip(Path(clip))
+            if audio.size > 0 and clip_sample_rate != sample_rate:
+                raise ValueError(
+                    f"CorpusReplaySysCapture: clip {clip!r} is "
+                    f"{clip_sample_rate}Hz, expected {sample_rate}Hz — "
+                    "refusing to resample a corpus clip (would corrupt the "
+                    "samples a downstream efficacy analysis depends on)"
+                )
+
+        self._frames = self._split_frames(audio, self._chunk_samples)
+        self._next_frame_idx = 0
+
+        if preload:
+            self._append_frames(self._frames)
+            self._next_frame_idx = len(self._frames)
+
+    @staticmethod
+    def _split_frames(
+        audio: np.ndarray, chunk_samples: int
+    ) -> list[tuple[np.ndarray, float]]:
+        """Split *audio* into ``chunk_samples``-sized int16 chunks, paired
+        with an RMS energy computed the SAME way ``SystemAudioCapture``'s
+        real callback does (``sys_audio.py``'s ``_callback_inner``: RMS of
+        the int16-quantized mono samples normalized to ``[-1, 1]``, not the
+        raw float32 clip's own RMS) — so int16 quantization noise is
+        captured identically to a live recording, matching what
+        ``_audio_chunks``/``_chunk_energies`` actually hold in production
+        (int16 arrays, RMS of their float32-normalized form).
+
+        A trailing partial chunk (fewer than ``chunk_samples`` samples) is
+        dropped, mirroring ``CorpusReplayMic._split_frames``'s "no
+        leftover-carry for a fixed-length replay clip" rationale.
+        """
+        n_chunks = len(audio) // chunk_samples
+        frames = []
+        for i in range(n_chunks):
+            start = i * chunk_samples
+            chunk_f32 = audio[start : start + chunk_samples]
+            chunk_i16 = np.clip(
+                np.round(chunk_f32.astype(np.float64) * 32768.0), -32768, 32767
+            ).astype(np.int16)
+            rms = float(np.sqrt(np.mean((chunk_i16.astype(np.float32) / 32768.0) ** 2)))
+            frames.append((chunk_i16, rms))
+        return frames
+
+    def _append_frames(self, frames: list[tuple[np.ndarray, float]]) -> None:
+        """Append pre-split ``(chunk, rms)`` pairs to the buffer, one at a
+        time under ``_buffer_lock`` — mirrors ``_callback_inner``'s own
+        per-callback ``with self._buffer_lock: self._audio_chunks.append(...)``
+        pattern rather than a single bulk-locked extend."""
+        for chunk, rms in frames:
+            with self._buffer_lock:
+                self._audio_chunks.append(chunk)
+                self._chunk_energies.append(rms)
+
+    def feed_next_interval(self, poll_interval_ms: float | None = None) -> bool:
+        """Append the next poll-interval's worth of pre-split chunks.
+
+        Simulates one ``VAD_POLL_INTERVAL_MS`` tick of live sys audio
+        arriving between two ``BatchCoordinator.poll_drain`` calls — see
+        ``CorpusReplayMic.feed_next_interval`` for the mic-side sibling
+        this mirrors. Only useful when constructed with ``preload=False``;
+        a harmless no-op-returning-``False`` once the (already-preloaded)
+        clip is exhausted otherwise.
+
+        Args:
+            poll_interval_ms: Override for the poll interval; defaults to
+                ``self._cfg.VAD_POLL_INTERVAL_MS`` (the same interval that
+                drives sys AND mic ticks together in the live app).
+
+        Returns:
+            True if any chunks were appended, False if the clip is
+            exhausted.
+        """
+        if poll_interval_ms is None:
+            poll_interval_ms = self._cfg.VAD_POLL_INTERVAL_MS
+        chunk_ms = self._chunk_samples / self._sample_rate * 1000
+        batch_size = max(1, round(poll_interval_ms / chunk_ms))
+
+        start = self._next_frame_idx
+        end = min(start + batch_size, len(self._frames))
+        if end <= start:
+            return False
+        self._append_frames(self._frames[start:end])
+        self._next_frame_idx = end
+        return True
+
+    # -- duck-typed sys-slot surface (drain_buffer / drain_buffer_with_energies /
+    # drain_to_silence / buffer_seconds) is inherited verbatim from
+    # SystemAudioCapture — see the class docstring for why nothing is
+    # overridden or forwarded here.

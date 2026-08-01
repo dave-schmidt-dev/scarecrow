@@ -39,7 +39,7 @@ import pytest
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
-from corpus_replay import CorpusReplayMic  # noqa: E402
+from corpus_replay import CorpusReplayMic, CorpusReplaySysCapture  # noqa: E402
 from efficacy_hallucination_corpus import (  # noqa: E402
     EXPECTED_SPEECH,
     BufferResult,
@@ -275,6 +275,149 @@ def test_source_agnostic_driver_captures_sys_via_executor_route() -> None:
         "no sys submission via the executor.submit() route"
     )
     assert len(submissions["sys"][0]) == len(sys_audio)
+
+
+# ---------------------------------------------------------------------------
+# Task B3.1: a REAL CorpusReplaySysCapture (not tests.helpers' MagicMock
+# fixture) reproduces a known sys drain/submit sequence through the same
+# driver the two tests above only proved captures a mock's plumbing.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "inject_kind",
+    ["pause", "boundary_unconditional", "boundary_checked", "flush_final"],
+)
+def test_real_sys_replay_lands_a_submission_at_every_non_poll_call_site(
+    inject_kind: str,
+) -> None:
+    """A REAL ``CorpusReplaySysCapture`` -- backed by the actual inherited
+    ``SystemAudioCapture.drain_buffer``/``drain_buffer_with_energies``/
+    ``drain_to_silence`` algorithms, not a canned ``MagicMock`` return
+    value -- must land exactly one sys submission when injected at each of
+    the four non-poll call sites this module exists to cover. Unlike the
+    ``mock_sys`` tests above (which stub ONE drain method's return value
+    per test and never exercise the sys VAD speech-ratio gate or the
+    min_buffer_seconds guard at all), the sys_cap here is a fully
+    preloaded, gate-passing clip -- the SAME real algorithm path a live
+    session's sys buffer takes."""
+    cfg = Config()
+    mic_audio = _loud_clip(seconds=0.5)
+    # Long enough to clear SYS_VAD_MIN_BUFFER_SECONDS (2.0s default) and
+    # loud enough to clear the sys speech-ratio gate (_sys_gate_helper /
+    # _drain_sys_gate_and_submit) at every one of the four call sites.
+    sys_audio_clip = _loud_clip(seconds=3.0, freq_hz=300.0)
+
+    coordinator, submissions = _build_full_gated_coordinator(cfg)
+    sys_cap = CorpusReplaySysCapture(sys_audio_clip, cfg=cfg)
+
+    _replay_clip_with_injected_drain(
+        mic_audio,
+        cfg,
+        coordinator,
+        inject_kind=inject_kind,
+        inject_after_ticks=2,
+        sys_cap=sys_cap,
+    )
+
+    sys_submissions = submissions.get("sys", [])
+    assert len(sys_submissions) == 1, (
+        f"injecting {inject_kind!r} mid-clip with a REAL "
+        f"CorpusReplaySysCapture produced {len(sys_submissions)} sys "
+        "submission(s), expected exactly 1 -- either the injected call "
+        "site failed to drain/submit the real sys buffer, or the sys "
+        "speech-ratio gate incorrectly suppressed a loud, gate-passing "
+        "clip"
+    )
+    # The full 3s clip (minus at most one trailing sub-chunk dropped by
+    # CorpusReplaySysCapture's frame-splitting) must have been submitted
+    # in one piece -- none of these four call sites gate on buffer length,
+    # only on the sys speech-ratio (which this loud clip clears).
+    submitted_seconds = len(sys_submissions[0]) / cfg.SAMPLE_RATE
+    assert submitted_seconds == pytest.approx(3.0, abs=0.11)
+
+
+def test_real_sys_replay_min_buffer_seconds_guard_suppresses_a_short_clip() -> None:
+    """A real sys buffer shorter than SYS_VAD_MIN_BUFFER_SECONDS must never
+    produce a submission via the soft (VAD-boundary) sys drain path
+    (``_soft_drain_sys`` -> ``_drain_sys_gate_and_submit`` ->
+    ``drain_to_silence(..., min_buffer_seconds=cfg.SYS_VAD_MIN_BUFFER_SECONDS)``)
+    -- proving the min_buffer_seconds guard survives all the way through a
+    real ``CorpusReplaySysCapture`` replay, not just a direct unit-level
+    ``drain_to_silence()`` call (see
+    ``tests/test_corpus_replay_sys_seam.py`` for that narrower check)."""
+    cfg = Config()
+    assert cfg.SYS_VAD_MIN_BUFFER_SECONDS > 0.5
+    short_sys_clip = _loud_clip(seconds=0.5, freq_hz=300.0)
+
+    coordinator, submissions = _build_full_gated_coordinator(cfg)
+    sys_cap = CorpusReplaySysCapture(short_sys_clip, cfg=cfg)
+
+    # Poll ticks only (no force-flush injection) exercise the soft
+    # drain_to_silence path, which is where the guard applies.
+    elapsed = 0
+    tick_ms = cfg.VAD_POLL_INTERVAL_MS
+    for _ in range(3):
+        elapsed += tick_ms
+        coordinator.poll_drain(None, sys_cap, elapsed)
+
+    assert submissions.get("sys", []) == [], (
+        "a sys buffer shorter than SYS_VAD_MIN_BUFFER_SECONDS produced a "
+        "submission via poll_drain -- the min_buffer_seconds guard did "
+        "not survive the real CorpusReplaySysCapture replay"
+    )
+    # The audio must still be sitting in the buffer, untouched -- the
+    # guard blocks the drain, it does not discard anything.
+    assert sys_cap.buffer_seconds == pytest.approx(0.5, abs=0.01)
+
+
+def test_real_sys_replay_poll_drain_lands_a_submission_at_a_silence_boundary() -> None:
+    """The steady-state path -- ``poll_drain`` -> ``_soft_drain_sys`` ->
+    ``_drain_sys_gate_and_submit`` -> ``drain_to_silence``'s own
+    boundary-scan -- must actually land a submission, not just be
+    exercised in suppression mode (the min_buffer_seconds guard test
+    above only proves it can say no).
+
+    Unlike the parametrized force-flush test, NO drain is injected here --
+    the sys buffer is preloaded with a clip shaped to cross
+    ``drain_to_silence``'s own silence boundary on an ordinary poll tick:
+    speech long enough to clear ``SYS_VAD_MIN_BUFFER_SECONDS`` (2.0s
+    default), followed by trailing near-silence longer than
+    ``SYS_VAD_MIN_SILENCE_MS`` (1250ms default) converts to whole
+    100ms chunks (``CorpusReplaySysCapture``'s chunk size) -- 13 chunks
+    (1.3s) minimum, given 1.6s of margin here."""
+    cfg = Config()
+    speech = _loud_clip(seconds=2.5, freq_hz=300.0)
+    silence = np.zeros(int(1.6 * cfg.SAMPLE_RATE), dtype=np.float32)
+    sys_audio_clip = np.concatenate([speech, silence])
+
+    coordinator, submissions = _build_full_gated_coordinator(cfg)
+    sys_cap = CorpusReplaySysCapture(sys_audio_clip, cfg=cfg)
+
+    elapsed = 0
+    tick_ms = cfg.VAD_POLL_INTERVAL_MS
+    for _ in range(3):
+        elapsed += tick_ms
+        coordinator.poll_drain(None, sys_cap, elapsed)
+
+    sys_submissions = submissions.get("sys", [])
+    assert len(sys_submissions) == 1, (
+        "a real CorpusReplaySysCapture holding a speech-then-silence clip "
+        f"produced {len(sys_submissions)} sys submission(s) via poll_drain, "
+        "expected exactly 1 -- either drain_to_silence never found the "
+        "silence boundary, or the speech-ratio gate incorrectly suppressed "
+        "a clip that is 61% speech by chunk count (well above the 5% "
+        "SYS_VAD_MIN_SPEECH_RATIO default)"
+    )
+    submitted_seconds = len(sys_submissions[0]) / cfg.SAMPLE_RATE
+    assert submitted_seconds == pytest.approx(4.1, abs=0.11), (
+        "drain_to_silence's silence_end==0 special case (trim-only, no "
+        "submission) should not have fired here -- the boundary scan "
+        "should find the silence run starting mid-buffer (after the "
+        "speech), not reaching all the way back to the start of the "
+        "buffer, so the whole 4.1s clip (2.5s speech + 1.6s trailing "
+        "silence) should drain in one piece"
+    )
 
 
 # ---------------------------------------------------------------------------
