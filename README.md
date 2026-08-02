@@ -487,31 +487,37 @@ Detailed error output is written to `~/.cache/scarecrow/debug.log`. Check this f
 
 ```
 scarecrow/
-  __main__.py        # entry point (`python -m scarecrow`), daemon readiness bootstrap, startup output
-  _coreaudio.py      # low-level CoreAudio/CoreFoundation ctypes helpers (process tap, device config)
-  aec_capture.py     # signal-level AEC: mic+tap aggregate + WebRTC AEC3 echo cancellation
-  app.py             # Textual TUI application, VAD scheduling, AEC/STT source routing, notes pane
-  app.tcss           # TUI stylesheet
-  audio_tap.py       # macOS Process Tap API — system audio capture + mic+tap AEC aggregate
-  audio_util.py      # shared audio finalize (resample) + ChunkBuffer VAD-drain buffer
-  batching.py        # BatchCoordinator: VAD batch drain/submit/reap orchestration (from app.py)
-  capture.py         # builds mic recorder + sys capture per segment and across rotation (from app.py)
-  config.py          # constants and default configuration (VAD, summarizer, session settings)
-  devices.py         # audio-device enumeration, input-device switching, device-refresh (from app.py)
-  diarizer.py        # post-session speaker diarization via pyannote-audio; label_events()
-  html_report.py     # renders summary.html from summary.md + transcript events (no LLM calls)
-  pdf_report.py      # digest summary.pdf via WeasyPrint (graceful skip on render failure)
-  recorder.py        # sounddevice InputStream audio capture + WAV writing
-  runtime.py         # local process environment and HF offline setup
-  session.py         # timestamped session directories and transcript JSONL files
-  shutdown.py        # cleanup/teardown step logic driving cleanup_after_exit (from app.py)
-  speaker_review.py  # interactive post-diarization speaker-cluster review (stdin/stdout injectable)
-  summarizer.py      # LLM summarization (GGUF/llama.cpp default, MLX fallback); permanent-context loading
-  summary_review.py  # interactive post-call summary review helpers
-  sys_audio.py       # system audio capture (WAV archival + VAD drain buffer for transcription)
-  task_review.py     # interactive post-call task review with LLM-assisted refinement
-  transcriber.py     # VAD batching and speech-stack daemon client for transcription
-  two_column_view.py # time-bucketed two-column transcript view (pure Rich rendering, no Textual)
+  __main__.py           # entry point (`python -m scarecrow`), daemon readiness bootstrap, startup output
+  _coreaudio.py         # low-level CoreAudio/CoreFoundation ctypes helpers (process tap, device config)
+  _pdf_render_worker.py # subprocess worker for WeasyPrint PDF render (timeout + resource isolation)
+  aec_capture.py        # signal-level AEC: mic+tap aggregate + WebRTC AEC3 echo cancellation
+  app.py                # Textual TUI application, VAD scheduling, AEC/STT source routing, notes pane
+  app.tcss              # TUI stylesheet
+  audio_tap.py          # macOS Process Tap API — system audio capture + mic+tap AEC aggregate
+  audio_util.py         # shared audio finalize (resample) + ChunkBuffer VAD-drain buffer
+  batching.py           # BatchCoordinator: VAD batch drain/submit/reap orchestration (from app.py)
+  capture.py            # builds mic recorder + sys capture per segment and across rotation (from app.py)
+  config.py             # constants and default configuration (VAD, summarizer, session settings)
+  devices.py            # audio-device enumeration, input-device switching, device-refresh (from app.py)
+  diarizer.py           # post-session speaker diarization via pyannote-audio; label_events()
+  html_report.py        # renders summary.html from summary.md + transcript events (no LLM calls)
+  pdf_report.py         # digest summary.pdf via WeasyPrint (graceful skip on render failure)
+  pipeline.py           # post-session cleanup sequence (stop, finalize, compress, diarize, summarize)
+  recorder.py           # sounddevice InputStream audio capture + WAV writing
+  runtime.py            # local process environment and HF offline setup
+  segments.py           # segment-boundary enumeration and metadata consolidation (shared leaf)
+  session.py            # timestamped session directories and transcript JSONL files
+  shutdown.py           # cleanup/teardown step logic driving cleanup_after_exit (from app.py)
+  speaker_bootstrap.py  # speaker library management (import/label/prune/rebuild from diarization)
+  speaker_library.py    # voice fingerprint storage and threshold calibration (per-person embeddings)
+  speaker_recall.py     # speaker recall helpers (prior-session hint lookup)
+  speaker_review.py     # interactive post-diarization speaker-cluster review (stdin/stdout injectable)
+  summarizer.py         # LLM summarization (GGUF/llama.cpp default, MLX fallback); permanent-context loading
+  summary_review.py     # interactive post-call summary review helpers
+  sys_audio.py          # system audio capture (WAV archival + VAD drain buffer for transcription)
+  task_review.py        # interactive post-call task review with LLM-assisted refinement
+  transcriber.py        # VAD batching and speech-stack daemon client for transcription
+  two_column_view.py    # time-bucketed two-column transcript view (pure Rich rendering, no Textual)
 assets/
   scarecrow-icon.svg # app icon
 scripts/
