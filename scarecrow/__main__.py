@@ -6,6 +6,7 @@ import contextlib
 import logging
 import logging.handlers
 import os
+import signal
 import sys
 import time
 from datetime import datetime
@@ -584,6 +585,24 @@ def main() -> None:
         session_dir_name=session_dir_name,
         debug=debug_mode,
     )
+
+    # SIGTERM/SIGHUP (a plain `kill`, or a terminal window closing) have no
+    # handler by default, so Python kills the process immediately -- the
+    # `finally` block below (which flushes audio, finalizes the session, and
+    # closes the WAV files) never runs, and if the parent shell already
+    # exited the process just gets silently re-parented to launchd instead
+    # of dying at all, left recording indefinitely. Ctrl+C (SIGINT) already
+    # works correctly because Python's *default* SIGINT handler raises
+    # KeyboardInterrupt, which unwinds out of `app.run()`'s asyncio loop into
+    # the `except`/`finally` below -- mirror that exact behavior for
+    # SIGTERM/SIGHUP instead of adding a second, different shutdown path.
+    def _raise_keyboard_interrupt(_signum, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, _raise_keyboard_interrupt)
+
     try:
         app.run()
     except KeyboardInterrupt:

@@ -105,6 +105,61 @@ def test_main_finally_uses_app_cleanup_hook(tmp_path: Path) -> None:
     fake_app.post_exit_cleanup.assert_called_once_with()
 
 
+def test_main_registers_sigterm_handler_that_triggers_cleanup(tmp_path: Path) -> None:
+    """SIGTERM (a plain `kill`, or a terminal window closing) must trigger the
+    same clean-shutdown path as Ctrl+C, not Python's default immediate-kill
+    disposition, which skips the `finally` block entirely.
+
+    2026-08-02 incident: a live `scarecrow` process survived its terminal
+    window closing, got silently re-parented to launchd, and kept recording
+    for ~50 minutes with the WAV files never finalized -- root cause was
+    SIGTERM having no handler at all.
+    """
+    import signal
+
+    from scarecrow import __main__
+
+    fake_transcriber = MagicMock()
+    fake_transcriber.prepare.return_value = None
+    fake_app = MagicMock()
+    fake_app._discard_mode = False
+    fake_app._shutdown_summary = ""
+
+    captured_handlers = {}
+
+    def fake_signal(sig, handler):
+        captured_handlers[sig] = handler
+
+    def fake_run():
+        # Simulate an external `kill`/window-close arriving mid-run.
+        captured_handlers[signal.SIGTERM](signal.SIGTERM, None)
+
+    fake_app.run.side_effect = fake_run
+
+    with (
+        patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
+        patch("scarecrow.__main__.Path.home", return_value=tmp_path),
+        patch("scarecrow.audio_tap.create_system_tap", return_value=None),
+        patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
+        patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
+        patch("scarecrow.__main__._wait_for_enter_or_timeout"),
+        patch(
+            "scarecrow.__main__.signal.signal", side_effect=fake_signal
+        ) as mock_signal,
+    ):
+        __main__.main()  # must not raise -- the handler's KeyboardInterrupt is caught
+
+    registered_signals = {call.args[0] for call in mock_signal.call_args_list}
+    assert signal.SIGTERM in registered_signals
+    if hasattr(signal, "SIGHUP"):
+        assert signal.SIGHUP in registered_signals
+
+    # The SIGTERM-triggered exit must go through the exact same cleanup path
+    # as a normal quit (same assertions as the KeyboardInterrupt test above).
+    fake_app.cleanup_after_exit.assert_called_once_with()
+    fake_app.post_exit_cleanup.assert_called_once_with()
+
+
 def test_main_builds_mic_tap_aggregate_before_scarecrow_app(tmp_path: Path) -> None:
     """The mic+tap aggregate (signal-level AEC) must be built and its
     sounddevice index resolved BEFORE ScarecrowApp is constructed — i.e.
