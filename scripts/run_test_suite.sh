@@ -87,6 +87,7 @@ TEST_FILES=(
   tests/test_tui_snapshots.py
   tests/test_coreaudio_helpers.py
   tests/test_html_report.py
+  tests/test_footer_marker.py
   tests/test_speaker_review.py
   tests/test_pdf_report.py
   tests/test_speaker_library.py
