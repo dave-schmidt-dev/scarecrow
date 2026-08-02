@@ -11,7 +11,7 @@
 > requirements; they hold across every future change.
 
 ### INV-1 — A recording's audio file is never read (compressed, summarized, diarized) until its writer thread has flushed and durably closed it; an unclean close marks the segment incomplete, never silently truncated.
-area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/__main__.py", "scarecrow/app.py", "scarecrow/capture.py", "scarecrow/shutdown.py"]
+area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/__main__.py", "scarecrow/segments.py", "scarecrow/app.py", "scarecrow/capture.py", "scarecrow/shutdown.py"]
 gate_test: tests/test_recorder.py::test_durable_close_before_downstream_read
 threshold: 3
 rationale: Prevents the critical writer-close race — the tail of a recording being cut or a partial WAV compressed because a consumer read the file before the writer finished (2026-07-01 CR-1, recorder.py:389).
@@ -47,7 +47,7 @@ threshold: 3
 rationale: Prevents silent data loss the user only discovers later — sys-audio frame drops, ongoing transcript-write failures, a dead Process Tap, a swallowed PortAudio re-init that breaks the mic (RC6), or a daemon-only STT failure vanishing instead of surfacing (M1: scarecrow's batch STT has no in-process fallback, so a daemon failure must reach the user, never be silently dropped).
 
 ### INV-7 — Speaker identity is per-segment provenance: an ephemeral per-clustering `SPEAKER_xx` ordinal is never persisted as a durable cross-segment or cross-chunk identity.
-area: ["scarecrow/speaker_review.py", "scarecrow/speaker_bootstrap.py", "scarecrow/diarizer.py"]
+area: ["scarecrow/speaker_review.py", "scarecrow/speaker_bootstrap.py", "scarecrow/segments.py", "scarecrow/diarizer.py"]
 gate_test: tests/test_speaker_review.py::test_live_multi_segment_review_no_name_swap
 threshold: 3
 rationale: pyannote renumbers SPEAKER_xx independently per clustering unit (segment, and any pre-chunk), so treating a bare label as a stable identity conflates unrelated speakers — producing wrong names in summaries and, worse, admitting a wrong-person embedding into the voice-fingerprint library (F9/F9b; Tasks 12 + 10b). Prevents the biometric-provenance corruption class. Added 2026-07-17 (Tier B plan, warp review CR-7).

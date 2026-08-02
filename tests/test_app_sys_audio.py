@@ -18,6 +18,7 @@ from scarecrow.audio_tap import AudioProcess
 from scarecrow.devices import DeviceRefreshResult
 from tests.helpers import (
     _app,
+    _install_sync_teardown,
     _mock_recorder,
     _mock_sys_capture,
     _mock_transcriber,
@@ -407,6 +408,7 @@ async def test_check_device_loss_restarts_when_mic_not_muted(
         await pilot.pause(delay=0.3)
         assert app.state is AppState.RECORDING
         assert app._mic_muted is False
+        _install_sync_teardown(app)
         recorder.seconds_since_last_callback = 5.0  # > _DEVICE_LOSS_THRESHOLD (3.0)
         recorder.default_device_changed = False
         recorder.restart_stream.reset_mock()
@@ -488,6 +490,7 @@ async def test_check_device_loss_recovers_masked_stuck_recorder_past_grace(
         await pilot.press("enter")
         await pilot.pause(delay=0.3)
         assert app.state is AppState.RECORDING
+        _install_sync_teardown(app)
 
         recorder.has_received_callback = False
         recorder.seconds_since_last_callback = 0.0  # masked sentinel -- forever
@@ -568,6 +571,7 @@ async def test_check_device_loss_recovers_stale_recorder_past_warm_up_grace(
         await pilot.press("enter")
         await pilot.pause(delay=0.3)
         assert app.state is AppState.RECORDING
+        _install_sync_teardown(app)
 
         recorder.has_received_callback = False
         recorder.seconds_since_last_callback = 3.5  # itself past threshold too
@@ -598,6 +602,7 @@ async def test_check_device_loss_device_changed_restarts_regardless_of_callback_
         await pilot.press("enter")
         await pilot.pause(delay=0.3)
         assert app.state is AppState.RECORDING
+        _install_sync_teardown(app)
 
         recorder.has_received_callback = False  # would otherwise be graced
         recorder.seconds_since_last_callback = 0.0
@@ -1988,37 +1993,283 @@ async def test_switch_input_device_opens_requested_device_id(
 
 
 # ---------------------------------------------------------------------------
-# _snapshot_device_count() — success + exception/None-fallback branch
+# _snapshot_device_topology() — success + exception/None-fallback branch (CV-4)
 # ---------------------------------------------------------------------------
 
 
 @patch("scarecrow.app.AudioRecorder")
 @patch("scarecrow.app.Session")
-async def test_snapshot_device_count_success_and_exception_fallback(
+async def test_snapshot_device_topology_success_and_exception_fallback(
     mock_session, mock_rec
 ) -> None:
-    """Records the live CoreAudio count on success, and falls back to None
-    (rather than raising or leaving a stale value) when enumeration fails.
+    """Records the live CoreAudio count AND the (self-excluded) UID set on
+    success, and falls back to None for BOTH (rather than raising or leaving a
+    stale value) when enumeration fails.
+
+    CV-4: _ca_device_count and _ca_device_uids advance and reset in lockstep —
+    the UID baseline is not left stale on an enumeration failure.
     """
     mock_rec.return_value = _mock_recorder()
     mock_session.return_value = MagicMock()
 
+    # sys_audio=False → no AEC → no self-aggregate to exclude → the UID baseline
+    # is exactly the resolved device UID set.
     app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
     app._preflight_check = lambda: True  # type: ignore[method-assign]
     async with app.run_test() as pilot:
         await pilot.press("enter")
         await pilot.pause(delay=0.3)
 
-        with patch("scarecrow._coreaudio.list_device_ids", return_value=[1, 2, 3]):
-            app._snapshot_device_count()
+        with (
+            patch("scarecrow._coreaudio.list_device_ids", return_value=[1, 2, 3]),
+            patch(
+                "scarecrow._coreaudio.get_string_property",
+                side_effect=lambda dev_id, _sel: f"uid-{dev_id}",
+            ),
+        ):
+            app._snapshot_device_topology()
         assert app._ca_device_count == 3
+        assert app._ca_device_uids == frozenset({"uid-1", "uid-2", "uid-3"})
 
+        # Exception branch: BOTH count and uids reset to None (paired), so the
+        # next staleness tick re-bootstraps rather than trusting a stale UID set.
         with patch(
             "scarecrow._coreaudio.list_device_ids",
             side_effect=OSError("CoreAudio enumeration failed"),
         ):
-            app._snapshot_device_count()
+            app._snapshot_device_topology()
         assert app._ca_device_count is None
+        assert app._ca_device_uids is None
+
+
+# ---------------------------------------------------------------------------
+# Same-count UID SWAP detection (B.3 / INV-6) + AEC self-churn anti-loop (CR-1)
+# ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_same_count_uid_swap_triggers_refresh(
+    mock_session, mock_rec, mock_sac
+) -> None:
+    """A same-LENGTH device swap ([1,2,3] → [1,2,4]: count unchanged, but a
+    distinct UID appears) must trigger a refresh.
+
+    Written to FAIL against the pre-fix count-only comparison: 3 == 3 would
+    return False (no refresh). It only passes once the UID-set comparison
+    (B.3) is in place, so it genuinely exercises the new logic rather than
+    something the count check already caught (INV-6: a topology change must
+    surface, never be silently swallowed).
+    """
+    mock_sys = _mock_sys_capture()
+    mock_sac.return_value = mock_sys
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+
+    mock_sd = MagicMock()
+    mock_sd.query_devices.return_value = []  # find_tap_index is patched directly
+
+    tap_handle = MagicMock(device_index=8, tap_id=1, aggregate_id=2)
+
+    with (
+        patch.dict("sys.modules", {"sounddevice": mock_sd}),
+        patch("scarecrow._coreaudio.list_device_ids") as mock_ids,
+        patch(
+            "scarecrow._coreaudio.get_string_property",
+            side_effect=lambda dev_id, _sel: f"uid-{dev_id}",
+        ),
+        patch.object(devices, "find_tap_index", return_value=5),
+    ):
+        mock_ids.return_value = [1, 2, 3]  # baseline: 3 devices
+        async with _sys_app(tap_handle=tap_handle).run_test() as pilot:
+            await pilot.press("enter")
+            await pilot.pause(delay=0.3)
+            app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+            assert app.state is AppState.RECORDING
+
+            # Deterministic: disable AEC so there is no self-aggregate to
+            # exclude and the UID compare runs on the raw resolved set (the
+            # AEC-enabled self-churn path is covered by the CR-1 test below).
+            app._aec_enabled = False
+            app._aec_capture = None
+            app._snapshot_device_topology()
+            assert app._ca_device_count == 3
+            assert app._ca_device_uids == frozenset({"uid-1", "uid-2", "uid-3"})
+
+            # Same COUNT (3), but device 3 → device 4: a UID swap the count
+            # check cannot see.
+            mock_ids.return_value = [1, 2, 4]
+            refreshed = app._sync_audio_devices_if_stale()
+            assert refreshed is True, (
+                "same-count UID swap must trigger a refresh; the pre-fix "
+                "count-only check (3 == 3) would return False"
+            )
+            await pilot.app.workers.wait_for_complete()
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.audio_tap.destroy_mic_tap_aggregate")
+@patch("scarecrow.audio_tap.create_mic_tap_aggregate")
+@patch("scarecrow.devices.refresh_devices")
+@patch("scarecrow.capture.AudioRecorder")
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_aec_self_churn_does_not_loop_refresh(
+    mock_session,
+    mock_rec,
+    mock_sac,
+    mock_capture_rec,
+    mock_refresh_devices,
+    mock_create_mta,
+    mock_destroy_mta,
+    mock_aec_cls,
+) -> None:
+    """CR-1: the app's OWN mic+tap aggregate is re-minted with a FRESH UID on
+    every rebuild. Exclusion-first must record the POST-rebuild self-excluded
+    UID set in ``_done`` so the very next poll does NOT read the self-churn as
+    an external device swap and refresh forever.
+
+    Device 99 is the app's self-aggregate; its UID flips AGG-1 → AGG-2 across
+    the rebuild (as CoreAudio does). Without exclusion, ``_ca_device_uids``
+    would carry AGG-1 and the next poll would see AGG-2 and re-trigger — an
+    infinite loop.
+    """
+    state = {"self_uid": "AGG-1"}
+
+    def _uid(dev_id: int, _sel: int) -> str:
+        return state["self_uid"] if dev_id == 99 else f"uid-{dev_id}"
+
+    mock_sys = _mock_sys_capture()
+    mock_sac.return_value = mock_sys
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+    mock_aec_cls.return_value = _vc_ok_aec()  # safe startup AEC
+
+    new_mic = _mock_recorder()
+    new_sys = _mock_sys_capture()
+    mock_refresh_devices.return_value = DeviceRefreshResult(
+        new_tap_idx=3,
+        new_mic_device_id=None,
+        mic_recorder=new_mic,
+        sys_capture=new_sys,
+    )
+
+    # The rebuild mints a FRESH aggregate UID (AGG-2), exactly as CoreAudio does.
+    def _create(*_a, **_k):
+        state["self_uid"] = "AGG-2"
+        return MagicMock(aggregate_uid="AGG-2")
+
+    mock_create_mta.side_effect = _create
+
+    fresh_aec = _vc_ok_aec()
+    fresh_aec.aggregate_uid = "AGG-2"
+
+    with (
+        patch("scarecrow._coreaudio.list_device_ids") as mock_ids,
+        patch("scarecrow._coreaudio.get_string_property", side_effect=_uid),
+        patch.dict("sys.modules", {"sounddevice": MagicMock()}),
+    ):
+        mock_ids.return_value = [1, 2, 99]  # 99 = the app's own aggregate
+        async with _sys_app().run_test() as pilot:
+            await pilot.press("enter")
+            await pilot.pause(delay=0.3)
+            app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+            assert app.state is AppState.RECORDING
+
+            # Install a known self-aggregate (AGG-1) and re-baseline so the
+            # self UID is excluded from the baseline.
+            app._aec_enabled = True
+            app._mic_muted = False
+            app._aec_capture = _vc_ok_aec()
+            app._aec_capture.aggregate_uid = "AGG-1"
+            app._snapshot_device_topology()
+            assert app._ca_device_count == 3
+            assert app._ca_device_uids == frozenset({"uid-1", "uid-2"})  # AGG-1 gone
+
+            # Route the fresh AEC install through _build_fresh_aec.
+            mock_aec_cls.reset_mock()
+            mock_aec_cls.return_value = fresh_aec
+
+            # Trigger a refresh (external device 3 added). The rebuild swaps the
+            # self-aggregate UID AGG-1 → AGG-2 via create_mic_tap_aggregate.
+            mock_ids.return_value = [1, 2, 3, 99]
+            refreshed = app._sync_audio_devices_if_stale()
+            await pilot.app.workers.wait_for_complete()
+            assert refreshed is True
+
+            # _done installed the fresh AEC and re-baselined from a FRESH
+            # post-rebuild snapshot with the NEW self UID (AGG-2) excluded.
+            assert app._aec_capture is fresh_aec
+            assert "AGG-2" not in app._ca_device_uids
+            assert app._ca_device_uids == frozenset({"uid-1", "uid-2", "uid-3"})
+            assert app._ca_device_count == 4
+
+            # THE ANTI-LOOP GUARANTEE: real devices unchanged, self-aggregate
+            # still AGG-2 — the very next poll must NOT re-trigger a refresh.
+            assert app._sync_audio_devices_if_stale() is False
+
+
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_uid_compare_falls_through_to_count_when_self_uid_unknown(
+    mock_session, mock_rec, mock_sac
+) -> None:
+    """CR-1 guard branch: with AEC enabled but the self-aggregate UID briefly
+    unknown (``_aec_capture`` None mid-rebuild), the UID compare must be
+    skipped and the poll fall through to the count-only fail-safe — NOT read
+    the app's own re-minted aggregate as an external swap.
+
+    The baseline was taken while the self UID (AGG-1) was known and therefore
+    self-excluded. Mid-rebuild the live set cannot exclude anything (self UID
+    unknown), so the self-aggregate's NEW UID (AGG-2) would appear only on the
+    live side — an asymmetric diff. Without the ``_aec_enabled and self_uid is
+    None`` guard, that asymmetry reads as a same-count UID swap and triggers a
+    spurious refresh → the exact self-rebuild loop CR-1 forbids. The guard makes
+    the poll return False (real devices unchanged, count 3 == 3).
+    """
+    state = {"self_uid": "AGG-1"}
+
+    def _uid(dev_id: int, _sel: int) -> str:
+        return state["self_uid"] if dev_id == 99 else f"uid-{dev_id}"
+
+    mock_sys = _mock_sys_capture()
+    mock_sac.return_value = mock_sys
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+
+    with (
+        patch("scarecrow._coreaudio.list_device_ids") as mock_ids,
+        patch("scarecrow._coreaudio.get_string_property", side_effect=_uid),
+        patch.dict("sys.modules", {"sounddevice": MagicMock()}),
+    ):
+        mock_ids.return_value = [1, 2, 99]  # 99 = the app's own aggregate
+        async with _sys_app().run_test() as pilot:
+            await pilot.press("enter")
+            await pilot.pause(delay=0.3)
+            app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+            assert app.state is AppState.RECORDING
+
+            # Baseline WHILE the self UID (AGG-1) is known → AGG-1 excluded.
+            app._aec_enabled = True
+            app._aec_capture = _vc_ok_aec()
+            app._aec_capture.aggregate_uid = "AGG-1"
+            app._snapshot_device_topology()
+            assert app._ca_device_count == 3
+            assert app._ca_device_uids == frozenset({"uid-1", "uid-2"})
+
+            # Mid-rebuild: self UID becomes unknown (no AEC capture, no pending
+            # one-shot handle) AND the self-aggregate re-mints to AGG-2. Real
+            # external devices are unchanged.
+            app._aec_capture = None
+            app._mic_tap_handle = None
+            state["self_uid"] = "AGG-2"
+
+            # Guard trips (AEC enabled + self_uid None) → UID compare skipped →
+            # count-only fail-safe → 3 == 3 → no spurious refresh.
+            assert app._sync_audio_devices_if_stale() is False
 
 
 # ---------------------------------------------------------------------------
@@ -2272,6 +2523,7 @@ async def test_check_sys_capture_loss_restarts_stream_via_revalidated_index(
         await pilot.pause()
 
         dead = _prime_dead_sys_capture_app(app)
+        _install_sync_teardown(app)
         old_handle = app._tap_handle
         new_handle = MagicMock(device_index=9, device_name=old_handle.device_name)
         mock_revalidate.return_value = new_handle
@@ -2390,6 +2642,7 @@ async def test_check_sys_capture_loss_recovers_past_warm_up_grace(
         await pilot.pause()
 
         dead = _prime_dead_sys_capture_app(app)
+        _install_sync_teardown(app)
         dead._start_monotonic = (
             time.monotonic() - 11.0
         )  # past DEVICE_LOSS_THRESHOLD grace
@@ -2432,6 +2685,7 @@ async def test_check_sys_capture_loss_backoff_blocks_immediate_second_attempt(
         await pilot.pause()
 
         dead = _prime_dead_sys_capture_app(app)
+        _install_sync_teardown(app)
         mock_revalidate.return_value = app._tap_handle
 
         app._check_sys_capture_loss()
@@ -2565,6 +2819,7 @@ async def test_check_sys_capture_loss_gives_up_when_recovery_flaps(
         await pilot.pause()
 
         dead = _prime_dead_sys_capture_app(app)
+        _install_sync_teardown(app)
         app._warn_transcript = MagicMock()
         # revalidate always succeeds, so each attempt performs a REAL restart
         # (a genuine flap, not the revalidate-failure give-up path).
@@ -2613,6 +2868,7 @@ async def test_tick_drives_sys_capture_recovery(mock_revalidate, mock_list_ids) 
         await pilot.pause()
 
         dead = _prime_dead_sys_capture_app(app)
+        _install_sync_teardown(app)
         # _tick() recomputes self._elapsed from _recording_start_time on its
         # own first line, so setting it here would just be overwritten. The
         # warm-up grace is bypassed instead via _prime_dead_sys_capture_app's
@@ -2656,6 +2912,7 @@ async def test_tick_recovers_mic_sys_and_aec_independently_after_shared_kill(
         await pilot.pause()
 
         dead_sys = _prime_dead_sys_capture_app(app)
+        _install_sync_teardown(app)
         # Backdated well past the session-level 10s cold-start grace so
         # _check_device_loss's raw-mic threshold is the normal 3.0s, not the
         # widened 10.0s -- matching the real bug, which happens mid-session,
@@ -2750,6 +3007,7 @@ async def test_tick_defers_aec_restart_when_sys_restart_kills_it_same_tick(
         await pilot.pause()
 
         dead_sys = _prime_dead_sys_capture_app(app)
+        _install_sync_teardown(app)
         app._ca_device_count = 5  # matches len(mock_list_ids) -> topology unchanged
         app._recording_start_time = time.monotonic() - 20.0  # bypass warm-up grace
 
@@ -2919,6 +3177,7 @@ async def test_check_sys_capture_loss_recovers_after_aec_tier2_rebuild_collision
         await pilot.pause()
 
         dead_sys = _prime_dead_sys_capture_app(app)
+        _install_sync_teardown(app)
         app._mic_muted = False
         app._aec_capture = None  # tier 1 unavailable -> tier 2 fires directly
         app._aec_enabled = True
@@ -3006,6 +3265,7 @@ async def test_check_sys_capture_loss_gives_up_under_repeated_aec_tier2_collisio
         await pilot.pause()
 
         dead_sys = _prime_dead_sys_capture_app(app)
+        _install_sync_teardown(app)
         app._warn_transcript = MagicMock()
         app._mic_muted = False
         app._aec_capture = None
@@ -3117,6 +3377,7 @@ async def test_check_sys_capture_loss_restart_call_log_schema(
         await pilot.pause()
 
         dead = _prime_dead_sys_capture_app(app)
+        _install_sync_teardown(app)
         new_handle = MagicMock(device_index=9, device_name=app._tap_handle.device_name)
         mock_revalidate.return_value = new_handle
 
@@ -3153,6 +3414,7 @@ async def test_check_sys_capture_loss_alive_flip_log_transition_only(
         await pilot.pause()
 
         dead = _prime_dead_sys_capture_app(app)  # is_alive=False to start
+        _install_sync_teardown(app)
         mock_revalidate.return_value = app._tap_handle
 
         with caplog.at_level(logging.DEBUG, logger="scarecrow.app"):
@@ -3211,6 +3473,7 @@ async def test_watchdog_logs_correlate_across_sys_and_aec_by_timestamp(
         await pilot.pause()
 
         _prime_dead_sys_capture_app(app)
+        _install_sync_teardown(app)
         new_handle = MagicMock(device_index=9, device_name=app._tap_handle.device_name)
 
         # A minimal EchoCancelledCapture-shaped double -- avoids importing

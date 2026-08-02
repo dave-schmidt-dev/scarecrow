@@ -6,8 +6,9 @@ instantiates ``ScarecrowApp``. It complements (does not replace) the
 runtime INV-3 gate in ``test_app_shutdown.py``, which drives the off-loop
 teardown OWNERS (``_switch_input_device``, ``_finalize_rotation``,
 ``_sync_audio_devices_if_stale``, ``action_sys_focus``,
-``_execute_discard_quit``) and proves their blocking bodies run off the
-event loop.
+``_execute_discard_quit``, and — since the 2026-08-01 TUI-freeze fix —
+``_check_device_loss``/``_check_sys_capture_loss``) and proves their
+blocking bodies run off the event loop.
 
 Those owners take ownership of ``_rotation_pending`` themselves (guard,
 then set it ``True``, then dispatch via ``_run_teardown_off_loop``) and are
@@ -40,7 +41,6 @@ NAMED_HELPERS = {"_check_device_loss", "_handle_flush", "_on_vad_poll"}
 # dynamically-derived set below — if this drifts from reality the test
 # fails with a diff rather than silently covering less than intended.
 EXPECTED_SCOPED_METHODS = {
-    "_check_device_loss",
     "_handle_flush",
     "_on_vad_poll",
     "action_pause",

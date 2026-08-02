@@ -19,8 +19,8 @@ Textual-free (pipeline.py-style free-function module, NOT a stateful
 class): the only scarecrow-internal, always-real import is
 ``scarecrow.recorder.AudioRecorder`` (constructed by ``switch_input_device``);
 ``scarecrow._coreaudio`` is imported at call time inside
-``snapshot_device_count`` (matching the app.py method's own local import, and
-letting tests patch ``scarecrow._coreaudio.list_device_ids`` unchanged).
+``snapshot_device_topology`` (matching the app.py method's own local import,
+and letting tests patch ``scarecrow._coreaudio.list_device_ids`` unchanged).
 ``sounddevice`` is likewise imported at call time inside ``refresh_devices``
 (never at module level) so a test's ``sys.modules["sounddevice"]`` patch
 takes effect. ``Config``/``SystemAudioCapture`` are imported only under
@@ -175,21 +175,52 @@ def find_tap_index(sd) -> int | None:
     return None
 
 
-def snapshot_device_count() -> int | None:
-    """Return the live CoreAudio device count, or None on enumeration failure.
+@dataclass(frozen=True, slots=True)
+class DeviceTopology:
+    """Immutable snapshot of the live CoreAudio device set.
 
-    app.py origin: ``_snapshot_device_count`` (1783-1793) — was a method that
-    WROTE ``self._ca_device_count`` directly; as a free function it RETURNS
-    the count (or ``None``) and the caller assigns it. Same try/except +
-    debug-log shape, verbatim.
+    ``count`` is the number of devices (``len(list_device_ids())``) sourced
+    INDEPENDENTLY of ``uids`` — never ``len(uids)`` — so a per-device UID-read
+    failure (which falls back to a stable ``f"id:{device_id}"`` sentinel) can
+    never desync the two. ``uids`` is a ``frozenset`` so topology snapshots
+    compare by value and are safe to stash on the app as a staleness baseline.
+    """
+
+    count: int
+    uids: frozenset[str]
+
+
+def snapshot_device_topology() -> DeviceTopology | None:
+    """Return the live CoreAudio device topology, or None on enumeration failure.
+
+    Exactly ONE ``list_device_ids()`` call. Returns ``None`` ONLY when that
+    enumeration raises (preserving the old ``snapshot_device_count`` contract of
+    None-on-exception); an empty device list is a real, valid topology
+    (``DeviceTopology(0, frozenset())``), NOT ``None``.
+
+    ``count`` comes from ``len(ids)`` directly. Each device's UID is resolved
+    via ``get_string_property(id, PROP_DEVICE_UID)``; a per-device read that
+    returns ``None`` or raises falls back to a stable ``f"id:{device_id}"``
+    sentinel so the device is never silently dropped from the set — but
+    ``count`` is NEVER derived from ``len(uids)``, the two are sourced
+    independently.
     """
     try:
         from scarecrow import _coreaudio
 
-        return len(_coreaudio.list_device_ids())
+        ids = _coreaudio.list_device_ids()
     except Exception:
         log.debug("CoreAudio enumeration failed; device baseline unset", exc_info=True)
         return None
+
+    uids: set[str] = set()
+    for device_id in ids:
+        try:
+            uid = _coreaudio.get_string_property(device_id, _coreaudio.PROP_DEVICE_UID)
+        except Exception:
+            uid = None
+        uids.add(uid if uid else f"id:{device_id}")
+    return DeviceTopology(count=len(ids), uids=frozenset(uids))
 
 
 @dataclass(slots=True)

@@ -21,7 +21,6 @@ import json
 import logging
 import math
 import os
-import re
 import select
 import shutil
 import subprocess
@@ -44,6 +43,7 @@ from scarecrow.diarizer import (
     save_segment_overrides,
     save_speaker_overrides,
 )
+from scarecrow.segments import _count_segments, _max_ondisk_segment
 from scarecrow.session import resolve_audio_path
 from scarecrow.speaker_library import (
     EMBEDDING_MODEL_ID,
@@ -230,56 +230,16 @@ def discover_sessions(
 #: Embedding model constant imported from speaker_library.
 _CURRENT_MODEL: str = EMBEDDING_MODEL_ID
 
-
-def _max_ondisk_segment(session_dir: Path) -> int:
-    """Highest segment number with an on-disk mic or sys audio file.
-
-    Local copy of ``scarecrow.__main__._max_ondisk_segment`` — not imported,
-    to avoid a top-level import of ``__main__`` (which runs
-    ``configure_runtime_environment()`` at module scope and may load under
-    the ``__main__`` module name rather than ``scarecrow.__main__``). See
-    that function's docstring for why on-disk audio files, not transcript
-    events, are the ground truth for segment count.
-    """
-    highest = 1
-    for pattern in ("audio_seg*", "audio_sys_seg*"):
-        for path in session_dir.glob(pattern):
-            match = re.search(r"_seg(\d+)\.(?:wav|flac)$", path.name)
-            if match:
-                highest = max(highest, int(match.group(1)))
-    return highest
-
-
-def _count_segments(transcript: Path) -> int:
-    """Count segments by tallying ``segment_boundary`` events, reconciled
-    against on-disk audio segment files.
-
-    A handful of mid-session events bump the live segment counter in
-    ``app.py`` without writing a ``segment_boundary`` event
-    (``input_device_changed``, ``sys_source_changed``,
-    ``sys_source_fallback``, ``audio_devices_refreshed``), and a failed
-    sys-focus tap rebuild bumps the segment while writing no transcript
-    event at all. Tallying only ``segment_boundary`` therefore under-counts,
-    orphaning the post-bump ``audio_seg{N}.wav`` from the speaker-precompute
-    pipeline. Reconciling against ``_max_ondisk_segment`` catches every
-    case, since every bump path writes a fresh audio file for the bumped
-    segment regardless of which (if any) transcript event accompanies it.
-    """
-    n = 1
-    try:
-        with transcript.open(encoding="utf-8") as fh:
-            for raw in fh:
-                raw = raw.strip()
-                if not raw:
-                    continue
-                try:
-                    if json.loads(raw).get("type") == "segment_boundary":
-                        n += 1
-                except json.JSONDecodeError:
-                    pass
-    except OSError:
-        pass
-    return max(n, _max_ondisk_segment(transcript.parent))
+# ``_max_ondisk_segment`` and ``_count_segments`` now live in the stdlib-only
+# leaf ``scarecrow.segments`` (imported at module top) — the former "local
+# copy, not imported" duplicates are gone. The leaf's purity contract
+# (stdlib-only: ``re``/``json``/``pathlib``, no ``scarecrow.*`` imports, no
+# ``configure_runtime_environment()``) is exactly what let us drop the copies
+# here without pulling ``__main__``'s import-time side effects into this
+# module. Note the leaf lets ``transcript.open()`` OSError PROPAGATE (unlike
+# the old copy here, which swallowed it); the graceful-degradation guard that
+# behaviour depended on now lives at the ``precompute_session`` call site
+# below, not in the shared leaf.
 
 
 def has_coherent_artifacts(session_dir: Path, current_model: str) -> bool:
@@ -498,7 +458,18 @@ def precompute_session(
         )
 
     # --- Determine session shape ---
-    n_segments = _count_segments(transcript)
+    # The shared leaf ``scarecrow.segments._count_segments`` lets a transcript
+    # ``open()`` OSError propagate (canonical strict semantics). This call site
+    # historically had NO existence guard on ``transcript`` (unlike
+    # ``label_session``), so a transient read error here must still degrade
+    # gracefully rather than crash precompute. Surface it, then fall back to the
+    # on-disk audio-file tally — which is what ``_count_segments`` itself
+    # reconciles against — so a readable transcript is not required to proceed.
+    try:
+        n_segments = _count_segments(transcript)
+    except OSError as exc:
+        log.warning("Could not read transcript %s: %s", transcript, exc)
+        n_segments = _max_ondisk_segment(transcript.parent)
 
     # Detect sys audio presence (used to disambiguate channel selection)
     sys_audio_enabled = any(

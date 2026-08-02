@@ -157,7 +157,6 @@ class CycleResult:
     path: str
     ca_count_before: int | None
     ca_count_after: int | None
-    recovered_has_callback: bool | None  # see docstring caveat in _run_cycle
     # #34 fast-detect verification: did AudioRecorder.is_stream_dead actually
     # trip? A fix whose trigger never fires is a silent no-op -- see
     # _print_summary's hard gate on is_stream_dead_at_kill.
@@ -271,7 +270,6 @@ async def _run_cycle(
     killed_confirmed = False
     recovered = False
     recovery_latency: float | None = None
-    recovered_has_callback: bool | None = None
     is_stream_dead_post_recovery: bool | None = None
 
     if is_stream_dead_at_kill:
@@ -316,9 +314,6 @@ async def _run_cycle(
         if killed_confirmed and genuinely_live:
             recovered = True
             recovery_latency = time.monotonic() - t_fire
-            recovered_has_callback = (
-                rec.has_received_callback if rec is not None else None
-            )
             is_stream_dead_post_recovery = (
                 rec.is_stream_dead if rec is not None else None
             )
@@ -358,14 +353,6 @@ async def _run_cycle(
         f"is_stream_dead(at_kill={is_stream_dead_at_kill}, "
         f"post_recovery={is_stream_dead_post_recovery})"
     )
-    if recovered and recovered_has_callback is False:
-        print(
-            "    CAVEAT: recovery was declared via a freshly-swapped recorder "
-            "object whose has_received_callback is still False — "
-            "seconds_since_last_callback may be reading the masked 0.0 "
-            "sentinel rather than proven live audio flow. Treat this "
-            "cycle's latency as a lower bound."
-        )
     if killed_confirmed and not is_stream_dead_at_kill:
         print(
             "    NOTE: kill was confirmed via the stale/identity-changed "
@@ -382,7 +369,6 @@ async def _run_cycle(
         path=path,
         ca_count_before=ca_before,
         ca_count_after=ca_after,
-        recovered_has_callback=recovered_has_callback,
         is_stream_dead_at_kill=is_stream_dead_at_kill,
         is_stream_dead_post_recovery=is_stream_dead_post_recovery,
     )

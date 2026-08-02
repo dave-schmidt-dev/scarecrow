@@ -129,23 +129,68 @@ def test_find_tap_index_returns_none_on_exception() -> None:
 
 
 # ---------------------------------------------------------------------------
-# snapshot_device_count()
+# snapshot_device_topology()
 # ---------------------------------------------------------------------------
 
 
-def test_snapshot_device_count_returns_live_count() -> None:
-    with patch("scarecrow._coreaudio.list_device_ids", return_value=[1, 2, 3]):
-        assert devices.snapshot_device_count() == 3
+def test_snapshot_device_topology_success() -> None:
+    """Success case: count from len(ids), uids resolved per device, both sourced
+    independently (never count from len(uids))."""
+    uid_map = {1: "uid-A", 2: "uid-B", 3: "uid-C"}
+    with (
+        patch("scarecrow._coreaudio.list_device_ids", return_value=[1, 2, 3]),
+        patch(
+            "scarecrow._coreaudio.get_string_property",
+            side_effect=lambda dev_id, _sel: uid_map[dev_id],
+        ),
+    ):
+        topo = devices.snapshot_device_topology()
+    assert topo is not None
+    assert topo.count == 3
+    assert topo.uids == frozenset({"uid-A", "uid-B", "uid-C"})
 
 
-def test_snapshot_device_count_returns_none_on_exception() -> None:
-    """Exception/None-fallback branch: enumeration failure must return None,
-    not raise or silently keep a stale value (that's the caller's job)."""
+def test_snapshot_device_topology_empty_list_is_valid_not_none() -> None:
+    """An empty device list is a real topology (0, frozenset()), NOT None —
+    None is reserved for enumeration failure."""
+    with patch("scarecrow._coreaudio.list_device_ids", return_value=[]):
+        topo = devices.snapshot_device_topology()
+    assert topo == devices.DeviceTopology(0, frozenset())
+
+
+def test_snapshot_device_topology_returns_none_on_id_enum_failure() -> None:
+    """Exception/None-fallback branch: a failing list_device_ids() enumeration
+    must return None (not raise, not a stale value — that's the caller's job)."""
     with patch(
         "scarecrow._coreaudio.list_device_ids",
         side_effect=OSError("CoreAudio enumeration failed"),
     ):
-        assert devices.snapshot_device_count() is None
+        assert devices.snapshot_device_topology() is None
+
+
+def test_snapshot_device_topology_partial_uid_read_uses_sentinel() -> None:
+    """A per-device UID read that returns None OR raises falls back to a stable
+    ``id:<device_id>`` sentinel — the device is never dropped, so count is
+    preserved and equals the number of distinct UID slots."""
+
+    def _uid(dev_id: int, _sel: int) -> str | None:
+        if dev_id == 2:
+            return None  # UID read "failed" (returned None)
+        if dev_id == 3:
+            raise OSError("UID read raised")
+        return f"uid-{dev_id}"
+
+    with (
+        patch("scarecrow._coreaudio.list_device_ids", return_value=[1, 2, 3]),
+        patch("scarecrow._coreaudio.get_string_property", side_effect=_uid),
+    ):
+        topo = devices.snapshot_device_topology()
+    assert topo is not None
+    # count comes from len(ids) directly — unaffected by the failed reads.
+    assert topo.count == 3
+    # devices 2 and 3 fall back to distinct id-sentinels, never dropped.
+    assert topo.uids == frozenset({"uid-1", "id:2", "id:3"})
+    assert len(topo.uids) == topo.count
 
 
 # ---------------------------------------------------------------------------

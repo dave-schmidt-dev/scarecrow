@@ -1182,7 +1182,10 @@ async def test_teardown_dispatched_off_event_loop(monkeypatch) -> None:
     All rotation-style teardown paths — input-device switch, segment
     rotation, stale-PortAudio device refresh, sys-focus tap rebuild (which
     also covers the sys-focus watcher fallback, since ``_poll_sys_focus``
-    just calls ``action_sys_focus``), and discard-quit — funnel their
+    just calls ``action_sys_focus``), raw-mic/sys-capture stream restart
+    (``_check_device_loss``/``_check_sys_capture_loss`` — 2026-08-01
+    TUI-freeze fix: ``restart_stream()`` can block for tens of seconds
+    right after a PortAudio reinit), and discard-quit — funnel their
     blocking work through the single ``_run_teardown_off_loop`` helper.
     Rather than asserting on each path individually, this test instruments
     that ONE chokepoint: it wraps each call's ``blocking_fn`` to record the
@@ -1360,7 +1363,51 @@ async def test_teardown_dispatched_off_event_loop(monkeypatch) -> None:
             await pilot.app.workers.wait_for_complete()
             await pilot.pause()
 
-    # -- 5. _execute_discard_quit — LAST / its own run_test block, since it
+    # -- 5. _check_device_loss (raw_mic_restart) -----------------------------
+    with (
+        patch("scarecrow.app.AudioRecorder") as mock_rec,
+        patch("scarecrow.app.Session") as mock_session_cls,
+    ):
+        mock_session_cls.return_value = MagicMock()
+        recorder = _mock_recorder()
+        mock_rec.return_value = recorder
+
+        async with _app(with_transcriber=True).run_test() as pilot:
+            app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+            app._start_recording()
+            await pilot.pause(delay=0.3)
+            assert app.state is AppState.RECORDING
+
+            recorder.is_stream_dead = True
+            recorder.default_device_changed = False
+            app._elapsed = 15
+
+            app._check_device_loss()
+            await pilot.app.workers.wait_for_complete()
+            await pilot.pause()
+
+    # -- 6. _check_sys_capture_loss (sys_capture_restart) --------------------
+    with patch("scarecrow.audio_tap.revalidate_tap_index") as mock_revalidate:
+        async with _sys_app().run_test() as pilot:
+            app = pilot.app  # type: ignore[assignment]
+            await pilot.press("enter")
+            await pilot.pause(delay=0.3)
+            assert app.state is AppState.RECORDING
+
+            dead = _mock_sys_capture()
+            dead.is_alive = False
+            dead.has_received_callback = True
+            dead._start_monotonic = 0.0
+            app._sys_capture = dead
+            app._sys_muted = False
+            app._elapsed = 15
+            mock_revalidate.return_value = app._tap_handle
+
+            app._check_sys_capture_loss()
+            await pilot.app.workers.wait_for_complete()
+            await pilot.pause()
+
+    # -- 7. _execute_discard_quit — LAST / its own run_test block, since it
     # calls self.exit(). ------------------------------------------------------
     with (
         patch("scarecrow.app.AudioRecorder") as mock_rec,
@@ -1401,6 +1448,8 @@ async def test_teardown_dispatched_off_event_loop(monkeypatch) -> None:
         "finalize_rotation",
         "sync_audio_devices",
         "sys_focus",
+        "raw_mic_restart",
+        "sys_capture_restart",
         "discard_quit",
     }
     missing = expected_labels - recorded_labels

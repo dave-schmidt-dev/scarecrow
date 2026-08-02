@@ -633,6 +633,13 @@ class ScarecrowApp(App[None]):
         # always live; PortAudio caches its list at init, so a change here means
         # PortAudio is stale (e.g. a Bluetooth unplug). Drives menu refresh.
         self._ca_device_count: int | None = None
+        # Self-excluded UID set of the CoreAudio devices at the last (re)sync,
+        # paired with _ca_device_count. Detects a same-COUNT UID SWAP that the
+        # count check alone misses. The app's OWN mic+tap aggregate UID is
+        # excluded from this set (it's re-minted on every rebuild) so self-churn
+        # never reads as an external device swap (CR-1). Advanced together with
+        # _ca_device_count at every write-site (bootstrap, success, snapshot).
+        self._ca_device_uids: frozenset[str] | None = None
         # Quit-flow state
         self._skip_summary: bool = False
         self._discard_mode: bool = False
@@ -1378,16 +1385,16 @@ class ScarecrowApp(App[None]):
         # recorders, so return and let a future tick handle anything else.
         if self._sync_audio_devices_if_stale():
             return
-        # Deliberately NOT widened: the callback-staleness path below (stale
-        # `seconds_since_last_callback` with an unchanged device count) still
-        # calls the plain on-loop `restart_stream()`. Routing it through the
-        # same off-loop refresh cycle is a separate, optional follow-up —
-        # out of scope for this batch.
+        # The callback-staleness path below (stale `seconds_since_last_callback`
+        # with an unchanged device count) now ALSO routes its plain
+        # `restart_stream()` off-loop (see the note further down) — the "still
+        # on-loop, separate follow-up" gap this comment used to flag was
+        # closed 2026-08-01 after it froze the TUI on live hardware (see
+        # TASKS.md).
         if self._rotation_pending:
             # A teardown/rebuild worker (device switch, rotation, sys-focus,
-            # device-refresh) owns the recorders right now. Touching them here
-            # would race the rebuild and run a blocking restart_stream() on the
-            # event loop (INV-3). The rebuild replaces the recorder itself.
+            # device-refresh, or this function's own off-loop restart) owns
+            # the recorders right now. Touching them here would race it.
             return
         if self._audio_recorder is None:
             # _audio_recorder is only ever None while RECORDING right after a
@@ -1508,12 +1515,35 @@ class ScarecrowApp(App[None]):
                 stale,
             )
             self._warn_transcript("Audio device lost — reconnecting to default mic")
-        try:
-            self._audio_recorder.restart_stream()
+        # 2026-08-01 (live hardware freeze, reproduced 2x): restart_stream()
+        # calls sd.InputStream(...), which was assumed cheap (a plain reopen,
+        # not an aggregate rebuild) and left on-loop like the topology-
+        # change branch above already routes off-loop. Directly after a
+        # PortAudio reinit (audio_tap's cache-miss fallback, or the AEC
+        # rebuild path), sd.InputStream() can BLOCK for tens of seconds
+        # instead of returning quickly — on the Textual event-loop thread,
+        # that freezes the whole TUI (INV-3). Route it through the same
+        # off-loop worker the topology-change/AEC-tier-2 paths already use;
+        # _rotation_pending (set before dispatch) blocks every other tick
+        # check from touching the recorder while the restart is in flight.
+        self._rotation_pending = True
+        recorder = self._audio_recorder
+
+        def _blocking():
+            recorder.restart_stream()
+
+        def _done(_result) -> None:
+            self._rotation_pending = False
             self._set_status("Mic reconnected")
-        except Exception as exc:
+
+        def _err(exc) -> None:
+            self._rotation_pending = False
             log.exception("Failed to restart audio stream")
             self._set_status(f"Mic reconnect failed: {exc}", error=True)
+
+        self._run_teardown_off_loop(
+            _blocking, _done, on_error=_err, label="raw_mic_restart"
+        )
 
     def _check_sys_capture_loss(self) -> None:
         """Recover the standalone sys-audio capture when it has gone dead mid-session.
@@ -1716,11 +1746,30 @@ class ScarecrowApp(App[None]):
         # separate line above, fired on a LATER tick once liveness is
         # actually observed). Same schema as the alive-flip lines above.
         log.debug("watchdog tag=sys event=restart_call t=%.3f", now)
-        try:
-            sys_capture.restart_stream(new_handle.device_index)
+        # 2026-08-01 (live hardware freeze, reproduced 2x): see the matching
+        # note in _check_device_loss — sd.InputStream() can block for tens
+        # of seconds right after a PortAudio reinit, and this call was
+        # on-loop (INV-3). Routed off-loop the same way; _rotation_pending
+        # (set before dispatch) makes _recover_aec_if_dead's same-tick
+        # settle-defer check redundant while the restart is in flight — it
+        # now fully bails via its own _rotation_pending guard instead.
+        self._rotation_pending = True
+        device_index = new_handle.device_index
+
+        def _blocking():
+            sys_capture.restart_stream(device_index)
+
+        def _done(_result) -> None:
+            self._rotation_pending = False
             self._tick_restarted_aggregates.add("sys")  # Task B.1 mutual-kill ledger
-        except Exception:
+
+        def _err(exc) -> None:
+            self._rotation_pending = False
             log.exception("Sys capture restart_stream failed")
+
+        self._run_teardown_off_loop(
+            _blocking, _done, on_error=_err, label="sys_capture_restart"
+        )
 
     def _recover_aec_if_dead(self) -> None:
         """Recover the cleaned-mic AEC capture when it has gone dead mid-session.
@@ -2528,9 +2577,10 @@ class ScarecrowApp(App[None]):
                 log.warning("AEC start failed — STT stays on raw mic (INV-4)")
                 self._set_status("AEC unavailable — using raw mic")
 
-        # Baseline the live CoreAudio device count so a mid-session hot-plug
-        # (e.g. a Bluetooth disconnect) is detectable when the menu next opens.
-        self._snapshot_device_count()
+        # Baseline the live CoreAudio device topology so a mid-session hot-plug
+        # (e.g. a Bluetooth disconnect) or a same-count UID swap is detectable
+        # when the menu next opens.
+        self._snapshot_device_topology()
 
         self._batch_timer = self.set_interval(
             self._cfg.VAD_POLL_INTERVAL_MS / 1000,
@@ -3120,9 +3170,59 @@ class ScarecrowApp(App[None]):
             label="switch_input",
         )
 
-    def _snapshot_device_count(self) -> None:
-        """Record the live CoreAudio device count as the staleness baseline."""
-        self._ca_device_count = devices.snapshot_device_count()
+    def _self_aggregate_uid(self) -> str | None:
+        """UID of the app's OWN mic+tap aggregate, or None if none is live.
+
+        The device-topology staleness compare excludes this UID from BOTH the
+        baseline and the live device set, so the app rebuilding its own
+        aggregate — which mints a FRESH UID every time — never reads as an
+        external device swap and triggers an infinite refresh loop (CR-1).
+        Sourced live from the current AEC capture so EVERY rebuild path
+        (including AEC-recovery rebuilds that never touch this refresh's
+        ``_done``) is covered automatically; falls back to the not-yet-consumed
+        one-shot ``_mic_tap_handle`` before the first session's AEC starts.
+        """
+        aec = self._aec_capture
+        if aec is not None:
+            # getattr, not attribute access: the AEC capture is duck-typed
+            # (BatchCoordinator's mic slot), so fakes/partials may omit it.
+            uid = getattr(aec, "aggregate_uid", None)
+            if uid:
+                return uid
+        handle = self._mic_tap_handle
+        if handle is not None:
+            return getattr(handle, "aggregate_uid", None)
+        return None
+
+    @staticmethod
+    def _self_excluded_uids(
+        topo: devices.DeviceTopology, self_uid: str | None
+    ) -> frozenset[str]:
+        """``topo.uids`` with the app's own aggregate UID removed (if known)."""
+        if self_uid is None:
+            return topo.uids
+        return topo.uids - {self_uid}
+
+    def _snapshot_device_topology(self) -> None:
+        """Baseline the live CoreAudio topology (count + self-excluded UID set).
+
+        Sources BOTH ``_ca_device_count`` and ``_ca_device_uids`` from ONE
+        ``devices.snapshot_device_topology()`` call. On enumeration failure the
+        snapshot is ``None`` and BOTH baselines reset to ``None`` (the next
+        staleness tick re-bootstraps), preserving the old
+        ``_snapshot_device_count`` None-on-exception contract. The stored UID
+        baseline is self-excluded (the app's own aggregate UID removed) so a
+        later self-rebuild's fresh UID doesn't read as a device swap (CR-1).
+        """
+        topo = devices.snapshot_device_topology()
+        if topo is None:
+            self._ca_device_count = None
+            self._ca_device_uids = None
+            return
+        self._ca_device_count = topo.count
+        self._ca_device_uids = self._self_excluded_uids(
+            topo, self._self_aggregate_uid()
+        )
 
     def _sync_audio_devices_if_stale(
         self, on_refreshed: Callable[[], None] | None = None
@@ -3159,22 +3259,53 @@ class ScarecrowApp(App[None]):
             if on_refreshed is not None:
                 on_refreshed()
             return False
-        try:
-            from scarecrow import _coreaudio
-
-            live_count = len(_coreaudio.list_device_ids())
-        except Exception:
-            log.debug("CoreAudio enumeration failed; skipping refresh", exc_info=True)
+        live_topo = devices.snapshot_device_topology()
+        if live_topo is None:
+            # Enumeration failed — can't tell if stale. Fail safe: no refresh
+            # (a None live topology must never itself TRIGGER one).
+            log.debug("CoreAudio enumeration failed; skipping refresh")
             if on_refreshed is not None:
                 on_refreshed()
             return False
+        live_count = live_topo.count
 
         if self._ca_device_count is None:
+            # First-ever snapshot / None-bootstrap: baseline BOTH count and the
+            # self-excluded UID set, don't refresh.
             self._ca_device_count = live_count
+            self._ca_device_uids = self._self_excluded_uids(
+                live_topo, self._self_aggregate_uid()
+            )
             if on_refreshed is not None:
                 on_refreshed()
             return False
-        if live_count == self._ca_device_count:
+
+        # B.3: a same-count UID SWAP (a distinct UID appearing) must trigger a
+        # refresh even though live_count == _ca_device_count. Compare the
+        # self-excluded live UID set against the self-excluded baseline.
+        #
+        # CR-3 residual (expected, NOT a regression — do not "fix"): this
+        # detects a same-count UID SWAP (a distinct UID appearing), NOT a
+        # same-device REPLUG. A device that unplugs then replugs keeps its
+        # persistent UID, so its UID reappearing is indistinguishable from
+        # "never left" here; the sys/mic capture watchdogs cover the replug.
+        #
+        # The UID compare is trusted only when both baselines are known AND —
+        # with AEC enabled — the current self-aggregate UID is known. Mid-rebuild
+        # the AEC capture is briefly None (self_uid unknown); excluding nothing
+        # from the live set while the baseline WAS self-excluded would be an
+        # asymmetric false-positive swap → an infinite self-rebuild loop (CR-1).
+        # When untrusted, fall through to the count-only comparison — never
+        # suppress a needed resync just because UID exclusion was inconclusive.
+        self_uid = self._self_aggregate_uid()
+        uids_differ = False
+        if self._ca_device_uids is not None and not (
+            self._aec_enabled and self_uid is None
+        ):
+            live_uids = self._self_excluded_uids(live_topo, self_uid)
+            uids_differ = live_uids != self._ca_device_uids
+
+        if live_count == self._ca_device_count and not uids_differ:
             if on_refreshed is not None:
                 on_refreshed()
             return False
@@ -3348,7 +3479,6 @@ class ScarecrowApp(App[None]):
                 new_tap_idx = result.new_tap_idx
                 mic_recorder = result.mic_recorder
                 sys_capture = result.sys_capture
-                self._ca_device_count = live_count
 
                 if tap_handle is not None and new_tap_idx is not None:
                     tap_handle.device_index = new_tap_idx
@@ -3379,6 +3509,16 @@ class ScarecrowApp(App[None]):
                 if self._sys_muted and self._sys_capture is not None:
                     self._sys_capture.pause()
                 self._batch.reset_windows(self._elapsed)
+
+                # B.2/CR-1: re-baseline BOTH count and the self-excluded UID set
+                # from a FRESH post-rebuild snapshot — NOT the pre-rebuild
+                # live_count — AFTER installing fresh_aec above, so the
+                # self-aggregate exclusion uses the NEW aggregate UID. The
+                # rebuild mints a fresh aggregate UID; baselining the
+                # self-excluded post-rebuild set is what stops the very next
+                # poll from reading the app's OWN churn as an external swap and
+                # looping forever.
+                self._snapshot_device_topology()
             except Exception:
                 log.exception("Audio device refresh completion failed")
             finally:
@@ -3388,9 +3528,10 @@ class ScarecrowApp(App[None]):
 
         def _err(exc) -> None:
             log.exception("Audio device refresh failed", exc_info=exc)
-            # PM-1/CR-1: leave `_ca_device_count` at its stale value (do NOT
-            # set it to `live_count`) — the next staleness check sees the
-            # count mismatch again and retries. Advancing it here would
+            # PM-1/CR-1: leave BOTH `_ca_device_count` and `_ca_device_uids` at
+            # their stale values (do NOT re-baseline via
+            # `_snapshot_device_topology` here) — the next staleness check sees
+            # the count/UID mismatch again and retries. Advancing them here would
             # silently mark a failed PortAudio re-init as "refreshed",
             # suppressing further recovery attempts.
             self._rotation_pending = False

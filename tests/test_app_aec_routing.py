@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import logging
 import time
-import types
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -30,7 +29,13 @@ import sounddevice as sd
 
 from scarecrow.app import AppState, ScarecrowApp
 from scarecrow.recorder import AudioRecorder
-from tests.helpers import _app, _mock_recorder, _mock_sys_capture, _mock_transcriber
+from tests.helpers import (
+    _app,
+    _install_sync_teardown,
+    _mock_recorder,
+    _mock_sys_capture,
+    _mock_transcriber,
+)
 
 
 def _mock_aec(
@@ -55,29 +60,9 @@ def _mock_aec(
     return mock
 
 
-def _install_sync_teardown(app: ScarecrowApp) -> None:
-    """Monkeypatch ``_run_teardown_off_loop`` to run inline, synchronously.
-
-    The real method is ``@work(thread=True)`` — it dispatches ``blocking_fn``
-    to a worker thread and marshals ``on_complete``/``on_error`` back to the
-    loop via ``call_from_thread``. Overriding the bound method on the
-    instance (per ``tests/test_app_shutdown.py``'s technique) bypasses the
-    worker queue entirely so rebuild-path tests (``_switch_input_device``,
-    ``_sync_audio_devices_if_stale``, ``_finalize_rotation``) can be driven
-    to completion in a single synchronous call, in the same order the real
-    off-loop dispatch would run them.
-    """
-
-    def _sync(self, blocking_fn, on_complete, *, on_error=None, discard=None, label=""):
-        try:
-            result = blocking_fn()
-        except Exception as exc:
-            if on_error is not None:
-                on_error(exc)
-        else:
-            on_complete(result)
-
-    app._run_teardown_off_loop = types.MethodType(_sync, app)  # type: ignore[method-assign]
+# _install_sync_teardown moved to tests/helpers.py (shared with
+# test_app_sys_audio.py, which also exercises off-loop-dispatched recovery
+# paths since the 2026-08-01 TUI-freeze fix).
 
 
 # ---------------------------------------------------------------------------
@@ -1962,6 +1947,7 @@ async def test_check_device_loss_stream_dead_restarts_despite_sub_threshold_stal
         await pilot.press("enter")
         await pilot.pause(delay=0.3)
         assert app.state is AppState.RECORDING
+        _install_sync_teardown(app)
 
         recorder.is_stream_dead = True
         recorder.seconds_since_last_callback = 0.5  # well under threshold
@@ -1992,6 +1978,7 @@ async def test_check_device_loss_stream_dead_bypasses_cold_start_grace(
         await pilot.press("enter")
         await pilot.pause(delay=0.3)
         assert app.state is AppState.RECORDING
+        _install_sync_teardown(app)
 
         recorder.is_stream_dead = True
         recorder.has_received_callback = False
@@ -2051,6 +2038,7 @@ async def test_check_device_loss_stream_not_dead_staleness_path_preserved(
         await pilot.press("enter")
         await pilot.pause(delay=0.3)
         assert app.state is AppState.RECORDING
+        _install_sync_teardown(app)
 
         recorder.is_stream_dead = False
         recorder.seconds_since_last_callback = 5.0  # > _DEVICE_LOSS_THRESHOLD (3.0)
@@ -2196,6 +2184,7 @@ async def test_check_device_loss_callback_stalled_restarts_past_stall_threshold(
         await pilot.press("enter")
         await pilot.pause(delay=0.3)
         assert app.state is AppState.RECORDING
+        _install_sync_teardown(app)
 
         recorder.has_received_callback = True
         recorder.is_stream_dead = False
@@ -2289,6 +2278,7 @@ async def test_check_device_loss_stream_dead_still_restarts_alongside_callback_s
         await pilot.press("enter")
         await pilot.pause(delay=0.3)
         assert app.state is AppState.RECORDING
+        _install_sync_teardown(app)
 
         recorder.has_received_callback = True
         recorder.is_stream_dead = True  # #34's own signal

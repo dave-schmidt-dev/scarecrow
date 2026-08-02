@@ -2,7 +2,34 @@
 
 from __future__ import annotations
 
+import types
 from unittest.mock import MagicMock
+
+
+def _install_sync_teardown(app) -> None:
+    """Monkeypatch ``_run_teardown_off_loop`` to run inline, synchronously.
+
+    The real method is ``@work(thread=True)`` — it dispatches ``blocking_fn``
+    to a worker thread and marshals ``on_complete``/``on_error`` back to the
+    loop via ``call_from_thread``. Overriding the bound method on the
+    instance bypasses the worker queue entirely so tests for any off-loop-
+    dispatched recovery path (``_switch_input_device``,
+    ``_sync_audio_devices_if_stale``, ``_finalize_rotation``,
+    ``_check_device_loss``, ``_check_sys_capture_loss``) can be driven to
+    completion in a single synchronous call, in the same order the real
+    off-loop dispatch would run them.
+    """
+
+    def _sync(self, blocking_fn, on_complete, *, on_error=None, discard=None, label=""):
+        try:
+            result = blocking_fn()
+        except Exception as exc:
+            if on_error is not None:
+                on_error(exc)
+        else:
+            on_complete(result)
+
+    app._run_teardown_off_loop = types.MethodType(_sync, app)  # type: ignore[method-assign]
 
 
 def _mock_sys_capture() -> MagicMock:

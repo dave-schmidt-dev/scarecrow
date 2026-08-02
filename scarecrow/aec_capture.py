@@ -743,6 +743,23 @@ class EchoCancelledCapture:
         return self._first_callback_received
 
     @property
+    def aggregate_uid(self) -> str | None:
+        """UID of the live mic+tap aggregate, or None if none is open yet.
+
+        Exposed so ``ScarecrowApp`` can exclude its OWN aggregate's UID from the
+        device-topology staleness compare. Every rebuild mints a FRESH aggregate
+        UID, so without this exclusion the app's own churn would read as an
+        external device swap and loop the refresh forever (CR-1). Reads the live
+        ``_handle`` first; before ``start()`` consumes it, falls back to the
+        preset handle so the UID is queryable across the whole lifecycle.
+        """
+        if self._handle is not None:
+            return self._handle.aggregate_uid
+        if self._preset_handle is not None:
+            return self._preset_handle.aggregate_uid
+        return None
+
+    @property
     def is_alive(self) -> bool:
         """Callback-fresh ∧ stream open ∧ APM healthy (aggregate + thread up)."""
         if self._handle is None or self._stream is None:
