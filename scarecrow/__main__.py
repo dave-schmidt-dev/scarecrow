@@ -433,13 +433,24 @@ def main() -> None:
     # Create the system audio tap BEFORE importing anything that touches
     # sounddevice.  PortAudio snapshots the device list at first init and
     # never rescans, so the tap aggregate must exist before that happens.
+    #
+    # sys_audio_requested + sys_audio_degraded (P2·2.3 / plan item 9): the
+    # create_system_tap()/revalidate_tap_index() failure branches below
+    # (including a _find_sounddevice_index() PortAudio-reinit failure) only
+    # ever log.warning() to the file-only debug.log — nothing prior surfaced
+    # this to the user.  These two flags let the startup banner below print
+    # an explicit "unavailable" line ONLY when sys audio was actually
+    # attempted-and-failed, not when the user opted out via --no-sys-audio.
     tap_handle = None
+    sys_audio_requested = sys_audio
+    sys_audio_degraded = False
     if sys_audio:
         from scarecrow.audio_tap import create_system_tap
 
         tap_handle = create_system_tap()
         if tap_handle is None:
             sys_audio = False  # degrade to mic-only
+            sys_audio_degraded = True
 
     from scarecrow import config
 
@@ -456,10 +467,20 @@ def main() -> None:
     # exists, means any re-init this triggers has nothing live to kill.
     mic_tap_attempted = config.config.AEC_ENABLED
     mic_tap_handle = None
+    # mic_tap_degraded (P2·2.3 / plan item 9): mirrors sys_audio_degraded
+    # above for create_mic_tap_aggregate()'s own _find_sounddevice_index()
+    # call. A None here is not fatal to AEC (EchoCancelledCapture.start()
+    # retries the aggregate build mid-session — see aec_capture.py) but it
+    # does mean the mid-session retry inherits the exact PortAudio-reinit
+    # hazard this pre-build exists to avoid (see comment below), so it is
+    # still worth an explicit startup warning.
+    mic_tap_degraded = False
     if mic_tap_attempted:
         from scarecrow.audio_tap import create_mic_tap_aggregate
 
         mic_tap_handle = create_mic_tap_aggregate()
+        if mic_tap_handle is None:
+            mic_tap_degraded = True
 
     # Creating the mic+tap aggregate above may have forced its own PortAudio
     # re-init (fresh UUID, essentially never already cached — see the
@@ -476,6 +497,7 @@ def main() -> None:
         tap_handle = revalidate_tap_index(tap_handle)
         if tap_handle is None:
             sys_audio = False  # degrade to mic-only; tap vanished post-reinit
+            sys_audio_degraded = True
 
     from scarecrow.app import ScarecrowApp
     from scarecrow.speaker_library import SpeakerLibrary
@@ -530,6 +552,22 @@ def main() -> None:
 
     if sys_audio:
         print("  System audio: Process Tap (macOS 14.2+)", flush=True)
+    elif sys_audio_requested and sys_audio_degraded:
+        # Same precedent as the "Summarization failed" warning above (both
+        # print a non-fatal degraded-capability message to stderr and keep
+        # going): sys audio was requested but create_system_tap()/
+        # revalidate_tap_index() couldn't hand back a usable device index —
+        # see debug.log for the specific cause. Falling back to mic-only.
+        print(
+            "  System audio: unavailable — falling back to mic-only (see debug.log)",
+            file=sys.stderr,
+        )
+    if mic_tap_degraded:
+        print(
+            "  Signal-level AEC: mic+tap pre-build unavailable — will retry "
+            "mid-session (see debug.log)",
+            file=sys.stderr,
+        )
 
     t1 = time.monotonic()
     print(f"  Ready ({t1 - t0:.1f}s)", flush=True)

@@ -37,6 +37,7 @@ TEST_FILES=(
   tests/test_app.py
   tests/test_jsonl_schema.py
   tests/test_recorder.py
+  tests/test_recorder_restart_stream.py
   tests/test_repo_policy.py
   tests/test_session.py
   tests/test_setup.py
@@ -58,6 +59,7 @@ TEST_FILES=(
   tests/test_app_infobar.py
   tests/test_app_notes.py
   tests/test_app_shutdown.py
+  tests/test_app_pending_batch_marker.py
   tests/test_shutdown_steps.py
   tests/test_app_rotation_guard.py
   tests/test_app_segment_rotation.py

@@ -555,19 +555,30 @@ class SystemAudioCapture:
             if rms > self._held_rms:
                 self._held_rms = rms
 
-        # Downmix to mono for transcription buffer (post-gain)
-        if self._channels > 1:
-            mono = (data_copy.astype(np.int32).mean(axis=1)).astype(np.int16)
-        else:
-            mono = data_copy.reshape(-1)
-
         # RMS for VAD uses pre-gain audio so thresholds stay calibrated
-        # regardless of gain setting (consistent with mic recorder)
+        # regardless of gain setting (consistent with mic recorder). This
+        # downmix+RMS is the canonical, float32 computation VAD depends on —
+        # it is computed here, once, and never derived from the meter/buffer
+        # side below. (Do not merge this with the meter's float64 peak/rms
+        # math or let VAD read a value the meter side produced — doing so
+        # shifts VAD's energy value at the margin.)
         if self._channels > 1:
             raw_mono = (raw.astype(np.int32).mean(axis=1)).astype(np.int16)
         else:
             raw_mono = raw.reshape(-1)
         rms = float(np.sqrt(np.mean((raw_mono.astype(np.float32) / 32768.0) ** 2)))
+
+        # Downmix to mono for transcription buffer (post-gain). When gain is
+        # 1.0, data_copy IS raw (see above), so this downmix is bit-for-bit
+        # identical to raw_mono above — reuse it instead of redoing the same
+        # mean(axis=1) work. When gain != 1.0 the post-gain samples genuinely
+        # differ from raw and get their own downmix.
+        if gain == 1.0:
+            mono = raw_mono
+        elif self._channels > 1:
+            mono = (data_copy.astype(np.int32).mean(axis=1)).astype(np.int16)
+        else:
+            mono = data_copy.reshape(-1)
 
         with self._buffer_lock:
             self._audio_chunks.append(mono)

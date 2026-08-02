@@ -555,6 +555,46 @@ def test_rms_normalization_scale(output_path: Path, mock_sd, mock_sf) -> None:
     assert silent_rms == pytest.approx(0.0, abs=1e-9)
 
 
+def test_vad_rms_exact_float32_after_downmix_dedup(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """VAD's RMS stays float32-exact when the gain==1.0 downmix is reused.
+
+    Regression guard for the dedup that lets the meter/transcription-buffer
+    downmix reuse VAD's pre-gain mono downmix when gain == 1.0: VAD's
+    ``_chunk_energies`` value must remain bit-for-bit identical to a
+    hand-computed float32 reference (downmix -> float32 division -> square
+    -> mean -> sqrt), never a value influenced by the meter's float64
+    peak/rms math.
+    """
+    capture = _make_capture(output_path, mock_sd, mock_sf)
+    capture._recording = True
+    assert capture._channels == 2  # exercise the multi-channel downmix
+    assert capture._gain == 1.0  # exercise the gain == 1.0 reuse path
+
+    rng = np.random.default_rng(7)
+    stereo = rng.integers(-32000, 32000, size=(1024, 2), dtype=np.int16)
+
+    capture._callback_inner(stereo, status=None)
+
+    assert len(capture._chunk_energies) == 1
+    actual = capture._chunk_energies[0]
+
+    # Hand-computed float32 reference, independent of the production code
+    # path: pre-gain downmix to mono, then float32 RMS — matches the
+    # documented VAD formula exactly.
+    raw_mono_ref = stereo.astype(np.int32).mean(axis=1).astype(np.int16)
+    expected = float(np.sqrt(np.mean((raw_mono_ref.astype(np.float32) / 32768.0) ** 2)))
+    assert actual == expected  # exact float equality: same float32 formula
+
+    # A naive float64 "merge" of VAD and the meter computations would not
+    # match — proving this test would have caught that regression.
+    naive_float64_rms = float(
+        np.sqrt(np.mean((raw_mono_ref.astype(np.float64) / 32768.0) ** 2))
+    )
+    assert actual != naive_float64_rms
+
+
 # ---------------------------------------------------------------------------
 # Transcription buffer — drain_to_silence
 # ---------------------------------------------------------------------------

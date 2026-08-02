@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import threading
 import time
@@ -417,6 +418,18 @@ class ScarecrowApp(App[None]):
         "high": 2.0,
     }
 
+    # App-level (not per-session) sentinel written by on_unmount() when batch
+    # transcription work is still in flight at shutdown — Textual has already
+    # torn down the widget tree by the time on_unmount runs (App._shutdown()
+    # calls _close_all() before dispatching Unmount), so there is no reachable
+    # UI to notify synchronously. Living at DEFAULT_RECORDINGS_DIR rather than
+    # inside self._session.session_dir (cf. Session.active_marker_path's
+    # ``.active`` convention) because self._session can already be None by
+    # the time on_unmount runs (see cleanup_after_exit, which sets
+    # self._session = None), and the count is app-level, not tied to one
+    # session. on_mount() reads and clears it on the next launch.
+    _PENDING_BATCH_MARKER_NAME: ClassVar[str] = ".pending_batch"
+
     state: reactive[AppState] = reactive(AppState.IDLE)
     _elapsed: reactive[int] = reactive(0)
     _word_count: reactive[int] = reactive(0)
@@ -692,6 +705,10 @@ class ScarecrowApp(App[None]):
     )
 
     def on_mount(self) -> None:
+        # Read/clear before _start_recording() creates *this* run's session,
+        # so a prior run's pending-batch marker is reported even if this
+        # run's preflight check fails below.
+        self._check_pending_batch_marker()
         self._tick_timer = self.set_interval(1, self._tick, pause=True)
         self._sys_focus_watch_timer = self.set_interval(
             self._cfg.SYS_FOCUS_WATCH_INTERVAL_SECONDS,
@@ -712,6 +729,36 @@ class ScarecrowApp(App[None]):
         with contextlib.suppress(NoMatches):
             label = self.query_one("#notes-label", Static)
             label.update(self._DEFAULT_NOTES_LABEL)
+
+    def _check_pending_batch_marker(self) -> None:
+        """Read and clear a ``.pending_batch`` sentinel left by a prior
+        run's ``on_unmount()`` (see ``_PENDING_BATCH_MARKER_NAME``), and
+        surface it via a toast notification — the tier-1 UI path that
+        on_unmount itself can't reach because the widget tree is already
+        torn down by the time it runs.
+        """
+        marker_path = self._pending_batch_marker_path()
+        try:
+            raw = marker_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return
+        except OSError:
+            log.exception("Failed to read pending-batch marker %s", marker_path)
+            return
+        with contextlib.suppress(OSError):
+            marker_path.unlink()
+        try:
+            pending_count = int(json.loads(raw)["pending_count"])
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+            log.warning("Malformed pending-batch marker %s: %r", marker_path, raw)
+            return
+        noun = "recording" if pending_count == 1 else "recordings"
+        verb = "was" if pending_count == 1 else "were"
+        self.notify(
+            f"{pending_count} {noun} {verb} pending when you last quit",
+            severity="warning",
+            timeout=8,
+        )
 
     def _preflight_check(self) -> bool:
         import sounddevice as sd
@@ -2904,13 +2951,30 @@ class ScarecrowApp(App[None]):
             elif src is not None:
                 src.drain_buffer()
                 self._batch.discard_low_floor_pending()
-            self._audio_recorder.pause()
+            # pause()/resume() still block the event-loop thread synchronously
+            # (pre-existing INV-3 gap; out of scope here — candidate for a
+            # future cluster).
+            try:
+                self._audio_recorder.pause()
+            except Exception as exc:
+                log.exception("Failed to pause audio recorder")
+                self._set_status(f"Could not pause recorder: {exc}", error=True)
             if self._aec_capture is not None:
-                self._aec_capture.pause()
+                try:
+                    self._aec_capture.pause()
+                except Exception:
+                    log.warning("Failed to pause AEC capture", exc_info=True)
         else:
-            self._audio_recorder.resume()
+            try:
+                self._audio_recorder.resume()
+            except Exception as exc:
+                log.exception("Failed to resume audio recorder")
+                self._set_status(f"Could not resume recorder: {exc}", error=True)
             if self._aec_capture is not None:
-                self._aec_capture.resume()
+                try:
+                    self._aec_capture.resume()
+                except Exception:
+                    log.warning("Failed to resume AEC capture", exc_info=True)
         self._sync_info_bar()
 
     def action_mute_sys(self) -> None:
@@ -2937,9 +3001,18 @@ class ScarecrowApp(App[None]):
                     self._batch.submit("sys", sys_audio, sys_elapsed)
             else:
                 self._sys_capture.drain_buffer()
-            self._sys_capture.pause()
+            # pause()/resume() still block the event-loop thread synchronously
+            # (pre-existing INV-3 gap; out of scope here — candidate for a
+            # future cluster).
+            try:
+                self._sys_capture.pause()
+            except Exception:
+                log.warning("Failed to pause system audio", exc_info=True)
         else:
-            self._sys_capture.resume()
+            try:
+                self._sys_capture.resume()
+            except Exception:
+                log.warning("Failed to resume system audio", exc_info=True)
         self._sync_info_bar()
 
     def action_vad_menu(self) -> None:
@@ -4795,5 +4868,54 @@ class ScarecrowApp(App[None]):
                 Group(*self._overlay_lines) if self._overlay_lines else ""
             )
 
+    def _pending_batch_marker_path(self) -> Path:
+        """Path to the app-level ``.pending_batch`` sentinel.
+
+        See ``_PENDING_BATCH_MARKER_NAME`` for why this lives at
+        ``DEFAULT_RECORDINGS_DIR`` rather than inside a session directory.
+        """
+        return self._cfg.DEFAULT_RECORDINGS_DIR / self._PENDING_BATCH_MARKER_NAME
+
+    def _count_pending_batch_futures(self) -> int:
+        """Count still-in-flight batch transcription futures.
+
+        Deliberately built from ``BatchCoordinator.pending()`` + a
+        ``not future.done()`` filter rather than ``BatchCoordinator.reap()``:
+        ``reap()`` calls ``self._bindings.on_warning(...)`` for any future
+        that raised, and at ``on_unmount`` time the UI it would try to reach
+        is already torn down (see ``on_unmount`` below) — an unguarded
+        ``on_warning()`` call there is a real crash risk mid-teardown, not a
+        theoretical one.
+        """
+        return sum(1 for future in self._batch.pending() if not future.done())
+
     def on_unmount(self) -> None:
+        pending_count = self._count_pending_batch_futures()
+        if pending_count:
+            # Tier 1 (a live UI notification) is not reachable here: Textual's
+            # App._shutdown() calls _close_all() — which closes every screen
+            # and clears the widget registry — and disables driver input
+            # *before* dispatching the Unmount event that triggers this
+            # handler. self.notify()/_set_status() would either no-op
+            # (InfoBar is gone, query_one raises NoMatches, which
+            # _sync_info_bar swallows) or render nothing (input already
+            # disabled, process exiting immediately after). So: tier 2, a
+            # next-launch sentinel, following the ``.active`` marker
+            # convention in session.py (JSON, best-effort write guarded by
+            # ``contextlib.suppress(OSError)``). Read and cleared by
+            # on_mount() on the next launch.
+            log.warning(
+                "%d batch transcription job(s) still pending at shutdown",
+                pending_count,
+            )
+            with contextlib.suppress(OSError):
+                self._pending_batch_marker_path().write_text(
+                    json.dumps(
+                        {
+                            "pending_count": pending_count,
+                            "timestamp": datetime.now().isoformat(timespec="seconds"),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
         self._batch.shutdown(wait=False)

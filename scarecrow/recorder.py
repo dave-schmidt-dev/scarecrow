@@ -588,16 +588,24 @@ class AudioRecorder:
         import sounddevice as sd
 
         if self._stream is not None:
-            self._stream.stop()
-            self._stream.close()
+            with contextlib.suppress(Exception):
+                self._stream.stop()
+                self._stream.close()
+            self._stream = None
 
-        self._stream = sd.InputStream(
+        stream = sd.InputStream(
             samplerate=self._sample_rate,
             channels=self._channels,
             dtype="int16",
             callback=self._callback,
             device=self._device_id,
         )
+        # Assign BEFORE start(): if start() raises, self._stream must still
+        # reference the constructed (if unstarted) stream so a subsequent
+        # stop() actually closes it instead of leaking the PortAudio handle in
+        # an orphaned local variable (INV-4 -- the same ordering bug already
+        # found and fixed in SystemAudioCapture.restart_stream).
+        self._stream = stream
         try:
             current_default = sd.default.device[0]
         except Exception:
@@ -608,7 +616,7 @@ class AudioRecorder:
         self._default_at_open = current_default
         self._first_callback_received = False
         self._start_monotonic = time.monotonic()
-        self._stream.start()
+        stream.start()
         self._last_callback_time = time.monotonic()
 
     @property

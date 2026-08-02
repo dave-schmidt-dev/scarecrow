@@ -240,6 +240,113 @@ def test_main_revalidates_tap_handle_after_mic_tap_creation(tmp_path: Path) -> N
     assert kwargs["tap_handle"] is revalidated_handle
 
 
+def test_main_warns_when_sys_audio_creation_fails(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P2·2.3 / plan item 9: create_system_tap() returning None (e.g. because
+    _find_sounddevice_index() hit a PortAudio reinit failure) must now
+    surface a user-visible warning on the startup banner, not just a
+    file-only log.warning(). Regression guard for the silent-degradation
+    gap: before this fix, sys audio silently fell back to mic-only with no
+    signal on stdout/stderr at all — the "System audio: Process Tap" line
+    was simply omitted from the banner.
+    """
+    from scarecrow import __main__, config
+
+    fake_transcriber = MagicMock()
+    fake_transcriber.prepare.return_value = None
+    fake_transcriber.preload_batch_model.return_value = None
+    fake_app = MagicMock()
+    fake_app.run.side_effect = KeyboardInterrupt()
+    fake_app._discard_mode = False
+    fake_app._shutdown_summary = ""
+
+    with (
+        patch("sys.argv", ["scarecrow"]),
+        patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
+        patch("scarecrow.__main__.Path.home", return_value=tmp_path),
+        patch.object(config.config, "AEC_ENABLED", False),
+        patch("scarecrow.audio_tap.create_system_tap", return_value=None),
+        patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
+        patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
+        patch("scarecrow.__main__._wait_for_enter_or_timeout"),
+    ):
+        __main__.main()
+
+    captured = capsys.readouterr()
+    assert "System audio: unavailable" in captured.err
+
+
+def test_main_does_not_warn_when_sys_audio_explicitly_disabled(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--no-sys-audio is a deliberate user choice, not a degraded-capability
+    failure — it must NOT print the same "unavailable" warning, and
+    create_system_tap() must not even be attempted.
+    """
+    from scarecrow import __main__, config
+
+    fake_transcriber = MagicMock()
+    fake_transcriber.prepare.return_value = None
+    fake_transcriber.preload_batch_model.return_value = None
+    fake_app = MagicMock()
+    fake_app.run.side_effect = KeyboardInterrupt()
+    fake_app._discard_mode = False
+    fake_app._shutdown_summary = ""
+
+    with (
+        patch("sys.argv", ["scarecrow", "--no-sys-audio"]),
+        patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
+        patch("scarecrow.__main__.Path.home", return_value=tmp_path),
+        patch.object(config.config, "AEC_ENABLED", False),
+        patch("scarecrow.audio_tap.create_system_tap") as mock_create_tap,
+        patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
+        patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
+        patch("scarecrow.__main__._wait_for_enter_or_timeout"),
+    ):
+        __main__.main()
+
+    mock_create_tap.assert_not_called()
+    captured = capsys.readouterr()
+    assert "System audio: unavailable" not in captured.err
+
+
+def test_main_warns_when_mic_tap_creation_fails(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P2·2.3 / plan item 9: create_mic_tap_aggregate() returning None (the
+    same _find_sounddevice_index() failure mode as the sys-tap case above)
+    must also surface a user-visible startup warning, distinct from the sys
+    audio one, since AEC isn't fully disabled by this failure (it retries
+    the aggregate build mid-session) but does lose the safer pre-build path.
+    """
+    from scarecrow import __main__, config
+
+    fake_transcriber = MagicMock()
+    fake_transcriber.prepare.return_value = None
+    fake_transcriber.preload_batch_model.return_value = None
+    fake_app = MagicMock()
+    fake_app.run.side_effect = KeyboardInterrupt()
+    fake_app._discard_mode = False
+    fake_app._shutdown_summary = ""
+
+    with (
+        patch("sys.argv", ["scarecrow"]),
+        patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
+        patch("scarecrow.__main__.Path.home", return_value=tmp_path),
+        patch.object(config.config, "AEC_ENABLED", True),
+        patch("scarecrow.audio_tap.create_system_tap", return_value=None),
+        patch("scarecrow.audio_tap.create_mic_tap_aggregate", return_value=None),
+        patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
+        patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
+        patch("scarecrow.__main__._wait_for_enter_or_timeout"),
+    ):
+        __main__.main()
+
+    captured = capsys.readouterr()
+    assert "Signal-level AEC: mic+tap pre-build unavailable" in captured.err
+
+
 def test_main_calls_preload_batch_model(tmp_path: Path) -> None:
     """main() must call transcriber.preload_batch_model() during startup."""
     from scarecrow import __main__

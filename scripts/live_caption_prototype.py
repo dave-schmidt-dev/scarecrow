@@ -25,6 +25,7 @@ from textual.binding import Binding
 from textual.css.query import NoMatches
 from textual.widgets import Footer, RichLog, Static
 
+from scarecrow.audio_util import finalize_audio
 from scarecrow.config import Config
 from scarecrow.recorder import AudioRecorder
 from scarecrow.runtime import ModelManager, configure_runtime_environment
@@ -53,7 +54,13 @@ def peek_buffer(
             return None
         chunks = [c.copy() for c in recorder._audio_chunks]
         energies = list(recorder._chunk_energies)
-    return recorder._finalize_audio(chunks), energies
+    audio = finalize_audio(
+        chunks,
+        recorder.sample_rate,
+        recorder._stt_sample_rate,
+        input_format="int16",
+    )
+    return audio, energies
 
 
 def has_enough_speech(energies: list[float], cfg: Config) -> bool:
@@ -384,6 +391,20 @@ class LiveCaptionApp(App[None]):
     # ── Shutdown ──
 
     def on_unmount(self) -> None:
+        """Tear down background work on app exit.
+
+        The executor shutdown below deliberately mirrors ``app.py``'s
+        ``on_unmount()`` convention (Task 3.1): ``wait=False`` so shutdown
+        never blocks the event loop on in-flight inference work — this is a
+        throwaway prototype, so there is no pending-job surfacing mechanism
+        to mirror alongside it, just the non-blocking shutdown itself.
+
+        Not touched here: ``self._recorder.stop()`` above already performs a
+        bounded writer-join with its own timeout fallback (see
+        ``recorder.py``'s ``stop()``) — a different, already-mitigated
+        failure shape (plan's CR-13 finding) and out of scope for this
+        change.
+        """
         self._ignore_results = True
 
         if self._recorder is not None:
@@ -393,7 +414,7 @@ class LiveCaptionApp(App[None]):
                 log.warning("Error stopping recorder", exc_info=True)
 
         if self._executor is not None:
-            self._executor.shutdown(wait=True, cancel_futures=True)
+            self._executor.shutdown(wait=False, cancel_futures=True)
             self._executor = None
 
         # Clean up temp WAV

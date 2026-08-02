@@ -331,3 +331,106 @@ async def test_mute_mic_discards_pending_low_floor_streak_when_executor_busy(
         assert app._batch._low_floor_streak == 0
         assert app._batch._low_floor_pending_audio == []
         busy_future.set_result(None)
+
+
+# ---------------------------------------------------------------------------
+# Audit gap: action_mute_mic/action_mute_sys handle pause()/resume() failures
+# the same way action_pause does — a broad `except Exception`, not a narrow
+# PortAudioError-only guard (mirrors test_app_recording.py's
+# test_pause_handles_stream_stop_failure / test_resume_handles_stream_start_
+# failure). Exercised with a plain RuntimeError and a plain OSError to prove
+# the guard is genuinely broad, not tied to one exception type.
+# ---------------------------------------------------------------------------
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_mute_mic_handles_pause_failure(mock_session, mock_rec) -> None:
+    """action_mute_mic must not crash if recorder.pause() raises."""
+    recorder = _mock_recorder()
+    recorder.pause.side_effect = RuntimeError("device disconnected")
+    mock_rec.return_value = recorder
+    mock_session.return_value = MagicMock()
+
+    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+
+        # Must not raise
+        app.action_mute_mic()
+
+        # Mute state still flips regardless of the hardware failure.
+        assert app._mic_muted is True
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_unmute_mic_handles_resume_failure(mock_session, mock_rec) -> None:
+    """action_mute_mic (resume branch) must not crash if recorder.resume() raises."""
+    recorder = _mock_recorder()
+    mock_rec.return_value = recorder
+    mock_session.return_value = MagicMock()
+
+    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+
+        app.action_mute_mic()  # mute (pause succeeds)
+        recorder.resume.side_effect = OSError("device gone")
+
+        # Must not raise
+        app.action_mute_mic()  # unmute
+
+        assert app._mic_muted is False
+
+
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_mute_sys_handles_pause_failure(mock_session, mock_rec, mock_sac) -> None:
+    """action_mute_sys must not crash if sys_capture.pause() raises."""
+    mock_sys = _mock_sys_capture()
+    mock_sys.pause.side_effect = RuntimeError("device disconnected")
+    mock_sac.return_value = mock_sys
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+
+        # Must not raise
+        app.action_mute_sys()
+
+        assert app._sys_muted is True
+
+
+@patch("scarecrow.sys_audio.SystemAudioCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_unmute_sys_handles_resume_failure(
+    mock_session, mock_rec, mock_sac
+) -> None:
+    """action_mute_sys (resume branch) must not crash if sys_capture.resume() raises."""
+    mock_sys = _mock_sys_capture()
+    mock_sac.return_value = mock_sys
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+
+        app.action_mute_sys()  # mute (pause succeeds)
+        mock_sys.resume.side_effect = OSError("device gone")
+
+        # Must not raise
+        app.action_mute_sys()  # unmute
+
+        assert app._sys_muted is False
