@@ -798,3 +798,41 @@ def test_print_mode_has_page_break_css(tmp_path: Path) -> None:
     text = out.read_text(encoding="utf-8")
     assert "break-inside: avoid" in text
     assert "@page" in text
+
+
+def test_render_minute_data_speakers_roundtrips_multiword_names() -> None:
+    """The ``data-speakers`` attribute must survive multi-word speaker names.
+
+    Regression test: the attribute used to be built with ``" ".join(names)``
+    and read back client-side with a whitespace split, which silently
+    shredded any name containing a space (e.g. "Dr. Smith") into bogus
+    single-word speakers. It must now round-trip via JSON.
+    """
+    import html as html_mod
+    import json
+    import re
+
+    from scarecrow.html_report import _render_minute
+
+    minute = {
+        "minute": 0,
+        "items": [
+            {
+                "kind": "transcript",
+                "elapsed": 5,
+                "speaker": "Dr. Smith",
+                "text": "Hello there.",
+            },
+            {
+                "kind": "transcript",
+                "elapsed": 10,
+                "speaker": "Jane Doe",
+                "text": "Hi Dr. Smith.",
+            },
+        ],
+    }
+    rendered = _render_minute(minute)
+    match = re.search(r'data-speakers="([^"]*)"', rendered)
+    assert match is not None, f"No data-speakers attribute found in: {rendered}"
+    decoded = json.loads(html_mod.unescape(match.group(1)))
+    assert decoded == sorted(["Dr. Smith", "Jane Doe"])

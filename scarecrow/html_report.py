@@ -18,6 +18,7 @@ Sections produced:
 from __future__ import annotations
 
 import html
+import json
 import logging
 import re
 from collections.abc import Iterable
@@ -373,7 +374,12 @@ _REPORT_JS = """
       line.hidden = active && line.dataset.speaker !== active;
     });
     document.querySelectorAll('.minute').forEach(m => {
-      const speakers = (m.dataset.speakers || '').split(/\\s+/).filter(Boolean);
+      let speakers = [];
+      try {
+        speakers = m.dataset.speakers ? JSON.parse(m.dataset.speakers) : [];
+      } catch (e) {
+        speakers = [];
+      }
       // Show a minute if no filter, or it contains the speaker, or it has
       // non-transcript content (notes/events) that should remain visible.
       const hasSpeaker = !active || speakers.includes(active);
@@ -828,7 +834,7 @@ def _render_minute(
         f' <span class="preview">— {html.escape(preview)}</span>' if preview else ""
     )
     speakers_attr = (
-        f' data-speakers="{html.escape(" ".join(sorted(speakers_seen)), quote=True)}"'
+        f' data-speakers="{html.escape(json.dumps(sorted(speakers_seen)), quote=True)}"'
         if speakers_seen
         else ""
     )
