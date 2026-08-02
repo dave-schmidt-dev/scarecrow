@@ -80,6 +80,19 @@ def _print_progress(msg: str) -> None:
     print(f"  {msg}", flush=True)
 
 
+def _output_name_for_model(model: str | None) -> str:
+    """Compute the summary filename for a given ``--model`` override.
+
+    Shared by every reprocess-flow call site (summarize, targeted-edit
+    regenerate, render) so a session's summary is always written to and read
+    from the SAME filename — a model override produces ``summary_<model>.md``
+    instead of silently defaulting to ``summary.md`` at some call sites while
+    another site used the model-derived name (the split-brain bug this
+    helper exists to prevent).
+    """
+    return f"summary_{model}.md" if model else "summary.md"
+
+
 def _summarize_existing_session(
     session_dir: Path,
     *,
@@ -91,12 +104,14 @@ def _summarize_existing_session(
     from scarecrow.config import OBSIDIAN_VAULT_DIR
     from scarecrow.summarizer import summarize_session, summarize_session_segments
 
-    output_name = f"summary_{model}.md" if model else "summary.md"
-    if n_segments > 1 and not model:
+    output_name = _output_name_for_model(model)
+    if n_segments > 1:
         return summarize_session_segments(
             session_dir,
             n_segments,
             obsidian_dir=OBSIDIAN_VAULT_DIR,
+            model=model,
+            output_name=output_name,
             backend=backend,
             progress_callback=_print_progress,
         )
@@ -143,6 +158,7 @@ def _review_reprocessed_summary(
             session_dir,
             rounds or [],
             obsidian_dir=OBSIDIAN_VAULT_DIR,
+            output_name=_output_name_for_model(model),
             backend=backend,
             progress_callback=_print_progress,
         )
@@ -227,8 +243,8 @@ def _cmd_reprocess(args: list[str]) -> None:
     t0 = time.monotonic()
 
     def _diarize() -> tuple[bool, list[dict], float]:
-        from scarecrow.diarizer import _read_events as _diar_read_events
         from scarecrow.diarizer import diarize_session
+        from scarecrow.diarizer import read_events as _diar_read_events
 
         events = _diar_read_events(transcript)
         sys_audio = _detect_sys_audio(session_dir, n_segments)

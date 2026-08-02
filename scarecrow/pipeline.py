@@ -111,7 +111,10 @@ def run_summary_task_review(
 
     After the loop, renders HTML/PDF exactly once via
     ``render_html_and_pdf_from_disk``, re-syncing Obsidian only if a manual
-    summary edit or a task rewrite happened during ANY pass.
+    summary edit or a task rewrite happened during ANY pass. The render
+    reads/writes ``result.name`` (not a hardcoded ``summary.md``) so a
+    ``--model``-derived filename (e.g. ``summary_gemma4.md``) stays
+    consistent through this render step too.
 
     Returns ``(result, any_manual_edit, any_tasks_rewritten)``. Imports are
     local (not module-level) so tests can patch
@@ -143,6 +146,7 @@ def run_summary_task_review(
         obsidian_dir=(
             obsidian_dir if (any_manual_edit or any_tasks_rewritten) else None
         ),
+        output_name=result.name,
         progress_callback=progress_callback,
     )
     return result, any_manual_edit, any_tasks_rewritten

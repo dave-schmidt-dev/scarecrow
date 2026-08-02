@@ -24,9 +24,17 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from scarecrow.pipeline import run_post_session_pipeline, run_summary_task_review
+
+# Captured at module-import time (before the autouse `_no_summarizer` fixture
+# in conftest.py patches `scarecrow.summarizer.summarize_session_segments` to
+# a no-op) so the P5.1 integration test below can drive the REAL
+# implementation through the real `_cmd_reprocess` entrypoint.
+from scarecrow.summarizer import (
+    summarize_session_segments as _real_summarize_session_segments,
+)
 
 # ---------------------------------------------------------------------------
 # run_post_session_pipeline: sequencing + gating
@@ -578,3 +586,115 @@ def test_reprocess_diarizes_all_segments_after_sys_source_switch(
         __main__._cmd_reprocess([str(session_dir)])
 
     assert captured["n_segments"] == 2
+
+
+# ---------------------------------------------------------------------------
+# P5.1 — `reprocess --model X` on a multi-segment session must use the SAME
+# model-derived filename (summary_<model>.md) at every stage: summarize,
+# review/feedback-edit, and re-render. A prior bug let the multi-segment
+# branch skip the model-derived name entirely (and separately, the re-render
+# call always re-read/wrote the hardcoded "summary.md" default) — a partial
+# fix that only touched one call site would just move the split-brain rather
+# than close it, so this drives the REAL `_cmd_reprocess` entrypoint end to
+# end rather than asserting on any single function in isolation.
+# ---------------------------------------------------------------------------
+
+
+def test_reprocess_model_override_multisegment_consistent_output_name(
+    tmp_path: Path,
+) -> None:
+    """Full `reprocess --model X` flow on a multi-segment session drives
+    summarize -> review/feedback-edit -> re-render, and every stage must
+    read/write ``summary_X.md`` — never the unnamespaced ``summary.md``."""
+    from scarecrow import __main__
+
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    _write_transcript(
+        session_dir,
+        [
+            {
+                "type": "transcript",
+                "elapsed": 1,
+                "text": "Segment one content.",
+                "source": "mic",
+            },
+            {"type": "segment_boundary", "segment": 1, "elapsed": 60},
+            {
+                "type": "transcript",
+                "elapsed": 61,
+                "text": "Segment two content.",
+                "source": "mic",
+            },
+        ],
+    )
+
+    # Fake GGUF discovery so `_create_backend`/`_load_model` never touch a
+    # real model file.
+    fake_gguf_dir = tmp_path / "models--test--model-GGUF"
+    fake_gguf_dir.mkdir(parents=True)
+    fake_gguf = fake_gguf_dir / "snapshots" / "abc" / "model.gguf"
+    fake_gguf.parent.mkdir(parents=True)
+    fake_gguf.touch()
+
+    call_count = 0
+
+    def mock_generate(gguf, sp, uc, ctx, *, llm=None):
+        nonlocal call_count
+        call_count += 1
+        if call_count <= 2:
+            return f"## Summary\nSegment {call_count} summary", 100
+        if call_count == 3:
+            return "## Summary\nOriginal synthesized summary", 150
+        # 4th+ call: the targeted-edit (feedback) regenerate pass.
+        return "## Summary\nEDITED synthesized summary", 120
+
+    # Drive the real interactive review loop: choose [e]dit, give one round
+    # of feedback, then [a]ccept; then answer "y" to the reprocess loop's
+    # "Happy with the reviewed summary/tasks?" prompt to stop looping.
+    choice_calls = iter(["e", "a"])
+    input_calls = iter(["Fix a typo", "", "y"])
+
+    with (
+        patch("sys.stdin.isatty", return_value=True),
+        patch("builtins.input", side_effect=lambda *a, **k: next(input_calls)),
+        patch(
+            "scarecrow.summary_review._read_single_key",
+            side_effect=lambda *a, **k: next(choice_calls),
+        ),
+        patch(
+            "scarecrow.task_review.prompt_for_task_review",
+            return_value=(None, False),
+        ),
+        patch("scarecrow.config.PDF_REPORT_ENABLED", False),
+        patch("scarecrow.summarizer._discover_gguf", return_value=fake_gguf),
+        patch("scarecrow.summarizer._generate", side_effect=mock_generate),
+        patch("scarecrow.summarizer._load_model", return_value=MagicMock()),
+        # Undo conftest's autouse `_no_summarizer` no-op patch for this test
+        # only — we need the real multi-segment summarization path to run.
+        patch(
+            "scarecrow.summarizer.summarize_session_segments",
+            side_effect=_real_summarize_session_segments,
+        ),
+    ):
+        __main__._cmd_reprocess(
+            [str(session_dir), "--no-diarize", "--model", "gemma-test"]
+        )
+
+    # Stage 1 (summarize) + stage 2 (feedback-edit) must both land in the
+    # SAME model-derived file.
+    summary_path = session_dir / "summary_gemma-test.md"
+    assert summary_path.exists(), "summarize/edit did not write summary_gemma-test.md"
+    content = summary_path.read_text(encoding="utf-8")
+    assert "EDITED synthesized summary" in content
+
+    # No split-brain: the unnamespaced default must never be created.
+    assert not (session_dir / "summary.md").exists()
+
+    # Stage 3 (re-render) must have read the SAME file, not a stale/wrong
+    # summary.md — proven by the edited feedback text showing up in the
+    # re-rendered HTML.
+    html_path = session_dir / "summary.html"
+    assert html_path.exists()
+    html_content = html_path.read_text(encoding="utf-8")
+    assert "EDITED synthesized summary" in html_content

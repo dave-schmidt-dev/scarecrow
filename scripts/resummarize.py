@@ -100,8 +100,8 @@ def main() -> int:
 
     # Run diarization if requested
     if diarize:
-        from scarecrow.diarizer import _read_events as _diar_read_events
         from scarecrow.diarizer import diarize_session
+        from scarecrow.diarizer import read_events as _diar_read_events
 
         events = _diar_read_events(transcript)
         sys_audio = _detect_sys_audio(session_dir, n_segments)
@@ -159,6 +159,7 @@ def main() -> int:
         render_html_and_pdf_from_disk(
             session_dir,
             obsidian_dir=OBSIDIAN_VAULT_DIR,
+            output_name=output_name,
             progress_callback=_print_progress,
         )
         return 0

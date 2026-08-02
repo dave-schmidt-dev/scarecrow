@@ -71,17 +71,23 @@ def render_html_and_pdf_from_disk(
     session_dir: Path,
     *,
     obsidian_dir: Path | None = None,
+    output_name: str = "summary.md",
     progress_callback: Callable[[str], None] | None = None,
 ) -> bool:
-    """Re-render summary.html and summary.pdf from the on-disk summary.md.
+    """Re-render summary.html and summary.pdf from the on-disk *output_name*.
 
-    Reads summary.md and transcript.jsonl from *session_dir*, re-renders
-    summary.html, re-syncs Obsidian if configured, then generates summary.pdf
-    (if PDF_REPORT_ENABLED and WeasyPrint is available).
+    Reads *output_name* (default ``summary.md``) and transcript.jsonl from
+    *session_dir*, re-renders summary.html, re-syncs Obsidian if configured,
+    then generates summary.pdf (if PDF_REPORT_ENABLED and WeasyPrint is
+    available).
 
     This is the shared re-render path used both by:
     - app.py post-task-review (when task review rewrote the Action Items)
     - scripts/resummarize.py (so reprocess also regenerates the PDF)
+
+    Callers must pass the same ``output_name`` that was used to write the
+    session's summary (e.g. ``summary_gemma4.md`` for a ``--model``-derived
+    filename) — otherwise this reads/re-renders the wrong file.
 
     Returns True if the PDF was generated (or PDF disabled / skipped but no
     error occurred), False only if a fatal error prevented HTML re-render.
@@ -93,12 +99,12 @@ def render_html_and_pdf_from_disk(
             progress_callback(msg)
 
     try:
-        summary_path = session_dir / "summary.md"
+        summary_path = session_dir / output_name
         transcript_path = session_dir / "transcript.jsonl"
 
         if not summary_path.exists():
             log.warning(
-                "render_html_and_pdf_from_disk: no summary.md in %s", session_dir
+                "render_html_and_pdf_from_disk: no %s in %s", output_name, session_dir
             )
             return False
 
@@ -1469,6 +1475,8 @@ def summarize_session_segments(
     n_segments: int,
     *,
     obsidian_dir: Path | None = None,
+    model: str | None = None,
+    output_name: str = "summary.md",
     backend: str | None = None,
     progress_callback: Callable[[str], None] | None = None,
 ) -> Path | None:
@@ -1479,12 +1487,24 @@ def summarize_session_segments(
 
     For multi-segment sessions: loads the model once, generates one summary
     per segment (``summary_seg1.md``, ``summary_seg2.md``, …), then
-    concatenates them into ``summary.md`` with segment headers.
+    concatenates them into *output_name* (default ``summary.md``) with
+    segment headers.
+
+    Args:
+        model: Key from ``_MODEL_PATTERNS`` (e.g. "gemma") or None for
+               default. GGUF backend only.
+        output_name: Output filename for the synthesized overall summary —
+                     allows side-by-side benchmarking (e.g. "summary_gemma.md")
+                     without overwriting production summaries. Callers that
+                     pass ``model`` should pass the matching ``output_name``
+                     so downstream review/render steps read the same file.
     """
     if n_segments <= 1:
         return summarize_session(
             session_dir,
             obsidian_dir=obsidian_dir,
+            model=model,
+            output_name=output_name,
             backend=backend,
             progress_callback=progress_callback,
         )
@@ -1497,11 +1517,13 @@ def summarize_session_segments(
     try:
         transcript_path = session_dir / "transcript.jsonl"
         if not transcript_path.exists():
-            return _write_error_summary(session_dir, "No transcript.jsonl found")
+            return _write_error_summary(
+                session_dir, "No transcript.jsonl found", output_name
+            )
 
         events = _read_events(transcript_path)
         if not events:
-            return _write_error_summary(session_dir, "Transcript is empty")
+            return _write_error_summary(session_dir, "Transcript is empty", output_name)
 
         participants = _extract_participants(events)
 
@@ -1544,9 +1566,9 @@ def summarize_session_segments(
         ctx_size = _compute_ctx_size(max_tokens)
 
         try:
-            be = _create_backend(backend, ctx_size=ctx_size)
+            be = _create_backend(backend, model=model, ctx_size=ctx_size)
         except (ValueError, FileNotFoundError) as exc:
-            return _write_error_summary(session_dir, str(exc))
+            return _write_error_summary(session_dir, str(exc), output_name)
 
         _progress(f"Loading summarization model ({be.name})…")
         be.load()
@@ -1572,7 +1594,9 @@ def summarize_session_segments(
                     (session_dir / seg_name).write_text(placeholder, encoding="utf-8")
 
             if not seg_summaries:
-                return _write_error_summary(session_dir, "No segments produced output")
+                return _write_error_summary(
+                    session_dir, "No segments produced output", output_name
+                )
 
             # Synthesis pass: merge segment summaries into one cohesive summary
             _progress(f"Synthesizing {len(seg_summaries)} segments…")
@@ -1616,7 +1640,7 @@ def summarize_session_segments(
         )
         overall_text += footer
 
-        summary_path = session_dir / "summary.md"
+        summary_path = session_dir / output_name
         summary_path.write_text(overall_text, encoding="utf-8")
 
         _progress(
@@ -1643,7 +1667,9 @@ def summarize_session_segments(
     except Exception:
         log.exception("Multi-segment summarization failed")
         try:
-            return _write_error_summary(session_dir, "Unexpected error — see logs")
+            return _write_error_summary(
+                session_dir, "Unexpected error — see logs", output_name
+            )
         except Exception:
             return None
 
@@ -1653,18 +1679,24 @@ def apply_targeted_edits(
     rounds: list[str],
     *,
     obsidian_dir: Path | None = None,
+    output_name: str = "summary.md",
     backend: str | None = None,
     progress_callback: Callable[[str], None] | None = None,
 ) -> Path | None:
-    """Apply user feedback rounds to the existing summary.md via the LLM.
+    """Apply user feedback rounds to the existing *output_name* via the LLM.
 
-    Reads summary.md, sends the body + numbered rounds to the local LLM with
-    a preserve-everything-else prompt, writes the corrected body back with a
-    refreshed footer (preserving transcript_words + session duration +
-    participants), then re-syncs Obsidian and re-renders summary.html.
+    Reads *output_name* (default ``summary.md``), sends the body + numbered
+    rounds to the local LLM with a preserve-everything-else prompt, writes
+    the corrected body back with a refreshed footer (preserving
+    transcript_words + session duration + participants), then re-syncs
+    Obsidian and re-renders summary.html.
 
-    Returns the path to summary.md on success, None on failure (leaves the
-    existing summary.md untouched on any error).
+    Callers must pass the same ``output_name`` that was used to write the
+    session's summary (e.g. ``summary_gemma4.md``) — otherwise this reads
+    from and writes back to the wrong file.
+
+    Returns the path to *output_name* on success, None on failure (leaves
+    the existing file untouched on any error).
     """
 
     def _progress(msg: str) -> None:
@@ -1673,11 +1705,11 @@ def apply_targeted_edits(
             progress_callback(msg)
 
     try:
-        summary_path = session_dir / "summary.md"
+        summary_path = session_dir / output_name
 
-        # --- Step 1: read summary.md ---
+        # --- Step 1: read summary ---
         if not summary_path.exists():
-            log.warning("apply_targeted_edits: no summary.md in %s", session_dir)
+            log.warning("apply_targeted_edits: no %s in %s", output_name, session_dir)
             return None
 
         old_summary_text = summary_path.read_text(encoding="utf-8")

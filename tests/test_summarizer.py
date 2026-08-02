@@ -906,7 +906,9 @@ def test_extract_segment_events_pads_missing() -> None:
 
 
 def test_summarize_session_segments_single_delegates(tmp_path: Path) -> None:
-    """n_segments=1 delegates to summarize_session."""
+    """n_segments=1 delegates to summarize_session, threading model/output_name
+    through so a caller passing them for n_segments=1 doesn't silently lose
+    them (the same split-brain filename bug this delegation must avoid)."""
     mock_ss = MagicMock(return_value=tmp_path / "summary.md")
     with patch("scarecrow.summarizer.summarize_session", mock_ss):
         result = summarize_session_segments(tmp_path, 1)
@@ -914,6 +916,8 @@ def test_summarize_session_segments_single_delegates(tmp_path: Path) -> None:
     mock_ss.assert_called_once_with(
         tmp_path,
         obsidian_dir=None,
+        model=None,
+        output_name="summary.md",
         backend=None,
         progress_callback=None,
     )
@@ -1543,6 +1547,8 @@ def test_summarize_session_segments_passes_backend(tmp_path: Path) -> None:
     mock_ss.assert_called_once_with(
         tmp_path,
         obsidian_dir=None,
+        model=None,
+        output_name="summary.md",
         backend="mlx",
         progress_callback=None,
     )
