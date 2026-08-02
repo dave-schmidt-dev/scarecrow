@@ -35,7 +35,14 @@ BusyCallback = Callable[[str], None]
 
 @dataclass(slots=True)
 class TranscriberBindings:
-    """Callbacks for UI/runtime integration."""
+    """Callbacks for UI/runtime integration.
+
+    Threading contract: each callback runs synchronously on whatever thread
+    invokes `transcribe_batch()` (currently always the batch worker thread,
+    per `batching.py`'s executor) — callers must not assume a specific
+    thread, and must not touch Textual widgets directly from within the
+    callback.
+    """
 
     on_batch_result: BatchCallback | None = None
     on_sys_batch_result: BatchCallback | None = None
