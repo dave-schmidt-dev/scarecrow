@@ -28,9 +28,9 @@ import logging
 from pathlib import Path
 
 from scarecrow.diarizer import (
-    _read_events,
     find_last_speakers_note_text,
     load_speaker_overrides,
+    read_events,
 )
 
 log = logging.getLogger(__name__)
@@ -262,7 +262,7 @@ def _hint_for_session(session_dir: Path) -> str | None:
     if not transcript.exists():
         return None
     try:
-        events = _read_events(transcript)
+        events = read_events(transcript)
         raw_text = find_last_speakers_note_text(events)
         if raw_text is None:
             return None

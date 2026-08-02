@@ -157,7 +157,7 @@ def format_speakers_confirmation(info: SpeakersInfo) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _read_events(transcript_path: Path) -> list[dict]:
+def read_events(transcript_path: Path) -> list[dict]:
     """Read events from a transcript.jsonl file."""
     events: list[dict] = []
     with transcript_path.open(encoding="utf-8") as fh:
