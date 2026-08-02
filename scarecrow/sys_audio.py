@@ -285,12 +285,24 @@ class SystemAudioCapture:
         return self._durable_close
 
     def pause(self) -> None:
+        """Pause capture without stopping the writer thread or closing the file.
+
+        Stops the underlying ``sd.InputStream`` (if one is open) and sets the
+        paused flag; the writer thread and SoundFile are left untouched, so
+        ``resume()`` can restart the stream in place. No-op on the stream if
+        called before ``start()``.
+        """
         with self._lock:
             self._paused = True
         if self._stream is not None:
             self._stream.stop()
 
     def resume(self) -> None:
+        """Resume capture after a prior ``pause()``.
+
+        Restarts the underlying ``sd.InputStream`` (if one is open) and
+        clears the paused flag.
+        """
         with self._lock:
             self._paused = False
         if self._stream is not None:
@@ -314,6 +326,7 @@ class SystemAudioCapture:
 
     @property
     def is_recording(self) -> bool:
+        """True while the capture is active, from start() until stop()."""
         return self._recording
 
     @property
