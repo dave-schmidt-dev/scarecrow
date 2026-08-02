@@ -2043,6 +2043,82 @@ class TestCalibration:
         assert labeled[0][3] == "Carol"
 
     # ------------------------------------------------------------------ #
+    # 9b. collect_labeled_embeddings — malformed non-dict segments value  #
+    # ------------------------------------------------------------------ #
+
+    def test_collect_labeled_embeddings_non_dict_segments_tolerated(
+        self, tmp_path: Path
+    ) -> None:
+        """speakers_segments.json with a non-dict ``segments`` value must not
+        crash collect_labeled_embeddings — the session is skipped instead."""
+        session_dir = tmp_path / "2026-01-05_10-00-00"
+        session_dir.mkdir()
+
+        emb_sidecar = {
+            "version": 1,
+            "channel": "sys",
+            "segment": 1,
+            "embedding_model": _CURRENT_MODEL,
+            "labels": ["SPEAKER_00"],
+            "embeddings": [[0.4] * 256],
+        }
+        (session_dir / "embeddings_sys.json").write_text(
+            json.dumps(emb_sidecar), encoding="utf-8"
+        )
+
+        # "segments" is a list, not a dict — malformed provenance.
+        prov = {"version": 1, "segments": ["Dave"]}
+        (session_dir / _SEG_OVERRIDES_FILENAME).write_text(
+            json.dumps(prov), encoding="utf-8"
+        )
+
+        labeled, n_scanned = collect_labeled_embeddings(tmp_path)
+
+        assert n_scanned == 1
+        assert labeled == []
+
+    # ------------------------------------------------------------------ #
+    # 9c. collect_labeled_embeddings — malformed non-dict flat mappings   #
+    # ------------------------------------------------------------------ #
+
+    def test_collect_labeled_embeddings_non_dict_flat_mappings_tolerated(
+        self, tmp_path: Path
+    ) -> None:
+        """speakers.json with a non-empty non-dict ``mappings`` value must not
+        crash collect_labeled_embeddings — the session is skipped instead.
+
+        A non-empty list is required here: an empty-list fixture would pass
+        trivially (falsy → seg_decisions stays {}) without ever reaching the
+        ``.items()`` call this guards.
+        """
+        session_dir = tmp_path / "2026-01-06_10-00-00"
+        session_dir.mkdir()
+
+        emb_sidecar = {
+            "version": 1,
+            "channel": "sys",
+            "segment": 1,
+            "embedding_model": _CURRENT_MODEL,
+            "labels": ["SPEAKER_00"],
+            "embeddings": [[0.5] * 256],
+        }
+        (session_dir / "embeddings_sys.json").write_text(
+            json.dumps(emb_sidecar), encoding="utf-8"
+        )
+
+        # "mappings" is a non-empty list, not a dict — malformed but truthy,
+        # so it survives the `if mappings else {}` check and reaches the
+        # later unguarded .items() call.
+        flat = {"version": 1, "mappings": ["Dave"]}
+        (session_dir / "speakers.json").write_text(json.dumps(flat), encoding="utf-8")
+        # Intentionally NO speakers_segments.json — forces the flat fallback.
+
+        labeled, n_scanned = collect_labeled_embeddings(tmp_path)
+
+        assert n_scanned == 1
+        assert labeled == []
+
+    # ------------------------------------------------------------------ #
     # 10. _cmd_calibrate end-to-end with --dry-run                        #
     # ------------------------------------------------------------------ #
 

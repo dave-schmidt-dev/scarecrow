@@ -1418,7 +1418,7 @@ def collect_labeled_embeddings(
                     int(seg_str): {lbl: name for lbl, name in decisions.items()}
                     for seg_str, decisions in prov.get("segments", {}).items()
                 }
-            except (OSError, json.JSONDecodeError, ValueError) as exc:
+            except (OSError, json.JSONDecodeError, ValueError, AttributeError) as exc:
                 log.debug("Could not read %s: %s", seg_prov_path, exc)
                 seg_decisions = {}
         else:
@@ -1430,7 +1430,7 @@ def collect_labeled_embeddings(
                 flat = json.loads(flat_path.read_text(encoding="utf-8"))
                 mappings: dict[str, str] = flat.get("mappings", {})
                 seg_decisions = {1: mappings} if mappings else {}
-            except (OSError, json.JSONDecodeError) as exc:
+            except (OSError, json.JSONDecodeError, AttributeError) as exc:
                 log.debug("Could not read %s: %s", flat_path, exc)
                 continue
 
@@ -1439,7 +1439,14 @@ def collect_labeled_embeddings(
 
         # For each (segment, label) decision, look up embedding from sidecar.
         for seg, label_name_map in seg_decisions.items():
-            for label, name in label_name_map.items():
+            try:
+                label_items = label_name_map.items()
+            except AttributeError as exc:
+                log.debug(
+                    "Malformed label map for %s seg %s: %s", session_name, seg, exc
+                )
+                continue
+            for label, name in label_items:
                 if not name:
                     continue
                 # Try channels in priority order: sys first, then mic.
