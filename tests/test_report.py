@@ -27,6 +27,7 @@ from report import (  # noqa: E402
     format_report,
     normalize_action_item,
     read_session_meta,
+    save_report,
 )
 
 # ---------------------------------------------------------------------------
@@ -606,3 +607,34 @@ def test_weekly_report_lists_every_session(tmp_path: Path) -> None:
     assert "### Saturday, 2026-04-04" in content
     assert "- **[10:00] alpha**" in content
     assert "- **[11:00] beta**" in content
+
+
+# ---------------------------------------------------------------------------
+# save_report
+# ---------------------------------------------------------------------------
+
+
+def test_save_report_writes_file(tmp_path: Path) -> None:
+    output_path = tmp_path / "reports" / "report.md"
+    assert save_report("hello", output_path, None) is True
+    assert output_path.read_text(encoding="utf-8") == "hello"
+
+
+def test_save_report_mkdir_failure_returns_false(tmp_path: Path, capsys) -> None:
+    """mkdir fails when a path component is an existing file, not a directory."""
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x", encoding="utf-8")
+    output_path = blocker / "report.md"
+
+    assert save_report("hello", output_path, None) is False
+    assert not output_path.exists()
+    assert "could not write report" in capsys.readouterr().err
+
+
+def test_save_report_write_failure_returns_false(tmp_path: Path, capsys) -> None:
+    """write_text fails when output_path itself is an existing directory."""
+    output_path = tmp_path / "adir"
+    output_path.mkdir()
+
+    assert save_report("hello", output_path, None) is False
+    assert "could not write report" in capsys.readouterr().err

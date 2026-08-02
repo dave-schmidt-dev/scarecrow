@@ -597,13 +597,25 @@ def format_report(
 # ---------------------------------------------------------------------------
 
 
-def save_report(content: str, output_path: Path, obsidian_dir: Path | None) -> None:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(content, encoding="utf-8")
+def save_report(content: str, output_path: Path, obsidian_dir: Path | None) -> bool:
+    """Write the report to output_path and optionally sync it to Obsidian.
+
+    Returns:
+        True if the report was written successfully. False if creating the
+        parent directory or writing the file failed; the failure is logged
+        and printed to stderr before returning.
+    """
+    try:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(content, encoding="utf-8")
+    except OSError as exc:
+        log.warning("Could not write report to %s: %s", output_path, exc)
+        print(f"Error: could not write report to {output_path}: {exc}", file=sys.stderr)
+        return False
     log.info("Report written to %s", output_path)
 
     if obsidian_dir is None or not obsidian_dir.is_dir():
-        return
+        return True
     reports_dir = obsidian_dir / "Reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
     dest = reports_dir / output_path.name
@@ -612,6 +624,7 @@ def save_report(content: str, output_path: Path, obsidian_dir: Path | None) -> N
         log.info("Report synced to Obsidian: %s", dest)
     except OSError:
         log.warning("Failed to sync report to Obsidian", exc_info=True)
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -715,7 +728,8 @@ def main() -> int:
 
     output_path = Path(args.output) if args.output else recordings_dir / filename
 
-    save_report(content, output_path, obsidian_dir)
+    if not save_report(content, output_path, obsidian_dir):
+        return 1
     print(content)
     return 0
 
