@@ -70,6 +70,7 @@ TEST_FILES=(
   tests/test_app_sys_vad.py
   tests/test_app_context_menu.py
   tests/test_diarizer.py
+  tests/test_speaker_bootstrap_rename_failure.py
   tests/test_report.py
   tests/test_config.py
   tests/test_config_aec_flag.py

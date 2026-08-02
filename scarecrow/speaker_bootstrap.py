@@ -307,20 +307,21 @@ def _rename_to_bak(
 ) -> tuple[list[tuple[Path, Path]], list[str]]:
     """Rename all diarization/embeddings sidecars to ``.pre-voiceprint.bak``.
 
-    Skips files whose ``.bak`` target already exists (a previous failed
-    precompute left an archived copy — never clobber it).
+    Uses a numbered ``.bak`` target when the default target already exists (a
+    previous failed precompute left an archived copy — never clobber it).
 
     Args:
         session_dir: Session directory to process.
 
     Returns:
-        A ``(renames, skipped)`` tuple where *renames* is a list of
+        A ``(renames, failed)`` tuple where *renames* is a list of
         ``(original_path, bak_path)`` pairs that were successfully renamed
-        (used by the restore path) and *skipped* is a list of base-names
-        whose rename was skipped because a ``.bak`` already existed.
+        (used by the restore path) and *failed* is a list of base-names whose
+        rename failed.  Callers must protect those original files from writes
+        and failed-run cleanup.
     """
     renames: list[tuple[Path, Path]] = []
-    skipped: list[str] = []
+    failed: list[str] = []
     for pattern in ("diarization_*.json", "embeddings_*.json"):
         for src in sorted(session_dir.glob(pattern)):
             dst = src.with_name(src.name + _BAK_SUFFIX)
@@ -335,7 +336,8 @@ def _rename_to_bak(
                 log.debug("Renamed %s → %s", src.name, dst.name)
             except OSError as exc:
                 log.warning("Could not rename %s: %s", src, exc)
-    return renames, skipped
+                failed.append(src.name)
+    return renames, failed
 
 
 def _restore_baks(renames: list[tuple[Path, Path]]) -> None:
@@ -360,7 +362,11 @@ def _restore_baks(renames: list[tuple[Path, Path]]) -> None:
             log.warning("Could not restore %s from %s: %s", orig, bak, exc)
 
 
-def _cleanup_new_sidecars(session_dir: Path, renames: list[tuple[Path, Path]]) -> None:
+def _cleanup_new_sidecars(
+    session_dir: Path,
+    renames: list[tuple[Path, Path]],
+    protected_names: set[str] | None = None,
+) -> None:
     """Remove any new diarization/embeddings sidecars produced by the failed run.
 
     The sidecars from the failed run are any ``diarization_*.json`` or
@@ -370,8 +376,11 @@ def _cleanup_new_sidecars(session_dir: Path, renames: list[tuple[Path, Path]]) -
     Args:
         session_dir: Session directory.
         renames: Original-path list from :func:`_rename_to_bak`.
+        protected_names: Original sidecars whose safety rename failed.  These
+            existed before the run and must not be mistaken for new output.
     """
     original_names = {orig.name for orig, _ in renames}
+    original_names.update(protected_names or ())
     for pattern in ("diarization_*.json", "embeddings_*.json"):
         for f in session_dir.glob(pattern):
             if f.name not in original_names:
@@ -484,11 +493,16 @@ def precompute_session(
     events = _inject_speakers_note_if_absent(events)
 
     # --- Safety renames (CR-3 / R1) ---
-    renames, skipped_baks = _rename_to_bak(session_dir)
-    if skipped_baks:
+    renames, failed_renames = _rename_to_bak(session_dir)
+    rename_failure_detail = (
+        "Could not safely rename existing sidecar(s): " + ", ".join(failed_renames)
+        if failed_renames
+        else ""
+    )
+    if failed_renames:
         _progress(
-            f"  Warning: existing .bak files preserved for"
-            f" {skipped_baks}, not clobbered"
+            f"  Warning: could not safely rename sidecars {failed_renames}; "
+            "their original files will be preserved"
         )
 
     # --- Run diarization ---
@@ -499,25 +513,43 @@ def precompute_session(
             events,
             sys_audio_enabled=sys_audio_enabled,
             progress_callback=progress_callback,
+            protected_sidecars=set(failed_renames),
         )
     except Exception:
         log.exception("diarize_session raised for %s — restoring backups", session_dir)
-        _cleanup_new_sidecars(session_dir, renames)
+        _cleanup_new_sidecars(session_dir, renames, set(failed_renames))
         _restore_baks(renames)
         return PrecomputeResult(
             outcome=PrecomputeOutcome.FAILED,
-            detail="diarize_session raised an unexpected exception.",
+            detail=(
+                "diarize_session raised an unexpected exception. "
+                + rename_failure_detail
+            ),
         )
 
     if not success:
         # diarize_session returned False — could be a legitimate skip (e.g.
         # the synthetic SPEAKERS note failed to trigger diarization) or an
         # internal error that already cleaned up.  Restore our baks anyway.
-        _cleanup_new_sidecars(session_dir, renames)
+        _cleanup_new_sidecars(session_dir, renames, set(failed_renames))
         _restore_baks(renames)
         return PrecomputeResult(
             outcome=PrecomputeOutcome.FAILED,
-            detail="diarize_session returned False (see log for details).",
+            detail=(
+                "diarize_session returned False (see log for details). "
+                + rename_failure_detail
+            ),
+        )
+
+    if failed_renames:
+        # Diarization may have produced other sidecars, but this run cannot be
+        # committed as a coherent replacement while an old sidecar remained in
+        # place.  Roll back the renamed files and surface every failed rename.
+        _cleanup_new_sidecars(session_dir, renames, set(failed_renames))
+        _restore_baks(renames)
+        return PrecomputeResult(
+            outcome=PrecomputeOutcome.FAILED,
+            detail=rename_failure_detail,
         )
 
     # Success — leave .bak files in place.

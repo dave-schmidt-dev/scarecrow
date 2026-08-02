@@ -374,17 +374,23 @@ def _cleanup_diarization_files(session_dir: Path) -> None:
 
 
 def _cleanup_segment_diarization_files(
-    session_dir: Path, channel: str, segment: int
+    session_dir: Path,
+    channel: str,
+    segment: int,
+    protected_sidecars: set[str] | None = None,
 ) -> None:
     """Delete only the given channel+segment's diarization/embeddings sidecars.
 
     Scoped so a failure on a later segment never destroys a completed
     earlier segment's output (INV-4).
     """
+    protected_names = protected_sidecars or set()
     for path in (
         _diarization_path(session_dir, channel, segment),
         _embeddings_path(session_dir, channel, segment),
     ):
+        if path.name in protected_names:
+            continue
         with contextlib.suppress(OSError):
             path.unlink(missing_ok=True)
 
@@ -395,18 +401,22 @@ def diarize_session(
     events: list[dict],
     sys_audio_enabled: bool,
     progress_callback: Callable[[str], None] | None = None,
+    protected_sidecars: set[str] | None = None,
 ) -> bool:
     """Run post-session diarization on a completed session.
 
     Returns True if diarization was performed, False if skipped.
     On failure, cleans up partial output so the summarizer sees either
-    complete diarization or none.
+    complete diarization or none.  ``protected_sidecars`` names pre-existing
+    files whose safety rename failed; they are never overwritten or removed.
     """
 
     def _progress(msg: str) -> None:
         log.info(msg)
         if progress_callback:
             progress_callback(msg)
+
+    protected_names = protected_sidecars or set()
 
     speakers = find_speakers_note(events)
     if speakers is None:
@@ -498,7 +508,13 @@ def diarize_session(
                 }
 
                 out_path = _diarization_path(session_dir, diarize_channel, seg)
-                out_path.write_text(json.dumps(sidecar, indent=2), encoding="utf-8")
+                if out_path.name in protected_names:
+                    log.warning(
+                        "Not overwriting sidecar whose safety rename failed: %s",
+                        out_path,
+                    )
+                else:
+                    out_path.write_text(json.dumps(sidecar, indent=2), encoding="utf-8")
                 _progress(
                     f"  {len(segments)} segments, {wall_time:.1f}s ({device_used})"
                 )
@@ -523,16 +539,22 @@ def diarize_session(
                         "embeddings": embeddings.tolist(),
                     }
                     emb_path = _embeddings_path(session_dir, diarize_channel, seg)
-                    try:
-                        emb_path.write_text(
-                            json.dumps(emb_sidecar, indent=2), encoding="utf-8"
-                        )
-                    except OSError:
-                        log.exception(
-                            "Failed to write embeddings sidecar %s; "
-                            "diarization continues without it",
+                    if emb_path.name in protected_names:
+                        log.warning(
+                            "Not overwriting sidecar whose safety rename failed: %s",
                             emb_path,
                         )
+                    else:
+                        try:
+                            emb_path.write_text(
+                                json.dumps(emb_sidecar, indent=2), encoding="utf-8"
+                            )
+                        except OSError:
+                            log.exception(
+                                "Failed to write embeddings sidecar %s; "
+                                "diarization continues without it",
+                                emb_path,
+                            )
 
                 # A channel-change re-run must not leave the previous channel's
                 # sidecar behind — _load_diarization prefers sys over mic, so a
@@ -544,6 +566,8 @@ def diarize_session(
                     _diarization_path(session_dir, _other_channel, seg),
                     _embeddings_path(session_dir, _other_channel, seg),
                 ):
+                    if _stale.name in protected_names:
+                        continue
                     with contextlib.suppress(OSError):
                         _stale.unlink(missing_ok=True)
 
@@ -556,7 +580,7 @@ def diarize_session(
         _progress("Diarization failed (see log for details).")
         if current_seg is not None:
             _cleanup_segment_diarization_files(
-                session_dir, diarize_channel, current_seg
+                session_dir, diarize_channel, current_seg, protected_names
             )
         return False
     finally:
