@@ -38,8 +38,8 @@ import numpy as np
 from scarecrow import config as _cfg
 from scarecrow.diarizer import (
     _SEG_OVERRIDES_FILENAME,
-    _read_events,
     diarize_session,
+    read_events,
     save_segment_overrides,
     save_speaker_overrides,
 )
@@ -487,7 +487,7 @@ def precompute_session(
     )
 
     # --- Read events ---
-    events = _read_events(transcript)
+    events = read_events(transcript)
 
     # --- Inject synthetic SPEAKERS note if needed (CR-5) ---
     events = _inject_speakers_note_if_absent(events)
@@ -938,7 +938,7 @@ def label_session(
         play_fn = _default_play_fn
 
     tx_path = transcript_path or (session_dir / "transcript.jsonl")
-    events = _read_events(tx_path) if tx_path.exists() else []
+    events = read_events(tx_path) if tx_path.exists() else []
 
     n_segments = _count_segments(tx_path) if tx_path.exists() else 1
 
@@ -2417,11 +2417,22 @@ def _cmd_prune(argv: list[str]) -> int:
             return 1
 
         if not yes:
-            ans = (
-                input(f"  Remove sample {sample_id[:8]}... for {name!r}? [y/N]: ")
-                .strip()
-                .lower()
-            )
+            try:
+                ans = (
+                    input(f"  Remove sample {sample_id[:8]}... for {name!r}? [y/N]: ")
+                    .strip()
+                    .lower()
+                )
+            except EOFError:
+                # No stdin (non-interactive / piped) → default-deny for a
+                # destructive prune rather than raising.
+                ans = "n"
+            except KeyboardInterrupt:
+                # Ctrl-C at the confirmation prompt → treat as decline.
+                # Newline keeps the terminal output tidy since the shell
+                # printed "^C" mid-line.
+                print()
+                ans = "n"
             if ans != "y":
                 print("  Cancelled.")
                 return 0
@@ -2435,14 +2446,26 @@ def _cmd_prune(argv: list[str]) -> int:
         # Prune all samples.
         n_samples = len(existing_samples)
         if not yes:
-            ans = (
-                input(
-                    f"  Remove all {n_samples} sample{'s' if n_samples != 1 else ''}"
-                    f" for {name!r}? [y/N]: "
+            try:
+                ans = (
+                    input(
+                        f"  Remove all {n_samples} "
+                        f"sample{'s' if n_samples != 1 else ''}"
+                        f" for {name!r}? [y/N]: "
+                    )
+                    .strip()
+                    .lower()
                 )
-                .strip()
-                .lower()
-            )
+            except EOFError:
+                # No stdin (non-interactive / piped) → default-deny for a
+                # destructive prune rather than raising.
+                ans = "n"
+            except KeyboardInterrupt:
+                # Ctrl-C at the confirmation prompt → treat as decline.
+                # Newline keeps the terminal output tidy since the shell
+                # printed "^C" mid-line.
+                print()
+                ans = "n"
             if ans != "y":
                 print("  Cancelled.")
                 return 0

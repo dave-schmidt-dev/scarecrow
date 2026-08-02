@@ -2738,6 +2738,38 @@ class TestManagementVerbs:
         assert after["speakers"] == before["speakers"]
 
     # ------------------------------------------------------------------ #
+    # prune — 8b. EOFError at confirmation prompt → clean exit, no crash  #
+    # ------------------------------------------------------------------ #
+
+    def test_prune_eof_at_confirmation_exits_cleanly(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """input() raising EOFError (non-interactive/piped stdin) at the
+        confirmation prompt must not propagate — _cmd_prune should treat it
+        as a decline and return cleanly instead of crashing."""
+        import scarecrow.speaker_bootstrap as sb
+
+        _seed_library(tmp_path, {"Mike": 2})
+        library_path = tmp_path / "known_speakers.json"
+        before = json.loads(library_path.read_text(encoding="utf-8"))
+
+        def _raise_eof(_prompt):
+            raise EOFError
+
+        monkeypatch.setattr("builtins.input", _raise_eof)
+
+        original_rdir = sb._cfg.DEFAULT_RECORDINGS_DIR
+        sb._cfg.DEFAULT_RECORDINGS_DIR = tmp_path
+        try:
+            code = sb._cmd_prune(["Mike"])
+        finally:
+            sb._cfg.DEFAULT_RECORDINGS_DIR = original_rdir
+
+        assert code == 0
+        after = json.loads(library_path.read_text(encoding="utf-8"))
+        assert after["speakers"] == before["speakers"]
+
+    # ------------------------------------------------------------------ #
     # prune — 9. prune Mike --sample <real_id> --yes → only that removed  #
     # ------------------------------------------------------------------ #
 
