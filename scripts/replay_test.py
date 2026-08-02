@@ -194,6 +194,61 @@ def _make_sys_capture(
 # ---------------------------------------------------------------------------
 
 
+def _build_segment(
+    audio: np.ndarray,
+    end_pos_s: float,
+    cfg: Config,
+    source: str,
+    vad_only: bool,
+    transcriber: Transcriber | None,
+    segments: list[SegmentResult],
+) -> None:
+    """Build a SegmentResult from drained audio, print it, and append to segments.
+
+    Shared by the in-loop VAD drain and the final trailing-audio drain —
+    ``end_pos_s`` is the playback position (in the original file timeline)
+    at which the drain occurred; the segment's offset is derived from it.
+    """
+    seg_duration_s = len(audio) / cfg.SAMPLE_RATE
+    offset_s = end_pos_s - seg_duration_s
+
+    text = ""
+    if not vad_only and transcriber is not None:
+        text = (
+            transcriber.transcribe_batch(
+                audio,
+                batch_elapsed=int(offset_s),
+                source=source,
+                emit_callback=False,
+            )
+            or ""
+        )
+
+    word_count = len(text.split()) if text.strip() else 0
+
+    seg: SegmentResult = {
+        "offset_s": round(offset_s, 2),
+        "duration_s": round(seg_duration_s, 2),
+        "text": text,
+        "words": word_count,
+    }
+    segments.append(seg)
+
+    seg_idx = len(segments)
+    offset_fmt = format_offset(offset_s)
+    if vad_only:
+        print(
+            f"Segment {seg_idx} @ {offset_fmt} "
+            f"({seg_duration_s:.1f}s audio): [VAD drain — no transcription]"
+        )
+    else:
+        preview = text if text else "(empty)"
+        print(
+            f"Segment {seg_idx} @ {offset_fmt} "
+            f'({seg_duration_s:.1f}s audio): "{preview}"'
+        )
+
+
 def replay(
     wav_path: Path,
     source: str,
@@ -313,45 +368,9 @@ def replay(
                 if speech_ratio < min_speech_ratio:
                     continue
 
-            seg_duration_s = len(audio) / cfg.SAMPLE_RATE
-            # Offset is where the drain occurred in the original file timeline
-            offset_s = playback_pos_s - seg_duration_s
-
-            text = ""
-            if not vad_only and transcriber is not None:
-                text = (
-                    transcriber.transcribe_batch(
-                        audio,
-                        batch_elapsed=int(offset_s),
-                        source=source,
-                        emit_callback=False,
-                    )
-                    or ""
-                )
-
-            word_count = len(text.split()) if text.strip() else 0
-
-            seg: SegmentResult = {
-                "offset_s": round(offset_s, 2),
-                "duration_s": round(seg_duration_s, 2),
-                "text": text,
-                "words": word_count,
-            }
-            segments.append(seg)
-
-            seg_idx = len(segments)
-            offset_fmt = format_offset(offset_s)
-            if vad_only:
-                print(
-                    f"Segment {seg_idx} @ {offset_fmt} "
-                    f"({seg_duration_s:.1f}s audio): [VAD drain — no transcription]"
-                )
-            else:
-                preview = text if text else "(empty)"
-                print(
-                    f"Segment {seg_idx} @ {offset_fmt} "
-                    f'({seg_duration_s:.1f}s audio): "{preview}"'
-                )
+            _build_segment(
+                audio, playback_pos_s, cfg, source, vad_only, transcriber, segments
+            )
 
     # Final drain — pick up any trailing audio
     if source == "sys":
@@ -360,43 +379,9 @@ def replay(
         final = recorder_obj.drain_buffer()
 
     if final is not None and len(final) > 0:
-        seg_duration_s = len(final) / cfg.SAMPLE_RATE
-        offset_s = total_seconds - seg_duration_s
-
-        text = ""
-        if not vad_only and transcriber is not None:
-            text = (
-                transcriber.transcribe_batch(
-                    final,
-                    batch_elapsed=int(offset_s),
-                    source=source,
-                    emit_callback=False,
-                )
-                or ""
-            )
-
-        word_count = len(text.split()) if text.strip() else 0
-        seg = {
-            "offset_s": round(offset_s, 2),
-            "duration_s": round(seg_duration_s, 2),
-            "text": text,
-            "words": word_count,
-        }
-        segments.append(seg)
-
-        seg_idx = len(segments)
-        offset_fmt = format_offset(offset_s)
-        if vad_only:
-            print(
-                f"Segment {seg_idx} @ {offset_fmt} "
-                f"({seg_duration_s:.1f}s audio): [VAD drain — no transcription]"
-            )
-        else:
-            preview = text if text else "(empty)"
-            print(
-                f"Segment {seg_idx} @ {offset_fmt} "
-                f'({seg_duration_s:.1f}s audio): "{preview}"'
-            )
+        _build_segment(
+            final, total_seconds, cfg, source, vad_only, transcriber, segments
+        )
 
     wall_elapsed = time.monotonic() - wall_start
     total_words = sum(s["words"] for s in segments)
