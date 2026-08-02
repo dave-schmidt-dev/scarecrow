@@ -61,6 +61,14 @@ _STATE_STYLE: dict[AppState, tuple[str, str, str]] = {
 }
 
 
+def _format_elapsed(elapsed: int) -> str:
+    """Format elapsed seconds as zero-padded ``HH:MM:SS``."""
+    h = elapsed // 3600
+    m = (elapsed % 3600) // 60
+    s = elapsed % 60
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
 class InfoBar(Static):
     """Top bar with state, elapsed time, word count, countdown, and status."""
 
@@ -166,10 +174,7 @@ class InfoBar(Static):
             self._inputs_region = (0, 0)
         text.append("  ")
 
-        h = self.elapsed // 3600
-        m = (self.elapsed % 3600) // 60
-        s = self.elapsed % 60
-        text.append(f"{h:02d}:{m:02d}:{s:02d}", style="bold")
+        text.append(_format_elapsed(self.elapsed), style="bold")
         text.append("  ")
 
         # Drop word count and batch countdown on narrow terminals
@@ -2386,10 +2391,7 @@ class ScarecrowApp(App[None]):
         self._sync_info_bar()
 
     def _transcript_divider(self, elapsed: int, path) -> str:
-        h = elapsed // 3600
-        m = (elapsed % 3600) // 60
-        s = elapsed % 60
-        ts = f"{h:02d}:{m:02d}:{s:02d}"
+        ts = _format_elapsed(elapsed)
         return f"── {ts} · {path} ──"
 
     def _record_transcript(
@@ -4140,10 +4142,7 @@ class ScarecrowApp(App[None]):
         )
 
     def _collect_shutdown_metrics(self) -> str:
-        h = self._elapsed // 3600
-        m = (self._elapsed % 3600) // 60
-        s = self._elapsed % 60
-        duration = f"{h:02d}:{m:02d}:{s:02d}"
+        duration = _format_elapsed(self._elapsed)
 
         lines = [
             f"  Duration:    {duration}",

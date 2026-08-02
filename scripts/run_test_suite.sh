@@ -62,6 +62,7 @@ TEST_FILES=(
   tests/test_app_rotation_guard.py
   tests/test_app_segment_rotation.py
   tests/test_app_recording.py
+  tests/test_app_format_elapsed.py
   tests/test_app_pause_resume.py
   tests/test_app_vad_events.py
   tests/test_app_echo_ordering.py
