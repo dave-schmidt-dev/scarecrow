@@ -8,7 +8,7 @@ import time
 from concurrent.futures import Future
 from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import numpy as np
 
@@ -1990,6 +1990,63 @@ async def test_switch_input_device_opens_requested_device_id(
             new_recorder.start.assert_called_once()
             assert app._audio_recorder is new_recorder
             assert app._mic_device_id == requested_device_id
+
+
+@patch("scarecrow.devices.AudioRecorder")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_switch_input_device_intentionally_discards_drained_audio(
+    mock_session, mock_rec, mock_switch_rec
+) -> None:
+    """The pre-teardown ``drain_to_silence()`` call in ``_switch_input_device``
+    must NOT submit its result for transcription — the discard is deliberate.
+
+    Regression context (PM-2): the parked "2a-boundary-drain-parity" patch
+    submitted drained mic audio at a rebuild boundary and failed owner
+    hardware Check-1 on 2026-07-18 (duplicate speech on both channels on
+    return to Mac speakers), root-caused to the mic side. This pins the
+    current, intentional discard so a future change can't silently start
+    submitting that buffer again.
+
+    Negative control: wiring the drained result into ``self._batch.submit``
+    right after the ``drain_to_silence()`` call at app.py:3066 would make
+    ``submit_spy`` see a call and fail this test.
+    """
+    initial_recorder = _mock_recorder()
+    initial_recorder._opened_device_id = 2
+    drained_audio = np.ones(4000, dtype=np.float32)
+    initial_recorder.drain_to_silence.return_value = (
+        drained_audio,
+        [1.0, 1.0, 1.0],
+    )
+    mock_rec.return_value = initial_recorder
+    session = MagicMock()
+    session.audio_path_for_segment.return_value = Path("/tmp/switch-seg.wav")
+    mock_session.return_value = session
+
+    with patch("sounddevice.query_devices", return_value={"name": "USB Mic"}):
+        app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+        app._preflight_check = lambda: True  # type: ignore[method-assign]
+        async with app.run_test() as pilot:
+            await pilot.press("enter")
+            await pilot.pause(delay=0.3)
+            assert app.state is AppState.RECORDING
+            assert app._audio_recorder is initial_recorder
+
+            submit_spy = MagicMock(return_value=True)
+            app._batch.submit = submit_spy  # type: ignore[method-assign]
+
+            new_recorder = _mock_recorder()
+            mock_switch_rec.return_value = new_recorder
+
+            app._switch_input_device(7)
+            await pilot.app.workers.wait_for_complete()
+
+            # The switch's own drain call is bare (no args) — distinct from
+            # the periodic VAD-poll drains (``max_buffer_seconds=30``) that
+            # also fire during the pilot pauses above.
+            assert call() in initial_recorder.drain_to_silence.call_args_list
+            submit_spy.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

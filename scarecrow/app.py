@@ -6,6 +6,7 @@ import contextlib
 import logging
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from datetime import datetime
 from enum import Enum, auto
@@ -567,7 +568,9 @@ class ScarecrowApp(App[None]):
         self._session_name: str = ""
         self._shutdown_summary = ""
         self._summary_path: Path | None = None
-        self._recorded_keys: set[tuple[str, int, str]] = set()
+        # OrderedDict (used as an ordered set) so eviction below drops the
+        # oldest-inserted key first, not an arbitrary one.
+        self._recorded_keys: OrderedDict[tuple[str, int, str], None] = OrderedDict()
         self._shutdown_lock = threading.RLock()
         # A.1a generation/epoch guard: bumped at every _run_teardown_off_loop
         # dispatch site and at quit intent (action_quit/action_quick_quit,
@@ -3061,6 +3064,14 @@ class ScarecrowApp(App[None]):
         log.info("Switching input device → %d (%s)", device_id, dev_name)
 
         # On loop: drain VAD buffer (touches recorder buffer only) BEFORE stop.
+        # The drained audio is deliberately DISCARDED, not submitted for
+        # transcription — same PM-2 rationale as the device-refresh drain at
+        # ~line 3349: the parked "2a-boundary-drain-parity" patch submitted
+        # drained mic audio at a rebuild boundary and failed owner hardware
+        # Check-1 on 2026-07-18 (duplicate speech on both channels on return
+        # to Mac speakers), root-caused to the mic side. Do not wire this
+        # discard's result into ``self._batch.submit`` without re-verifying
+        # on hardware.
         if not self._mic_muted:
             with contextlib.suppress(Exception):
                 self._audio_recorder.drain_to_silence()
@@ -4352,10 +4363,10 @@ class ScarecrowApp(App[None]):
             diar_ran = False
             try:
                 from scarecrow.diarizer import (
-                    _read_events as _diar_read_events,
+                    diarize_session,
                 )
                 from scarecrow.diarizer import (
-                    diarize_session,
+                    read_events as _diar_read_events,
                 )
 
                 transcript_path = session_dir / "transcript.jsonl"
