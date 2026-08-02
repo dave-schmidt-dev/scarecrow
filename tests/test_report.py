@@ -153,6 +153,26 @@ def test_read_session_meta_crash_fallback(tmp_path: Path) -> None:
     assert meta["elapsed_seconds"] == 1800
 
 
+def test_read_session_meta_skips_non_dict_json_lines(tmp_path: Path) -> None:
+    """A bare list/number/string JSONL line is skipped, not a crash."""
+    t = tmp_path / "transcript.jsonl"
+    lines = [
+        json.dumps({"type": "session_start", "timestamp": "2026-04-03T10:00:00"}),
+        json.dumps([1, 2, 3]),  # bare list
+        json.dumps(42),  # bare number
+        json.dumps("just a string"),  # bare string
+        json.dumps({"type": "session_metrics", "elapsed": 2520, "word_count": 500}),
+        json.dumps({"type": "session_end", "timestamp": "2026-04-03T10:42:00"}),
+    ]
+    t.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    meta = read_session_meta(tmp_path)
+    assert meta is not None
+    assert meta["elapsed_seconds"] == 2520
+    assert meta["word_count"] == 500
+    assert isinstance(meta["start_dt"], datetime)
+
+
 def test_read_session_meta_no_transcript(tmp_path: Path) -> None:
     meta = read_session_meta(tmp_path)
     assert meta is None

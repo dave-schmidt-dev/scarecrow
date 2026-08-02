@@ -147,6 +147,10 @@ def read_session_meta(session_dir: Path) -> dict | None:
                     ev = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(ev, dict):
+                    # Syntactically valid JSON (bare list/number/string) but
+                    # not an event object — skip and keep parsing.
+                    continue
                 ev_type = ev.get("type", "")
                 if ev_type == "session_start":
                     ts = ev.get("timestamp", "")
