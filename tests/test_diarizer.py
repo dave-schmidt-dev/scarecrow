@@ -24,6 +24,7 @@ from scarecrow.diarizer import (
     _map_speaker_label,
     _run_diarization,
     extract_speaker_samples,
+    find_last_speakers_note_text,
     find_speakers_note,
     format_speakers_confirmation,
     label_events,
@@ -189,6 +190,36 @@ class TestFindSpeakersNote:
 
     def test_returns_none_for_empty_list(self) -> None:
         assert find_speakers_note([]) is None
+
+
+# ---------------------------------------------------------------------------
+# find_last_speakers_note_text
+# ---------------------------------------------------------------------------
+
+
+class TestFindLastSpeakersNoteText:
+    def test_finds_last_speakers_note_text(self) -> None:
+        events = [
+            {"type": "note", "tag": "SPEAKERS", "text": "sys:Alice"},
+            {"type": "transcript", "text": "hello"},
+            {"type": "note", "tag": "SPEAKERS", "text": "sys:Bob,Carol"},
+        ]
+        assert find_last_speakers_note_text(events) == "sys:Bob,Carol"
+
+    def test_returns_none_when_no_speakers(self) -> None:
+        events = [
+            {"type": "note", "tag": "TASK", "text": "do something"},
+            {"type": "transcript", "text": "hello"},
+        ]
+        assert find_last_speakers_note_text(events) is None
+
+    def test_returns_none_for_empty_list(self) -> None:
+        assert find_last_speakers_note_text([]) is None
+
+    def test_returns_empty_string_for_empty_note(self) -> None:
+        """An empty /sp note's text ('') is a valid last match, not 'missing'."""
+        events = [{"type": "note", "tag": "SPEAKERS", "text": ""}]
+        assert find_last_speakers_note_text(events) == ""
 
 
 # ---------------------------------------------------------------------------

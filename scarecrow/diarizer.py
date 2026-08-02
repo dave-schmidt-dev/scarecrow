@@ -117,8 +117,8 @@ def parse_speakers_note(text: str) -> SpeakersInfo:
     return info
 
 
-def find_speakers_note(events: list[dict]) -> SpeakersInfo | None:
-    """Find the last SPEAKERS note in a list of events.
+def find_last_speakers_note_text(events: list[dict]) -> str | None:
+    """Find the raw text of the last SPEAKERS note in a list of events.
 
     Returns None if no /speakers command was used in the session.
     """
@@ -126,6 +126,15 @@ def find_speakers_note(events: list[dict]) -> SpeakersInfo | None:
     for event in events:
         if event.get("type") == "note" and event.get("tag") == "SPEAKERS":
             last_text = event.get("text", "")
+    return last_text
+
+
+def find_speakers_note(events: list[dict]) -> SpeakersInfo | None:
+    """Find the last SPEAKERS note in a list of events.
+
+    Returns None if no /speakers command was used in the session.
+    """
+    last_text = find_last_speakers_note_text(events)
     if last_text is None:
         return None
     return parse_speakers_note(last_text)

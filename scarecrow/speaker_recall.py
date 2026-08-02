@@ -27,7 +27,11 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from scarecrow.diarizer import _read_events, load_speaker_overrides
+from scarecrow.diarizer import (
+    _read_events,
+    find_last_speakers_note_text,
+    load_speaker_overrides,
+)
 
 log = logging.getLogger(__name__)
 
@@ -259,12 +263,7 @@ def _hint_for_session(session_dir: Path) -> str | None:
         return None
     try:
         events = _read_events(transcript)
-        # Find the last SPEAKERS note text directly (mirrors find_speakers_note logic
-        # but returns the raw text rather than the parsed struct).
-        raw_text: str | None = None
-        for event in events:
-            if event.get("type") == "note" and event.get("tag") == "SPEAKERS":
-                raw_text = event.get("text", "")
+        raw_text = find_last_speakers_note_text(events)
         if raw_text is None:
             return None
         return _hint_from_speakers_note(raw_text)
