@@ -287,6 +287,33 @@ async def test_grid_pruned_to_max_buckets() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Dedup eviction order — oldest key evicted first, not an arbitrary one
+# ---------------------------------------------------------------------------
+
+
+def test_record_transcript_dedup_evicts_oldest_key_first(tmp_path: Path) -> None:
+    """_recorded_keys caps at 200 entries; when the 201st distinct key
+    arrives, the very first (oldest) key inserted must be the one evicted,
+    not some arbitrary member of the collection."""
+    from scarecrow.config import Config
+
+    cfg = Config(DEFAULT_RECORDINGS_DIR=tmp_path, OBSIDIAN_VAULT_DIR=None)
+    app = ScarecrowApp(transcriber=_mock_transcriber(), cfg=cfg)
+
+    keys = [("mic", 0, f"text {i}") for i in range(201)]
+    for _source, elapsed, text in keys:
+        app._record_transcript(text, batch_elapsed=elapsed, include_ui=False)
+
+    assert len(app._recorded_keys) == 200
+    assert keys[0] not in app._recorded_keys, (
+        "Oldest key (#1) should have been evicted when key #201 arrived"
+    )
+    # Every other key, including the newest, must still be present.
+    for key in keys[1:]:
+        assert key in app._recorded_keys, f"Expected {key} to remain cached"
+
+
+# ---------------------------------------------------------------------------
 # Audit round 2: on_unmount is safe when executor already cleaned up
 # ---------------------------------------------------------------------------
 

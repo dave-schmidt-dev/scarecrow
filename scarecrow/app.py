@@ -2407,8 +2407,8 @@ class ScarecrowApp(App[None]):
         if key in self._recorded_keys:
             return
         if len(self._recorded_keys) >= 200:
-            self._recorded_keys.pop()
-        self._recorded_keys.add(key)
+            self._recorded_keys.popitem(last=False)
+        self._recorded_keys[key] = None
         divider_gap = elapsed - self._last_divider_elapsed
         show_divider = divider_gap >= self._cfg.DIVIDER_INTERVAL
         divider = None
