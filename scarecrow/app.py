@@ -1826,6 +1826,44 @@ class ScarecrowApp(App[None]):
             _blocking, _done, on_error=_err, label="sys_capture_restart"
         )
 
+    def _stamp_aec_started(self, reason: str, at: float | None = None) -> None:
+        """Stamp the current AEC instance's warm-up clock and log the event.
+
+        ``_aec_started_at`` is the anchor every AEC warm-up grace check is
+        measured against (``_recover_aec_if_dead``: ``now -
+        self._aec_started_at < threshold``), but until 2026-08-06 it was
+        assigned at four sites and logged at none — so ``debug.log`` recorded
+        when a capture first PROVED alive (``event=alive_flip from=False
+        to=True``) with nothing to subtract it from. Warm-up duration was
+        therefore not measurable from a log; it could only be approximated
+        from the session banner, and only for a cold start.
+
+        Emitting the stamp here closes that gap and follows the existing
+        Task B.1 watchdog schema (``tag=<sys|aec> event=<name> t=<monotonic,
+        ms precision>``) so these lines interleave with the ``alive_flip`` /
+        ``restart_call`` / ``settle_defer`` lines on one timeline.
+
+        ``reason`` names WHICH of the five reset paths ran — that distinction
+        is what the cold-start grace turns on, since only ``cold_start`` has
+        session-elapsed approximately equal to instance age. The other four
+        reset a young clock at an arbitrary session elapsed. Note
+        ``tier1_restart`` resets the clock WITHOUT constructing a new capture
+        (the existing instance's stream is reopened in place), so it is the
+        one reason where "instance age" means stream age, not object age.
+
+        ``at`` lets a caller that already computed a ``time.monotonic()`` for
+        the current tick pass it in, so the stamp lands on exactly that tick's
+        clock rather than a few microseconds later — behavior-preserving for
+        the tier-1 path, which stamped the tick's own ``now``.
+        """
+        self._aec_started_at = time.monotonic() if at is None else at
+        log.debug(
+            "watchdog tag=aec event=start reason=%s t=%.3f elapsed=%s",
+            reason,
+            self._aec_started_at,
+            getattr(self, "_elapsed", None),
+        )
+
     def _recover_aec_if_dead(self) -> None:
         """Recover the cleaned-mic AEC capture when it has gone dead mid-session.
 
@@ -2077,7 +2115,7 @@ class ScarecrowApp(App[None]):
                     "aec"
                 )  # Task B.1 mutual-kill ledger
                 self._aec_recovery_failures += 1
-                self._aec_started_at = now
+                self._stamp_aec_started("tier1_restart", at=now)
                 return
 
         # Tier 2: full off-loop aggregate rebuild — only reached when tier 1
@@ -2173,7 +2211,7 @@ class ScarecrowApp(App[None]):
                 )
                 return
             self._aec_capture = fresh_aec
-            self._aec_started_at = time.monotonic()
+            self._stamp_aec_started("recovery")
             # Fresh instance: its alive-run clock starts empty so it can't
             # inherit a matured _aec_alive_since from the replaced instance and
             # reset the give-up budget on its very first alive tick.
@@ -2614,7 +2652,7 @@ class ScarecrowApp(App[None]):
             )
             self._mic_tap_handle = None  # one-shot: consumed above
             self._aec_capture.start()
-            self._aec_started_at = time.monotonic()
+            self._stamp_aec_started("cold_start")
             self._aec_recovery_failing = False
             # A brand-new session gets a clean slate on the give-up backstop
             # too — it is scoped to the CURRENT session's recovery attempts,
@@ -3211,7 +3249,7 @@ class ScarecrowApp(App[None]):
             self._audio_recorder = result.mic_recorder
             if aec_enabled:
                 self._aec_capture = fresh_aec
-                self._aec_started_at = time.monotonic()
+                self._stamp_aec_started("switch")
                 self._aec_alive_since = None  # fresh instance
             self._current_segment = next_seg
             self._batch.drop_pending()
@@ -3588,7 +3626,7 @@ class ScarecrowApp(App[None]):
                 self._sys_capture_alive_since = None  # fresh instance
                 if fresh_aec is not None:
                     self._aec_capture = fresh_aec
-                    self._aec_started_at = time.monotonic()
+                    self._stamp_aec_started("refresh")
                     self._aec_alive_since = None  # fresh instance
                 if self._mic_muted and self._audio_recorder is not None:
                     self._audio_recorder.pause()

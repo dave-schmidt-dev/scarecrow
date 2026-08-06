@@ -82,6 +82,7 @@ TEST_FILES=(
   tests/test_chunk_buffer.py
   tests/test_aec_capture.py
   tests/test_app_aec_routing.py
+  tests/test_app_aec_start_stamp.py
   tests/test_app_rebuild_generation.py
   tests/test_app_discard_teardown.py
   tests/test_two_column_view.py
