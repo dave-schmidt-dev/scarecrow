@@ -1811,8 +1811,10 @@ class ScarecrowApp(App[None]):
         self._rotation_pending = True
         device_index = new_handle.device_index
 
+        on_phase = self._restart_phase_logger("sys")
+
         def _blocking():
-            sys_capture.restart_stream(device_index)
+            sys_capture.restart_stream(device_index, on_phase=on_phase)
 
         def _done(_result) -> None:
             self._rotation_pending = False
@@ -1825,6 +1827,67 @@ class ScarecrowApp(App[None]):
         self._run_teardown_off_loop(
             _blocking, _done, on_error=_err, label="sys_capture_restart"
         )
+
+    def _restart_phase_logger(self, tag: str) -> Callable[[str], None]:
+        """Build an ``on_phase`` hook that times one capture's stream cycle.
+
+        Task A.3 follow-up. Closing Task A.3 established WHAT happens: a
+        tier-1 ``restart_stream()`` kills the *other* capture's independent
+        CoreAudio process tap, bidirectionally, in 22 of 27 archived restarts
+        where the sibling was demonstrably live (81%), with onset immediate
+        (the observed 2.0s lag is exactly ``STALENESS_THRESHOLD_SECONDS``, so
+        it measures the watchdog's resolution, not the kill's delay). Five
+        survivals kept it from being universal, and each was the terminal
+        restart of its flap.
+
+        An 81%-with-immediate-onset rate is a race signature, but the log
+        survey cannot prove that: a condition correlating with flap position
+        (state accumulating across consecutive restarts, then resetting) fits
+        the same data. Distinguishing them needs sub-second timing INSIDE the
+        restart, which no archived log has.
+
+        So this hook samples, at each phase boundary of the restarting
+        capture's cycle, how stale the SIBLING's last callback is. If the
+        sibling's clock stops between ``closed`` and ``opened`` -- the window
+        where the shared tap is unclaimed -- the width of that window is the
+        mechanism and it is a race. If it stops before ``pre_close`` even
+        returns, it is not.
+
+        ``_audio_recorder`` (the raw mic) is sampled too, as a control: it is
+        a physical device that always clocks, so raw staying fresh while a
+        tap capture stalls separates tap-specific disruption from a
+        process-global PortAudio event.
+
+        Diagnostic only -- DEBUG-level, no behavioural effect, and the
+        callee suppresses anything this raises.
+        """
+        t0 = time.monotonic()
+        sibling = "sys" if tag == "aec" else "aec"
+
+        def _age(cap: object | None) -> float:
+            # -1.0 distinguishes "absent / never delivered a callback" from a
+            # genuinely fresh 0.0 -- seconds_since_last_callback returns 0.0
+            # as its never-received sentinel on every capture class.
+            if cap is None or not cap.has_received_callback:  # type: ignore[attr-defined]
+                return -1.0
+            return cap.seconds_since_last_callback  # type: ignore[attr-defined]
+
+        def _log_phase(phase: str) -> None:
+            now = time.monotonic()
+            sib_cap = self._sys_capture if sibling == "sys" else self._aec_capture
+            log.debug(
+                "watchdog tag=%s event=restart_phase phase=%s t=%.3f dt_ms=%.1f "
+                "sib=%s sib_age=%.3f raw_age=%.3f",
+                tag,
+                phase,
+                now,
+                (now - t0) * 1000.0,
+                sibling,
+                _age(sib_cap),
+                _age(self._audio_recorder),
+            )
+
+        return _log_phase
 
     def _stamp_aec_started(self, reason: str, at: float | None = None) -> None:
         """Stamp the current AEC instance's warm-up clock and log the event.
@@ -2105,7 +2168,7 @@ class ScarecrowApp(App[None]):
             # is actually observed). Same schema as the alive-flip lines.
             log.debug("watchdog tag=aec event=restart_call t=%.3f", now)
             try:
-                aec.restart_stream()
+                aec.restart_stream(on_phase=self._restart_phase_logger("aec"))
             except Exception:
                 log.exception(
                     "AEC tier-1 restart_stream failed — falling back to a full rebuild"

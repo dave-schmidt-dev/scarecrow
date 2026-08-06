@@ -68,6 +68,15 @@ allowed-confusables = ["×"]
 # diagnostic help-strings/log lines (E501) and a contextlib.suppress-style
 # lowercase helper class (N801); neither adds value for experiment code.
 "benchmarks/**/*.py" = ["E501", "N801"]
+# Importing a pytest fixture from another test module is the standard way to
+# share one without hoisting it into conftest.py, but the fixture must keep its
+# original name (pytest registers by the module-namespace attribute name, so an
+# `as` alias would register under the wrong name and the fixture would not
+# resolve). Every test that then requests it as a parameter reads to pyflakes
+# as a redefinition. This file reuses aec_env / mock_sd / mock_sf /
+# output_path from test_aec_capture.py and test_sys_audio.py rather than
+# duplicating their fake-hardware setup.
+"tests/test_restart_phase_hook.py" = ["F811"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["scarecrow"]

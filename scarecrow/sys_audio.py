@@ -25,6 +25,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import sounddevice as sd
     import soundfile as sf
 
@@ -226,7 +228,9 @@ class SystemAudioCapture:
 
         return self._output_path
 
-    def restart_stream(self, device_index: int) -> None:
+    def restart_stream(
+        self, device_index: int, on_phase: Callable[[str], None] | None = None
+    ) -> None:
         """Reopen the capture stream in place against ``device_index``.
 
         Lightweight recovery for a callback-staleness stall (the stream stopped
@@ -240,14 +244,33 @@ class SystemAudioCapture:
         so recovery can follow a device that has moved to a new sounddevice
         index. The writer thread and its SoundFile are left untouched -- only
         the audio stream feeding them is cycled.
+
+        ``on_phase`` mirrors ``EchoCancelledCapture.restart_stream``'s hook of
+        the same name (see that docstring for the cross-kill it exists to
+        localize): called with ``"pre_close"`` / ``"closed"`` / ``"opened"`` /
+        ``"started"`` at each boundary of the cycle, exceptions suppressed,
+        no behavioural effect. Note this method runs OFF the Textual event
+        loop (``ScarecrowApp._rotate_sys_capture`` dispatches it via
+        ``_run_teardown_off_loop`` because ``sd.InputStream()`` can block for
+        tens of seconds after a PortAudio re-init, INV-3), whereas the AEC's
+        tier-1 restart runs on-loop -- so the two stream cycles genuinely can
+        overlap in wall-clock time.
         """
         import sounddevice as sd
 
+        def _phase(name: str) -> None:
+            # Diagnostic hook must never be able to break a recovery (INV-4).
+            if on_phase is not None:
+                with contextlib.suppress(Exception):
+                    on_phase(name)
+
+        _phase("pre_close")
         if self._stream is not None:
             with contextlib.suppress(Exception):
                 self._stream.stop()
                 self._stream.close()
             self._stream = None
+        _phase("closed")
 
         stream = sd.InputStream(
             samplerate=self._sample_rate,
@@ -256,6 +279,7 @@ class SystemAudioCapture:
             device=device_index,
             callback=self._callback,
         )
+        _phase("opened")
         # Assign BEFORE start(): if start() raises, self._stream must still
         # reference the constructed (if unstarted) stream so a subsequent
         # stop() actually closes it instead of leaking the PortAudio handle in
@@ -273,6 +297,7 @@ class SystemAudioCapture:
         # stream from a watchdog. Leaving it stale means is_alive only flips
         # True once a real post-restart callback arrives.
         stream.start()
+        _phase("started")
 
     @property
     def is_durably_closed(self) -> bool:

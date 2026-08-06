@@ -43,6 +43,8 @@ from scarecrow.audio_util import ChunkBuffer
 from scarecrow.config import Config
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import sounddevice as sd
 
     from scarecrow.audio_tap import MicTapHandle
@@ -325,7 +327,7 @@ class EchoCancelledCapture:
         self._near_carry = np.zeros(0, dtype=np.float32)
         self._far_carry = np.zeros(0, dtype=np.float32)
 
-    def restart_stream(self) -> None:
+    def restart_stream(self, on_phase: Callable[[str], None] | None = None) -> None:
         """Reopen the capture stream in place, on the SAME existing aggregate.
 
         Lightweight recovery for a same-topology callback-staleness stall
@@ -346,9 +348,26 @@ class EchoCancelledCapture:
         not just the raw ``AudioRecorder``'s, but ``SystemAudioCapture``'s
         independent stream too -- disrupting whichever ones happen to be
         open at that moment and triggering a self-sustaining recovery
-        feedback loop between their watchdogs. Reopening only this
-        capture's stream against the aggregate that already exists avoids
-        that class of disruption entirely.
+        feedback loop between their watchdogs.
+
+        This method avoids the ``sd._terminate()`` MECHANISM, but NOT the
+        cross-kill itself. The 2026-08-06 Part 2 hardware session falsified
+        the previous claim here that reopening against an existing aggregate
+        "avoids that class of disruption entirely": five alternating
+        AEC<->sys kills were logged with NO re-init line anywhere near them,
+        purely from this stream close/open cycle. Across all archived debug
+        logs, 22 of 27 restarts with a demonstrably live sibling killed that
+        sibling (81%), onset immediate. Something about cycling one stream on
+        a shared CoreAudio process tap disrupts the other independent tap;
+        the ``on_phase`` hook exists to find out which phase does it.
+
+        ``on_phase``, if given, is called with a phase name at each boundary
+        of the cycle -- ``"pre_close"``, ``"closed"``, ``"opened"``,
+        ``"started"`` -- so a caller that can see BOTH captures (the app's
+        watchdog) can sample the sibling's callback freshness at each point
+        and localize the kill to a phase. Diagnostic only: exceptions from
+        the hook are suppressed, and the restart proceeds identically
+        whether or not it is supplied.
 
         Raises ``RuntimeError`` if there is no aggregate to reopen against
         (``start()`` never succeeded, or ``stop()`` already tore it down) --
@@ -365,11 +384,19 @@ class EchoCancelledCapture:
 
         import sounddevice as sd
 
+        def _phase(name: str) -> None:
+            # Diagnostic hook must never be able to break a recovery (INV-4).
+            if on_phase is not None:
+                with contextlib.suppress(Exception):
+                    on_phase(name)
+
+        _phase("pre_close")
         if self._stream is not None:
             with contextlib.suppress(Exception):
                 self._stream.stop()
                 self._stream.close()
             self._stream = None
+        _phase("closed")
 
         stream = sd.InputStream(
             device=self._handle.device_index,
@@ -378,6 +405,7 @@ class EchoCancelledCapture:
             dtype="float32",
             callback=self._callback,
         )
+        _phase("opened")
         # Assign BEFORE start(): if start() raises, self._stream must still
         # reference the constructed (if unstarted) stream so a subsequent
         # stop() -- e.g. the tier-2 rebuild's old_aec.stop() teardown, when
@@ -387,6 +415,7 @@ class EchoCancelledCapture:
         self._stream = stream
         self._first_callback_received = False
         stream.start()
+        _phase("started")
         self._last_callback_time = time.monotonic()
 
     def _stop_processing_thread(self) -> None:

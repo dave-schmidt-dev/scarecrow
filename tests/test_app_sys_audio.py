@@ -2588,7 +2588,10 @@ async def test_check_sys_capture_loss_restarts_stream_via_revalidated_index(
         app._check_sys_capture_loss()
 
         mock_revalidate.assert_called_once_with(old_handle)
-        dead.restart_stream.assert_called_once_with(9)
+        # on_phase is the Task A.3 restart-timing hook (diagnostic only); the
+        # assertion that matters here is the revalidated index.
+        assert dead.restart_stream.call_count == 1
+        assert dead.restart_stream.call_args.args == (9,)
         assert app._tap_handle is new_handle
         # _sys_device_id must move with the handle (mirrors the two other
         # index-update sites, _sync_audio_devices_if_stale and
@@ -3079,7 +3082,9 @@ async def test_tick_defers_aec_restart_when_sys_restart_kills_it_same_tick(
         app._last_aec_recovery_time = 0.0
         app._aec_started_at = 0.0
         # Mutual kill: the sys restart HAL-kills the (currently alive) AEC stream.
-        dead_sys.restart_stream.side_effect = lambda idx: setattr(aec, "_alive", False)
+        dead_sys.restart_stream.side_effect = lambda idx, **kw: setattr(
+            aec, "_alive", False
+        )
 
         session = MagicMock()
         session.write_failed = False
