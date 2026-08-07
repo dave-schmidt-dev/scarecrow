@@ -796,6 +796,32 @@ class ScarecrowApp(App[None]):
                 }
             )
 
+    def _record_device_switch_gap(
+        self, phase: str, gap_id: str, *, outcome: str | None = None
+    ) -> None:
+        """Log and persist the intentional topology-switch capture gap."""
+        event: dict[str, object] = {
+            "type": "device_switch_gap",
+            "phase": phase,
+            "gap_id": gap_id,
+        }
+        if outcome is not None:
+            event["outcome"] = outcome
+        log.info(
+            "device_switch_gap phase=%s gap_id=%s outcome=%s",
+            phase,
+            gap_id,
+            outcome or "",
+        )
+        if self._session is not None:
+            self._session.append_event(
+                {
+                    **event,
+                    "elapsed": self._elapsed,
+                    "timestamp": datetime.now().isoformat(timespec="seconds"),
+                }
+            )
+
     def _start_aec_tee_gap(self):
         """Open accounting for the far-audio hole caused by tier-2 AEC.
 
@@ -3785,8 +3811,9 @@ class ScarecrowApp(App[None]):
         pinned_mic_name = devices.device_name(sd, self._mic_device_id)
 
         # A.2 (PM-2): drain + submit the sys VAD tail BEFORE the off-loop
-        # worker dispatched below (via devices.refresh_devices) stops
-        # old_sys_capture — the ONE site that actually tears down sys
+        # worker dispatched below stops old_sys_capture in standalone mode
+        # before it creates the replacement aggregate — the ONE site that
+        # actually tears down standalone sys
         # capture. Sys ONLY — see BatchCoordinator.drain_sys_before_teardown
         # for why mic is deliberately untouched here: the parked
         # "2a-boundary-drain-parity" fix drained BOTH mic and sys at this
@@ -3828,6 +3855,8 @@ class ScarecrowApp(App[None]):
         # A.1a: bump-then-snapshot the rebuild generation for this dispatch.
         self._rebuild_generation += 1
         _generation = self._rebuild_generation
+        _gap_id = f"topology-{_generation}-{time.monotonic_ns()}"
+        self._record_device_switch_gap("start", _gap_id)
 
         from scarecrow.audio_tap import (
             create_mic_tap_aggregate,
@@ -3848,8 +3877,11 @@ class ScarecrowApp(App[None]):
 
         def _blocking():
             nonlocal refresh_preset_handle
-            # Worker thread — blocking only.  Task B.3 reorder (2026-07-26):
-            # build mic+tap aggregate -> skip PortAudio cycle -> build fresh AEC.
+            # Worker thread — blocking only. Deliberately stop every old
+            # InputStream before minting the aggregate. Creating a fresh
+            # aggregate can itself reinitialize PortAudio, so keeping raw-mic
+            # continuity was never reliable; stopping first turns that cascade
+            # into one deterministic, bounded capture gap.
             #
             # 1.  Stop old AEC first — an old aggregate must not coexist with a
             #     new one during the rebuild window.
@@ -3857,7 +3889,18 @@ class ScarecrowApp(App[None]):
                 with contextlib.suppress(Exception):
                     old_aec.stop()
 
-            # 2.  Build the mic+tap aggregate BEFORE cycling PortAudio. The
+            # 2. Stop the raw mic before aggregate creation. In standalone
+            # mode the old system capture is also an InputStream and must be
+            # stopped now. Tee mode deliberately keeps its archive writer alive
+            # until _done installs the replacement holder target.
+            if old_mic_recorder is not None:
+                with contextlib.suppress(Exception):
+                    old_mic_recorder.stop()
+            if not self._sys_tee_active and old_sys_capture is not None:
+                with contextlib.suppress(Exception):
+                    old_sys_capture.stop()
+
+            # 3. Build the mic+tap aggregate with zero open InputStreams. The
             #     fresh aggregate UUID survives the cycle and the preset handle
             #     bypasses EchoCancelledCapture's own aggregate creation,
             #     avoiding a second aggregate that would trigger another
@@ -3877,17 +3920,24 @@ class ScarecrowApp(App[None]):
                 preset_handle = None
             refresh_preset_handle = preset_handle
 
-            # 3.  Refresh devices, skipping the PortAudio reinit when we have
+            # 4. Refresh devices, skipping the later PortAudio reinit when we have
             #     a fresh handle to reuse (the aggregate was just created above
             #     with a unique UUID — PortAudio doesn't need to re-enumerate).
+            #     skip_reinit only suppresses the later refresh reinitialization
+            #     and never protected the raw mic from the creation-time
+            #     reinitialization.
             #     PM-1/CR-1: a failed PortAudio re-init inside refresh_devices()
             #     must propagate (via `_run_teardown_off_loop`'s except-clause) to
             #     `_err`, not `_done`, so `_ca_device_count` is left at its stale
             #     value and the next tick retries (INV-6).
             try:
                 refresh_result = devices.refresh_devices(
-                    old_mic_recorder=old_mic_recorder,
-                    old_sys_capture=(None if self._sys_tee_active else old_sys_capture),
+                    # These streams were stopped above before aggregate creation.
+                    # Pass None so refresh_devices cannot stop them twice; the
+                    # tee writer was intentionally left alive and is swapped on
+                    # the loop before its off-loop stop below.
+                    old_mic_recorder=None,
+                    old_sys_capture=None,
                     tap_handle=tap_handle,
                     pinned_mic_name=pinned_mic_name,
                     next_seg=next_seg,
@@ -3902,7 +3952,7 @@ class ScarecrowApp(App[None]):
                         destroy_mic_tap_aggregate(preset_handle)
                 raise
 
-            # 4.  CV-2: if aggregate creation failed (preset_handle is None)
+            # 5. CV-2: if aggregate creation failed (preset_handle is None)
             #     and streams are already live from refresh_devices, do NOT let
             #     _build_fresh_aec fall through to
             #     EchoCancelledCapture.start()'s own internal aggregate retry —
@@ -3923,8 +3973,10 @@ class ScarecrowApp(App[None]):
 
         def _done(payload: tuple) -> None:
             result, fresh_aec = payload
+            outcome = "completed"
             try:
                 if _generation != self._rebuild_generation:
+                    outcome = "stale"
                     # A.1a: state moved on while this worker was in flight —
                     # discard the stale install.
                     log.info(
@@ -3996,13 +4048,16 @@ class ScarecrowApp(App[None]):
                 # looping forever.
                 self._snapshot_device_topology()
             except Exception:
+                outcome = "error"
                 log.exception("Audio device refresh completion failed")
             finally:
                 self._rotation_pending = False
+                self._record_device_switch_gap("end", _gap_id, outcome=outcome)
                 if on_refreshed is not None:
                     on_refreshed()
 
         def _err(exc) -> None:
+            outcome = "stale" if _generation != self._rebuild_generation else "error"
             log.exception("Audio device refresh failed", exc_info=exc)
             # PM-1/CR-1: leave BOTH `_ca_device_count` and `_ca_device_uids` at
             # their stale values (do NOT re-baseline via
@@ -4015,6 +4070,7 @@ class ScarecrowApp(App[None]):
                 "Audio device refresh failed — will retry automatically"
             )
             self._set_status("Audio device refresh failed", error=True)
+            self._record_device_switch_gap("end", _gap_id, outcome=outcome)
             if on_refreshed is not None:
                 on_refreshed()
 

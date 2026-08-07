@@ -1582,9 +1582,10 @@ async def test_sync_audio_devices_if_stale_ordered_call_journal(
 ) -> None:
     """Pin the refresh's real call order: drain sys, then mic (A.2 adds the
     sys-side drain+submit ahead of the pre-existing mic drain-and-discard) ->
-    stop (mic, then sys) -> cycle PortAudio -> re-resolve indices (tap, then
-    mic) -> rebuild+restart mic -> rebuild+restart sys -> append the
-    transcript event -> bump the segment counter.
+    record the intentional gap start -> stop (mic, then sys) -> cycle
+    PortAudio -> re-resolve indices (tap, then mic) -> rebuild+restart mic ->
+    rebuild+restart sys -> append the transcript event -> bump the segment
+    counter -> record the gap end.
 
     Drives the REAL ``_build_recorders_for_segment`` (not a stub) — a
     stubbed builder previously hid the 2026-07-17 regression where the
@@ -1680,6 +1681,7 @@ async def test_sync_audio_devices_if_stale_ordered_call_journal(
             assert journal == [
                 "drain-sys",
                 "drain-mic",
+                "append-event",
                 "stop-mic",
                 "stop-sys",
                 "cycle-terminate",
@@ -1692,7 +1694,18 @@ async def test_sync_audio_devices_if_stale_ordered_call_journal(
                 "restart-sys",
                 "append-event",
                 "bump-segment",
+                "append-event",
             ], journal
+
+            gap_events = [
+                call_args.args[0]
+                for call_args in session.append_event.call_args_list
+                if call_args.args
+                and call_args.args[0].get("type") == "device_switch_gap"
+            ]
+            assert [event["phase"] for event in gap_events] == ["start", "end"]
+            assert gap_events[0]["gap_id"] == gap_events[1]["gap_id"]
+            assert gap_events[1]["outcome"] == "completed"
 
 
 # ---------------------------------------------------------------------------

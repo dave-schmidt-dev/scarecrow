@@ -321,12 +321,12 @@ def refresh_devices(
     leaves ``_ca_device_count`` at its stale value for the next tick's
     retry, instead of this being silently marked "refreshed".
 
-    When *skip_reinit* is ``True``, the PortAudio cycle is bypassed.  This
-    is correct when the caller has already provided a fresh CoreAudio
-    aggregate UUID and the hot-swap that just occurred does not need
-    PortAudio to be drained first — specifically, the ``DeviceMonitor``
-    "sys-audio only" fast-path calls into a fresh ``SoundflowerOutput``
-    that was already shut down by app.py before this worker body executes.
+    When *skip_reinit* is ``True``, only this later PortAudio cycle is
+    bypassed. It never protected the raw mic from aggregate creation's own
+    PortAudio reinitialization, so callers must stop creation-sensitive input
+    streams before they create a fresh aggregate. This worker still accepts
+    ``None`` for already-stopped resources so the later refresh cannot stop
+    them twice.
     """
     import sounddevice as sd
 
