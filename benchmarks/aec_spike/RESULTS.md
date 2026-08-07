@@ -78,7 +78,7 @@ The novel aggregate **instantiates and delivers audio** (reproducible ×2): mic 
 The aggregate unifies the mic/tap clock live (87 ppm ≪ AEC3's ~1020 ppm failure threshold), and AEC3 on the clock-unified stream **eliminates the echo bleed entirely** — the offline ceiling reproduces in real capture. (Post-cancellation, ~5 cleaned-mic chunks still transcribe to non-matching text: Whisper hallucination on near-silence, a known downstream artifact addressed by VAD/energy-gating, not by AEC — the *echo* itself is gone.)
 
 ### Conclusion
-**Stage C (software AEC3 via the mic+tap aggregate) is PROVEN end-to-end**: engine (Step 1) + topology (Step 2 Phase A) + live clock-unification & cancellation (Step 2 Phase B) all pass. Next: Stage C Step 3 — integrate the aggregate + AEC3 into the live recording pipeline (default **off** behind `SCARECROW_AEC`/`--no-aec` until the owner hardware gate passes).
+**Stage C (software AEC3 via the mic+tap aggregate) is PROVEN end-to-end**: engine (Step 1) + topology (Step 2 Phase A) + live clock-unification & cancellation (Step 2 Phase B) all pass. The former Stage C Step 3 integration milestone is now closed by the unified-capture implementation; the live app uses the aggregate-backed AEC whenever the aggregate is available.
 
 ---
 

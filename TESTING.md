@@ -9,7 +9,7 @@ are covered separately by human-run scripts (see below).
 ## TL;DR
 
 ```bash
-bash scripts/run_test_suite.sh                       # full gate -> "57 passed (57 files)"
+bash scripts/run_test_suite.sh                       # full gate -> "80 passed (80 files)"
 .venv/bin/python scripts/run_pytest_file.py tests/test_aec_capture.py   # one file, while iterating
 uv run ruff check scarecrow/ tests/                  # lint
 ```
@@ -23,7 +23,7 @@ uses at startup.
 
 - **Golden rule: never run `pytest` directly.** A bare `pytest` shares one process across
   files and will flake or abort on PortAudio/Metal teardown. Always go through the runner.
-- **Expected tail:** `57 passed (57 files)`.
+- **Expected tail:** `80 passed (80 files)`.
 - **Knobs:**
   - `SCARECROW_TEST_JOBS=N` — cap concurrent files (default 8). E.g. `SCARECROW_TEST_JOBS=4 bash scripts/run_test_suite.sh`.
   - Per-file timeout is 120 s; a file exceeding it is killed and reported as `TIMEOUT`.
@@ -53,12 +53,13 @@ clean run.
 
 | File | Passes | What it proves |
 |------|:------:|----------------|
-| `tests/test_config_aec_flag.py` | 12 | `SCARECROW_AEC_CAPTURE_CORPUS` env parsing (true/false/1/0/yes/no/on/off) |
+| `tests/test_config.py` | — | Runtime environment overrides and validation for `Config` fields |
 | `tests/test_aec_capture.py` | 35 | Post-AEC capture hook: writer on its own `aec-corpus-writer` thread, true no-op when the flag is off, durable `.wav.tmp`→`.wav` rename-on-clean-close (a crash leaves an orphaned `.tmp` the corpus glob never matches), queue-overflow drops the **oldest** frame with a rate-limited WARNING, a write failure disables **only** the hook and AEC keeps running (INV-6) |
 | `tests/test_app_pause_resume.py` | 1 | Pause **mid-utterance** force-flushes both panes; resume still transcribes both — exactly 2 events per source, no loss/duplication |
 | `tests/test_app_segment_rotation.py` | 1 | Segment rotation resolves deterministically, transcript spans the boundary with no loss/duplication, and **zero real `sd.InputStream`** is constructed (including the rotation-rebuilt recorder) |
 | `tests/test_speech_stack_smoke.py` | 3 | `speech_stack.stt` API drift — import + signature param names, no model load |
 | `tests/test_functional_transcription.py` | 8 (+1 skipped) | Real audio→transcript pipeline via synthetic PCM. The 1 skip is the word-error-rate check, which needs the live STT daemon and skips cleanly when it isn't reachable (keeps the gate hermetic) |
+| `tests/test_inv9_single_tap.py` | 4 | INV-9: no deleted standalone tap API or stream owner, one startup aggregate creation site, and legacy stereo/new mono system archives remain resolvable, playable, compressible, and downmixable |
 
 ## The hermetic harness — `tests/functional_harness.py`
 

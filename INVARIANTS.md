@@ -57,3 +57,9 @@ area: ["scarecrow/speaker_library.py", "scarecrow/speaker_bootstrap.py"]
 gate_test: tests/test_speaker_library.py::test_save_rejects_non_finite
 threshold: 3
 rationale: A NaN/Inf threshold silently disables all speaker auto-suggest — `score >= NaN` is always False, so every match tiers to "none" — and the poison persists across loads because `json.dump` emits non-standard `NaN` and the loader re-reads it faithfully. Read-side guards alone are scattered defenses around an unvalidated store; the class is eliminated only by failing loudly at the write boundary. Calibration (`compute_calibration`) must also never return a non-finite threshold. Added 2026-07-18 (integrity consolidation, contrarian CR-5/CR-9).
+
+### INV-9 — Exactly one CoreAudio Process Tap is live per session; archived system audio is derived from the far channel of the mic+tap aggregate, never from an independent capture stream.
+area: ["scarecrow/audio_tap.py", "scarecrow/sys_audio.py", "scarecrow/aec_capture.py", "scarecrow/app.py", "scarecrow/__main__.py"]
+gate_test: tests/test_inv9_single_tap.py
+threshold: 3
+rationale: Two independent taps on the global system-audio source are the precondition for the tap-wedging failure behind INV-6's repeated recoveries. The aggregate is created before live streams open, and its far frames feed the single system-audio writer. The invariant is unconditional: no focus or fallback path may create a second tap. Added 2026-08-07 (unified aggregate capture plan).

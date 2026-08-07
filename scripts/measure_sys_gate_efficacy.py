@@ -37,8 +37,8 @@ and is likewise out of scope here.
 
 Methodology: synthetic boundary cadence
 ----------------------------------------
-Production boundary events (pause / segment rotation / sys-focus change /
-manual flush) are user- or environment-driven, not periodic -- there is no
+Production boundary events (pause / segment rotation / manual flush) are
+user- or environment-driven, not periodic -- there is no
 Config constant for "how often a boundary event fires". To get more than
 one buffer per clip (a single whole-clip flush would only yield 3 data
 points total), this script simulates boundary events firing at a fixed
@@ -158,7 +158,7 @@ def _iter_sys_boundary_buffers(
 ) -> list[tuple[np.ndarray, list[float]]]:
     """Feed *sys_cap* incrementally, draining a RAW (ungated) buffer every
     *boundary_interval_seconds* via ``drain_buffer_with_energies()`` --
-    simulating a boundary event (pause/rotation/sys-focus-change) firing at
+    simulating a boundary event (pause/rotation/manual-flush) firing at
     that synthetic cadence. See module docstring's "Methodology" section
     for why this cadence is a stand-in, not a measured production value.
 

@@ -668,9 +668,8 @@ def _resolve_fresh_config_for_field(field_name: str, raw_value: str):
     is even set, so a malformed value fails loudly here -- not silently as
     a stale default a broken/unsupported env override left in place (e.g.
     a field whose ``SCARECROW_<FIELD>`` name doesn't actually match its
-    real env var, such as ``AEC_ENABLED``'s ``SCARECROW_AEC``): the
-    round-trip assert below still catches that case, just as it always did
-    for the streak-only version.
+    real env var): the round-trip assert below still catches that case, just
+    as it always did for the streak-only version.
 
     Returns:
         ``(cfg, coerced_value)`` -- *coerced_value* is the typed value

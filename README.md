@@ -17,7 +17,7 @@ Bug entries live inline in [HISTORY.md](HISTORY.md) under their date heading. Tw
 - `### [BUG-<slug>]` — formal bug entries; the pre-commit hook enforces that any such entry marked `- Status: squashed` must include a `- Regression test:` line referencing a test path (`tests/`) or test node (`::`).
 - `### [bug] <description>` — lightweight bug entries (lowercase); not enforced by the hook but follow the same documentation conventions.
 
-The project is closed-loop: [`INVARIANTS.md`](INVARIANTS.md) holds the system contracts (INV-1…INV-6 seeded 2026-07-01; INV-7 — per-segment speaker provenance, a pyannote `SPEAKER_xx` ordinal is never a durable cross-segment/cross-chunk identity — added 2026-07-17) and [`ledger.yaml`](ledger.yaml) tracks their gate-test coverage. A bug entry in an invariant's `area:` should cite it as `inv: INV-<id>` alongside `| files:` so the harvest tool can map it.
+The project is closed-loop: [`INVARIANTS.md`](INVARIANTS.md) holds the system contracts (INV-1…INV-8 plus INV-9 — exactly one live CoreAudio Process Tap per session, added 2026-08-07) and [`ledger.yaml`](ledger.yaml) tracks their gate-test coverage. A bug entry in an invariant's `area:` should cite it as `inv: INV-<id>` alongside `| files:` so the harvest tool can map it.
 
 Future fixes must follow these rules:
 
@@ -116,7 +116,6 @@ Defaults live in `scarecrow/config.py`. Each of the following can also be overri
 | `SCARECROW_OBSIDIAN_VAULT_DIR` | Obsidian vault dir to copy summaries into; empty string or `none` (case-insensitive) disables Obsidian sync | `~/Library/Mobile Documents/iCloud~md~obsidian/Documents/Transcriptions Summaries` |
 | `SCARECROW_SUMMARIZER_BACKEND` | Summarizer backend — `gguf` (supported) or `mlx` (deprecated/unsupported) | `gguf` |
 | `SCARECROW_PDF_REPORT_ENABLED` | Generate `summary.pdf` on full quit — boolean (`true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`) | `true` |
-| `SCARECROW_AEC` | Signal-level echo cancellation (WebRTC AEC3) on the mic column — boolean (`true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`). `--no-aec` forces it off regardless. Not effective for Bluetooth-**speaker** output (see Echo cancellation) | `true` |
 | `SCARECROW_AEC_CAPTURE_CORPUS` | Diagnostic opt-in: when AEC is active, additionally write each post-AEC 16 kHz mono frame to a per-session `.logs/aec-corpus/aec-corpus-<timestamp>.wav` for offline echo-cancellation efficacy analysis — boolean (`true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`). Off by default with zero added overhead; the sink writer runs on its own dedicated thread and never blocks or degrades the live AEC/transcription path (a slow or failed write disables only the capture, never the recording). Files are finalized atomically (a `.wav.tmp` is renamed to `.wav` only on clean close) so a crashed session never leaves a partial recording under the final name | `false` |
 | `SCARECROW_PDF_RENDER_TIMEOUT_SECONDS` | Hard timeout (positive float, seconds) for the isolated WeasyPrint render subprocess; on expiry the render is killed, any stale/partial `summary.pdf` removed, and the failure surfaced | `60.0` |
 | `SCARECROW_SEGMENT_DURATION_SECONDS` | Auto-segmentation rotation interval, in seconds | `3600` (60 min) |
@@ -140,7 +139,7 @@ sc --sys-only        # system audio only (no mic)
 
 **Keybindings** inside the TUI:
 - `Ctrl+P` — pause / resume (releases microphone while paused)
-- `Ctrl+V` — Audio menu (mute toggles, gain presets, mic input-device switch, **sys-source focus**). Also reachable by clicking the `[⚙ Inputs]` chip in the InfoBar. The `─ Sys source ─` section appears while sys audio is active; pick a running app (e.g. Zoom) to scope sys capture to just that process, or "System-wide" to restore the global mix.
+- `Ctrl+V` — Audio menu (mute toggles, gain presets, mic input-device switch). Also reachable by clicking the `[⚙ Inputs]` chip in the InfoBar.
 - `Ctrl+M` or click mic label — mute / unmute mic
 - `Ctrl+Shift+S` or click sys label — mute / unmute system audio
 - `Ctrl+Shift+Q` — quick quit (skip summary, still saves transcript + audio)
@@ -318,12 +317,12 @@ Inline notes are typed in the notes pane and submitted with Enter. The tag is de
 
 Transcript dividers show the start time of each audio batch window (not the time the model finishes processing). Dividers appear at most every 60 seconds. Consecutive batch results are joined into flowing paragraphs between dividers.
 
-**System audio capture (on by default):** Scarecrow captures system audio via the macOS Process Tap API (macOS 14.2+) and sends both channels to the speech daemon for transcription. No third-party software or Audio MIDI Setup needed. First launch prompts for System Audio Recording permission via your terminal. Mic transcripts display normally; sys transcripts show with a dim `◁` prefix. Speaker echo is removed from the mic at the signal level by AEC (see **Echo cancellation** below), so playback doesn't bleed into the mic transcript. Per-source mute via the Audio menu (`Ctrl+V` or the `[⚙ Inputs]` chip), or by clicking the bracketed `[mic …]` / `[sys …]` meter chips in the InfoBar. **Per-process focus:** the Audio menu's `─ Sys source ─` section can scope the tap to a single running app (uses `CATapDescription(stereoMixdownOfProcesses:)`); a 2s-cadence watcher falls back to system-wide if the focused app exits. Use `--no-sys-audio` to disable.
+**System audio capture (on by default):** Scarecrow creates one macOS Process Tap (macOS 14.2+) inside the mic+tap aggregate. The aggregate's mono far channel feeds both the system-audio archive and system transcription; no independent system-audio stream or second tap exists. No third-party software or Audio MIDI Setup needed. First launch prompts for System Audio Recording permission via your terminal. Mic transcripts display normally; sys transcripts show with a dim `◁` prefix. Speaker echo is removed from the mic at the signal level by AEC (see **Echo cancellation** below), so playback doesn't bleed into the mic transcript. Per-source mute via the Audio menu (`Ctrl+V` or the `[⚙ Inputs]` chip), or by clicking the bracketed `[mic …]` / `[sys …]` meter chips in the InfoBar. Use `--no-sys-audio` to disable.
 
 **Echo cancellation (AEC, on by default):** When you play audio out loud while recording, the mic picks up that speaker output and would otherwise transcribe it into the mic column as a duplicate of the system-audio transcript. Scarecrow removes this at the **signal level** with WebRTC's AEC3 canceller (via `livekit`):
 
-- The built-in mic and a system-audio Process Tap are combined into one clock-unified CoreAudio aggregate, so the two streams share a single HAL clock (residual drift measured at ~87 ppm, well under AEC3's tolerance). AEC3 uses the tap — what's actually playing — as its reference to cancel the echo from the mic *before* the cleaned mic audio is transcribed. This replaced the older transcript-level echo filter.
-- On by default (`SCARECROW_AEC=true`). `--no-aec` (or `SCARECROW_AEC=false`) disables it and records the raw mic. If AEC fails to start at launch it falls back to the raw mic — it never blocks recording. If AEC becomes unresponsive mid-session, Scarecrow detects the failure and recovers automatically — first with a lightweight in-place stream restart, falling back to a full pipeline rebuild only if that isn't enough. If recovery keeps failing — or the capture keeps dropping again within a few seconds of each restart (the flapping that a Bluetooth output-device switch can provoke) — it gives up cleanly after a few attempts and stays on the raw mic for the rest of the session, warning once, rather than retrying in an endless loop. The same bounded-recovery-then-give-up logic guards the system-audio capture. The raw mic archive (`audio.flac`) is always the unprocessed signal; AEC only cleans the transient copy sent to transcription.
+- The built-in mic and one system-audio Process Tap are combined into one clock-unified CoreAudio aggregate. AEC3 uses the far channel — what's actually playing — as its reference to cancel the echo from the mic *before* the cleaned mic audio is transcribed. The same far frames feed system-audio archival and transcription.
+- AEC is always enabled when the aggregate is available. If it fails to start, Scarecrow falls back to the raw mic without blocking recording and surfaces the degraded state. If AEC becomes unresponsive mid-session, Scarecrow detects the failure and recovers automatically — first with a lightweight in-place stream restart, falling back to a full pipeline rebuild only if that isn't enough. If recovery keeps failing, it gives up cleanly after a few attempts and stays on the raw mic for the rest of the session, warning once, rather than retrying in an endless loop. The raw mic archive (`audio.flac`) is always the unprocessed signal; AEC only cleans the transient copy sent to transcription.
 - **Bluetooth-speaker limitation:** AEC works for the **built-in speakers**. It cannot cancel echo from a **Bluetooth speaker** — BT output latency is invisible below the audio HAL, so AEC has no accurate reference there. Use the built-in speakers, or Bluetooth **headphones** (which the mic can't hear), for echo-free capture. AEC also targets the built-in mic and does not follow a `Ctrl+V` switch to a different input device.
 
 > **Office Mode Phase 0 (experimental):** `companion/` and `scripts/tcc_spike/` contain a signed-companion TCC proof harness. They are not an Office Mode service and do not change the foreground TUI. A Developer ID target-Mac lifecycle verdict is still required before Office Mode can ship.
@@ -336,7 +335,7 @@ Each recording session creates a timestamped directory:
 recordings/
   2026-03-24_07-48-36/
     audio.flac           # mic recording, lossless FLAC (compressed from WAV on shutdown)
-    audio_sys.flac       # system audio (Process Tap)
+    audio_sys.flac       # system audio (mono far channel from the aggregate)
     transcript.jsonl     # JSON Lines transcript — one event per line
     diarization_sys.json # speaker diarization sidecar (if /speakers was used)
     embeddings_sys.json  # voice embeddings sidecar written alongside the diarization sidecar (256-float vectors per cluster, ordered by label)
@@ -409,6 +408,8 @@ SCARECROW_SEGMENT_DURATION_SECONDS=7200 scarecrow  # 2-hour segments
 ### Audio format
 
 Audio is recorded as WAV (raw PCM in the audio callback, zero CPU overhead). On shutdown, WAV is automatically compressed to lossless FLAC (~2:1 size reduction, ~0.9 MB/min) and the WAV is deleted.
+
+New system-audio archives are mono and use the aggregate's configured sample rate. Existing sessions may contain stereo `audio_sys.flac`; the resolver, streaming compressor, playback helper, diarizer downmix, and corpus replay remain channel-agnostic.
 
 ## Development
 
@@ -514,7 +515,7 @@ scarecrow/
   speaker_review.py     # interactive post-diarization speaker-cluster review (stdin/stdout injectable)
   summarizer.py         # LLM summarization (GGUF/llama.cpp default, MLX fallback); permanent-context loading
   summary_review.py     # interactive post-call summary review helpers
-  sys_audio.py          # system audio capture (WAV archival + VAD drain buffer for transcription)
+  sys_audio.py          # aggregate-fed mono system audio archival + VAD drain buffer
   task_review.py        # interactive post-call task review with LLM-assisted refinement
   transcriber.py        # VAD batching and speech-stack daemon client for transcription
   two_column_view.py    # time-bucketed two-column transcript view (pure Rich rendering, no Textual)

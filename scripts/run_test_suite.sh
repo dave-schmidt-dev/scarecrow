@@ -78,6 +78,7 @@ TEST_FILES=(
   tests/test_replay_test_segment.py
   tests/test_report.py
   tests/test_config.py
+  tests/test_inv9_single_tap.py
   tests/test_audio_util.py
   tests/test_chunk_buffer.py
   tests/test_aec_capture.py
