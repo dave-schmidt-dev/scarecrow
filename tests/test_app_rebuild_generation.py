@@ -54,21 +54,23 @@ def _mock_aec(
 
 
 def _prime_dead_aec_app(app: ScarecrowApp) -> MagicMock:
-    """Put ``app`` in the dead-AEC, aec-is-None state that drives
-    ``_recover_aec_if_dead`` straight to its tier-2 (off-loop rebuild)
-    dispatch — mirrors ``tests/test_app_aec_routing.py::_prime_dead_aec_app``
-    plus ``app._aec_capture = None`` (skips tier 1, which has no dispatch to
-    race against).
+    """Put ``app`` in a dead-AEC state that safely reaches tier 2.
+
+    Tier 2 must transfer an existing aggregate handle; a missing AEC is a
+    deliberate degraded state and no longer creates a fresh aggregate.
     """
     app._audio_recorder = _mock_recorder()
-    app._aec_capture = None
+    dead_aec = _mock_aec(is_alive=False)
+    dead_aec.restart_stream.side_effect = RuntimeError("no aggregate")
+    dead_aec.detach_mic_tap_handle.return_value = object()
+    app._aec_capture = dead_aec
     app._mic_muted = False
     app._rotation_pending = False
     app._last_aec_recovery_time = 0.0
     app._last_aec_full_rebuild_time = 0.0
     app._aec_started_at = 0.0
     app.state = AppState.RECORDING
-    return app
+    return dead_aec
 
 
 def _install_racing_teardown(app: ScarecrowApp, inject) -> None:

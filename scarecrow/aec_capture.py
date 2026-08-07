@@ -215,10 +215,9 @@ class EchoCancelledCapture:
         self._cfg = cfg or config.config
         # Pre-built handle (created before any sounddevice stream opened —
         # see __main__.py / ScarecrowApp._start_recording). Consumed by the
-        # first start() call and cleared; a caller that doesn't supply one
-        # (e.g. _build_fresh_aec's mid-session rebuild, or a direct/test
-        # construction) gets today's unchanged behavior: start() builds its
-        # own aggregate via create_mic_tap_aggregate().
+        # first start() call and cleared. Direct/test construction without a
+        # preset still builds its own aggregate in start(); production tier-2
+        # recovery transfers the already-live handle instead.
         self._preset_handle = mic_tap_handle
         # Keep the stable holder reference, never a copied sink target.
         self._far_sink_holder = far_sink_holder
@@ -357,6 +356,50 @@ class EchoCancelledCapture:
         if not self._atexit_registered:
             atexit.register(self._atexit_cleanup)
             self._atexit_registered = True
+
+    def detach_mic_tap_handle(self) -> MicTapHandle | None:
+        """Stop this capture while transferring ownership of its aggregate.
+
+        The returned handle remains live and is owned by the caller. This is
+        the tier-2 recovery hand-off: close the old AEC stream and processing
+        thread, but do not destroy the mic+tap aggregate before the replacement
+        opens its stream against it. A capture with no active or preset handle
+        returns ``None``.
+        """
+        handle = self._handle
+        if handle is None:
+            handle = self._preset_handle
+            self._preset_handle = None
+        else:
+            stream = self._stream
+            if stream is not None:
+                stream_error: Exception | None = None
+                try:
+                    stream.stop()
+                except Exception as exc:
+                    stream_error = exc
+                try:
+                    stream.close()
+                except Exception as exc:
+                    if stream_error is None:
+                        stream_error = exc
+                if stream_error is not None:
+                    # Keep ownership on the old capture when the stream could
+                    # not be closed; transferring the aggregate in that state
+                    # would leave two live streams on one topology.
+                    raise stream_error
+                self._stream = None
+
+            self._stop_processing_thread()
+            self._handle = None
+
+        if handle is None:
+            return None
+
+        self._apm = None
+        self._near_carry = np.zeros(0, dtype=np.float32)
+        self._far_carry = np.zeros(0, dtype=np.float32)
+        return handle
 
     def stop(self) -> None:
         """Tear down the stream, processing thread, and aggregate.

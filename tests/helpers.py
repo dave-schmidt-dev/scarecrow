@@ -69,6 +69,7 @@ def _mock_sys_capture() -> MagicMock:
     # auto-attribute would otherwise return a truthy, non-unpackable Mock and
     # crash _sys_gate_helper's callers.
     mock.drain_buffer_with_energies.return_value = None
+    mock.is_durably_closed = True
     return mock
 
 

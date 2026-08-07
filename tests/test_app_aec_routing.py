@@ -517,6 +517,71 @@ def test_build_fresh_aec_supplied_handle_passed_to_aec(mock_aec_cls) -> None:
 
 
 @patch("scarecrow.app.EchoCancelledCapture")
+def test_build_fresh_aec_recovery_transfers_old_handle(mock_aec_cls) -> None:
+    old = _mock_aec(is_alive=False)
+    fresh = _mock_aec(is_alive=True)
+    handle = object()
+    old.detach_mic_tap_handle.return_value = handle
+    mock_aec_cls.return_value = fresh
+    cfg = MagicMock()
+
+    result = ScarecrowApp._build_fresh_aec(old, cfg, False, reuse_old_handle=True)
+
+    old.detach_mic_tap_handle.assert_called_once()
+    old.stop.assert_not_called()
+    mock_aec_cls.assert_called_once_with(
+        mic_tap_handle=handle, cfg=cfg, far_sink_holder=None
+    )
+    assert result is fresh
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+def test_build_fresh_aec_recovery_failed_start_stays_degraded(mock_aec_cls) -> None:
+    old = _mock_aec(is_alive=False)
+    old.detach_mic_tap_handle.return_value = object()
+    fresh = _mock_aec(is_alive=False)
+    mock_aec_cls.return_value = fresh
+
+    result = ScarecrowApp._build_fresh_aec(
+        old, MagicMock(), False, reuse_old_handle=True
+    )
+
+    fresh.start.assert_called_once()
+    fresh.stop.assert_called_once()
+    assert result is None
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+def test_build_fresh_aec_recovery_failed_handoff_cleans_old_capture(
+    mock_aec_cls,
+) -> None:
+    old = _mock_aec(is_alive=False)
+    old.detach_mic_tap_handle.side_effect = RuntimeError("stream close failed")
+
+    with pytest.raises(RuntimeError, match="stream close failed"):
+        ScarecrowApp._build_fresh_aec(old, MagicMock(), False, reuse_old_handle=True)
+
+    old.stop.assert_called_once()
+    mock_aec_cls.assert_not_called()
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+def test_build_fresh_aec_recovery_without_old_handle_stays_degraded(
+    mock_aec_cls,
+) -> None:
+    old = _mock_aec(is_alive=False)
+    old.detach_mic_tap_handle.return_value = None
+
+    result = ScarecrowApp._build_fresh_aec(
+        old, MagicMock(), False, reuse_old_handle=True
+    )
+
+    old.detach_mic_tap_handle.assert_called_once()
+    mock_aec_cls.assert_not_called()
+    assert result is None
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
 def test_build_fresh_aec_default_handle_is_none_constructs_without_kwarg(
     mock_aec_cls,
 ) -> None:
@@ -868,9 +933,9 @@ async def test_finalize_rotation_leaves_aec_singleton_untouched(
 #
 # This suite drives the two-tier replacement: tier 1
 # (EchoCancelledCapture.restart_stream(), in-place, never touches the shared
-# aggregate) is tried first; tier 2 (the original full _build_fresh_aec
-# rebuild) is reached only when tier 1 isn't possible or itself fails, and is
-# additionally deferred while the raw recorder's own stream also looks
+# aggregate) is tried first; tier 2 replaces the AEC instance while transferring
+# its existing aggregate handle, and is reached only when tier 1 itself fails.
+# It is additionally deferred while the raw recorder's own stream also looks
 # unsettled — the critical negative control below (
 # test_recover_aec_if_dead_tier2_deferred_when_raw_recorder_unsettled) proves
 # the exact mechanism that caused the reverted regression can no longer fire.
@@ -901,12 +966,12 @@ async def test_recover_aec_if_dead_tier1_restarts_in_place_not_full_rebuild(
     mock_aec_cls,
 ) -> None:
     """Primary path: a dead capture recovers via the lightweight tier-1
-    restart_stream(), NOT a full aggregate rebuild.
+    restart_stream(), NOT an AEC-instance replacement.
 
     Without the fix, the dead capture persists forever (no recovery path) —
     ``_stt_mic_source`` stays on the raw recorder for the whole session (the
     observed bleed). With the OLD (reverted) fix, this would instead go
-    straight to a full rebuild (EchoCancelledCapture constructed fresh) even
+    straight to an AEC replacement (EchoCancelledCapture constructed fresh) even
     though the existing aggregate was still perfectly good to restart against
     — exactly the unnecessary churn that caused the regression.
     """
@@ -1010,7 +1075,8 @@ async def test_recover_aec_if_dead_falls_back_to_tier2_when_tier1_raises(
     mock_aec_cls,
 ) -> None:
     """When restart_stream() itself raises (the aggregate is truly gone, not
-    just stalled), tier 2's full off-loop rebuild takes over."""
+    just stalled), tier 2 replaces the AEC instance off-loop while reusing the
+    old aggregate handle."""
     fresh_aec = _mock_aec(is_alive=True)
     mock_aec_cls.return_value = fresh_aec
 
@@ -1033,10 +1099,7 @@ async def test_recover_aec_if_dead_falls_back_to_tier2_when_tier1_raises(
 
 @patch("scarecrow.app.EchoCancelledCapture")
 async def test_recover_aec_if_dead_tier2_used_when_aec_is_none(mock_aec_cls) -> None:
-    """A prior failed rebuild left no capture at all (aec is None) — tier 1
-    has nothing to restart against, so tier 2 rebuilds fresh directly."""
-    fresh_aec = _mock_aec(is_alive=True)
-    mock_aec_cls.return_value = fresh_aec
+    """Without an old aggregate, recovery stays raw and leaves sys audio gapped."""
 
     async with _app().run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
@@ -1048,9 +1111,14 @@ async def test_recover_aec_if_dead_tier2_used_when_aec_is_none(mock_aec_cls) -> 
 
         app._recover_aec_if_dead()
 
-        mock_aec_cls.assert_called_once()
-        assert app._aec_capture is fresh_aec
-        assert app._stt_mic_source() is fresh_aec
+        mock_aec_cls.assert_not_called()
+        assert app._aec_capture is None
+        assert app._aec_recovery_abandoned is True
+        assert app._stt_mic_source() is app._audio_recorder
+        assert any(
+            "system audio remains unavailable" in str(line)
+            for line in app._overlay_lines
+        )
 
 
 @patch("scarecrow.app.EchoCancelledCapture")
@@ -1089,140 +1157,105 @@ async def test_recover_aec_if_dead_tier2_accounts_for_tee_gap(
 
 
 @patch("scarecrow.app.EchoCancelledCapture")
-async def test_recover_aec_if_dead_tier2_full_rebuild_backoff_blocks_second_rebuild(
+async def test_recover_aec_if_dead_tier2_replacement_backoff_blocks_second_attempt(
     mock_aec_cls,
 ) -> None:
-    """Tier 2 must have its OWN, much longer backoff, independent of tier 1's
-    fast entry cadence (``_last_aec_recovery_time`` / ``_DEVICE_LOSS_THRESHOLD``).
-
-    This is the missing negative control for a residual gap in the two-tier
-    fix: ``_recover_aec_if_dead`` used a SINGLE shared backoff for both tiers.
-    If ``aec`` is ``None`` on every tick (e.g. a prior tier-2 rebuild's
-    ``_err`` callback reset it, or tier 1's ``restart_stream()`` keeps
-    raising because the device is genuinely wedged) every call skips tier 1
-    entirely and falls straight through to tier 2's checks -- gated, before
-    this fix, only by the SAME 3s backoff as tier 1. Once that shared backoff
-    clears (as it does every ~3s against a persistently-dead capture), tier 2
-    would re-dispatch the disruptive full CoreAudio aggregate rebuild -- the
-    exact storm cadence that got the first fix reverted, just requiring
-    "tier 1 persistently fails" instead of "any dead detection" as the
-    trigger. The raw recorder is deliberately kept NOT stale here so the
-    separate "defer while raw recorder unsettled" guard cannot mask the gap.
-
-    Without ``_last_aec_full_rebuild_time`` / ``_AEC_FULL_REBUILD_BACKOFF``,
-    the second call below (made once tier 1's fast entry backoff has already
-    cleared, exactly as a later poll tick would) would dispatch a SECOND full
-    rebuild -- this assertion would fail against the pre-fix shared-backoff
-    code (``mock_aec_cls.call_count`` would be 2, not 1).
-    """
-    fresh_aec = _mock_aec(is_alive=True)
-    mock_aec_cls.return_value = fresh_aec
+    """Tier 2's long backoff still limits repeated handle-reuse attempts."""
+    first = _mock_aec(is_alive=True)
+    first.restart_stream.side_effect = RuntimeError("no aggregate")
+    first.detach_mic_tap_handle.return_value = object()
+    second = _mock_aec(is_alive=False)
+    second.restart_stream.side_effect = RuntimeError("no aggregate")
+    second.detach_mic_tap_handle.return_value = object()
+    mock_aec_cls.side_effect = [first, second]
 
     async with _app().run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        _prime_dead_aec_app(app)
-        app._aec_capture = None  # tier 1 unavailable
+        old = _prime_dead_aec_app(app)
+        old.restart_stream.side_effect = RuntimeError("no aggregate")
+        old.detach_mic_tap_handle.return_value = object()
         _install_sync_teardown(app)
 
         app._recover_aec_if_dead()
         assert mock_aec_cls.call_count == 1
+        assert app._aec_capture is first
 
-        # A few seconds later: the device is genuinely wedged again (aec is
-        # still None) and the raw recorder is still healthy. Tier 1's fast
-        # entry backoff has cleared -- exactly what a real ~3s-later poll
-        # tick would see -- but tier 2's own 30s backoff must still be
-        # active.
-        app._aec_capture = None
+        first.is_alive = False
         app._last_aec_recovery_time = 0.0
+        app._aec_started_at = time.monotonic() - 20.0
 
         app._recover_aec_if_dead()
 
-        assert mock_aec_cls.call_count == 1  # NOT 2 -- tier 2 stayed throttled
-        assert app._aec_capture is None
+        assert mock_aec_cls.call_count == 1
+        assert app._aec_capture is first
         assert app._rotation_pending is False
 
 
 @patch("scarecrow.app.EchoCancelledCapture")
-async def test_recover_aec_if_dead_gives_up_after_max_rebuild_attempts(
+async def test_recover_aec_if_dead_gives_up_after_max_replacement_attempts(
     mock_aec_cls,
 ) -> None:
-    """Give-up backstop (2026-07-22 architectural review of Finding 2).
-
-    Tier 2's 30s backoff prevents a STORM (the reverted regression's ~3s
-    cadence), but on its own would let a persistently-failing tier 1 (aec
-    stays None every tick -- e.g. restart_stream() doesn't actually resume
-    delivery on this hardware, or the rebuilt aggregate is genuinely bad)
-    re-churn the shared physical mic's aggregate every 30s for the REST OF
-    THE SESSION -- a slow-motion recurrence of the exact disruptive churn
-    this whole two-tier design exists to eliminate, and one that reads as
-    "occasional mystery glitches" in a log rather than a clean, diagnosable
-    give-up.
-
-    Without the backstop, the loop below would dispatch a fresh rebuild on
-    EVERY iteration forever -- ``mock_aec_cls.call_count`` would keep
-    climbing past ``_AEC_MAX_REBUILD_ATTEMPTS`` instead of stopping there.
-    """
-    fresh_aec = _mock_aec(is_alive=False)  # rebuild "succeeds" but device stays bad
-    mock_aec_cls.return_value = fresh_aec
+    """Repeated failed handle-reuse replacements eventually give up."""
+    replacements = []
+    for _ in range(ScarecrowApp._AEC_MAX_REBUILD_ATTEMPTS):
+        replacement = _mock_aec(is_alive=True)
+        replacement.restart_stream.side_effect = RuntimeError("no aggregate")
+        replacement.detach_mic_tap_handle.return_value = object()
+        replacements.append(replacement)
+    mock_aec_cls.side_effect = replacements
 
     async with _app().run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        _prime_dead_aec_app(app)
-        app._aec_capture = None  # tier 1 unavailable -> forces tier 2 every cycle
+        old = _prime_dead_aec_app(app)
+        old.restart_stream.side_effect = RuntimeError("no aggregate")
+        old.detach_mic_tap_handle.return_value = object()
         app._warn_transcript = MagicMock()
         _install_sync_teardown(app)
 
-        max_attempts = app._AEC_MAX_REBUILD_ATTEMPTS
-        for _ in range(max_attempts):
-            app._recover_aec_if_dead()
-            # Simulate the freshly-rebuilt capture immediately proving dead
-            # again (bad device) and a later tick: tier 1 unavailable once
-            # more, backoffs cleared.
-            app._aec_capture = None
+        for _ in range(app._AEC_MAX_REBUILD_ATTEMPTS):
+            if app._aec_capture is not None:
+                app._aec_capture.is_alive = False
+            app._aec_started_at = time.monotonic() - 20.0
             app._last_aec_recovery_time = 0.0
             app._last_aec_full_rebuild_time = 0.0
+            app._recover_aec_if_dead()
 
-        assert mock_aec_cls.call_count == max_attempts
-        assert app._aec_full_rebuild_failures == max_attempts
-        # The gate fires on the NEXT attempt (checked before dispatch), not
-        # retroactively on the attempt that reached the count.
+        assert mock_aec_cls.call_count == app._AEC_MAX_REBUILD_ATTEMPTS
+        assert app._aec_full_rebuild_failures == app._AEC_MAX_REBUILD_ATTEMPTS
         assert app._aec_recovery_abandoned is False
 
-        # One more tick: the give-up gate now fires BEFORE any further
-        # dispatch -- no 4th rebuild, one clearly distinct warning.
-        app._recover_aec_if_dead()
-
-        assert mock_aec_cls.call_count == max_attempts
-        assert app._aec_recovery_abandoned is True
-        # The give-up return must not touch _aec_capture/_rotation_pending --
-        # it's a clean no-op, not a partial rebuild attempt.
-        assert app._rotation_pending is False
-        give_up_warnings = [
-            call
-            for call in app._warn_transcript.call_args_list
-            if "rest of this session" in call.args[0]
-        ]
-        assert len(give_up_warnings) == 1
-
-        # Yet another tick, backoffs cleared again: fully short-circuited by
-        # the top-level abandoned check -- no more rebuilds, no more tier-1
-        # retries (aec is still None), no repeated give-up warning.
-        app._aec_capture = None
+        app._aec_capture.is_alive = False
+        app._aec_started_at = time.monotonic() - 20.0
         app._last_aec_recovery_time = 0.0
         app._last_aec_full_rebuild_time = 0.0
         app._recover_aec_if_dead()
 
-        assert mock_aec_cls.call_count == max_attempts
-        give_up_warnings = [
+        assert mock_aec_cls.call_count == app._AEC_MAX_REBUILD_ATTEMPTS
+        assert app._aec_recovery_abandoned is True
+        assert app._rotation_pending is False
+        degraded_warnings = [
             call
             for call in app._warn_transcript.call_args_list
-            if "rest of this session" in call.args[0]
+            if "failed to recover after multiple attempts" in call.args[0]
         ]
-        assert len(give_up_warnings) == 1
+        assert len(degraded_warnings) == 1
+
+        app._aec_started_at = time.monotonic() - 20.0
+        app._last_aec_recovery_time = 0.0
+        app._last_aec_full_rebuild_time = 0.0
+        app._recover_aec_if_dead()
+
+        assert mock_aec_cls.call_count == app._AEC_MAX_REBUILD_ATTEMPTS
+        degraded_warnings = [
+            call
+            for call in app._warn_transcript.call_args_list
+            if "failed to recover after multiple attempts" in call.args[0]
+        ]
+        assert len(degraded_warnings) == 1
 
 
 @patch("scarecrow.app.EchoCancelledCapture")
@@ -1241,7 +1274,7 @@ async def test_recover_aec_if_dead_gives_up_when_tier1_flaps(mock_aec_cls) -> No
     This drives that exact flap -- dead -> tier-1 restart -> brief revival that
     never lasts ``_RECOVERY_STABLE_SECONDS`` -> dead again -- and asserts
     recovery is now abandoned via the tier-1 counter, WITHOUT ever escalating
-    to a tier-2 full rebuild. Against the pre-fix code (no tier-1 give-up at
+    to a tier-2 AEC replacement. Against the pre-fix code (no tier-1 give-up at
     all, instant reset on any alive tick) ``_aec_recovery_abandoned`` never
     becomes True and this fails.
     """
@@ -1274,8 +1307,8 @@ async def test_recover_aec_if_dead_gives_up_when_tier1_flaps(mock_aec_cls) -> No
 
         assert app._aec_recovery_abandoned is True
         # The flap must give up within tier 1 -- it must NEVER escalate to a
-        # tier-2 full CoreAudio aggregate rebuild (the disruptive churn this
-        # whole design exists to avoid).
+        # tier-2 AEC replacement (the repeated recovery this whole design
+        # exists to avoid).
         mock_aec_cls.assert_not_called()
         give_up_warnings = [
             call
@@ -1289,17 +1322,17 @@ async def test_recover_aec_if_dead_tier2_deferred_when_raw_recorder_unsettled() 
     """THE CRITICAL NEGATIVE CONTROL for the 2026-07-22 regression.
 
     Reproduces the exact confirmed feedback-loop precondition: tier 2 (the
-    disruptive full aggregate rebuild) is about to run (aec is None — tier 1
+    disruptive aggregate replacement) is about to run (aec is None — tier 1
     unavailable) at the SAME moment the raw recorder's own stream also looks
     stale enough that ``_check_device_loss`` would independently restart it
     on the SAME physical mic this aggregate shares. Without this guard, tier 2
-    would rebuild the aggregate right then — the exact churn that disrupted
+    would replace the AEC right then — the exact churn that disrupted
     the raw recorder's stream and re-killed the freshly-rebuilt AEC capture in
     the reverted fix, a self-sustaining loop (continuous warning storm,
     near-total transcription outage) confirmed by owner hardware re-test.
 
     With the guard, tier 2 must be deferred (skipped) for this tick — no
-    rebuild, no aggregate churn, no race with the raw recorder's own
+    replacement, no aggregate churn, no race with the raw recorder's own
     watchdog. A later tick, once the raw recorder has settled again, retries.
     """
     with patch("scarecrow.app.EchoCancelledCapture") as mock_aec_cls:
@@ -1331,8 +1364,8 @@ async def test_recover_aec_if_dead_tier1_still_runs_when_raw_recorder_unsettled(
 ) -> None:
     """Companion to the critical negative control above: tier 1 is safe to
     run even while the raw recorder's stream also looks unsettled, because it
-    never touches the shared aggregate — only tier 2 (the disruptive full
-    rebuild) needs to be deferred in that situation."""
+    never touches the shared aggregate — only tier 2's AEC replacement needs
+    to be deferred in that situation."""
     async with _app().run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
@@ -1564,7 +1597,7 @@ async def test_tick_drives_aec_recovery_via_tier1_for_dead_capture(
     shape: device topology stable (so ``_sync_audio_devices_if_stale``
     returns False) and the raw recorder healthy (so ``_check_device_loss``
     early-returns without restarting), with only the AEC capture dead.
-    Recovery must still fire, via tier 1 (no full rebuild).
+    Recovery must still fire, via tier 1 (no AEC replacement).
     """
     mock_list_ids.return_value = [0, 1, 2, 3, 4]
 

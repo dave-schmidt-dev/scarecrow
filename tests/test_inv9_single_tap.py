@@ -77,7 +77,16 @@ def test_system_audio_has_writer_only_lifecycle() -> None:
     }
     assert "sounddevice" not in imported_modules
     assert not any(
+        isinstance(node, ast.ImportFrom)
+        and any(alias.name == "InputStream" for alias in node.names)
+        for node in ast.walk(tree)
+    )
+    assert not any(
         isinstance(node, ast.Attribute) and node.attr == "InputStream"
+        for node in ast.walk(tree)
+    )
+    assert not any(
+        isinstance(node, ast.Name) and node.id == "InputStream"
         for node in ast.walk(tree)
     )
     methods = {
@@ -101,11 +110,13 @@ def test_startup_prebuilds_one_aggregate_and_recording_does_not_create_another()
     assert len(startup_calls) == 1
 
     app_tree = _tree(PRODUCTION_ROOT / "app.py")
-    start_method = next(
+    start_methods = [
         node
         for node in ast.walk(app_tree)
         if isinstance(node, ast.FunctionDef) and node.name == "_start_recording"
-    )
+    ]
+    assert len(start_methods) == 1, "expected exactly one _start_recording method"
+    start_method = start_methods[0]
     assert not any(
         isinstance(node, ast.Call) and _name(node.func) == "create_mic_tap_aggregate"
         for node in ast.walk(start_method)

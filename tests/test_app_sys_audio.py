@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import threading
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from scarecrow.app import AppState, InfoBar, ScarecrowApp
 from tests.helpers import _mock_recorder, _mock_sys_capture, _mock_transcriber, _sys_app
@@ -109,6 +112,58 @@ async def test_cleanup_stops_aggregate_writer(
         app._cleanup_stop_recorder(include_ui=False)
 
     sys_capture.stop.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("is_durably_closed", "disk_write_failed", "warning_fragment"),
+    [
+        (False, False, "did not close durably"),
+        (True, True, "disk-write failure"),
+    ],
+)
+async def test_replaced_sys_capture_stop_surfaces_close_failure(
+    is_durably_closed, disk_write_failed, warning_fragment
+) -> None:
+    async with _sys_app().run_test() as pilot:
+        await pilot.pause()
+        app = pilot.app
+        old_capture = _mock_sys_capture()
+        old_capture.is_durably_closed = is_durably_closed
+        old_capture.disk_write_failed = disk_write_failed
+        loop_thread = threading.current_thread()
+        stop_threads = []
+        old_capture.stop.side_effect = lambda: stop_threads.append(
+            threading.current_thread()
+        )
+        app._stop_replaced_sys_capture_off_loop(
+            old_capture, _mock_sys_capture(), label="test"
+        )
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert stop_threads
+        assert stop_threads[0] is not loop_thread
+        warning = app._overlay_lines[-1]
+        assert warning_fragment in warning
+
+
+async def test_replaced_sys_capture_stop_exception_surfaces_warning() -> None:
+    async with _sys_app().run_test() as pilot:
+        await pilot.pause()
+        app = pilot.app
+        old_capture = _mock_sys_capture()
+        old_capture.stop.side_effect = RuntimeError("writer failed")
+
+        app._stop_replaced_sys_capture_off_loop(
+            old_capture, _mock_sys_capture(), label="test"
+        )
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert any(
+            "Could not stop previous system-audio capture" in line
+            for line in app._overlay_lines
+        )
 
 
 def test_focus_and_standalone_recovery_api_are_removed() -> None:

@@ -298,9 +298,46 @@ def test_stop_destroys_preset_handle(aec_env) -> None:
     assert aec_env["destroyed"] == [preset]
 
 
+def test_detach_transfers_live_handle_without_destroying_aggregate(aec_env) -> None:
+    """Tier-2 recovery closes AEC processing but transfers its aggregate."""
+    preset = _preset_handle()
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000), mic_tap_handle=preset)
+
+    cap.start()
+    transferred = cap.detach_mic_tap_handle()
+
+    assert transferred is preset
+    assert cap._handle is None
+    assert cap._stream is None
+    cap.stop()
+    assert aec_env["destroyed"] == []
+
+
+def test_detach_keeps_handle_owned_when_stream_close_fails(aec_env) -> None:
+    """A failed handoff cannot leave two owners on one live aggregate."""
+    preset = _preset_handle()
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000), mic_tap_handle=preset)
+    cap.start()
+    stream = cap._stream
+    assert stream is not None
+
+    def _fail_stop() -> None:
+        raise RuntimeError("stream stop failed")
+
+    stream.stop = _fail_stop
+
+    with pytest.raises(RuntimeError, match="stream stop failed"):
+        cap.detach_mic_tap_handle()
+
+    assert cap._handle is preset
+    assert cap._stream is stream
+    assert aec_env["destroyed"] == []
+    cap.stop()
+
+
 def test_no_preset_handle_falls_back_to_create_mic_tap_aggregate(aec_env) -> None:
-    """No preset given (mid-session rebuild / direct construction) — today's
-    unchanged behavior: start() builds its own aggregate."""
+    """No preset given (direct/test construction) — start() builds its own
+    aggregate."""
     cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
 
     cap.start()
