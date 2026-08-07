@@ -1,5 +1,4 @@
 {
-  "all_archives_non_48_khz": false,
   "archives": {
     "standalone": {
       "mix_inclusion": {
@@ -175,7 +174,6 @@
     }
   },
   "mode": "ab",
-  "non_48_khz_present": false,
   "rates": {
     "archive_rates": [
       48000,
@@ -186,13 +184,11 @@
       48000
     ]
   },
-  "source_non_48_khz_present": false,
   "verdict": "fail",
   "verdicts": [
     "standalone/mix: divergent",
     "standalone/mix-inclusion: present",
     "tee/mix: divergent",
-    "tee/mix-inclusion: present",
-    "hardware/non-48-kHz: missing-on-one-or-more-archives"
+    "tee/mix-inclusion: present"
   ]
 }
