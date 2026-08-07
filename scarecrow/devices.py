@@ -288,6 +288,7 @@ def switch_input_device(
     *,
     new_mic_path: Path,
     device_id: int,
+    device_name: str | None = None,
     cfg: Config,
     mic_muted: bool,
     pre_futures: list[Future[str | None]],
@@ -312,7 +313,9 @@ def switch_input_device(
     invokes :func:`start_input_device` after the rebuild. A constructor or
     ``AudioRecorder.start()`` failure propagates through
     ``_run_teardown_off_loop`` to the caller's ``_err``, which never advances
-    ``_mic_device_id``/``_audio_recorder``.
+    ``_mic_device_id``/``_audio_recorder``. If *device_name* is supplied, the
+    deferred start resolves that name against the post-rebuild device table
+    before opening the replacement stream.
     """
     for fut in pre_futures:
         try:
@@ -335,15 +338,42 @@ def switch_input_device(
         cfg=cfg,
     )
     if start_recorder:
-        start_input_device(new_recorder, mic_muted=mic_muted)
+        start_input_device(
+            new_recorder,
+            mic_muted=mic_muted,
+            device_id=device_id,
+            device_name=device_name,
+        )
     return InputSwitchResult(mic_recorder=new_recorder)
 
 
-def start_input_device(recorder: AudioRecorder, *, mic_muted: bool) -> None:
-    """Start a constructed replacement recorder and preserve mic mute state."""
+def start_input_device(
+    recorder: AudioRecorder,
+    *,
+    mic_muted: bool,
+    device_id: int,
+    device_name: str | None = None,
+) -> int:
+    """Resolve and start a constructed replacement recorder.
+
+    A supplied *device_name* is resolved immediately before opening the
+    stream, after any aggregate/AEC creation that may have reinitialized
+    PortAudio. Returns the actual index opened.
+    """
+    resolved_device_id = device_id
+    if device_name is not None:
+        import sounddevice as sd
+
+        resolved_device_id = find_input_index_by_name(sd, device_name)
+        if resolved_device_id is None:
+            raise RuntimeError(
+                f"Requested input device disappeared during switch: {device_name}"
+            )
+    recorder.set_device(resolved_device_id)
     recorder.start()  # PortAudio open — blocking; raises on failure
     if mic_muted:
         recorder.pause()
+    return resolved_device_id
 
 
 @dataclass(slots=True)

@@ -1952,12 +1952,13 @@ async def test_sync_audio_devices_if_stale_surfaces_residual_speech_on_free_sys(
 
 
 @patch("scarecrow.devices.AudioRecorder")
+@patch("scarecrow.devices.start_input_device", return_value=3)
 @patch("scarecrow.app.AudioRecorder")
 @patch("scarecrow.app.Session")
 async def test_switch_input_device_opens_requested_device_id(
-    mock_session, mock_rec, mock_switch_rec
+    mock_session, mock_rec, mock_start_input, mock_switch_rec
 ) -> None:
-    """The rebuilt recorder opens the EXACT requested device id.
+    """The constructor receives the request, but app state records the opened id.
 
     Regression guard: asserting only ``app._mic_device_id`` afterwards would
     pass even if the wrong device were physically opened, since that field
@@ -2002,9 +2003,21 @@ async def test_switch_input_device_opens_requested_device_id(
                 f"Expected device={requested_device_id}, "
                 f"got: {mock_switch_rec.call_args}"
             )
-            new_recorder.start.assert_called_once()
+            mock_start_input.assert_called_once_with(
+                new_recorder,
+                mic_muted=False,
+                device_id=requested_device_id,
+                device_name="USB Mic",
+            )
             assert app._audio_recorder is new_recorder
-            assert app._mic_device_id == requested_device_id
+            assert app._mic_device_id == 3
+            changed = [
+                call_args.args[0]
+                for call_args in session.append_event.call_args_list
+                if call_args.args
+                and call_args.args[0].get("type") == "input_device_changed"
+            ]
+            assert changed[-1]["device_id"] == 3
 
 
 @patch("scarecrow.devices.AudioRecorder")
@@ -2029,10 +2042,19 @@ async def test_switch_input_device_closes_streams_before_aec_and_marks_gap(
     fresh_aec = _vc_ok_aec()
     mock_aec_cls.return_value = startup_aec
     new_recorder = _mock_recorder()
-    new_recorder.start.side_effect = _record_call(journal, "start-new-mic")
     mock_device_rec.return_value = new_recorder
 
-    with patch("sounddevice.query_devices", return_value={"name": "USB Mic"}):
+    def _start_input(*_args, **_kwargs):
+        journal.append("start-new-mic")
+        return 2
+
+    with (
+        patch("sounddevice.query_devices", return_value={"name": "USB Mic"}),
+        patch(
+            "scarecrow.devices.start_input_device",
+            side_effect=_start_input,
+        ),
+    ):
         async with _app(with_transcriber=True).run_test() as pilot:
             app: ScarecrowApp = pilot.app  # type: ignore[assignment]
             app._start_recording()

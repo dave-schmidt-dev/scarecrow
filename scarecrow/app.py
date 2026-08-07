@@ -3573,10 +3573,10 @@ class ScarecrowApp(App[None]):
             return
         self._rotation_pending = True
 
+        requested_device_name: str | None = None
         try:
-            dev_name: str = sd.query_devices(device_id).get(
-                "name", f"Device {device_id}"
-            )
+            requested_device_name = sd.query_devices(device_id).get("name")
+            dev_name: str = requested_device_name or f"Device {device_id}"
         except Exception:
             dev_name = f"Device {device_id}"
 
@@ -3623,6 +3623,7 @@ class ScarecrowApp(App[None]):
                 switch_result = devices.switch_input_device(
                     new_mic_path=new_mic_path,
                     device_id=device_id,
+                    device_name=requested_device_name,
                     cfg=cfg,
                     mic_muted=mic_muted,
                     pre_futures=pre_futures,
@@ -3655,8 +3656,11 @@ class ScarecrowApp(App[None]):
                 )
                 # The replacement mic starts only after aggregate/AEC setup is
                 # complete. This is the final blocking step in the handover.
-                devices.start_input_device(
-                    switch_result.mic_recorder, mic_muted=mic_muted
+                actual_device_id = devices.start_input_device(
+                    switch_result.mic_recorder,
+                    mic_muted=mic_muted,
+                    device_id=device_id,
+                    device_name=requested_device_name,
                 )
             except Exception:
                 # The worker owns both resources until the result is returned;
@@ -3667,7 +3671,7 @@ class ScarecrowApp(App[None]):
                     with contextlib.suppress(Exception):
                         fresh_aec.stop()
                 raise
-            return switch_result, fresh_aec
+            return switch_result, fresh_aec, actual_device_id
 
         def _done(payload: tuple) -> None:
             if _generation != self._rebuild_generation:
@@ -3683,7 +3687,7 @@ class ScarecrowApp(App[None]):
                 self._rotation_pending = False
                 # A.1b: tear down the built-but-not-installed resources
                 # off-loop instead of leaking them.
-                stale_result, stale_fresh_aec = payload
+                stale_result, stale_fresh_aec, _ = payload
                 self._discard_off_loop(
                     lambda: self._discard_resources(
                         stale_result.mic_recorder, stale_fresh_aec
@@ -3693,7 +3697,7 @@ class ScarecrowApp(App[None]):
                 self._rotation_pending = False
                 self._record_device_switch_gap("end", _gap_id, outcome=outcome)
                 return
-            result, fresh_aec = payload
+            result, fresh_aec, actual_device_id = payload
             self._audio_recorder = result.mic_recorder
             self._aec_capture = fresh_aec
             self._remember_aggregate_sample_rate(fresh_aec)
@@ -3701,12 +3705,12 @@ class ScarecrowApp(App[None]):
             self._aec_alive_since = None  # fresh instance
             self._current_segment = next_seg
             self._batch.drop_pending()
-            self._mic_device_id = device_id
+            self._mic_device_id = actual_device_id
             self._batch.reset_mic_window(self._elapsed)
             self._session.append_event(
                 {
                     "type": "input_device_changed",
-                    "device_id": device_id,
+                    "device_id": actual_device_id,
                     "device_name": dev_name,
                     "elapsed": self._elapsed,
                     "timestamp": datetime.now().isoformat(timespec="seconds"),

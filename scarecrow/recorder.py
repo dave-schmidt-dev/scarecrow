@@ -361,6 +361,17 @@ class AudioRecorder:
                     self._writer_thread = None
             raise
 
+    def set_device(self, device_id: int) -> None:
+        """Set the explicit input device before starting this recorder.
+
+        Device-switch callers may need to rebind an unstarted recorder after
+        PortAudio has rebuilt and renumbered its device table.
+        """
+        with self._lock:
+            if self._recording:
+                raise RuntimeError("Cannot change the device of an active recorder")
+            self._device_id = device_id
+
     def drain_buffer(self) -> np.ndarray | None:
         """Return accumulated audio since last drain, or None if empty.
 

@@ -418,6 +418,30 @@ def test_switch_input_device_waits_on_pre_futures_and_tolerates_timeout(
     assert result.mic_recorder is not None
 
 
+def test_start_input_device_resolves_name_after_device_table_renumber(
+    monkeypatch,
+) -> None:
+    """The replacement opens the post-reinit index for the requested name."""
+    recorder = _mock_recorder()
+    sd = MagicMock()
+    sd.query_devices.return_value = [
+        {"name": "Built-in Output", "max_input_channels": 0},
+        {"name": "USB Mic", "max_input_channels": 2},
+    ]
+    monkeypatch.setitem(__import__("sys").modules, "sounddevice", sd)
+
+    actual_id = devices.start_input_device(
+        recorder,
+        mic_muted=False,
+        device_id=7,
+        device_name="USB Mic",
+    )
+
+    assert actual_id == 1
+    recorder.set_device.assert_called_once_with(1)
+    recorder.start.assert_called_once()
+
+
 # ---------------------------------------------------------------------------
 # refresh_devices()
 # ---------------------------------------------------------------------------

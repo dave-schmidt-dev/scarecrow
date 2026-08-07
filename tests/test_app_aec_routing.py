@@ -626,6 +626,7 @@ async def test_start_recording_passes_preset_mic_tap_handle_to_aec(
 # ---------------------------------------------------------------------------
 
 
+@patch("scarecrow.devices.start_input_device", return_value=2)
 @patch("sounddevice.query_devices", return_value={"name": "Test Mic"})
 @patch("scarecrow.devices.switch_input_device")
 @patch("scarecrow.app.EchoCancelledCapture")
@@ -637,6 +638,7 @@ async def test_switch_input_device_rebuilds_aec_with_new_identity(
     mock_aec_cls,
     mock_switch,
     _mock_query_devices,
+    _mock_start_input,
 ) -> None:
     """CV-1: an input-device switch must STOP the pre-switch AEC capture and
     construct a BRAND-NEW instance — never reuse/resurrect it. The resampler
@@ -673,6 +675,7 @@ async def test_switch_input_device_rebuilds_aec_with_new_identity(
         old_mock.stop.assert_called_once()
 
 
+@patch("scarecrow.devices.start_input_device", return_value=2)
 @patch("sounddevice.query_devices", return_value={"name": "Test Mic"})
 @patch("scarecrow.devices.switch_input_device")
 @patch("scarecrow.app.EchoCancelledCapture")
@@ -684,6 +687,7 @@ async def test_switch_input_device_clears_maturity_clock_for_fresh_aec(
     mock_aec_cls,
     mock_switch,
     _mock_query_devices,
+    _mock_start_input,
 ) -> None:
     """Finding 1 (2026-07-23 review), AEC side: an input-device switch installs
     a FRESH AEC capture, so its maturity clock (``_aec_alive_since``) must be
