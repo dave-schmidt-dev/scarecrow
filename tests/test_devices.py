@@ -347,6 +347,29 @@ def test_switch_input_device_suppresses_old_recorder_stop_exception(
 
 
 @patch("scarecrow.devices.AudioRecorder")
+def test_switch_input_device_can_fail_closed_on_old_recorder_stop(
+    mock_rec_cls,
+) -> None:
+    """The aggregate handover can require a proven old-stream teardown."""
+    old_recorder = _mock_recorder()
+    old_recorder.stop.side_effect = RuntimeError("PortAudio stream still open")
+    cfg = MagicMock(RECORDING_SAMPLE_RATE=16000)
+
+    with pytest.raises(RuntimeError, match="still open"):
+        devices.switch_input_device(
+            new_mic_path="/tmp/seg2.wav",
+            device_id=7,
+            cfg=cfg,
+            mic_muted=False,
+            pre_futures=[],
+            old_recorder=old_recorder,
+            require_old_stop=True,
+        )
+
+    mock_rec_cls.assert_not_called()
+
+
+@patch("scarecrow.devices.AudioRecorder")
 def test_switch_input_device_waits_on_pre_futures_and_tolerates_timeout(
     mock_rec_cls,
 ) -> None:

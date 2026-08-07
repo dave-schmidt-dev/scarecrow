@@ -245,6 +245,8 @@ def switch_input_device(
     mic_muted: bool,
     pre_futures: list[Future[str | None]],
     old_recorder: AudioRecorder,
+    start_recorder: bool = True,
+    require_old_stop: bool = False,
 ) -> InputSwitchResult:
     """Worker-thread body of ``ScarecrowApp._switch_input_device``.
 
@@ -252,30 +254,49 @@ def switch_input_device(
     verbatim. Waits (bounded, ``timeout=5``) on the futures that were
     already in flight before the caller's on-loop drain; a timeout is
     logged and otherwise ignored (matching the original — the new recorder
-    still starts). Stops the old recorder (exceptions suppressed — a failed
-    stop must not block starting the replacement), then constructs and
-    starts a new ``AudioRecorder`` on *device_id*. ``AudioRecorder.start()``
-    is a blocking PortAudio open and RAISES on failure — that propagates
-    through ``_run_teardown_off_loop`` to the caller's ``_err``, which never
-    advances ``_mic_device_id``/``_audio_recorder``.
+    still starts). Stops the old recorder, then constructs a new
+    ``AudioRecorder`` on *device_id*. Legacy callers retain best-effort stop
+    behavior by leaving ``require_old_stop`` false. The device-switch
+    aggregate handover sets it true: a stop failure must abort before
+    aggregate creation because creation is only safe with zero open
+    ``InputStream`` objects. With ``start_recorder=False`` the returned
+    recorder is deliberately unstarted so the caller can rebuild the
+    aggregate while no replacement ``InputStream`` is open. The caller then
+    invokes :func:`start_input_device` after the rebuild. A constructor or
+    ``AudioRecorder.start()`` failure propagates through
+    ``_run_teardown_off_loop`` to the caller's ``_err``, which never advances
+    ``_mic_device_id``/``_audio_recorder``.
     """
     for fut in pre_futures:
         try:
             fut.result(timeout=5)
         except Exception:
             log.warning("In-flight batch timed out during device switch")
-    with contextlib.suppress(Exception):
+    try:
         old_recorder.stop()
+    except Exception:
+        if require_old_stop:
+            raise
+        log.warning(
+            "Old input recorder stop failed during device switch",
+            exc_info=True,
+        )
     new_recorder = AudioRecorder(
         output_path=new_mic_path,
         sample_rate=cfg.RECORDING_SAMPLE_RATE,
         device=device_id,
         cfg=cfg,
     )
-    new_recorder.start()  # PortAudio open — blocking; raises on failure
-    if mic_muted:
-        new_recorder.pause()
+    if start_recorder:
+        start_input_device(new_recorder, mic_muted=mic_muted)
     return InputSwitchResult(mic_recorder=new_recorder)
+
+
+def start_input_device(recorder: AudioRecorder, *, mic_muted: bool) -> None:
+    """Start a constructed replacement recorder and preserve mic mute state."""
+    recorder.start()  # PortAudio open — blocking; raises on failure
+    if mic_muted:
+        recorder.pause()
 
 
 @dataclass(slots=True)

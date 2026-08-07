@@ -1436,7 +1436,10 @@ async def test_recover_aec_if_dead_recovers_masked_stuck_capture_past_grace(
         stuck = _mock_aec(is_alive=True, has_received_callback=False)
         app._aec_capture = stuck
         app._elapsed = 15  # past the session cold-start window
-        app._aec_started_at = time.monotonic() - 5.0  # past the 3.0s grace too
+        # Past the per-instance warm-up grace (not merely the 3s loss
+        # threshold); this remains a recovery assertion after anchoring the
+        # grace to each capture's own start clock.
+        app._aec_started_at = time.monotonic() - 15.0
         _install_sync_teardown(app)
 
         app._recover_aec_if_dead()
@@ -1501,7 +1504,9 @@ async def test_recover_aec_if_dead_recovers_stale_capture_past_warm_up_grace(
 
         stalled = _prime_dead_aec_app(app)
         app._elapsed = 15  # past the session cold-start window
-        app._aec_started_at = time.monotonic() - 5.0  # past the 3.0s grace too
+        # Past the per-instance warm-up grace; session elapsed no longer
+        # selects the threshold for a mid-session capture.
+        app._aec_started_at = time.monotonic() - 15.0
         _install_sync_teardown(app)
 
         app._recover_aec_if_dead()

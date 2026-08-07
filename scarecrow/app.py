@@ -799,7 +799,7 @@ class ScarecrowApp(App[None]):
     def _record_device_switch_gap(
         self, phase: str, gap_id: str, *, outcome: str | None = None
     ) -> None:
-        """Log and persist the intentional topology-switch capture gap."""
+        """Log and persist one intentional device-switch capture gap."""
         event: dict[str, object] = {
             "type": "device_switch_gap",
             "phase": phase,
@@ -989,6 +989,12 @@ class ScarecrowApp(App[None]):
         return True
 
     _DEVICE_LOSS_THRESHOLD: ClassVar[float] = 3.0  # seconds without callback
+    # Capture instances and reopened streams need their own warm-up window.
+    # This is intentionally separate from the device-loss threshold: a
+    # mid-session rebuild must not be judged by the age of the overall session.
+    # The duration remains hardware-tunable; this change fixes the clock it is
+    # measured against.
+    _WARMUP_GRACE: ClassVar[float] = 10.0  # seconds
     # #37 fast-detect: a raw-mic stream whose pointer is still VALID
     # (is_stream_active True, is_stream_dead False) can silently cease
     # delivering callbacks (device wedged / driver stall) without ever
@@ -1715,11 +1721,17 @@ class ScarecrowApp(App[None]):
         stream_dead = self._audio_recorder.is_stream_dead
 
         # CoreAudio/Bluetooth mics can yield one callback then stall for seconds
-        # while warming up. Be lenient during the first 10 seconds of the session.
-        threshold = self._DEVICE_LOSS_THRESHOLD
-        warmed_up = getattr(self, "_elapsed", 10) >= 10
-        if not warmed_up:
-            threshold = 10.0
+        # while warming up. Grade this recorder from its own start clock so a
+        # mid-session rebuild gets the same grace as a cold start. The same
+        # threshold covers both the already-proven stale branch and the
+        # never-proven callback branch below.
+        threshold = self._warmup_threshold(
+            self._audio_recorder._start_monotonic, time.monotonic()
+        )
+        # The fast detector must use the same per-instance warm-up boundary as
+        # the slow detector. Session age is unrelated to a replacement stream
+        # and would restart a healthy new recorder during an old session.
+        warmed_up = threshold == self._DEVICE_LOSS_THRESHOLD
 
         # #37 fast-detect: valid pointer (not stream_dead), proven alive at
         # least once (has_callback), positively reports active, but has
@@ -1775,8 +1787,10 @@ class ScarecrowApp(App[None]):
             self._warn_transcript("Audio device lost — reconnecting to default mic")
         else:
             log.warning(
-                "No audio callback for %.1fs — attempting stream restart",
+                "No audio callback for %.1fs (threshold %.1fs) — "
+                "attempting stream restart",
                 stale,
+                threshold,
             )
             self._warn_transcript("Audio device lost — reconnecting to default mic")
         # 2026-08-01 (live hardware freeze, reproduced 2x): restart_stream()
@@ -1886,11 +1900,9 @@ class ScarecrowApp(App[None]):
             return
 
         now = time.monotonic()
-        # Same widened cold-start threshold _check_device_loss/
-        # _recover_aec_if_dead use, applied to this capture's own start time.
-        threshold = self._DEVICE_LOSS_THRESHOLD
-        if getattr(self, "_elapsed", 10) < 10:
-            threshold = 10.0
+        # Grade this capture from its own start clock. A replacement capture
+        # must not inherit the session's already-expired warm-up window.
+        threshold = self._warmup_threshold(sys_capture._start_monotonic, now)
 
         if sys_capture.is_alive and sys_capture.has_received_callback:
             # Task B.1 (2026-07-23 BT-switch diagnostics): transition-only
@@ -2100,6 +2112,20 @@ class ScarecrowApp(App[None]):
 
         return _log_phase
 
+    def _warmup_threshold(self, started_at: float, now: float) -> float:
+        """Return the liveness threshold for one capture instance.
+
+        The grace is measured from the capture or stream's own start time,
+        not from session elapsed time. A session can be old while a replacement
+        recorder, sys capture, or AEC stream is brand new; using the session
+        clock would let the watchdog restart that replacement before it has a
+        fair chance to deliver its first callback. A zero sentinel is treated
+        as old, preserving the safe failure mode for an unstarted object.
+        """
+        if now - started_at < self._WARMUP_GRACE:
+            return self._WARMUP_GRACE
+        return self._DEVICE_LOSS_THRESHOLD
+
     def _stamp_aec_started(self, reason: str, at: float | None = None) -> None:
         """Stamp the current AEC instance's warm-up clock and log the event.
 
@@ -2252,13 +2278,10 @@ class ScarecrowApp(App[None]):
 
         aec = self._aec_capture
         now = time.monotonic()
-        # Same widened cold-start threshold _check_device_loss uses for the
-        # raw recorder — reused here both for THIS capture's own warm-up
-        # grace and (below) to tell whether the raw recorder's stream also
-        # currently looks unsettled.
-        threshold = self._DEVICE_LOSS_THRESHOLD
-        if getattr(self, "_elapsed", 10) < 10:
-            threshold = 10.0
+        # Each comparison below grades a different capture. Keep the AEC
+        # instance threshold separate from the raw recorder threshold used by
+        # the tier-2 deferral check, and anchor both to their own clocks.
+        threshold = self._warmup_threshold(self._aec_started_at, now)
 
         if aec is not None:
             if aec.is_alive and aec.has_received_callback:
@@ -2404,9 +2427,14 @@ class ScarecrowApp(App[None]):
             log.debug("AEC tier-2 rebuild throttled by full-rebuild backoff")
             return
 
+        raw_threshold = (
+            self._warmup_threshold(self._audio_recorder._start_monotonic, now)
+            if self._audio_recorder is not None
+            else self._DEVICE_LOSS_THRESHOLD
+        )
         if (
             self._audio_recorder is not None
-            and self._audio_recorder.seconds_since_last_callback >= threshold
+            and self._audio_recorder.seconds_since_last_callback >= raw_threshold
         ):
             # The raw recorder's own watchdog (_check_device_loss) is stale
             # enough to restart its own stream on the SAME physical mic this
@@ -2666,7 +2694,14 @@ class ScarecrowApp(App[None]):
 
     @work(thread=True)
     def _run_teardown_off_loop(
-        self, blocking_fn, on_complete, *, on_error=None, discard=None, label=""
+        self,
+        blocking_fn,
+        on_complete,
+        *,
+        on_error=None,
+        discard=None,
+        on_cancel=None,
+        label="",
     ):
         """Run a BLOCKING teardown callable off the event loop, then marshal the
         result back to the loop.
@@ -2686,24 +2721,39 @@ class ScarecrowApp(App[None]):
         truncates its WAV — INV-1). ``discard(result)`` runs INLINE, still in
         this worker thread — never via ``call_from_thread``, since a
         cancellation this late in shutdown may find the event loop already
-        gone. Best-effort: exceptions are logged, never raised.
+        gone. ``on_cancel`` is an optional off-loop notification for callers
+        that opened a structured transition marker before dispatch; it runs
+        after discard, or when the blocking body raises during cancellation.
+        Best-effort: exceptions are logged, never raised.
         """
         worker = get_current_worker()
+
+        def _notify_cancelled() -> None:
+            if on_cancel is not None:
+                try:
+                    on_cancel()
+                except Exception:
+                    log.exception(
+                        "Off-loop teardown %r cancellation hook failed", label
+                    )
+
         try:
             result = blocking_fn()
         except Exception as exc:  # funnel to on_error on the loop
             log.exception("Off-loop teardown %r failed", label)
-            if not worker.is_cancelled and on_error is not None:
+            if worker.is_cancelled:
+                _notify_cancelled()
+            elif on_error is not None:
                 self.call_from_thread(on_error, exc)
             return
         if worker.is_cancelled:
-            if discard is not None:
-                try:
+            try:
+                if discard is not None:
                     discard(result)
-                except Exception:
-                    log.exception(
-                        "Off-loop teardown %r discard-on-cancel failed", label
-                    )
+            except Exception:
+                log.exception("Off-loop teardown %r discard-on-cancel failed", label)
+            finally:
+                _notify_cancelled()
             return
         self.call_from_thread(on_complete, result)
 
@@ -3564,27 +3614,64 @@ class ScarecrowApp(App[None]):
         # A.1a: bump-then-snapshot the rebuild generation for this dispatch.
         self._rebuild_generation += 1
         _generation = self._rebuild_generation
+        _gap_id = f"input-{_generation}-{time.monotonic_ns()}"
+        self._record_device_switch_gap("start", _gap_id)
 
         def _blocking():
             # Worker thread — blocking only. Body lives in devices.py.
-            switch_result = devices.switch_input_device(
-                new_mic_path=new_mic_path,
-                device_id=device_id,
-                cfg=cfg,
-                mic_muted=mic_muted,
-                pre_futures=pre_futures,
-                old_recorder=old_recorder,
-            )
-            fresh_aec = self._build_fresh_aec(
-                old_aec,
-                cfg,
-                mic_muted,
-                far_sink_holder=self._far_sink_holder,
-            )
+            try:
+                switch_result = devices.switch_input_device(
+                    new_mic_path=new_mic_path,
+                    device_id=device_id,
+                    cfg=cfg,
+                    mic_muted=mic_muted,
+                    pre_futures=pre_futures,
+                    old_recorder=old_recorder,
+                    # The replacement InputStream must not be open while the
+                    # fresh aggregate/AEC is created: aggregate creation can
+                    # force a process-global PortAudio re-init.
+                    start_recorder=False,
+                    require_old_stop=True,
+                )
+            finally:
+                # The replacement constructor can fail before the old AEC is
+                # otherwise reached. Always close the old aggregate here so a
+                # failed switch cannot orphan its InputStream after the app
+                # cleared the on-loop reference.
+                if old_aec is not None:
+                    old_aec.stop()
+            fresh_aec = None
+            try:
+                # switch_input_device() has already waited for in-flight
+                # futures and strictly stopped the old raw mic. The finally
+                # block above closes the old AEC even when replacement
+                # construction fails, and propagates a stop failure, so both
+                # old InputStreams are closed before aggregate creation.
+                fresh_aec = self._build_fresh_aec(
+                    None,
+                    cfg,
+                    mic_muted,
+                    far_sink_holder=self._far_sink_holder,
+                )
+                # The replacement mic starts only after aggregate/AEC setup is
+                # complete. This is the final blocking step in the handover.
+                devices.start_input_device(
+                    switch_result.mic_recorder, mic_muted=mic_muted
+                )
+            except Exception:
+                # The worker owns both resources until the result is returned;
+                # clean them up if rebuild or deferred start fails.
+                with contextlib.suppress(Exception):
+                    switch_result.mic_recorder.stop()
+                if fresh_aec is not None:
+                    with contextlib.suppress(Exception):
+                        fresh_aec.stop()
+                raise
             return switch_result, fresh_aec
 
         def _done(payload: tuple) -> None:
             if _generation != self._rebuild_generation:
+                outcome = "stale"
                 # A.1a: state moved on while this worker was in flight —
                 # discard the stale install.
                 log.info(
@@ -3603,6 +3690,8 @@ class ScarecrowApp(App[None]):
                     ),
                     label="switch_input",
                 )
+                self._rotation_pending = False
+                self._record_device_switch_gap("end", _gap_id, outcome=outcome)
                 return
             result, fresh_aec = payload
             self._audio_recorder = result.mic_recorder
@@ -3626,8 +3715,10 @@ class ScarecrowApp(App[None]):
             self.notify(f"Input switched: {dev_name}", timeout=4)
             log.info("Input device switch complete → %s", dev_name)
             self._rotation_pending = False
+            self._record_device_switch_gap("end", _gap_id, outcome="completed")
 
         def _err(exc) -> None:
+            outcome = "stale" if _generation != self._rebuild_generation else "error"
             log.exception("Failed to start recorder on new device", exc_info=exc)
             if _generation != self._rebuild_generation:
                 log.info(
@@ -3637,11 +3728,13 @@ class ScarecrowApp(App[None]):
                     self._rebuild_generation,
                 )
                 self._rotation_pending = False
+                self._record_device_switch_gap("end", _gap_id, outcome=outcome)
                 return
             self._audio_recorder = None
             self._batch.drop_pending()
             self._set_status(f"Failed to switch to {dev_name}", error=True)
             self._rotation_pending = False
+            self._record_device_switch_gap("end", _gap_id, outcome=outcome)
 
         self._run_teardown_off_loop(
             _blocking,
@@ -3649,6 +3742,9 @@ class ScarecrowApp(App[None]):
             on_error=_err,
             discard=lambda payload: self._discard_resources(
                 payload[0].mic_recorder, payload[1]
+            ),
+            on_cancel=lambda: self._record_device_switch_gap(
+                "end", _gap_id, outcome="cancelled"
             ),
             label="switch_input",
         )
@@ -3677,14 +3773,37 @@ class ScarecrowApp(App[None]):
             return getattr(handle, "aggregate_uid", None)
         return None
 
-    @staticmethod
+    _SELF_OWNED_AUDIO_UID_PREFIXES: ClassVar[tuple[str, ...]] = (
+        "com.scarecrow.mictap-",
+        "com.scarecrow.tap-",
+    )
+
+    @classmethod
     def _self_excluded_uids(
-        topo: devices.DeviceTopology, self_uid: str | None
+        cls, topo: devices.DeviceTopology, self_uid: str | None
     ) -> frozenset[str]:
-        """``topo.uids`` with the app's own aggregate UID removed (if known)."""
-        if self_uid is None:
-            return topo.uids
-        return topo.uids - {self_uid}
+        """Exclude all known Scarecrow virtual-device UIDs from *topo*.
+
+        The aggregate is deliberately re-minted on every refresh. Filtering
+        only the currently installed UID leaves the replacement UID looking
+        like an external hot-plug during the handover. The namespace filter
+        covers both the tee aggregate and the interim standalone tap, while
+        *self_uid* keeps duck-typed/test handles and future private names safe.
+        """
+        return frozenset(
+            uid
+            for uid in topo.uids
+            if uid != self_uid
+            and not uid.startswith(cls._SELF_OWNED_AUDIO_UID_PREFIXES)
+        )
+
+    @classmethod
+    def _external_device_count(cls, topo: devices.DeviceTopology) -> int:
+        """Return the topology count after removing Scarecrow virtual devices."""
+        owned_count = sum(
+            uid.startswith(cls._SELF_OWNED_AUDIO_UID_PREFIXES) for uid in topo.uids
+        )
+        return max(0, topo.count - owned_count)
 
     def _snapshot_device_topology(self) -> None:
         """Baseline the live CoreAudio topology (count + self-excluded UID set).
@@ -3702,7 +3821,7 @@ class ScarecrowApp(App[None]):
             self._ca_device_count = None
             self._ca_device_uids = None
             return
-        self._ca_device_count = topo.count
+        self._ca_device_count = self._external_device_count(topo)
         self._ca_device_uids = self._self_excluded_uids(
             topo, self._self_aggregate_uid()
         )
@@ -3750,7 +3869,7 @@ class ScarecrowApp(App[None]):
             if on_refreshed is not None:
                 on_refreshed()
             return False
-        live_count = live_topo.count
+        live_count = self._external_device_count(live_topo)
 
         if self._ca_device_count is None:
             # First-ever snapshot / None-bootstrap: baseline BOTH count and the
@@ -3883,22 +4002,34 @@ class ScarecrowApp(App[None]):
             # continuity was never reliable; stopping first turns that cascade
             # into one deterministic, bounded capture gap.
             #
-            # 1.  Stop old AEC first — an old aggregate must not coexist with a
-            #     new one during the rebuild window.
-            if old_aec is not None:
-                with contextlib.suppress(Exception):
-                    old_aec.stop()
+            # 1. Stop every old InputStream before minting the aggregate. A
+            # failed stop is fail-closed: creation must not proceed while any
+            # old stream may still be open. Attempt the remaining stops first
+            # so one broken resource does not leave another one unclosed, then
+            # propagate the first failure to the caller's error path.
+            teardown_error: Exception | None = None
+            for label, resource in (
+                ("old AEC", old_aec),
+                ("old mic", old_mic_recorder),
+                (
+                    "old standalone system capture",
+                    None if self._sys_tee_active else old_sys_capture,
+                ),
+            ):
+                if resource is None:
+                    continue
+                try:
+                    resource.stop()
+                except Exception as exc:
+                    log.exception("Failed to stop %s before aggregate creation", label)
+                    if teardown_error is None:
+                        teardown_error = exc
+            if teardown_error is not None:
+                raise teardown_error
 
-            # 2. Stop the raw mic before aggregate creation. In standalone
-            # mode the old system capture is also an InputStream and must be
-            # stopped now. Tee mode deliberately keeps its archive writer alive
-            # until _done installs the replacement holder target.
-            if old_mic_recorder is not None:
-                with contextlib.suppress(Exception):
-                    old_mic_recorder.stop()
-            if not self._sys_tee_active and old_sys_capture is not None:
-                with contextlib.suppress(Exception):
-                    old_sys_capture.stop()
+            # Tee mode deliberately keeps its archive writer alive until
+            # _done installs the replacement holder target; it is not an
+            # InputStream and is swapped/drained by the existing fence below.
 
             # 3. Build the mic+tap aggregate with zero open InputStreams. The
             #     fresh aggregate UUID survives the cycle and the preset handle
@@ -4457,9 +4588,14 @@ class ScarecrowApp(App[None]):
             )
         else:
             fresh = EchoCancelledCapture(cfg=cfg, far_sink_holder=far_sink_holder)
-        fresh.start()
-        if mic_muted:
-            fresh.pause(mic=True, far=False)
+        try:
+            fresh.start()
+            if mic_muted:
+                fresh.pause(mic=True, far=False)
+        except Exception:
+            with contextlib.suppress(Exception):
+                fresh.stop()
+            raise
         return fresh
 
     def _poll_sys_focus(self) -> None:

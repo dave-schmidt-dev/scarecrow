@@ -82,17 +82,23 @@ async def test_executor_cancel_branch_discards_started_recorder(
 
         on_complete = MagicMock()
         discard = MagicMock(side_effect=lambda result: app._discard_resources(result))
+        on_cancel = MagicMock()
         fake_worker = MagicMock(is_cancelled=True)
 
         with patch("scarecrow.app.get_current_worker", return_value=fake_worker):
             app._run_teardown_off_loop(
-                _blocking, on_complete, discard=discard, label="test_cancel"
+                _blocking,
+                on_complete,
+                discard=discard,
+                on_cancel=on_cancel,
+                label="test_cancel",
             )
             await pilot.app.workers.wait_for_complete()
 
         # Cancelled: on_complete (the would-be install) must never run.
         on_complete.assert_not_called()
         discard.assert_called_once_with(recorder)
+        on_cancel.assert_called_once_with()
         # The abandoned recorder must be durably closed (writer thread
         # flushed + joined), not left dangling — INV-1.
         assert recorder.is_durably_closed

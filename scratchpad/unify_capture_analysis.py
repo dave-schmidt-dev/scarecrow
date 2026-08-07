@@ -8,7 +8,9 @@ three independent modes:
     Assert that a device-switch log contains one bounded intentional gap and
     no watchdog/recovery activity.
 ``ab``
-    Compare standalone and tee archives against known source recordings.
+    Compare standalone and tee archives against known source recordings. Both
+    archives must be non-48-kHz so the acceptance cannot pass on the ordinary
+    configured recording rate alone.
 ``alignment``
     Estimate the near-to-far offset from one tee session.
 
@@ -73,6 +75,58 @@ def _cosine(left: np.ndarray, right: np.ndarray) -> float:
     return float(np.dot(a, b) / denom) if denom else 0.0
 
 
+def _cross_correlation(left: np.ndarray, right: np.ndarray) -> tuple[int, float]:
+    """Return the best lag and normalized peak for two finite signals.
+
+    The analysis window is deliberately bounded by the caller. A full
+    ``np.correlate`` on a long hardware session is quadratic, so this uses the
+    zero-padded FFT form and returns the same lag convention as the alignment
+    mode: a negative lag means the right signal starts later.
+    """
+    if left.size == 0 or right.size == 0:
+        return 0, 0.0
+    a = left.astype(np.float64) - float(np.mean(left))
+    b = right.astype(np.float64) - float(np.mean(right))
+    full_size = a.size + b.size - 1
+    nfft = 1 << (full_size - 1).bit_length()
+    circular = np.fft.irfft(np.fft.rfft(a, nfft) * np.conj(np.fft.rfft(b, nfft)), nfft)
+    tail = circular[-(b.size - 1) :] if b.size > 1 else np.zeros(0)
+    full = np.concatenate((tail, circular[: a.size]))
+    index = int(np.argmax(full))
+    lag = index - (b.size - 1)
+    denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+    normalized = float(full[index] / denom) if denom else 0.0
+    return lag, normalized
+
+
+def _aligned_pair(
+    reference: np.ndarray, target: np.ndarray, rate: int
+) -> tuple[np.ndarray, np.ndarray, int, float]:
+    """Align two signals over a bounded analysis window."""
+    limit = max(1, rate * 30)
+    left = reference[:limit]
+    right = target[:limit]
+    lag, normalized = _cross_correlation(left, right)
+    if lag >= 0:
+        left_start, right_start = lag, 0
+    else:
+        left_start, right_start = 0, -lag
+    count = min(left.size - left_start, right.size - right_start)
+    if count <= 0:
+        return (
+            np.zeros(0, dtype=np.float32),
+            np.zeros(0, dtype=np.float32),
+            lag,
+            normalized,
+        )
+    return (
+        left[left_start : left_start + count],
+        right[right_start : right_start + count],
+        lag,
+        normalized,
+    )
+
+
 def _spectrum(signal: np.ndarray, rate: int, bins: int = 48) -> np.ndarray:
     if signal.size == 0:
         return np.zeros(bins, dtype=np.float64)
@@ -87,70 +141,192 @@ def _spectrum(signal: np.ndarray, rate: int, bins: int = 48) -> np.ndarray:
     )
 
 
-def _archive_metrics(source_path: Path, archive_path: Path) -> dict[str, object]:
-    source, source_rate, source_info = _load(source_path)
-    archive, archive_rate, archive_info = _load(archive_path)
-    source_at_archive = _resample(source, source_rate, archive_rate)
-    n = min(source_at_archive.size, archive.size)
-    source_clip = source_at_archive[:n]
-    archive_clip = archive[:n]
-    source_env = _envelope(source_clip, archive_rate)
+def _metrics_for_arrays(
+    expected: np.ndarray,
+    expected_rate: int,
+    expected_info: dict[str, object],
+    archive: np.ndarray,
+    archive_rate: int,
+    archive_info: dict[str, object],
+) -> dict[str, object]:
+    expected_at_archive = _resample(expected, expected_rate, archive_rate)
+    expected_clip, archive_clip, lag, alignment = _aligned_pair(
+        expected_at_archive, archive, archive_rate
+    )
+    n = min(expected_clip.size, archive_clip.size)
+    expected_clip = expected_clip[:n]
+    archive_clip = archive_clip[:n]
+    source_env = _envelope(expected_clip, archive_rate)
     archive_env = _envelope(archive_clip, archive_rate)
-    source_spec = _spectrum(source_clip, archive_rate)
+    source_spec = _spectrum(expected_clip, archive_rate)
     archive_spec = _spectrum(archive_clip, archive_rate)
-    source_duration = source.size / source_rate if source_rate else 0.0
+    expected_duration = expected.size / expected_rate if expected_rate else 0.0
     archive_duration = archive.size / archive_rate if archive_rate else 0.0
+    duration_delta = archive_duration - expected_duration
+    sample_delta = int(archive.size - expected_at_archive.size)
+    envelope_cosine = _cosine(source_env, archive_env)
+    spectral_cosine = _cosine(source_spec, archive_spec)
+    expected_rms = float(np.sqrt(np.mean(expected_clip**2))) if n else 0.0
+    archive_rms = float(np.sqrt(np.mean(archive_clip**2))) if n else 0.0
+    rms_ratio = archive_rms / expected_rms if expected_rms else 0.0
+    metric_verdicts = {
+        "duration": abs(duration_delta) <= 0.25,
+        "sample_count": abs(sample_delta) <= max(1, round(archive_rate * 0.25)),
+        "rms": 0.5 <= rms_ratio <= 2.0 if n else False,
+        "rms_envelope": envelope_cosine >= 0.70,
+        "spectral_content": spectral_cosine >= 0.70,
+        "aligned": alignment >= 0.20,
+    }
     return {
-        "source": source_info,
+        "expected": expected_info,
         "archive": archive_info,
-        "duration_delta_seconds": archive_duration - source_duration,
-        "sample_delta": int(archive.size - source_at_archive.size),
-        "rms_source": float(np.sqrt(np.mean(source_clip**2))) if n else 0.0,
-        "rms_archive": float(np.sqrt(np.mean(archive_clip**2))) if n else 0.0,
-        "envelope_cosine": _cosine(source_env, archive_env),
-        "spectral_cosine": _cosine(source_spec, archive_spec),
-        "source_rate": source_rate,
+        "duration_delta_seconds": duration_delta,
+        "sample_delta": sample_delta,
+        "rms_expected": expected_rms,
+        "rms_archive": archive_rms,
+        "rms_ratio": rms_ratio,
+        "envelope_cosine": envelope_cosine,
+        "spectral_cosine": spectral_cosine,
+        "alignment_lag_samples": lag,
+        "alignment_lag_ms": 1000.0 * lag / archive_rate if archive_rate else 0.0,
+        "alignment_peak": alignment,
+        "expected_rate": expected_rate,
         "archive_rate": archive_rate,
         "archive_channels": archive_info["channels"],
+        "metric_verdicts": metric_verdicts,
+        "verdict": "equivalent" if all(metric_verdicts.values()) else "divergent",
     }
+
+
+def _mixed_source_metrics(
+    source_paths: list[Path], archive_path: Path
+) -> tuple[dict[str, object], list[dict[str, object]], dict[str, object]]:
+    loaded = [_load(path) for path in source_paths]
+    archive, archive_rate, archive_info = _load(archive_path)
+    mixed = np.zeros(
+        max(
+            _resample(signal, rate, archive_rate).size for signal, rate, _info in loaded
+        ),
+        dtype=np.float32,
+    )
+    individual: list[dict[str, object]] = []
+    source_spectra: list[np.ndarray] = []
+    for signal, rate, info in loaded:
+        resampled = _resample(signal, rate, archive_rate)
+        mixed[: resampled.size] += resampled
+        source_spectra.append(_spectrum(resampled, archive_rate))
+        individual.append(
+            _metrics_for_arrays(signal, rate, info, archive, archive_rate, archive_info)
+        )
+    pair_cosines = [
+        _cosine(source_spectra[index], source_spectra[other])
+        for index in range(len(source_spectra))
+        for other in range(index + 1, len(source_spectra))
+    ]
+    source_separation = {
+        "pair_spectral_cosines": pair_cosines,
+        "verdict": "distinct"
+        if all(cosine < 0.95 for cosine in pair_cosines)
+        else "indistinguishable",
+    }
+    expected_info = {
+        "paths": [str(path) for path in source_paths],
+        "sample_rate": archive_rate,
+        "channels": 1,
+        "frames": int(mixed.size),
+        "duration_seconds": mixed.size / archive_rate if archive_rate else 0.0,
+    }
+    return (
+        _metrics_for_arrays(
+            mixed, archive_rate, expected_info, archive, archive_rate, archive_info
+        ),
+        individual,
+        source_separation,
+    )
 
 
 def _ab(args: argparse.Namespace) -> int:
-    results: dict[str, object] = {"mode": "ab", "pairs": {}}
-    pair_specs = {
-        "a": (args.source_a, args.standalone_a, args.tee_a),
-        "b": (args.source_b, args.standalone_b, args.tee_b),
-    }
+    results: dict[str, object] = {"mode": "ab", "archives": {}}
+    sources = [path for path in (args.source_a, args.source_b) if path is not None]
+    if len(sources) != 2:
+        raise SystemExit("ab requires both --source-a and --source-b")
+    if args.standalone_archive is None or args.tee_archive is None:
+        raise SystemExit("ab requires both --standalone and --tee archives")
+    archive_specs = [
+        ("standalone", args.standalone_archive),
+        ("tee", args.tee_archive),
+    ]
+
     verdicts: list[str] = []
-    for label, (source, standalone, tee) in pair_specs.items():
-        if not all((source, standalone, tee)):
-            continue
-        standalone_metrics = _archive_metrics(source, standalone)
-        tee_metrics = _archive_metrics(source, tee)
-        results["pairs"][label] = {
-            "standalone": standalone_metrics,
-            "tee": tee_metrics,
-        }
-        for path_label, metrics in (
-            ("standalone", standalone_metrics),
-            ("tee", tee_metrics),
-        ):
-            duration_ok = abs(float(metrics["duration_delta_seconds"])) <= 0.25
-            envelope_ok = float(metrics["envelope_cosine"]) >= 0.70
-            spectrum_ok = float(metrics["spectral_cosine"]) >= 0.70
-            verdict = (
-                "equivalent"
-                if duration_ok and envelope_ok and spectrum_ok
-                else "divergent"
-            )
-            verdicts.append(f"{label}/{path_label}: {verdict}")
-    if not results["pairs"]:
-        raise SystemExit(
-            "ab requires at least one complete source/standalone/tee triplet"
+    for label, archive_path in archive_specs:
+        mixed, individual, source_separation = _mixed_source_metrics(
+            sources, archive_path
         )
+        source_presence = [
+            {
+                "path": str(source),
+                "spectral_cosine": item["spectral_cosine"],
+                "alignment_peak": item["alignment_peak"],
+                "verdict": (
+                    "present"
+                    if float(item["spectral_cosine"]) >= 0.35
+                    and float(item["alignment_peak"]) >= 0.20
+                    else "missing"
+                ),
+            }
+            for source, item in zip(sources, individual, strict=True)
+        ]
+        mix_rms_ratio = float(mixed["rms_ratio"])
+        mix_inclusion_verdicts = {
+            "source_separation": source_separation["verdict"] == "distinct",
+            "source_presence": all(
+                item["verdict"] == "present" for item in source_presence
+            ),
+            # A missing source in an identical-source fixture produces exactly
+            # half the expected mixed RMS. Keep that case outside the generic
+            # single-source gain tolerance so mix inclusion cannot pass on
+            # spectral shape alone.
+            "mixed_rms": 0.60 <= mix_rms_ratio <= 1.80,
+        }
+        mix_inclusion = {
+            "sources": source_presence,
+            "source_separation": source_separation,
+            "mixed_rms_ratio": mix_rms_ratio,
+            "metric_verdicts": mix_inclusion_verdicts,
+            "verdict": (
+                "present" if all(mix_inclusion_verdicts.values()) else "missing"
+            ),
+        }
+        result = {
+            "mixed": mixed,
+            "source_presence": source_presence,
+            "mix_inclusion": mix_inclusion,
+        }
+        verdicts.append(f"{label}/mix: {mixed['verdict']}")
+        verdicts.append(f"{label}/mix-inclusion: {mix_inclusion['verdict']}")
+        results["archives"][label] = result
+
+    rates = {
+        "source_rates": [int(_load(path)[1]) for path in sources],
+        "archive_rates": [int(_load(path)[1]) for _label, path in archive_specs],
+    }
+    archive_any_non48 = any(rate != 48000 for rate in rates["archive_rates"])
+    archive_all_non48 = all(rate != 48000 for rate in rates["archive_rates"])
+    source_non48 = any(rate != 48000 for rate in rates["source_rates"])
+    results["rates"] = rates
+    results["non_48_khz_present"] = archive_any_non48
+    results["all_archives_non_48_khz"] = archive_all_non48
+    results["source_non_48_khz_present"] = source_non48
+    if not archive_all_non48:
+        verdicts.append("hardware/non-48-kHz: missing-on-one-or-more-archives")
+    acceptance = all(
+        "divergent" not in verdict and "missing" not in verdict for verdict in verdicts
+    )
+    acceptance = acceptance and archive_all_non48
     results["verdicts"] = verdicts
+    results["verdict"] = "pass" if acceptance else "fail"
     _write(args.output, results)
-    return 0 if all(v.endswith("equivalent") for v in verdicts) else 1
+    return 0 if results["verdict"] == "pass" else 1
 
 
 _FORBIDDEN_SWITCH = re.compile(
@@ -166,12 +342,29 @@ _FORBIDDEN_SWITCH = re.compile(
 
 def _switch(args: argparse.Namespace) -> int:
     lines = args.log.read_text(errors="replace").splitlines()
-    starts = [line for line in lines if "device_switch_gap phase=start" in line]
-    ends = [line for line in lines if "device_switch_gap phase=end" in line]
-    forbidden = [line for line in lines if _FORBIDDEN_SWITCH.search(line)]
+    boundary_candidates = [
+        (index, line)
+        for index, line in enumerate(lines)
+        if "watchdog tag=aec event=start reason=cold_start" in line
+    ]
+    if not boundary_candidates:
+        boundary_candidates = [
+            (index, line)
+            for index, line in enumerate(lines)
+            if "System audio source path:" in line
+        ]
+    boundary_index, boundary = (
+        boundary_candidates[-1] if boundary_candidates else (0, None)
+    )
+    session_lines = lines[boundary_index:]
+    starts = [line for line in session_lines if "device_switch_gap phase=start" in line]
+    ends = [line for line in session_lines if "device_switch_gap phase=end" in line]
+    forbidden = [line for line in session_lines if _FORBIDDEN_SWITCH.search(line)]
     result = {
         "mode": "switch",
         "log": str(args.log),
+        "session_boundary": boundary,
+        "session_boundary_line": boundary_index + 1 if boundary is not None else None,
         "intentional_gap_starts": len(starts),
         "intentional_gap_ends": len(ends),
         "forbidden_recovery_lines": forbidden,
@@ -243,15 +436,20 @@ def _parser() -> argparse.ArgumentParser:
     switch.set_defaults(run=_switch)
 
     ab = sub.add_parser("ab", help="compare sequential source/path captures")
-    for name in (
-        "source_a",
-        "standalone_a",
-        "tee_a",
-        "source_b",
-        "standalone_b",
-        "tee_b",
-    ):
+    for name in ("source_a", "source_b"):
         ab.add_argument(f"--{name.replace('_', '-')}", type=Path)
+    ab.add_argument(
+        "--standalone",
+        dest="standalone_archive",
+        type=Path,
+        help="standalone archive containing the mixed source playback",
+    )
+    ab.add_argument(
+        "--tee",
+        dest="tee_archive",
+        type=Path,
+        help="tee archive containing the mixed source playback",
+    )
     ab.add_argument("--output", type=Path, required=True)
     ab.set_defaults(run=_ab)
 

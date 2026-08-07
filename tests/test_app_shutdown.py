@@ -1213,7 +1213,14 @@ async def test_teardown_dispatched_off_event_loop(monkeypatch) -> None:
     orig = ScarecrowApp._run_teardown_off_loop
 
     def instrumented(
-        self, blocking_fn, on_complete, *, on_error=None, discard=None, label=""
+        self,
+        blocking_fn,
+        on_complete,
+        *,
+        on_error=None,
+        discard=None,
+        on_cancel=None,
+        label="",
     ):
         state: dict[str, int | None] = {"blocking_ident": None}
 
@@ -1243,6 +1250,7 @@ async def test_teardown_dispatched_off_event_loop(monkeypatch) -> None:
             wrapped_complete,
             on_error=wrapped_error,
             discard=discard,
+            on_cancel=on_cancel,
             label=label,
         )
 

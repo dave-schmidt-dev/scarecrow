@@ -576,7 +576,9 @@ async def test_check_device_loss_recovers_stale_recorder_past_warm_up_grace(
         recorder.has_received_callback = False
         recorder.seconds_since_last_callback = 3.5  # itself past threshold too
         recorder.default_device_changed = False
-        recorder._start_monotonic = time.monotonic() - 5.0  # past the 3.0s grace
+        # Past the per-instance warm-up grace; session elapsed no longer
+        # selects the threshold for a mid-session recorder.
+        recorder._start_monotonic = time.monotonic() - 15.0
         recorder.restart_stream.reset_mock()
         app._elapsed = 15
         app._check_device_loss()
@@ -2006,6 +2008,173 @@ async def test_switch_input_device_opens_requested_device_id(
 
 
 @patch("scarecrow.devices.AudioRecorder")
+@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_switch_input_device_closes_streams_before_aec_and_marks_gap(
+    mock_session_cls, mock_app_rec, mock_aec_cls, mock_device_rec
+) -> None:
+    """Manual input switching leaves no raw stream open during AEC rebuild."""
+    journal: list[str] = []
+    old_recorder = _mock_recorder()
+    old_recorder._opened_device_id = 1
+    old_recorder.stop.side_effect = _record_call(journal, "stop-old-mic")
+    mock_app_rec.return_value = old_recorder
+
+    session = MagicMock()
+    session.audio_path_for_segment.return_value = Path("/tmp/switch-seg.wav")
+    mock_session_cls.return_value = session
+
+    startup_aec = _vc_ok_aec()
+    fresh_aec = _vc_ok_aec()
+    mock_aec_cls.return_value = startup_aec
+    new_recorder = _mock_recorder()
+    new_recorder.start.side_effect = _record_call(journal, "start-new-mic")
+    mock_device_rec.return_value = new_recorder
+
+    with patch("sounddevice.query_devices", return_value={"name": "USB Mic"}):
+        async with _app(with_transcriber=True).run_test() as pilot:
+            app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+            app._start_recording()
+            await pilot.pause(delay=0.3)
+            assert app.state is AppState.RECORDING
+
+            old_aec = _vc_ok_aec()
+            old_aec.stop.side_effect = _record_call(journal, "stop-old-aec")
+            app._aec_capture = old_aec
+            app._audio_recorder = old_recorder
+            app._rotation_pending = False
+
+            def _construct_fresh_aec(*_args, **_kwargs):
+                journal.append("construct-aec")
+                fresh_aec.start.side_effect = _record_call(journal, "start-aec")
+                return fresh_aec
+
+            mock_aec_cls.side_effect = _construct_fresh_aec
+            session.append_event.reset_mock()
+            _install_sync_teardown(app)
+
+            app._switch_input_device(2)
+
+            assert journal == [
+                "stop-old-mic",
+                "stop-old-aec",
+                "construct-aec",
+                "start-aec",
+                "start-new-mic",
+            ], journal
+            assert journal.index("start-aec") < journal.index("start-new-mic")
+
+            gap_events = [
+                call_args.args[0]
+                for call_args in session.append_event.call_args_list
+                if call_args.args
+                and call_args.args[0].get("type") == "device_switch_gap"
+            ]
+            assert [event["phase"] for event in gap_events] == ["start", "end"]
+            assert gap_events[0]["gap_id"] == gap_events[1]["gap_id"]
+            assert gap_events[1]["outcome"] == "completed"
+
+
+@patch("scarecrow.devices.AudioRecorder")
+@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_switch_input_device_stops_old_aec_when_replacement_construction_fails(
+    mock_session_cls, mock_app_rec, mock_aec_cls, mock_device_rec
+) -> None:
+    """A failed replacement constructor cannot orphan the old AEC stream."""
+    old_recorder = _mock_recorder()
+    old_recorder._opened_device_id = 1
+    mock_app_rec.return_value = old_recorder
+    mock_session_cls.return_value = MagicMock(
+        audio_path_for_segment=MagicMock(return_value=Path("/tmp/switch-seg.wav"))
+    )
+    startup_aec = _vc_ok_aec()
+    mock_aec_cls.return_value = startup_aec
+    mock_device_rec.side_effect = OSError("replacement device unavailable")
+
+    with patch("sounddevice.query_devices", return_value={"name": "USB Mic"}):
+        async with _app(with_transcriber=True).run_test() as pilot:
+            app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+            app._start_recording()
+            await pilot.pause(delay=0.3)
+            assert app.state is AppState.RECORDING
+
+            old_aec = _vc_ok_aec()
+            app._aec_capture = old_aec
+            app._audio_recorder = old_recorder
+            session = app._session
+            assert session is not None
+            session.append_event.reset_mock()
+            app._rotation_pending = False
+            _install_sync_teardown(app)
+
+            app._switch_input_device(2)
+
+            old_aec.stop.assert_called_once()
+            gap_events = [
+                call_args.args[0]
+                for call_args in session.append_event.call_args_list
+                if call_args.args
+                and call_args.args[0].get("type") == "device_switch_gap"
+            ]
+            assert [event["phase"] for event in gap_events] == ["start", "end"]
+            assert gap_events[1]["outcome"] == "error"
+
+
+@patch("scarecrow.devices.AudioRecorder")
+@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_switch_input_device_aborts_aggregate_creation_when_old_aec_stop_fails(
+    mock_session_cls, mock_app_rec, mock_aec_cls, mock_device_rec
+) -> None:
+    """A failed old-AEC teardown cannot reach fresh aggregate creation."""
+    old_recorder = _mock_recorder()
+    old_recorder._opened_device_id = 1
+    mock_app_rec.return_value = old_recorder
+    mock_session_cls.return_value = MagicMock(
+        audio_path_for_segment=MagicMock(return_value=Path("/tmp/switch-seg.wav"))
+    )
+    startup_aec = _vc_ok_aec()
+    mock_aec_cls.return_value = startup_aec
+    old_aec = _vc_ok_aec()
+    old_aec.stop.side_effect = RuntimeError("aggregate stream still open")
+
+    with (
+        patch.object(ScarecrowApp, "_build_fresh_aec") as build_fresh_aec,
+        patch("sounddevice.query_devices", return_value={"name": "USB Mic"}),
+    ):
+        async with _app(with_transcriber=True).run_test() as pilot:
+            app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+            app._start_recording()
+            await pilot.pause(delay=0.3)
+            assert app.state is AppState.RECORDING
+            build_fresh_aec.reset_mock()
+
+            app._aec_capture = old_aec
+            app._audio_recorder = old_recorder
+            app._rotation_pending = False
+            session = app._session
+            assert session is not None
+            session.append_event.reset_mock()
+            _install_sync_teardown(app)
+
+            app._switch_input_device(2)
+
+    build_fresh_aec.assert_not_called()
+    old_aec.stop.assert_called_once()
+    gap_events = [
+        call_args.args[0]
+        for call_args in session.append_event.call_args_list
+        if call_args.args and call_args.args[0].get("type") == "device_switch_gap"
+    ]
+    assert [event["phase"] for event in gap_events] == ["start", "end"]
+    assert gap_events[1]["outcome"] == "error"
+
+
+@patch("scarecrow.devices.AudioRecorder")
 @patch("scarecrow.app.AudioRecorder")
 @patch("scarecrow.app.Session")
 async def test_switch_input_device_intentionally_discards_drained_audio(
@@ -2110,6 +2279,24 @@ async def test_snapshot_device_topology_success_and_exception_fallback(
             app._snapshot_device_topology()
         assert app._ca_device_count is None
         assert app._ca_device_uids is None
+
+
+def test_self_owned_audio_uids_are_removed_from_topology_baseline() -> None:
+    """Reminted Scarecrow virtual devices do not change the external count."""
+    app = _app()
+    topology = devices.DeviceTopology(
+        count=3,
+        uids=frozenset(
+            {
+                "uid-mic",
+                "com.scarecrow.mictap-first",
+                "com.scarecrow.tap-interim",
+            }
+        ),
+    )
+
+    assert app._external_device_count(topology) == 1
+    assert app._self_excluded_uids(topology, None) == frozenset({"uid-mic"})
 
 
 # ---------------------------------------------------------------------------
@@ -3827,6 +4014,60 @@ async def test_task_b3_cr4_destroys_aggregate_on_refresh_raise(
 
     mock_destroy_mta.assert_called_once_with(fake_handle)
     mock_aec_cls.assert_not_called()
+
+
+@patch("scarecrow.audio_tap.create_mic_tap_aggregate")
+@patch("scarecrow.devices.refresh_devices")
+def test_topology_refresh_fails_closed_when_old_stream_stop_raises(
+    mock_refresh_devices, mock_create_mta
+) -> None:
+    """Never create a replacement aggregate while an old InputStream may live.
+
+    Every old stream is still attempted, but the first stop error aborts the
+    refresh before PortAudio reinitialization or replacement construction.
+    """
+    app = _app(with_transcriber=True)
+    app._sync_info_bar = MagicMock()  # type: ignore[method-assign]
+    app.state = AppState.RECORDING
+    app._session = MagicMock()
+    app._sys_tee_active = False
+    app._sys_standalone_active = True
+    app._mic_muted = False
+    app._sys_muted = False
+    app._mic_device_id = 1
+    app._ca_device_count = 3
+    app._ca_device_uids = frozenset({"uid-1", "uid-2", "uid-3"})
+    app._batch = MagicMock()
+    app._warn_transcript = MagicMock()  # type: ignore[method-assign]
+    app._set_status = MagicMock()  # type: ignore[method-assign]
+
+    old_aec = MagicMock()
+    old_aec.aggregate_uid = "aggregate-old"
+    old_aec.stop.side_effect = RuntimeError("AEC stop failed")
+    old_mic = _mock_recorder()
+    old_sys = _mock_sys_capture()
+    app._aec_capture = old_aec
+    app._audio_recorder = old_mic
+    app._sys_capture = old_sys
+    _install_sync_teardown(app)
+
+    with (
+        patch("scarecrow._coreaudio.list_device_ids", return_value=[1, 2, 4]),
+        patch(
+            "scarecrow._coreaudio.get_string_property",
+            side_effect=lambda device_id, _selector: f"uid-{device_id}",
+        ),
+        patch.dict("sys.modules", {"sounddevice": MagicMock()}),
+    ):
+        assert app._sync_audio_devices_if_stale() is True
+
+    old_aec.stop.assert_called_once()
+    old_mic.stop.assert_called_once()
+    old_sys.stop.assert_called_once()
+    mock_create_mta.assert_not_called()
+    mock_refresh_devices.assert_not_called()
+    assert app._rotation_pending is False
+    app._warn_transcript.assert_called_once()
 
 
 @patch("scarecrow.app.EchoCancelledCapture")

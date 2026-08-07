@@ -423,9 +423,16 @@ def main() -> None:
         sys.argv.remove("--sys-only")
         mic_muted = True
 
-    # Create the system audio tap BEFORE importing anything that touches
-    # sounddevice.  PortAudio snapshots the device list at first init and
-    # never rescans, so the tap aggregate must exist before that happens.
+    from scarecrow import config
+
+    source_path = config.config.SYS_SOURCE
+
+    # Create the standalone system-audio tap only for the standalone source
+    # path, BEFORE importing anything that touches sounddevice. PortAudio
+    # snapshots the device list at first init and never rescans. Tee sessions
+    # deliberately create only the mic+tap aggregate below; constructing a
+    # standalone tap and destroying it on mount would create a transient
+    # second process tap during the exact interim this flag is meant to avoid.
     #
     # sys_audio_requested + sys_audio_degraded (P2·2.3 / plan item 9): the
     # create_system_tap()/revalidate_tap_index() failure branches below
@@ -437,15 +444,13 @@ def main() -> None:
     tap_handle = None
     sys_audio_requested = sys_audio
     sys_audio_degraded = False
-    if sys_audio:
+    if sys_audio and source_path == "standalone":
         from scarecrow.audio_tap import create_system_tap
 
         tap_handle = create_system_tap()
         if tap_handle is None:
             sys_audio = False  # degrade to mic-only
             sys_audio_degraded = True
-
-    from scarecrow import config
 
     # Signal-level AEC's mic+tap aggregate must ALSO be created here, before
     # any sounddevice stream opens — same rationale as the system tap above.
@@ -542,7 +547,10 @@ def main() -> None:
         sys.exit(1)
 
     if sys_audio:
-        print("  System audio: Process Tap (macOS 14.2+)", flush=True)
+        if source_path == "tee":
+            print("  System audio: mic+tap aggregate (tee)", flush=True)
+        else:
+            print("  System audio: Process Tap (macOS 14.2+)", flush=True)
     elif sys_audio_requested and sys_audio_degraded:
         # Same precedent as the "Summarization failed" warning above (both
         # print a non-fatal degraded-capability message to stderr and keep

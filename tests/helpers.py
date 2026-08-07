@@ -20,7 +20,16 @@ def _install_sync_teardown(app) -> None:
     off-loop dispatch would run them.
     """
 
-    def _sync(self, blocking_fn, on_complete, *, on_error=None, discard=None, label=""):
+    def _sync(
+        self,
+        blocking_fn,
+        on_complete,
+        *,
+        on_error=None,
+        discard=None,
+        on_cancel=None,
+        label="",
+    ):
         try:
             result = blocking_fn()
         except Exception as exc:

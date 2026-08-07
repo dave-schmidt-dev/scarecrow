@@ -216,6 +216,40 @@ def test_main_builds_mic_tap_aggregate_before_scarecrow_app(tmp_path: Path) -> N
     assert kwargs["mic_tap_handle"] is sentinel_handle
 
 
+def test_main_tee_path_does_not_create_standalone_tap(tmp_path: Path) -> None:
+    """Tee startup creates only the mic+tap aggregate process tap."""
+    from scarecrow import __main__, config
+
+    sentinel_handle = object()
+    fake_transcriber = MagicMock()
+    fake_transcriber.prepare.return_value = None
+    fake_transcriber.preload_batch_model.return_value = None
+    fake_app = MagicMock()
+    fake_app.run.side_effect = KeyboardInterrupt()
+    fake_app._discard_mode = False
+    fake_app._shutdown_summary = ""
+
+    with (
+        patch.object(config.config, "SYS_SOURCE", "tee"),
+        patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
+        patch("scarecrow.__main__.Path.home", return_value=tmp_path),
+        patch("scarecrow.audio_tap.create_system_tap") as mock_create_system_tap,
+        patch(
+            "scarecrow.audio_tap.create_mic_tap_aggregate",
+            return_value=sentinel_handle,
+        ),
+        patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
+        patch("scarecrow.app.ScarecrowApp", return_value=fake_app) as mock_app_cls,
+        patch("scarecrow.__main__._wait_for_enter_or_timeout"),
+    ):
+        __main__.main()
+
+    mock_create_system_tap.assert_not_called()
+    _, kwargs = mock_app_cls.call_args
+    assert kwargs["tap_handle"] is None
+    assert kwargs["mic_tap_handle"] is sentinel_handle
+
+
 def test_main_revalidates_tap_handle_after_mic_tap_creation(tmp_path: Path) -> None:
     """tap_handle must be re-validated AFTER create_mic_tap_aggregate() runs,
     and the REVALIDATED handle (not the original) must reach ScarecrowApp.
