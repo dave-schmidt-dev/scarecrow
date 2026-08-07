@@ -5,9 +5,8 @@ This is a pure AST scan of ``scarecrow/app.py`` — it never imports or
 instantiates ``ScarecrowApp``. It complements (does not replace) the
 runtime INV-3 gate in ``test_app_shutdown.py``, which drives the off-loop
 teardown OWNERS (``_switch_input_device``, ``_finalize_rotation``,
-``_sync_audio_devices_if_stale``, ``action_sys_focus``,
-``_execute_discard_quit``, and — since the 2026-08-01 TUI-freeze fix —
-``_check_device_loss``/``_check_sys_capture_loss``) and proves their
+``_sync_audio_devices_if_stale``, ``_execute_discard_quit``, and — since the
+2026-08-01 TUI-freeze fix — ``_check_device_loss``) and proves their
 blocking bodies run off the event loop.
 
 Those owners take ownership of ``_rotation_pending`` themselves (guard,

@@ -157,24 +157,6 @@ def find_input_index_by_name(sd, name: str) -> int | None:
     return None
 
 
-def find_tap_index(sd) -> int | None:
-    """Return the index of the Scarecrow tap aggregate device, or None.
-
-    app.py origin: ``_find_tap_index`` staticmethod (1821-1834), verbatim.
-    """
-    try:
-        for i, dev in enumerate(sd.query_devices()):
-            if (
-                isinstance(dev, dict)
-                and dev.get("max_input_channels", 0) > 0
-                and "scarecrow tap" in dev.get("name", "").lower()
-            ):
-                return i
-    except Exception:
-        return None
-    return None
-
-
 @dataclass(frozen=True, slots=True)
 class DeviceTopology:
     """Immutable snapshot of the live CoreAudio device set.
@@ -384,7 +366,6 @@ class DeviceRefreshResult:
     consumes exactly these four fields (previously an unpacked 4-tuple).
     """
 
-    new_tap_idx: int | None
     new_mic_device_id: int | None
     mic_recorder: AudioRecorder | None
     sys_capture: SystemAudioCapture | None
@@ -394,7 +375,6 @@ def refresh_devices(
     *,
     old_mic_recorder: AudioRecorder | None,
     old_sys_capture: SystemAudioCapture | None,
-    tap_handle,
     pinned_mic_name: str | None,
     next_seg: int,
     build_recorders: Callable[
@@ -405,9 +385,8 @@ def refresh_devices(
     """Worker-thread body of ``ScarecrowApp._sync_audio_devices_if_stale``.
 
     app.py origin: ``_sync_audio_devices_if_stale``'s ``_blocking``
-    (1922-1957), verbatim except ``self._find_tap_index``/
-    ``self._find_input_index_by_name`` become direct calls to this module's
-    ``find_tap_index``/``find_input_index_by_name``, and
+    (1922-1957), verbatim except ``self._find_input_index_by_name`` becomes a
+    direct call to this module's ``find_input_index_by_name``, and
     ``self._build_recorders_for_segment`` is injected as *build_recorders*
     (that builder stays on ``ScarecrowApp`` this phase — Phase 5.1 moves it
     to ``capture.py``).
@@ -440,12 +419,7 @@ def refresh_devices(
         sd._terminate()
         sd._initialize()
 
-    # Re-resolve indices renumbered by the cycle.
-    new_tap_idx = None
-    if tap_handle is not None:
-        new_tap_idx = find_tap_index(sd)
-        if new_tap_idx is None:
-            log.warning("Sys-tap device not found after refresh")
+    # Re-resolve the pinned microphone index after the cycle.
     new_mic_device_id = None
     if pinned_mic_name is not None:
         # None here means the pinned mic is gone → fall back to default.
@@ -454,11 +428,8 @@ def refresh_devices(
     mic_recorder, sys_capture = build_recorders(
         next_seg,
         mic_device_id=new_mic_device_id,
-        tap_handle=tap_handle if new_tap_idx is not None else None,
-        tap_device_index=new_tap_idx,
     )
     return DeviceRefreshResult(
-        new_tap_idx=new_tap_idx,
         new_mic_device_id=new_mic_device_id,
         mic_recorder=mic_recorder,
         sys_capture=sys_capture,

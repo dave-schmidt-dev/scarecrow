@@ -1180,9 +1180,8 @@ def test_build_recorders_for_segment_mic_failure_still_builds_sys(
     app = ScarecrowApp(transcriber=_mock_transcriber())
     app._session = mock_session
 
-    tap_handle = MagicMock(device_index=3)
     mic_recorder, sys_capture = app._build_recorders_for_segment(
-        2, mic_device_id=7, tap_handle=tap_handle
+        2, mic_device_id=7, aggregate_sample_rate=48000
     )
 
     assert mic_recorder is None, (
@@ -1213,9 +1212,8 @@ def test_build_recorders_for_segment_sys_failure_still_builds_mic(
     app = ScarecrowApp(transcriber=_mock_transcriber())
     app._session = mock_session
 
-    tap_handle = MagicMock(device_index=3)
     mic_recorder, sys_capture = app._build_recorders_for_segment(
-        2, mic_device_id=7, tap_handle=tap_handle
+        2, mic_device_id=7, aggregate_sample_rate=48000
     )
 
     assert mic_recorder is not None, "Mic must still build when only sys fails"

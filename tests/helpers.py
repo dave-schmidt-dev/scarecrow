@@ -14,8 +14,8 @@ def _install_sync_teardown(app) -> None:
     loop via ``call_from_thread``. Overriding the bound method on the
     instance bypasses the worker queue entirely so tests for any off-loop-
     dispatched recovery path (``_switch_input_device``,
-    ``_sync_audio_devices_if_stale``, ``_finalize_rotation``,
-    ``_check_device_loss``, ``_check_sys_capture_loss``) can be driven to
+    ``_sync_audio_devices_if_stale``, ``_finalize_rotation``, and
+    ``_check_device_loss``) can be driven to
     completion in a single synchronous call, in the same order the real
     off-loop dispatch would run them.
     """
@@ -54,17 +54,10 @@ def _mock_sys_capture() -> MagicMock:
     # attributes leaking into _check_recorder_warnings' `frames_dropped > 0`.
     mock.disk_write_failed = False
     mock.frames_dropped = 0
-    # _check_sys_capture_loss liveness surface — default "healthy" so tests
-    # not exercising that watchdog aren't affected (mirrors _mock_aec's
-    # is_alive/has_received_callback defaults in test_app_aec_routing.py).
-    mock.is_alive = True
-    mock.has_received_callback = True
-    mock._start_monotonic = 0.0
     mock.start.return_value = None
     mock.stop.return_value = None
     mock.pause.return_value = None
     mock.resume.return_value = None
-    mock.restart_stream.return_value = None
     mock.drain_to_silence.return_value = None
     mock.drain_buffer.return_value = None
     # B1.3: pause_drain/_boundary_drain_unconditional/_boundary_drain_checked
@@ -151,12 +144,19 @@ def _app(with_transcriber: bool = False):
 
 def _sys_app(**kwargs):
     """Return a ScarecrowApp with sys_audio=True and a ready transcriber."""
-    from unittest.mock import MagicMock
-
     from scarecrow.app import ScarecrowApp
 
-    # Provide a mock tap_handle so sys audio is enabled in tests
-    kwargs.setdefault("tap_handle", MagicMock(device_index=3, tap_id=1, aggregate_id=2))
+    # Provide the same pre-created aggregate handle that production startup
+    # passes into the first AEC instance.
+    kwargs.setdefault(
+        "mic_tap_handle",
+        MagicMock(
+            device_index=3,
+            aggregate_id=2,
+            aggregate_uid="com.scarecrow.mictap-test",
+            sample_rate=48000,
+        ),
+    )
     app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=True, **kwargs)
     app._preflight_check = lambda: True  # type: ignore[method-assign]
     return app

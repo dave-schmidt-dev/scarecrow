@@ -466,8 +466,8 @@ class TestIsLiveSession:
 
 
 # ---------------------------------------------------------------------------
-# _count_segments: a mid-session sys-source switch, input-device switch, or
-# silent sys-focus-failure bump advances `app.py`'s live `_current_segment`
+# _count_segments: a mid-session input-device switch or other eventless bump
+# advances `app.py`'s live `_current_segment`
 # counter without ever writing a `segment_boundary` transcript event.
 # Tallying only `segment_boundary` under-counts and orphans the post-bump
 # `audio_seg{N}.wav` from the speaker-precompute pipeline. See the identical
@@ -515,10 +515,11 @@ class TestCountSegments:
         assert _count_segments(transcript) == 2
 
     def test_reconciles_eventless_bump(self, tmp_path: Path) -> None:
-        """A failed sys-focus tap rebuild recovers onto a fresh segment
-        without writing any transcript event at all. The transcript alone
-        cannot distinguish this from a single-segment session; only the
-        on-disk audio file reveals the true count."""
+        """An eventless segment transition is recovered from disk.
+
+        The transcript alone cannot distinguish this from a single-segment
+        session; only the on-disk audio file reveals the true count.
+        """
         transcript = tmp_path / "transcript.jsonl"
         transcript.write_text(
             json.dumps({"type": "transcript", "elapsed": 1, "text": "hello"}) + "\n",

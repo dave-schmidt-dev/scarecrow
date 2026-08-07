@@ -12,7 +12,7 @@ See ``scarecrow/shutdown.py``'s module docstring for the app.py
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -31,7 +31,6 @@ def _ctx_defaults(overrides: dict) -> dict:
         audio_recorder=None,
         sys_capture=None,
         stt_mic_source=None,
-        tap_handle=None,
         tick_timer=None,
         batch_timer=None,
         elapsed=0,
@@ -103,36 +102,12 @@ def test_pause_timers_tolerates_absent_timers() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_stop_recorder_stops_mic_sys_and_destroys_tap() -> None:
+def test_stop_recorder_stops_mic_and_aggregate_writer() -> None:
     mic = MagicMock()
     sys_cap = MagicMock()
-    tap_handle = MagicMock()
-    ctx = _ctx(audio_recorder=mic, sys_capture=sys_cap, tap_handle=tap_handle)
-
-    with patch("scarecrow.audio_tap.destroy_system_tap") as mock_destroy:
-        shutdown.stop_recorder(ctx)
-
+    shutdown.stop_recorder(_ctx(audio_recorder=mic, sys_capture=sys_cap))
     mic.stop.assert_called_once()
     sys_cap.stop.assert_called_once()
-    mock_destroy.assert_called_once_with(tap_handle)
-    # Contract: stop_recorder does NOT clear ctx.tap_handle — the caller
-    # (ScarecrowApp._cleanup_stop_recorder) applies that reassignment.
-    assert ctx.tap_handle is tap_handle
-
-
-def test_stop_recorder_sys_and_tap_run_when_mic_is_none() -> None:
-    """Regression guard mirroring test_app_shutdown's
-    test_cleanup_stop_recorder_stops_sys_and_destroys_tap_when_mic_absent:
-    a mic=None slot must not skip sys teardown or tap destruction."""
-    sys_cap = MagicMock()
-    tap_handle = MagicMock()
-    ctx = _ctx(audio_recorder=None, sys_capture=sys_cap, tap_handle=tap_handle)
-
-    with patch("scarecrow.audio_tap.destroy_system_tap") as mock_destroy:
-        shutdown.stop_recorder(ctx)
-
-    sys_cap.stop.assert_called_once()
-    mock_destroy.assert_called_once_with(tap_handle)
 
 
 def test_stop_recorder_surfaces_mic_stop_failure_when_include_ui() -> None:
@@ -171,16 +146,6 @@ def test_stop_recorder_sys_stop_failure_is_swallowed_not_surfaced() -> None:
     shutdown.stop_recorder(ctx)  # must not raise
 
     assert show_error_calls == []
-
-
-def test_stop_recorder_tap_destroy_failure_is_swallowed() -> None:
-    tap_handle = MagicMock()
-    ctx = _ctx(tap_handle=tap_handle)
-
-    with patch(
-        "scarecrow.audio_tap.destroy_system_tap", side_effect=RuntimeError("boom")
-    ):
-        shutdown.stop_recorder(ctx)  # must not raise
 
 
 # ---------------------------------------------------------------------------

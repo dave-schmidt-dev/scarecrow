@@ -32,14 +32,13 @@ def _max_ondisk_segment(session_dir: Path) -> int:
     """Highest segment number with an on-disk mic or sys audio file.
 
     Every segment bump in ``app.py`` (normal time-based rotation,
-    input-device switch, sys-source switch/fallback, and audio-device
-    hot-plug refresh) constructs a fresh recorder for the new segment via
+    input-device switch and audio-device hot-plug refresh) constructs a fresh
+    recorder for the new segment via
     ``_build_recorders_for_segment`` — which is what actually creates
     ``audio_seg{N}.wav``/``audio_sys_seg{N}.wav`` — before, or in place of,
-    any transcript event describing the bump. One bump path (a failed
-    sys-focus tap rebuild recovering onto a fresh segment) writes NO
-    transcript event at all. On-disk audio files are therefore the ground
-    truth for the true segment count; a transcript-event tally alone can
+    any transcript event describing the bump. On-disk audio files are
+    therefore the ground truth for the true segment count; a transcript-event
+    tally alone can
     under-count.
     """
     highest = 1
@@ -57,10 +56,8 @@ def _count_segments(transcript: Path) -> int:
 
     A handful of mid-session events bump the live segment counter
     (``_current_segment`` in ``app.py``) without writing a
-    ``segment_boundary`` event: ``input_device_changed``,
-    ``sys_source_changed``, ``sys_source_fallback``, and
-    ``audio_devices_refreshed`` — and a failed sys-focus tap rebuild bumps
-    the segment while writing no event at all. Tallying only
+    ``segment_boundary`` event: ``input_device_changed`` and
+    ``audio_devices_refreshed``. Tallying only
     ``segment_boundary`` therefore under-counts on the standalone
     reprocess/resummarize path, orphaning the post-switch
     ``audio_seg{N}.wav`` from diarization/summarization. Reconciling

@@ -425,75 +425,29 @@ def main() -> None:
 
     from scarecrow import config
 
-    source_path = config.config.SYS_SOURCE
-
-    # Create the standalone system-audio tap only for the standalone source
-    # path, BEFORE importing anything that touches sounddevice. PortAudio
-    # snapshots the device list at first init and never rescans. Tee sessions
-    # deliberately create only the mic+tap aggregate below; constructing a
-    # standalone tap and destroying it on mount would create a transient
-    # second process tap during the exact interim this flag is meant to avoid.
-    #
-    # sys_audio_requested + sys_audio_degraded (P2·2.3 / plan item 9): the
-    # create_system_tap()/revalidate_tap_index() failure branches below
-    # (including a _find_sounddevice_index() PortAudio-reinit failure) only
-    # ever log.warning() to the file-only debug.log — nothing prior surfaced
-    # this to the user.  These two flags let the startup banner below print
-    # an explicit "unavailable" line ONLY when sys audio was actually
-    # attempted-and-failed, not when the user opted out via --no-sys-audio.
-    tap_handle = None
+    # Build the single mic+tap aggregate before any sounddevice stream opens.
+    # Its discovery may reinitialize PortAudio, so absorbing that work before
+    # recording starts prevents it from killing a live stream. The same
+    # aggregate backs both AEC and the archived system-audio writer.
     sys_audio_requested = sys_audio
     sys_audio_degraded = False
-    if sys_audio and source_path == "standalone":
-        from scarecrow.audio_tap import create_system_tap
 
-        tap_handle = create_system_tap()
-        if tap_handle is None:
-            sys_audio = False  # degrade to mic-only
-            sys_audio_degraded = True
-
-    # Signal-level AEC's mic+tap aggregate must ALSO be created here, before
-    # any sounddevice stream opens — same rationale as the system tap above.
-    # Built later (inside ScarecrowApp._start_recording, which by then has
-    # already opened the raw-mic and system-tap streams), its own PortAudio
-    # index resolution can force a device re-init that silently kills those
-    # already-open streams with no error surfaced anywhere (2026-07-22
-    # sys-audio-silence postmortem: debug.log showed "Device '...' not in
-    # PortAudio cache, forcing re-init" from THIS aggregate's construction,
-    # immediately followed by system audio going permanently silent for the
-    # rest of the session). Building it here, before either of those streams
-    # exists, means any re-init this triggers has nothing live to kill.
+    # Signal-level AEC consumes this same pre-created handle. If creation
+    # fails, system audio is unavailable for this session; there is no second
+    # capture path to fall back to.
     mic_tap_handle = None
-    # mic_tap_degraded (P2·2.3 / plan item 9): mirrors sys_audio_degraded
-    # above for create_mic_tap_aggregate()'s own _find_sounddevice_index()
-    # call. A None here is not fatal to AEC (EchoCancelledCapture.start()
-    # retries the aggregate build mid-session — see aec_capture.py) but it
-    # does mean the mid-session retry inherits the exact PortAudio-reinit
-    # hazard this pre-build exists to avoid (see comment below), so it is
-    # still worth an explicit startup warning.
+    # A None handle is not fatal to raw-mic recording: AEC can retry its own
+    # aggregate start later, but the requested system-audio archive remains
+    # unavailable until a shared aggregate exists.
     mic_tap_degraded = False
     from scarecrow.audio_tap import create_mic_tap_aggregate
 
     mic_tap_handle = create_mic_tap_aggregate()
     if mic_tap_handle is None:
         mic_tap_degraded = True
-
-    # Creating the mic+tap aggregate above may have forced its own PortAudio
-    # re-init (fresh UUID, essentially never already cached — see the
-    # comment above). That re-init rebuilds PortAudio's device list from
-    # scratch, which can silently renumber tap_handle's already-resolved
-    # device_index too (confirmed via headless repro 2026-07-22: a system
-    # tap resolved at index 7 ended up with index 7 reassigned to the NEW
-    # mic+tap device, with the tap itself silently relocated to index 8 —
-    # opening tap_handle.device_index unchanged would have recorded the
-    # WRONG device with no error surfaced). Revalidate rather than trust it.
-    if tap_handle is not None:
-        from scarecrow.audio_tap import revalidate_tap_index
-
-        tap_handle = revalidate_tap_index(tap_handle)
-        if tap_handle is None:
-            sys_audio = False  # degrade to mic-only; tap vanished post-reinit
+        if sys_audio_requested:
             sys_audio_degraded = True
+            sys_audio = False
 
     from scarecrow.app import ScarecrowApp
     from scarecrow.speaker_library import SpeakerLibrary
@@ -547,16 +501,13 @@ def main() -> None:
         sys.exit(1)
 
     if sys_audio:
-        if source_path == "tee":
-            print("  System audio: mic+tap aggregate (tee)", flush=True)
-        else:
-            print("  System audio: Process Tap (macOS 14.2+)", flush=True)
+        print("  System audio: mic+tap aggregate", flush=True)
     elif sys_audio_requested and sys_audio_degraded:
         # Same precedent as the "Summarization failed" warning above (both
         # print a non-fatal degraded-capability message to stderr and keep
-        # going): sys audio was requested but create_system_tap()/
-        # revalidate_tap_index() couldn't hand back a usable device index —
-        # see debug.log for the specific cause. Falling back to mic-only.
+        # going): sys audio was requested but the mic+tap aggregate could not
+        # be prepared — see debug.log for the specific cause. Falling back to
+        # mic-only.
         print(
             "  System audio: unavailable — falling back to mic-only (see debug.log)",
             file=sys.stderr,
@@ -564,7 +515,7 @@ def main() -> None:
     if mic_tap_degraded:
         print(
             "  Signal-level AEC: mic+tap pre-build unavailable — will retry "
-            "mid-session (see debug.log)",
+            "when recording starts (see debug.log)",
             file=sys.stderr,
         )
 
@@ -578,7 +529,6 @@ def main() -> None:
         sys_audio=sys_audio,
         mic_muted=mic_muted,
         sys_muted=sys_muted,
-        tap_handle=tap_handle,
         mic_tap_handle=mic_tap_handle,
         session_dir_name=session_dir_name,
         debug=debug_mode,

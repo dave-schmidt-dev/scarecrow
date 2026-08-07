@@ -1,13 +1,8 @@
 """System audio capture — WAV recording + transcription buffer.
 
 Captures system audio for archival (WAV) and exposes drain methods for
-VAD-driven transcription, mirroring AudioRecorder's buffer interface. It can
-retain the interim standalone device stream or ingest mono float32 frames
-from the mic+tap aggregate.
-
-This capture's open stream can be silently killed by a PortAudio re-init
-elsewhere in the process (``sd._terminate()``/``sd._initialize()``); re-verify
-that hazard with ``scripts/repro_portaudio_reinit_kills_streams.py``.
+VAD-driven transcription, mirroring AudioRecorder's buffer interface.
+Frames arrive from the single mic+tap aggregate through ``ingest_frames``.
 
 # TODO: extract shared AudioBuffer with recorder.py
 """
@@ -26,17 +21,9 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
-    import sounddevice as sd
     import soundfile as sf
 
 log = logging.getLogger(__name__)
-
-# Liveness watchdog: no audio callback within this many seconds -> not alive.
-# Mirrors EchoCancelledCapture.STALENESS_THRESHOLD_SECONDS (aec_capture.py) --
-# a fixed threshold (not a cfg field) is fine for the "stream went dead" check.
-STALENESS_THRESHOLD_SECONDS = 2.0
 
 # Upper bound on how long stop() waits for an ingestion that already passed the
 # gate to finish (see _fence_ingestion). Ingestion does no disk I/O -- it is
@@ -47,64 +34,26 @@ STALENESS_THRESHOLD_SECONDS = 2.0
 INGEST_FENCE_TIMEOUT_SECONDS = 2.0
 
 
-def find_system_audio_device(name: str = "BlackHole") -> int | None:
-    """Find an input device by name substring (case-insensitive).
-
-    Returns the sounddevice device index, or None if no match found.
-    """
-    import sounddevice as sd
-
-    for i, dev in enumerate(sd.query_devices()):
-        if dev["max_input_channels"] > 0 and name.lower() in dev["name"].lower():
-            return i
-    return None
-
-
 class SystemAudioCapture:
-    """Standalone or aggregate-fed system audio capture with STT buffering.
+    """Aggregate-fed system audio archive with STT buffering.
 
-    Standalone captures retain their device channel layout for compatibility;
-    aggregate-fed captures archive mono. Stereo is downmixed to mono for the
-    transcription buffer. The writer thread pattern mirrors AudioRecorder
-    (sentinel protocol, SoundFile ownership by the writer thread).
+    The capture owns only the writer thread and durable file lifecycle. The
+    mic+tap aggregate supplies mono frames through ``ingest_frames``.
     """
 
     def __init__(
         self,
         output_path: Path,
         *,
-        device: int | None = None,
         sample_rate: int | None = None,
     ) -> None:
-        """Create a capture for standalone or aggregate-fed system audio.
-
-        ``device`` keeps the interim standalone path available.  When it is
-        omitted, ``sample_rate`` is required and :meth:`start` owns only the
-        writer; callers feed mono float32 aggregate frames through
-        :meth:`ingest_frames`.
-        """
+        """Create an aggregate-fed capture at the aggregate's sample rate."""
         self._output_path = output_path
-        self._device = device
+        if sample_rate is None:
+            raise ValueError("sample_rate is required for aggregate-fed capture")
+        self._sample_rate = int(sample_rate)
+        self._channels = 1
 
-        if device is None:
-            if sample_rate is None:
-                raise ValueError("sample_rate is required for aggregate-fed capture")
-            self._sample_rate = int(sample_rate)
-            self._channels = 1
-        else:
-            import sounddevice as sd
-
-            dev_info = sd.query_devices(device)
-            self._sample_rate = int(sample_rate or dev_info["default_samplerate"])
-            self._channels = dev_info["max_input_channels"]
-        if self._channels > 2:
-            log.warning(
-                "System audio device has %d channels (expected 1-2); "
-                "downmix to mono may be lossy",
-                self._channels,
-            )
-
-        self._stream: sd.InputStream | None = None
         self._sound_file: sf.SoundFile | None = None
         self._write_queue: queue.Queue[tuple[str, np.ndarray] | None] = queue.Queue(
             maxsize=600
@@ -125,12 +74,6 @@ class SystemAudioCapture:
         self._held_rms: float = 0.0
         self._rms_decay: float = 0.05
         self._gain: float = 1.0
-        self._start_monotonic: float = 0.0
-        # Liveness state: timestamp of the most recent callback and whether any
-        # callback has arrived since (re)start. A later watchdog reads these via
-        # is_alive/has_received_callback to recover a silently-dead stream.
-        self._last_callback_time: float = 0.0
-        self._first_callback_received: bool = False
 
         # Durable-close contract (INV-2: one owner closes; INV-1: no read until closed)
         self._writer_join_timeout: float = 5.0
@@ -160,7 +103,7 @@ class SystemAudioCapture:
         self._stt_sample_rate: int = 16000
 
     def start(self) -> None:
-        """Open stream on the configured device and start recording."""
+        """Start the writer and accept aggregate frames."""
         import soundfile as sf
 
         if self._recording:
@@ -207,35 +150,13 @@ class SystemAudioCapture:
         self._writer_thread.start()
 
         try:
-            if self._device is not None:
-                import sounddevice as sd
-
-                self._stream = sd.InputStream(
-                    samplerate=self._sample_rate,
-                    channels=self._channels,
-                    dtype="int16",
-                    device=self._device,
-                    callback=self._callback,
-                )
-
             with self._lock:
                 self._recording = True
                 self._paused = False
-
-            self._start_monotonic = time.monotonic()
-            self._last_callback_time = time.monotonic()
-            self._first_callback_received = False
-            if self._stream is not None:
-                self._stream.start()
         except Exception:
             # INV-4: failed start() must not leak the SoundFile fd or writer thread.
             with self._lock:
                 self._recording = False
-            if self._stream is not None:
-                with contextlib.suppress(Exception):
-                    self._stream.stop()
-                    self._stream.close()
-                self._stream = None
             # Signal the writer to drain + close the SoundFile it owns, then join it.
             if self._writer_thread is not None:
                 self._write_queue.put(None)
@@ -245,25 +166,16 @@ class SystemAudioCapture:
             raise
 
     def stop(self) -> Path:
-        """Stop recording, close stream and file.
+        """Stop recording and durably drain the writer.
 
         NOTE: Does NOT clear _audio_chunks — shutdown code may still need
         to drain the transcription buffer after stopping the stream.
 
-        The ingestion fence runs FIRST, before the stream close and before the
-        writer is signalled: no frame may enter the queue after the sentinel,
-        and no ingestion may still be running against this object once the
-        writer starts draining toward its close.
+        The ingestion fence runs FIRST, before the writer is signalled: no
+        frame may enter the queue after the sentinel, and no ingestion may
+        still be running against this object once the writer starts draining.
         """
         self._fence_ingestion()
-
-        if self._stream is not None:
-            try:
-                self._stream.stop()
-                self._stream.close()
-            except Exception:
-                log.exception("Error closing sys audio stream")
-            self._stream = None
 
         if self._writer_thread is not None:
             self._write_queue.put(None)
@@ -282,78 +194,6 @@ class SystemAudioCapture:
 
         return self._output_path
 
-    def restart_stream(
-        self, device_index: int, on_phase: Callable[[str], None] | None = None
-    ) -> None:
-        """Reopen the capture stream in place against ``device_index``.
-
-        Lightweight recovery for a callback-staleness stall (the stream stopped
-        delivering callbacks without raising). Closes the current stream and
-        opens a fresh ``sd.InputStream`` on the caller-supplied device, using
-        the same sample rate / channels / dtype as ``start()``. Mirrors
-        ``AudioRecorder.restart_stream()`` and
-        ``EchoCancelledCapture.restart_stream()``.
-
-        The caller passes ``device_index`` rather than reusing ``self._device``
-        so recovery can follow a device that has moved to a new sounddevice
-        index. The writer thread and its SoundFile are left untouched -- only
-        the audio stream feeding them is cycled.
-
-        ``on_phase`` mirrors ``EchoCancelledCapture.restart_stream``'s hook of
-        the same name (see that docstring for the cross-kill it exists to
-        localize): called with ``"pre_close"`` / ``"closed"`` / ``"opened"`` /
-        ``"started"`` at each boundary of the cycle, exceptions suppressed,
-        no behavioural effect. Note this method runs OFF the Textual event
-        loop (``ScarecrowApp._rotate_sys_capture`` dispatches it via
-        ``_run_teardown_off_loop`` because ``sd.InputStream()`` can block for
-        tens of seconds after a PortAudio re-init, INV-3), whereas the AEC's
-        tier-1 restart runs on-loop -- so the two stream cycles genuinely can
-        overlap in wall-clock time.
-        """
-
-        def _phase(name: str) -> None:
-            # Diagnostic hook must never be able to break a recovery (INV-4).
-            if on_phase is not None:
-                with contextlib.suppress(Exception):
-                    on_phase(name)
-
-        _phase("pre_close")
-        if self._stream is not None:
-            with contextlib.suppress(Exception):
-                self._stream.stop()
-                self._stream.close()
-            self._stream = None
-        _phase("closed")
-
-        import sounddevice as sd
-
-        stream = sd.InputStream(
-            samplerate=self._sample_rate,
-            channels=self._channels,
-            dtype="int16",
-            device=device_index,
-            callback=self._callback,
-        )
-        _phase("opened")
-        # Assign BEFORE start(): if start() raises, self._stream must still
-        # reference the constructed (if unstarted) stream so a subsequent
-        # stop() actually closes it instead of leaking the PortAudio handle in
-        # an orphaned local variable (INV-4 -- the same ordering bug already
-        # found and fixed in EchoCancelledCapture.restart_stream).
-        self._stream = stream
-        self._device = device_index
-        self._first_callback_received = False
-        self._start_monotonic = time.monotonic()
-        # Deliberately NOT resetting _last_callback_time here (unlike
-        # EchoCancelledCapture.restart_stream): is_alive has no thread/handle
-        # fallback on this class, so stamping it fresh would read the
-        # restarted stream as alive for a full staleness window even if the
-        # restart itself didn't actually revive it -- masking a still-dead
-        # stream from a watchdog. Leaving it stale means is_alive only flips
-        # True once a real post-restart callback arrives.
-        stream.start()
-        _phase("started")
-
     @property
     def is_durably_closed(self) -> bool:
         """True iff the writer thread flushed and closed the WAV cleanly.
@@ -365,28 +205,14 @@ class SystemAudioCapture:
         return self._durable_close
 
     def pause(self) -> None:
-        """Pause capture without stopping the writer thread or closing the file.
-
-        Stops the underlying ``sd.InputStream`` (if one is open) and sets the
-        paused flag; the writer thread and SoundFile are left untouched, so
-        ``resume()`` can restart the stream in place. No-op on the stream if
-        called before ``start()``.
-        """
+        """Pause ingestion without stopping the writer or closing the file."""
         with self._lock:
             self._paused = True
-        if self._stream is not None:
-            self._stream.stop()
 
     def resume(self) -> None:
-        """Resume capture after a prior ``pause()``.
-
-        Restarts the underlying ``sd.InputStream`` (if one is open) and
-        clears the paused flag.
-        """
+        """Resume ingestion after a prior pause."""
         with self._lock:
             self._paused = False
-        if self._stream is not None:
-            self._stream.start()
 
     @property
     def peak_level(self) -> float:
@@ -637,78 +463,6 @@ class SystemAudioCapture:
                 return 0.0
             return sum(len(c) for c in self._audio_chunks) / self._sample_rate
 
-    @property
-    def seconds_since_last_callback(self) -> float:
-        """Seconds since the last audio callback. High = stream/device loss."""
-        if self._last_callback_time == 0.0:
-            return 0.0
-        return time.monotonic() - self._last_callback_time
-
-    @property
-    def has_received_callback(self) -> bool:
-        """True if at least one stream callback has arrived since (re)start.
-
-        Lets a caller tell "never warmed up yet" apart from "was alive, now
-        dead": ``seconds_since_last_callback`` returns its 0.0 sentinel the
-        whole time this is False, which would otherwise let ``is_alive`` read
-        True forever for a stream that never produced a single callback.
-        """
-        return self._first_callback_received
-
-    @property
-    def is_alive(self) -> bool:
-        """Stream open ∧ a callback arrived within the staleness window.
-
-        SystemAudioCapture has no processing thread or CoreAudio handle to
-        check (unlike EchoCancelledCapture). Aggregate-fed captures use their
-        recording state as the source-open check; standalone captures retain
-        the stream check.
-        """
-        if self._device is None:
-            return (
-                self._recording
-                and self._first_callback_received
-                and self.seconds_since_last_callback < STALENESS_THRESHOLD_SECONDS
-            )
-        return (
-            self._stream is not None
-            and self.seconds_since_last_callback < STALENESS_THRESHOLD_SECONDS
-        )
-
-    # -- Audio callback / aggregate ingestion ---------------------------------
-
-    def _callback(
-        self,
-        indata: np.ndarray,
-        _frames: int,
-        _time,
-        status,
-    ) -> None:
-        """PortAudio callback — runs on a dedicated audio thread."""
-        try:
-            self._callback_inner(indata, status)
-        except Exception:
-            log.exception("Unexpected error in sys audio callback")
-
-    def _callback_inner(self, indata: np.ndarray, status) -> None:
-        if status:
-            log.warning("sys audio device status: %s", status)
-
-        with self._lock:
-            # Liveness: a callback fired -> the stream is delivering audio.
-            # Bumped under self._lock (same convention as _held_peak/_held_rms)
-            # and before the recording/paused early-returns so staleness
-            # reflects stream health, not recording state.
-            self._last_callback_time = time.monotonic()
-            self._first_callback_received = True
-            if not self._recording:
-                return
-
-        # CRITICAL: indata is a PortAudio buffer view — copy immediately.
-        # The standalone path retains its legacy channel layout on disk.
-        raw = indata.copy()
-        self._ingest_int16(raw, archive=raw)
-
     def ingest_frames(self, mono_f32: np.ndarray) -> None:
         """Ingest mono aggregate frames without performing blocking I/O.
 
@@ -717,10 +471,6 @@ class SystemAudioCapture:
         to the meters and transcription buffer.  The bounded writer handoff
         is deliberately ``put_nowait`` so an AEC callback never waits on disk.
         """
-        with self._lock:
-            self._last_callback_time = time.monotonic()
-            self._first_callback_received = True
-
         frames = np.asarray(mono_f32, dtype=np.float32).reshape(-1)
         if frames.size == 0:
             return
@@ -769,11 +519,9 @@ class SystemAudioCapture:
                     break
                 self._ingest_idle.wait(remaining)
 
-    def _ingest_int16(
-        self, raw: np.ndarray, *, archive: np.ndarray | None = None
-    ) -> None:
-        """Process PCM16 frames shared by aggregate and standalone sources."""
-        archive_data = raw if archive is None else archive
+    def _ingest_int16(self, raw: np.ndarray) -> None:
+        """Queue mono PCM16 frames and update the transcription buffer."""
+        archive_data = raw
 
         # The recording check and the queue hand-off must share one lock hold.
         # Checking ``_recording`` and releasing the lock before put_nowait()
@@ -828,8 +576,7 @@ class SystemAudioCapture:
         else:
             data_copy = raw
 
-        # Peak and RMS level across all channels (post-gain so meter
-        # reflects what Parakeet hears and responds to gain changes)
+        # Peak and RMS level across the post-gain mono signal.
         samples_i32 = data_copy.astype(np.int32)
         peak = float(np.abs(samples_i32).max()) / 32768.0
         rms = float(np.sqrt(np.mean(samples_i32.astype(np.float64) ** 2))) / 32768.0
@@ -840,29 +587,12 @@ class SystemAudioCapture:
                 self._held_rms = rms
 
         # RMS for VAD uses pre-gain audio so thresholds stay calibrated
-        # regardless of gain setting (consistent with mic recorder). This
-        # downmix+RMS is the canonical, float32 computation VAD depends on —
-        # it is computed here, once, and never derived from the meter/buffer
-        # side below. (Do not merge this with the meter's float64 peak/rms
-        # math or let VAD read a value the meter side produced — doing so
-        # shifts VAD's energy value at the margin.)
-        if raw.ndim > 1 and raw.shape[1] > 1:
-            raw_mono = (raw.astype(np.int32).mean(axis=1)).astype(np.int16)
-        else:
-            raw_mono = raw.reshape(-1)
+        # regardless of gain setting (consistent with mic recorder).
+        raw_mono = raw.reshape(-1)
         rms = float(np.sqrt(np.mean((raw_mono.astype(np.float32) / 32768.0) ** 2)))
 
-        # Downmix to mono for transcription buffer (post-gain). When gain is
-        # 1.0, data_copy IS raw (see above), so this downmix is bit-for-bit
-        # identical to raw_mono above — reuse it instead of redoing the same
-        # mean(axis=1) work. When gain != 1.0 the post-gain samples genuinely
-        # differ from raw and get their own downmix.
-        if gain == 1.0:
-            mono = raw_mono
-        elif raw.ndim > 1 and raw.shape[1] > 1:
-            mono = (data_copy.astype(np.int32).mean(axis=1)).astype(np.int16)
-        else:
-            mono = data_copy.reshape(-1)
+        # The aggregate is mono, so no channel downmix is required.
+        mono = data_copy.reshape(-1)
 
         with self._buffer_lock:
             self._audio_chunks.append(mono)

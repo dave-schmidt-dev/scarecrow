@@ -15,7 +15,6 @@ from tests.helpers import (
     _app,
     _install_sync_teardown,
     _mock_recorder,
-    _mock_sys_capture,
 )
 
 NOW = 1000.0
@@ -158,32 +157,3 @@ def test_aec_recovers_after_its_own_grace_expires() -> None:
     app._recover_aec_if_dead()
 
     aec.restart_stream.assert_called_once()
-
-
-def test_mid_session_sys_capture_gets_its_own_grace() -> None:
-    sys_capture = _mock_sys_capture()
-    sys_capture.is_alive = False
-    sys_capture.has_received_callback = False
-    sys_capture._start_monotonic = time.monotonic() - DISCRIMINATING_AGE
-
-    app = _app()
-    app._sync_info_bar = MagicMock()  # type: ignore[method-assign]
-    app.state = AppState.RECORDING
-    app._rotation_pending = False
-    app._sys_standalone_active = True
-    app._sys_muted = False
-    app._sys_capture = sys_capture
-    app._sys_capture_recovery_abandoned = False
-    app._sys_capture_last_alive_state = None
-    app._sys_capture_alive_since = None
-    app._sys_capture_recovery_failing = False
-    app._sys_capture_recovery_failures = 0
-    app._last_sys_capture_recovery_time = 0.0
-    app._tick_restarted_aggregates = set()
-    app._tick_start_alive = {"sys": False, "aec": False}
-    app._elapsed = MID_SESSION
-
-    app._check_sys_capture_loss()
-
-    assert app._sys_capture_recovery_failures == 0
-    sys_capture.restart_stream.assert_not_called()

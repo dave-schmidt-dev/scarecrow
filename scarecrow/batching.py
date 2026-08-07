@@ -92,7 +92,7 @@ class BatchCoordinatorBindings:
     mic_muted: Callable[[], bool]
     sys_muted: Callable[[], bool]
     # CV-2 tripwire: True while a teardown worker (rotation / device switch /
-    # sys-focus / device-refresh) owns the recorders off-loop. A runtime
+    # device-refresh) owns the recorders off-loop. A runtime
     # backstop only for the three drain entry points below — the PRIMARY
     # gate stays at the app.py call sites (each already checks
     # ``_rotation_pending`` before ever calling into the coordinator).
@@ -191,7 +191,6 @@ class BatchCoordinator:
         elapsed: int,
         *,
         check_busy: bool = False,
-        swap_before_submit: bool = True,
     ) -> None:
         """Hard ``drain_buffer`` + submit at a rotation-style boundary. Sys before mic.
 
@@ -204,7 +203,7 @@ class BatchCoordinator:
         report for the alternative considered.
 
         ``check_busy=False`` (default) — app.py origin: ``_rotate_segment``
-        (788-799) / ``action_sys_focus`` (2478-2496):
+        (788-799):
             Reaps both source futures + the shared set unconditionally
             first, then drains+submits each source gated only by mute
             state. A busy slot's drop is SILENT (submit()'s own per-source
@@ -220,21 +219,8 @@ class BatchCoordinator:
             than being lost. No mute check at all (matches ``_handle_flush``
             AS-IS).
 
-        ``swap_before_submit=True`` (default) — every boundary except
-        ``action_sys_focus``: each source's window-start is swapped to
-        *elapsed* BEFORE ``submit()`` is called.
-
-        ``swap_before_submit=False`` — app.py origin: ``action_sys_focus``
-        (2487-2496, quirk documented at 2433-2453 / finding #5):
-            Submits using the CURRENT (stale) window-start value; the
-            window is swapped only later, by the caller's off-loop
-            completion handler (``_done`` at 2574-2575) via
-            ``reset_windows()``, using whatever elapsed is at THAT time —
-            not at drain time. Pre-existing quirk, preserved verbatim, not
-            "fixed" to match the other boundaries.
-
         No ``rotation_guard`` check here (unlike ``poll_drain``): this
-        method's own callers (``_rotate_segment``, ``action_sys_focus``) set
+        method's own callers set
         ``_rotation_pending = True`` and then drain AS PART OF the rotation
         setup itself — the drain happens deliberately WHILE the guard is
         True. A tripwire here would refuse that legitimate drain and emit a
@@ -243,9 +229,7 @@ class BatchCoordinator:
         if check_busy:
             self._boundary_drain_checked(mic, sys_cap, elapsed)
         else:
-            self._boundary_drain_unconditional(
-                mic, sys_cap, elapsed, swap_before_submit
-            )
+            self._boundary_drain_unconditional(mic, sys_cap, elapsed)
 
     def pause_drain(
         self,
@@ -331,9 +315,8 @@ class BatchCoordinator:
         mic: AudioRecorder | None,
         sys_cap: SystemAudioCapture | None,
         elapsed: int,
-        swap_before_submit: bool,
     ) -> None:
-        # app.py origin: _rotate_segment 779-799 / action_sys_focus 2478-2496.
+        # app.py origin: _rotate_segment 779-799.
         self._reap_source_future("mic")
         self._reap_source_future("sys")
         self.reap()
@@ -344,8 +327,7 @@ class BatchCoordinator:
                 sys_audio = self._sys_gate_helper(sys_audio, sys_chunk_energies)
                 if sys_audio is not None and len(sys_audio) > 0:
                     sys_elapsed = self._sys_batch_window_start
-                    if swap_before_submit:
-                        self._sys_batch_window_start = elapsed
+                    self._sys_batch_window_start = elapsed
                     self.submit("sys", sys_audio, sys_elapsed)
         if mic is not None and not self._bindings.mic_muted():
             # A1.3: drain_buffer_with_energies() so the abs-floor gate has
@@ -379,13 +361,11 @@ class BatchCoordinator:
                     else pending_audio
                 )
                 batch_elapsed = pending_elapsed
-                if swap_before_submit:
-                    self._batch_window_start = elapsed
+                self._batch_window_start = elapsed
                 self.submit("mic", audio, batch_elapsed)
             elif audio is not None and len(audio) > 0:
                 batch_elapsed = self._batch_window_start
-                if swap_before_submit:
-                    self._batch_window_start = elapsed
+                self._batch_window_start = elapsed
                 self.submit("mic", audio, batch_elapsed)
 
     def _boundary_drain_checked(
@@ -1065,13 +1045,13 @@ class BatchCoordinator:
 
     def pending(self) -> list[Future[str | None]]:
         """Snapshot of in-flight futures for a teardown worker to ``.result()``
-        on. app.py origin: ``_switch_input_device`` 2140, ``action_sys_focus``
+        on. app.py origin: ``_switch_input_device`` 2140.
         2479."""
         return list(self._batch_futures)
 
     def drop_pending(self, futures: list[Future[str | None]] | None = None) -> None:
         """Destructive clear of in-flight batch tracking. ``_switch_input_device``
-        ONLY — ``action_sys_focus`` needs just ``pending()`` (phase3-touchpoints.md
+        ONLY — callers that only need a snapshot use ``pending()``.
         finding #6).
 
         app.py origin: ``_switch_input_device``'s ``_done``/``_err`` (2171-2172,

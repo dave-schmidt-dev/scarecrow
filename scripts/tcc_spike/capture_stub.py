@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture a short mic and Process Tap sample and emit one JSON health line.
+"""Capture a short mic+tap aggregate sample and emit one JSON health line.
 
 This intentionally does not share the recorder's persistence or threading
 machinery.  It is a disposable attribution probe, not a recording service.
@@ -49,9 +49,15 @@ class _SampleStats:
         return math.sqrt(self.sum_squares / self.frames) if self.frames else 0.0
 
 
-def _capture(device: int | None, seconds: float) -> tuple[_SampleStats, str | None]:
-    """Open a bounded input stream and return aggregate stats and any error."""
+def _capture_aggregate(
+    device: int,
+    seconds: float,
+    mic_channels: int,
+    tap_channels: int,
+) -> tuple[_SampleStats, _SampleStats, str | None]:
+    """Open one aggregate stream and return separate mic/tap statistics."""
     stats = _SampleStats()
+    tap_stats = _SampleStats()
     try:
         import sounddevice as sd
 
@@ -62,19 +68,20 @@ def _capture(device: int | None, seconds: float) -> tuple[_SampleStats, str | No
                 # in the surrounding result instead of raising in audio thread.
                 nonlocal callback_status
                 callback_status = str(status)
-            stats.add(indata)
+            stats.add(indata[:, :mic_channels])
+            tap_stats.add(indata[:, mic_channels : mic_channels + tap_channels])
 
         callback_status: str | None = None
         with sd.InputStream(
             device=device,
-            channels=1,
+            channels=mic_channels + tap_channels,
             dtype="int16",
             callback=callback,
         ):
             time.sleep(seconds)
-        return stats, callback_status
+        return stats, tap_stats, callback_status
     except Exception as exc:  # Health output must preserve permission/device failures.
-        return stats, f"{type(exc).__name__}: {exc}"
+        return stats, tap_stats, f"{type(exc).__name__}: {exc}"
 
 
 def collect_health(seconds: float = 2.0) -> dict[str, Any]:
@@ -87,33 +94,41 @@ def collect_health(seconds: float = 2.0) -> dict[str, Any]:
         "ts": datetime.now(UTC).isoformat(),
         "tap_api_status": None,
     }
-    mic, mic_error = _capture(None, seconds)
-    result.update(mic_frames=mic.frames, mic_rms=mic.rms)
-    if mic_error:
-        result["mic_error"] = mic_error
-
     handle = None
     try:
-        from scarecrow.audio_tap import create_system_tap, destroy_system_tap
+        from scarecrow.audio_tap import (
+            create_mic_tap_aggregate,
+            destroy_mic_tap_aggregate,
+        )
 
-        handle = create_system_tap()
+        handle = create_mic_tap_aggregate()
         if handle is None:
             result["tap_unavailable"] = True
-            result["tap_error"] = "create_system_tap returned None"
+            result["tap_error"] = "create_mic_tap_aggregate returned None"
         else:
-            # The existing API returns no CoreAudio status.  A created handle is
-            # the closest honest signal; non-silent frames remain the TCC gate.
+            # The API returns no CoreAudio status. A created handle is the
+            # closest honest signal; non-silent frames remain the TCC gate.
             result["tap_api_status"] = 0
-            tap, tap_error = _capture(handle.device_index, seconds)
-            result.update(tap_frames=tap.frames, tap_rms=tap.rms)
-            if tap_error:
-                result["tap_error"] = tap_error
+            mic, tap, capture_error = _capture_aggregate(
+                handle.device_index,
+                seconds,
+                handle.mic_channels,
+                handle.tap_channels,
+            )
+            result.update(
+                mic_frames=mic.frames,
+                mic_rms=mic.rms,
+                tap_frames=tap.frames,
+                tap_rms=tap.rms,
+            )
+            if capture_error:
+                result["tap_error"] = capture_error
     except Exception as exc:
         result["tap_error"] = f"{type(exc).__name__}: {exc}"
     finally:
         if handle is not None:
             try:
-                destroy_system_tap(handle)
+                destroy_mic_tap_aggregate(handle)
             except Exception as exc:
                 result["tap_cleanup_error"] = f"{type(exc).__name__}: {exc}"
     return result

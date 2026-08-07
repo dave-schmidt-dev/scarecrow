@@ -194,7 +194,7 @@ def test_resume_after_pause_with_mic_muted_keeps_far_open(real_capture) -> None:
 
 
 def test_app_holder_target_is_mutated_for_fresh_aec() -> None:
-    app = ScarecrowApp(cfg=Config(SYS_SOURCE="tee"), sys_audio=True)
+    app = ScarecrowApp(cfg=Config(), sys_audio=True)
     holder = app._far_sink_holder
     first = MagicMock()
     second = MagicMock()

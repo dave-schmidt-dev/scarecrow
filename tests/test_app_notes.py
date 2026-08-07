@@ -363,12 +363,7 @@ async def test_mn_finalize_rename_moves_dir_only_after_durable_close() -> None:
     drive this end-to-end. Only ``sounddevice`` is mocked (headless — no
     CoreAudio hardware touched); ``soundfile`` is the genuine package, so
     both channels perform a real durable close and real FLAC compression.
-    ``scarecrow.audio_tap.destroy_system_tap`` is also patched: it is
-    unrelated CoreAudio Process Tap teardown machinery that would otherwise
-    be called with the fake tap/aggregate IDs from ``_sys_app()``'s mock
-    ``tap_handle`` — patching it is the same safety pattern already used by
-    ``test_cleanup_stops_sys_capture`` (test_app_sys_audio.py) for real-sys
-    shutdown tests. Diarization/summarization self-skip here (no /speakers
+    Diarization/summarization self-skip here (no /speakers
     note was set, and the autouse ``_no_summarizer`` fixture stubs the
     summarizer), so no heavy ML model gets loaded.
 
@@ -385,10 +380,7 @@ async def test_mn_finalize_rename_moves_dir_only_after_durable_close() -> None:
         "max_input_channels": 2,
     }
 
-    with (
-        patch.dict("sys.modules", {"sounddevice": mock_sd_module}),
-        patch("scarecrow.audio_tap.destroy_system_tap"),
-    ):
+    with patch.dict("sys.modules", {"sounddevice": mock_sd_module}):
         app = _sys_app()
         async with app.run_test() as pilot:
             await pilot.pause(delay=0.3)
@@ -406,7 +398,7 @@ async def test_mn_finalize_rename_moves_dir_only_after_durable_close() -> None:
             # Push one real chunk to each writer's queue — real soundfile
             # writes land on disk from here on.
             mic_recorder._write_queue.put(("audio", np.zeros((1024, 1), dtype="int16")))
-            sys_capture._write_queue.put(("audio", np.zeros((1024, 2), dtype="int16")))
+            sys_capture._write_queue.put(("audio", np.zeros(1024, dtype="int16")))
             await pilot.pause(delay=0.2)
 
             input_widget = app.query_one("#note-input", Input)

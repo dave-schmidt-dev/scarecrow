@@ -8,7 +8,7 @@ sys column should reflect what was said before the mic response appears.
 Because the batch executor is a single-worker (``max_workers=1``) FIFO
 ``ThreadPoolExecutor`` whose result callback fires synchronously inline on
 the worker thread, submission order == completion order. So the ordering fix
-at each drain boundary (segment rotation, sys-focus, pause) is a plain
+at each drain boundary (segment rotation and pause) is a plain
 reorder of the ``.submit()`` calls (sys before mic) — these tests assert that
 ordering, plus the pause boundary's per-source gating fix (a busy mic slot
 must not drop the sys buffer) and the single-worker invariant the whole
@@ -23,7 +23,6 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 
 from scarecrow.app import AppState, ScarecrowApp
-from scarecrow.audio_tap import AudioProcess
 from tests.helpers import _mock_recorder, _mock_sys_capture, _sys_app
 
 # ---------------------------------------------------------------------------
@@ -103,75 +102,7 @@ async def test_rotate_segment_submits_sys_before_mic(
 
 
 # ---------------------------------------------------------------------------
-# 2. Sys-focus — sys submitted before mic
-# ---------------------------------------------------------------------------
-
-
-@patch("scarecrow.audio_tap.rebuild_system_tap")
-@patch("scarecrow.audio_tap.list_audio_processes")
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
-async def test_sys_focus_submits_sys_before_mic(
-    mock_session, mock_rec, mock_sac, mock_list, mock_rebuild
-) -> None:
-    """action_sys_focus must submit the sys batch before the mic batch."""
-    mock_recorder = _mock_recorder()
-    # A1.3: _boundary_drain_unconditional (action_sys_focus) now drains mic
-    # via drain_buffer_with_energies() too — real-speech energies keep this
-    # ordering test unaffected by the new abs-floor gate.
-    mock_recorder.drain_buffer_with_energies.return_value = (
-        np.zeros(4000, dtype=np.float32),
-        [1.0] * 10,
-    )
-    mock_rec.return_value = mock_recorder
-
-    mock_sys = _mock_sys_capture()
-    # B1.3: _boundary_drain_unconditional (action_sys_focus) now drains sys
-    # via drain_buffer_with_energies() — real-speech energies keep this
-    # ordering test unaffected by the new near-silence gate.
-    mock_sys.drain_buffer_with_energies.return_value = (
-        np.zeros(4000, dtype=np.float32),
-        [1.0] * 10,
-    )
-    mock_sac.return_value = mock_sys
-
-    mock_session.return_value = MagicMock()
-
-    new_tap = MagicMock(device_index=33, tap_id=10, aggregate_id=20)
-    mock_rebuild.return_value = new_tap
-    mock_list.return_value = [
-        AudioProcess(
-            pid=1234,
-            bundle_id="us.zoom.xos",
-            display_name="Xos",
-            is_running_output=True,
-            audio_object_id=101,
-        )
-    ]
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        assert app.state is AppState.RECORDING
-
-        submit_order = _track_submit_order(app)
-
-        app.action_sys_focus(1234)
-        # Submission happens synchronously on-loop before the off-loop
-        # teardown worker runs, so submit_order is already final here — but
-        # wait for the worker so the test tears down cleanly.
-        await pilot.app.workers.wait_for_complete()
-        await pilot.pause()
-
-        assert submit_order == ["sys", "mic"], (
-            f"Expected sys submitted before mic at sys-focus; got {submit_order}"
-        )
-
-
-# ---------------------------------------------------------------------------
-# 3. Pause — sys submitted before mic
+# 2. Pause — sys submitted before mic
 # ---------------------------------------------------------------------------
 
 
@@ -331,7 +262,7 @@ async def test_vad_poll_submits_sys_before_mic(
 ) -> None:
     """_on_vad_poll's steady-state VAD path (both sources have silence-boundary
     audio ready in the same tick) must drain/submit sys before mic — the same
-    invariant as the rotate/sys-focus/pause force-flush boundaries above, but
+    invariant as the rotate/pause force-flush boundaries above, but
     exercised through the ordinary polling path rather than a drain boundary.
     """
     mock_recorder = _mock_recorder()

@@ -56,10 +56,8 @@ class BuiltRecorders:
     ``_blocking`` both returned a bare ``(mic_recorder_or_None,
     sys_capture_or_None)`` 2-tuple; this dataclass names the fields. Either
     field may be ``None`` — INV-4 per-slot failure tolerance is preserved
-    exactly. ``ScarecrowApp``'s thin ``_build_recorders_for_segment``
-    delegator unpacks this back to a bare tuple so its three existing
-    callers (``_finalize_rotation``, ``devices.refresh_devices``'s
-    injection, ``action_sys_focus``) need zero changes.
+    exactly. The app delegator unpacks this back to a bare tuple for its
+    rotation and device-refresh callers.
     """
 
     mic_recorder: AudioRecorder | None
@@ -72,26 +70,16 @@ def build_recorders_for_segment(
     segment_number: int,
     *,
     mic_device_id: int | None,
-    tap_handle,
-    tap_device_index: int | None = None,
-    tee_active: bool = False,
+    sys_audio_enabled: bool,
     aggregate_sample_rate: int | float | None = None,
 ) -> BuiltRecorders:
-    """Worker-safe: CONSTRUCT + start() mic and (if tap) sys recorders for
+    """Worker-safe: CONSTRUCT + start() mic and aggregate-fed sys recorders for
     the segment.
 
     app.py origin: ``ScarecrowApp._build_recorders_for_segment`` (2093-2164),
     verbatim except ``self._session``/``self._cfg`` become the *session*/
     *cfg* parameters (the ONLY two ``self`` reads the original method made)
     and the bare 2-tuple return becomes ``BuiltRecorders``.
-
-    ``tap_device_index``, if given, overrides ``tap_handle.device_index`` for
-    the sys-capture device (F1 / stale-index guard — the 2026-07-17 bug this
-    exact logic fixed). Callers that re-resolve the tap's index off-loop
-    (e.g. after cycling PortAudio) must pass the freshly resolved index here
-    — ``tap_handle.device_index`` itself isn't updated until the on-loop
-    completion runs, so using it directly during the same rebuild would open
-    the stale, pre-renumbering index.
 
     Tolerates individual recorder failures by logging and returning ``None``
     for that slot. Callable from a worker thread: reads only its arguments
@@ -100,8 +88,7 @@ def build_recorders_for_segment(
     are not reassigned mid-session). Called (via ``ScarecrowApp``'s thin
     ``_build_recorders_for_segment`` delegator, which supplies *session*/
     *cfg* from ``self``) by ``finalize_rotation_worker``,
-    ``devices.refresh_devices``, and ``action_sys_focus`` — all three
-    invoke it from a worker thread.
+    ``devices.refresh_devices`` — both invoke it from a worker thread.
     """
     from scarecrow.sys_audio import SystemAudioCapture
 
@@ -123,28 +110,15 @@ def build_recorders_for_segment(
         mic_recorder = None
 
     sys_capture = None
-    if tap_handle is not None or tee_active:
+    if sys_audio_enabled:
         sys_path = session.audio_sys_path_for_segment(segment_number)
         try:
-            if tee_active:
-                if aggregate_sample_rate is None:
-                    raise ValueError(
-                        "aggregate_sample_rate is required for tee capture"
-                    )
-                sys_capture = SystemAudioCapture(
-                    output_path=sys_path,
-                    sample_rate=int(aggregate_sample_rate),
-                )
-            else:
-                device_index = (
-                    tap_device_index
-                    if tap_device_index is not None
-                    else tap_handle.device_index
-                )
-                sys_capture = SystemAudioCapture(
-                    output_path=sys_path,
-                    device=device_index,
-                )
+            if aggregate_sample_rate is None:
+                raise ValueError("aggregate_sample_rate is required for sys capture")
+            sys_capture = SystemAudioCapture(
+                output_path=sys_path,
+                sample_rate=int(aggregate_sample_rate),
+            )
             sys_capture._gain = cfg.SYS_GAIN
             sys_capture.start()
         except Exception:
@@ -162,18 +136,16 @@ def finalize_rotation_worker(
     ],
     next_seg: int,
     mic_device_id: int | None,
-    tap_handle,
-    *,
-    defer_sys_stop: bool = False,
 ) -> BuiltRecorders:
     """Worker-thread body of ``ScarecrowApp._finalize_rotation``'s
     ``_blocking`` closure.
 
     app.py origin: ``_finalize_rotation``'s ``_blocking`` (760-774),
     verbatim: stop the outgoing mic recorder (exception logged, not
-    raised), stop the outgoing sys capture (same), then build the
-    replacement pair via the injected *build_recorders* callable — the
-    exact bound method (``ScarecrowApp._build_recorders_for_segment``) the
+    raised), leave the outgoing aggregate-backed writer alive until the on-loop
+    holder swap, then build the replacement pair via the injected
+    *build_recorders* callable — the exact bound method
+    (``ScarecrowApp._build_recorders_for_segment``) the
     closure called pre-extraction, which itself still returns a bare tuple
     (see ``BuiltRecorders``'s docstring), wrapped here into a
     ``BuiltRecorders`` for this function's typed return.
@@ -183,12 +155,5 @@ def finalize_rotation_worker(
             old_mic_recorder.stop()
         except Exception:
             log.exception("Failed to stop mic recorder during rotation")
-    if old_sys_capture and not defer_sys_stop:
-        try:
-            old_sys_capture.stop()
-        except Exception:
-            log.exception("Failed to stop sys capture during rotation")
-    mic_recorder, sys_capture = build_recorders(
-        next_seg, mic_device_id=mic_device_id, tap_handle=tap_handle
-    )
+    mic_recorder, sys_capture = build_recorders(next_seg, mic_device_id=mic_device_id)
     return BuiltRecorders(mic_recorder=mic_recorder, sys_capture=sys_capture)

@@ -496,14 +496,14 @@ def test_count_segments_reconciles_input_device_switch(tmp_path: Path) -> None:
     assert __main__._count_segments(transcript) == 2
 
 
-def test_count_segments_reconciles_silent_sys_focus_failure_bump(
+def test_count_segments_reconciles_eventless_segment_bump(
     tmp_path: Path,
 ) -> None:
-    """A failed sys-focus tap rebuild (`app.py` `action_sys_focus`, failure
-    branch) recovers onto a fresh segment WITHOUT writing any transcript
-    event at all — by design, per that function's docstring. The
-    transcript alone cannot distinguish this from a single-segment
-    session; only the on-disk audio file reveals the true count."""
+    """An eventless segment transition is reconciled from on-disk audio.
+
+    The transcript alone cannot distinguish this from a single-segment
+    session; only the on-disk audio file reveals the true count.
+    """
     from scarecrow import __main__
 
     session_dir = tmp_path / "session"

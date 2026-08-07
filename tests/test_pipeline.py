@@ -198,55 +198,42 @@ def test_mic_paused_callback_no_buffer(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Sys audio pipeline: callback → downmix → VAD → drain
+# Aggregate-fed system audio pipeline
 # ---------------------------------------------------------------------------
 
 
-def test_sys_stereo_downmix_to_mono(tmp_path: Path) -> None:
-    """Stereo chunks fed through _callback_inner produce mono float32 on drain."""
-    mock_sd, _ = _make_mock_sd(channels=2)
+def test_sys_aggregate_ingest_drains_mono_at_stt_rate(tmp_path: Path) -> None:
+    from scarecrow.sys_audio import SystemAudioCapture
+
     mock_sf, _ = _make_mock_sf()
-
-    with patch.dict("sys.modules", {"sounddevice": mock_sd, "soundfile": mock_sf}):
-        from scarecrow.sys_audio import SystemAudioCapture
-
-        capture = SystemAudioCapture(output_path=tmp_path / "sys.wav", device=0)
+    with patch.dict("sys.modules", {"soundfile": mock_sf}):
+        capture = SystemAudioCapture(tmp_path / "sys.wav", sample_rate=48000)
         capture.start()
-
         try:
-            stereo = _speech_chunk(n_samples=CHUNK_SAMPLES, channels=2)
-            for _ in range(5):
-                capture._callback_inner(stereo, status=None)
-
+            for _ in range(10):
+                capture.ingest_frames(np.full(4800, 8000 / 32768.0, dtype=np.float32))
             audio = capture.drain_buffer()
         finally:
             capture.stop()
 
     assert audio is not None
     assert audio.dtype == np.float32
-    assert audio.ndim == 1  # mono
+    assert audio.ndim == 1
+    assert abs(len(audio) - 16000) <= 16
 
 
-def test_sys_drain_to_silence_with_sys_thresholds(tmp_path: Path) -> None:
-    """Speech + silence with sys-specific thresholds → drain_to_silence fires."""
-    mock_sd, _ = _make_mock_sd(channels=2)
+def test_sys_aggregate_ingest_respects_silence_boundary(tmp_path: Path) -> None:
+    from scarecrow.sys_audio import SystemAudioCapture
+
     mock_sf, _ = _make_mock_sf()
-
-    with patch.dict("sys.modules", {"sounddevice": mock_sd, "soundfile": mock_sf}):
-        from scarecrow.sys_audio import SystemAudioCapture
-
-        capture = SystemAudioCapture(output_path=tmp_path / "sys.wav", device=0)
+    with patch.dict("sys.modules", {"soundfile": mock_sf}):
+        capture = SystemAudioCapture(tmp_path / "sys.wav", sample_rate=48000)
         capture.start()
-
         try:
-            # 10 speech chunks (high RMS)
             for _ in range(10):
-                capture._callback_inner(_speech_chunk(channels=2), status=None)
-            # 8 silence chunks — silence RMS is 0.0, well below SYS threshold 0.003
-            # At 100ms/chunk, 8 chunks = 800ms > SYS_VAD_MIN_SILENCE_MS (750ms)
+                capture.ingest_frames(np.full(4800, 8000 / 32768.0, dtype=np.float32))
             for _ in range(8):
-                capture._callback_inner(_silence_chunk(channels=2), status=None)
-
+                capture.ingest_frames(np.zeros(4800, dtype=np.float32))
             result = capture.drain_to_silence(
                 silence_threshold=0.003,
                 min_silence_ms=750,
@@ -256,59 +243,10 @@ def test_sys_drain_to_silence_with_sys_thresholds(tmp_path: Path) -> None:
             capture.stop()
 
     assert result is not None
-    audio, _energies = result
+    audio, energies = result
     assert audio.dtype == np.float32
-    assert len(audio) > 0
-
-
-def test_sys_drain_buffer_returns_16khz(tmp_path: Path) -> None:
-    """drain_buffer resamples 48kHz capture to 16kHz (length ~1/3 of input)."""
-    mock_sd, _ = _make_mock_sd(channels=2)
-    mock_sf, _ = _make_mock_sf()
-
-    with patch.dict("sys.modules", {"sounddevice": mock_sd, "soundfile": mock_sf}):
-        from scarecrow.sys_audio import SystemAudioCapture
-
-        capture = SystemAudioCapture(output_path=tmp_path / "sys.wav", device=0)
-        capture.start()
-
-        try:
-            # Feed exactly 1 second of stereo audio: 10 x 4800-sample chunks
-            for _ in range(10):
-                capture._callback_inner(_speech_chunk(channels=2), status=None)
-
-            audio = capture.drain_buffer()
-        finally:
-            capture.stop()
-
-    assert audio is not None
-    # 1 second at 48kHz = 48000 input samples (mono after downmix)
-    # Resampled to 16kHz → 16000 samples (allow ±16 for linear-interp rounding)
-    assert abs(len(audio) - 16000) <= 16
-
-
-def test_sys_buffer_seconds_tracking(tmp_path: Path) -> None:
-    """buffer_seconds > 0 after feeding chunks; 0 after drain."""
-    mock_sd, _ = _make_mock_sd(channels=2)
-    mock_sf, _ = _make_mock_sf()
-
-    with patch.dict("sys.modules", {"sounddevice": mock_sd, "soundfile": mock_sf}):
-        from scarecrow.sys_audio import SystemAudioCapture
-
-        capture = SystemAudioCapture(output_path=tmp_path / "sys.wav", device=0)
-        capture.start()
-
-        try:
-            for _ in range(5):
-                capture._callback_inner(_speech_chunk(channels=2), status=None)
-
-            assert capture.buffer_seconds > 0.0
-
-            capture.drain_buffer()
-
-            assert capture.buffer_seconds == 0.0
-        finally:
-            capture.stop()
+    assert energies
+    assert capture.buffer_seconds == 0.0
 
 
 # ---------------------------------------------------------------------------

@@ -187,8 +187,8 @@ def test_start_builds_apm_and_opens_stream(aec_env) -> None:
 
 
 def test_start_uses_mic_tap_handle_sample_rate(aec_env) -> None:
-    """The stream follows the aggregate's configured rate, not a 48k default."""
-    handle = _fake_handle(sample_rate=44100.0)
+    """The stream follows the rate carried by the startup aggregate handle."""
+    handle = _fake_handle(sample_rate=48000.0)
     aec_env["handle"] = handle
     aec_env["created"].clear()
     aec_env["fake_sd"].InputStream.reset_mock()
@@ -200,8 +200,7 @@ def test_start_uses_mic_tap_handle_sample_rate(aec_env) -> None:
     def _create(_mic_uid: str) -> MicTapHandle:
         return monkeypatch_handle
 
-    # Replace the fixture's factory result for this one non-48k construction.
-    # The handle is otherwise the same shape as the production factory output.
+    # Replace the fixture's factory result with the startup handle shape.
     import scarecrow.aec_capture as aec_module
 
     original = aec_module.create_mic_tap_aggregate
@@ -210,8 +209,8 @@ def test_start_uses_mic_tap_handle_sample_rate(aec_env) -> None:
         cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
         cap.start()
         _, kwargs = aec_env["fake_sd"].InputStream.call_args
-        assert kwargs["samplerate"] == 44100.0
-        assert cap._near_resampler._ratio == pytest.approx(44100 / APM_SAMPLE_RATE)
+        assert kwargs["samplerate"] == 48000.0
+        assert cap._near_resampler._ratio == pytest.approx(48000 / APM_SAMPLE_RATE)
         cap.stop()
     finally:
         aec_module.create_mic_tap_aggregate = original

@@ -82,15 +82,6 @@ def _parse_aec_capture_corpus(value: str) -> bool:
     )
 
 
-def _parse_sys_source(value: str) -> str:
-    normalized = value.strip().lower()
-    if normalized not in ("standalone", "tee"):
-        raise ValueError(
-            f"SCARECROW_SYS_SOURCE must be 'standalone' or 'tee', got {value!r}"
-        )
-    return normalized
-
-
 def _parse_segment_duration_seconds(value: str) -> int:
     try:
         seconds = int(value)
@@ -233,18 +224,6 @@ class Config:
     SYS_VAD_MIN_SPEECH_RATIO: float = (
         0.05  # reject silence-only buffers (e.g. paused audio)
     )
-
-    # Exactly one system-audio source is selected whenever system audio is
-    # enabled.  ``standalone`` remains the interim default until the tee path
-    # is fully landed; ``--no-sys-audio`` disables both paths explicitly.
-    SYS_SOURCE: str = field(
-        default_factory=lambda: _parse_sys_source(
-            os.environ.get("SCARECROW_SYS_SOURCE", "standalone")
-        )
-    )
-
-    # Sys-focus watcher — how often to poll for the focused process exiting.
-    SYS_FOCUS_WATCH_INTERVAL_SECONDS: float = 2.0
 
     # Writer thread queue size (bounded to prevent unbounded memory growth)
     # ~12.5 seconds of audio at 48kHz with 1024-sample blocks

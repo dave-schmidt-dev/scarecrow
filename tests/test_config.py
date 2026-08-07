@@ -61,7 +61,6 @@ _OVERRIDE_ENV_VARS = (
     "SCARECROW_SUMMARIZER_MLX_MODEL_ID",
     "SCARECROW_PDF_RENDER_TIMEOUT_SECONDS",
     "SCARECROW_VAD_MIC_ABS_ENERGY_FLOOR",
-    "SCARECROW_SYS_SOURCE",
 )
 
 
@@ -136,28 +135,6 @@ def test_summarizer_backend_invalid_raises_value_error(
     monkeypatch.setenv("SCARECROW_SUMMARIZER_BACKEND", "bogus")
     with pytest.raises(
         ValueError, match="SCARECROW_SUMMARIZER_BACKEND must be 'gguf' or 'mlx'"
-    ):
-        Config()
-
-
-def test_system_audio_source_defaults_to_standalone() -> None:
-    assert Config().SYS_SOURCE == "standalone"
-
-
-def test_system_audio_source_env_var_override(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("SCARECROW_SYS_SOURCE", "TEE")
-    assert Config().SYS_SOURCE == "tee"
-
-
-def test_system_audio_source_invalid_raises_value_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("SCARECROW_SYS_SOURCE", "both")
-    with pytest.raises(
-        ValueError,
-        match="SCARECROW_SYS_SOURCE must be 'standalone' or 'tee'",
     ):
         Config()
 

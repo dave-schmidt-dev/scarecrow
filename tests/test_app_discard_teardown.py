@@ -218,7 +218,6 @@ async def test_quit_during_successful_rebuild_discards_built_recorder(
         app._audio_recorder = old_recorder
         app._sys_capture = None
         app._mic_device_id = None
-        app._tap_handle = None
         app._current_segment = 0
         app._rotation_pending = True
         app.state = AppState.RECORDING

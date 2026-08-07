@@ -140,13 +140,7 @@ _FAKE_SYS_DEVICE_INFO = {
 
 
 def _real_sys_capture_factory(*args, **kwargs):
-    """``@patch("scarecrow.sys_audio.SystemAudioCapture")`` side_effect.
-
-    Mirrors ``_real_recorder_factory`` for the standalone sys-tap capture.
-    Real construction calls ``sd.query_devices(device)`` -- the caller must
-    also patch ``sounddevice.query_devices`` (see ``_FAKE_SYS_DEVICE_INFO``)
-    so this never touches real hardware.
-    """
+    """Build a real aggregate-fed writer without opening hardware."""
     cap = _RealSystemAudioCapture(*args, **kwargs)
     cap.start = MagicMock(name="SystemAudioCapture.start (stub)")
     cap.stop = MagicMock(
@@ -210,9 +204,14 @@ async def _functional_app(*, sys_audio: bool = False):
         patch("scarecrow.app.AudioRecorder", side_effect=_real_recorder_factory),
         patch("scarecrow.capture.AudioRecorder", side_effect=_real_recorder_factory),
     ]
-    tap_handle = None
+    mic_tap_handle = None
     if sys_audio:
-        tap_handle = MagicMock(device_index=3, tap_id=1, aggregate_id=2)
+        mic_tap_handle = MagicMock(
+            device_index=3,
+            aggregate_id=2,
+            aggregate_uid="com.scarecrow.mictap-test",
+            sample_rate=48000,
+        )
         patches.append(
             patch(
                 "scarecrow.sys_audio.SystemAudioCapture",
@@ -231,7 +230,9 @@ async def _functional_app(*, sys_audio: bool = False):
             stack.enter_context(p)
 
         app = ScarecrowApp(
-            transcriber=transcriber, sys_audio=sys_audio, tap_handle=tap_handle
+            transcriber=transcriber,
+            sys_audio=sys_audio,
+            mic_tap_handle=mic_tap_handle,
         )
         app._preflight_check = lambda: True  # type: ignore[method-assign]
 
@@ -286,23 +287,15 @@ def _inject_sys_burst(
     loud_chunks: int = 10,
     silent_chunks: int = 13,
 ) -> None:
-    """Drive the real, neutered ``SystemAudioCapture``'s callback directly.
-
-    Uses the capture's ACTUAL ``_channels`` (not hardcoded mono) so the real
-    stereo-to-mono downmix in ``_callback_inner`` runs, mirroring a real
-    Process Tap. Defaults (10 loud + 13 silent @ 100ms) clear both
-    ``SYS_VAD_MIN_BUFFER_SECONDS`` (2.0s) and the silence-boundary scan.
-    """
+    """Feed mono frames through the aggregate writer's ingestion seam."""
     cap = app._sys_capture
     assert cap is not None, "SystemAudioCapture must exist before injecting audio"
     samples_per_chunk = int(cap._sample_rate * _CHUNK_MS / 1000)
-    channels = cap._channels
     for _ in range(loud_chunks):
-        indata = np.full((samples_per_chunk, channels), amplitude, dtype=np.int16)
-        cap._callback(indata, samples_per_chunk, None, None)
+        indata = np.full(samples_per_chunk, amplitude / 32768.0, dtype=np.float32)
+        cap.ingest_frames(indata)
     for _ in range(silent_chunks):
-        indata = np.zeros((samples_per_chunk, channels), dtype=np.int16)
-        cap._callback(indata, samples_per_chunk, None, None)
+        cap.ingest_frames(np.zeros(samples_per_chunk, dtype=np.float32))
 
 
 # ---------------------------------------------------------------------------

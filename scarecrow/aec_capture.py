@@ -388,39 +388,19 @@ class EchoCancelledCapture:
         ``AudioRecorder.restart_stream()`` (recorder.py), which closes and
         reopens only its own ``sd.InputStream``, not the physical device.
 
-        Deliberately does NOT call ``destroy_mic_tap_aggregate`` /
-        ``create_mic_tap_aggregate``: the 2026-07-22 postmortem (see
-        ``ScarecrowApp._recover_aec_if_dead``) confirmed that rebuilding the
-        mic+tap CoreAudio aggregate calls ``create_mic_tap_aggregate`` ->
-        ``_find_sounddevice_index``, which -- whenever the brand-new
-        aggregate (always a fresh UID) isn't yet in PortAudio's cached device
-        list -- forces a full ``sd._terminate()``/``sd._initialize()``
-        cycle. That reinit silently kills ANY other already-open
-        ``sounddevice`` stream in the process (proven directly: a stream's
-        callback simply stops firing, no exception, no status flag) --
-        not just the raw ``AudioRecorder``'s, but ``SystemAudioCapture``'s
-        independent stream too -- disrupting whichever ones happen to be
-        open at that moment and triggering a self-sustaining recovery
-        feedback loop between their watchdogs.
-
-        This method avoids the ``sd._terminate()`` MECHANISM, but NOT the
-        cross-kill itself. The 2026-08-06 Part 2 hardware session falsified
-        the previous claim here that reopening against an existing aggregate
-        "avoids that class of disruption entirely": five alternating
-        AEC<->sys kills were logged with NO re-init line anywhere near them,
-        purely from this stream close/open cycle. Across all archived debug
-        logs, 22 of 27 restarts with a demonstrably live sibling killed that
-        sibling (81%), onset immediate. Something about cycling one stream on
-        a shared CoreAudio process tap disrupts the other independent tap;
-        the ``on_phase`` hook exists to find out which phase does it.
+        Deliberately does NOT rebuild the mic+tap CoreAudio aggregate. A
+        rebuild can force a PortAudio reinitialization while other streams are
+        open, so this lightweight path stays on the existing aggregate and
+        only cycles its AEC input stream. The app accounts for the resulting
+        far-audio gap before tier-2 rebuilds; this tier-1 path is intentionally
+        kept small and does not create another tap.
 
         ``on_phase``, if given, is called with a phase name at each boundary
         of the cycle -- ``"pre_close"``, ``"closed"``, ``"opened"``,
-        ``"started"`` -- so a caller that can see BOTH captures (the app's
-        watchdog) can sample the sibling's callback freshness at each point
-        and localize the kill to a phase. Diagnostic only: exceptions from
-        the hook are suppressed, and the restart proceeds identically
-        whether or not it is supplied.
+        ``"started"`` -- so the app watchdog can correlate the stream cycle
+        with raw-mic callback freshness. Diagnostic only: exceptions from the
+        hook are suppressed, and the restart proceeds identically whether or
+        not it is supplied.
 
         Raises ``RuntimeError`` if there is no aggregate to reopen against
         (``start()`` never succeeded, or ``stop()`` already tore it down) --

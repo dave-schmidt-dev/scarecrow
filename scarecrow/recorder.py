@@ -504,7 +504,7 @@ class AudioRecorder:
         """True if the underlying PortAudio stream pointer is invalid.
 
         A ``sd._terminate()``/``sd._initialize()`` re-init — forced elsewhere
-        in the process by ``create_mic_tap_aggregate``/``create_system_tap``
+        in the process by aggregate discovery in ``audio_tap.py``
         on a device-cache miss (audio_tap.py) — silently kills every OTHER
         open ``sounddevice.InputStream`` in the process: the callback just
         stops, with no exception and no status. Probing ``.active`` on a
@@ -614,8 +614,8 @@ class AudioRecorder:
         # Assign BEFORE start(): if start() raises, self._stream must still
         # reference the constructed (if unstarted) stream so a subsequent
         # stop() actually closes it instead of leaking the PortAudio handle in
-        # an orphaned local variable (INV-4 -- the same ordering bug already
-        # found and fixed in SystemAudioCapture.restart_stream).
+        # an orphaned local variable (INV-4 -- the same ordering rule used by
+        # the aggregate-fed writer's lifecycle).
         self._stream = stream
         try:
             current_default = sd.default.device[0]

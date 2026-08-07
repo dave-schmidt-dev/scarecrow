@@ -344,10 +344,9 @@ class CorpusReplayMic:
 # audio into ``_audio_chunks``/``_chunk_energies``. Unlike mic
 # (``scarecrow.aec_capture.FRAME_SAMPLES`` — a fixed 10ms/160-sample AEC
 # frame constant), ``SystemAudioCapture`` has NO fixed chunk-size constant
-# of its own: its real chunks are whatever blocksize PortAudio's
-# ``InputStream`` callback happens to deliver, which is device-dependent
-# and not configured anywhere in ``sys_audio.py`` (no ``blocksize=`` kwarg
-# is passed to ``sd.InputStream`` — see its ``start()``/``restart_stream()``).
+# of its own: its real chunks are whatever the aggregate callback supplies,
+# which is device-dependent. This replay uses a fixed synthetic block size
+# rather than pretending to own a PortAudio stream.
 # 100ms mirrors the chunk size ``tests/test_sys_audio.py``'s own
 # ``drain_to_silence`` fixtures already use for this exact reason
 # (``test_drain_to_silence_finds_boundary``'s ``chunk_samples = 4800`` @
@@ -380,9 +379,9 @@ class CorpusReplaySysCapture(SystemAudioCapture):
     ``ChunkBuffer``-equivalent component to compose over here.
 
     So this class SUBCLASSES ``SystemAudioCapture`` instead, and
-    deliberately never calls ``SystemAudioCapture.__init__`` (which opens a
-    real ``sounddevice.InputStream`` + ``soundfile.SoundFile`` — hardware
-    and disk this harness must never touch). ``__init__`` below hand-sets
+    deliberately never calls ``SystemAudioCapture.__init__`` (which creates
+    the real writer lifecycle — hardware and disk this harness must never
+    touch). ``__init__`` below hand-sets
     only the five instance attributes ``drain_buffer``/
     ``drain_buffer_with_energies``/``drain_to_silence``/``_finalize_audio``
     actually read, confirmed by reading every line of those four methods in
@@ -399,9 +398,8 @@ class CorpusReplaySysCapture(SystemAudioCapture):
     guard (and its other three params) need no manual forwarding at all —
     inheritance carries the exact real signature and defaults verbatim.
 
-    Import-safety note: ``scarecrow.sys_audio`` only imports
-    ``sounddevice``/``soundfile`` inside methods this class never calls
-    (``__init__``, ``start``, ``restart_stream``) — see its
+    Import-safety note: ``scarecrow.sys_audio`` only imports ``soundfile``
+    inside ``start``; this class never calls that method — see its
     ``TYPE_CHECKING``-only imports at module scope — so importing
     ``SystemAudioCapture`` here, and subclassing it, requires neither
     package to be installed, matching this module's own "NO model load and

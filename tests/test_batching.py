@@ -622,7 +622,7 @@ def test_reset_windows_discards_low_floor_accumulator_if_mic_slot_busy() -> None
 
 
 def test_boundary_drain_unconditional_mid_streak_merges_with_fresh_remainder() -> None:
-    """boundary_drain() (check_busy=False — segment rotation / sys-focus)
+    """boundary_drain() (check_busy=False — segment rotation)
     must not let a pending low-floor streak survive past it (bug-hunter
     review 2026-07-24, Finding 1). When the boundary's own
     mic.drain_buffer() also returns fresh audio, the two are MERGED into
@@ -932,7 +932,7 @@ def test_poll_drain_sys_speech_gate_does_not_force_zero_max_buffer_on_mic() -> N
 
 
 # ---------------------------------------------------------------------------
-# boundary_drain — unconditional (rotate/sys-focus) variant
+# boundary_drain — unconditional rotation variant
 # ---------------------------------------------------------------------------
 
 
@@ -960,29 +960,6 @@ def test_boundary_drain_swaps_window_before_submit_by_default() -> None:
 
     assert coordinator._batch_window_start == 99
     assert coordinator._sys_batch_window_start == 99
-
-
-def test_boundary_drain_swap_before_submit_false_preserves_sys_focus_quirk() -> None:
-    """action_sys_focus's quirk: submits with the STALE window, only the
-    caller's reset_windows() (called later, off-loop) swaps it."""
-    bindings, *_ = _bindings()
-    coordinator = BatchCoordinator(bindings)
-    coordinator._batch_window_start = 3
-    coordinator._sys_batch_window_start = 4
-    calls: list[tuple] = []
-    coordinator.submit = lambda source, audio, elapsed: calls.append(  # type: ignore[method-assign]
-        (source, elapsed)
-    )
-    mic = FakeRecorder(drain_buffer_result=AUDIO)
-    sys_cap = FakeRecorder(drain_buffer_result=AUDIO)
-
-    coordinator.boundary_drain(mic, sys_cap, elapsed=99, swap_before_submit=False)
-
-    assert calls == [("sys", 4), ("mic", 3)]
-    # Window untouched here — only reset_windows() (called by the caller's
-    # off-loop completion handler) swaps it.
-    assert coordinator._batch_window_start == 3
-    assert coordinator._sys_batch_window_start == 4
 
 
 def test_boundary_drain_respects_mute() -> None:

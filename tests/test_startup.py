@@ -94,7 +94,7 @@ def test_main_finally_uses_app_cleanup_hook(tmp_path: Path) -> None:
         # ~/recordings or ~/.cache/scarecrow on the machine running tests.
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
-        patch("scarecrow.audio_tap.create_system_tap", return_value=None),
+        patch("scarecrow.audio_tap.create_mic_tap_aggregate", return_value=None),
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
         patch("scarecrow.__main__._wait_for_enter_or_timeout"),
@@ -139,7 +139,7 @@ def test_main_registers_sigterm_handler_that_triggers_cleanup(tmp_path: Path) ->
     with (
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
-        patch("scarecrow.audio_tap.create_system_tap", return_value=None),
+        patch("scarecrow.audio_tap.create_mic_tap_aggregate", return_value=None),
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
         patch("scarecrow.__main__._wait_for_enter_or_timeout"),
@@ -197,7 +197,6 @@ def test_main_builds_mic_tap_aggregate_before_scarecrow_app(tmp_path: Path) -> N
     with (
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
-        patch("scarecrow.audio_tap.create_system_tap", return_value=None),
         patch(
             "scarecrow.audio_tap.create_mic_tap_aggregate",
             side_effect=_fake_create_mic_tap,
@@ -216,123 +215,10 @@ def test_main_builds_mic_tap_aggregate_before_scarecrow_app(tmp_path: Path) -> N
     assert kwargs["mic_tap_handle"] is sentinel_handle
 
 
-def test_main_tee_path_does_not_create_standalone_tap(tmp_path: Path) -> None:
-    """Tee startup creates only the mic+tap aggregate process tap."""
-    from scarecrow import __main__, config
-
-    sentinel_handle = object()
-    fake_transcriber = MagicMock()
-    fake_transcriber.prepare.return_value = None
-    fake_transcriber.preload_batch_model.return_value = None
-    fake_app = MagicMock()
-    fake_app.run.side_effect = KeyboardInterrupt()
-    fake_app._discard_mode = False
-    fake_app._shutdown_summary = ""
-
-    with (
-        patch.object(config.config, "SYS_SOURCE", "tee"),
-        patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
-        patch("scarecrow.__main__.Path.home", return_value=tmp_path),
-        patch("scarecrow.audio_tap.create_system_tap") as mock_create_system_tap,
-        patch(
-            "scarecrow.audio_tap.create_mic_tap_aggregate",
-            return_value=sentinel_handle,
-        ),
-        patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
-        patch("scarecrow.app.ScarecrowApp", return_value=fake_app) as mock_app_cls,
-        patch("scarecrow.__main__._wait_for_enter_or_timeout"),
-    ):
-        __main__.main()
-
-    mock_create_system_tap.assert_not_called()
-    _, kwargs = mock_app_cls.call_args
-    assert kwargs["tap_handle"] is None
-    assert kwargs["mic_tap_handle"] is sentinel_handle
-
-
-def test_main_revalidates_tap_handle_after_mic_tap_creation(tmp_path: Path) -> None:
-    """tap_handle must be re-validated AFTER create_mic_tap_aggregate() runs,
-    and the REVALIDATED handle (not the original) must reach ScarecrowApp.
-
-    Regression guard (2026-07-22 sys-audio-silence follow-up): creating the
-    mic+tap aggregate can force its own PortAudio re-init, which rebuilds
-    the device list and can silently renumber the system tap's
-    already-resolved device_index. Confirmed via headless repro: an index
-    resolved before that re-init pointed at the WRONG (new) device
-    afterward. revalidate_tap_index() must run between the two creates and
-    ScarecrowApp, and its result — not the stale original — must be used.
-    """
-    from scarecrow import __main__
-    from scarecrow.audio_tap import TapHandle
-
-    call_order: list[str] = []
-    original_handle = TapHandle(
-        tap_id=1, aggregate_id=2, device_index=7, device_name="Scarecrow Tap orig"
-    )
-    revalidated_handle = TapHandle(
-        tap_id=1, aggregate_id=2, device_index=8, device_name="Scarecrow Tap orig"
-    )
-
-    def _fake_create_system_tap(*args, **kwargs):
-        call_order.append("create_system_tap")
-        return original_handle
-
-    def _fake_create_mic_tap(*args, **kwargs):
-        call_order.append("create_mic_tap_aggregate")
-        return object()
-
-    def _fake_revalidate(handle):
-        call_order.append("revalidate_tap_index")
-        assert handle is original_handle
-        return revalidated_handle
-
-    fake_transcriber = MagicMock()
-    fake_transcriber.prepare.return_value = None
-    fake_transcriber.preload_batch_model.return_value = None
-    fake_app = MagicMock()
-    fake_app.run.side_effect = KeyboardInterrupt()
-    fake_app._discard_mode = False
-    fake_app._shutdown_summary = ""
-
-    def _fake_app_ctor(*args, **kwargs):
-        call_order.append("ScarecrowApp")
-        return fake_app
-
-    with (
-        patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
-        patch("scarecrow.__main__.Path.home", return_value=tmp_path),
-        patch(
-            "scarecrow.audio_tap.create_system_tap",
-            side_effect=_fake_create_system_tap,
-        ),
-        patch(
-            "scarecrow.audio_tap.create_mic_tap_aggregate",
-            side_effect=_fake_create_mic_tap,
-        ),
-        patch(
-            "scarecrow.audio_tap.revalidate_tap_index",
-            side_effect=_fake_revalidate,
-        ),
-        patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
-        patch("scarecrow.app.ScarecrowApp", side_effect=_fake_app_ctor) as mock_app_cls,
-        patch("scarecrow.__main__._wait_for_enter_or_timeout"),
-    ):
-        __main__.main()
-
-    assert call_order == [
-        "create_system_tap",
-        "create_mic_tap_aggregate",
-        "revalidate_tap_index",
-        "ScarecrowApp",
-    ], f"got order: {call_order}"
-    _, kwargs = mock_app_cls.call_args
-    assert kwargs["tap_handle"] is revalidated_handle
-
-
 def test_main_warns_when_sys_audio_creation_fails(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """P2·2.3 / plan item 9: create_system_tap() returning None (e.g. because
+    """P2·2.3 / plan item 9: create_mic_tap_aggregate() returning None (e.g. because
     _find_sounddevice_index() hit a PortAudio reinit failure) must now
     surface a user-visible warning on the startup banner, not just a
     file-only log.warning(). Regression guard for the silent-degradation
@@ -354,7 +240,7 @@ def test_main_warns_when_sys_audio_creation_fails(
         patch("sys.argv", ["scarecrow"]),
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
-        patch("scarecrow.audio_tap.create_system_tap", return_value=None),
+        patch("scarecrow.audio_tap.create_mic_tap_aggregate", return_value=None),
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
         patch("scarecrow.__main__._wait_for_enter_or_timeout"),
@@ -365,13 +251,11 @@ def test_main_warns_when_sys_audio_creation_fails(
     assert "System audio: unavailable" in captured.err
 
 
-def test_main_does_not_warn_when_sys_audio_explicitly_disabled(
+def test_main_no_sys_audio_still_prebuilds_aec_aggregate_without_sys_warning(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """--no-sys-audio is a deliberate user choice, not a degraded-capability
-    failure — it must NOT print the same "unavailable" warning, and
-    create_system_tap() must not even be attempted.
-    """
+    """--no-sys-audio disables archival output, but AEC still uses the
+    pre-created mic+tap aggregate and must not emit a sys-output warning."""
     from scarecrow import __main__
 
     fake_transcriber = MagicMock()
@@ -386,14 +270,14 @@ def test_main_does_not_warn_when_sys_audio_explicitly_disabled(
         patch("sys.argv", ["scarecrow", "--no-sys-audio"]),
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
-        patch("scarecrow.audio_tap.create_system_tap") as mock_create_tap,
+        patch("scarecrow.audio_tap.create_mic_tap_aggregate") as mock_create_tap,
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
         patch("scarecrow.__main__._wait_for_enter_or_timeout"),
     ):
         __main__.main()
 
-    mock_create_tap.assert_not_called()
+    mock_create_tap.assert_called_once_with()
     captured = capsys.readouterr()
     assert "System audio: unavailable" not in captured.err
 
@@ -421,7 +305,6 @@ def test_main_warns_when_mic_tap_creation_fails(
         patch("sys.argv", ["scarecrow"]),
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
-        patch("scarecrow.audio_tap.create_system_tap", return_value=None),
         patch("scarecrow.audio_tap.create_mic_tap_aggregate", return_value=None),
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
@@ -447,7 +330,7 @@ def test_main_calls_preload_batch_model(tmp_path: Path) -> None:
     with (
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
-        patch("scarecrow.audio_tap.create_system_tap", return_value=None),
+        patch("scarecrow.audio_tap.create_mic_tap_aggregate", return_value=None),
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
         patch("scarecrow.__main__._wait_for_enter_or_timeout"),
@@ -563,7 +446,7 @@ def test_main_handles_preload_batch_model_failure(tmp_path: Path) -> None:
     with (
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
-        patch("scarecrow.audio_tap.create_system_tap", return_value=None),
+        patch("scarecrow.audio_tap.create_mic_tap_aggregate", return_value=None),
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.__main__._wait_for_enter_or_timeout"),
         pytest.raises(SystemExit) as exc_info,
@@ -834,7 +717,7 @@ def _run_main_isolated(tmp_path: Path, argv: list[str]) -> None:
         patch("sys.argv", argv),
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
-        patch("scarecrow.audio_tap.create_system_tap", return_value=None),
+        patch("scarecrow.audio_tap.create_mic_tap_aggregate", return_value=None),
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
         patch("scarecrow.__main__._wait_for_enter_or_timeout"),

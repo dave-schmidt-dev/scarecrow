@@ -44,9 +44,6 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-_SYSTEM_AUDIO_SOURCE_PATHS = frozenset(("standalone", "tee"))
-
-
 BATCH_INTERVAL_SECONDS = config.BATCH_INTERVAL
 RICHLOG_MAX_LINES = 500
 
@@ -307,35 +304,6 @@ class ContextMenuScreen(ModalScreen[str | None]):
             opts.append(Option(f"{marker}{name}", id=f"input_device:{dev_id}"))
         return opts
 
-    def _build_sys_source_options(self) -> list[Option | None]:
-        """Build sys-source focus options: System-wide + up to 8 running apps.
-
-        Section is empty when sys capture is not active or no tap exists.  The
-        caller (``compose``) is responsible for gating display \u2014 this method
-        just returns the option list when invoked.
-        """
-        from scarecrow.audio_tap import list_audio_processes
-
-        app: ScarecrowApp = self.app  # type: ignore[assignment]
-        active_pid = app._sys_focus_pid
-
-        opts: list[Option | None] = []
-        sys_wide_marker = "\u2022 " if active_pid is None else "  "
-        opts.append(Option(f"{sys_wide_marker}System-wide", id="sys_focus:none"))
-
-        try:
-            processes = list_audio_processes()
-        except Exception:
-            log.warning("Failed to enumerate audio processes", exc_info=True)
-            processes = []
-
-        for proc in processes:
-            marker = "\u2022 " if proc.pid == active_pid else "  "
-            opts.append(
-                Option(f"{marker}{proc.display_name}", id=f"sys_focus:{proc.pid}")
-            )
-        return opts
-
     def compose(self) -> ComposeResult:
         if self._source is not None:
             options: list[Option | None] = self._build_source_options(self._source, "")
@@ -353,13 +321,6 @@ class ContextMenuScreen(ModalScreen[str | None]):
                     None,  # separator
                     Option("  \u2501 Input \u2501", id="_header_input"),
                     *input_opts,
-                ]
-            app: ScarecrowApp = self.app  # type: ignore[assignment]
-            if app._sys_capture is not None and app._tap_handle is not None:
-                options += [
-                    None,  # separator
-                    Option("  \u2501 Sys source \u2501", id="_header_sys_source"),
-                    *self._build_sys_source_options(),
                 ]
         yield OptionList(*options)
 
@@ -402,9 +363,6 @@ class ScarecrowApp(App[None]):
         Binding("ctrl+q", "quit", "Quit", show=True),
         Binding("ctrl+shift+q", "quick_quit", "Quick Quit", show=True),
         Binding("ctrl+shift+d", "discard_quit", "Discard", show=True),
-        Binding(
-            "ctrl+shift+g", "force_aec_giveup", "Force AEC give-up (debug)", show=False
-        ),
     ]
 
     # VAD sensitivity presets: input gain multiplier
@@ -445,7 +403,6 @@ class ScarecrowApp(App[None]):
         sys_audio: bool = True,
         mic_muted: bool = False,
         sys_muted: bool = False,
-        tap_handle: object | None = None,
         mic_tap_handle: object | None = None,
         session_dir_name: str | None = None,
         debug: bool = False,
@@ -457,8 +414,7 @@ class ScarecrowApp(App[None]):
         # (single source of truth). None → Session stamps its own creation
         # time (unchanged behavior for tests / direct construction).
         self._session_dir_name: str | None = session_dir_name
-        # --debug launch flag; gates hidden debug-only keybindings (e.g.
-        # force-AEC-give-up). Default False for tests / direct construction.
+        # --debug launch flag retained for diagnostic logging.
         self._debug: bool = debug
         self._session: Session | None = None
         self._audio_recorder: AudioRecorder | None = None
@@ -549,39 +505,8 @@ class ScarecrowApp(App[None]):
         # is flushed through the normal mic submit path instead of being
         # silently dropped. See ``_discard_raw_if_aec_alive`` docstring.
         self._pending_raw_flush: bool = False
-        self._sys_audio_requested = sys_audio
-        self._sys_standalone_active = False
-        self._sys_tee_active = False
-        self._sys_audio_enabled = False
+        self._sys_audio_enabled = sys_audio
         self._sys_capture: SystemAudioCapture | None = None
-        # _check_sys_capture_loss's own recovery state — mirrors the AEC
-        # tier-1 fields above (backoff timestamp, warn-once latch, give-up
-        # counter/abandon latch), scoped to the standalone sys-only Process
-        # Tap capture instead of the mic+tap aggregate. See Task A.2 in
-        # .plans/scarecrow/sys-audio-silent-death-fix-2026-07-23-tasks.md.
-        self._last_sys_capture_recovery_time: float = 0.0
-        self._sys_capture_recovery_failing: bool = False
-        self._sys_capture_recovery_failures: int = 0
-        self._sys_capture_recovery_abandoned: bool = False
-        # Sys-capture analogue of _aec_alive_since (see above): gates the
-        # sys give-up-counter reset on a SUSTAINED alive-run so a flap can't
-        # keep resetting _sys_capture_recovery_failures to 0.
-        self._sys_capture_alive_since: float | None = None
-        # Task B.1 analogue of ``_aec_last_alive_state`` (see above), scoped
-        # to the standalone sys capture: lets ``_check_sys_capture_loss``
-        # detect an ``is_alive`` flip for transition-only diagnostic logging.
-        self._sys_capture_last_alive_state: bool | None = None
-        # Task B.1: per-tick mutual-kill settle-grace state. Restarting one
-        # CoreAudio Process-Tap aggregate (sys capture / AEC aggregate) HAL-kills
-        # the other's stream; _tick runs sys recovery then aec recovery, so a sys
-        # restart can kill a live AEC whose own watchdog would then restart it the
-        # SAME tick (within-tick ping-pong). _tick snapshots each aggregate's
-        # liveness at tick top and records which siblings restart during the tick;
-        # a watchdog defers ONE tick when its sibling restarted this tick AND it
-        # was alive at tick start (mutual-kill signature) — never when it was
-        # already dead at tick start (independent death, CV-1). Reset every tick.
-        self._tick_restarted_aggregates: set[str] = set()
-        self._tick_start_alive: dict[str, bool] = {"sys": False, "aec": False}
         self._transcriber: Transcriber | None = transcriber
         self._status_message: str = ""
         self._status_is_error = False
@@ -638,15 +563,11 @@ class ScarecrowApp(App[None]):
         self._current_segment: int = 1
         self._rotation_pending: bool = False
         self._rotation_poll_count: int = 0
-        self._sys_focus_miss_count: int = (
-            0  # consecutive polls that missed the focused PID
-        )
         self._sys_device_id: int | None = None
-        self._tap_handle = tap_handle  # TapHandle from audio_tap.py (pre-created)
         # MicTapHandle from audio_tap.py, pre-created in __main__ (before any
         # sounddevice stream opens) so EchoCancelledCapture.start() doesn't
-        # have to build it itself mid-_start_recording, after the raw mic and
-        # sys-tap streams already exist. Consumed (set to None) the first
+        # have to build it itself mid-_start_recording, after the raw mic
+        # stream already exists. Consumed (set to None) the first
         # time _start_recording constructs an EchoCancelledCapture — it's a
         # one-shot handle for THIS process's first session only; any later
         # rebuild (_build_fresh_aec) always builds its own fresh aggregate.
@@ -659,7 +580,6 @@ class ScarecrowApp(App[None]):
         self._tee_sample_rate: int | None = (
             int(initial_tee_rate) if initial_tee_rate is not None else None
         )
-        self._sys_focus_pid: int | None = None  # None = system-wide; writer: Task 3.1
         self._mic_device_id: int | None = None  # tracks active mic device for menu
         # CoreAudio device count at the last PortAudio (re)sync. CoreAudio is
         # always live; PortAudio caches its list at init, so a change here means
@@ -687,54 +607,18 @@ class ScarecrowApp(App[None]):
         self._grid_repin_ticks: int = 0
         self._grid_repin_last_max: float = -1.0
 
-        self._assert_system_audio_source()
         # One stable object is shared by the cold-start AEC and every fresh
         # AEC replacement. Only its target is mutated as tee writers change.
-        self._far_sink_holder = FarFrameSinkHolder(required=self._sys_tee_active)
-
-    def _assert_system_audio_source(self) -> None:
-        """Select one system-audio path, or explicitly disable system audio.
-
-        Keep source selection separate from the standalone construction flag:
-        tee sessions use the aggregate writer below, never the standalone tap.
-        """
-        source_path = self._cfg.SYS_SOURCE
-        if source_path not in _SYSTEM_AUDIO_SOURCE_PATHS:
-            raise ValueError(
-                f"SYS_SOURCE must be exactly 'standalone' or 'tee', got {source_path!r}"
-            )
-
-        standalone_active = self._sys_audio_requested and source_path == "standalone"
-        tee_active = self._sys_audio_requested and source_path == "tee"
-        if self._sys_audio_requested:
-            if not (standalone_active ^ tee_active):
-                raise AssertionError(
-                    "system-audio source paths must be standalone XOR tee"
-                )
-            assert standalone_active ^ tee_active
-            active_path = source_path
-        else:
-            if standalone_active or tee_active:
-                raise AssertionError(
-                    "--no-sys-audio must disable both system-audio source paths"
-                )
-            active_path = "disabled"
-
-        self._sys_standalone_active = standalone_active
-        self._sys_tee_active = tee_active
-        self._sys_audio_enabled = standalone_active or tee_active
-        log.info("System audio source path: %s", active_path)
+        self._far_sink_holder = FarFrameSinkHolder(required=self._sys_audio_enabled)
 
     def _set_far_sink_target(self, sys_capture) -> None:
         """Atomically point the stable tee holder at the current writer."""
-        if not self._sys_tee_active:
+        if not self._sys_audio_enabled:
             return
         target = None if sys_capture is None else sys_capture.ingest_frames
         self._far_sink_holder.target = target
         if target is None:
-            self._show_error(
-                "System audio unavailable in tee mode (aggregate sink missing; INV-6)"
-            )
+            self._show_error("System audio unavailable (aggregate sink missing; INV-6)")
 
     def _aggregate_sample_rate(self) -> int | None:
         """Return the live aggregate rate used by tee archive writers."""
@@ -754,13 +638,16 @@ class ScarecrowApp(App[None]):
         sample_rate = getattr(handle, "sample_rate", None)
         if sample_rate is not None:
             self._tee_sample_rate = int(sample_rate)
+        device_index = getattr(handle, "device_index", None)
+        if device_index is not None:
+            self._sys_device_id = int(device_index)
 
     def _stop_replaced_sys_capture_off_loop(
         self, old_sys_capture, new_sys_capture, *, label: str
     ) -> None:
         """Stop a replaced tee writer after the holder swap, off the loop."""
         if (
-            not self._sys_tee_active
+            not self._sys_audio_enabled
             or old_sys_capture is None
             or old_sys_capture is new_sys_capture
         ):
@@ -772,7 +659,7 @@ class ScarecrowApp(App[None]):
 
     def _clear_far_sink_target(self) -> None:
         """Clear the tee holder without treating an intentional gap as loss."""
-        if self._sys_tee_active:
+        if self._sys_audio_enabled:
             self._far_sink_holder.target = None
 
     def _record_aec_gap_event(self, event: dict[str, object]) -> None:
@@ -826,11 +713,11 @@ class ScarecrowApp(App[None]):
         """Open accounting for the far-audio hole caused by tier-2 AEC.
 
         We account instead of buffering across rebuild. Before unification,
-        standalone tap recovery made AEC recovery invisible to system audio;
+        before unification, independent system capture hid AEC recovery;
         after unification, each routine tier-2 recovery punches a hole in the
         archive, so the gap must be explicit and sample-rate based.
         """
-        if not self._sys_tee_active or self._sys_capture is None:
+        if not self._sys_audio_enabled or self._sys_capture is None:
             return None
         sys_capture = self._sys_capture
         event = sys_capture.begin_aec_gap()
@@ -847,24 +734,6 @@ class ScarecrowApp(App[None]):
         event = sys_capture.end_aec_gap(outcome)
         if event is not None:
             self._record_aec_gap_event(event)
-
-    def _release_standalone_tap_for_tee(self) -> None:
-        """Release the pre-created standalone tap when tee is selected."""
-        if not self._sys_tee_active or self._tap_handle is None:
-            return
-
-        handle = self._tap_handle
-        try:
-            from scarecrow.audio_tap import destroy_system_tap
-
-            destroy_system_tap(handle)
-        except Exception as exc:
-            raise RuntimeError(
-                "tee source selected but the standalone system-audio tap "
-                "could not be released"
-            ) from exc
-        self._tap_handle = None
-        log.info("System audio source path: tee (standalone tap released)")
 
     def compose(self) -> ComposeResult:
         yield InfoBar(id="info-bar")
@@ -895,18 +764,11 @@ class ScarecrowApp(App[None]):
     )
 
     def on_mount(self) -> None:
-        self._assert_system_audio_source()
-        self._release_standalone_tap_for_tee()
         # Read/clear before _start_recording() creates *this* run's session,
         # so a prior run's pending-batch marker is reported even if this
         # run's preflight check fails below.
         self._check_pending_batch_marker()
         self._tick_timer = self.set_interval(1, self._tick, pause=True)
-        self._sys_focus_watch_timer = self.set_interval(
-            self._cfg.SYS_FOCUS_WATCH_INTERVAL_SECONDS,
-            self._poll_sys_focus,
-            pause=True,
-        )
         self._sync_info_bar()
         # Auto-scroll handling lives in _refresh_grid via a manual
         # ``is_vertical_scroll_end`` check (plan §7 fallback path);
@@ -1016,17 +878,11 @@ class ScarecrowApp(App[None]):
     # recovery for the rest of the session instead of re-churning the shared
     # aggregate every _AEC_FULL_REBUILD_BACKOFF seconds indefinitely.
     _AEC_MAX_REBUILD_ATTEMPTS: ClassVar[int] = 3
-    # Give-up backstop for _check_sys_capture_loss, mirroring
-    # _AEC_MAX_REBUILD_ATTEMPTS. Single-tier (revalidate_tap_index +
-    # restart_stream only, no full CoreAudio tap rebuild — see that
-    # method's docstring), so this counts consecutive recovery attempts,
-    # not rebuild dispatches.
-    _SYS_CAPTURE_MAX_RECOVERY_ATTEMPTS: ClassVar[int] = 3
     # Flap-aware give-up (2026-07-23 BT-output-switch storm). After a
-    # Bluetooth output-route switch, sys-capture and AEC recovery were each
+    # Bluetooth output-route switch, aggregate-backed AEC recovery was
     # observed to briefly succeed (real callbacks resume) then die again every
-    # ~2-4s, forever — the two Process-Tap aggregate streams killing each
-    # other's stream on restart in a ping-pong (raw mic, a plain device,
+    # few seconds, forever — a restart ping-pong on the shared aggregate (the
+    # raw mic, a plain device,
     # unaffected). The give-up counters above reset on ANY confirmed-alive
     # tick, so a flap reset them every cycle and NEVER reached the cap: the
     # storm had no natural end. Fix: only reset a give-up counter after the
@@ -1260,31 +1116,8 @@ class ScarecrowApp(App[None]):
     def _tick(self) -> None:
         if self._recording_start_time is not None:
             self._elapsed = int(time.monotonic() - self._recording_start_time)
-        # Task B.1: snapshot each Process-Tap aggregate's liveness at tick top
-        # and clear the per-tick sibling-restart ledger, BEFORE any watchdog
-        # runs. "Alive" mirrors each watchdog's own compound liveness predicate
-        # (is_alive AND has_received_callback) — a FRESH read, never the stored
-        # _*_last_alive_state (that holds LAST tick's value; an independent death
-        # landing between ticks would then wrongly read as alive-at-start and get
-        # deferred, regressing CV-1).
-        self._tick_restarted_aggregates = set()
-        sys_cap = self._sys_capture
-        aec_cap = self._aec_capture
-        self._tick_start_alive = {
-            "sys": bool(
-                sys_cap is not None
-                and sys_cap.is_alive
-                and sys_cap.has_received_callback
-            ),
-            "aec": bool(
-                aec_cap is not None
-                and aec_cap.is_alive
-                and aec_cap.has_received_callback
-            ),
-        }
         self._check_recorder_warnings()
         self._check_device_loss()
-        self._check_sys_capture_loss()
         self._recover_aec_if_dead()
         if self.state is AppState.RECORDING:
             self._check_segment_boundary()
@@ -1374,21 +1207,17 @@ class ScarecrowApp(App[None]):
         old_mic_recorder = self._audio_recorder
         old_sys_capture = self._sys_capture
         mic_device_id = self._mic_device_id
-        tap_handle = self._tap_handle
         next_seg = self._current_segment + 1
 
         # A.1a: bump-then-snapshot the rebuild generation for this dispatch.
         self._rebuild_generation += 1
         _generation = self._rebuild_generation
 
-        tee_sample_rate = self._aggregate_sample_rate()
+        aggregate_sample_rate = self._aggregate_sample_rate()
 
         def build_recorders(*args, **kwargs):
             return self._build_recorders_for_segment(
-                *args,
-                tee_active=self._sys_tee_active,
-                aggregate_sample_rate=tee_sample_rate,
-                **kwargs,
+                *args, aggregate_sample_rate=aggregate_sample_rate, **kwargs
             )
 
         def _blocking():
@@ -1399,8 +1228,6 @@ class ScarecrowApp(App[None]):
                 build_recorders,
                 next_seg,
                 mic_device_id,
-                tap_handle,
-                defer_sys_stop=self._sys_tee_active,
             )
             return built.mic_recorder, built.sys_capture
 
@@ -1442,11 +1269,6 @@ class ScarecrowApp(App[None]):
                     sys_capture,
                     label="finalize_rotation",
                 )
-                # Fresh sys instance: clear its per-instance alive-run clock so
-                # a matured _sys_capture_alive_since from the replaced instance
-                # can't reset the give-up budget on the new one's first tick.
-                self._sys_capture_alive_since = None
-
                 # Re-apply current mute state (builder doesn't — it's worker-safe
                 # and touches no self.* state).
                 if self._mic_muted and self._audio_recorder is not None:
@@ -1582,17 +1404,17 @@ class ScarecrowApp(App[None]):
         """Detect audio device change or loss and restart stream.
 
         2026-07-23 follow-up (TASKS.md): wires ``has_received_callback`` into
-        the liveness decision, mirroring ``_check_sys_capture_loss`` /
-        ``_recover_aec_if_dead`` — both require ``is_alive/has_received_
-        callback``-style proof before treating a capture as healthy, because
+        the liveness decision, matching the AEC watchdog's requirement for
+        ``is_alive/has_received_callback``-style proof before treating a
+        capture as healthy, because
         ``seconds_since_last_callback`` returns a hardcoded ``0.0`` sentinel
         (masked as "not stale") until the very first real callback arrives
         (see ``AudioRecorder.seconds_since_last_callback``). Without this,
         a mic that never produces a single callback — dead from the start —
         looks permanently healthy and this watchdog never fires.
 
-        This is NOT a naive port of the AEC/sys AND-gate: ``AudioRecorder``
-        has no ``is_alive`` and, unlike ``SystemAudioCapture.restart_stream``,
+        This is NOT a naive port of the AEC liveness gate: ``AudioRecorder``
+        has no ``is_alive`` and, unlike the aggregate-fed system writer,
         its own ``restart_stream()`` DOES stamp ``_last_callback_time`` to a
         real timestamp (recorder.py), so ``stale`` alone already self-resolves
         correctly after any restart. But ``restart_stream()`` also resets
@@ -1603,9 +1425,8 @@ class ScarecrowApp(App[None]):
         sys pattern instead: a per-instance warm-up clock
         (``AudioRecorder._start_monotonic``, stamped fresh in ``start()``/
         ``restart_stream()``) gives an unproven stream the same widened
-        ``threshold`` grace before it's flagged, exactly as
-        ``_check_sys_capture_loss`` grades against ``sys_capture.
-        _start_monotonic``. Once ``has_received_callback`` is True, behavior
+        ``threshold`` grace before it's flagged. Once
+        ``has_received_callback`` is True, behavior
         is unchanged from before this fix (plain staleness check).
 
         2026-07-31 follow-up (#37 fast-detect): a valid-pointer stream
@@ -1638,8 +1459,8 @@ class ScarecrowApp(App[None]):
         not-has_callback warm-up grace, and the plain slow-staleness path)
         is reachable and behaves exactly as before for streams it doesn't
         apply to. Raw ``AudioRecorder`` only -- deliberately NOT extended to
-        AEC/sys aggregates (faster aggregate restarts amplify the confirmed
-        tier-1/tier-2 mutual-kill, and ``EchoCancelledCapture`` is stubbed
+        the aggregate-backed system writer (the AEC watchdog owns aggregate
+        recovery, and ``EchoCancelledCapture`` is stubbed
         ``is_alive=False`` in conftest.py so no hermetic test would catch a
         regression there).
         """
@@ -1662,7 +1483,7 @@ class ScarecrowApp(App[None]):
         # closed 2026-08-01 after it froze the TUI on live hardware (see
         # TASKS.md).
         if self._rotation_pending:
-            # A teardown/rebuild worker (device switch, rotation, sys-focus,
+            # A teardown/rebuild worker (device switch, rotation,
             # device-refresh, or this function's own off-loop restart) owns
             # the recorders right now. Touching them here would race it.
             return
@@ -1707,8 +1528,8 @@ class ScarecrowApp(App[None]):
         device_changed = self._audio_recorder.default_device_changed
         stale = self._audio_recorder.seconds_since_last_callback
         has_callback = self._audio_recorder.has_received_callback
-        # #34 fast-detect: a PortAudio reinit (forced by create_mic_tap_
-        # aggregate/create_system_tap on a device-cache miss, audio_tap.py)
+        # #34 fast-detect: a PortAudio reinit (forced by aggregate discovery
+        # on a device-cache miss, audio_tap.py)
         # can kill this raw stream during the tier-2 AEC rebuild path
         # (_recover_aec_if_dead) without changing the net device count —
         # the aggregate it creates AND destroys nets zero, so the topology-
@@ -1755,8 +1576,8 @@ class ScarecrowApp(App[None]):
         ):
             return
         if not device_changed and not has_callback and not stream_dead:
-            # Not yet proven alive this instance (mirrors _check_sys_capture_
-            # loss's cold-start grace) — grade against this recorder's own
+            # Not yet proven alive this instance — grade against this
+            # recorder's own
             # warm-up clock rather than `stale`, which is masked to 0.0 until
             # the first real callback ever arrives.
             now = time.monotonic()
@@ -1823,263 +1644,13 @@ class ScarecrowApp(App[None]):
             _blocking, _done, on_error=_err, label="raw_mic_restart"
         )
 
-    def _check_sys_capture_loss(self) -> None:
-        """Recover the standalone sys-audio capture when it has gone dead mid-session.
-
-        2026-07-23 sys-audio-silent-death fix, Task A.2. Root cause: the
-        standalone sys-only Process Tap (``self._tap_handle`` /
-        ``self._sys_capture``, used for archival) is rebuilt differently from
-        the mic+tap AEC aggregate on a mid-session device-topology refresh.
-        ``_sync_audio_devices_if_stale`` runs ``devices.refresh_devices()``
-        (which opens a fresh sys stream against a re-resolved index) and THEN
-        ``_build_fresh_aec()`` — whose new ``EchoCancelledCapture`` typically
-        constructs a brand-new mic+tap aggregate not yet in PortAudio's
-        device cache, forcing a SECOND ``sd._terminate()``/``sd._initialize()``
-        cycle. That second re-init silently kills every other already-open
-        ``sounddevice`` stream in the process (proven by
-        ``scripts/repro_portaudio_reinit_kills_streams.py``) — including the
-        sys stream ``refresh_devices()`` just opened moments earlier. The raw
-        mic recorder suffers the identical kill but recovers because
-        ``_check_device_loss`` is already wired into ``_tick`` and calls its
-        own ``restart_stream()``; the sys capture had no equivalent watchdog,
-        so once killed it stayed silent for the rest of the session (owner
-        hardware test, 2026-07-23, ``audio_sys_seg3.flac`` = 114-byte empty
-        FLAC container).
-
-        Single-tier recovery (deliberately, unlike AEC's two-tier design):
-        ``revalidate_tap_index(self._tap_handle)`` re-scans the tap's
-        PortAudio index by name (cheap, on-loop, no CoreAudio object
-        touched) and ``SystemAudioCapture.restart_stream()`` reopens ONLY
-        the sys capture's own stream against that index — mirroring
-        ``_check_device_loss`` calling the raw recorder's ``restart_stream()``
-        directly for the identical class of same-topology callback-staleness
-        stall. There is no tier-2 full tap rebuild here: nothing else shares
-        this tap's CoreAudio object the way the raw mic shares AEC's
-        aggregate, so there is no disruptive-churn hazard to defer against,
-        and the plan deliberately scopes a full ``rebuild_system_tap()``
-        escalation out of this task pending the owner hardware re-test
-        (Task A.3) confirming whether the lighter recovery is sufficient.
-
-        Cold-start / warm-up grace: mirrors ``_check_device_loss``'s and
-        ``_recover_aec_if_dead``'s 10s leniency during the first 10 seconds
-        of a session, applied against THIS capture instance's own
-        ``_start_monotonic`` (per-instance only — deliberately NOT also
-        gated on session ``_elapsed``; the two are mutually exclusive and
-        only the per-instance one is correct once the capture has already
-        been restarted mid-session).
-
-        Give-up backstop: mirrors ``_aec_full_rebuild_failures`` /
-        ``_AEC_MAX_REBUILD_ATTEMPTS`` / ``_aec_recovery_abandoned``. Counts
-        consecutive recovery attempts (revalidate+restart, or a failed
-        revalidate alone) that have not yet reached a confirmed-alive
-        capture; once it reaches ``_SYS_CAPTURE_MAX_RECOVERY_ATTEMPTS``,
-        recovery is abandoned for the rest of THIS session — no more
-        attempts, one clearly distinct warning naming the audio menu as a
-        manual fallback (SR-4: a named scope boundary, not a dead end).
-        The counter resets only after a SUSTAINED alive-run
-        (``_sys_capture_alive_since`` held ``_RECOVERY_STABLE_SECONDS``), NOT
-        on the first alive tick: the 2026-07-23 BT-output-switch storm made
-        this capture flap (briefly revive after each restart, then die again
-        within a couple seconds — sys and AEC recovery killing each other's
-        Process-Tap aggregate stream), and an instant reset let each brief
-        revival zero the counter so it never gave up. A genuine recovery
-        stays alive and resets the budget; ``_start_recording`` resets both
-        it and the abandon latch for a genuinely new session.
-        """
-        if self.state is not AppState.RECORDING or self._rotation_pending:
-            return
-        if not self._sys_standalone_active:
-            return
-        if self._sys_muted:
-            return
-        if self._sys_capture_recovery_abandoned:
-            return
-
-        sys_capture = self._sys_capture
-        if sys_capture is None:
-            return
-
-        now = time.monotonic()
-        # Grade this capture from its own start clock. A replacement capture
-        # must not inherit the session's already-expired warm-up window.
-        threshold = self._warmup_threshold(sys_capture._start_monotonic, now)
-
-        if sys_capture.is_alive and sys_capture.has_received_callback:
-            # Task B.1 (2026-07-23 BT-switch diagnostics): transition-only
-            # is_alive-flip logging. Fires once, only on a False->True flip
-            # of the combined "proven alive" reading -- never on every
-            # steady-state alive tick, and distinct in wording from the
-            # "confirmed alive" line below. Schema: tag=<sys|aec>
-            # event=alive_flip from=<bool> to=<bool> t=<time.monotonic()
-            # seconds, ms precision> -- lets this watchdog's and the AEC
-            # watchdog's independent log lines be interleaved on one
-            # timeline by timestamp. See _recover_aec_if_dead's mirrored
-            # block for the AEC-side analogue.
-            if self._sys_capture_last_alive_state is False:
-                log.debug(
-                    "watchdog tag=sys event=alive_flip from=False to=True t=%.3f",
-                    now,
-                )
-            self._sys_capture_last_alive_state = True
-            # Flap-aware reset (2026-07-23 BT-switch storm): a brief revival
-            # that dies again within _RECOVERY_STABLE_SECONDS must NOT clear
-            # the give-up budget, or a capture that keeps flapping every few
-            # seconds resets the counter every cycle and never gives up. Only
-            # a SUSTAINED alive-run clears it.
-            if self._sys_capture_alive_since is None:
-                self._sys_capture_alive_since = now
-                if self._sys_capture_recovery_failing:
-                    log.debug("Sys capture confirmed alive after recovery attempt")
-            elif now - self._sys_capture_alive_since >= self._RECOVERY_STABLE_SECONDS:
-                self._sys_capture_recovery_failing = False
-                self._sys_capture_recovery_failures = 0
-            return
-        # Not alive this tick — transition-only flip logging (see above),
-        # then restart the stability clock so a later brief revival counts
-        # from scratch (a flap never matures the clock).
-        if self._sys_capture_last_alive_state is True:
-            log.debug(
-                "watchdog tag=sys event=alive_flip from=True to=False t=%.3f",
-                now,
-            )
-        self._sys_capture_last_alive_state = False
-        self._sys_capture_alive_since = None
-        if now - sys_capture._start_monotonic < threshold:
-            # Still within this instance's own warm-up window.
-            return
-
-        # Task B.1 settle-grace: if the SIBLING AEC aggregate was restarted
-        # earlier THIS tick and this sys capture was alive at tick start, its
-        # death is attributable to that restart (mutual kill) — defer one tick
-        # to let it settle. Full no-op (CV-3): no backoff stamp, no give-up
-        # increment, no warn. Placed before the backoff stamp (CV-2) so the
-        # unstamped timer retries next tick. NOT deferred if it was already dead
-        # at tick start (independent death — CV-1). (Given _tick's sys→aec order
-        # this sys-side branch is currently dormant — "aec" is never yet in the
-        # ledger when sys runs — but the primitive is coded symmetrically so it
-        # stays correct if the tick order ever changes.)
-        if "aec" in self._tick_restarted_aggregates and self._tick_start_alive["sys"]:
-            log.debug(
-                "watchdog tag=sys event=settle_defer (sibling aec restarted this tick)"
-            )
-            return
-
-        if now - self._last_sys_capture_recovery_time < self._DEVICE_LOSS_THRESHOLD:
-            return
-        self._last_sys_capture_recovery_time = now
-
-        # INV-6: surface the drop so a silently-dead sys capture can't hide
-        # as a clean-looking (but empty) archive. Warn-once per episode.
-        if not self._sys_capture_recovery_failing:
-            self._sys_capture_recovery_failing = True
-            log.warning(
-                "System audio capture went dead mid-session — attempting recovery"
-            )
-            self._warn_transcript("System audio dropped — recovering capture")
-        else:
-            log.debug(
-                "Sys capture recovery retry (still dead since last episode start)"
-            )
-
-        if (
-            self._sys_capture_recovery_failures
-            >= self._SYS_CAPTURE_MAX_RECOVERY_ATTEMPTS
-        ):
-            if not self._sys_capture_recovery_abandoned:
-                self._sys_capture_recovery_abandoned = True
-                log.warning(
-                    "System audio failed to recover after %d attempts — "
-                    "staying silent for the rest of this session",
-                    self._sys_capture_recovery_failures,
-                )
-                self._warn_transcript(
-                    "System audio failed to recover after multiple attempts — "
-                    "reselecting the source from the audio menu (Ctrl+V) may "
-                    "recover it"
-                )
-            return
-        self._sys_capture_recovery_failures += 1
-
-        if self._tap_handle is None:
-            return
-
-        from scarecrow.audio_tap import revalidate_tap_index
-
-        new_handle = revalidate_tap_index(self._tap_handle)
-        if new_handle is None:
-            # PM-4: a failed revalidation is NOT a device index to restart
-            # against — counted above as a failed attempt; skip the restart
-            # this tick and retry (subject to backoff) on a later one.
-            return
-        self._tap_handle = new_handle
-        # Keep _sys_device_id in lockstep with the handle (matches the two
-        # other index-update sites, _sync_audio_devices_if_stale and
-        # action_sys_focus) — otherwise a moved tap index stays excluded
-        # from the Ctrl+V mic menu's name filter under its OLD index while
-        # that index has since become a real, selectable mic.
-        self._sys_device_id = new_handle.device_index
-
-        # Task B.1: distinct "restart attempted" event, logged the instant
-        # restart_stream() is called (not "confirmed alive" -- that's the
-        # separate line above, fired on a LATER tick once liveness is
-        # actually observed). Same schema as the alive-flip lines above.
-        log.debug("watchdog tag=sys event=restart_call t=%.3f", now)
-        # 2026-08-01 (live hardware freeze, reproduced 2x): see the matching
-        # note in _check_device_loss — sd.InputStream() can block for tens
-        # of seconds right after a PortAudio reinit, and this call was
-        # on-loop (INV-3). Routed off-loop the same way; _rotation_pending
-        # (set before dispatch) makes _recover_aec_if_dead's same-tick
-        # settle-defer check redundant while the restart is in flight — it
-        # now fully bails via its own _rotation_pending guard instead.
-        self._rotation_pending = True
-        device_index = new_handle.device_index
-
-        on_phase = self._restart_phase_logger("sys")
-
-        def _blocking():
-            sys_capture.restart_stream(device_index, on_phase=on_phase)
-
-        def _done(_result) -> None:
-            self._rotation_pending = False
-            self._tick_restarted_aggregates.add("sys")  # Task B.1 mutual-kill ledger
-
-        def _err(exc) -> None:
-            self._rotation_pending = False
-            log.exception("Sys capture restart_stream failed")
-
-        self._run_teardown_off_loop(
-            _blocking, _done, on_error=_err, label="sys_capture_restart"
-        )
-
     def _restart_phase_logger(self, tag: str) -> Callable[[str], None]:
         """Build an ``on_phase`` hook that times one capture's stream cycle.
 
-        Task A.3 follow-up. Closing Task A.3 established WHAT happens: a
-        tier-1 ``restart_stream()`` kills the *other* capture's independent
-        CoreAudio process tap, bidirectionally, in 22 of 27 archived restarts
-        where the sibling was demonstrably live (81%), with onset immediate
-        (the observed 2.0s lag is exactly ``STALENESS_THRESHOLD_SECONDS``, so
-        it measures the watchdog's resolution, not the kill's delay). Five
-        survivals kept it from being universal, and each was the terminal
-        restart of its flap.
-
-        An 81%-with-immediate-onset rate is a race signature, but the log
-        survey cannot prove that: a condition correlating with flap position
-        (state accumulating across consecutive restarts, then resetting) fits
-        the same data. Distinguishing them needs sub-second timing INSIDE the
-        restart, which no archived log has.
-
-        So this hook samples, at each phase boundary of the restarting
-        capture's cycle, how stale the SIBLING's last callback is. If the
-        sibling's clock stops between ``closed`` and ``opened`` -- the window
-        where the shared tap is unclaimed -- the width of that window is the
-        mechanism and it is a race. If it stops before ``pre_close`` even
-        returns, it is not.
-
-        ``_audio_recorder`` (the raw mic) is sampled too, as a control: it is
-        a physical device that always clocks, so raw staying fresh while a
-        tap capture stalls separates tap-specific disruption from a
-        process-global PortAudio event.
+        The hook is diagnostic only. It records each AEC stream boundary and
+        the age of the raw-mic callback; the system-audio writer is fed by the
+        same aggregate and intentionally has no independent stream-liveness
+        clock to sample.
 
         Diagnostic only -- DEBUG-level, no behavioural effect, and the
         callee suppresses anything this raises.
@@ -2091,9 +1662,9 @@ class ScarecrowApp(App[None]):
             # -1.0 distinguishes "absent / never delivered a callback" from a
             # genuinely fresh 0.0 -- seconds_since_last_callback returns 0.0
             # as its never-received sentinel on every capture class.
-            if cap is None or not cap.has_received_callback:  # type: ignore[attr-defined]
+            if cap is None or not getattr(cap, "has_received_callback", False):
                 return -1.0
-            return cap.seconds_since_last_callback  # type: ignore[attr-defined]
+            return float(getattr(cap, "seconds_since_last_callback", -1.0))
 
         def _log_phase(phase: str) -> None:
             now = time.monotonic()
@@ -2286,8 +1857,8 @@ class ScarecrowApp(App[None]):
         if aec is not None:
             if aec.is_alive and aec.has_received_callback:
                 # Task B.1 (2026-07-23 BT-switch diagnostics): transition-only
-                # is_alive-flip logging, mirroring _check_sys_capture_loss's
-                # block (same schema: tag=<sys|aec> event=alive_flip
+                # is_alive-flip logging (same schema: tag=aec
+                # event=alive_flip
                 # from=<bool> to=<bool> t=<time.monotonic(), ms precision>).
                 # Fires once, only on a False->True flip -- never on every
                 # steady-state alive tick -- and is distinct in wording from
@@ -2356,19 +1927,6 @@ class ScarecrowApp(App[None]):
             # else: grace elapsed and still not proven alive — fall through
             # and recover.
 
-        # Task B.1 settle-grace: if the SIBLING sys capture was restarted earlier
-        # THIS tick and this AEC aggregate was alive at tick start, its death is
-        # attributable to that restart (mutual kill) — defer one tick to settle.
-        # Full no-op (CV-3): no backoff stamp, no give-up increment, no warn.
-        # Placed before the backoff stamp (CV-2) so the unstamped timer retries
-        # next tick. NOT deferred if it was already dead at tick start
-        # (independent death — CV-1 shared-kill keeps restarting it same tick).
-        if "sys" in self._tick_restarted_aggregates and self._tick_start_alive["aec"]:
-            log.debug(
-                "watchdog tag=aec event=settle_defer (sibling sys restarted this tick)"
-            )
-            return
-
         if now - self._last_aec_recovery_time < self._DEVICE_LOSS_THRESHOLD:
             return
         self._last_aec_recovery_time = now
@@ -2426,9 +1984,6 @@ class ScarecrowApp(App[None]):
                     "AEC tier-1 restart_stream failed — falling back to a full rebuild"
                 )
             else:
-                self._tick_restarted_aggregates.add(
-                    "aec"
-                )  # Task B.1 mutual-kill ledger
                 self._aec_recovery_failures += 1
                 self._stamp_aec_started("tier1_restart", at=now)
                 return
@@ -2507,8 +2062,8 @@ class ScarecrowApp(App[None]):
         _generation = self._rebuild_generation
         # In tee mode, no far callback can reach the archive while the old
         # aggregate is torn down and the rebuilt AEC stream opens. Account for
-        # that interval explicitly; standalone sys recovery never enters this
-        # path and therefore never emits an AEC tee-gap marker.
+        # that interval explicitly; every aggregate-backed system-audio gap
+        # must be visible in the session events.
         _aec_gap_capture = self._start_aec_tee_gap()
 
         def _blocking():
@@ -2604,7 +2159,7 @@ class ScarecrowApp(App[None]):
         if self._audio_recorder is None or self._transcriber is None:
             return
         if self._rotation_pending:
-            # A teardown worker (device switch, rotation, sys-focus,
+            # A teardown worker (device switch, rotation,
             # device-refresh, discard-quit) owns the recorders right now —
             # draining here would race its blocking .stop()/rebuild (INV-3).
             log.info("Flush skipped — teardown in progress")
@@ -2726,7 +2281,7 @@ class ScarecrowApp(App[None]):
 
         ``blocking_fn()`` runs in a worker thread — it may ONLY do blocking
         hardware/thread work (``.stop()``/``.join``, ``Future.result``,
-        ``sd._terminate``/``_initialize``, ``rebuild_system_tap``,
+        ``sd._terminate``/``_initialize``, aggregate rebuilds,
         ``AudioRecorder(...).start()``) and must NOT read/write ``self.*`` UI
         state or reactives. Its return value is passed to ``on_complete``,
         which runs ON THE LOOP and does all state/UI mutation. ``on_error(exc)``
@@ -2948,13 +2503,6 @@ class ScarecrowApp(App[None]):
         # session's writer; the holder itself remains app-owned and stable.
         self._far_sink_holder.target = None
 
-        # The tap handle is pre-created in __main__ (before PortAudio init).
-        if self._sys_standalone_active and self._tap_handle is not None:
-            self._sys_device_id = self._tap_handle.device_index
-        elif self._sys_standalone_active:
-            self._sys_audio_enabled = False
-            log.warning("No tap handle — system audio disabled")
-
         try:
             self._session = Session(
                 base_dir=self._cfg.DEFAULT_RECORDINGS_DIR,
@@ -2994,40 +2542,15 @@ class ScarecrowApp(App[None]):
             self._session = None
             return
 
-        if self._sys_standalone_active and self._tap_handle is not None:
-            from scarecrow.sys_audio import SystemAudioCapture
-
-            try:
-                self._sys_capture = SystemAudioCapture(
-                    output_path=self._session.audio_sys_path,
-                    device=self._tap_handle.device_index,
-                )
-                self._sys_capture._gain = self._cfg.SYS_GAIN
-                self._sys_capture.start()
-            except Exception:
-                log.warning("Failed to start system audio capture", exc_info=True)
-                self._sys_capture = None
-            # A brand-new session gets a clean slate on the sys-capture
-            # give-up backstop too — scoped to THIS session's recovery
-            # attempts, not persisted across sessions (mirrors the AEC
-            # give-up reset below).
-            self._last_sys_capture_recovery_time = 0.0
-            self._sys_capture_recovery_failing = False
-            self._sys_capture_recovery_failures = 0
-            self._sys_capture_recovery_abandoned = False
-            self._sys_capture_alive_since = None
-
-        if self._sys_tee_active:
+        if self._sys_audio_enabled:
             from scarecrow.sys_audio import SystemAudioCapture
 
             if self._mic_tap_handle is None:
                 log.error(
-                    "Tee system audio unavailable: mic+tap aggregate creation "
+                    "System audio unavailable: mic+tap aggregate creation "
                     "failed; no standalone fallback (INV-6)"
                 )
-                self._show_error(
-                    "System audio unavailable in tee mode (aggregate failed; INV-6)"
-                )
+                self._show_error("System audio unavailable (aggregate failed; INV-6)")
             else:
                 try:
                     sample_rate = getattr(self._mic_tap_handle, "sample_rate", None)
@@ -3049,8 +2572,6 @@ class ScarecrowApp(App[None]):
                     )
                     self._sys_capture = None
                     self._set_far_sink_target(None)
-            self._sys_capture_alive_since = None
-
         # Signal-level AEC (Stage C) — construct the cleaned-mic capture after
         # the raw recorder + tap exist. INV-4: start() never raises; on any
         # failure is_alive stays False and STT routes through the raw recorder
@@ -3108,7 +2629,7 @@ class ScarecrowApp(App[None]):
                 self._aec_capture.pause(mic=True, far=False)
             self._write_mute_event("mic", True)
         if self._sys_muted:
-            if self._sys_tee_active and self._aec_capture is not None:
+            if self._sys_audio_enabled and self._aec_capture is not None:
                 self._aec_capture.pause(mic=False, far=True)
             elif self._sys_capture is not None:
                 self._sys_capture.pause()
@@ -3262,7 +2783,7 @@ class ScarecrowApp(App[None]):
 
     def action_pause(self) -> None:
         if self._rotation_pending:
-            # A teardown worker (device switch, rotation, sys-focus,
+            # A teardown worker (device switch, rotation,
             # device-refresh, discard-quit) owns the recorders right now —
             # pausing/resuming here would race its blocking .stop()/rebuild
             # (INV-3). The user can press again once the rotation completes.
@@ -3430,7 +2951,7 @@ class ScarecrowApp(App[None]):
     def action_mute_sys(self) -> None:
         if self.state is not AppState.RECORDING:
             return
-        if self._sys_capture is None and not self._sys_tee_active:
+        if self._sys_capture is None and not self._sys_audio_enabled:
             return
         if self._rotation_pending:
             # A teardown worker owns the recorders right now — muting here
@@ -3442,7 +2963,11 @@ class ScarecrowApp(App[None]):
         log.info("Sys %s", "muted" if self._sys_muted else "unmuted")
         self._write_mute_event("sys", self._sys_muted)
         self._write_mute_status("sys", self._sys_muted)
-        if self._sys_muted and self._sys_tee_active and self._aec_capture is not None:
+        if (
+            self._sys_muted
+            and self._sys_audio_enabled
+            and self._aec_capture is not None
+        ):
             try:
                 self._aec_capture.pause(mic=False, far=True)
             except Exception:
@@ -3465,7 +2990,7 @@ class ScarecrowApp(App[None]):
                 except Exception:
                     log.warning("Failed to pause system audio", exc_info=True)
         else:
-            if self._sys_tee_active and self._aec_capture is not None:
+            if self._sys_audio_enabled and self._aec_capture is not None:
                 try:
                     self._aec_capture.resume(mic=False, far=not self._sys_muted)
                 except Exception:
@@ -3520,18 +3045,6 @@ class ScarecrowApp(App[None]):
             except (ValueError, IndexError):
                 return
             self._switch_input_device(dev_id)
-            return
-
-        # Sys-source focus switch ("sys_focus:1234" or "sys_focus:none")
-        if result.startswith("sys_focus:"):
-            target = result.split(":", 1)[1]
-            if target == "none":
-                self.action_sys_focus(None)
-            else:
-                try:
-                    self.action_sys_focus(int(target))
-                except ValueError:
-                    log.warning("Malformed sys_focus menu id: %r", result)
             return
 
         # Parse prefixed IDs from combined menu ("mic:vad_low")
@@ -3831,7 +3344,7 @@ class ScarecrowApp(App[None]):
         The aggregate is deliberately re-minted on every refresh. Filtering
         only the currently installed UID leaves the replacement UID looking
         like an external hot-plug during the handover. The namespace filter
-        covers both the tee aggregate and the interim standalone tap, while
+        covers current and legacy Scarecrow virtual devices, while
         *self_uid* and *self_device_id* keep duck-typed/test handles and the
         temporary ``id:<device_id>`` fallback safe.
         """
@@ -3912,7 +3425,7 @@ class ScarecrowApp(App[None]):
         If stale, the REFRESH is dispatched off the event loop via
         ``_run_teardown_off_loop``: it drains and stops the recorders, cycles
         PortAudio (a re-init invalidates every open stream and renumbers device
-        indices), re-resolves the sys-tap aggregate and the pinned mic *by name*
+        indices), re-resolves the app-owned aggregate and the pinned mic *by name*
         (identity survives renumbering; the index does not), and builds fresh
         recorders on the next segment (so the current audio file isn't
         truncated). The on-loop completion assigns the resolved indices +
@@ -4007,16 +3520,9 @@ class ScarecrowApp(App[None]):
         # (identity survives renumbering; the index does not).
         pinned_mic_name = devices.device_name(sd, self._mic_device_id)
 
-        # A.2 (PM-2): drain + submit the sys VAD tail BEFORE the off-loop
-        # worker dispatched below stops old_sys_capture in standalone mode
-        # before it creates the replacement aggregate — the ONE site that
-        # actually tears down standalone sys
-        # capture. Sys ONLY — see BatchCoordinator.drain_sys_before_teardown
-        # for why mic is deliberately untouched here: the parked
-        # "2a-boundary-drain-parity" fix drained BOTH mic and sys at this
-        # boundary and failed owner hardware Check 1 on 2026-07-18
-        # (duplicate speech on both channels on return to Mac speakers),
-        # root-caused to the mic side.
+        # Drain and submit the sys VAD tail before the off-loop rebuild. Sys
+        # only is intentional; the mic side is drained at the same boundary
+        # below.
         if self._sys_capture is not None and not self._sys_muted:
             with contextlib.suppress(Exception):
                 self._batch.drain_sys_before_teardown(self._sys_capture, self._elapsed)
@@ -4030,13 +3536,12 @@ class ScarecrowApp(App[None]):
 
         old_mic_recorder = self._audio_recorder
         old_sys_capture = self._sys_capture
-        tap_handle = self._tap_handle
         next_seg = self._current_segment + 1
 
         old_aec = self._aec_capture
         mic_muted = self._mic_muted
         cfg = self._cfg
-        tee_sample_rate = self._aggregate_sample_rate()
+        aggregate_sample_rate = self._aggregate_sample_rate()
         self._aec_capture = None
         refresh_preset_handle = None
 
@@ -4044,8 +3549,7 @@ class ScarecrowApp(App[None]):
             sample_rate = getattr(refresh_preset_handle, "sample_rate", None)
             return self._build_recorders_for_segment(
                 *args,
-                tee_active=self._sys_tee_active,
-                aggregate_sample_rate=sample_rate or tee_sample_rate,
+                aggregate_sample_rate=sample_rate or aggregate_sample_rate,
                 **kwargs,
             )
 
@@ -4089,10 +3593,6 @@ class ScarecrowApp(App[None]):
             for label, resource in (
                 ("old AEC", old_aec),
                 ("old mic", old_mic_recorder),
-                (
-                    "old standalone system capture",
-                    None if self._sys_tee_active else old_sys_capture,
-                ),
             ):
                 if resource is None:
                     continue
@@ -4105,9 +3605,9 @@ class ScarecrowApp(App[None]):
             if teardown_error is not None:
                 raise teardown_error
 
-            # Tee mode deliberately keeps its archive writer alive until
-            # _done installs the replacement holder target; it is not an
-            # InputStream and is swapped/drained by the existing fence below.
+            # The aggregate-backed writer stays alive until _done installs the
+            # replacement holder target; it is swapped and stopped by the
+            # existing fence below.
 
             # 3. Build the mic+tap aggregate with zero open InputStreams. The
             #     fresh aggregate UUID survives the cycle and the preset handle
@@ -4147,7 +3647,6 @@ class ScarecrowApp(App[None]):
                     # the loop before its off-loop stop below.
                     old_mic_recorder=None,
                     old_sys_capture=None,
-                    tap_handle=tap_handle,
                     pinned_mic_name=pinned_mic_name,
                     next_seg=next_seg,
                     build_recorders=build_recorders,
@@ -4195,9 +3694,7 @@ class ScarecrowApp(App[None]):
                         self._rebuild_generation,
                     )
                     # A.1b: tear down the built-but-not-installed recorders
-                    # off-loop instead of leaking them (new_tap_idx has no
-                    # separate resource to discard — the CoreAudio aggregate
-                    # is left OS-reclaimed, matching negative scope).
+                    # off-loop instead of leaking them.
                     self._discard_off_loop(
                         lambda: self._discard_resources(
                             result.mic_recorder, result.sys_capture, fresh_aec
@@ -4205,13 +3702,9 @@ class ScarecrowApp(App[None]):
                         label="sync_audio_devices",
                     )
                     return
-                new_tap_idx = result.new_tap_idx
                 mic_recorder = result.mic_recorder
                 sys_capture = result.sys_capture
 
-                if tap_handle is not None and new_tap_idx is not None:
-                    tap_handle.device_index = new_tap_idx
-                    self._sys_device_id = new_tap_idx
                 if pinned_mic_name is not None:
                     self._mic_device_id = result.new_mic_device_id
 
@@ -4235,7 +3728,6 @@ class ScarecrowApp(App[None]):
                     sys_capture,
                     label="sync_audio_devices",
                 )
-                self._sys_capture_alive_since = None  # fresh instance
                 if fresh_aec is not None:
                     self._aec_capture = fresh_aec
                     self._remember_aggregate_sample_rate(fresh_aec)
@@ -4294,336 +3786,25 @@ class ScarecrowApp(App[None]):
         )
         return True
 
-    def action_force_aec_giveup(self) -> None:
-        """DEBUG-only: force the sys-focus-rotation PortAudio reinit on demand.
-
-        Reproduces the field trigger for bug #25 / the #34 latent hazard without
-        hand-switching audio outputs: forces a real ``rebuild_system_tap`` with a
-        fresh-UID aggregate, whose ``sd._terminate()/_initialize()`` reinit
-        silently kills every open PortAudio stream (the running AEC aggregate) —
-        exactly as a live sys-focus rotation does. Press ~3-4 times, a couple of
-        seconds apart, until the AEC gives up ("staying on raw mic..."); then
-        speak to verify the raw mic still captures your voice.
-
-        Deliberately fakes NOTHING: any give-up emerges from the real stream
-        death observed by the existing watchdog, so a "voice captured" result is
-        honest. No-op unless launched with --debug.
-        """
-        if not self._debug:
-            return
-        if self.state is not AppState.RECORDING:
-            self._set_status("Force give-up: not recording", error=True)
-            return
-        log.debug(
-            "watchdog tag=debug event=force_aec_giveup sys_focus_pid=%s "
-            "rotation_pending=%s aec_failures=%d",
-            self._sys_focus_pid,
-            self._rotation_pending,
-            self._aec_recovery_failures,
-        )
-        self._set_status("DEBUG: forcing sys-tap reinit (watch for AEC give-up)")
-        # Reuse the exact production rotation machinery at the CURRENT focus;
-        # force=True skips only the same-target no-op so the fresh-UID reinit
-        # fires. Everything downstream (flap detection, give-up, route-to-raw)
-        # runs through the unmodified path.
-        self.action_sys_focus(self._sys_focus_pid, source="debug", force=True)
-
-    def action_sys_focus(
-        self, pid: int | None, *, source: str = "user", force: bool = False
-    ) -> None:
-        """Switch the system-audio Process Tap to focus a PID (or None for global mix).
-
-        Mirrors ``_switch_input_device``'s drain/wait/stop/rebuild/restart pattern,
-        but operates on BOTH recorders and rebuilds the Process Tap via
-        ``rebuild_system_tap``. Blocking work (waiting on pre-drain futures,
-        stopping both recorders, the tap rebuild, and constructing/starting the
-        replacement recorders) runs off the event loop via
-        ``_run_teardown_off_loop``; guard checks, buffer drain, and all
-        state/UI mutation stay on the loop.
-
-        On rebuild failure (``new is current``) or a raise from the rebuild,
-        recovers by starting fresh recorders on the NEXT segment (never reopening
-        the current segment, which would truncate the just-closed audio) on the
-        previous tap, and surfaces an InfoBar error — no transcript event.
-
-        Args:
-            pid: PID to focus on, or ``None`` to restore the global system mix.
-            source: ``"user"`` for menu-initiated, ``"watcher"`` for Task 3.2's
-                process-exit fallback (different transcript event type),
-                ``"debug"`` for the force-give-up keybinding (treated as a
-                normal source change; the label is recorded in the event).
-            force: when True, rebuild the tap even if pid is unchanged
-                (debug-only: reproduces the sys-focus-rotation PortAudio reinit
-                on demand).
-        """
-        from scarecrow.audio_tap import (
-            list_audio_processes,
-            rebuild_system_tap,
-        )
-
-        # Guards
-        if self.state is not AppState.RECORDING:
-            return
-        if self._session is None or self._tap_handle is None:
-            return
-        if pid == self._sys_focus_pid and not force:
-            return  # CR-6 no-op (skipped when force=True for the debug rebuild)
-        if self._rotation_pending:
-            log.info("Sys focus skipped — rotation already pending")
-            return
-
-        self._rotation_pending = True
-
-        # On loop: wait for futures that were ALREADY in flight before we
-        # drain. The drain step below will submit NEW futures; we don't wait
-        # on those (they'd cause a multi-second hang since each drained batch
-        # transcribes in real-time RTF * audio-duration). Pre-drain futures
-        # finish quickly because they were already most of the way through —
-        # the actual `.result()` wait moves to the worker below.
-        #
-        # MUST snapshot BEFORE boundary_drain() below — draining submits NEW
-        # futures into the coordinator, and this snapshot must exclude them
-        # so the teardown worker below doesn't block on this drain's own new
-        # futures (a ~5s hang otherwise).
-        self._batch.reap()
-        pre_drain_futures = self._batch.pending()
-
-        # On loop: drain both buffers now (CR-6: drain_buffer, not
-        # drain_to_silence — touches batch state/executor, so it stays on
-        # the loop). New futures from these submissions remain tracked in the
-        # coordinator and land asynchronously after the rotation. Sys submits
-        # before mic so its text is in the echo filter before mic is checked
-        # (mirrors _on_vad_poll's sys-before-mic ordering). No window-start
-        # swap here (quirk preserved verbatim, see boundary_drain's
-        # docstring) — the window is reset later by _done() via
-        # reset_windows().
-        self._batch.boundary_drain(
-            self._stt_mic_source(),
-            self._sys_capture,
-            self._elapsed,
-            swap_before_submit=False,
-        )
-
-        old_mic_recorder = self._audio_recorder
-        old_sys_capture = self._sys_capture
-        old_tap = self._tap_handle
-        mic_device_id = self._mic_device_id
-        next_seg = self._current_segment + 1
-
-        # A.1a: bump-then-snapshot the rebuild generation for this dispatch.
-        self._rebuild_generation += 1
-        _generation = self._rebuild_generation
-
-        def _blocking():
-            # Worker thread — blocking + read-only self.* access only.
-
-            # Look up bundle_id / display_name BEFORE rebuild (after rebuild,
-            # the process may briefly disappear from the enumeration).
-            bundle_id: str | None = None
-            display_name: str = "System-wide" if pid is None else f"Process {pid}"
-            if pid is not None:
-                for proc in list_audio_processes():
-                    if proc.pid == pid:
-                        bundle_id = proc.bundle_id
-                        display_name = proc.display_name
-                        break
-
-            for fut in pre_drain_futures:
-                try:
-                    fut.result(timeout=2)
-                except Exception:
-                    log.warning("In-flight batch timed out during sys focus rotation")
-
-            # Stop recorders BEFORE rebuild: audio_tap.rebuild calls
-            # sd._terminate()/_initialize() inside _find_sounddevice_index,
-            # which would invalidate any open PortAudio stream.
-            if old_mic_recorder is not None:
-                with contextlib.suppress(Exception):
-                    old_mic_recorder.stop()
-            if old_sys_capture is not None:
-                with contextlib.suppress(Exception):
-                    old_sys_capture.stop()
-
-            # Attempt the rebuild. A raise from rebuild_system_tap (ctypes /
-            # CoreAudio) is funneled into the failure branch so the recorders
-            # are always recovered rather than left stopped (F5).
-            try:
-                new_tap = rebuild_system_tap(old_tap, focus_pid=pid)
-            except Exception:
-                log.exception("Sys focus rebuild raised — recovering previous source")
-                new_tap = old_tap
-
-            success = new_tap is not old_tap
-            # Build recorders on the resolved tap: on failure new_tap is
-            # old_tap, so this rebuilds unchanged (exactly the original
-            # failure-branch behavior); on success it's the new tap.
-            mic_recorder, sys_capture = self._build_recorders_for_segment(
-                next_seg, mic_device_id=mic_device_id, tap_handle=new_tap
-            )
-            return success, new_tap, mic_recorder, sys_capture, bundle_id, display_name
-
-        def _done(result) -> None:
-            try:
-                if _generation != self._rebuild_generation:
-                    # A.1a: state moved on while this worker was in flight —
-                    # discard the stale install.
-                    log.info(
-                        "Sys focus rotation result stale (generation %d != "
-                        "%d) — discarding install",
-                        _generation,
-                        self._rebuild_generation,
-                    )
-                    # A.1b: tear down the built-but-not-installed recorders
-                    # off-loop. `new_tap` is deliberately excluded — on
-                    # success rebuild_system_tap() already destroyed the OLD
-                    # tap synchronously inside `_blocking()`, and on failure
-                    # `new_tap is old_tap` (already live); either way it's a
-                    # CoreAudio aggregate handle, not a stoppable resource,
-                    # and tearing it down is out of A.1b's scope.
-                    _, _, stale_mic_recorder, stale_sys_capture, _, _ = result
-                    self._discard_off_loop(
-                        lambda: self._discard_resources(
-                            stale_mic_recorder, stale_sys_capture
-                        ),
-                        label="sys_focus",
-                    )
-                    return
-                (
-                    success,
-                    new_tap,
-                    mic_recorder,
-                    sys_capture,
-                    bundle_id,
-                    display_name,
-                ) = result
-
-                # Bump segment for both mic and sys, assign the rebuilt
-                # recorders, re-apply mute, reset batch/divider state — same
-                # for both branches (the original failure branch also bumped
-                # the segment and restarted recorders on the previous tap).
-                self._current_segment = next_seg
-                self._audio_recorder = mic_recorder
-                self._sys_capture = sys_capture
-                self._set_far_sink_target(sys_capture)
-                self._sys_capture_alive_since = None  # fresh instance
-                if self._mic_muted and self._audio_recorder is not None:
-                    self._audio_recorder.pause()
-                if self._sys_muted and self._sys_capture is not None:
-                    self._sys_capture.pause()
-                self._batch.reset_windows(self._elapsed)
-                self._last_divider_elapsed = self._elapsed - self._cfg.DIVIDER_INTERVAL
-
-                if not success:
-                    # Failure branch: recover on a FRESH segment. Never reopen
-                    # the current segment — start() reopens the soundfile in
-                    # mode='w' and truncates the just-closed audio (F1).
-                    # _tap_handle is untouched (still the old tap), so this
-                    # restores the previous source. No transcript event, no
-                    # banner.
-                    log.warning(
-                        "Sys focus rebuild failed (focus_pid=%s) — restoring previous",
-                        pid,
-                    )
-                    self._set_status(
-                        "Sys focus failed; staying on previous source", error=True
-                    )
-                    return
-
-                # Success branch
-                self._tap_handle = new_tap
-                self._sys_device_id = new_tap.device_index
-                self._sys_focus_pid = pid  # rebuild succeeded; focus is now pid
-                # Manage the watcher timer based on the new focus state
-                if pid is None:
-                    self._sys_focus_watch_timer.pause()
-                else:
-                    self._sys_focus_miss_count = 0  # reset before the first poll
-                    self._sys_focus_watch_timer.resume()
-
-                # Write transcript event
-                event_type = (
-                    "sys_source_fallback"
-                    if source == "watcher"
-                    else "sys_source_changed"
-                )
-                self._session.append_event(
-                    {
-                        "type": event_type,
-                        "source": source,
-                        "pid": pid,
-                        "bundle_id": bundle_id,
-                        "display_name": display_name,
-                        "elapsed": self._elapsed,
-                        "timestamp": datetime.now().isoformat(timespec="seconds"),
-                    }
-                )
-
-                # Segment marker
-                _seg = self._current_segment
-                _dn = display_name
-                self._emit_banner(f"segment {_seg} (Sys: {_dn})")
-
-                # Status message
-                if source == "watcher":
-                    self._set_status(f"{display_name} exited — sys is now system-wide")
-                else:
-                    self._set_status(f"Sys → {display_name}")
-
-                log.info("Sys focus rotation complete → %s", display_name)
-            except Exception:
-                log.exception("Sys focus completion failed")
-            finally:
-                self._rotation_pending = False
-
-        def _err(exc) -> None:
-            log.exception("Sys focus teardown failed", exc_info=exc)
-            self._set_status("Sys focus failed", error=True)
-            self._rotation_pending = False
-
-        self._run_teardown_off_loop(
-            _blocking,
-            _done,
-            on_error=_err,
-            discard=lambda result: self._discard_resources(result[2], result[3]),
-            label="sys_focus",
-        )
-
     def _build_recorders_for_segment(
         self,
         segment_number: int,
         *,
         mic_device_id: int | None,
-        tap_handle,
-        tap_device_index: int | None = None,
-        tee_active: bool | None = None,
         aggregate_sample_rate: int | float | None = None,
     ):
-        """Worker-safe: CONSTRUCT + start() mic and (if tap) sys recorders for the
-        segment; RETURN ``(mic_recorder_or_None, sys_capture_or_None)``. Assigns
-        nothing to ``self`` — mute is re-applied by the on-loop completion after
-        assignment.
+        """Build the mic recorder and aggregate-backed system writer.
 
-        Thin delegator (Phase 5.1) to ``capture.build_recorders_for_segment``,
-        which owns the actual body — see its docstring for the
-        ``tap_device_index`` override contract and per-slot failure tolerance.
-        This method's only job is supplying ``self._session``/``self._cfg``
-        (the two ``self`` reads the original method made) and unpacking the
-        returned ``capture.BuiltRecorders`` back to a bare tuple, so its three
-        existing callers (``_finalize_rotation`` via
-        ``capture.finalize_rotation_worker``, ``devices.refresh_devices``'s
-        injection, and ``action_sys_focus``) need no changes. Callable from a
-        worker thread (safe — a rotation in flight holds ``_rotation_pending``,
-        which blocks any concurrent mutation of ``_session``/``_cfg``, and
-        those attributes are not reassigned mid-session).
+        Construction and startup are delegated to capture so the worker paths
+        share one capture contract. Mute state is reapplied by the on-loop
+        completion after the returned recorders are installed.
         """
         built = capture.build_recorders_for_segment(
             self._session,
             self._cfg,
             segment_number,
             mic_device_id=mic_device_id,
-            tap_handle=tap_handle,
-            tap_device_index=tap_device_index,
-            tee_active=self._sys_tee_active if tee_active is None else tee_active,
+            sys_audio_enabled=self._sys_audio_enabled,
             aggregate_sample_rate=(
                 self._aggregate_sample_rate()
                 if aggregate_sample_rate is None
@@ -4675,47 +3856,6 @@ class ScarecrowApp(App[None]):
                 fresh.stop()
             raise
         return fresh
-
-    def _poll_sys_focus(self) -> None:
-        """Poll for the focused PID exiting; fall back to system-wide after 2 misses.
-
-        Called by ``_sys_focus_watch_timer`` (started paused in ``on_mount``,
-        resumed by ``action_sys_focus`` when ``_sys_focus_pid`` becomes non-None).
-
-        Defensive: pauses itself if ``_sys_focus_pid is None`` or
-        ``_sys_capture is None`` (covers state changes that bypass
-        ``action_sys_focus``, e.g. cleanup paths).
-        """
-        from scarecrow.audio_tap import list_audio_processes
-
-        # Defensive self-pause: if state changed externally, stop polling.
-        if self._sys_focus_pid is None or self._sys_capture is None:
-            self._sys_focus_watch_timer.pause()
-            self._sys_focus_miss_count = 0
-            return
-
-        try:
-            present_pids = {proc.pid for proc in list_audio_processes()}
-        except Exception:
-            log.warning("Sys focus watcher: list_audio_processes failed", exc_info=True)
-            return  # Treat as inconclusive; do not increment miss count.
-
-        if self._sys_focus_pid in present_pids:
-            self._sys_focus_miss_count = 0
-            return
-
-        self._sys_focus_miss_count += 1
-        log.info(
-            "Sys focus watcher: focused PID %d missing (miss %d)",
-            self._sys_focus_pid,
-            self._sys_focus_miss_count,
-        )
-        if self._sys_focus_miss_count >= 2:
-            log.info(
-                "Sys focus watcher: 2 consecutive misses — falling back to system-wide"
-            )
-            self._sys_focus_miss_count = 0
-            self.action_sys_focus(None, source="watcher")
 
     def action_clear_overlay(self) -> None:
         """Esc keybinding — dismiss the overlay panel (help, errors, etc.)."""
@@ -5242,7 +4382,6 @@ class ScarecrowApp(App[None]):
             audio_recorder=self._audio_recorder,
             sys_capture=self._sys_capture,
             stt_mic_source=self._stt_mic_source(),
-            tap_handle=self._tap_handle,
             tick_timer=getattr(self, "_tick_timer", None),
             batch_timer=getattr(self, "_batch_timer", None),
             elapsed=self._elapsed,
@@ -5257,7 +4396,6 @@ class ScarecrowApp(App[None]):
 
     def _cleanup_stop_recorder(self, include_ui: bool) -> None:
         shutdown.stop_recorder(self._shutdown_context(include_ui))
-        self._tap_handle = None
 
     def _cleanup_flush_audio(self, include_ui: bool) -> None:
         """Wait for in-flight batch workers and flush the final audio buffer.

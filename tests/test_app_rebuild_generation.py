@@ -1,10 +1,10 @@
 """A.1a — rebuild generation/epoch guard (hermetic).
 
 ``scarecrow/app.py`` dispatches rebuild teardown+rebuild work off the
-Textual event loop via ``_run_teardown_off_loop`` at 6 call sites
+Textual event loop via ``_run_teardown_off_loop`` at 5 call sites
 (``_finalize_rotation``, ``_recover_aec_if_dead``, ``_switch_input_device``,
-``_sync_audio_devices_if_stale``, ``action_sys_focus``,
-``_execute_discard_quit``). A worker builds a fresh audio resource, then a
+``_sync_audio_devices_if_stale``, and ``_execute_discard_quit``). A worker
+builds a fresh audio resource, then a
 ``_done``/``_err`` callback installs it back onto the app. Without a guard, a
 late ``_done`` — fired after state moved on (another rebuild started, or the
 user quit) — would install a stale resource.
@@ -18,7 +18,7 @@ otherwise the install is a no-op (A.1b, a later task, handles discarding the
 built-but-not-installed resource itself).
 
 These tests drive ``_recover_aec_if_dead``'s REAL ``_done``/``_err``
-closures (the simplest one-liner install of the 6 sites) via a monkeypatched
+closures (the simplest one-liner install of the dispatch sites) via a monkeypatched
 ``_run_teardown_off_loop`` that runs the worker body inline and lets the test
 inject a generation-bumping action between "worker computed its result" and
 "on-loop install runs" — the exact race window the guard exists to close.

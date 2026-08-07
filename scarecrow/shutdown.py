@@ -2,7 +2,7 @@
 
 Owns the *bodies* of the ten ``ScarecrowApp._cleanup_*`` steps that
 ``cleanup_after_exit`` drives in a fixed order during TUI teardown: pausing
-timers, stopping the mic/sys recorders and destroying the Process Tap,
+timers, and stopping the mic/sys recorders,
 flushing any in-flight/final batch transcription, shutting down the batch
 executor and the transcriber, and writing the session's closing metrics/
 end-header/finalize.
@@ -23,12 +23,10 @@ step bodies.
 
 Textual-free (pipeline.py-style free-function module, NOT a stateful
 class): ``BatchCoordinator``/``Transcriber``/``Session``/``AudioRecorder``/
-``SystemAudioCapture``/``TapHandle``/Textual's ``Timer`` are imported only
+``SystemAudioCapture``/Textual's ``Timer`` are imported only
 under ``TYPE_CHECKING`` for type hints — this module never touches Textual,
-an App, or a reactive. ``scarecrow.audio_tap.destroy_system_tap`` is
-imported at call time inside ``stop_recorder`` (matching the original
-method's own local import, and letting tests patch
-``scarecrow.audio_tap.destroy_system_tap`` unchanged).
+an App, or a reactive. The writer lifecycle remains owned by
+``SystemAudioCapture`` and is stopped through its bounded drain path.
 
 Push-per-call DI: every function takes a single ``ShutdownContext`` —
 built FRESH per step by ``ScarecrowApp._shutdown_context`` so it always
@@ -37,10 +35,8 @@ coordinator, transcriber, timers, elapsed/word-count metrics) and the two
 UI callbacks (``show_error``, ``record_transcript``) the step logic needs.
 ``ShutdownContext`` deliberately has NO field defaults: a missed field must
 fail construction loudly rather than silently defaulting (PM-5). Nothing
-here reassigns ``self.*`` — the app-level thin delegators apply the trivial
-post-step reassignment tail (e.g. ``self._tap_handle = None``,
-``self._session = None``) themselves; see each function's docstring for
-which app.py assignment(s), if any, the caller must still apply.
+here reassigns ``self.*``; the app-level thin delegators apply any
+post-step reassignment tails themselves.
 """
 
 from __future__ import annotations
@@ -55,7 +51,6 @@ if TYPE_CHECKING:
     from textual.timer import Timer
 
     from scarecrow.aec_capture import EchoCancelledCapture
-    from scarecrow.audio_tap import TapHandle
     from scarecrow.batching import BatchCoordinator
     from scarecrow.recorder import AudioRecorder
     from scarecrow.session import Session
@@ -100,7 +95,6 @@ class ShutdownContext:
     audio_recorder: AudioRecorder | None
     sys_capture: SystemAudioCapture | None
     stt_mic_source: AudioRecorder | EchoCancelledCapture | None
-    tap_handle: TapHandle | None
     tick_timer: Timer | None
     batch_timer: Timer | None
     elapsed: int
@@ -127,12 +121,10 @@ def pause_timers(ctx: ShutdownContext) -> None:
 
 
 def stop_recorder(ctx: ShutdownContext) -> None:
-    """Stop the mic recorder and sys capture, then destroy the Process Tap.
+    """Stop the mic recorder and aggregate-fed sys capture.
 
-    app.py origin: ``_cleanup_stop_recorder`` (2658-2678), verbatim except
-    the trailing ``self._tap_handle = None`` — the caller (``ScarecrowApp.
-    _cleanup_stop_recorder``) applies that reassignment itself after this
-    call returns.
+    app.py origin: ``_cleanup_stop_recorder``; the caller applies any
+    ordinary app-state cleanup after this call returns.
     """
     if ctx.audio_recorder is not None:
         try:
@@ -146,13 +138,6 @@ def stop_recorder(ctx: ShutdownContext) -> None:
             ctx.sys_capture.stop()
         except Exception:
             log.exception("Failed to stop system audio capture")
-    if ctx.tap_handle is not None:
-        try:
-            from scarecrow.audio_tap import destroy_system_tap
-
-            destroy_system_tap(ctx.tap_handle)
-        except Exception:
-            log.exception("Failed to destroy system audio tap")
 
 
 def flush_audio(ctx: ShutdownContext) -> None:

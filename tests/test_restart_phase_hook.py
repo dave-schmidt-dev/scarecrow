@@ -1,29 +1,12 @@
-"""``on_phase`` restart instrumentation — Task A.3 follow-up.
+"""Tests for AEC stream-phase diagnostics.
 
-Task A.3 closed with WHAT: a tier-1 ``restart_stream()`` kills the other
-capture's independent CoreAudio process tap, bidirectionally, in 22 of 27
-archived restarts where the sibling was demonstrably live. It could not close
-WHERE, because the only timing an archived log carries is the watchdog's 2.0s
-``STALENESS_THRESHOLD_SECONDS`` resolution — far too coarse to see inside a
-restart that completes in a few hundred milliseconds.
-
-``on_phase`` adds that resolution: both ``restart_stream`` implementations call
-it at the four boundaries of their stream cycle, and ``ScarecrowApp``'s hook
-samples the SIBLING's callback staleness at each. If the sibling's clock stops
-between ``closed`` and ``opened`` — the window where the shared tap is
-unclaimed — the mechanism is that window and the cross-kill is a race.
-
-These tests lock the two properties a diagnostic must have to be trustworthy:
-the phase boundaries are actually where they claim to be (otherwise the
-measurement is attributed to the wrong phase), and the hook cannot break a
-recovery (INV-4: never block recording — a diagnostic that can abort a restart
-would turn an instrumented session into a worse outage than the bug).
+The hook records aggregate stream boundaries without owning or restarting a
+second system-audio stream. Diagnostics must remain non-fatal to recovery.
 """
 
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -35,7 +18,6 @@ from scarecrow.config import Config
 # aec_env installs fake livekit + sounddevice + aggregate builders, and
 # mock_sd/mock_sf keep SystemAudioCapture off real hardware and off disk.
 from tests.test_aec_capture import aec_env  # noqa: F401
-from tests.test_sys_audio import mock_sd, mock_sf, output_path  # noqa: F401
 
 PHASES = ["pre_close", "closed", "opened", "started"]
 
@@ -119,71 +101,12 @@ def test_aec_restart_still_works_with_no_hook(aec_env) -> None:
 
 
 # ---------------------------------------------------------------------------
-# SystemAudioCapture.restart_stream
+# Aggregate-fed system audio has no independent stream restart.
 # ---------------------------------------------------------------------------
 
 
-def test_sys_hook_fires_all_four_phases_in_order(
-    output_path: Path, mock_sd, mock_sf
-) -> None:
-    from scarecrow.sys_audio import SystemAudioCapture
-
-    capture = SystemAudioCapture(output_path, device=0)
-    capture.start()
-    seen: list[str] = []
-
-    capture.restart_stream(device_index=0, on_phase=seen.append)
-
-    assert seen == PHASES
-    capture.stop()
-
-
-def test_sys_hook_boundaries_match_actual_stream_state(
-    output_path: Path, mock_sd, mock_sf
-) -> None:
-    from scarecrow.sys_audio import SystemAudioCapture
-
-    capture = SystemAudioCapture(output_path, device=0)
-    capture.start()
-    old_stream = capture._stream
-    state: dict[str, object] = {}
-
-    capture.restart_stream(
-        device_index=7, on_phase=lambda p: state.__setitem__(p, capture._stream)
-    )
-
-    assert state["pre_close"] is old_stream
-    assert state["closed"] is None
-    assert state["opened"] is None
-    assert state["started"] is capture._stream
-    capture.stop()
-
-
-def test_sys_restart_survives_a_raising_hook(
-    output_path: Path, mock_sd, mock_sf
-) -> None:
-    """INV-4, sys side. This restart runs OFF the event loop via
-    ``_run_teardown_off_loop``, so an escaping exception would surface as a
-    worker error and leave ``_rotation_pending`` handling to the error path
-    rather than completing the recovery."""
-    from scarecrow.sys_audio import SystemAudioCapture
-
-    mock_sd_module, _ = mock_sd
-    capture = SystemAudioCapture(output_path, device=0)
-    capture.start()
-
-    def boom(phase: str) -> None:
-        raise RuntimeError(f"hook exploded at {phase}")
-
-    capture.restart_stream(device_index=7, on_phase=boom)
-
-    assert mock_sd_module.InputStream.call_count == 2
-    assert capture._device == 7
-    capture.stop()
-
-
 # ---------------------------------------------------------------------------
-# ScarecrowApp._restart_phase_logger — the sibling-sampling hook
+# ScarecrowApp._restart_phase_logger — the companion-sampling hook
 # ---------------------------------------------------------------------------
 
 
@@ -213,9 +136,12 @@ def _fields(record_message: str) -> dict[str, str]:
 def test_phase_logger_samples_the_other_capture(
     caplog, tag: str, expected_sibling: str
 ) -> None:
-    """An ``aec`` restart must report ``sys``'s staleness and vice versa —
-    reporting the restarting capture's own staleness would be self-referential
-    and could not detect a cross-kill at all."""
+    """The phase record preserves the companion-capture diagnostic fields.
+
+    In production the system writer is fed by the same aggregate rather than
+    owning an independent stream; the fake keeps the historical fields so the
+    log schema remains stable for archived diagnostics.
+    """
     caplog.set_level(logging.DEBUG, logger="scarecrow.app")
     log_phase = _logger_for(
         tag,
@@ -276,7 +202,7 @@ def test_phase_logger_tolerates_absent_captures(caplog) -> None:
 def test_phase_logger_dt_is_measured_from_hook_construction(caplog) -> None:
     """``dt_ms`` must be relative to the restart's start, so phase durations
     subtract cleanly. A per-call clock would make every phase read 0.0 and the
-    unclaimed-tap window unmeasurable."""
+    stream-cycle duration unmeasurable."""
     caplog.set_level(logging.DEBUG, logger="scarecrow.app")
     log_phase = _logger_for("aec", sys_cap=_fake_capture(received=True, age=0.1))
 

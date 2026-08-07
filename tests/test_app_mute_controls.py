@@ -47,9 +47,9 @@ async def test_mute_sys_pauses_capture(mock_session, mock_rec, mock_sac) -> None
         await pilot.press("enter")
         await pilot.pause(delay=0.3)
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        mock_sys.pause.reset_mock()
         app.action_mute_sys()
-        mock_sys.pause.assert_called_once()
+        assert app._aec_capture is not None
+        assert app._aec_capture._far_paused is True
 
 
 @patch("scarecrow.sys_audio.SystemAudioCapture")
@@ -67,9 +67,9 @@ async def test_unmute_sys_resumes_capture(mock_session, mock_rec, mock_sac) -> N
         await pilot.pause(delay=0.3)
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         app.action_mute_sys()  # mute
-        mock_sys.resume.reset_mock()
         app.action_mute_sys()  # unmute
-        mock_sys.resume.assert_called_once()
+        assert app._aec_capture is not None
+        assert app._aec_capture._far_paused is False
         assert app._sys_muted is False
 
 
