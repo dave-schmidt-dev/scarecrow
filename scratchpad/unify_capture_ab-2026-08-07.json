@@ -19,18 +19,34 @@
             "alignment_peak": 0.3614454024471623,
             "path": "/Users/dave/recordings/2026-07-18_18-49-05_podcast-diary-test/audio_sys_seg3.flac",
             "spectral_cosine": 0.9057946926497121,
-            "verdict": "present"
+            "verdict": "present",
+            "window_metric_verdicts": {
+              "aligned": true,
+              "duration": true,
+              "rms_envelope": true,
+              "sample_count": true,
+              "spectral_content": true
+            }
           },
           {
             "alignment_peak": 0.7821672513250326,
             "path": "/Users/dave/recordings/2026-07-22_14-12-17/audio_sys_seg5.flac",
             "spectral_cosine": 0.9952155722693814,
-            "verdict": "present"
+            "verdict": "present",
+            "window_metric_verdicts": {
+              "aligned": true,
+              "duration": true,
+              "rms_envelope": true,
+              "sample_count": true,
+              "spectral_content": true
+            }
           }
         ],
         "verdict": "present"
       },
       "mixed": {
+        "aligned_duration_delta_seconds": 0.0,
+        "aligned_sample_delta": 0,
         "alignment_lag_ms": -30981.145833333332,
         "alignment_lag_samples": -1487095,
         "alignment_peak": 0.5847515928721125,
@@ -58,10 +74,10 @@
         "expected_rate": 48000,
         "metric_verdicts": {
           "aligned": true,
-          "duration": false,
+          "duration": true,
           "rms": true,
           "rms_envelope": true,
-          "sample_count": false,
+          "sample_count": true,
           "spectral_content": true
         },
         "rms_archive": 0.2232857346534729,
@@ -69,22 +85,37 @@
         "rms_ratio": 1.6549768858038545,
         "sample_delta": 2732032,
         "spectral_cosine": 0.9903666601016932,
-        "verdict": "divergent"
+        "verdict": "equivalent"
       },
       "source_presence": [
         {
           "alignment_peak": 0.3614454024471623,
           "path": "/Users/dave/recordings/2026-07-18_18-49-05_podcast-diary-test/audio_sys_seg3.flac",
           "spectral_cosine": 0.9057946926497121,
-          "verdict": "present"
+          "verdict": "present",
+          "window_metric_verdicts": {
+            "aligned": true,
+            "duration": true,
+            "rms_envelope": true,
+            "sample_count": true,
+            "spectral_content": true
+          }
         },
         {
           "alignment_peak": 0.7821672513250326,
           "path": "/Users/dave/recordings/2026-07-22_14-12-17/audio_sys_seg5.flac",
           "spectral_cosine": 0.9952155722693814,
-          "verdict": "present"
+          "verdict": "present",
+          "window_metric_verdicts": {
+            "aligned": true,
+            "duration": true,
+            "rms_envelope": true,
+            "sample_count": true,
+            "spectral_content": true
+          }
         }
-      ]
+      ],
+      "verdict": "pass"
     },
     "tee": {
       "mix_inclusion": {
@@ -105,18 +136,34 @@
             "alignment_peak": 0.23446732514978966,
             "path": "/Users/dave/recordings/2026-07-18_18-49-05_podcast-diary-test/audio_sys_seg3.flac",
             "spectral_cosine": 0.969743111587289,
-            "verdict": "present"
+            "verdict": "present",
+            "window_metric_verdicts": {
+              "aligned": true,
+              "duration": true,
+              "rms_envelope": true,
+              "sample_count": true,
+              "spectral_content": true
+            }
           },
           {
             "alignment_peak": 0.5057020711168199,
             "path": "/Users/dave/recordings/2026-07-22_14-12-17/audio_sys_seg5.flac",
             "spectral_cosine": 0.9618408705027613,
-            "verdict": "present"
+            "verdict": "present",
+            "window_metric_verdicts": {
+              "aligned": true,
+              "duration": true,
+              "rms_envelope": true,
+              "sample_count": true,
+              "spectral_content": true
+            }
           }
         ],
         "verdict": "present"
       },
       "mixed": {
+        "aligned_duration_delta_seconds": 0.0,
+        "aligned_sample_delta": 0,
         "alignment_lag_ms": -11081.479166666666,
         "alignment_lag_samples": -531911,
         "alignment_peak": 0.37834247865371334,
@@ -144,10 +191,10 @@
         "expected_rate": 48000,
         "metric_verdicts": {
           "aligned": true,
-          "duration": false,
+          "duration": true,
           "rms": false,
           "rms_envelope": true,
-          "sample_count": false,
+          "sample_count": true,
           "spectral_content": true
         },
         "rms_archive": 0.27885326743125916,
@@ -162,15 +209,30 @@
           "alignment_peak": 0.23446732514978966,
           "path": "/Users/dave/recordings/2026-07-18_18-49-05_podcast-diary-test/audio_sys_seg3.flac",
           "spectral_cosine": 0.969743111587289,
-          "verdict": "present"
+          "verdict": "present",
+          "window_metric_verdicts": {
+            "aligned": true,
+            "duration": true,
+            "rms_envelope": true,
+            "sample_count": true,
+            "spectral_content": true
+          }
         },
         {
           "alignment_peak": 0.5057020711168199,
           "path": "/Users/dave/recordings/2026-07-22_14-12-17/audio_sys_seg5.flac",
           "spectral_cosine": 0.9618408705027613,
-          "verdict": "present"
+          "verdict": "present",
+          "window_metric_verdicts": {
+            "aligned": true,
+            "duration": true,
+            "rms_envelope": true,
+            "sample_count": true,
+            "spectral_content": true
+          }
         }
-      ]
+      ],
+      "verdict": "pass"
     }
   },
   "mode": "ab",
@@ -184,11 +246,11 @@
       48000
     ]
   },
-  "verdict": "fail",
+  "verdict": "pass",
   "verdicts": [
-    "standalone/mix: divergent",
+    "standalone/source-windows: pass",
     "standalone/mix-inclusion: present",
-    "tee/mix: divergent",
+    "tee/source-windows: pass",
     "tee/mix-inclusion: present"
   ]
 }

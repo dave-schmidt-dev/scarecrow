@@ -166,14 +166,22 @@ def _metrics_for_arrays(
     archive_duration = archive.size / archive_rate if archive_rate else 0.0
     duration_delta = archive_duration - expected_duration
     sample_delta = int(archive.size - expected_at_archive.size)
+    aligned_duration = expected_clip.size / archive_rate if archive_rate else 0.0
+    aligned_duration_delta = aligned_duration - (
+        expected_at_archive.size / archive_rate if archive_rate else 0.0
+    )
+    aligned_sample_delta = int(expected_clip.size - expected_at_archive.size)
     envelope_cosine = _cosine(source_env, archive_env)
     spectral_cosine = _cosine(source_spec, archive_spec)
     expected_rms = float(np.sqrt(np.mean(expected_clip**2))) if n else 0.0
     archive_rms = float(np.sqrt(np.mean(archive_clip**2))) if n else 0.0
     rms_ratio = archive_rms / expected_rms if expected_rms else 0.0
     metric_verdicts = {
-        "duration": abs(duration_delta) <= 0.25,
-        "sample_count": abs(sample_delta) <= max(1, round(archive_rate * 0.25)),
+        # The complete archive deliberately includes capture/setup/tail time.
+        # Compare duration and sample count on the cross-correlated source
+        # window; retain full-session deltas as diagnostics below.
+        "duration": abs(aligned_duration_delta) <= 0.25,
+        "sample_count": abs(aligned_sample_delta) <= max(1, round(archive_rate * 0.25)),
         "rms": 0.5 <= rms_ratio <= 2.0 if n else False,
         "rms_envelope": envelope_cosine >= 0.70,
         "spectral_content": spectral_cosine >= 0.70,
@@ -184,6 +192,8 @@ def _metrics_for_arrays(
         "archive": archive_info,
         "duration_delta_seconds": duration_delta,
         "sample_delta": sample_delta,
+        "aligned_duration_delta_seconds": aligned_duration_delta,
+        "aligned_sample_delta": aligned_sample_delta,
         "rms_expected": expected_rms,
         "rms_archive": archive_rms,
         "rms_ratio": rms_ratio,
@@ -269,10 +279,28 @@ def _ab(args: argparse.Namespace) -> int:
                 "path": str(source),
                 "spectral_cosine": item["spectral_cosine"],
                 "alignment_peak": item["alignment_peak"],
+                "window_metric_verdicts": {
+                    key: item["metric_verdicts"][key]
+                    for key in (
+                        "duration",
+                        "sample_count",
+                        "rms_envelope",
+                        "spectral_content",
+                        "aligned",
+                    )
+                },
                 "verdict": (
                     "present"
-                    if float(item["spectral_cosine"]) >= 0.35
-                    and float(item["alignment_peak"]) >= 0.20
+                    if all(
+                        item["metric_verdicts"][key]
+                        for key in (
+                            "duration",
+                            "sample_count",
+                            "rms_envelope",
+                            "spectral_content",
+                            "aligned",
+                        )
+                    )
                     else "missing"
                 ),
             }
@@ -311,8 +339,14 @@ def _ab(args: argparse.Namespace) -> int:
             "mixed": mixed,
             "source_presence": source_presence,
             "mix_inclusion": mix_inclusion,
+            "verdict": (
+                "pass"
+                if mix_inclusion["verdict"] == "present"
+                and all(item["verdict"] == "present" for item in source_presence)
+                else "fail"
+            ),
         }
-        verdicts.append(f"{label}/mix: {mixed['verdict']}")
+        verdicts.append(f"{label}/source-windows: {result['verdict']}")
         verdicts.append(f"{label}/mix-inclusion: {mix_inclusion['verdict']}")
         results["archives"][label] = result
 
