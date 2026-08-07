@@ -1424,6 +1424,35 @@ async def test_recover_aec_if_dead_no_recovery_within_cold_start_grace(
 
 
 @patch("scarecrow.app.EchoCancelledCapture")
+async def test_recover_aec_if_dead_treats_silent_start_as_idle_with_live_raw_mic(
+    mock_aec_cls,
+) -> None:
+    """A silent tap is idle, not dead, when the physical mic is healthy.
+
+    The AEC's ``seconds_since_last_callback`` 0.0 sentinel makes
+    ``is_alive`` look fresh before the first far-end callback. At the 10s
+    warm-up boundary that used to trigger a spurious tier-1 restart even
+    though the raw mic was already delivering callbacks.
+    """
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        _prime_dead_aec_app(app)
+        idle_aec = _mock_aec(is_alive=True, has_received_callback=False)
+        app._aec_capture = idle_aec
+        app._elapsed = 15
+        app._aec_started_at = time.monotonic() - 15.0
+        _install_sync_teardown(app)
+
+        app._recover_aec_if_dead()
+
+        idle_aec.restart_stream.assert_not_called()
+        mock_aec_cls.assert_not_called()
+        assert app._aec_recovery_failing is False
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
 async def test_recover_aec_if_dead_recovers_masked_stuck_capture_past_grace(
     mock_aec_cls,
 ) -> None:
@@ -1439,6 +1468,9 @@ async def test_recover_aec_if_dead_recovers_masked_stuck_capture_past_grace(
         _prime_dead_aec_app(app)
         stuck = _mock_aec(is_alive=True, has_received_callback=False)
         app._aec_capture = stuck
+        # The raw mic is also unproven, so the healthy-sibling idle guard must
+        # not mask recovery of a genuinely dead-from-birth capture.
+        app._audio_recorder.has_received_callback = False
         app._elapsed = 15  # past the session cold-start window
         # Past the per-instance warm-up grace (not merely the 3s loss
         # threshold); this remains a recovery assertion after anchoring the

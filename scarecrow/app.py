@@ -2335,6 +2335,24 @@ class ScarecrowApp(App[None]):
                 # Still within this instance's own warm-up window — be
                 # lenient rather than treat a normal cold start as dead.
                 return
+            # A mic+tap aggregate can intentionally receive no callbacks until
+            # far-end audio starts flowing. If its 0.0 staleness sentinel is
+            # masking that idle state while the physical raw mic is healthy,
+            # do not churn the aggregate at the warm-up boundary.
+            raw = self._audio_recorder
+            raw_is_healthy = (
+                raw is not None
+                and raw.has_received_callback
+                and not raw.is_stream_dead
+                and raw.seconds_since_last_callback
+                < self._warmup_threshold(raw._start_monotonic, now)
+            )
+            if aec.is_alive and not aec.has_received_callback and raw_is_healthy:
+                log.debug(
+                    "AEC has no callback while raw mic is healthy — treating "
+                    "the capture as idle"
+                )
+                return
             # else: grace elapsed and still not proven alive — fall through
             # and recover.
 
@@ -2432,9 +2450,9 @@ class ScarecrowApp(App[None]):
             if self._audio_recorder is not None
             else self._DEVICE_LOSS_THRESHOLD
         )
-        if (
-            self._audio_recorder is not None
-            and self._audio_recorder.seconds_since_last_callback >= raw_threshold
+        if self._audio_recorder is not None and (
+            not self._audio_recorder.has_received_callback
+            or self._audio_recorder.seconds_since_last_callback >= raw_threshold
         ):
             # The raw recorder's own watchdog (_check_device_loss) is stale
             # enough to restart its own stream on the SAME physical mic this
