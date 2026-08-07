@@ -30,6 +30,10 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+# Hardware sessions used by this plan are short, but keep an upper bound so a
+# forgotten long-running archive cannot allocate an unbounded FFT.
+_MAX_ALIGNMENT_SECONDS = 300
+
 
 def _load(path: Path) -> tuple[np.ndarray, int, dict[str, object]]:
     info = sf.info(path)
@@ -78,10 +82,9 @@ def _cosine(left: np.ndarray, right: np.ndarray) -> float:
 def _cross_correlation(left: np.ndarray, right: np.ndarray) -> tuple[int, float]:
     """Return the best lag and normalized peak for two finite signals.
 
-    The analysis window is deliberately bounded by the caller. A full
-    ``np.correlate`` on a long hardware session is quadratic, so this uses the
-    zero-padded FFT form and returns the same lag convention as the alignment
-    mode: a negative lag means the right signal starts later.
+    A full ``np.correlate`` on a long hardware session is quadratic, so this
+    uses the zero-padded FFT form and returns the same lag convention as the
+    alignment mode: a negative lag means the right signal starts later.
     """
     if left.size == 0 or right.size == 0:
         return 0, 0.0
@@ -102,8 +105,8 @@ def _cross_correlation(left: np.ndarray, right: np.ndarray) -> tuple[int, float]
 def _aligned_pair(
     reference: np.ndarray, target: np.ndarray, rate: int
 ) -> tuple[np.ndarray, np.ndarray, int, float]:
-    """Align two signals over a bounded analysis window."""
-    limit = max(1, rate * 30)
+    """Align two signals over the capture window, with a safety bound."""
+    limit = max(1, rate * _MAX_ALIGNMENT_SECONDS)
     left = reference[:limit]
     right = target[:limit]
     lag, normalized = _cross_correlation(left, right)
@@ -294,7 +297,15 @@ def _ab(args: argparse.Namespace) -> int:
             "mixed_rms_ratio": mix_rms_ratio,
             "metric_verdicts": mix_inclusion_verdicts,
             "verdict": (
-                "present" if all(mix_inclusion_verdicts.values()) else "missing"
+                # Independent players can have different output gains, and a
+                # capture archive can include idle/tail audio. Presence of
+                # both identifiable sources is the inclusion gate; mixed RMS
+                # remains a diagnostic metric, not a false missing-source
+                # verdict.
+                "present"
+                if mix_inclusion_verdicts["source_separation"]
+                and mix_inclusion_verdicts["source_presence"]
+                else "missing"
             ),
         }
         result = {

@@ -1,0 +1,22 @@
+{
+  "analysis_rate": 16000,
+  "far": {
+    "channels": 1,
+    "duration_seconds": 51.029333333333334,
+    "frames": 2449408,
+    "path": "/Users/dave/recordings/2026-08-07_12-27-37/audio_sys.flac",
+    "sample_rate": 48000
+  },
+  "mode": "alignment",
+  "near": {
+    "channels": 1,
+    "duration_seconds": 51.008,
+    "frames": 2448384,
+    "path": "/Users/dave/recordings/2026-08-07_12-27-37/audio.flac",
+    "sample_rate": 48000
+  },
+  "normalized_correlation": 0.3340115699652969,
+  "offset_ms": 418.0,
+  "offset_samples_far_relative_to_near": 6688,
+  "overlap_samples": 816128
+}
