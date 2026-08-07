@@ -25,7 +25,12 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
-from scarecrow.aec_capture import APM_SAMPLE_RATE, FRAME_SAMPLES, EchoCancelledCapture
+from scarecrow.aec_capture import (
+    APM_SAMPLE_RATE,
+    FRAME_SAMPLES,
+    EchoCancelledCapture,
+    FarFrameSinkHolder,
+)
 from scarecrow.audio_tap import MicTapHandle
 from scarecrow.config import Config
 
@@ -34,7 +39,7 @@ TAP_CHANNELS = 2
 TOTAL_CHANNELS = MIC_CHANNELS + TAP_CHANNELS
 
 
-def _fake_handle() -> MicTapHandle:
+def _fake_handle(*, sample_rate: float = 48000.0) -> MicTapHandle:
     return MicTapHandle(
         tap_id=1,
         tap_uuid="fake-tap-uuid",
@@ -45,6 +50,7 @@ def _fake_handle() -> MicTapHandle:
         mic_uid="BuiltInMicrophoneDevice",
         mic_channels=MIC_CHANNELS,
         tap_channels=TAP_CHANNELS,
+        sample_rate=sample_rate,
     )
 
 
@@ -178,6 +184,37 @@ def test_start_builds_apm_and_opens_stream(aec_env) -> None:
     assert len(aec_env["apm_holder"]) == 1
     aec_env["fake_sd"].InputStream.assert_called_once()
     cap.stop()
+
+
+def test_start_uses_mic_tap_handle_sample_rate(aec_env) -> None:
+    """The stream follows the aggregate's configured rate, not a 48k default."""
+    handle = _fake_handle(sample_rate=44100.0)
+    aec_env["handle"] = handle
+    aec_env["created"].clear()
+    aec_env["fake_sd"].InputStream.reset_mock()
+    aec_env["fake_sd"].InputStream.side_effect = lambda **kwargs: FakeInputStream(
+        **kwargs
+    )
+    monkeypatch_handle = handle
+
+    def _create(_mic_uid: str) -> MicTapHandle:
+        return monkeypatch_handle
+
+    # Replace the fixture's factory result for this one non-48k construction.
+    # The handle is otherwise the same shape as the production factory output.
+    import scarecrow.aec_capture as aec_module
+
+    original = aec_module.create_mic_tap_aggregate
+    aec_module.create_mic_tap_aggregate = _create
+    try:
+        cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
+        cap.start()
+        _, kwargs = aec_env["fake_sd"].InputStream.call_args
+        assert kwargs["samplerate"] == 44100.0
+        assert cap._near_resampler._ratio == pytest.approx(44100 / APM_SAMPLE_RATE)
+        cap.stop()
+    finally:
+        aec_module.create_mic_tap_aggregate = original
 
 
 def test_stop_destroys_aggregate(aec_env) -> None:
@@ -580,6 +617,44 @@ def test_pause_does_not_stop_or_close_stream(aec_env) -> None:
 
     assert stream.started is True
     assert stream.closed is False
+    cap.stop()
+
+
+def test_mic_pause_keeps_far_tee_active(aec_env) -> None:
+    holder = FarFrameSinkHolder()
+    far_frames: list[np.ndarray] = []
+    holder.target = far_frames.append
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000), far_sink_holder=holder)
+    cap.start()
+    callback = _get_callback(aec_env["fake_sd"])
+
+    cap.pause(mic=True, far=False)
+    _push_random_block(callback, 4096, seed=50)
+    _drain_queue(cap)
+
+    assert cap._mic_paused is True
+    assert cap._far_paused is False
+    assert len(far_frames) == 1
+    assert cap.buffer_seconds == 0.0
+    cap.stop()
+
+
+def test_far_pause_keeps_mic_processing_active(aec_env) -> None:
+    holder = FarFrameSinkHolder()
+    far_frames: list[np.ndarray] = []
+    holder.target = far_frames.append
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000), far_sink_holder=holder)
+    cap.start()
+    callback = _get_callback(aec_env["fake_sd"])
+
+    cap.pause(mic=False, far=True)
+    _push_random_block(callback, 4096, seed=51)
+    _drain_queue(cap)
+
+    assert cap._mic_paused is False
+    assert cap._far_paused is True
+    assert far_frames == []
+    assert cap.buffer_seconds > 0.0
     cap.stop()
 
 

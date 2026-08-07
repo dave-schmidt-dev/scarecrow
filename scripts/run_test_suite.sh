@@ -78,10 +78,11 @@ TEST_FILES=(
   tests/test_replay_test_segment.py
   tests/test_report.py
   tests/test_config.py
-  tests/test_config_aec_flag.py
   tests/test_audio_util.py
   tests/test_chunk_buffer.py
   tests/test_aec_capture.py
+  tests/test_aec_far_tee.py
+  tests/test_sys_tee_rotation.py
   tests/test_app_aec_routing.py
   tests/test_app_aec_start_stamp.py
   tests/test_app_rebuild_generation.py

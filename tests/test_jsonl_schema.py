@@ -25,7 +25,6 @@ REQUIRED_FIELDS: dict[str, set[str]] = {
         "schema_version",
         "timestamp",
         "session_dir",
-        "aec_enabled",
     },
     "session_end": {"type", "timestamp"},
     "transcript": {"type", "elapsed", "timestamp", "text"},

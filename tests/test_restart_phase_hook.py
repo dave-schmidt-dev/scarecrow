@@ -260,7 +260,7 @@ def test_phase_logger_reports_never_received_as_negative_one(caplog) -> None:
 
 
 def test_phase_logger_tolerates_absent_captures(caplog) -> None:
-    """Sys audio is optional and the AEC may be off; a None sibling must log
+    """Sys audio is optional and a missing AEC capture must log
     the sentinel, not raise. The callee suppresses hook exceptions, so a raise
     here would silently produce a session with NO phase data at all."""
     caplog.set_level(logging.DEBUG, logger="scarecrow.app")

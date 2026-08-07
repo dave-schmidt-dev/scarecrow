@@ -1387,7 +1387,15 @@ async def test_teardown_dispatched_off_event_loop(monkeypatch) -> None:
             await pilot.pause()
 
     # -- 6. _check_sys_capture_loss (sys_capture_restart) --------------------
-    with patch("scarecrow.audio_tap.revalidate_tap_index") as mock_revalidate:
+    with (
+        patch("scarecrow.audio_tap.revalidate_tap_index") as mock_revalidate,
+        patch("scarecrow.app.AudioRecorder") as mock_rec,
+        patch("scarecrow.app.Session") as mock_session_cls,
+        patch("scarecrow.sys_audio.SystemAudioCapture") as mock_sac,
+    ):
+        mock_rec.return_value = _mock_recorder()
+        mock_session_cls.return_value = MagicMock()
+        mock_sac.return_value = _mock_sys_capture()
         async with _sys_app().run_test() as pilot:
             app = pilot.app  # type: ignore[assignment]
             await pilot.press("enter")

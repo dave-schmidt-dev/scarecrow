@@ -172,8 +172,8 @@ async def _functional_app(*, sys_audio: bool = False):
         ``ChunkBuffer`` all run for real -- only ``.start()``/``.stop()``/
         ``.restart_stream()`` are stubbed.
 
-    Deliberately does NOT touch ``app._aec_enabled`` or install a live AEC
-    mock: the autouse ``_neutralize_aec`` fixture (``tests/conftest.py``)
+    Deliberately does NOT install a live AEC mock: the autouse
+    ``_neutralize_aec`` fixture (``tests/conftest.py``)
     already keeps AEC inert for every test in the suite, so
     ``_stt_mic_source()`` always falls back to the raw recorder here (see
     ``test_aec_dead_routes_to_raw_and_transcribes``).

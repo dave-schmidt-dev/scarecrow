@@ -407,6 +407,10 @@ class MicTapHandle:
     mic_uid: str
     mic_channels: int
     tap_channels: int
+    # Aggregate sample rate configured before the device is exposed to
+    # sounddevice. Defaulted for older direct/test constructions; factory-
+    # created handles always carry the rate passed to set_device_sample_rate.
+    sample_rate: float = 48000.0
 
 
 def _find_device_by_uid(uid: str) -> int | None:
@@ -609,6 +613,7 @@ def create_mic_tap_aggregate(
         mic_uid=mic_uid,
         mic_channels=mic_channels,
         tap_channels=tap_channels,
+        sample_rate=tap_rate,
     )
     _active_mic_tap_handle = handle
     atexit.register(_atexit_mic_tap_cleanup)

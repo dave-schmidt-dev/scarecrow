@@ -306,7 +306,7 @@ def test_main_warns_when_sys_audio_creation_fails(
     signal on stdout/stderr at all — the "System audio: Process Tap" line
     was simply omitted from the banner.
     """
-    from scarecrow import __main__, config
+    from scarecrow import __main__
 
     fake_transcriber = MagicMock()
     fake_transcriber.prepare.return_value = None
@@ -320,7 +320,6 @@ def test_main_warns_when_sys_audio_creation_fails(
         patch("sys.argv", ["scarecrow"]),
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
-        patch.object(config.config, "AEC_ENABLED", False),
         patch("scarecrow.audio_tap.create_system_tap", return_value=None),
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
@@ -339,7 +338,7 @@ def test_main_does_not_warn_when_sys_audio_explicitly_disabled(
     failure — it must NOT print the same "unavailable" warning, and
     create_system_tap() must not even be attempted.
     """
-    from scarecrow import __main__, config
+    from scarecrow import __main__
 
     fake_transcriber = MagicMock()
     fake_transcriber.prepare.return_value = None
@@ -353,7 +352,6 @@ def test_main_does_not_warn_when_sys_audio_explicitly_disabled(
         patch("sys.argv", ["scarecrow", "--no-sys-audio"]),
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
-        patch.object(config.config, "AEC_ENABLED", False),
         patch("scarecrow.audio_tap.create_system_tap") as mock_create_tap,
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
@@ -372,10 +370,10 @@ def test_main_warns_when_mic_tap_creation_fails(
     """P2·2.3 / plan item 9: create_mic_tap_aggregate() returning None (the
     same _find_sounddevice_index() failure mode as the sys-tap case above)
     must also surface a user-visible startup warning, distinct from the sys
-    audio one, since AEC isn't fully disabled by this failure (it retries
-    the aggregate build mid-session) but does lose the safer pre-build path.
+    audio one, since AEC remains active and retries the aggregate build
+    mid-session, but loses the safer pre-build path.
     """
-    from scarecrow import __main__, config
+    from scarecrow import __main__
 
     fake_transcriber = MagicMock()
     fake_transcriber.prepare.return_value = None
@@ -389,7 +387,6 @@ def test_main_warns_when_mic_tap_creation_fails(
         patch("sys.argv", ["scarecrow"]),
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
-        patch.object(config.config, "AEC_ENABLED", True),
         patch("scarecrow.audio_tap.create_system_tap", return_value=None),
         patch("scarecrow.audio_tap.create_mic_tap_aggregate", return_value=None),
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),

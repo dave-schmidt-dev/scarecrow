@@ -62,7 +62,6 @@ def _prime_dead_aec_app(app: ScarecrowApp) -> MagicMock:
     """
     app._audio_recorder = _mock_recorder()
     app._aec_capture = None
-    app._aec_enabled = True
     app._mic_muted = False
     app._rotation_pending = False
     app._last_aec_recovery_time = 0.0

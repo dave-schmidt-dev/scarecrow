@@ -1,6 +1,6 @@
 """Task 4.2: deterministic sys-before-mic display/submit ordering.
 
-Signal-level AEC (now default-on) cancels mic echo upstream, so there is no
+Signal-level AEC cancels mic echo upstream, so there is no
 more transcript-level echo filter to feed. The sys-before-mic ordering at
 each drain boundary is retained purely for deterministic display order: the
 sys column should reflect what was said before the mic response appears.

@@ -71,15 +71,6 @@ def _parse_pdf_report_enabled(value: str) -> bool:
     )
 
 
-def _parse_aec_enabled(value: str) -> bool:
-    normalized = value.strip().lower()
-    if normalized in ("1", "true", "yes", "on"):
-        return True
-    if normalized in ("0", "false", "no", "off"):
-        return False
-    raise ValueError(f"SCARECROW_AEC must be a boolean (true/false), got {value!r}")
-
-
 def _parse_aec_capture_corpus(value: str) -> bool:
     normalized = value.strip().lower()
     if normalized in ("1", "true", "yes", "on"):
@@ -89,6 +80,15 @@ def _parse_aec_capture_corpus(value: str) -> bool:
     raise ValueError(
         f"SCARECROW_AEC_CAPTURE_CORPUS must be a boolean (true/false), got {value!r}"
     )
+
+
+def _parse_sys_source(value: str) -> str:
+    normalized = value.strip().lower()
+    if normalized not in ("standalone", "tee"):
+        raise ValueError(
+            f"SCARECROW_SYS_SOURCE must be 'standalone' or 'tee', got {value!r}"
+        )
+    return normalized
 
 
 def _parse_segment_duration_seconds(value: str) -> int:
@@ -182,9 +182,8 @@ class Config:
     VAD_MAX_BUFFER_SECONDS: int = 30  # hard drain if no silence found by this point
     # Signal-level AEC (scarecrow/aec_capture.py, default-on) cancels speaker
     # bleed before VAD ever sees the mic signal, so this cap applies uniformly
-    # regardless of sys-audio activity. Under `--no-aec`, raw bleed can still
-    # keep mic VAD from finding silence, so a run could hit this cap as one
-    # giant batch — an accepted degradation in that explicit debug-only mode.
+    # regardless of sys-audio activity. Raw bleed can still keep mic VAD from
+    # finding silence, so a run could hit this cap as one giant batch.
     VAD_POLL_INTERVAL_MS: int = 150  # how often to check for silence
     VAD_MIN_SPEECH_RATIO: float = 0.15
     # Consecutive low-floor-qualifying drains required before the low-floor
@@ -233,6 +232,15 @@ class Config:
     SYS_VAD_MAX_BUFFER_SECONDS: int = 10  # hard drain — must beat mic to echo filter
     SYS_VAD_MIN_SPEECH_RATIO: float = (
         0.05  # reject silence-only buffers (e.g. paused audio)
+    )
+
+    # Exactly one system-audio source is selected whenever system audio is
+    # enabled.  ``standalone`` remains the interim default until the tee path
+    # is fully landed; ``--no-sys-audio`` disables both paths explicitly.
+    SYS_SOURCE: str = field(
+        default_factory=lambda: _parse_sys_source(
+            os.environ.get("SCARECROW_SYS_SOURCE", "standalone")
+        )
     )
 
     # Sys-focus watcher — how often to poll for the focused process exiting.
@@ -349,16 +357,9 @@ class Config:
     # column before STT. DEFAULT ON: after owner hardware validation (bleed
     # eliminated on a real session, near-end speech preserved under
     # double-talk) this replaced the transcript-level EchoFilter as the sole
-    # echo defense. `--no-aec` (scarecrow/__main__.py) is the permanent escape
-    # hatch. Note: AEC is invisible to Bluetooth-*speaker* output latency
+    # echo defense. Note: AEC is invisible to Bluetooth-*speaker* output latency
     # (below the HAL), so echo is uncancelled there — use built-in speakers or
     # BT headphones (which the mic can't hear) for echo-free capture.
-    AEC_ENABLED: bool = field(
-        default_factory=lambda: _parse_aec_enabled(
-            os.environ.get("SCARECROW_AEC", "true")
-        )
-    )
-
     # Opt-in debug/diagnostic flag to gate post-AEC corpus capture hooks.
     # OFF by default so existing behavior remains unchanged.
     AEC_CAPTURE_CORPUS: bool = field(

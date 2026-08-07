@@ -348,7 +348,6 @@ recording options:
   --no-sys-audio               Disable system audio capture
   --mic-only                   Start with system audio muted
   --sys-only                   Start with microphone muted
-  --no-aec                     Disable signal-level echo cancellation
   --debug                      Raise debug.log level to DEBUG (default: WARNING)
 
 reprocess options:
@@ -414,13 +413,6 @@ def main() -> None:
     if "--sys-audio" in sys.argv:
         sys.argv.remove("--sys-audio")
 
-    # Signal-level AEC is off by default (SCARECROW_AEC); --no-aec is the
-    # permanent escape hatch, forcing it off regardless of the env var even
-    # after the default eventually flips on (Phase 4 owner gate).
-    if "--no-aec" in sys.argv:
-        sys.argv.remove("--no-aec")
-        os.environ["SCARECROW_AEC"] = "false"
-
     # Launch with one source muted
     mic_muted = False
     sys_muted = False
@@ -466,7 +458,6 @@ def main() -> None:
     # immediately followed by system audio going permanently silent for the
     # rest of the session). Building it here, before either of those streams
     # exists, means any re-init this triggers has nothing live to kill.
-    mic_tap_attempted = config.config.AEC_ENABLED
     mic_tap_handle = None
     # mic_tap_degraded (P2·2.3 / plan item 9): mirrors sys_audio_degraded
     # above for create_mic_tap_aggregate()'s own _find_sounddevice_index()
@@ -476,12 +467,11 @@ def main() -> None:
     # hazard this pre-build exists to avoid (see comment below), so it is
     # still worth an explicit startup warning.
     mic_tap_degraded = False
-    if mic_tap_attempted:
-        from scarecrow.audio_tap import create_mic_tap_aggregate
+    from scarecrow.audio_tap import create_mic_tap_aggregate
 
-        mic_tap_handle = create_mic_tap_aggregate()
-        if mic_tap_handle is None:
-            mic_tap_degraded = True
+    mic_tap_handle = create_mic_tap_aggregate()
+    if mic_tap_handle is None:
+        mic_tap_degraded = True
 
     # Creating the mic+tap aggregate above may have forced its own PortAudio
     # re-init (fresh UUID, essentially never already cached — see the
@@ -492,7 +482,7 @@ def main() -> None:
     # mic+tap device, with the tap itself silently relocated to index 8 —
     # opening tap_handle.device_index unchanged would have recorded the
     # WRONG device with no error surfaced). Revalidate rather than trust it.
-    if tap_handle is not None and mic_tap_attempted:
+    if tap_handle is not None:
         from scarecrow.audio_tap import revalidate_tap_index
 
         tap_handle = revalidate_tap_index(tap_handle)

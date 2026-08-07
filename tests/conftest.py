@@ -14,6 +14,55 @@ from unittest.mock import patch
 import pytest
 
 
+class _FakeAEC:
+    """Hardware-free EchoCancelledCapture stand-in for mounted app tests."""
+
+    def __init__(self, *, far_sink_holder=None, **_kwargs) -> None:
+        self._far_sink_holder = far_sink_holder
+        self._mic_paused = False
+        self._far_paused = False
+        self.is_alive = False
+        self.has_received_callback = False
+        self.buffer_seconds = 0.0
+        self.seconds_since_last_callback = 0.0
+        self.aggregate_uid = None
+
+    def start(self) -> None:
+        return None
+
+    def stop(self) -> None:
+        return None
+
+    def pause(self, *, mic: bool = True, far: bool = True) -> None:
+        if mic:
+            self._mic_paused = True
+        if far:
+            self._far_paused = True
+
+    def resume(self, *, mic: bool = True, far: bool = True) -> None:
+        if mic:
+            self._mic_paused = False
+        if far:
+            self._far_paused = False
+
+    def restart_stream(self, **_kwargs) -> None:
+        return None
+
+    def deliver_far_frame(self, arr) -> None:
+        """Deliver a synthetic far frame through the current sink target."""
+        if self._far_paused or self._far_sink_holder is None:
+            return
+        target = self._far_sink_holder.target
+        if target is not None:
+            target(arr)
+
+    def drain_buffer(self):
+        return None
+
+    def drain_to_silence(self, **_kwargs):
+        return None
+
+
 def _terminate_portaudio() -> None:
     """Shut down PortAudio cleanly before interpreter teardown."""
     try:
@@ -106,10 +155,9 @@ def _stable_device_topology():
 
 @pytest.fixture(autouse=True)
 def _neutralize_aec():
-    """Keep the app-test suite hermetic now that AEC is default-on.
+    """Keep the app-test suite hermetic while AEC is unconditional.
 
-    Since 2026-07-19 ``Config.AEC_ENABLED`` defaults ``True``, so a mounted
-    app's ``_start_recording`` constructs a real
+    A mounted app's ``_start_recording`` constructs a real
     ``scarecrow.aec_capture.EchoCancelledCapture`` — which builds a real
     CoreAudio mic+tap aggregate (``create_mic_tap_aggregate``, TCC-gated
     "System Audio Recording"), opens a real ``sounddevice.InputStream``, and
@@ -119,10 +167,8 @@ def _neutralize_aec():
 
     Replace the class with an inert stand-in whose ``is_alive`` is ``False``,
     so ``_stt_mic_source()`` falls back to the raw ``AudioRecorder`` — the same
-    STT source the suite assumed before the default flip — without ever
-    touching an audio device. ``Config.AEC_ENABLED`` itself stays ``True``
-    (``test_config_aec_flag`` asserts the default; ``app._aec_enabled`` stays
-    truthy) — only the hardware construction is stubbed.
+    fallback used when AEC is unavailable — without ever touching an audio
+    device. Only the hardware construction is stubbed.
 
     Tests that deliberately exercise the AEC routing/rebuild paths
     (``tests/test_app_aec_routing.py``) either assign ``app._aec_capture``
@@ -130,6 +176,5 @@ def _neutralize_aec():
     body; that inner patch nests around and shadows this fixture's patch, so
     those tests are unaffected.
     """
-    with patch("scarecrow.app.EchoCancelledCapture") as mock_aec_cls:
-        mock_aec_cls.return_value.is_alive = False
+    with patch("scarecrow.app.EchoCancelledCapture", _FakeAEC):
         yield

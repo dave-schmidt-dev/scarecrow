@@ -280,3 +280,24 @@ def test_finalize_rotation_worker_stops_mic_before_sys_before_build() -> None:
     capture.finalize_rotation_worker(old_mic, old_sys, _build_recorders, 3, None, None)
 
     assert journal == ["stop-mic", "stop-sys", "build"]
+
+
+def test_finalize_rotation_worker_can_defer_sys_stop_until_holder_swap() -> None:
+    """Tee rotation leaves the old writer open until the loop swaps targets."""
+    old_mic = _mock_recorder()
+    old_sys = _mock_sys_capture()
+    build_recorders = MagicMock(return_value=(_mock_recorder(), _mock_sys_capture()))
+
+    capture.finalize_rotation_worker(
+        old_mic,
+        old_sys,
+        build_recorders,
+        3,
+        None,
+        None,
+        defer_sys_stop=True,
+    )
+
+    old_mic.stop.assert_called_once()
+    old_sys.stop.assert_not_called()
+    build_recorders.assert_called_once()

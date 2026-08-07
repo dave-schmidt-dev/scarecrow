@@ -1,8 +1,9 @@
 """System audio capture — WAV recording + transcription buffer.
 
 Captures system audio for archival (WAV) and exposes drain methods for
-VAD-driven transcription, mirroring AudioRecorder's buffer interface.
-Stereo input is downmixed to mono for Parakeet.
+VAD-driven transcription, mirroring AudioRecorder's buffer interface. It can
+retain the interim standalone device stream or ingest mono float32 frames
+from the mic+tap aggregate.
 
 This capture's open stream can be silently killed by a PortAudio re-init
 elsewhere in the process (``sd._terminate()``/``sd._initialize()``); re-verify
@@ -37,6 +38,14 @@ log = logging.getLogger(__name__)
 # a fixed threshold (not a cfg field) is fine for the "stream went dead" check.
 STALENESS_THRESHOLD_SECONDS = 2.0
 
+# Upper bound on how long stop() waits for an ingestion that already passed the
+# gate to finish (see _fence_ingestion). Ingestion does no disk I/O -- it is
+# array math plus a put_nowait -- so a real wait is sub-millisecond; this is a
+# liveness backstop against a pathologically stalled callback thread, not a
+# budget. Exceeding it is logged, never raised: a delayed close is preferable
+# to a wedged stop(), and the writer's own join timeout still applies after.
+INGEST_FENCE_TIMEOUT_SECONDS = 2.0
+
 
 def find_system_audio_device(name: str = "BlackHole") -> int | None:
     """Find an input device by name substring (case-insensitive).
@@ -52,23 +61,42 @@ def find_system_audio_device(name: str = "BlackHole") -> int | None:
 
 
 class SystemAudioCapture:
-    """Audio capture for a named device with transcription buffer.
+    """Standalone or aggregate-fed system audio capture with STT buffering.
 
-    Writes all channels to a WAV file and exposes drain methods for
-    VAD-driven transcription. Stereo is downmixed to mono for the
+    Standalone captures retain their device channel layout for compatibility;
+    aggregate-fed captures archive mono. Stereo is downmixed to mono for the
     transcription buffer. The writer thread pattern mirrors AudioRecorder
     (sentinel protocol, SoundFile ownership by the writer thread).
     """
 
-    def __init__(self, output_path: Path, *, device: int) -> None:
-        import sounddevice as sd
+    def __init__(
+        self,
+        output_path: Path,
+        *,
+        device: int | None = None,
+        sample_rate: int | None = None,
+    ) -> None:
+        """Create a capture for standalone or aggregate-fed system audio.
 
+        ``device`` keeps the interim standalone path available.  When it is
+        omitted, ``sample_rate`` is required and :meth:`start` owns only the
+        writer; callers feed mono float32 aggregate frames through
+        :meth:`ingest_frames`.
+        """
         self._output_path = output_path
         self._device = device
 
-        dev_info = sd.query_devices(device)
-        self._sample_rate = int(dev_info["default_samplerate"])
-        self._channels: int = dev_info["max_input_channels"]
+        if device is None:
+            if sample_rate is None:
+                raise ValueError("sample_rate is required for aggregate-fed capture")
+            self._sample_rate = int(sample_rate)
+            self._channels = 1
+        else:
+            import sounddevice as sd
+
+            dev_info = sd.query_devices(device)
+            self._sample_rate = int(sample_rate or dev_info["default_samplerate"])
+            self._channels = dev_info["max_input_channels"]
         if self._channels > 2:
             log.warning(
                 "System audio device has %d channels (expected 1-2); "
@@ -85,6 +113,13 @@ class SystemAudioCapture:
         self._lock = threading.Lock()
         self._recording = False
         self._paused = False
+        # In-flight ingestion fence (AJ-1). _ingest_inflight counts ingestions
+        # that passed the _recording gate and have not finished; _ingest_idle
+        # wraps self._lock (NOT a second lock -- nesting the two would
+        # deadlock) so stop() can wait for that count to reach zero while
+        # releasing the lock the stragglers themselves need.
+        self._ingest_inflight: int = 0
+        self._ingest_idle = threading.Condition(self._lock)
         self._held_peak: float = 0.0
         self._peak_decay: float = 0.15
         self._held_rms: float = 0.0
@@ -106,6 +141,18 @@ class SystemAudioCapture:
         self._disk_write_failed: bool = False
         self._frames_dropped: int = 0
 
+        # Tee AEC tier-2 rebuild accounting. Far frames are intentionally not
+        # buffered across an aggregate rebuild: the old AEC is being torn down
+        # while the new stream opens, so this state records the archive hole
+        # explicitly at this capture's sample rate instead.
+        self._aec_gap_active = False
+        self._aec_gap_id = 0
+        self._aec_gap_started_at: float | None = None
+        self._aec_gap_expected_frames = 0
+        self._aec_gap_missed_frames = 0
+        self._aec_gap_duration_seconds = 0.0
+        self._aec_gap_events: list[dict[str, object]] = []
+
         # Transcription buffer — mono int16 chunks + per-chunk RMS
         self._audio_chunks: list[np.ndarray] = []
         self._chunk_energies: list[float] = []
@@ -114,7 +161,6 @@ class SystemAudioCapture:
 
     def start(self) -> None:
         """Open stream on the configured device and start recording."""
-        import sounddevice as sd
         import soundfile as sf
 
         if self._recording:
@@ -161,13 +207,16 @@ class SystemAudioCapture:
         self._writer_thread.start()
 
         try:
-            self._stream = sd.InputStream(
-                samplerate=self._sample_rate,
-                channels=self._channels,
-                dtype="int16",
-                device=self._device,
-                callback=self._callback,
-            )
+            if self._device is not None:
+                import sounddevice as sd
+
+                self._stream = sd.InputStream(
+                    samplerate=self._sample_rate,
+                    channels=self._channels,
+                    dtype="int16",
+                    device=self._device,
+                    callback=self._callback,
+                )
 
             with self._lock:
                 self._recording = True
@@ -176,7 +225,8 @@ class SystemAudioCapture:
             self._start_monotonic = time.monotonic()
             self._last_callback_time = time.monotonic()
             self._first_callback_received = False
-            self._stream.start()
+            if self._stream is not None:
+                self._stream.start()
         except Exception:
             # INV-4: failed start() must not leak the SoundFile fd or writer thread.
             with self._lock:
@@ -199,9 +249,13 @@ class SystemAudioCapture:
 
         NOTE: Does NOT clear _audio_chunks — shutdown code may still need
         to drain the transcription buffer after stopping the stream.
+
+        The ingestion fence runs FIRST, before the stream close and before the
+        writer is signalled: no frame may enter the queue after the sentinel,
+        and no ingestion may still be running against this object once the
+        writer starts draining toward its close.
         """
-        with self._lock:
-            self._recording = False
+        self._fence_ingestion()
 
         if self._stream is not None:
             try:
@@ -256,7 +310,6 @@ class SystemAudioCapture:
         tier-1 restart runs on-loop -- so the two stream cycles genuinely can
         overlap in wall-clock time.
         """
-        import sounddevice as sd
 
         def _phase(name: str) -> None:
             # Diagnostic hook must never be able to break a recovery (INV-4).
@@ -271,6 +324,8 @@ class SystemAudioCapture:
                 self._stream.close()
             self._stream = None
         _phase("closed")
+
+        import sounddevice as sd
 
         stream = sd.InputStream(
             samplerate=self._sample_rate,
@@ -363,6 +418,105 @@ class SystemAudioCapture:
     def frames_dropped(self) -> int:
         """Count of audio frames dropped because the writer queue was full."""
         return self._frames_dropped
+
+    def begin_aec_gap(self) -> dict[str, object] | None:
+        """Mark the start of a tee AEC tier-2 archive gap.
+
+        The aggregate callback is absent while the AEC is rebuilt. We account
+        for that interval rather than retaining frames from before the rebuild
+        and replaying them into the new AEC timeline.
+        """
+        with self._lock:
+            if self._aec_gap_active:
+                log.warning(
+                    "aec_gap start ignored while gap %d is active",
+                    self._aec_gap_id,
+                )
+                return None
+            self._aec_gap_active = True
+            self._aec_gap_id += 1
+            self._aec_gap_started_at = time.monotonic()
+            event = {
+                "type": "aec_gap",
+                "phase": "start",
+                "gap_id": self._aec_gap_id,
+                "sample_rate": self._sample_rate,
+                "expected_frames": 0,
+                "missed_frames": 0,
+                "gap_duration_seconds": 0.0,
+            }
+            self._aec_gap_events.append(event)
+        log.info(
+            "aec_gap phase=start gap_id=%d sample_rate=%d",
+            event["gap_id"],
+            event["sample_rate"],
+        )
+        return dict(event)
+
+    def end_aec_gap(self, outcome: str) -> dict[str, object] | None:
+        """Close an AEC gap and account for every expected far frame."""
+        with self._lock:
+            if not self._aec_gap_active or self._aec_gap_started_at is None:
+                return None
+            duration = max(0.0, time.monotonic() - self._aec_gap_started_at)
+            expected_frames = round(duration * self._sample_rate)
+            self._aec_gap_active = False
+            self._aec_gap_started_at = None
+            self._aec_gap_expected_frames += expected_frames
+            self._aec_gap_missed_frames += expected_frames
+            self._aec_gap_duration_seconds += duration
+            event = {
+                "type": "aec_gap",
+                "phase": "end",
+                "gap_id": self._aec_gap_id,
+                "sample_rate": self._sample_rate,
+                "expected_frames": expected_frames,
+                "missed_frames": expected_frames,
+                "gap_duration_seconds": duration,
+                "outcome": outcome,
+            }
+            self._aec_gap_events.append(event)
+        log.info(
+            "aec_gap phase=end gap_id=%d outcome=%s duration=%.6fs "
+            "sample_rate=%d expected_frames=%d missed_frames=%d",
+            event["gap_id"],
+            outcome,
+            duration,
+            event["sample_rate"],
+            expected_frames,
+            expected_frames,
+        )
+        return dict(event)
+
+    @property
+    def aec_gap_active(self) -> bool:
+        """Whether a tee AEC tier-2 archive gap is currently open."""
+        with self._lock:
+            return self._aec_gap_active
+
+    @property
+    def aec_gap_expected_frames(self) -> int:
+        """Cumulative expected far frames during accounted AEC gaps."""
+        with self._lock:
+            return self._aec_gap_expected_frames
+
+    @property
+    def aec_gap_missed_frames(self) -> int:
+        """Cumulative far frames absent from the archive during AEC gaps."""
+        with self._lock:
+            return self._aec_gap_missed_frames
+
+    @property
+    def aec_gap_duration_seconds(self) -> float:
+        """Cumulative duration of accounted AEC gaps."""
+        with self._lock:
+            return self._aec_gap_duration_seconds
+
+    @property
+    def aec_gap_events(self) -> tuple[dict[str, object], ...]:
+        """Structured start/end markers for tests and session diagnostics."""
+        with self._lock:
+            return tuple(dict(event) for event in self._aec_gap_events)
 
     # -- Transcription buffer -------------------------------------------------
 
@@ -506,15 +660,22 @@ class SystemAudioCapture:
         """Stream open ∧ a callback arrived within the staleness window.
 
         SystemAudioCapture has no processing thread or CoreAudio handle to
-        check (unlike EchoCancelledCapture), so liveness is simply: the stream
-        is open and callbacks are still fresh.
+        check (unlike EchoCancelledCapture). Aggregate-fed captures use their
+        recording state as the source-open check; standalone captures retain
+        the stream check.
         """
+        if self._device is None:
+            return (
+                self._recording
+                and self._first_callback_received
+                and self.seconds_since_last_callback < STALENESS_THRESHOLD_SECONDS
+            )
         return (
             self._stream is not None
             and self.seconds_since_last_callback < STALENESS_THRESHOLD_SECONDS
         )
 
-    # -- Private (audio callback + writer) ------------------------------------
+    # -- Audio callback / aggregate ingestion ---------------------------------
 
     def _callback(
         self,
@@ -542,23 +703,121 @@ class SystemAudioCapture:
             self._first_callback_received = True
             if not self._recording:
                 return
-            if self._paused:
-                silence = np.zeros_like(indata)
-                try:
-                    self._write_queue.put_nowait(("silence", silence))
-                except queue.Full:
-                    self._frames_dropped += 1
-                return
 
         # CRITICAL: indata is a PortAudio buffer view — copy immediately.
-        # raw holds pre-gain audio and is written to disk so that replaying
-        # the FLAC produces the same signal levels as the live session.
+        # The standalone path retains its legacy channel layout on disk.
         raw = indata.copy()
-        try:
-            self._write_queue.put_nowait(("audio", raw))
-        except queue.Full:
-            self._frames_dropped += 1
+        self._ingest_int16(raw, archive=raw)
 
+    def ingest_frames(self, mono_f32: np.ndarray) -> None:
+        """Ingest mono aggregate frames without performing blocking I/O.
+
+        ``mono_f32`` is the raw aggregate signal at ``self._sample_rate``.
+        The archive receives pre-gain PCM16 mono samples; gain is applied only
+        to the meters and transcription buffer.  The bounded writer handoff
+        is deliberately ``put_nowait`` so an AEC callback never waits on disk.
+        """
+        with self._lock:
+            self._last_callback_time = time.monotonic()
+            self._first_callback_received = True
+
+        frames = np.asarray(mono_f32, dtype=np.float32).reshape(-1)
+        if frames.size == 0:
+            return
+        raw = np.clip(frames * 32768.0, -32768.0, 32767.0).astype(np.int16)
+        self._ingest_int16(raw)
+
+    def _end_ingest(self) -> None:
+        """Retire one in-flight ingestion and wake a waiting ``stop()``."""
+        with self._ingest_idle:
+            self._ingest_inflight -= 1
+            if self._ingest_inflight <= 0:
+                self._ingest_idle.notify_all()
+
+    def _fence_ingestion(self) -> None:
+        """Shut the ingest gate, then wait out ingestion already past it.
+
+        Two distinct hazards, both of which the pre-fence shape missed:
+
+        1. Taking ``self._lock`` only to set ``_recording = False`` does not
+           fence an ingestion already past that check. It could enqueue after
+           the sentinel ``stop()`` puts next -- stranding the frame behind a
+           drain that has already ended -- or reach a ``SoundFile`` the writer
+           has since closed. Fixed by ``_ingest_int16`` doing its check and its
+           ``put_nowait`` in ONE hold: once this method wins the lock, no
+           further frame can enter, and every frame that did enter is already
+           ahead of the sentinel, which is only put after this returns.
+        2. An ingestion past the gate may still be running its meter and
+           buffer tail. The in-flight counter covers that, so ``stop()`` never
+           begins draining while ingestion is still touching this object.
+
+        Bounded by ``INGEST_FENCE_TIMEOUT_SECONDS`` -- ingestion performs no
+        disk I/O, so this waits on the current frame, never on the writer
+        thread (INV-3).
+        """
+        deadline = time.monotonic() + INGEST_FENCE_TIMEOUT_SECONDS
+        with self._ingest_idle:
+            self._recording = False
+            while self._ingest_inflight > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    log.error(
+                        "Ingestion fence timed out with %d frame(s) in flight; "
+                        "proceeding to drain the writer",
+                        self._ingest_inflight,
+                    )
+                    break
+                self._ingest_idle.wait(remaining)
+
+    def _ingest_int16(
+        self, raw: np.ndarray, *, archive: np.ndarray | None = None
+    ) -> None:
+        """Process PCM16 frames shared by aggregate and standalone sources."""
+        archive_data = raw if archive is None else archive
+
+        # The recording check and the queue hand-off must share one lock hold.
+        # Checking ``_recording`` and releasing the lock before put_nowait()
+        # lets stop() mark the capture closed, drain the queue, and close the
+        # SoundFile while this callback is still about to enqueue a frame.
+        # Queue.put_nowait() is bounded and does not perform disk I/O, so this
+        # short critical section is non-blocking in the common callback path;
+        # stop() can only wait for the current hand-off, never for the writer.
+        with self._lock:
+            if not self._recording:
+                return
+            # Counted while the gate is still held, so stop() can never read a
+            # zero in-flight count for an ingestion that has already passed it.
+            # The single lock hold above already guarantees no frame reaches a
+            # closed SoundFile; this counter is what extends the fence over the
+            # post-hand-off tail below (meters, transcription buffer), so
+            # stop() returns with nothing still running against this object.
+            self._ingest_inflight += 1
+            paused = self._paused
+            if paused:
+                archive_data = np.zeros_like(archive_data)
+            # raw holds pre-gain audio and is written to disk so replaying the
+            # archive produces the same signal levels as the live session.
+            try:
+                self._write_queue.put_nowait(
+                    ("silence" if paused else "audio", archive_data)
+                )
+            except queue.Full:
+                self._frames_dropped += 1
+
+        try:
+            if paused:
+                return
+            self._ingest_tail(raw)
+        finally:
+            self._end_ingest()
+
+    def _ingest_tail(self, raw: np.ndarray) -> None:
+        """Meter + transcription-buffer work that follows the writer hand-off.
+
+        Split out of ``_ingest_int16`` only so the fenced region has a single
+        ``try``/``finally`` around it -- no behaviour change. Runs OUTSIDE the
+        hand-off lock hold: none of it may reach the writer.
+        """
         # Apply gain to a separate copy used only for the transcription
         # buffer and peak meter.
         gain = self._gain
@@ -587,7 +846,7 @@ class SystemAudioCapture:
         # side below. (Do not merge this with the meter's float64 peak/rms
         # math or let VAD read a value the meter side produced — doing so
         # shifts VAD's energy value at the margin.)
-        if self._channels > 1:
+        if raw.ndim > 1 and raw.shape[1] > 1:
             raw_mono = (raw.astype(np.int32).mean(axis=1)).astype(np.int16)
         else:
             raw_mono = raw.reshape(-1)
@@ -600,7 +859,7 @@ class SystemAudioCapture:
         # differ from raw and get their own downmix.
         if gain == 1.0:
             mono = raw_mono
-        elif self._channels > 1:
+        elif raw.ndim > 1 and raw.shape[1] > 1:
             mono = (data_copy.astype(np.int32).mean(axis=1)).astype(np.int16)
         else:
             mono = data_copy.reshape(-1)

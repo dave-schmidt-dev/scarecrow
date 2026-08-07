@@ -2145,11 +2145,10 @@ async def test_same_count_uid_swap_triggers_refresh(
             app: ScarecrowApp = pilot.app  # type: ignore[assignment]
             assert app.state is AppState.RECORDING
 
-            # Deterministic: disable AEC so there is no self-aggregate to
-            # exclude and the UID compare runs on the raw resolved set (the
-            # AEC-enabled self-churn path is covered by the CR-1 test below).
-            app._aec_enabled = False
-            app._aec_capture = None
+            # Install a known self-aggregate so the UID comparison can exclude
+            # it from both the baseline and live topology.
+            app._aec_capture = _vc_ok_aec()
+            app._aec_capture.aggregate_uid = "AGG-1"
             app._snapshot_device_topology()
             assert app._ca_device_count == 3
             assert app._ca_device_uids == frozenset({"uid-1", "uid-2", "uid-3"})
@@ -2237,7 +2236,6 @@ async def test_aec_self_churn_does_not_loop_refresh(
 
             # Install a known self-aggregate (AGG-1) and re-baseline so the
             # self UID is excluded from the baseline.
-            app._aec_enabled = True
             app._mic_muted = False
             app._aec_capture = _vc_ok_aec()
             app._aec_capture.aggregate_uid = "AGG-1"
@@ -2274,7 +2272,7 @@ async def test_aec_self_churn_does_not_loop_refresh(
 async def test_uid_compare_falls_through_to_count_when_self_uid_unknown(
     mock_session, mock_rec, mock_sac
 ) -> None:
-    """CR-1 guard branch: with AEC enabled but the self-aggregate UID briefly
+    """CR-1 guard branch: with the self-aggregate UID briefly
     unknown (``_aec_capture`` None mid-rebuild), the UID compare must be
     skipped and the poll fall through to the count-only fail-safe — NOT read
     the app's own re-minted aggregate as an external swap.
@@ -2282,8 +2280,8 @@ async def test_uid_compare_falls_through_to_count_when_self_uid_unknown(
     The baseline was taken while the self UID (AGG-1) was known and therefore
     self-excluded. Mid-rebuild the live set cannot exclude anything (self UID
     unknown), so the self-aggregate's NEW UID (AGG-2) would appear only on the
-    live side — an asymmetric diff. Without the ``_aec_enabled and self_uid is
-    None`` guard, that asymmetry reads as a same-count UID swap and triggers a
+    live side — an asymmetric diff. Without the ``self_uid is None`` guard,
+    that asymmetry reads as a same-count UID swap and triggers a
     spurious refresh → the exact self-rebuild loop CR-1 forbids. The guard makes
     the poll return False (real devices unchanged, count 3 == 3).
     """
@@ -2310,7 +2308,6 @@ async def test_uid_compare_falls_through_to_count_when_self_uid_unknown(
             assert app.state is AppState.RECORDING
 
             # Baseline WHILE the self UID (AGG-1) is known → AGG-1 excluded.
-            app._aec_enabled = True
             app._aec_capture = _vc_ok_aec()
             app._aec_capture.aggregate_uid = "AGG-1"
             app._snapshot_device_topology()
@@ -2324,7 +2321,7 @@ async def test_uid_compare_falls_through_to_count_when_self_uid_unknown(
             app._mic_tap_handle = None
             state["self_uid"] = "AGG-2"
 
-            # Guard trips (AEC enabled + self_uid None) → UID compare skipped →
+            # Guard trips (self_uid None) → UID compare skipped →
             # count-only fail-safe → 3 == 3 → no spurious refresh.
             assert app._sync_audio_devices_if_stale() is False
 
@@ -2990,7 +2987,6 @@ async def test_tick_recovers_mic_sys_and_aec_independently_after_shared_kill(
         dead_aec.has_received_callback = True
         dead_aec.restart_stream.return_value = None
         app._aec_capture = dead_aec
-        app._aec_enabled = True
         app._mic_muted = False
         app._last_aec_recovery_time = 0.0
         app._last_aec_full_rebuild_time = 0.0
@@ -3077,7 +3073,6 @@ async def test_tick_defers_aec_restart_when_sys_restart_kills_it_same_tick(
 
         aec = _FlipAliveAEC()
         app._aec_capture = aec
-        app._aec_enabled = True
         app._mic_muted = False
         app._last_aec_recovery_time = 0.0
         app._aec_started_at = 0.0
@@ -3127,7 +3122,6 @@ async def test_recover_aec_if_dead_does_not_defer_independent_death() -> None:
         aec.has_received_callback = True
         aec.restart_stream.return_value = None
         app._aec_capture = aec
-        app._aec_enabled = True
         app._mic_muted = False
         app._aec_started_at = 0.0
         app._last_aec_recovery_time = 0.0
@@ -3173,7 +3167,6 @@ async def test_tick_snapshots_liveness_and_resets_ledger(
         live_aec.is_alive = True
         live_aec.has_received_callback = True
         app._aec_capture = live_aec
-        app._aec_enabled = True
         app._mic_muted = False
 
         session = MagicMock()
@@ -3242,14 +3235,13 @@ async def test_check_sys_capture_loss_recovers_after_aec_tier2_rebuild_collision
         _install_sync_teardown(app)
         app._mic_muted = False
         app._aec_capture = None  # tier 1 unavailable -> tier 2 fires directly
-        app._aec_enabled = True
         app._last_aec_recovery_time = 0.0
         app._last_aec_full_rebuild_time = 0.0
         app._aec_started_at = 0.0
 
         mock_revalidate.side_effect = lambda handle: handle
 
-        def _construct_and_collide(*, cfg):
+        def _construct_and_collide(*, cfg, **_kwargs):
             # Models the confirmed real mechanism: tier 2's cache-miss reinit
             # silently kills every other open sounddevice stream, including
             # the sys capture's stream sys just (re)opened moments earlier.
@@ -3331,7 +3323,6 @@ async def test_check_sys_capture_loss_gives_up_under_repeated_aec_tier2_collisio
         app._warn_transcript = MagicMock()
         app._mic_muted = False
         app._aec_capture = None
-        app._aec_enabled = True
         app._last_aec_recovery_time = 0.0
         app._last_aec_full_rebuild_time = 0.0
         app._aec_started_at = 0.0
@@ -3547,7 +3538,6 @@ async def test_watchdog_logs_correlate_across_sys_and_aec_by_timestamp(
         dead_aec.has_received_callback = True
         dead_aec.restart_stream.return_value = None
         app._aec_capture = dead_aec
-        app._aec_enabled = True
         app._mic_muted = False
         app._last_aec_recovery_time = 0.0
         app._last_aec_full_rebuild_time = 0.0
@@ -3674,7 +3664,6 @@ async def test_task_b3_call_order_create_tap_then_refresh_then_aec(
                 journal, "EchoCancelledCapture", fake_aec
             )
 
-            app._aec_enabled = True
             app._mic_muted = False
             app._aec_capture = _vc_ok_aec()
 
@@ -3754,7 +3743,6 @@ async def test_task_b3_cr4_destroys_orphaned_aggregate_on_create_raise(
             assert app.state is AppState.RECORDING
 
             mock_aec_cls.reset_mock()
-            app._aec_enabled = True
             app._mic_muted = False
             app._aec_capture = _vc_ok_aec()
 
@@ -3814,7 +3802,6 @@ async def test_task_b3_cr4_destroys_aggregate_on_refresh_raise(
             assert app.state is AppState.RECORDING
 
             mock_aec_cls.reset_mock()
-            app._aec_enabled = True
             app._mic_muted = False
             app._aec_capture = _vc_ok_aec()
 
@@ -3848,7 +3835,7 @@ async def test_task_b3_cv2_no_silent_retry_when_aggregate_returns_none(
     mock_aec_cls,
 ) -> None:
     """Task B.3 CV-2: EchoCancelledCapture is NOT called when
-    create_mic_tap_aggregate() returns None and AEC is enabled --
+    create_mic_tap_aggregate() returns None --
     prevents the internal aggregate retry from killing live streams.
     """
     mock_sys = _mock_sys_capture()
@@ -3880,7 +3867,6 @@ async def test_task_b3_cv2_no_silent_retry_when_aggregate_returns_none(
             assert app.state is AppState.RECORDING
 
             mock_aec_cls.reset_mock()
-            app._aec_enabled = True
             app._mic_muted = False
             app._aec_capture = _vc_ok_aec()
 

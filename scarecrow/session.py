@@ -122,13 +122,6 @@ class Session:
                 "schema_version": 1,
                 "timestamp": now.isoformat(timespec="seconds"),
                 "session_dir": str(self._session_dir),
-                # 2026-07-24: recorded so a post-incident transcript read can
-                # tell whether STT was fed the AEC-cleaned stream or the raw
-                # AudioRecorder without guessing — the archived .flac is
-                # always the pre-cancellation signal (EchoCancelledCapture
-                # writes no file of its own), so this is otherwise
-                # unrecoverable after the fact.
-                "aec_enabled": cfg.AEC_ENABLED if cfg is not None else None,
             }
         )
         with contextlib.suppress(OSError):
@@ -393,8 +386,9 @@ class Session:
     def compress_sys_audio(self) -> Path | None:
         """Compress audio_sys.wav → audio_sys.flac using streaming read/write.
 
-        Uses block-wise I/O to avoid loading the entire file into memory
-        (2ch 48kHz for 2 hours = ~1.3 GB).
+        The current writer produces mono at the aggregate's rate.  Streaming
+        compression preserves that metadata and continues to read legacy
+        stereo system-audio sessions without assuming a channel count.
         """
         sys_wav = self.audio_sys_path
         if not sys_wav.exists():
@@ -422,7 +416,7 @@ class Session:
         return self._compress_wav_to_flac(wav_path, flac_path, streaming=False)
 
     def compress_sys_audio_segment(self, n: int) -> Path | None:
-        """Compress sys audio for segment *n* to FLAC (streaming)."""
+        """Compress mono or legacy stereo sys audio segment *n* to FLAC."""
         wav_path = self.audio_sys_path_for_segment(n)
         if not wav_path.exists():
             return None

@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-from scarecrow.config import Config
 from scarecrow.session import Session, resolve_audio_path
 
 
@@ -185,30 +184,6 @@ def test_session_header_format(tmp_path: Path) -> None:
         f"session_start timestamp {first['timestamp']!r} does not match ISO 8601"
     )
     assert "session_dir" in first
-
-
-def test_session_start_records_aec_enabled_from_cfg(tmp_path: Path) -> None:
-    """session_start.aec_enabled reflects the passed cfg, not a guess.
-
-    The archived audio file is always the pre-AEC signal (EchoCancelledCapture
-    writes no file of its own — see aec_capture.py's class docstring), so
-    whether AEC was actually feeding STT for a given session is otherwise
-    unrecoverable from the transcript after the fact.
-    """
-    on = Session(base_dir=tmp_path, cfg=Config(AEC_ENABLED=True))
-    on.finalize()
-    assert _read_jsonl(on.transcript_path)[0]["aec_enabled"] is True
-
-    off = Session(base_dir=tmp_path, cfg=Config(AEC_ENABLED=False))
-    off.finalize()
-    assert _read_jsonl(off.transcript_path)[0]["aec_enabled"] is False
-
-
-def test_session_start_aec_enabled_is_none_without_cfg(tmp_path: Path) -> None:
-    """No cfg passed (e.g. direct/test construction) records None, not a guess."""
-    session = Session(base_dir=tmp_path)
-    session.finalize()
-    assert _read_jsonl(session.transcript_path)[0]["aec_enabled"] is None
 
 
 # ---------------------------------------------------------------------------

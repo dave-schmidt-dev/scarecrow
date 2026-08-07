@@ -14,8 +14,8 @@ callback's own cadence — 10ms frames, far-then-near, exactly as validated in
 ``benchmarks/aec_spike/mic_tap_aggregate.py``'s ``run_aec``.
 
 This module is inert until something constructs an ``EchoCancelledCapture``
-and calls ``start()`` — nothing here runs by default. Wiring it into the STT
-mic slot (behind ``Config.AEC_ENABLED`` / ``SCARECROW_AEC``) is Step 3.3.
+and calls ``start()`` — nothing here runs by default. The app wires it into
+the STT mic slot during recording startup.
 
 INV-4 (never block recording): any failure to import ``livekit``, build the
 mic+tap aggregate, or open the capture stream degrades this capture to dead
@@ -50,13 +50,6 @@ if TYPE_CHECKING:
     from scarecrow.audio_tap import MicTapHandle
 
 log = logging.getLogger(__name__)
-
-# The mic+tap aggregate (Step 3.1's create_mic_tap_aggregate) is configured
-# to run at the mic's native rate -- verified 48kHz on this hardware
-# (benchmarks/aec_spike/mic_tap_aggregate.py's TARGET_SAMPLE_RATE). The
-# MicTapHandle itself doesn't carry the configured rate, so this mirrors
-# that spike constant.
-AGGREGATE_SAMPLE_RATE = 48000
 
 # WebRTC APM's native band -- also scarecrow's own STT rate (Config.SAMPLE_RATE
 # default). Matches benchmarks/aec_spike/aec3_ceiling.py's APM_SAMPLE_RATE.
@@ -149,6 +142,59 @@ class _StreamResampler:
         return out
 
 
+class FarFrameSinkHolder:
+    """Stable app-owned target for raw aggregate far frames.
+
+    ``target`` stays a plain assignable attribute (the app swaps writers with
+    a single ``holder.target = ...``), but reads/writes go through a lock so a
+    rotation cannot interleave with a delivery already under way (AJ-1).
+
+    Without that lock, a tee that has *read* ``target`` but not yet *called*
+    it can be descheduled; the loop then swaps the holder and the rotation
+    worker stops the outgoing capture (the T2b.1 post-swap ordering). When the
+    tee resumes, the old capture's gate is shut, so the frame is refused — and
+    the replacement never sees it either. The frame is simply gone. The
+    capture-side fence in ``SystemAudioCapture`` cannot recover that case: it
+    correctly rejects the frame, which is exactly the loss. Serializing the
+    swap against delivery is the only thing that conserves it, so ``deliver``
+    holds ``_lock`` across the sink call rather than copying the target out.
+    """
+
+    def __init__(self, *, required: bool = False) -> None:
+        # Created first: the `target` property setter below needs it.
+        self._lock = threading.Lock()
+        self._target: Callable[[np.ndarray], None] | None = None
+        self.required = required
+
+    @property
+    def target(self) -> Callable[[np.ndarray], None] | None:
+        """The sink the tee currently feeds, or None when there is none."""
+        with self._lock:
+            return self._target
+
+    @target.setter
+    def target(self, sink: Callable[[np.ndarray], None] | None) -> None:
+        with self._lock:
+            self._target = sink
+
+    def deliver(self, far_block: np.ndarray) -> bool:
+        """Hand ``far_block`` to the current sink; True if one took it.
+
+        Deliberately a plain (non-reentrant) lock: no sink re-enters the
+        holder, so "a swap cannot interleave with a delivery" is a property
+        that holds by construction rather than by convention. Contention is
+        confined to the instant of a rotation; the sink itself must not block
+        (``SystemAudioCapture.ingest_frames`` is ``put_nowait``-only), so the
+        audio callback never waits on a writer thread through this call.
+        """
+        with self._lock:
+            target = self._target
+            if target is None:
+                return False
+            target(far_block)
+            return True
+
+
 class EchoCancelledCapture:
     """Mic+tap aggregate capture with continuous AEC3 cleaning (Stage C).
 
@@ -163,6 +209,7 @@ class EchoCancelledCapture:
         mic_uid: str = "BuiltInMicrophoneDevice",
         cfg: Config | None = None,
         mic_tap_handle: MicTapHandle | None = None,
+        far_sink_holder: FarFrameSinkHolder | None = None,
     ) -> None:
         self._mic_uid = mic_uid
         self._cfg = cfg or config.config
@@ -173,6 +220,9 @@ class EchoCancelledCapture:
         # construction) gets today's unchanged behavior: start() builds its
         # own aggregate via create_mic_tap_aggregate().
         self._preset_handle = mic_tap_handle
+        # Keep the stable holder reference, never a copied sink target.
+        self._far_sink_holder = far_sink_holder
+        self._far_sink_warned = False
 
         # Cleaned-mic VAD buffer -- float32 @ APM_SAMPLE_RATE in, resampled
         # to the STT rate on drain (PM-5's shared finalize_audio, via
@@ -201,14 +251,15 @@ class EchoCancelledCapture:
         # the rate-limited overflow warning in _handle_corpus_queue_full.
         self._corpus_drop_count = 0
 
-        self._near_resampler = _StreamResampler(AGGREGATE_SAMPLE_RATE, APM_SAMPLE_RATE)
-        self._far_resampler = _StreamResampler(AGGREGATE_SAMPLE_RATE, APM_SAMPLE_RATE)
+        self._near_resampler = _StreamResampler(APM_SAMPLE_RATE, APM_SAMPLE_RATE)
+        self._far_resampler = _StreamResampler(APM_SAMPLE_RATE, APM_SAMPLE_RATE)
         self._near_carry = np.zeros(0, dtype=np.float32)
         self._far_carry = np.zeros(0, dtype=np.float32)
 
         self._mic_channels = 0
         self._lock = threading.Lock()
-        self._paused = False
+        self._mic_paused = False
+        self._far_paused = False
         self._last_callback_time = 0.0
         # Tracks whether at least one stream callback has arrived since the
         # current stream was (re)started -- mirrors AudioRecorder's
@@ -265,6 +316,8 @@ class EchoCancelledCapture:
         stream = None
         try:
             self._apm = rtc.AudioProcessingModule(echo_cancellation=True)
+            self._near_resampler = _StreamResampler(handle.sample_rate, APM_SAMPLE_RATE)
+            self._far_resampler = _StreamResampler(handle.sample_rate, APM_SAMPLE_RATE)
             self._queue = queue.Queue(maxsize=_QUEUE_MAXSIZE)
             self._processing_thread = threading.Thread(
                 target=self._processing_loop, name="aec-processing", daemon=True
@@ -277,7 +330,7 @@ class EchoCancelledCapture:
             self._mic_channels = handle.mic_channels
             stream = sd.InputStream(
                 device=handle.device_index,
-                samplerate=AGGREGATE_SAMPLE_RATE,
+                samplerate=handle.sample_rate,
                 channels=handle.mic_channels + handle.tap_channels,
                 dtype="float32",
                 callback=self._callback,
@@ -400,7 +453,7 @@ class EchoCancelledCapture:
 
         stream = sd.InputStream(
             device=self._handle.device_index,
-            samplerate=AGGREGATE_SAMPLE_RATE,
+            samplerate=self._handle.sample_rate,
             channels=self._handle.mic_channels + self._handle.tap_channels,
             dtype="float32",
             callback=self._callback,
@@ -538,17 +591,24 @@ class EchoCancelledCapture:
         with contextlib.suppress(Exception):
             self.stop()
 
-    def pause(self) -> None:
-        """Halt buffer accumulation; keep the aggregate/stream alive (PM-6).
+    def pause(self, *, mic: bool = True, far: bool = True) -> None:
+        """Pause selected paths while keeping the aggregate/stream alive.
 
         Cheap resume — no device churn, unlike a stop()/start() cycle.
         """
         with self._lock:
-            self._paused = True
+            if mic:
+                self._mic_paused = True
+            if far:
+                self._far_paused = True
 
-    def resume(self) -> None:
+    def resume(self, *, mic: bool = True, far: bool = True) -> None:
+        """Resume selected paths without reopening the aggregate/stream."""
         with self._lock:
-            self._paused = False
+            if mic:
+                self._mic_paused = False
+            if far:
+                self._far_paused = False
 
     # -- capture path ------------------------------------------------------
 
@@ -566,20 +626,49 @@ class EchoCancelledCapture:
             log.warning("AEC aggregate stream status: %s", status)
 
         with self._lock:
-            paused = self._paused
-        if paused:
+            mic_paused = self._mic_paused
+            far_paused = self._far_paused
+        if mic_paused and far_paused:
             return
 
         mic_channels = self._mic_channels
-        mic_block = np.ascontiguousarray(
-            indata[:, :mic_channels].mean(axis=1), dtype=np.float32
-        )
         far_block = np.ascontiguousarray(
             indata[:, mic_channels:].mean(axis=1), dtype=np.float32
         )
-        if self._queue is not None:
+        if not far_paused:
+            self._tee_far_frames(far_block)
+        if far_paused:
+            far_block = np.zeros_like(far_block)
+        if not mic_paused:
+            mic_block = np.ascontiguousarray(
+                indata[:, :mic_channels].mean(axis=1), dtype=np.float32
+            )
+        else:
+            mic_block = np.zeros(0, dtype=np.float32)
+        if self._queue is not None and (not mic_paused or not far_paused):
             with contextlib.suppress(queue.Full):
                 self._queue.put_nowait((mic_block, far_block))
+
+    def _tee_far_frames(self, far_block: np.ndarray) -> None:
+        """Hand raw far frames to the holder's current sink without waiting.
+
+        Delivery goes through ``holder.deliver`` rather than a read-then-call
+        on ``holder.target``: the read and the call must not be separable by a
+        rotation swap, or the frame lands in neither segment (see
+        ``FarFrameSinkHolder``). Uncontended in the common case -- only a live
+        rotation makes this wait, and only for one hand-off.
+        """
+        holder = self._far_sink_holder
+        if holder is None:
+            return
+        try:
+            delivered = holder.deliver(far_block)
+        except Exception:
+            log.exception("AEC far-frame tee failed (INV-6)")
+            return
+        if not delivered and holder.required and not self._far_sink_warned:
+            self._far_sink_warned = True
+            log.error("AEC far-frame tee has no active system-audio sink (INV-6)")
 
     def _processing_loop(self) -> None:
         q = self._queue

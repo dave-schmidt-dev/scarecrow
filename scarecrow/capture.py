@@ -74,6 +74,8 @@ def build_recorders_for_segment(
     mic_device_id: int | None,
     tap_handle,
     tap_device_index: int | None = None,
+    tee_active: bool = False,
+    aggregate_sample_rate: int | float | None = None,
 ) -> BuiltRecorders:
     """Worker-safe: CONSTRUCT + start() mic and (if tap) sys recorders for
     the segment.
@@ -121,18 +123,28 @@ def build_recorders_for_segment(
         mic_recorder = None
 
     sys_capture = None
-    if tap_handle is not None:
+    if tap_handle is not None or tee_active:
         sys_path = session.audio_sys_path_for_segment(segment_number)
-        device_index = (
-            tap_device_index
-            if tap_device_index is not None
-            else tap_handle.device_index
-        )
         try:
-            sys_capture = SystemAudioCapture(
-                output_path=sys_path,
-                device=device_index,
-            )
+            if tee_active:
+                if aggregate_sample_rate is None:
+                    raise ValueError(
+                        "aggregate_sample_rate is required for tee capture"
+                    )
+                sys_capture = SystemAudioCapture(
+                    output_path=sys_path,
+                    sample_rate=int(aggregate_sample_rate),
+                )
+            else:
+                device_index = (
+                    tap_device_index
+                    if tap_device_index is not None
+                    else tap_handle.device_index
+                )
+                sys_capture = SystemAudioCapture(
+                    output_path=sys_path,
+                    device=device_index,
+                )
             sys_capture._gain = cfg.SYS_GAIN
             sys_capture.start()
         except Exception:
@@ -151,6 +163,8 @@ def finalize_rotation_worker(
     next_seg: int,
     mic_device_id: int | None,
     tap_handle,
+    *,
+    defer_sys_stop: bool = False,
 ) -> BuiltRecorders:
     """Worker-thread body of ``ScarecrowApp._finalize_rotation``'s
     ``_blocking`` closure.
@@ -169,7 +183,7 @@ def finalize_rotation_worker(
             old_mic_recorder.stop()
         except Exception:
             log.exception("Failed to stop mic recorder during rotation")
-    if old_sys_capture:
+    if old_sys_capture and not defer_sys_stop:
         try:
             old_sys_capture.stop()
         except Exception:
