@@ -2298,6 +2298,15 @@ def test_self_owned_audio_uids_are_removed_from_topology_baseline() -> None:
     assert app._external_device_count(topology) == 1
     assert app._self_excluded_uids(topology, None) == frozenset({"uid-mic"})
 
+    fallback_topology = devices.DeviceTopology(
+        count=2,
+        uids=frozenset({"uid-mic", "id:171"}),
+    )
+    assert app._external_device_count(fallback_topology, self_device_id=171) == 1
+    assert app._self_excluded_uids(
+        fallback_topology, None, self_device_id=171
+    ) == frozenset({"uid-mic"})
+
 
 # ---------------------------------------------------------------------------
 # Same-count UID SWAP detection (B.3 / INV-6) + AEC self-churn anti-loop (CR-1)

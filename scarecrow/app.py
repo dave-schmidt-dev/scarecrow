@@ -3773,6 +3773,25 @@ class ScarecrowApp(App[None]):
             return getattr(handle, "aggregate_uid", None)
         return None
 
+    def _self_aggregate_device_id(self) -> int | None:
+        """Return the live aggregate device ID when the UID read is unstable.
+
+        CoreAudio UID reads can fail briefly while a private aggregate is being
+        destroyed or re-enumerated. ``devices.snapshot_device_topology`` then
+        keeps the device visible through a stable ``id:<device_id>`` sentinel;
+        the handle's numeric aggregate ID lets the staleness check exclude that
+        same app-owned device during the handover.
+        """
+        resources = (self._aec_capture, self._mic_tap_handle)
+        for resource in resources:
+            if resource is None:
+                continue
+            handle = getattr(resource, "_handle", resource)
+            device_id = getattr(handle, "aggregate_id", None)
+            if isinstance(device_id, int):
+                return device_id
+        return None
+
     _SELF_OWNED_AUDIO_UID_PREFIXES: ClassVar[tuple[str, ...]] = (
         "com.scarecrow.mictap-",
         "com.scarecrow.tap-",
@@ -3780,7 +3799,10 @@ class ScarecrowApp(App[None]):
 
     @classmethod
     def _self_excluded_uids(
-        cls, topo: devices.DeviceTopology, self_uid: str | None
+        cls,
+        topo: devices.DeviceTopology,
+        self_uid: str | None,
+        self_device_id: int | None = None,
     ) -> frozenset[str]:
         """Exclude all known Scarecrow virtual-device UIDs from *topo*.
 
@@ -3788,22 +3810,35 @@ class ScarecrowApp(App[None]):
         only the currently installed UID leaves the replacement UID looking
         like an external hot-plug during the handover. The namespace filter
         covers both the tee aggregate and the interim standalone tap, while
-        *self_uid* keeps duck-typed/test handles and future private names safe.
+        *self_uid* and *self_device_id* keep duck-typed/test handles and the
+        temporary ``id:<device_id>`` fallback safe.
         """
+        fallback_uid = f"id:{self_device_id}" if self_device_id is not None else None
         return frozenset(
             uid
             for uid in topo.uids
             if uid != self_uid
+            and uid != fallback_uid
             and not uid.startswith(cls._SELF_OWNED_AUDIO_UID_PREFIXES)
         )
 
     @classmethod
-    def _external_device_count(cls, topo: devices.DeviceTopology) -> int:
+    def _external_device_count(
+        cls,
+        topo: devices.DeviceTopology,
+        self_device_id: int | None = None,
+    ) -> int:
         """Return the topology count after removing Scarecrow virtual devices."""
-        owned_count = sum(
-            uid.startswith(cls._SELF_OWNED_AUDIO_UID_PREFIXES) for uid in topo.uids
-        )
-        return max(0, topo.count - owned_count)
+        excluded = {
+            uid
+            for uid in topo.uids
+            if uid.startswith(cls._SELF_OWNED_AUDIO_UID_PREFIXES)
+        }
+        if self_device_id is not None:
+            fallback_uid = f"id:{self_device_id}"
+            if fallback_uid in topo.uids:
+                excluded.add(fallback_uid)
+        return max(0, topo.count - len(excluded))
 
     def _snapshot_device_topology(self) -> None:
         """Baseline the live CoreAudio topology (count + self-excluded UID set).
@@ -3821,9 +3856,18 @@ class ScarecrowApp(App[None]):
             self._ca_device_count = None
             self._ca_device_uids = None
             return
-        self._ca_device_count = self._external_device_count(topo)
-        self._ca_device_uids = self._self_excluded_uids(
-            topo, self._self_aggregate_uid()
+        self_uid = self._self_aggregate_uid()
+        self_device_id = self._self_aggregate_device_id()
+        self._ca_device_count = self._external_device_count(topo, self_device_id)
+        self._ca_device_uids = self._self_excluded_uids(topo, self_uid, self_device_id)
+        log.debug(
+            "CoreAudio topology baseline raw=%d external=%d self_uid=%r "
+            "self_device_id=%r uids=%s",
+            topo.count,
+            self._ca_device_count,
+            self_uid,
+            self_device_id,
+            sorted(topo.uids),
         )
 
     def _sync_audio_devices_if_stale(
@@ -3869,14 +3913,27 @@ class ScarecrowApp(App[None]):
             if on_refreshed is not None:
                 on_refreshed()
             return False
-        live_count = self._external_device_count(live_topo)
+        self_uid = self._self_aggregate_uid()
+        self_device_id = self._self_aggregate_device_id()
+        live_count = self._external_device_count(live_topo, self_device_id)
+        if live_count != self._ca_device_count:
+            log.debug(
+                "CoreAudio topology live raw=%d external=%d baseline=%r "
+                "self_uid=%r self_device_id=%r uids=%s",
+                live_topo.count,
+                live_count,
+                self._ca_device_count,
+                self_uid,
+                self_device_id,
+                sorted(live_topo.uids),
+            )
 
         if self._ca_device_count is None:
             # First-ever snapshot / None-bootstrap: baseline BOTH count and the
             # self-excluded UID set, don't refresh.
             self._ca_device_count = live_count
             self._ca_device_uids = self._self_excluded_uids(
-                live_topo, self._self_aggregate_uid()
+                live_topo, self_uid, self_device_id
             )
             if on_refreshed is not None:
                 on_refreshed()
@@ -3899,10 +3956,9 @@ class ScarecrowApp(App[None]):
         # asymmetric false-positive swap → an infinite self-rebuild loop (CR-1).
         # When untrusted, fall through to the count-only comparison — never
         # suppress a needed resync just because UID exclusion was inconclusive.
-        self_uid = self._self_aggregate_uid()
         uids_differ = False
         if self._ca_device_uids is not None and self_uid is not None:
-            live_uids = self._self_excluded_uids(live_topo, self_uid)
+            live_uids = self._self_excluded_uids(live_topo, self_uid, self_device_id)
             uids_differ = live_uids != self._ca_device_uids
 
         if live_count == self._ca_device_count and not uids_differ:

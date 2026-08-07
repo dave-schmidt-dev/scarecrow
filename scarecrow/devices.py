@@ -179,15 +179,49 @@ def find_tap_index(sd) -> int | None:
 class DeviceTopology:
     """Immutable snapshot of the live CoreAudio device set.
 
-    ``count`` is the number of devices (``len(list_device_ids())``) sourced
-    INDEPENDENTLY of ``uids`` — never ``len(uids)`` — so a per-device UID-read
-    failure (which falls back to a stable ``f"id:{device_id}"`` sentinel) can
-    never desync the two. ``uids`` is a ``frozenset`` so topology snapshots
-    compare by value and are safe to stash on the app as a staleness baseline.
+    ``count`` is the number of input-capable CoreAudio devices when the current
+    PortAudio table can classify names, with a conservative all-device fallback
+    if that secondary query fails. It is sourced independently of ``uids`` —
+    never ``len(uids)`` — so a per-device UID-read failure (which falls back to
+    a stable ``f"id:{device_id}"`` sentinel) can never desync the two. ``uids``
+    is a ``frozenset`` so topology snapshots compare by value and are safe to
+    stash on the app as a staleness baseline.
     """
 
     count: int
     uids: frozenset[str]
+
+
+def _output_only_device_names() -> frozenset[str]:
+    """Return names that have no input-capable PortAudio endpoint.
+
+    CoreAudio's global device list includes output-only display endpoints. On
+    this machine those endpoints can appear/disappear while a private process
+    tap is rebuilt, even though the input topology is unchanged. PortAudio's
+    already-cached table is sufficient to classify those names; any failure or
+    unexpected table shape returns an empty set so the caller keeps the old
+    conservative all-device behavior.
+    """
+    try:
+        import sounddevice as sd
+
+        entries = list(sd.query_devices())
+    except Exception:
+        return frozenset()
+
+    has_input: dict[str, bool] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        has_input[name] = has_input.get(name, False) or bool(
+            entry.get("max_input_channels", 0)
+        )
+    return frozenset(
+        name for name, input_capable in has_input.items() if not input_capable
+    )
 
 
 def snapshot_device_topology() -> DeviceTopology | None:
@@ -198,8 +232,9 @@ def snapshot_device_topology() -> DeviceTopology | None:
     None-on-exception); an empty device list is a real, valid topology
     (``DeviceTopology(0, frozenset())``), NOT ``None``.
 
-    ``count`` comes from ``len(ids)`` directly. Each device's UID is resolved
-    via ``get_string_property(id, PROP_DEVICE_UID)``; a per-device read that
+    Output-only names are excluded from both fields when PortAudio can classify
+    them. Each remaining device's UID is resolved via
+    ``get_string_property(id, PROP_DEVICE_UID)``; a per-device read that
     returns ``None`` or raises falls back to a stable ``f"id:{device_id}"``
     sentinel so the device is never silently dropped from the set — but
     ``count`` is NEVER derived from ``len(uids)``, the two are sourced
@@ -213,14 +248,26 @@ def snapshot_device_topology() -> DeviceTopology | None:
         log.debug("CoreAudio enumeration failed; device baseline unset", exc_info=True)
         return None
 
-    uids: set[str] = set()
+    output_only_names = _output_only_device_names()
+    filtered_ids = []
     for device_id in ids:
+        try:
+            name = _coreaudio.get_string_property(
+                device_id, _coreaudio.PROP_DEVICE_NAME
+            )
+        except Exception:
+            name = None
+        if name not in output_only_names:
+            filtered_ids.append(device_id)
+
+    uids: set[str] = set()
+    for device_id in filtered_ids:
         try:
             uid = _coreaudio.get_string_property(device_id, _coreaudio.PROP_DEVICE_UID)
         except Exception:
             uid = None
         uids.add(uid if uid else f"id:{device_id}")
-    return DeviceTopology(count=len(ids), uids=frozenset(uids))
+    return DeviceTopology(count=len(filtered_ids), uids=frozenset(uids))
 
 
 @dataclass(slots=True)

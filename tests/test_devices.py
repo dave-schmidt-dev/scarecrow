@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from scarecrow import devices
+from scarecrow import _coreaudio, devices
 from tests.helpers import _mock_recorder, _mock_sys_capture
 
 # ---------------------------------------------------------------------------
@@ -134,8 +134,7 @@ def test_find_tap_index_returns_none_on_exception() -> None:
 
 
 def test_snapshot_device_topology_success() -> None:
-    """Success case: count from len(ids), uids resolved per device, both sourced
-    independently (never count from len(uids))."""
+    """Success case: input-capable IDs and UIDs are sourced independently."""
     uid_map = {1: "uid-A", 2: "uid-B", 3: "uid-C"}
     with (
         patch("scarecrow._coreaudio.list_device_ids", return_value=[1, 2, 3]),
@@ -148,6 +147,32 @@ def test_snapshot_device_topology_success() -> None:
     assert topo is not None
     assert topo.count == 3
     assert topo.uids == frozenset({"uid-A", "uid-B", "uid-C"})
+
+
+def test_snapshot_device_topology_ignores_output_only_names() -> None:
+    """A flapping output-only display must not trigger input refreshes."""
+    names = {1: "Monitor", 2: "Microphone", 3: "Speakers"}
+    uids = {1: "uid-monitor", 2: "uid-mic", 3: "uid-speakers"}
+    sd = MagicMock()
+    sd.query_devices.return_value = [
+        {"name": "Monitor", "max_input_channels": 0},
+        {"name": "Microphone", "max_input_channels": 1},
+        {"name": "Speakers", "max_input_channels": 0},
+    ]
+
+    def _property(device_id: int, selector: int) -> str:
+        if selector == _coreaudio.PROP_DEVICE_NAME:
+            return names[device_id]
+        return uids[device_id]
+
+    with (
+        patch.dict("sys.modules", {"sounddevice": sd}),
+        patch("scarecrow._coreaudio.list_device_ids", return_value=[1, 2, 3]),
+        patch("scarecrow._coreaudio.get_string_property", side_effect=_property),
+    ):
+        topo = devices.snapshot_device_topology()
+
+    assert topo == devices.DeviceTopology(1, frozenset({"uid-mic"}))
 
 
 def test_snapshot_device_topology_empty_list_is_valid_not_none() -> None:
