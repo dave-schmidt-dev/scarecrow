@@ -191,6 +191,8 @@ Shutdown runs in two phases for a responsive TUI:
 - **Phase 1** (in-TUI, fast): stop microphone, flush final audio batch, close session files
 - **Phase 2** (post-TUI, terminal output): compress WAV→FLAC, speaker diarization (if `/speakers` was used), generate summary, summary/task review, then render `summary.pdf` last from the final reviewed content — a digest PDF (summary, key points, tasks, outcomes, flagged moments — not the full transcript). PDF rendering runs WeasyPrint in an isolated subprocess with a hard timeout (`SCARECROW_PDF_RENDER_TIMEOUT_SECONDS`, default 60s) so a pathological/slow render can't block shutdown or corrupt in-process GLib state; on timeout or a non-zero exit the stale/partial PDF is removed, a warning is logged, and a user-facing line is printed — never fatal. (On Linux the worker also caps address space via `RLIMIT_AS`; on macOS that is a no-op and the timeout+kill is the guard.)
 
+If phase 2 is interrupted before it finishes (crash, force-kill, power loss), the session's `.active` marker records which stage it reached; Scarecrow reports this at the next launch so the incomplete work isn't silently lost — run `scarecrow reprocess` against that session directory to finish it (see **Session files** below).
+
 Ctrl+C uses the same cleanup path as Ctrl+Q.
 
 ### Auto-summarization
@@ -304,6 +306,7 @@ Review artifacts are persisted in the session directory:
 On launch, Scarecrow prints:
 - `Loading Parakeet model…`, followed by the overall `Ready (<seconds>s)` timing
 - Where recordings and transcripts are saved
+- A recovery notice for any prior session whose phase-2 post-processing was interrupted, naming the stage it reached (see **Shutdown output** above)
 
 The `Loading Parakeet model…` label and the corresponding portion of the overall readiness timing describe Scarecrow's warm/readiness ping to the speech-stack daemon; Scarecrow does not load Parakeet in-process. The ping makes the first batch transcription ready without a cold-start delay. Local VAD, audio capture, and the TUI remain in Scarecrow; the daemon owns the resident Parakeet inference. Scarecrow-local summarizer and diarizer models run in offline mode (`HF_HUB_OFFLINE=1`) to avoid network stalls, while the daemon manages its Parakeet model separately. Debug logs are written to `~/.cache/scarecrow/debug.log`.
 
@@ -347,7 +350,7 @@ recordings/
     task_review.json     # reviewed task list metadata (if reviewed)
 ```
 
-While a session is recording, a `.active` liveness marker (owner PID + start time) sits in its directory. `cleanup.py` and `report.py` skip any session whose `.active` PID is still alive (`os.kill(pid, 0)`), so an in-progress recording is never moved or rolled up out from under the running process. The marker is removed on finalize; a stale marker (dead PID, or none) leaves the session eligible for cleanup. It is gitignored (`*.active`).
+While a session is recording, a `.active` liveness marker (owner PID + start time) sits in its directory; during phase-2 post-processing (compress → diarize → summarize → render) it is additionally stamped with the current stage via `Session.stamp_active_phase()`. `cleanup.py` and `report.py` skip any session whose `.active` PID is still alive (`os.kill(pid, 0)`), so an in-progress recording is never moved or rolled up out from under the running process. On a clean finalize the marker is removed; if phase 2 is interrupted (crash, `kill -9`, power loss) it is left behind with the stage it died in, and Scarecrow surfaces every stale-PID marker it finds at the next launch so a half-processed session isn't lost silently. Running `scarecrow reprocess` against that session clears the marker on success. It is gitignored (`*.active`).
 
 **Permissions:** session directories and the recordings root are created owner-only (`0o700`); the speaker library (`known_speakers.json`) and `~/.cache/scarecrow/debug.log` are created owner-only (`0o600`). Startup idempotently re-applies these modes to the recordings root and the speaker library if either already exists from before this hardening landed.
 
@@ -441,6 +444,13 @@ The `SCARECROW_AEC_CAPTURE_CORPUS` flag plus `scripts/efficacy_hallucination_cor
 
 The corpus-schema check refuses a degenerate corpus (zero clips, or a single label) before counting. The hermetic tests for the seam, schema check, and streak override are in the default gate; the analysis script itself is not (it loads the real model).
 
+### Log-based diagnostic analyzers
+
+Two read-only scripts triage archived `~/.cache/scarecrow/debug.log*`/`transcript.jsonl` data without touching hardware, each with hermetic parser tests in the default gate:
+
+- `scripts/analyze_aec_warmup.py [logs...] [--reason cold_start]` — pairs each `watchdog tag=aec event=start` with the earliest liveness evidence that follows (the watchdog's `alive_flip` or the finer-grained `STT mic source -> aec` line) to measure AEC warm-up duration, split out by reason (cold start, tier-1 restart, device switch, …).
+- `scripts/analyze_device_switch.py <session_dir> [--latest] [--window N]` — reads a session's `transcript.jsonl` `device_switch_gap` events and flags filler-only mic entries and mic/sys word-overlap near each switch; reports measurements, not verdicts.
+
 Pre-commit hooks run ruff (lint + format) and vulture automatically.
 
 When fixing bugs, add a bug entry under the current date in `HISTORY.md` (either `### [BUG-<slug>]` or `### [bug] <description>`) and add or extend the matching regression test in the same change.
@@ -522,14 +532,18 @@ scarecrow/
 assets/
   scarecrow-icon.svg # app icon
 scripts/
-  setup.py           # bootstrap: checks prereqs, installs deps, shows config + launch options
-  resummarize.py     # re-run diarization (--diarize) and/or summarization on an existing session
-  report.py          # generate daily or weekly session roll-up reports
-  run_test_suite.sh  # isolated per-file test runner (always use this, never raw pytest)
-  replay_test.py     # feed a recorded WAV through the VAD pipeline for offline regression testing
-  vad_sweep.sh       # multi-session VAD parameter sweep with WER as primary metric
-  cleanup.py         # bulk-discard brief sessions to .discarded/ (recoverable; skips live .active sessions)
-  launch.sh          # iTerm2 launcher shim (workaround for Python 3.12 .pth regression)
+  setup.py                         # bootstrap: checks prereqs, installs deps, shows config + launch options
+  resummarize.py                   # re-run diarization (--diarize) and/or summarization on an existing session
+  report.py                        # generate daily or weekly session roll-up reports
+  run_test_suite.sh                # isolated per-file test runner (always use this, never raw pytest)
+  replay_test.py                   # feed a recorded WAV through the VAD pipeline for offline regression testing
+  vad_sweep.sh                     # multi-session VAD parameter sweep with WER as primary metric
+  cleanup.py                       # bulk-discard brief sessions to .discarded/ (recoverable; skips live .active sessions)
+  launch.sh                        # iTerm2 launcher shim (workaround for Python 3.12 .pth regression)
+  analyze_aec_warmup.py            # measure AEC warm-up duration from debug.log (diagnostic)
+  analyze_device_switch.py         # triage mic hallucination/overlap around a device switch (diagnostic)
+  efficacy_hallucination_corpus.py # measure hallucination propensity on labeled near-silence clips
+  corpus_replay.py                 # replay a captured .wav through the live VAD/ChunkBuffer pipeline
 examples/
   scarecrow-iterm-profile.json  # iTerm2 dynamic profile template
 tests/

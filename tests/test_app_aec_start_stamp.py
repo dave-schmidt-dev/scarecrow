@@ -4,7 +4,9 @@
 (``_recover_aec_if_dead``: ``now - self._aec_started_at < threshold``), but
 it was previously assigned at five sites and logged at none — so
 ``debug.log`` recorded when a capture first PROVED alive
-(``event=alive_flip from=False to=True``) with nothing to subtract it from.
+(``event=alive_flip from=False to=True``, and since 2026-08-14 also
+``from=None to=True`` for a capture already alive at its first watchdog
+tick — see ``test_app_aec_routing.py``) with nothing to subtract it from.
 AEC warm-up duration was not measurable from a log; it could only be
 approximated from the session banner, and only for a cold start. That gap
 is what blocked the ``TASKS.md`` cold-start-grace measurement, which needs

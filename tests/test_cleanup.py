@@ -20,7 +20,20 @@ sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
 from report import find_sessions, session_is_live  # noqa: E402
 
+import scarecrow.session as _scarecrow_session  # noqa: E402
 from scarecrow.session import Session  # noqa: E402
+
+# ---------------------------------------------------------------------------
+# INV-5 has ONE definition, in scarecrow.session — report.py (and
+# cleanup.py) must re-export it, not carry a second, divergent copy. If this
+# ever regresses to a local re-implementation, the TUI's interrupted-session
+# scan and this script could disagree about what "live" means.
+# ---------------------------------------------------------------------------
+
+
+def test_report_session_is_live_is_the_canonical_implementation() -> None:
+    assert session_is_live is _scarecrow_session.session_is_live
+
 
 # ---------------------------------------------------------------------------
 # Helpers

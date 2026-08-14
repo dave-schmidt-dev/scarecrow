@@ -14,7 +14,7 @@ from pathlib import Path
 
 from scarecrow.runtime import configure_runtime_environment
 from scarecrow.segments import _count_segments, _max_ondisk_segment
-from scarecrow.session import resolve_audio_path
+from scarecrow.session import resolve_audio_path, session_is_live
 
 configure_runtime_environment()
 
@@ -295,6 +295,30 @@ def _cmd_reprocess(args: list[str]) -> None:
         print(f"  Diarization: {post_result.diar_elapsed:.1f}s", flush=True)
     if post_result.summary_path:
         print(f"  Summary: {post_result.summary_path}", flush=True)
+        # Reprocess is the recovery path for a session whose phase-2 run was
+        # interrupted, so a successful one completes the work the stale
+        # ``.active`` marker is still advertising as unfinished. Clearing it
+        # here is what stops the next-launch warning from repeating forever
+        # after the user has actually recovered the session.
+        #
+        # Guarded on liveness, and that guard is INV-5 itself, not politeness:
+        # nothing stops `scarecrow reprocess <dir>` being pointed at a session
+        # the TUI is recording RIGHT NOW (transcript.jsonl exists from the
+        # first segment, so the early-exit above won't catch it). The marker
+        # is the only thing making session_is_live() true, and
+        # scripts/cleanup.py gates shutil.move() on exactly that — so
+        # unlinking a *live* marker would leave a running recorder's directory
+        # eligible to be moved out from under it. A live session has nothing
+        # to recover anyway; leave its marker alone.
+        if session_is_live(session_dir):
+            print(
+                f"  {session_dir.name} is still being recorded — leaving its "
+                f"active marker in place",
+                file=sys.stderr,
+            )
+        else:
+            with contextlib.suppress(OSError):
+                (session_dir / ".active").unlink(missing_ok=True)
     else:
         print("  Summarization failed. Check summary.md for details.", file=sys.stderr)
     print(f"  Total: {total:.1f}s", flush=True)

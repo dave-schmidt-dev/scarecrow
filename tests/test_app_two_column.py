@@ -23,6 +23,35 @@ def _make_cfg() -> Config:
     return Config()
 
 
+async def _await_auto_follow(pilot, scroll, *, tries: int = 50) -> None:
+    """Block until ``_refresh_grid``'s auto-follow has actually landed.
+
+    ``_refresh_grid`` ends in ``scroll.scroll_end(animate=False)``, and Textual's
+    ``scroll_end`` takes ``immediate=False`` by default: ``animate=False`` only
+    disables the *animation*, the scroll itself is still dispatched through
+    ``call_after_refresh`` so the closure can read a post-layout ``max_scroll_y``.
+    A single ``pilot.pause()`` therefore does not guarantee it has run.  A test
+    that scrolls somewhere else after only one pause is racing that pending
+    callback, and when the callback wins it silently overwrites the test's own
+    scroll position -- which read as a ~7-in-8 flake, not a clean failure.
+
+    Waiting for ``scroll_y == max_scroll_y`` with a non-zero ``max_scroll_y`` is
+    a sufficient signal: nothing else in these tests scrolls to the end, so
+    observing the end position proves the deferred callback already fired.  The
+    ``max_scroll_y > 0`` half also rules out the degenerate "content does not
+    overflow" state, where every ``is_vertical_scroll_end`` assertion in this
+    file would pass vacuously.
+    """
+    for _ in range(tries):
+        await pilot.pause()
+        if scroll.max_scroll_y > 0 and scroll.scroll_y == scroll.max_scroll_y:
+            return
+    raise AssertionError(
+        "grid auto-follow never settled at the bottom: "
+        f"scroll_y={scroll.scroll_y} max_scroll_y={scroll.max_scroll_y}"
+    )
+
+
 class _FakeScrollGeometry:
     """Stands in for ``#grid-scroll`` with test-controlled ``max_scroll_y`` timing.
 
@@ -318,8 +347,9 @@ async def test_refresh_grid_auto_follows_when_at_bottom() -> None:
         for i in range(60):
             app._view.add_transcript(f"line {i}", source="mic", elapsed=i * 5)
         app._refresh_grid()
-        await pilot.pause()
         scroll = app.query_one("#grid-scroll", VerticalScroll)
+        await _await_auto_follow(pilot, scroll)
+        assert scroll.max_scroll_y > 0
         assert scroll.is_vertical_scroll_end
 
 
@@ -332,15 +362,29 @@ async def test_refresh_grid_does_not_steal_scroll_when_user_scrolled_up() -> Non
         for i in range(60):
             app._view.add_transcript(f"line {i}", source="mic", elapsed=i * 5)
         app._refresh_grid()
-        await pilot.pause()
         scroll = app.query_one("#grid-scroll", VerticalScroll)
-        scroll.scroll_to(y=0, animate=False)
-        await pilot.pause()
+        await _await_auto_follow(pilot, scroll)
+        # ``immediate=True`` because Textual defers ``scroll_to`` through
+        # ``call_after_refresh`` by default (``animate=False`` only turns off the
+        # animation).  Deferred, the simulated user-scroll is not reliably applied
+        # by the time the assertion below runs.
+        scroll.scroll_to(y=0, animate=False, immediate=True)
         assert not scroll.is_vertical_scroll_end
+
+        # Assert on what ``_refresh_grid`` *requests*, not on where the widget
+        # ends up.  Observing the final ``scroll_y`` cannot distinguish "this
+        # refresh stole the scroll" from "a deferred ``scroll_end`` scheduled by
+        # an *earlier* refresh finally fired": Textual routes both through the
+        # same ``call_after_refresh`` queue, and no predicate over widget state
+        # can prove that queue is empty.  Recording the request instead is exact,
+        # and because ``_refresh_grid`` is synchronous there is deliberately no
+        # ``await`` between the call and the assertion -- with no event-loop turn
+        # in between, a stale callback cannot run and confuse the result.
+        follows: list[dict] = []
+        scroll.scroll_end = lambda **kwargs: follows.append(kwargs)
         app._view.add_transcript("new content", source="mic", elapsed=400)
         app._refresh_grid()
-        await pilot.pause()
-        assert not scroll.is_vertical_scroll_end
+        assert follows == []
 
 
 # ---------------------------------------------------------------------------
@@ -362,14 +406,17 @@ async def test_refresh_grid_force_follow_scrolls_to_end_regardless_of_position()
         for i in range(60):
             app._view.add_transcript(f"line {i}", source="mic", elapsed=i * 5)
         app._refresh_grid()
-        await pilot.pause()
         scroll = app.query_one("#grid-scroll", VerticalScroll)
-        scroll.scroll_to(y=0, animate=False)
-        await pilot.pause()
+        await _await_auto_follow(pilot, scroll)
+        # ``immediate=True`` because Textual defers ``scroll_to`` through
+        # ``call_after_refresh`` by default (``animate=False`` only turns off the
+        # animation).  Deferred, the simulated user-scroll is not reliably applied
+        # by the time the assertion below runs.
+        scroll.scroll_to(y=0, animate=False, immediate=True)
         assert not scroll.is_vertical_scroll_end
 
         app._refresh_grid(force_follow=True)
-        await pilot.pause()
+        await _await_auto_follow(pilot, scroll)
         assert scroll.is_vertical_scroll_end
 
 

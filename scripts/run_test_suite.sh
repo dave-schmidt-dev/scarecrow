@@ -61,6 +61,9 @@ TEST_FILES=(
   tests/test_app_notes.py
   tests/test_app_shutdown.py
   tests/test_app_pending_batch_marker.py
+  tests/test_app_interrupted_sessions.py
+  tests/test_aec_warmup_analyzer.py
+  tests/test_device_switch_analyzer.py
   tests/test_shutdown_steps.py
   tests/test_app_rotation_guard.py
   tests/test_app_segment_rotation.py

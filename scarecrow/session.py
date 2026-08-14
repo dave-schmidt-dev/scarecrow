@@ -25,6 +25,124 @@ def segment_wav_is_incomplete(wav_path: Path) -> bool:
     return wav_path.with_name(wav_path.name + ".incomplete").exists()
 
 
+#: Phase-2 (post-exit) stages, stamped into the ``.active`` marker as each
+#: begins. A *stale* marker (dead owner PID) carrying one of these names is a
+#: post-processing run that never finished — see ``find_interrupted_sessions``.
+#: A stale marker with no phase was interrupted during recording itself.
+PHASE_COMPRESS = "compress"
+PHASE_DIARIZE = "diarize"
+PHASE_SUMMARIZE = "summarize"
+PHASE_REVIEW = "review"
+
+#: Human-readable recovery hint per phase, shown when a stale marker is found.
+_PHASE_LABELS = {
+    PHASE_COMPRESS: "compressing audio",
+    PHASE_DIARIZE: "identifying speakers",
+    PHASE_SUMMARIZE: "summarizing",
+    PHASE_REVIEW: "rendering the summary",
+}
+
+
+def read_active_marker(session_dir: Path) -> dict | None:
+    """Parsed ``.active`` marker for *session_dir*, or None.
+
+    None covers "no marker" and "unreadable/malformed marker" alike — both
+    mean the same thing to every caller: there is no trustworthy liveness
+    claim here.
+    """
+    try:
+        raw = (session_dir / ".active").read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def session_is_live(session_dir: Path) -> bool:
+    """True if the session's `.active` marker names a PID that is still running.
+
+    A missing, malformed, or dead-PID marker returns False (the session is
+    finalized or crashed — safe to clean up). Only a live owner PID protects it.
+
+    This is the canonical implementation for INV-5; ``scripts/report.py`` and
+    ``scripts/cleanup.py`` re-export it rather than defining their own, so the
+    in-app interrupted-session scan and the external tools can never disagree
+    about what "live" means.
+    """
+    data = read_active_marker(session_dir)
+    if data is None:
+        return False
+    try:
+        pid = int(data["pid"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False  # dead PID → stale marker → cleanable
+    except PermissionError:
+        return True  # exists, owned by another user → live
+    except OSError:
+        return False
+    return True
+
+
+def find_interrupted_sessions(recordings_dir: Path) -> list[tuple[Path, str | None]]:
+    """Sessions whose owner process died before ``release_active_marker()``.
+
+    Returns ``(session_dir, phase)`` pairs, oldest first. ``phase`` is the
+    post-exit stage that was in flight (see ``PHASE_*``), or None if the
+    session was interrupted while still recording.
+
+    Detection deliberately infers from the ``.active`` marker rather than
+    relying on a sentinel written *at* interrupt time: a ``kill -9`` or power
+    loss never gets to run cleanup code, so any crash-path write is exactly
+    the write that won't happen. Every field this reads is stamped on the
+    normal path, ahead of the work it describes.
+    """
+    try:
+        candidates = sorted(p for p in recordings_dir.iterdir() if p.is_dir())
+    except FileNotFoundError:
+        # First-ever launch: the recordings root is created lazily by the
+        # first Session. "Nothing recorded yet" is a normal state, not a
+        # failure, and logging it at ERROR with a traceback would put a
+        # scary-looking non-event at the top of a fresh install's debug log.
+        # Every OTHER OSError (permissions, unreadable mount) still goes to
+        # log.exception — INV-6 requires those be surfaced, and silently
+        # returning [] there would hide interrupted sessions rather than
+        # report none.
+        return []
+    except OSError:
+        log.exception("Could not scan %s for interrupted sessions", recordings_dir)
+        return []
+
+    interrupted: list[tuple[Path, str | None]] = []
+    for session_dir in candidates:
+        # Keyed on the marker *existing*, not on it parsing: a clean session
+        # deletes it in ``release_active_marker()``, so a leftover file is the
+        # signal regardless of whether its contents survived. A truncated
+        # marker (interrupted mid-write) would otherwise read as "no marker"
+        # and hide the very session most likely to be damaged.
+        if not (session_dir / ".active").exists() or session_is_live(session_dir):
+            continue
+        data = read_active_marker(session_dir) or {}
+        phase = data.get("phase")
+        interrupted.append((session_dir, phase if isinstance(phase, str) else None))
+    return interrupted
+
+
+def describe_interruption(phase: str | None) -> str:
+    """Short human phrase for what a stale marker's *phase* was doing."""
+    if phase is None:
+        return "while recording"
+    return f"while {_PHASE_LABELS.get(phase, phase)}"
+
+
 def resolve_audio_path(session_dir: Path, channel: str, segment: int) -> Path | None:
     """Canonical audio file for (channel, segment): a complete `.flac` if
     present, else the `.wav`.
@@ -464,6 +582,30 @@ class Session:
         if self._transcript_file is not None:
             self._transcript_file.close()
             self._transcript_file = None
+
+    def stamp_active_phase(self, phase: str) -> None:
+        """Record which phase-2 stage is starting, in the ``.active`` marker.
+
+        Called on the normal path immediately *before* each stage runs, so a
+        stale marker names the stage that was in flight when the owner died
+        (``find_interrupted_sessions``). Best-effort and never raises: this is
+        diagnostics, and a failure to stamp must not take down the pipeline
+        stage it was about to describe.
+
+        Rewrites the whole marker rather than patching it, preserving ``pid``
+        and ``start`` so ``session_is_live()`` — and therefore INV-5's
+        protection of this directory — keeps working across the rewrite.
+        """
+        data = read_active_marker(self.active_marker_path.parent) or {}
+        data.update(
+            {
+                "pid": data.get("pid", os.getpid()),
+                "phase": phase,
+                "phase_start": datetime.now().isoformat(timespec="seconds"),
+            }
+        )
+        with contextlib.suppress(OSError, TypeError, ValueError):
+            self.active_marker_path.write_text(json.dumps(data), encoding="utf-8")
 
     def release_active_marker(self) -> None:
         """Removes the ``.active`` liveness marker.

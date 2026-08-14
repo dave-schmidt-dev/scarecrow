@@ -34,7 +34,16 @@ from scarecrow.aec_capture import EchoCancelledCapture, FarFrameSinkHolder
 from scarecrow.batching import BatchCoordinator, BatchCoordinatorBindings
 from scarecrow.config import Config
 from scarecrow.recorder import AudioRecorder
-from scarecrow.session import Session, resolve_audio_path
+from scarecrow.session import (
+    PHASE_COMPRESS,
+    PHASE_DIARIZE,
+    PHASE_REVIEW,
+    PHASE_SUMMARIZE,
+    Session,
+    describe_interruption,
+    find_interrupted_sessions,
+    resolve_audio_path,
+)
 from scarecrow.transcriber import TranscriberBindings
 from scarecrow.two_column_view import TwoColumnView
 
@@ -819,6 +828,7 @@ class ScarecrowApp(App[None]):
         # so a prior run's pending-batch marker is reported even if this
         # run's preflight check fails below.
         self._check_pending_batch_marker()
+        self._check_interrupted_sessions()
         self._tick_timer = self.set_interval(1, self._tick, pause=True)
         self._sync_info_bar()
         # Auto-scroll handling lives in _refresh_grid via a manual
@@ -864,6 +874,51 @@ class ScarecrowApp(App[None]):
             severity="warning",
             timeout=8,
         )
+
+    def _check_interrupted_sessions(self) -> None:
+        """Surface sessions whose post-exit processing never finished.
+
+        Complements ``_check_pending_batch_marker``: that covers in-flight
+        *transcription* futures at a clean quit, which is the only thing
+        ``on_unmount`` can still write a sentinel for. This covers the phase-2
+        pipeline (``PHASE_COMPRESS`` -> ``PHASE_DIARIZE`` -> ``PHASE_SUMMARIZE``
+        -> ``PHASE_REVIEW``), where the process can die outright — ``kill -9``,
+        power loss — and never run any cleanup code at all. Detection therefore
+        reads state stamped on the normal path (``Session.stamp_active_phase``)
+        rather than a sentinel written at interrupt time, which by definition
+        wouldn't get written.
+
+        Runs before ``_start_recording()`` creates this run's session, so this
+        run's own (live) marker is never in the scan. The scan is a stat/read
+        per session directory against a local recordings root — bounded and
+        sub-millisecond in practice, so it does not need INV-3's off-loop
+        dispatch; revisit if the recordings root ever moves to network storage.
+        """
+        interrupted = find_interrupted_sessions(self._cfg.DEFAULT_RECORDINGS_DIR)
+        if not interrupted:
+            return
+
+        newest_dir, newest_phase = interrupted[-1]
+        where = describe_interruption(newest_phase)
+        for session_dir, phase in interrupted:
+            log.warning(
+                "Session %s has unfinished post-processing (interrupted %s)",
+                session_dir.name,
+                describe_interruption(phase),
+            )
+
+        if len(interrupted) == 1:
+            message = (
+                f"{newest_dir.name} was interrupted {where} — "
+                f"run 'scarecrow reprocess --latest' to finish it"
+            )
+        else:
+            message = (
+                f"{len(interrupted)} sessions have unfinished post-processing "
+                f"(latest: {newest_dir.name}, interrupted {where}) — "
+                f"run 'scarecrow reprocess <session-dir>' on each"
+            )
+        self.notify(message, severity="warning", timeout=10)
 
     def _preflight_check(self) -> bool:
         import sounddevice as sd
@@ -1911,13 +1966,28 @@ class ScarecrowApp(App[None]):
                 # Task B.1 (2026-07-23 BT-switch diagnostics): transition-only
                 # is_alive-flip logging (same schema: tag=aec
                 # event=alive_flip
-                # from=<bool> to=<bool> t=<time.monotonic(), ms precision>).
-                # Fires once, only on a False->True flip -- never on every
-                # steady-state alive tick -- and is distinct in wording from
-                # the "confirmed alive" line below.
-                if self._aec_last_alive_state is False:
+                # from=<bool|None> to=<bool> t=<time.monotonic(), ms
+                # precision>; ``from`` is None only on the first-observation
+                # edge described below).
+                # Fires once on the first alive observation of an instance --
+                # never on every steady-state alive tick -- and is distinct in
+                # wording from the "confirmed alive" line below.
+                #
+                # ``from=None`` is NOT cosmetic (2026-08-14). Until now this
+                # fired only on ``is False``, and ``_aec_last_alive_state``
+                # starts at None -- so a capture already alive+callback by its
+                # FIRST watchdog tick set the state to True having logged
+                # nothing at all. In the log that is indistinguishable from a
+                # capture that never came alive, which inverts the reading of
+                # the fastest starts into the worst ones and biases any
+                # warm-up distribution built from these lines to the slow tail
+                # only. Logging the None->True edge makes every instance's
+                # first alive observation appear exactly once, so the log is
+                # self-describing without inferring from a second signal.
+                if self._aec_last_alive_state is not True:
                     log.debug(
-                        "watchdog tag=aec event=alive_flip from=False to=True t=%.3f",
+                        "watchdog tag=aec event=alive_flip from=%s to=True t=%.3f",
+                        self._aec_last_alive_state,
                         now,
                     )
                 self._aec_last_alive_state = True
@@ -4301,6 +4371,7 @@ class ScarecrowApp(App[None]):
             print(f"  {msg}", flush=True)
 
         def _compress() -> None:
+            session.stamp_active_phase(PHASE_COMPRESS)
             for seg in range(1, n_segments + 1):
                 label = f" (seg {seg})" if n_segments > 1 else ""
                 print(f"  Compressing audio{label}…", flush=True)
@@ -4348,6 +4419,7 @@ class ScarecrowApp(App[None]):
                         log.exception("Failed to compress sys audio segment %d", seg)
 
         def _diarize() -> tuple[bool, list[dict], float]:
+            session.stamp_active_phase(PHASE_DIARIZE)
             diar_t0 = time.monotonic()
             diar_events: list[dict] = []
             diar_ran = False
@@ -4387,6 +4459,7 @@ class ScarecrowApp(App[None]):
                 log.exception("Speaker review prompt failed; continuing")
 
         def _summarize() -> Path | None:
+            session.stamp_active_phase(PHASE_SUMMARIZE)
             try:
                 from scarecrow.summarizer import summarize_session_segments
 
@@ -4420,6 +4493,7 @@ class ScarecrowApp(App[None]):
             return regenerated
 
         def _review(result: Path) -> Path | None:
+            session.stamp_active_phase(PHASE_REVIEW)
             # Mirrors the old inline nested try/except: a failure here keeps
             # the already-generated summary (log only — no terminal print,
             # matching the pre-refactor "keeping generated summary" comment).

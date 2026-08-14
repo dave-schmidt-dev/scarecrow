@@ -1631,7 +1631,8 @@ async def test_tick_drives_aec_recovery_via_tier1_for_dead_capture(
 # logging (2026-07-23 BT-switch diagnostics). Schema: every new line reads
 # "watchdog tag=aec event=<alive_flip|restart_call> ... t=<float>",
 # where ``t`` is ``time.monotonic()`` formatted to ms precision (``%.3f``)
-# and ``alive_flip`` lines additionally carry ``from=<bool> to=<bool>``. See
+# and ``alive_flip`` lines additionally carry ``from=<bool|None> to=<bool>``
+# (``from`` is None only on an instance's first-observation edge). See
 # the AEC watchdog tests below, which keep the transition schema sortable.
 # ---------------------------------------------------------------------------
 
@@ -1677,6 +1678,52 @@ async def test_recover_aec_if_dead_restart_call_log_schema(
         # below an unrounded `before` sampled just before the call -- widen
         # by 1ms to absorb that rounding, not a real ordering violation.
         assert before - 0.001 <= t <= after + 0.001
+
+
+@patch("scarecrow.app.EchoCancelledCapture")
+async def test_first_observation_alive_logs_a_from_none_flip(
+    mock_aec_cls, caplog
+) -> None:
+    """2026-08-14 survivorship fix. ``_aec_last_alive_state`` starts at None, so
+    an AEC already alive+callback at its FIRST watchdog tick used to set the
+    state to True having logged nothing — leaving the log unable to distinguish
+    the fastest possible start from one that never came alive at all. Any
+    warm-up distribution built from these lines then described only the starts
+    that were seen dead first, i.e. the slow tail.
+
+    The flip must fire exactly once: it is a first-observation edge, not a
+    per-tick heartbeat.
+    """
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        _prime_dead_aec_app(app)
+        _install_sync_teardown(app)
+        # Alive from the very first observation — no prior recorded state.
+        app._aec_capture = _mock_aec(is_alive=True, has_received_callback=True)
+        assert app._aec_last_alive_state is None
+
+        with caplog.at_level(logging.DEBUG, logger="scarecrow.app"):
+            app._recover_aec_if_dead()
+
+            flip_lines = [
+                r.getMessage()
+                for r in caplog.records
+                if "event=alive_flip" in r.getMessage()
+            ]
+            assert len(flip_lines) == 1, flip_lines
+            assert _watchdog_field(flip_lines[0], "from") == "None"
+            assert _watchdog_field(flip_lines[0], "to") == "True"
+
+            for _ in range(3):
+                app._recover_aec_if_dead()
+            still_one = [
+                r.getMessage()
+                for r in caplog.records
+                if "event=alive_flip" in r.getMessage()
+            ]
+            assert len(still_one) == 1, still_one
 
 
 @patch("scarecrow.app.EchoCancelledCapture")

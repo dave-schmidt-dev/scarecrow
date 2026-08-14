@@ -16,7 +16,6 @@ import argparse
 import contextlib
 import json
 import logging
-import os
 import re
 import shutil
 import sys
@@ -70,30 +69,12 @@ def _week_label(start: date, end: date) -> str:
 # ---------------------------------------------------------------------------
 
 
-def session_is_live(session_dir: Path) -> bool:
-    """True if the session's `.active` marker names a PID that is still running.
-
-    A missing, malformed, or dead-PID marker returns False (the session is
-    finalized or crashed — safe to clean up). Only a live owner PID protects it.
-    """
-    marker = session_dir / ".active"
-    if not marker.exists():
-        return False
-    try:
-        pid = int(json.loads(marker.read_text(encoding="utf-8"))["pid"])
-    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
-        return False
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False  # dead PID → stale marker → cleanable
-    except PermissionError:
-        return True  # exists, owned by another user → live
-    except OSError:
-        return False
-    return True
+# INV-5's liveness rule has one definition, in scarecrow.session — the in-app
+# interrupted-session scan reads the same marker these tools do, so a divergent
+# second copy here would mean the TUI and cleanup could disagree about whether a
+# directory is safe to touch. Re-exported so importers of this module (and
+# scripts/cleanup.py) keep their existing entry point.
+from scarecrow.session import session_is_live  # noqa: E402
 
 
 def find_sessions(recordings_dir: Path, start: date, end: date) -> list[Path]:
