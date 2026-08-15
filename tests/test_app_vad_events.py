@@ -161,15 +161,29 @@ async def test_batch_transcription_triggered_at_interval(
 
 @patch("scarecrow.app.AudioRecorder")
 @patch("scarecrow.app.Session")
-async def test_batch_transcription_not_triggered_before_interval(
+async def test_vad_poll_does_not_submit_when_there_is_nothing_to_drain(
     mock_session_cls, mock_recorder_cls
 ) -> None:
-    """_submit_batch_transcription must NOT be called without _vad_transcribe firing."""
+    """A VAD poll tick with no silence-bounded window must not submit a batch.
+
+    Drives ``_on_vad_poll`` directly rather than sleeping through the 150ms
+    ``VAD_POLL_INTERVAL_MS`` timer.  The predecessor of this test waited out a
+    real-time window and asserted that nothing had been submitted, which was a
+    race it usually won rather than a property it verified: it dated from when
+    submission required an explicit ``_vad_transcribe`` call, and the Phase-3
+    ``BatchCoordinator`` extraction moved that body wholesale into the
+    timer-driven ``poll_drain`` (see its docstring).  Submission is therefore
+    automatic now, and under load a tick landed inside the observation window
+    and failed the gate.
+
+    What is still true, and what this pins, is the gate one level down:
+    ``_soft_drain_mic`` returns early when ``drain_to_silence`` yields ``None``
+    (batching.py), so a tick with nothing to drain must stay silent no matter
+    how many times it fires.
+    """
     mock_recorder = _mock_recorder()
-    mock_recorder.drain_to_silence.return_value = (
-        np.zeros(16000, dtype=np.float32),
-        [0.05] * 10,
-    )
+    # None == "no silence-bounded window available", the early-return case.
+    mock_recorder.drain_to_silence.return_value = None
     mock_recorder_cls.return_value = mock_recorder
     mock_session_cls.return_value = MagicMock()
 
@@ -178,23 +192,28 @@ async def test_batch_transcription_not_triggered_before_interval(
     async with ScarecrowApp(transcriber=transcriber).run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         app._start_recording()
-        await pilot.pause(delay=0.3)
+        await pilot.pause()
         assert app.state is AppState.RECORDING
 
-        submit_calls: list[bool] = []
+        submit_calls: list[tuple[str, int]] = []
         original_submit = app._batch.submit
 
         def track_submit(source, audio, elapsed):
-            submit_calls.append(True)
+            submit_calls.append((source, elapsed))
             return original_submit(source, audio, elapsed)
 
         app._batch.submit = track_submit  # type: ignore[method-assign]
 
-        # Do NOT call _vad_transcribe — just wait briefly
-        await pilot.pause(delay=0.1)
+        # Fire the poll explicitly. Several ticks, so a single unlucky one
+        # cannot be the reason this passes.
+        for _ in range(5):
+            app._on_vad_poll()
 
-        assert len(submit_calls) == 0, (
-            "_submit_batch_transcription must not be called without _vad_transcribe"
+        assert submit_calls == [], (
+            f"a VAD poll with nothing to drain must not submit: {submit_calls}"
+        )
+        assert mock_recorder.drain_to_silence.called, (
+            "the poll never reached the mic drain, so this proved nothing"
         )
 
 
