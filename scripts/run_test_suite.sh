@@ -56,6 +56,7 @@ TEST_FILES=(
   tests/test_batching.py
   tests/test_devices.py
   tests/test_capture.py
+  tests/test_audio_plane.py
   tests/test_stt_backend.py
   tests/test_app_infobar.py
   tests/test_app_notes.py

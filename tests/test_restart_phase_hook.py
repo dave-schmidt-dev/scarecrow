@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from scarecrow.app import ScarecrowApp
+from scarecrow.audio_plane import AudioPlane, AudioPlaneBindings
 from scarecrow.config import Config
 
 # Reuse the established capture-test environments rather than rebuilding them:
@@ -117,15 +117,30 @@ def _fake_capture(*, received: bool, age: float) -> SimpleNamespace:
 
 
 def _logger_for(tag: str, *, sys_cap=None, aec_cap=None, recorder=None):
-    """Bind the helper to a stand-in rather than a live Textual app.
+    """Build the hook from a real AudioPlane rather than a live Textual app.
 
-    The helper touches exactly three attributes, so a namespace is a complete
-    and honest stand-in — and it keeps this test off the Textual event loop.
+    The helper reads exactly three capture slots, through binding providers,
+    so a plane wired to fixed lambdas is a complete and honest stand-in — and
+    it keeps this test off the Textual event loop. Every other binding is a
+    no-op because this hook is diagnostic and touches none of them.
     """
-    stub = SimpleNamespace(
-        _sys_capture=sys_cap, _aec_capture=aec_cap, _audio_recorder=recorder
+    plane = AudioPlane(
+        AudioPlaneBindings(
+            sys_audio_enabled=True,
+            far_sink_holder=SimpleNamespace(target=None),
+            session=lambda: None,
+            elapsed=lambda: 0,
+            aec_capture=lambda: aec_cap,
+            sys_capture=lambda: sys_cap,
+            audio_recorder=lambda: recorder,
+            mic_tap_handle=lambda: None,
+            on_warning=lambda *a, **k: None,
+            on_error=lambda *a, **k: None,
+            on_status=lambda *a, **k: None,
+            run_teardown_off_loop=lambda *a, **k: None,
+        )
     )
-    return ScarecrowApp._restart_phase_logger(stub, tag)
+    return plane.restart_phase_logger(tag)
 
 
 def _fields(record_message: str) -> dict[str, str]:
@@ -142,7 +157,7 @@ def test_phase_logger_samples_the_other_capture(
     owning an independent stream; the fake keeps the historical fields so the
     log schema remains stable for archived diagnostics.
     """
-    caplog.set_level(logging.DEBUG, logger="scarecrow.app")
+    caplog.set_level(logging.DEBUG, logger="scarecrow.audio_plane")
     log_phase = _logger_for(
         tag,
         sys_cap=_fake_capture(received=True, age=0.25),
@@ -171,7 +186,7 @@ def test_phase_logger_reports_never_received_as_negative_one(caplog) -> None:
     inverse of the truth — and would have silently invalidated the hardware
     session this instrumentation exists to run.
     """
-    caplog.set_level(logging.DEBUG, logger="scarecrow.app")
+    caplog.set_level(logging.DEBUG, logger="scarecrow.audio_plane")
     log_phase = _logger_for(
         "aec",
         sys_cap=_fake_capture(received=False, age=0.0),
@@ -189,7 +204,7 @@ def test_phase_logger_tolerates_absent_captures(caplog) -> None:
     """Sys audio is optional and a missing AEC capture must log
     the sentinel, not raise. The callee suppresses hook exceptions, so a raise
     here would silently produce a session with NO phase data at all."""
-    caplog.set_level(logging.DEBUG, logger="scarecrow.app")
+    caplog.set_level(logging.DEBUG, logger="scarecrow.audio_plane")
     log_phase = _logger_for("sys", sys_cap=None, aec_cap=None, recorder=None)
 
     log_phase("started")
@@ -203,7 +218,7 @@ def test_phase_logger_dt_is_measured_from_hook_construction(caplog) -> None:
     """``dt_ms`` must be relative to the restart's start, so phase durations
     subtract cleanly. A per-call clock would make every phase read 0.0 and the
     stream-cycle duration unmeasurable."""
-    caplog.set_level(logging.DEBUG, logger="scarecrow.app")
+    caplog.set_level(logging.DEBUG, logger="scarecrow.audio_plane")
     log_phase = _logger_for("aec", sys_cap=_fake_capture(received=True, age=0.1))
 
     for phase in PHASES:

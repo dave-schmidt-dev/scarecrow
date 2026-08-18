@@ -135,7 +135,7 @@ async def test_replaced_sys_capture_stop_surfaces_close_failure(
         old_capture.stop.side_effect = lambda: stop_threads.append(
             threading.current_thread()
         )
-        app._stop_replaced_sys_capture_off_loop(
+        app._plane.stop_replaced_sys_capture_off_loop(
             old_capture, _mock_sys_capture(), label="test"
         )
         await app.workers.wait_for_complete()
@@ -154,7 +154,7 @@ async def test_replaced_sys_capture_stop_exception_surfaces_warning() -> None:
         old_capture = _mock_sys_capture()
         old_capture.stop.side_effect = RuntimeError("writer failed")
 
-        app._stop_replaced_sys_capture_off_loop(
+        app._plane.stop_replaced_sys_capture_off_loop(
             old_capture, _mock_sys_capture(), label="test"
         )
         await app.workers.wait_for_complete()

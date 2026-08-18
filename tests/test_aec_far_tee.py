@@ -199,9 +199,9 @@ def test_app_holder_target_is_mutated_for_fresh_aec() -> None:
     first = MagicMock()
     second = MagicMock()
 
-    app._set_far_sink_target(first)
+    app._plane.set_far_sink_target(first)
     assert holder.target == first.ingest_frames
-    app._set_far_sink_target(second)
+    app._plane.set_far_sink_target(second)
     assert app._far_sink_holder is holder
     assert holder.target == second.ingest_frames
 
