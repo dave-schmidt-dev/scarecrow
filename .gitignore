@@ -67,3 +67,6 @@ overnight-report.html
 tcc_spike_result.json
 scripts/tcc_spike/*.health.json
 companion/build/
+
+# Swift spike build products (binaries + signed bundles)
+spikes/*/build/
