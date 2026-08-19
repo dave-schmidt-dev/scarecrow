@@ -92,6 +92,27 @@ func stage(_ name: String, _ body: () throws -> String) -> Bool {
     }
 }
 
+/// Write the JSON report and exit. Declared as a func (not inline tail code)
+/// so an early failure — an unresolvable endpoint — still produces a report
+/// instead of a silent non-zero exit with nothing on disk to read.
+func emitReport(context: String, socketPath: String = "<unresolved>") -> Never {
+    let report = Report(
+        context: context,
+        socketPath: socketPath,
+        executable: CommandLine.arguments.first ?? "?",
+        bundleIdentifier: Bundle.main.bundleIdentifier,
+        stages: stages,
+        allOK: stages.allSatisfy(\.ok)
+    )
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+    let json = (try? encoder.encode(report)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+    try? json.write(toFile: "/tmp/scarecrow-swift-probe-\(context).json",
+                    atomically: true, encoding: .utf8)
+    print(json)
+    exit(report.allOK ? 0 : 1)
+}
+
 struct ProbeError: Error {
     let message: String
     let code: Int32?
@@ -251,9 +272,21 @@ func request(socketPath: String, kind: String, params: [String: Any],
 let context = CommandLine.arguments.count > 1
     ? CommandLine.arguments[1]
     : (Bundle.main.bundleIdentifier != nil ? "app" : "cli")
-let home = FileManager.default.homeDirectoryForCurrentUser.path
-let stateDir = "\(home)/Documents/Projects/speech-stack/.state"
-let socketPath = "\(stateDir)/speechd.sock"
+// The rendezvous is resolved, not derived. See SpeechStackEndpoint.swift for
+// why guessing the path from $HOME is the wrong answer even though it happens
+// to be correct on this machine today.
+// Resolution is itself a reported stage: under the .app identity it exercises
+// a bundle read, and a stage that fails here must be distinguishable from a
+// daemon that is merely down.
+var resolved = ""
+guard stage("resolve_endpoint", {
+    resolved = try SpeechStackEndpoint.resolve()
+    return "\(resolved) via \(SpeechStackEndpoint.provenance())"
+}) else {
+    emitReport(context: context)
+}
+let socketPath = resolved
+let stateDir = (socketPath as NSString).deletingLastPathComponent
 
 // Stage 1/2 separate "can this identity SEE the protected path" from "can it
 // connect", so a TCC denial on ~/Documents is distinguishable from a daemon
@@ -275,7 +308,12 @@ stage("stat_socket") {
     return "mode \(String(st.st_mode & 0o7777, radix: 8)) uid \(st.st_uid) socket=\(isSock)"
 }
 
-if ProcessInfo.processInfo.environment["PROBE_SKIP_ENUM"] == nil {
+// OPT-IN, not opt-out. This stage is the one that costs something: it is the
+// only call here that TCC gates, so running it prompts the user and leaves a
+// real Documents-folder grant behind on a machine that had none. The finding
+// it produced is recorded in README.md and does not need re-deriving on every
+// build. Set PROBE_ENUM=1 to reproduce it deliberately.
+if ProcessInfo.processInfo.environment["PROBE_ENUM"] != nil {
     stage("list_state_dir") {
     // Directory ENUMERATION is what TCC classically blocks, and it can differ
     // from a direct stat of a known path. Probing both narrows the mechanism.
@@ -328,18 +366,4 @@ struct Report: Encodable {
     let allOK: Bool
 }
 
-let report = Report(
-    context: context,
-    socketPath: socketPath,
-    executable: CommandLine.arguments.first ?? "?",
-    bundleIdentifier: Bundle.main.bundleIdentifier,
-    stages: stages,
-    allOK: stages.allSatisfy(\.ok)
-)
-
-let encoder = JSONEncoder()
-encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-let json = (try? encoder.encode(report)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
-try? json.write(toFile: "/tmp/scarecrow-swift-probe-\(context).json", atomically: true, encoding: .utf8)
-print(json)
-exit(report.allOK ? 0 : 1)
+emitReport(context: context, socketPath: socketPath)

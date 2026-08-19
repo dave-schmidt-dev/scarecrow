@@ -108,3 +108,95 @@ invariants, not scarecrow's.
 enumeration stage — the isolation variant above. Reports are written to
 `/tmp/scarecrow-swift-probe-<context>.json` because the `.app` context has no
 attached terminal.
+
+---
+
+## The rendezvous, settled (2026-08-18)
+
+The spike above proved a Swift `.app` can *reach* the daemon. It deliberately
+left open how the app **learns the path**, because `socket_path()` resolves
+through Python's `Path(__file__)` and Swift cannot call it.
+
+**Answer: read it from the launchd plist at build time.** Not from `$HOME`, and
+not from a new config file.
+
+### Why the plist is the authority
+
+Under launchd the broker never binds anything. It takes a pre-bound fd via
+`launch_activate_socket(3)` — `broker.py:847` → `activation.bind_or_activate()`
+— so **launchd owns the production bind path**, and that path is
+`Sockets.Listener.SockPathName` in `~/Library/LaunchAgents/local.speechd.plist`.
+It is already an installer output, already authored, already exact.
+
+This also rules out the option that looked best on paper. `state_dir()` has a
+first-class override, `SPEECH_STACK_STATE_DIR` (`isolated.py:70`), currently
+used only by tests. Pinning it in the plist looks like the obvious hardening —
+and it is wrong. It would move where Python *dials* and where `gpu.lock` lives
+while launchd kept binding the plist path, converting a working setup into a
+silent desync. Reading `bind_or_activate` before writing code caught that.
+
+### Three mechanisms, three owners
+
+Conflating these is the trap. Written down so the next session doesn't
+re-derive it:
+
+| mechanism | owner | what it actually controls |
+|---|---|---|
+| `SPEECH_STACK_STATE_DIR` (env) | Python | dev-mode bind + `gpu.lock` location. **No effect on the production bind.** |
+| `Sockets.Listener.SockPathName` (launchd plist) | launchd | the production bind path. Authoritative. |
+| `UserDefaults[SpeechStackSocketPath]` | the Swift app | the dial target. Runtime override, no rebuild. |
+
+No env var is offered on the Swift side on purpose: LaunchServices does not
+pass the shell environment to a Finder-launched `.app`, so an env knob would
+work from a terminal and silently vanish in the shipping form — the exact
+false-green shape this spike exists to avoid.
+
+### Latent trap, previously unrecorded
+
+Dev mode (`open_listening_socket`) and launchd mode bind through **different
+code paths**, and nothing enforces that the plist's `SockPathName` agrees with
+Python's `socket_path()`. They agree today — both 63 B, byte for byte. A
+`SPEECH_STACK_STATE_DIR` set anywhere, including a test harness leaking into a
+real run, desyncs client from daemon with no error until `connect()` fails.
+`build.sh` now cross-checks the two and warns on divergence.
+
+### Failure modes, all verified loud
+
+Failing at build time rather than launch is the point: a missing key that
+stamps an empty string becomes an ENOENT at runtime with no breadcrumb back.
+
+| condition | result |
+|---|---|
+| launchd plist absent | build exits 1, names the installer |
+| `SockPathName` absent/empty | build exits 1 |
+| path ≥ 104 B (`sun_path`, CV-9) | build exits 1, reports actual byte count |
+| binary built without a stamp | `resolve_endpoint` stage fails with the `defaults write` command to fix it |
+
+### Result
+
+Both identities resolve and transcribe, ~100 ms end to end, **0 TCC prompts and
+0 grants**:
+
+| arm | resolves via | outcome |
+|---|---|---|
+| bare CLI | `UserDefaults` ← `NSArgumentDomain` (`-SpeechStackSocketPath …`) | 6/6 stages ok |
+| signed `.app` | `Info.plist`, stamped at build | 6/6 stages ok |
+
+The CLI arm goes through `NSArgumentDomain` rather than an env var so it
+exercises the *same* `UserDefaults` branch the shipping override uses.
+
+Directory enumeration is now **opt-in** (`PROBE_ENUM=1`). It is the only call
+here TCC gates, and leaving it on meant every build prompted the user and left
+a real Documents grant behind. Its finding is recorded above and does not need
+re-deriving.
+
+### Not settled by this
+
+`SpeechStackEndpoint.swift` is the reusable artifact — it is written to be
+lifted into the real app unchanged. What remains open is a **runtime** read of
+the launchd plist, which would let the app self-heal after a daemon reinstall
+with no rebuild. That is gated on measuring whether a file-content read under a
+signed bundle is TCC-free. `stat` and `connect` were measured; a content read
+was not, and `~/Library/LaunchAgents` being unprotected is currently an
+assumption, not a measurement. Build-time stamping needs no such measurement,
+which is why it ships first.
