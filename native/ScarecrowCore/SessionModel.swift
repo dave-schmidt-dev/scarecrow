@@ -106,6 +106,17 @@ public final class SessionModel: ObservableObject {
         status = SessionStatus(message: "Preparing session", severity: .neutral, progress: 0)
     }
 
+    /// A status update that is neither a phase change nor a failure — "the
+    /// microphone changed, recording continues".  Added for the iOS client,
+    /// which has route changes and interruptions the Mac shell does not, and
+    /// which should not have to invent a sixth phase to describe them.
+    /// Ignored while degraded so a routine notice cannot paper over a failure
+    /// the user has not acknowledged.
+    public func updateStatus(_ message: String, severity: StatusSeverity = .neutral) {
+        guard phase != .degraded else { return }
+        status = SessionStatus(message: message, severity: severity, progress: status.progress)
+    }
+
     public func markDegraded(_ message: String) {
         phase = .degraded
         recoveryMessage = message

@@ -1,0 +1,226 @@
+# iOS capture client — device-side contract
+
+Companion to `docs/native/session-contract.md`, which owns the session format and
+the remote-producer rules (R1–R7).  This document owns only what happens **on the
+phone**: capture, framing, durability, and the lifecycle events iOS can throw at
+a recorder.  Where the two disagree, the session contract wins.
+
+## What the iPhone is
+
+A **producer**, not a source.  It records a complete, conforming session
+directory locally and becomes eligible to transfer only after a durable close.
+It carries no transcription stack, no Process Tap, and no system-audio capture.
+
+It does not join the live bridge.  That is settled in R1 and the decisive reason
+is structural rather than preferential: a bridge `audio_frame` requires paired
+`near`/`far` payloads of equal length, and iOS has no far channel to send.  An
+iOS frame is not unsupported in v1, it is unrepresentable.  Live streaming is
+specified as protocol v2 and is not built.
+
+## Layout produced
+
+```
+<Application Support>/Recordings/
+  2026-08-21_15-33-20/
+    audio.wav              # s16le, mono, 16 kHz, canonical 44-byte RIFF header
+    audio.wav.incomplete   # present until the close is proven; then removed
+    transcript.jsonl       # session_start … [warning|error] … session_metrics
+    .active                # liveness/phase marker; removed when the session ends
+```
+
+There is no `audio_sys.wav`, and its absence is **declared** in `session_start`
+as `"sources": ["near"]` rather than left to be inferred.  The terminal
+`session_metrics` reports one `<source>_samples` key per declared source, so a
+near-only session omits `far_samples` instead of asserting a far source that
+recorded nothing.
+
+### Why Application Support and not Documents
+
+R6 forbids a session directory inside a synchronisation container.  On iOS the
+Documents directory is precisely what iCloud Backup and the Files app reach into,
+and a sync daemon relocating or dematerialising a file under an open writer is
+INV-5 with the operating system as the offending tool.  The recordings root is
+created under Application Support and marked `isExcludedFromBackup`.
+
+## Framing
+
+`FrameProducer` is a pure function over `(samples, host timestamp)`.  It imports
+Foundation only — no AVFoundation, no hardware, nothing touched at import — which
+is what makes every rule below reachable in a simulator test.
+
+- Ragged hardware buffers become frames of at most 20 ms (320 samples at 16 kHz).
+- Each frame's timestamp derives from a **carried anchor**, not from accumulation,
+  so 2,000 consecutive frames land on exact 20 ms boundaries with no drift.
+- A host-timestamp deviation beyond the contract's 125,000 ns tolerance is a
+  **discontinuity**: the partial frame is flushed into the epoch it belongs to,
+  the epoch increments, and sequence restarts at zero.
+- Gaps are never padded.  "A frame sequence gap is a discontinuity, not an
+  invitation to guess or pad samples" — fabricated silence is worse than a
+  declared hole because it is indistinguishable from real audio afterwards.
+- Epochs never repeat within a session.
+
+## Durability
+
+`WAVWriter` owns exactly one file handle and is the only thing that closes it
+(INV-2, one device inward).  The `.incomplete` marker is written **before** the
+WAV's first byte and removed **only** after `F_FULLFSYNC` and `close()` both
+succeed, so a crash at any point leaves a file that reads as incomplete rather
+than as complete-and-truncated.
+
+`F_FULLFSYNC` rather than `fsync`: `fsync` promises the bytes reached the device,
+`F_FULLFSYNC` makes the device flush its own write cache.  On a phone that can
+lose power mid-meeting the difference is the point.
+
+`IOSSessionWriter.start()` is transactional (INV-4): directory, marker, WAV,
+transcript, flushed `session_start`, and on any failure it releases only what
+that attempt opened.  The directory and its markers are left standing, because a
+failed start is evidence.
+
+`stop()` follows the contract's ordering — stop accepting, drain, durably close
+each WAV, stamp `closing`, append terminal metrics, `fsync`, stamp `complete`,
+remove `.active` — and it **blocks its caller**, so it is called from a worker
+and never from the main queue.
+
+## Loss is counted, never silent
+
+- The writer's queue is bounded.  A full queue drops the **newest** frame, never
+  an already-captured one, and every drop lands in `dropped_frames`.
+- Frames still queued when the writer closes are counted *and* force
+  `clean_close: false`, because the file then does not contain what the session
+  claims.  A drop during capture is lossy-but-clean; an undelivered frame at
+  close is not.
+- Every discontinuity is a `warning` event with code `audio_discontinuity`,
+  carrying `epoch`, `previous_epoch`, `reason`, and `estimated_lost_samples`
+  (`null` when the loss is not measurable, such as an explicit pause).  A
+  `warning` is used rather than a new event type because v1's event list is
+  closed and readers are told to retain-but-not-interpret unknown types — an
+  invented type would be silently ignored, which is the wrong outcome for a gap.
+
+## Lifecycle
+
+`CaptureCoordinator` is the policy, expressed as a pure reducer from events to
+commands.  The single rule everything else follows from:
+
+> **An interruption never ends the session.**
+
+A call, Siri, another app taking the input, or the audio daemon restarting all
+break the *audio*.  Each is recorded as a declared gap; the session directory
+stays open and owned.  The alternative is a meeting arriving as six unrelated
+recordings.
+
+| event | response |
+| --- | --- |
+| permission denied | degraded, **no session directory created** — nothing was captured, so nothing is recorded |
+| interruption began | stop engine, declare gap, session stays open |
+| interruption ended, `shouldResume` | declare gap, restart engine |
+| interruption ended, no `shouldResume` | say so and wait; do not retry into a silent failure |
+| route change, input changed | declare gap, restart engine |
+| route change, output only | **nothing** — unplugging headphones puts no hole in a microphone recording |
+| media services reset | declare gap, rebuild engine from nothing, session survives |
+| engine failure | close the session durably; audio already captured is real |
+
+The command ordering `stopEngine` **before** `markDiscontinuity` is deliberate: a
+tap callback already in flight when an interruption arrives carries audio from
+*before* the gap, and gating on the notification instead of on the declaration
+would discard it.
+
+## Session recovery at launch
+
+iOS runs exactly one instance of an app.  Any `.active` marker found in our own
+container **before this run has written one** was therefore written by a process
+that no longer exists — a fact about the platform, not a liveness heuristic, so
+no PID check is involved and the recycled-PID collision behind the contract's
+"not evaluable" rule cannot arise here.
+
+The sweep removes the marker and reports what it found.  That removal is its
+entire mutation: it appends no terminal event, clears no `.incomplete`,
+re-headers no WAV.  An interrupted session transfers as incomplete and is never
+repaired.
+
+This matters more on a phone than the word "recovery" suggests.  The system can
+kill a background recorder with no notice and no chance to run a stop sequence,
+so for a meaningful share of real sessions the launch sweep **is** the close
+path, not a corner case.  Its results are surfaced in the UI rather than logged.
+
+## Device identity
+
+`producer.device_id` and the marker's `owner_device.id` are the same per-install
+opaque UUID, held in `UserDefaults`.  It is not IDFV, not a hardware serial, not
+an account id — its only job is to answer "did *this* device write that marker?",
+and an identifier that also identifies the human would be a liability for no
+extra capability.  A reinstall minting a new one is harmless, because the launch
+sweep decides staleness by ordering rather than by id.
+
+**An id that did not persist is omitted, never invented.**  `UserDefaults.set`
+reports nothing and reading the key straight back is answered from the in-memory
+cache, so the naive implementation cannot tell a persisted id from a volatile
+one.  A volatile id is the worst outcome available: it matches nothing on a later
+read, so under INV-5's protect-when-unsure bias the session becomes *not
+evaluable* forever — protected in perpetuity, never offered for recovery, and
+invisible to reporting and cleanup at once.  Not uncleanable: invisible.  So the
+mint is confirmed with `synchronize()`, the unconfirmed value is taken back out,
+and both fields are left out entirely.  Omission degrades to the legacy shape and
+is evaluated locally, which is the truthful reading for a session that is local.
+
+Known gap: `UserDefaults` is protected until first unlock, so an app launched
+before the device has been unlocked once since boot may not read an existing id.
+Minting is confirmed rather than assumed, so this produces an omitted field
+rather than a wrong one, but it does not produce the right one either.
+
+## Audio session configuration
+
+`.record` with mode `.measurement`.
+
+- `.record` rather than `.playAndRecord`: the app never plays audio, and asking
+  for playback would duck or interrupt whatever the user is listening to.
+- `.measurement` disables system AGC and EQ.  For a transcription source that is
+  the right trade — the speech stack does its own conditioning, and AGC pumping
+  on a quiet room is a distortion the model then has to see through.  It costs
+  perceived loudness, which is why it is a stated choice rather than a default.
+- Background capture requires `UIBackgroundModes: [audio]`, set via
+  `INFOPLIST_KEY_UIBackgroundModes` since the target generates its Info.plist.
+
+## Format conversion
+
+One `AVAudioConverter` is kept for the whole session.  A sample-rate conversion
+is a filter with memory; rebuilding it per buffer restarts the filter every
+~10 ms and leaves a seam at every buffer boundary.
+
+Measured on this toolchain (Xcode 26.6, iOS SDK 26.5): the resampler retains part
+of each input buffer and emits it on a later call.  A single 4,800-frame buffer
+at 48 kHz comes back as ~1,360 samples rather than 1,600; across a sequence the
+cumulative count tracks the ratio to within a handful of samples.  So it is
+**latency, not loss** — except at the end of capture, where there is no later
+call.  `drain()` flushes the tail explicitly; without it, the last fraction of a
+second of every session disappears.
+
+## What is proven, and what is not
+
+Proven, headless, on the iPhone 17 simulator — 69 tests:
+
+- framing, timestamps, epochs, discontinuity classification, losslessness
+- WAV bytes, RIFF header, `.incomplete` lifecycle, transactional start, stop
+  ordering, terminal metrics, drop accounting
+- format conversion, downmix, resampling ratio, converter tail
+- the full capture policy, including every interruption and failure path
+- an end-to-end session through policy → framing → writer, asserted against the
+  files that land on disk
+- launch recovery
+- concurrent `enqueue` from eight threads against a deliberately tiny queue,
+  asserting the conservation law (written + dropped == submitted) rather than
+  a scheduling-dependent drop count — clean under Thread Sanitizer
+
+**Not proven, and not claimable without a physical device:**
+
+- that the microphone opens and returns non-silent audio
+- real `AVAudioSession` interruption behaviour from an actual phone call
+- background capture surviving app suspension, and jetsam behaviour under
+  memory pressure
+- real route changes (Bluetooth, wired, speaker)
+- an actual `mediaServicesWereReset`
+- whether per-buffer work in the tap callback holds up on a real-time thread
+- power draw and thermals over a long meeting
+
+Per the repo's commit discipline, changes touching hardware behaviour are not
+complete until validated in a live session on a device.  Green simulator tests
+are evidence about the software, not about the hardware.

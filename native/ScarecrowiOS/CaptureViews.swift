@@ -5,20 +5,20 @@ import SwiftUI
 /// and a `Settings` scene, neither of which exists on iOS.
 public struct CaptureView: View {
     @ObservedObject private var model: SessionModel
+    @ObservedObject private var capture: CaptureViewModel
 
-    public init(model: SessionModel) {
+    public init(model: SessionModel, capture: CaptureViewModel) {
         self.model = model
+        self.capture = capture
     }
 
     public var body: some View {
-        VStack(spacing: 24) {
+        VStack(alignment: .leading, spacing: 20) {
             Text("Scarecrow")
                 .font(.largeTitle.weight(.semibold))
-                .frame(maxWidth: .infinity, alignment: .leading)
 
             Text(model.status.message)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .foregroundStyle(statusColor)
                 .accessibilityIdentifier(SessionAccessibilityID.status)
 
             if let progress = model.status.progress {
@@ -26,20 +26,92 @@ public struct CaptureView: View {
                     .accessibilityIdentifier(SessionAccessibilityID.progress)
             }
 
+            if let recovery = model.recoveryMessage {
+                Label(recovery, systemImage: "exclamationmark.triangle")
+                    .font(.footnote)
+                    .foregroundStyle(.yellow)
+                    .accessibilityIdentifier(SessionAccessibilityID.recoveryMessage)
+            }
+
+            if !capture.interruptedSessions.isEmpty {
+                InterruptedSessionList(sessions: capture.interruptedSessions)
+            }
+
             Spacer()
 
-            if model.canStart {
-                Button("Start recording") { model.startRecording() }
-                    .buttonStyle(.borderedProminent)
-                    .accessibilityIdentifier(SessionAccessibilityID.start)
-            } else {
-                Button("Stop") { model.stopRecording() }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!model.canStop)
-                    .accessibilityIdentifier(SessionAccessibilityID.stop)
-            }
+            controls
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(28)
         .preferredColorScheme(.dark)
+    }
+
+    @ViewBuilder private var controls: some View {
+        if model.canStart {
+            Button("Start recording") { capture.start() }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .frame(maxWidth: .infinity)
+                .accessibilityIdentifier(SessionAccessibilityID.start)
+        } else if model.canRecover {
+            Button("Dismiss") { model.recover() }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                .frame(maxWidth: .infinity)
+                .accessibilityIdentifier(SessionAccessibilityID.recover)
+        } else {
+            Button("Stop") { capture.stop() }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .frame(maxWidth: .infinity)
+                .disabled(!model.canStop)
+                .accessibilityIdentifier(SessionAccessibilityID.stop)
+        }
+    }
+
+    private var statusColor: Color {
+        switch model.status.severity {
+        case .failure: .red
+        case .warning: .yellow
+        case .success: .green
+        case .neutral: .secondary
+        }
+    }
+}
+
+/// Sessions the launch sweep reclaimed.  Shown rather than logged: a phone can
+/// kill a background recorder without warning, so an interrupted session is an
+/// ordinary outcome the user needs to know about, and INV-6 makes surfacing it
+/// an obligation rather than a nicety.
+private struct InterruptedSessionList: View {
+    let sessions: [InterruptedSession]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Ended without closing")
+                .font(.headline)
+            ForEach(sessions, id: \.sessionID) { session in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(session.sessionID)
+                        .font(.subheadline.monospaced())
+                    Text(describe(session))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func describe(_ session: InterruptedSession) -> String {
+        if session.hasTerminalMetrics && !session.hasIncompleteFiles {
+            return "Complete — closed before the app stopped."
+        }
+        if session.hasIncompleteFiles {
+            return "Incomplete audio, kept as-is. Last phase: \(session.lastPhase ?? "unknown")."
+        }
+        return "No terminal record. Last phase: \(session.lastPhase ?? "unknown")."
     }
 }

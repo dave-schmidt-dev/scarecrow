@@ -491,6 +491,37 @@ The target is pinned to macOS 14.2 and uses only system SwiftUI/Foundation/
 Combine. These commands validate the native shell separately from the Python
 suite; no hardware or permissions are required.
 
+### iOS capture client
+
+The iPhone target lives in the same project as the Mac shell
+([`native/ScarecrowMac.xcodeproj`](native/ScarecrowMac.xcodeproj), scheme
+`ScarecrowiOS`). Under the version 1 remote-producer rules in
+[`docs/native/session-contract.md`](docs/native/session-contract.md), the phone is
+its **own producer**: it records a complete, conforming session directory on
+device and becomes eligible to transfer only after a durable close. It carries no
+transcription stack and no system-audio source, and it does not attach to the
+live bridge — a bridge frame requires paired near/far payloads, and iOS has no
+far channel, so an iOS frame is unrepresentable in v1 rather than merely
+unsupported. Live streaming is specified as protocol v2 and is not built.
+
+Device-side details — framing, durability, the interruption/route-change policy,
+launch recovery, and the list of what a simulator cannot prove — are in
+[`docs/ios/capture-client.md`](docs/ios/capture-client.md).
+
+Build and test it with:
+
+```bash
+xcodebuild -project native/ScarecrowMac.xcodeproj -scheme ScarecrowiOS \
+  -sdk iphonesimulator -destination 'platform=iOS Simulator,name=iPhone 17' build
+xcodebuild -project native/ScarecrowMac.xcodeproj -scheme ScarecrowiOSTests \
+  -sdk iphonesimulator -destination 'platform=iOS Simulator,name=iPhone 17' test
+```
+
+The test bundle is unhosted (no app launch) and touches no microphone, so it runs
+headless. It proves framing, file durability, and every capture failure path;
+it proves nothing about real microphone capture, real interruptions, or
+background survival, which need a physical device.
+
 ### AEC echo-cancellation efficacy analysis
 
 The `SCARECROW_AEC_CAPTURE_CORPUS` flag plus `scripts/efficacy_hallucination_corpus.py` measure how often the speech model hallucinates filler tokens (`mm`/`mmhmm`/`mhm`) on post-AEC near-silence — the audio the live pipeline must avoid transcribing.

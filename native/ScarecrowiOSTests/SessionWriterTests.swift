@@ -18,12 +18,13 @@ final class SessionWriterTests: XCTestCase {
     private func makeWriter(
         at date: Date = Date(timeIntervalSince1970: 1_755_800_000),
         capacity: Int = 4_096,
+        deviceID: String? = "opaque-device-id",
         clock: (() -> Date)? = nil
     ) -> IOSSessionWriter {
         IOSSessionWriter(
             recordingsRoot: root,
             producer: ProducerIdentity(
-                deviceID: "opaque-device-id",
+                deviceID: deviceID,
                 platform: "iOS 26.5",
                 appVersion: "1.0.0 (1)"
             ),
@@ -130,6 +131,33 @@ final class SessionWriterTests: XCTestCase {
         // some unrelated local process and calls it liveness.
         XCTAssertEqual(owner["kind"] as? String, "ios")
         XCTAssertEqual(owner["id"] as? String, "opaque-device-id")
+    }
+
+    /// R4.1, read from the other end: a field that is absent is evaluated
+    /// locally, which is right.  A field carrying an id this device can never
+    /// reproduce is *not evaluable* forever — the session is protected in
+    /// perpetuity and disappears from recovery, reporting and cleanup at once.
+    /// So an id that did not persist is omitted, not invented.
+    func testAnUnpersistedDeviceIdIsOmittedRatherThanInvented() throws {
+        let writer = makeWriter(deviceID: nil)
+        let directory = try writer.start()
+        defer { _ = writer.stop() }
+
+        let data = try Data(contentsOf: directory.appendingPathComponent(".active"))
+        let marker = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertNil(marker["owner_device"], "an unevaluable owner is worse than no owner")
+        // The rest of the marker still has to be there: this is a session with
+        // an unknown owner, not a session with no marker.
+        XCTAssertEqual(marker["phase"] as? String, "recording")
+        XCTAssertNotNil(marker["pid"])
+
+        let start = try XCTUnwrap(events(in: directory).first)
+        let producer = try XCTUnwrap(start["producer"] as? [String: Any])
+        XCTAssertNil(producer["device_id"])
+        // Origin is still declared (R2).  What is unknown is *which* iPhone,
+        // not that the session came from one.
+        XCTAssertEqual(producer["kind"] as? String, "ios")
+        XCTAssertEqual(producer["platform"] as? String, "iOS 26.5")
     }
 
     func testSecondSessionInTheSameSecondGetsASuffixRatherThanSharingADirectory() throws {
@@ -281,6 +309,41 @@ final class SessionWriterTests: XCTestCase {
         XCTAssertEqual(warning["reason"] as? String, "interruption_began")
         XCTAssertEqual(warning["epoch"] as? Int, 1)
         XCTAssertEqual(try XCTUnwrap(recorded.last)["discontinuities"] as? Int, 1)
+    }
+
+    /// The one path with genuinely concurrent writers, and the only test here
+    /// that is not single-threaded.  `enqueue` runs on the real-time audio
+    /// thread while the serial writer queue drains behind it, so the counters it
+    /// touches are shared state — and a lost increment there does not crash, it
+    /// quietly reports fewer drops than happened, which is INV-6 failing in the
+    /// one direction nobody notices.  A deliberately tiny queue forces the drop
+    /// branch to be taken under contention.
+    ///
+    /// The assertion is the conservation law rather than a specific drop count:
+    /// how many are dropped depends on scheduling, but *written + dropped ==
+    /// submitted* must hold for every interleaving.
+    func testConcurrentEnqueueConservesEveryFrameAsEitherWrittenOrCounted() throws {
+        let writer = makeWriter(capacity: 32)
+        let directory = try writer.start()
+        let threads = 8
+        let framesPerThread = 40
+
+        DispatchQueue.concurrentPerform(iterations: threads) { _ in
+            for _ in 0..<framesPerThread {
+                writer.enqueue(self.frames(1))
+            }
+        }
+        _ = writer.stop()
+
+        let metrics = try XCTUnwrap(events(in: directory).last)
+        let written = try XCTUnwrap(metrics["near_samples"] as? Int) / 320
+        let dropped = try XCTUnwrap(metrics["dropped_frames"] as? Int)
+        XCTAssertEqual(written + dropped, threads * framesPerThread)
+        // Dropping under back-pressure is lossy but clean; the file contains
+        // exactly what the metrics say it contains.  Only an *undelivered*
+        // frame — one still queued when the file closed — makes the close
+        // unclean, and stop() drains, so there should be none.
+        XCTAssertEqual(metrics["clean_close"] as? Bool, true)
     }
 
     func testEnqueueBeforeStartDoesNotCrashOrInventASession() {

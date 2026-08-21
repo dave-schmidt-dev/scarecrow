@@ -18,13 +18,21 @@ public enum SessionWriterError: Error, Equatable {
 /// `producer` from the contract's R2.  `deviceID` is a stable opaque id scoped
 /// to this app and this device — deliberately not IDFV, not a serial, not an
 /// account id — and it never leaves the session directory.
+///
+/// It is **optional**, and nil is not a degenerate case to paper over.  R4.1:
+/// an id that was correct when written but cannot be reproduced on a later read
+/// is worse than a missing one, because INV-5's protect-when-unsure bias turns
+/// it into permanent invisibility rather than a loud failure.  So if the id did
+/// not persist, the field is omitted everywhere it would have appeared, and the
+/// session degrades to the legacy shape — evaluated locally, which is the
+/// correct reading for a session that really is local.
 public struct ProducerIdentity: Equatable, Sendable {
     public let kind: String
-    public let deviceID: String
+    public let deviceID: String?
     public let platform: String
     public let appVersion: String
 
-    public init(kind: String = "ios", deviceID: String, platform: String, appVersion: String) {
+    public init(kind: String = "ios", deviceID: String?, platform: String, appVersion: String) {
         self.kind = kind
         self.deviceID = deviceID
         self.platform = platform
@@ -140,12 +148,7 @@ public final class IOSSessionWriter {
                 "session_dir": directory.path,
                 "owner": "ios.session.writer",
                 "pcm": ["encoding": "s16le", "sample_rate": configuration.sampleRate, "channels": 1],
-                "producer": [
-                    "kind": producer.kind,
-                    "device_id": producer.deviceID,
-                    "platform": producer.platform,
-                    "app_version": producer.appVersion,
-                ],
+                "producer": producerPayload(),
                 // R2: near-only is declared once, here.  A reader must never have
                 // to infer "no audio_sys.wav, so presumably there wasn't one."
                 "sources": declaredSources,
@@ -394,16 +397,34 @@ public final class IOSSessionWriter {
         return directory
     }
 
+    /// R2's declared origin.  `device_id` is present only when it was actually
+    /// persisted; see `ProducerIdentity`.
+    private func producerPayload() -> [String: Any] {
+        var payload: [String: Any] = [
+            "kind": producer.kind,
+            "platform": producer.platform,
+            "app_version": producer.appVersion,
+        ]
+        if let deviceID = producer.deviceID {
+            payload["device_id"] = deviceID
+        }
+        return payload
+    }
+
     private func writeActiveMarker(phase: String, in directory: URL, sessionID: String) throws {
-        let marker: [String: Any] = [
+        var marker: [String: Any] = [
             "pid": ProcessInfo.processInfo.processIdentifier,
             "session_id": sessionID,
             "phase": phase,
-            // R4: a PID is an identity only inside one kernel.  Naming the owner
-            // device is what makes a foreign marker "not evaluable" rather than
-            // silently answered by a colliding local PID.
-            "owner_device": ["kind": producer.kind, "id": producer.deviceID],
         ]
+        // R4: a PID is an identity only inside one kernel.  Naming the owner
+        // device is what makes a foreign marker "not evaluable" rather than
+        // silently answered by a colliding local PID.  R4.1: with no persisted
+        // id there is nothing truthful to name, and an invented one would make
+        // the marker unevaluable forever, so the key is left out entirely.
+        if let deviceID = producer.deviceID {
+            marker["owner_device"] = ["kind": producer.kind, "id": deviceID]
+        }
         let data = try JSONSerialization.data(withJSONObject: marker, options: [.sortedKeys])
         try data.write(to: directory.appendingPathComponent(".active"), options: .atomic)
     }

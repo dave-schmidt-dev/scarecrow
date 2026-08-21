@@ -7,10 +7,12 @@ import SwiftUI
 @main
 struct ScarecrowiOSApp: App {
     @StateObject private var sessionModel = SessionModel()
+    @StateObject private var capture = CaptureViewModel()
 
     var body: some Scene {
         WindowGroup {
-            CaptureView(model: sessionModel)
+            CaptureView(model: sessionModel, capture: capture)
+                .task { capture.bind(to: sessionModel) }
         }
     }
 }
