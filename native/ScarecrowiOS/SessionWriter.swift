@@ -62,6 +62,10 @@ public final class IOSSessionWriter {
     private let configuration: FrameProducerConfiguration
     private let queueCapacity: Int
     private let now: () -> Date
+    /// R2's declared source set. Held as data, not spelled inline, because the
+    /// terminal metrics must report exactly this set and no other — the two must
+    /// not be able to drift apart.
+    private let declaredSources: [String] = ["near"]
 
     private let writerQueue = DispatchQueue(label: "dev.zdelta.scarecrow.ios.session-writer")
     private let bufferLock = NSLock()
@@ -144,7 +148,7 @@ public final class IOSSessionWriter {
                 ],
                 // R2: near-only is declared once, here.  A reader must never have
                 // to infer "no audio_sys.wav, so presumably there wasn't one."
-                "sources": ["near"],
+                "sources": declaredSources,
             ])
             try synchronizeTranscript()
         } catch {
@@ -227,7 +231,7 @@ public final class IOSSessionWriter {
                 cleanClose = false
                 errors.append("undelivered_frames")
             }
-            try? appendEvent([
+            var metrics: [String: Any] = [
                 "type": "session_metrics",
                 "schema_version": 1,
                 "session_id": identifier,
@@ -236,14 +240,20 @@ public final class IOSSessionWriter {
                 "terminal": true,
                 "audio_closed": true,
                 "word_count": 0,
-                "near_samples": nearSamples,
-                // Declared source set is ["near"], so zero here is a stated fact
-                // about a source this producer never had, not a missing value.
-                "far_samples": 0,
                 "dropped_frames": dropped + undelivered,
                 "discontinuities": breaks,
                 "clean_close": cleanClose,
-            ])
+            ]
+            // A sample count is reported for exactly the sources this session
+            // declared. `far_samples: 0` would assert a far source that recorded
+            // nothing — which is the absence-by-failure case, and the opposite of
+            // what is true here. A producer with no far source has nothing to
+            // count, so the field is absent rather than zero.
+            let sampleCounts = ["near": nearSamples, "far": 0]
+            for source in declaredSources {
+                metrics["\(source)_samples"] = sampleCounts[source] ?? 0
+            }
+            try? appendEvent(metrics)
             try? synchronizeTranscript()
             try? jsonl?.close()
             jsonl = nil

@@ -202,12 +202,29 @@ final class SessionWriterTests: XCTestCase {
         XCTAssertEqual(terminal["audio_closed"] as? Bool, true)
         XCTAssertEqual(terminal["clean_close"] as? Bool, true)
         XCTAssertEqual(terminal["near_samples"] as? Int, 640)
-        XCTAssertEqual(terminal["far_samples"] as? Int, 0)
+        XCTAssertNil(
+            terminal["far_samples"],
+            "a producer with no far source has nothing to count; zero would assert a source that recorded nothing"
+        )
         XCTAssertEqual(terminal["dropped_frames"] as? Int, 0)
         XCTAssertEqual(
             recorded.filter { $0["type"] as? String == "session_metrics" }.count, 1,
             "exactly one terminal event"
         )
+    }
+
+    func testMetricsReportExactlyTheDeclaredSourceSet() throws {
+        let writer = makeWriter()
+        let directory = try writer.start()
+        writer.enqueue(frames(1))
+        _ = writer.stop()
+
+        let recorded = try events(in: directory)
+        let declared = try XCTUnwrap(try XCTUnwrap(recorded.first)["sources"] as? [String])
+        let terminal = try XCTUnwrap(recorded.last)
+        let reported = terminal.keys.filter { $0.hasSuffix("_samples") }.map { String($0.dropLast("_samples".count)) }
+
+        XCTAssertEqual(Set(reported), Set(declared), "the terminal event and the declared source set must not drift apart")
     }
 
     func testActiveMarkerIsGoneOnlyAfterTheSessionIsFinished() throws {
