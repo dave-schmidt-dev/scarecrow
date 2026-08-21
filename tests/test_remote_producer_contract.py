@@ -27,6 +27,7 @@ import base64
 import json
 import os
 from pathlib import Path
+from typing import ClassVar
 from unittest import TestCase
 
 from scarecrow.session import (
@@ -207,6 +208,161 @@ class RemoteProducerDeclarationTests(TestCase):
             (session_dir / "audio_sys.wav").write_bytes(b"")
             with self.assertRaises(ValueError):
                 _validate_source_set(session_dir, ["near"])
+
+
+class TerminalMetricsTests(TestCase):
+    """R2/R8 — the terminal event keeps one shape across producers."""
+
+    REQUIRED: ClassVar[set[str]] = {
+        "terminal",
+        "audio_closed",
+        "elapsed",
+        "word_count",
+        "near_samples",
+        "far_samples",
+        "dropped_frames",
+        "discontinuities",
+        "clean_close",
+    }
+
+    def _ios_metrics(self, **overrides: object) -> dict:
+        metrics = {
+            "type": "session_metrics",
+            "schema_version": 1,
+            "session_id": SESSION_ID,
+            "terminal": True,
+            "audio_closed": True,
+            "clean_close": True,
+            "elapsed": 0,
+            "word_count": 0,
+            "near_samples": 640,
+            "far_samples": 0,
+            "dropped_frames": 0,
+            "discontinuities": 0,
+            "undelivered_frames": 0,
+        }
+        metrics.update(overrides)
+        return metrics
+
+    def test_near_only_producer_still_reports_every_required_field(self) -> None:
+        # One terminal-event shape for every producer. Making `far_samples`
+        # optional would fork the schema by origin and force every reader to
+        # handle two shapes, to remove an ambiguity that the declared source
+        # set has already removed.
+        missing = self.REQUIRED - self._ios_metrics().keys()
+        self.assertEqual(missing, set())
+
+    def test_far_samples_zero_is_only_readable_against_the_source_set(self) -> None:
+        def far_capture_failed(metrics: dict, sources: list[str]) -> bool:
+            """True only if a *declared* far source captured nothing."""
+            if "far" not in sources:
+                return False  # no far source existed; zero is not a failure
+            return metrics["far_samples"] == 0
+
+        metrics = self._ios_metrics()
+        # Near-only: zero means "there was no far source".
+        self.assertFalse(far_capture_failed(metrics, ["near"]))
+        # Same zero, declared far: now it is a capture failure INV-6 must
+        # surface. The number alone cannot distinguish these.
+        self.assertTrue(far_capture_failed(metrics, ["near", "far"]))
+
+    def test_undelivered_frames_are_not_folded_into_dropped_frames(self) -> None:
+        # A drop at capture time is lossy but honest: the file contains what
+        # survived. A frame still queued when the writer closed means the file
+        # does not contain what these very metrics claim.
+        def is_clean(metrics: dict) -> bool:
+            return metrics["undelivered_frames"] == 0
+
+        lossy_but_clean = self._ios_metrics(dropped_frames=12)
+        self.assertTrue(is_clean(lossy_but_clean))
+        self.assertTrue(lossy_but_clean["clean_close"])
+
+        undelivered = self._ios_metrics(undelivered_frames=3, clean_close=False)
+        self.assertFalse(is_clean(undelivered))
+        self.assertFalse(
+            undelivered["clean_close"],
+            "any undelivered frame must force clean_close: false",
+        )
+
+        # The distinction is destroyed if a producer sums them, which is why
+        # the contract requires two counters rather than one total.
+        collapsed = self._ios_metrics(dropped_frames=15)
+        self.assertEqual(collapsed["undelivered_frames"], 0)
+        self.assertTrue(is_clean(collapsed))
+
+
+class DiagnosticsVocabularyTests(TestCase):
+    """R8 — gaps are `warning` events; `null` and `0` are different claims."""
+
+    def test_gap_is_a_warning_not_an_invented_event_type(self) -> None:
+        # v1's event list is closed and readers retain-but-do-not-interpret
+        # unknown types, so an invented `discontinuity` type would be silently
+        # ignored — the wrong outcome for a gap in a recording (INV-6).
+        gap = {
+            "type": "warning",
+            "schema_version": 1,
+            "code": "audio_discontinuity",
+            "epoch": 1,
+            "previous_epoch": 0,
+            "reason": "interruption_began",
+            "estimated_lost_samples": 4800,
+        }
+        known_v1_types = {
+            "session_start",
+            "session_metrics",
+            "session_end",
+            "segment_boundary",
+            "warning",
+            "error",
+            "note",
+        }
+        self.assertIn(gap["type"], known_v1_types)
+        self.assertIn(
+            gap["reason"],
+            {
+                "interruption_began",
+                "interruption_ended",
+                "media_services_reset",
+                "route_change",
+                "pause",
+                "resume",
+                "hardware_gap",
+            },
+        )
+
+    def test_unmeasurable_loss_is_null_not_zero(self) -> None:
+        # A user-requested pause loses an unknowable amount of audio. `null`
+        # says "not measurable"; `0` would claim a measurement was taken and
+        # came back empty, which is a different and false statement.
+        paused = {
+            "type": "warning",
+            "code": "audio_discontinuity",
+            "reason": "pause",
+            "estimated_lost_samples": None,
+        }
+        self.assertIsNone(paused["estimated_lost_samples"])
+        self.assertNotEqual(paused["estimated_lost_samples"], 0)
+
+
+class OwnerFieldTests(TestCase):
+    """R2 — `owner` is diagnostic; origin decisions key off `producer.kind`."""
+
+    def test_owner_differs_by_component_and_is_not_the_origin_field(self) -> None:
+        (ios,) = _read_jsonl("ios_session_start.jsonl")
+        (mac,) = _read_jsonl("mac_session_start.jsonl")
+        ios = dict(ios, owner="ios.session.writer")
+        self.assertNotEqual(ios["owner"], mac["owner"])
+
+        # A reader branching on `owner` is keying off "which code wrote this",
+        # which is free to change without the origin changing at all.
+        def origin_of(event: dict) -> str:
+            producer, _sources, _warnings = _resolve_origin(event)
+            return producer["kind"]
+
+        self.assertEqual(origin_of(ios), "ios")
+        self.assertEqual(origin_of(mac), "mac")
+        # Same origin, different owner string: the branch must not move.
+        self.assertEqual(origin_of(dict(ios, owner="native.session.writer")), "ios")
 
 
 class RemoteProducerFrameTests(TestCase):

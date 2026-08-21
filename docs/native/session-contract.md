@@ -212,6 +212,41 @@ neither field.  A reader MUST apply exactly one default —
 permitted; applying it silently is not.  New writers on both platforms emit
 both fields.
 
+#### `owner` names the component; `producer.kind` names the origin
+
+The iOS writer emits `"owner": "ios.session.writer"`, the Mac writer
+`"native.session.writer"`.  Both are correct: `owner` has always named the
+component that owns the file handles, and those are genuinely different
+components.
+
+To stop that becoming a second, drifting encoding of origin: **`owner` is
+diagnostic, and readers MUST key every origin decision off `producer.kind`
+alone.**  A reader that branches on the `owner` string is relying on a field
+whose contract is "which code wrote this", not "which kind of device", and the
+two are free to diverge — one Mac component could be replaced by another
+without the origin changing at all.
+
+#### `far_samples` stays required, and means nothing without `sources`
+
+`session_metrics` keeps its full required field set on every producer,
+including `far_samples`, which a near-only session reports as `0`.
+
+This reverses an earlier draft of this section, which called for the field to
+be *absent* on a near-only producer on the grounds that `0` asserts a far
+source that recorded nothing.  That argument is wrong, for two reasons.  The
+declared source set already carries the fact — `sources: ["near"]` says
+authoritatively that there was no far source, so `far_samples: 0` is not the
+only thing a reader has to go on and cannot mislead a reader that follows R2.
+And an optional field would fork the terminal-event shape by producer, forcing
+every reader to handle two schemas to avoid one ambiguity that R2 has already
+removed.
+
+The rule that does the work: **a reader MUST NOT interpret `far_samples: 0` as
+"the far source recorded nothing" without first checking `sources`.**  Zero
+means "no far source existed" when far is undeclared, and "a far source
+existed and captured nothing" when it is declared — and the second is a
+capture failure that INV-6 requires be surfaced.
+
 ### R3 — Timestamps are producer-local
 
 `timestamp_ns` is monotonic **within one producer's session and nowhere else**.
@@ -315,6 +350,42 @@ ephemeral per-clustering `SPEAKER_xx` ordinal from an iOS session is scoped to
 that session's clustering unit and is never treated as the same identity as an
 ordinal from a Mac session.  Voice embeddings never cross the boundary in
 either direction (see `docs/icloud/sync-boundary.md`).
+
+### R8 — Diagnostics vocabulary for a remote producer
+
+**Gaps are `warning` events, not a new event type.**  The v1 event list is
+closed and readers are told to retain but not interpret unknown types, so an
+invented `discontinuity` event would be silently ignored — the wrong outcome
+for a gap in a recording, and exactly the silent swallow INV-6 forbids.  A
+producer reports a gap as `warning` with `code: "audio_discontinuity"` and
+fields `epoch`, `previous_epoch`, `reason`, and `estimated_lost_samples`
+(explicitly `null` when the loss is not measurable, such as a user-requested
+pause — `null` is "unmeasurable", `0` would be "measured none").
+
+Stable `reason` values: `interruption_began`, `interruption_ended`,
+`media_services_reset`, `route_change`, `pause`, `resume`, `hardware_gap`.
+
+**Failures are `error` events with stable, file-scoped codes.**  Codes name the
+operation that failed and never carry file contents, transcript text, or
+provider responses.  The v1 remote-producer set:
+
+`wav_create_failed`, `wav_open_failed`, `wav_write_failed`,
+`wav_write_after_close`, `wav_fsync_failed`, `wav_close_failed`,
+`wav_marker_not_cleared`, `jsonl_create_failed`, `jsonl_write_failed`,
+`jsonl_not_open`, `jsonl_fsync_failed`, `session_dir_create_failed`,
+`undelivered_frames`, `stop_without_start`.
+
+**A capture drop and an undelivered frame are different failures and MUST NOT
+be collapsed.**  A frame dropped at capture time is lossy but clean: the file
+honestly contains what survived.  A frame still queued when the writer closed
+means the file does **not** contain what the session's own metrics claim, which
+is a different and worse statement about the artifact.
+
+Therefore a remote producer's terminal `session_metrics` reports
+`undelivered_frames` separately from `dropped_frames`, and any non-zero
+`undelivered_frames` forces `clean_close: false` and an `error` event with code
+`undelivered_frames`.  A receiving reader that sees only a `dropped_frames`
+total cannot tell the two apart, so the separation has to exist at the writer.
 
 ### Invariant map for a remote producer
 
