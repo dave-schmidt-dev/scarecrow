@@ -196,6 +196,26 @@ class HandshakeTests(unittest.TestCase):
         self.assertFalse(errors[0]["recoverable"])
         self.assertEqual(bridge.state, BridgeState.STOPPING)
 
+    def test_a_pre_handshake_error_still_lets_the_client_attach(self) -> None:
+        """A recoverable error must not consume the client's only retry.
+
+        Naming the unattached session in the error status is right; *recording*
+        it as the session is not -- the next hello would then lose a race
+        against a session that never existed, and the process would stay alive
+        and permanently unattachable.
+        """
+        bridge = LiveBridge(clock=FakeClock())
+        bridge.handle_message(control_message("start", 1))
+        errors = statuses_of(bridge.pending_statuses(), "error")
+        self.assertEqual(errors[0]["code"], "malformed_frame")
+        self.assertIsNone(bridge.session_id)
+
+        bridge.handle_message(hello_message())
+        emitted = bridge.pending_statuses()
+        self.assertEqual(statuses_of(emitted, "error"), [])
+        self.assertEqual(len(statuses_of(emitted, "ready")), 1)
+        self.assertEqual(bridge.session_id, SESSION_ID)
+
 
 class ControlLifecycleTests(unittest.TestCase):
     def test_start_pause_resume_emit_their_acknowledgements(self) -> None:
@@ -428,6 +448,34 @@ class ProcessingTests(unittest.TestCase):
         self.assertEqual(transcripts[0]["text"], "hello there")
         self.assertEqual(transcripts[0]["source"], "near")
 
+    def test_transcript_elapsed_measures_processed_audio_not_wire_samples(
+        self,
+    ) -> None:
+        """The batch holds resampled output, so the wire rate is the wrong divisor."""
+        captured: list[int] = []
+
+        def transcribe(audio: np.ndarray) -> str:
+            captured.append(len(audio))
+            return "text"
+
+        bridge = LiveBridge(clock=FakeClock(), transcribe=transcribe)
+        bridge.handle_message(
+            hello_message(
+                pcm=PCMDescription(sample_rate=48_000, frame_samples=480).to_json()
+            )
+        )
+        bridge.handle_message(control_message("start", 1))
+        for sequence in range(4):
+            bridge.handle_message(
+                audio_message(sequence, sample_rate=48_000, sample_count=480)
+            )
+            bridge.process_next(timeout=0)
+        bridge.pending_statuses()
+        bridge.handle_message(control_message("flush", 7))
+        transcript = statuses_of(bridge.pending_statuses(), "transcript")[0]
+        self.assertEqual(len(captured), 1)
+        self.assertAlmostEqual(transcript["elapsed"], captured[0] / 16_000, places=6)
+
     def test_daemon_backpressure_is_surfaced_never_swallowed(self) -> None:
         """INV-6: a skipped tick the user cannot see is silent data loss."""
 
@@ -460,6 +508,75 @@ class ProcessingTests(unittest.TestCase):
         self.assertEqual(errors[0]["code"], "internal")
         self.assertTrue(errors[0]["recoverable"])
         self.assertNotEqual(bridge.state, BridgeState.STOPPED)
+
+
+class ThreadOwnershipTests(unittest.TestCase):
+    """The heartbeat monitor is a third writer, not a passive observer."""
+
+    def test_alignment_is_only_touched_through_the_locked_accessors(self) -> None:
+        """A direct ``self._alignment.`` call from a new site reopens the race.
+
+        The reader accepts every frame and the heartbeat re-anchors after a
+        break, so the tracker has two writers.  Locking is invisible at the
+        call site, which is exactly why it gets bypassed by the next edit.
+        """
+        source = (ROOT / "scarecrow" / "native_bridge.py").read_text()
+        allowed = {"_alignment_accept", "_alignment_resynchronise", "_alignment_state"}
+        offenders = []
+        for node in ast.walk(ast.parse(source)):
+            if not isinstance(node, ast.FunctionDef) or node.name in allowed:
+                continue
+            for inner in ast.walk(node):
+                if (
+                    isinstance(inner, ast.Attribute)
+                    and isinstance(inner.value, ast.Attribute)
+                    and inner.value.attr == "_alignment"
+                ):
+                    offenders.append(f"{node.name}:{inner.attr}")
+        self.assertEqual(offenders, [])
+
+    def test_a_heartbeat_cannot_reset_processing_state_mid_frame(self) -> None:
+        """Closing a drop run resets the canceller and clears the batch.
+
+        If that lands while the worker is between ``push`` and ``extend``,
+        post-reset audio is appended to a batch that was supposed to be empty
+        -- a silent misalignment rather than a surfaced gap.
+        """
+        inside = threading.Event()
+        release = threading.Event()
+
+        def transform(near: np.ndarray, far: np.ndarray) -> np.ndarray:
+            inside.set()
+            release.wait(5.0)
+            return near
+
+        bridge = LiveBridge(
+            queue_capacity=1, clock=FakeClock(), frame_transform=transform
+        )
+        attach(bridge)
+        bridge.handle_message(audio_message(0))
+        bridge.handle_message(audio_message(1))  # overflows: opens a drop run
+        self.assertEqual(bridge.dropped_frames, 1)
+
+        worker = threading.Thread(target=bridge.process_next, args=(0,))
+        worker.start()
+        self.addCleanup(worker.join, 5.0)
+        self.assertTrue(inside.wait(5.0), "worker never entered the transform")
+
+        closed = threading.Event()
+
+        def close_the_run() -> None:
+            bridge.emit_heartbeat()
+            closed.set()
+
+        monitor = threading.Thread(target=close_the_run)
+        monitor.start()
+        self.addCleanup(monitor.join, 5.0)
+        self.assertFalse(
+            closed.wait(0.2), "heartbeat reset processing state under the worker"
+        )
+        release.set()
+        self.assertTrue(closed.wait(5.0))
 
 
 class BridgeServerTests(unittest.TestCase):

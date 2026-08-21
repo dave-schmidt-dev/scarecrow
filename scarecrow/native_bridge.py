@@ -32,11 +32,12 @@ from typing import BinaryIO, Protocol
 
 import numpy as np
 
-from scarecrow.live_processing import NearFarFrameProcessor
+from scarecrow.live_processing import APM_SAMPLE_RATE, NearFarFrameProcessor
 from scarecrow.native_protocol import (
     DEFAULT_QUEUE_CAPACITY,
     AudioFrame,
     Control,
+    Discontinuity,
     FrameAlignment,
     MessageDecoder,
     PCMDescription,
@@ -50,6 +51,10 @@ from scarecrow.native_protocol import (
 )
 
 logger = logging.getLogger(__name__)
+
+#: Session id used for statuses emitted before a handshake has named one.
+#: Deliberately not stored as the bridge's session: see :meth:`_emit_error`.
+UNATTACHED_SESSION_ID = ""
 
 INT16_FULL_SCALE = 32768.0
 DEFAULT_HEARTBEAT_TIMEOUT_S = 5.0
@@ -179,10 +184,23 @@ class BoundedFrameQueue:
 class LiveBridge:
     """Protocol state machine, bounded queue, and processing for one client.
 
-    Thread-safety: :meth:`handle_message` runs on the reader thread and
-    :meth:`process_next` on the worker.  They share the queue (internally
-    locked) and the outbox (locked here).  Everything else each of them
-    touches is owned by exactly one of the two.
+    Thread-safety: three threads reach this object -- the reader
+    (:meth:`handle_message`), the worker (:meth:`process_next`), and the
+    heartbeat monitor (:meth:`emit_heartbeat`, :meth:`note_heartbeat_timeout`).
+    The heartbeat is easy to forget because it looks like it only emits, but
+    closing a drop run resets the echo canceller and clears the batch, so it
+    mutates the same state the worker is writing.  Two locks cover the shared
+    regions:
+
+    * ``_alignment_lock`` -- the sequence/epoch tracker, touched by the reader
+      on every frame and by the heartbeat when it re-anchors after a break.
+    * ``_processing_lock`` -- the processor and the pending batch, held by the
+      worker for one frame's processing and by anything that resets or
+      flushes them.
+
+    The audio path never nests one inside the other, so there is no lock
+    order to violate.  A ``frame_transform`` runs under ``_processing_lock``
+    and must not call back into the bridge.
     """
 
     def __init__(
@@ -209,6 +227,8 @@ class LiveBridge:
         self._outbox: deque[dict] = deque()
         self._outbox_lock = threading.Lock()
         self._counter_lock = threading.Lock()
+        self._alignment_lock = threading.Lock()
+        self._processing_lock = threading.Lock()
 
         self.discontinuities = 0
         self.accepted_frames = 0
@@ -252,11 +272,14 @@ class LiveBridge:
     def _emit(self, status_type: str, **fields: object) -> None:
         if self._session_id is None:
             raise RuntimeError("cannot emit before the handshake")
+        self._emit_as(self._session_id, status_type, **fields)
+
+    def _emit_as(self, session_id: str, status_type: str, **fields: object) -> None:
         with self._outbox_lock:
             self._outbox.append(
                 build_status(
                     status_type,
-                    session_id=self._session_id,
+                    session_id=session_id,
                     timestamp_ns=self._clock(),
                     **fields,
                 )
@@ -267,12 +290,16 @@ class LiveBridge:
             self._outbox.append(message)
 
     def _emit_error(self, error: ProtocolError) -> None:
-        if self._session_id is None:
-            # A handshake failure has no negotiated session to name.  The
-            # native side still has to see it, so emit under the empty
-            # session id rather than dropping the only diagnostic.
-            self._session_id = ""
-        self._emit(
+        # A pre-handshake failure has no negotiated session to name, so the
+        # status goes out under the unattached id.  Recording that id as
+        # *the* session would make the next hello answer `busy` against a
+        # session that never existed, leaving a recoverable error permanently
+        # unattachable -- the diagnostic would cost the client its retry.
+        session_id = (
+            self._session_id if self._session_id is not None else UNATTACHED_SESSION_ID
+        )
+        self._emit_as(
+            session_id,
             "error",
             code=error.code,
             text=error.text,
@@ -358,7 +385,7 @@ class LiveBridge:
     def _control_resume(self, control: Control) -> None:
         # Resuming is an epoch boundary by contract, so clear pending audio
         # rather than joining samples from either side of the pause.
-        self._begin_new_epoch("resume", previous_sequence=self._alignment.last_sequence)
+        self._begin_new_epoch("resume", previous_sequence=self._alignment_state()[1])
         self._state = BridgeState.RUNNING
         self._emit("resumed", request_id=control.request_id)
 
@@ -414,7 +441,7 @@ class LiveBridge:
         if self._queue.has_pending_drops and self._queue.has_room:
             self._surface_queue_overflow()
 
-        discontinuity = self._alignment.accept(frame)
+        discontinuity = self._alignment_accept(frame)
         if discontinuity is not None:
             self._report_discontinuity(
                 reason=self._pending_break_reason or discontinuity.reason,
@@ -429,6 +456,21 @@ class LiveBridge:
             return
         with self._counter_lock:
             self.accepted_frames += 1
+
+    # -- alignment (shared: reader + heartbeat) ------------------------
+
+    def _alignment_accept(self, frame: AudioFrame) -> Discontinuity | None:
+        with self._alignment_lock:
+            return self._alignment.accept(frame)
+
+    def _alignment_resynchronise(self) -> None:
+        with self._alignment_lock:
+            self._alignment.resynchronise()
+
+    def _alignment_state(self) -> tuple[int | None, int | None]:
+        """Return ``(epoch, last_sequence)`` as one consistent reading."""
+        with self._alignment_lock:
+            return self._alignment.epoch, self._alignment.last_sequence
 
     # -- discontinuity -------------------------------------------------
 
@@ -445,6 +487,7 @@ class LiveBridge:
         drop = self._queue.take_drop_range()
         if drop is None:
             return
+        epoch, _ = self._alignment_state()
         self._emit(
             "queue_overflow",
             dropped_frames=self._queue.dropped_frames,
@@ -455,9 +498,9 @@ class LiveBridge:
             reason="queue_overflow",
             previous_sequence=drop.first_sequence - 1,
             next_sequence=drop.last_sequence + 1,
-            epoch=self._alignment.epoch if self._alignment.epoch is not None else 0,
+            epoch=epoch if epoch is not None else 0,
         )
-        self._alignment.resynchronise()
+        self._alignment_resynchronise()
 
     def _report_discontinuity(
         self,
@@ -482,24 +525,30 @@ class LiveBridge:
         )
 
     def _begin_new_epoch(self, reason: str, *, previous_sequence: int | None) -> None:
-        current = self._alignment.epoch
+        current, _ = self._alignment_state()
         self._report_discontinuity(
             reason=reason,
             previous_sequence=previous_sequence,
             next_sequence=0,
             epoch=0 if current is None else current + 1,
         )
-        self._alignment.resynchronise()
+        self._alignment_resynchronise()
 
     def _reset_processing_state(self) -> None:
-        """Clear pending near/far buffers and echo-canceller/VAD state."""
-        if self._processor is not None:
-            self._processor.reset()
-        transform = self._frame_transform
-        reset = getattr(transform, "reset", None)
-        if callable(reset):
-            reset()
-        self._batch.clear()
+        """Clear pending near/far buffers and echo-canceller/VAD state.
+
+        Reached from all three threads (a drop run closed by the reader, by
+        the heartbeat, or by a flush), so it takes the processing lock rather
+        than trusting the caller.
+        """
+        with self._processing_lock:
+            if self._processor is not None:
+                self._processor.reset()
+            transform = self._frame_transform
+            reset = getattr(transform, "reset", None)
+            if callable(reset):
+                reset()
+            self._batch.clear()
 
     def note_heartbeat_timeout(self) -> None:
         """Record that the client went silent past the negotiated timeout."""
@@ -511,13 +560,27 @@ class LiveBridge:
             )
         )
         self._begin_new_epoch(
-            "heartbeat_timeout", previous_sequence=self._alignment.last_sequence
+            "heartbeat_timeout", previous_sequence=self._alignment_state()[1]
         )
+        # Re-arm: without this the monitor would re-report the same silence
+        # every interval instead of once per timeout window.
+        self.last_client_message_ns = self._clock()
 
     def report_framing_error(self, error: ProtocolError) -> None:
         """Surface a decode-layer violation and stop accepting frames."""
         self._emit_error(error)
         self._state = BridgeState.STOPPING
+
+    def seconds_since_last_client_message(self) -> float | None:
+        """Idle time measured on the bridge's own clock, or ``None`` if the
+        client has never spoken.  The monitor must not mix clocks: reading
+        ``last_client_message_ns`` against ``time.monotonic_ns`` while the
+        marker came from an injected clock makes the timeout arithmetic
+        meaningless and the path untestable."""
+        marker = self.last_client_message_ns
+        if marker is None:
+            return None
+        return (self._clock() - marker) / 1e9
 
     def emit_heartbeat(self) -> None:
         if self._session_id is None:
@@ -544,25 +607,30 @@ class LiveBridge:
         near = frame.near.astype(np.float32) / INT16_FULL_SCALE
         far = frame.far.astype(np.float32) / INT16_FULL_SCALE
         try:
-            cleaned = self._processor.push(near, far)
+            # Held across push *and* extend so a concurrent reset cannot land
+            # between them and leave post-reset audio appended to a batch that
+            # was supposed to be empty.
+            with self._processing_lock:
+                cleaned = self._processor.push(near, far)
+                self._batch.extend(cleaned)
         except Exception as exc:
             logger.exception("live bridge processing failed")
             self._emit_error(
                 ProtocolError("internal", f"processing failed: {exc}", recoverable=True)
             )
             return True
-        self._batch.extend(cleaned)
         with self._counter_lock:
             self.processed_frames += 1
         return True
 
     def _flush_batch(self) -> None:
         """Transcribe and emit whatever the batch holds, then clear it."""
-        if not self._batch or self._transcribe is None:
+        with self._processing_lock:
+            if not self._batch or self._transcribe is None:
+                self._batch.clear()
+                return
+            audio = np.concatenate(self._batch)
             self._batch.clear()
-            return
-        audio = np.concatenate(self._batch)
-        self._batch.clear()
         try:
             text = self._transcribe(audio)
         except Exception as exc:
@@ -582,7 +650,10 @@ class LiveBridge:
                 "transcript",
                 text=text,
                 source="near",
-                elapsed=len(audio) / (self._pcm.sample_rate if self._pcm else 16_000),
+                # The batch holds processor output, which is always resampled
+                # to APM_SAMPLE_RATE -- dividing by the *wire* rate would make
+                # a 48 kHz handshake report 3x the real duration.
+                elapsed=len(audio) / APM_SAMPLE_RATE,
             )
 
 
@@ -603,7 +674,6 @@ class BridgeServer:
         *,
         heartbeat_interval_s: float = DEFAULT_HEARTBEAT_INTERVAL_S,
         heartbeat_timeout_s: float = DEFAULT_HEARTBEAT_TIMEOUT_S,
-        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._stdin = stdin
         self._stdout = stdout
@@ -612,7 +682,6 @@ class BridgeServer:
         self._write_lock = threading.Lock()
         self._heartbeat_interval_s = heartbeat_interval_s
         self._heartbeat_timeout_s = heartbeat_timeout_s
-        self._clock = clock
         self._done = threading.Event()
         self._threads: list[threading.Thread] = []
 
@@ -630,20 +699,14 @@ class BridgeServer:
             self.flush_outbox()
 
     def _heartbeat(self) -> None:
-        last_seen = self._clock()
         while not self._done.wait(self._heartbeat_interval_s):
             self.bridge.emit_heartbeat()
-            marker = self.bridge.last_client_message_ns
-            now = self._clock()
-            if marker is not None:
-                last_seen = now if self._recent(marker) else last_seen
-            if now - last_seen > self._heartbeat_timeout_s:
+            idle = self.bridge.seconds_since_last_client_message()
+            if idle is not None and idle > self._heartbeat_timeout_s:
+                # note_heartbeat_timeout re-arms the marker, so a client that
+                # stays silent is reported once per window, not once per tick.
                 self.bridge.note_heartbeat_timeout()
-                last_seen = now
             self.flush_outbox()
-
-    def _recent(self, marker_ns: int) -> bool:
-        return (time.monotonic_ns() - marker_ns) / 1e9 < self._heartbeat_interval_s
 
     def serve(self) -> int:
         """Read until EOF or shutdown.  Returns a process exit code."""
