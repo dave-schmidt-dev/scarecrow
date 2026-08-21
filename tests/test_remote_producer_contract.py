@@ -611,6 +611,9 @@ class RelocatedSessionTests(TestCase):
         self.elsewhere = root / "elsewhere"
         self.elsewhere.mkdir()
         self.local_id = ensure_local_device_id(self.recordings)
+        # Asserted here so a failure below points at the lookup root under
+        # test rather than at a null id smuggled in from setUp.
+        self.assertIsNotNone(self.local_id)
         self.moved = self.elsewhere / SESSION_ID
         self.moved.mkdir()
         _write_marker(
@@ -632,6 +635,33 @@ class RelocatedSessionTests(TestCase):
     def test_an_explicit_root_resolves_it_correctly(self) -> None:
         self.assertEqual(active_marker_liveness(self.moved, self.recordings), "stale")
         self.assertFalse(session_is_protected(self.moved, self.recordings))
+
+    def test_reprocess_passes_the_recordings_root_explicitly(self) -> None:
+        # The unit tests above prove the primitive. They cannot prove the one
+        # call site that needs the argument actually passes it, and dropping it
+        # in a later edit regresses silently: every test here still passes, and
+        # the symptom is a next-launch warning that repeats forever. The repo
+        # already uses AST assertions for exactly this shape — a call that
+        # reads correct at the site whether or not it is.
+        import ast
+
+        source = (ROOT / "scarecrow" / "__main__.py").read_text(encoding="utf-8")
+        calls = [
+            node
+            for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "session_is_protected"
+        ]
+        self.assertTrue(calls, "reprocess no longer guards on session_is_protected")
+        for call in calls:
+            self.assertEqual(
+                len(call.args),
+                2,
+                "session_is_protected() in __main__.py must be passed the "
+                "configured recordings root: reprocess takes an arbitrary path, "
+                "so session_dir.parent is not it.",
+            )
 
     def test_a_genuinely_foreign_marker_is_still_foreign_with_an_explicit_root(
         self,
