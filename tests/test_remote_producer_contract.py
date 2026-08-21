@@ -692,7 +692,7 @@ class TransferPreconditionTests(TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def _write_transcript(self, *, terminal: bool) -> None:
+    def _write_transcript(self, *, terminal: bool, clean_close: bool = True) -> None:
         events = [
             {"type": "session_start", "schema_version": 1, "session_id": SESSION_ID}
         ]
@@ -704,7 +704,7 @@ class TransferPreconditionTests(TestCase):
                     "session_id": SESSION_ID,
                     "terminal": True,
                     "audio_closed": True,
-                    "clean_close": True,
+                    "clean_close": clean_close,
                 }
             )
         (self.session_dir / "transcript.jsonl").write_text(
@@ -726,7 +726,33 @@ class TransferPreconditionTests(TestCase):
         # The marker travels. An ingester that strips it to make the session
         # "look fine" destroys the only record that the WAV was truncated,
         # which is worse than the truncation (INV-1).
+        #
+        # `clean_close=False` is the point of the fixture, not decoration: the
+        # default terminal event asserts `clean_close: True`, so writing an
+        # `.incomplete` marker beside it produced a session claiming a clean
+        # close *and* a truncated file. That is not an unclean session, it is a
+        # self-contradictory one, and the test named for the unclean case was
+        # not modelling it.
+        self._write_transcript(terminal=True, clean_close=False)
         (self.session_dir / "audio.wav").write_bytes(b"")
         (self.session_dir / "audio.wav.incomplete").write_text("", encoding="utf-8")
         self.assertTrue(_is_transferable(self.session_dir))
         self.assertTrue((self.session_dir / "audio.wav.incomplete").exists())
+
+    def test_a_swept_session_is_not_transferable_under_r5_as_written(self) -> None:
+        # Pinned as a *known contradiction*, not as desired behaviour. A phone
+        # killed by the system mid-recording never appends terminal metrics,
+        # and R4.2's launch sweep deliberately does not fabricate one — it
+        # cannot honestly claim durability it did not observe. R5 clause 2
+        # therefore makes the session permanently non-transferable, while R4.2
+        # and R5's own prose say an unclean session still transfers.
+        #
+        # On a phone this is the ordinary shutdown path, not a corner. The
+        # resolution under discussion is a distinct terminal record the sweep
+        # can write truthfully; until that is settled, the contradiction is
+        # asserted here so it cannot be forgotten or silently "fixed" in the
+        # wrong direction.
+        self._write_transcript(terminal=False)
+        (self.session_dir / "audio.wav.incomplete").write_text("", encoding="utf-8")
+        self.assertFalse((self.session_dir / ".active").exists())
+        self.assertFalse(_is_transferable(self.session_dir))
