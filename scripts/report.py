@@ -74,7 +74,7 @@ def _week_label(start: date, end: date) -> str:
 # second copy here would mean the TUI and cleanup could disagree about whether a
 # directory is safe to touch. Re-exported so importers of this module (and
 # scripts/cleanup.py) keep their existing entry point.
-from scarecrow.session import session_is_live  # noqa: E402
+from scarecrow.session import session_is_protected  # noqa: E402
 
 
 def find_sessions(recordings_dir: Path, start: date, end: date) -> list[Path]:
@@ -93,7 +93,9 @@ def find_sessions(recordings_dir: Path, start: date, end: date) -> list[Path]:
         except ValueError:
             continue
         if start <= sess_date <= end:
-            if session_is_live(d):  # INV-5: never surface an in-progress session
+            # INV-5: never surface an in-progress session, and never one
+            # owned by another device whose PIDs mean nothing here.
+            if session_is_protected(d):
                 continue
             dirs.append(d)
     return dirs

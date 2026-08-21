@@ -1,0 +1,432 @@
+import Foundation
+
+/// Stable, machine-readable failure codes.  The contract forbids raw secrets or
+/// third-party responses in an `error` event, so the payload is a code plus a
+/// short detail that is always a filename or a phase name, never content.
+public enum SessionWriterError: Error, Equatable {
+    case startFailed(code: String, detail: String)
+    case writeFailed(code: String, detail: String)
+    case closeFailed(code: String, detail: String)
+
+    public var code: String {
+        switch self {
+        case let .startFailed(code, _), let .writeFailed(code, _), let .closeFailed(code, _): code
+        }
+    }
+}
+
+/// `producer` from the contract's R2.  `deviceID` is a stable opaque id scoped
+/// to this app and this device — deliberately not IDFV, not a serial, not an
+/// account id — and it never leaves the session directory.
+public struct ProducerIdentity: Equatable, Sendable {
+    public let kind: String
+    public let deviceID: String
+    public let platform: String
+    public let appVersion: String
+
+    public init(kind: String = "ios", deviceID: String, platform: String, appVersion: String) {
+        self.kind = kind
+        self.deviceID = deviceID
+        self.platform = platform
+        self.appVersion = appVersion
+    }
+}
+
+public struct SessionCloseReport: Equatable, Sendable {
+    public let sessionDirectory: URL
+    public let nearSamples: Int
+    public let droppedFrames: Int
+    public let discontinuities: Int
+    public let cleanClose: Bool
+    public let errors: [String]
+
+    /// R5: a session is transferable only when it closed cleanly, the marker is
+    /// gone, and no incomplete file remains.  Anything else still transfers, but
+    /// as evidence of a failure rather than as a finished recording.
+    public var isTransferable: Bool { cleanClose && errors.isEmpty }
+}
+
+/// The single owner of one on-device session directory.
+///
+/// Threading, which is the whole design:
+/// - `enqueue` is the only method an audio callback may call.  It takes a lock,
+///   appends to a bounded buffer, and returns.  No file I/O, no allocation of
+///   writers, no logging, no unbounded growth.
+/// - a private serial queue owns every file handle and performs every write.
+/// - `stop()` blocks its caller until the ordered shutdown completes, so it must
+///   be called from a worker.  The UI thread calling it directly is the INV-3
+///   violation, one device inward.
+public final class IOSSessionWriter {
+    private let recordingsRoot: URL
+    private let producer: ProducerIdentity
+    private let configuration: FrameProducerConfiguration
+    private let queueCapacity: Int
+    private let now: () -> Date
+
+    private let writerQueue = DispatchQueue(label: "dev.zdelta.scarecrow.ios.session-writer")
+    private let bufferLock = NSLock()
+    private var pendingFrames: [PCMFrame] = []
+    private var droppedFrames = 0
+    private var discontinuities = 0
+
+    private var sessionDirectory: URL?
+    private var sessionID: String?
+    private var startedAt: Date?
+    private var wav: WAVWriter?
+    private var jsonl: FileHandle?
+    private var jsonlURL: URL?
+    private var stopped = false
+    private var errors: [String] = []
+
+    public init(
+        recordingsRoot: URL,
+        producer: ProducerIdentity,
+        configuration: FrameProducerConfiguration = FrameProducerConfiguration(),
+        queueCapacity: Int = 4_096,
+        now: @escaping () -> Date = Date.init
+    ) {
+        self.recordingsRoot = recordingsRoot
+        self.producer = producer
+        self.configuration = configuration
+        self.queueCapacity = queueCapacity
+        self.now = now
+    }
+
+    // MARK: - Start
+
+    /// Transactional start (INV-4): directory, marker, WAV, JSONL, flushed
+    /// `session_start` — and if any step fails, everything *this attempt*
+    /// opened is released and nothing outside it is touched.
+    @discardableResult
+    public func start() throws -> URL {
+        let started = now()
+        let directory = try makeSessionDirectory(at: started)
+        let identifier = directory.lastPathComponent
+
+        do {
+            try writeActiveMarker(phase: "recording", in: directory, sessionID: identifier)
+
+            let wavWriter = try WAVWriter(
+                url: directory.appendingPathComponent("audio.wav"),
+                sampleRate: configuration.sampleRate
+            )
+            self.wav = wavWriter
+
+            let transcriptURL = directory.appendingPathComponent("transcript.jsonl")
+            guard FileManager.default.createFile(
+                atPath: transcriptURL.path,
+                contents: nil,
+                attributes: [.posixPermissions: 0o600]
+            ) else {
+                throw SessionWriterError.startFailed(code: "jsonl_create_failed", detail: "transcript.jsonl")
+            }
+            let handle = try FileHandle(forWritingTo: transcriptURL)
+            self.jsonl = handle
+            self.jsonlURL = transcriptURL
+
+            self.sessionDirectory = directory
+            self.sessionID = identifier
+            self.startedAt = started
+
+            try appendEvent([
+                "type": "session_start",
+                "schema_version": 1,
+                "session_id": identifier,
+                "timestamp": IOSSessionWriter.iso8601(started),
+                "session_dir": directory.path,
+                "owner": "ios.session.writer",
+                "pcm": ["encoding": "s16le", "sample_rate": configuration.sampleRate, "channels": 1],
+                "producer": [
+                    "kind": producer.kind,
+                    "device_id": producer.deviceID,
+                    "platform": producer.platform,
+                    "app_version": producer.appVersion,
+                ],
+                // R2: near-only is declared once, here.  A reader must never have
+                // to infer "no audio_sys.wav, so presumably there wasn't one."
+                "sources": ["near"],
+            ])
+            try synchronizeTranscript()
+        } catch {
+            rollbackFailedStart(directory: directory)
+            throw error as? SessionWriterError
+                ?? SessionWriterError.startFailed(code: "start_failed", detail: identifier)
+        }
+        return directory
+    }
+
+    // MARK: - Capture path
+
+    /// Called from the audio callback.  Bounded, non-blocking, and lossy *only*
+    /// with an audible count: a dropped frame is counted and lands in the
+    /// terminal metrics, because a drop nobody can see is the exact failure
+    /// INV-6 exists to prevent.
+    public func enqueue(_ production: FrameProduction) {
+        bufferLock.lock()
+        if production.discontinuity != nil {
+            discontinuities += 1
+        }
+        for frame in production.frames {
+            if pendingFrames.count >= queueCapacity {
+                // Drop the newest, never the oldest: already-captured audio is
+                // not sacrificed to make room for audio we have not written yet.
+                droppedFrames += 1
+                continue
+            }
+            pendingFrames.append(frame)
+        }
+        let discontinuity = production.discontinuity
+        bufferLock.unlock()
+
+        writerQueue.async { [weak self] in
+            guard let self else { return }
+            self.drainPendingFrames()
+            if let discontinuity {
+                self.recordDiscontinuity(discontinuity)
+            }
+        }
+    }
+
+    // MARK: - Stop
+
+    /// The contract's stop sequence, on one owner, in order.  Call from a worker.
+    public func stop() -> SessionCloseReport {
+        writerQueue.sync {
+            guard !stopped, let directory = sessionDirectory, let identifier = sessionID else { return }
+            stopped = true
+
+            // 1–3: stop accepting, drain what was already captured.
+            stampActive(phase: "draining", directory: directory, sessionID: identifier)
+            drainPendingFrames()
+
+            // 4: durable close of every declared source, before any reader exists.
+            var nearSamples = 0
+            var cleanClose = true
+            if let wav {
+                switch wav.closeDurably() {
+                case let .success(samples):
+                    nearSamples = samples
+                case let .failure(error):
+                    cleanClose = false
+                    errors.append(error.code)
+                    emitError(code: error.code, recoverable: false)
+                }
+            }
+            self.wav = nil
+
+            // 6: terminal metrics only after audio is durably closed.
+            stampActive(phase: "closing", directory: directory, sessionID: identifier)
+            let elapsed = Int((now().timeIntervalSince(startedAt ?? now())).rounded(.down))
+            bufferLock.lock()
+            let dropped = droppedFrames
+            let breaks = discontinuities
+            let undelivered = pendingFrames.count
+            pendingFrames.removeAll(keepingCapacity: false)
+            bufferLock.unlock()
+            if undelivered > 0 {
+                cleanClose = false
+                errors.append("undelivered_frames")
+            }
+            try? appendEvent([
+                "type": "session_metrics",
+                "schema_version": 1,
+                "session_id": identifier,
+                "timestamp": IOSSessionWriter.iso8601(now()),
+                "elapsed": elapsed,
+                "terminal": true,
+                "audio_closed": true,
+                "word_count": 0,
+                "near_samples": nearSamples,
+                // Declared source set is ["near"], so zero here is a stated fact
+                // about a source this producer never had, not a missing value.
+                "far_samples": 0,
+                "dropped_frames": dropped + undelivered,
+                "discontinuities": breaks,
+                "clean_close": cleanClose,
+            ])
+            try? synchronizeTranscript()
+            try? jsonl?.close()
+            jsonl = nil
+
+            // 7: disposition, then the marker goes away — R5's precondition for
+            // the session becoming eligible to transfer at all.
+            stampActive(phase: "complete", directory: directory, sessionID: identifier)
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(".active"))
+
+            closeReport = SessionCloseReport(
+                sessionDirectory: directory,
+                nearSamples: nearSamples,
+                droppedFrames: dropped + undelivered,
+                discontinuities: breaks,
+                cleanClose: cleanClose,
+                errors: errors
+            )
+        }
+        return closeReport ?? SessionCloseReport(
+            sessionDirectory: sessionDirectory ?? recordingsRoot,
+            nearSamples: 0,
+            droppedFrames: 0,
+            discontinuities: 0,
+            cleanClose: false,
+            errors: ["stop_without_start"]
+        )
+    }
+
+    private var closeReport: SessionCloseReport?
+
+    // MARK: - Internals
+
+    private func drainPendingFrames() {
+        bufferLock.lock()
+        let batch = pendingFrames
+        pendingFrames.removeAll(keepingCapacity: true)
+        bufferLock.unlock()
+        guard !batch.isEmpty, let wav else { return }
+        for frame in batch {
+            do {
+                try wav.append(frame.samples)
+            } catch let error as SessionWriterError {
+                errors.append(error.code)
+                emitError(code: error.code, recoverable: false)
+                return
+            } catch {
+                errors.append("wav_write_failed")
+                return
+            }
+        }
+    }
+
+    private func recordDiscontinuity(_ discontinuity: Discontinuity) {
+        guard let identifier = sessionID else { return }
+        // Carried as a `warning`, a type the contract already declares, rather
+        // than inventing an event name a reader would be required to ignore.
+        try? appendEvent([
+            "type": "warning",
+            "schema_version": 1,
+            "session_id": identifier,
+            "timestamp": IOSSessionWriter.iso8601(now()),
+            "elapsed": elapsedSeconds(),
+            "code": "audio_discontinuity",
+            "text": "Capture continuity broke (\(discontinuity.reason.rawValue)); audio after this point is a new epoch.",
+            "epoch": discontinuity.epoch,
+            "previous_epoch": discontinuity.previousEpoch,
+            "reason": discontinuity.reason.rawValue,
+            "estimated_lost_samples": discontinuity.estimatedLostSamples ?? NSNull(),
+        ])
+    }
+
+    private func emitError(code: String, recoverable: Bool) {
+        guard let identifier = sessionID else { return }
+        try? appendEvent([
+            "type": "error",
+            "schema_version": 1,
+            "session_id": identifier,
+            "timestamp": IOSSessionWriter.iso8601(now()),
+            "elapsed": elapsedSeconds(),
+            "code": code,
+            "text": "Session writer reported \(code).",
+            "recoverable": recoverable,
+        ])
+    }
+
+    private func elapsedSeconds() -> Int {
+        guard let startedAt else { return 0 }
+        return Int(now().timeIntervalSince(startedAt).rounded(.down))
+    }
+
+    private func appendEvent(_ event: [String: Any]) throws {
+        guard let jsonl else {
+            throw SessionWriterError.writeFailed(code: "jsonl_not_open", detail: "transcript.jsonl")
+        }
+        let data = try JSONSerialization.data(withJSONObject: event, options: [.sortedKeys, .withoutEscapingSlashes])
+        do {
+            try jsonl.write(contentsOf: data)
+            try jsonl.write(contentsOf: Data([0x0A]))
+        } catch {
+            throw SessionWriterError.writeFailed(code: "jsonl_write_failed", detail: "transcript.jsonl")
+        }
+    }
+
+    private func synchronizeTranscript() throws {
+        guard let jsonl else { return }
+        try jsonl.synchronize()
+        if fcntl(jsonl.fileDescriptor, F_FULLFSYNC) == -1 && fsync(jsonl.fileDescriptor) == -1 {
+            throw SessionWriterError.closeFailed(code: "jsonl_fsync_failed", detail: "transcript.jsonl")
+        }
+    }
+
+    private func makeSessionDirectory(at date: Date) throws -> URL {
+        let manager = FileManager.default
+        try manager.createDirectory(
+            at: recordingsRoot,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let base = IOSSessionWriter.directoryFormatter.string(from: date)
+        var candidate = base
+        var suffix = 2
+        while manager.fileExists(atPath: recordingsRoot.appendingPathComponent(candidate).path) {
+            candidate = "\(base)-\(suffix)"
+            suffix += 1
+        }
+        let directory = recordingsRoot.appendingPathComponent(candidate)
+        do {
+            // withIntermediateDirectories: false so creation is exclusive — two
+            // starts racing must not silently share one directory.
+            try manager.createDirectory(
+                at: directory,
+                withIntermediateDirectories: false,
+                attributes: [.posixPermissions: 0o700]
+            )
+        } catch {
+            throw SessionWriterError.startFailed(code: "session_dir_create_failed", detail: candidate)
+        }
+        return directory
+    }
+
+    private func writeActiveMarker(phase: String, in directory: URL, sessionID: String) throws {
+        let marker: [String: Any] = [
+            "pid": ProcessInfo.processInfo.processIdentifier,
+            "session_id": sessionID,
+            "phase": phase,
+            // R4: a PID is an identity only inside one kernel.  Naming the owner
+            // device is what makes a foreign marker "not evaluable" rather than
+            // silently answered by a colliding local PID.
+            "owner_device": ["kind": producer.kind, "id": producer.deviceID],
+        ]
+        let data = try JSONSerialization.data(withJSONObject: marker, options: [.sortedKeys])
+        try data.write(to: directory.appendingPathComponent(".active"), options: .atomic)
+    }
+
+    private func stampActive(phase: String, directory: URL, sessionID: String) {
+        try? writeActiveMarker(phase: phase, in: directory, sessionID: sessionID)
+    }
+
+    private func rollbackFailedStart(directory: URL) {
+        wav?.abandon()
+        wav = nil
+        try? jsonl?.close()
+        jsonl = nil
+        jsonlURL = nil
+        sessionDirectory = nil
+        sessionID = nil
+        startedAt = nil
+        // The directory and its incomplete markers stay: a failed start is
+        // evidence, and INV-4 says clean up only what this attempt opened —
+        // deleting the tree would also delete the proof of what went wrong.
+        try? FileManager.default.removeItem(at: directory.appendingPathComponent(".active"))
+    }
+
+    private static let directoryFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        return formatter
+    }()
+
+    private static func iso8601(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.string(from: date)
+    }
+}

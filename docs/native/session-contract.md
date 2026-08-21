@@ -1,0 +1,365 @@
+# Native session contract (version 1)
+
+This is the durable boundary between the native macOS recorder and the
+existing Scarecrow readers.  It is deliberately independent of Swift types:
+the on-disk representation is UTF-8 JSONL plus ordinary WAV files.  A native
+implementation MUST preserve this contract before it is allowed to replace
+the TUI.
+
+## Ownership and layout
+
+The native session owner creates one directory below the configured recordings
+root, using `YYYY-MM-DD_HH-MM-SS` in the local timezone.  If that name exists,
+append `-2`, `-3`, and so on.  The root and session directory are mode `0700`;
+session files are mode `0600`.  The name is a display identifier, not a
+security boundary.  Paths are created with `mkdir`/exclusive creation and are
+never used as a second bridge rendezvous.
+
+The native session writer is the sole owner and closer of every session file:
+
+| path | owner | purpose |
+| --- | --- | --- |
+| `.active` | native session owner | atomic liveness/phase marker |
+| `transcript.jsonl` | native JSONL writer | ordered events, including terminal metrics |
+| `audio.wav` / `audio_sys.wav` | their respective native WAV writer | near/mic and far/system PCM |
+| `*.incomplete` | owning writer | present when close or durability was not proven |
+
+The Python bridge, post-session tools, cleanup tools, and UI are readers or
+control clients.  They MUST NOT open a session file for writing or close a
+handle owned by another thread.  There is exactly one JSONL writer and exactly one writer thread/actor per WAV handle.
+
+## PCM and time
+
+Audio is signed little-endian 16-bit PCM (`s16le`), mono per source, at the
+negotiated rate (MVP default `16000` Hz).  A frame contains the same
+`sample_count` for `near` and `far` and no more than 20 ms of audio (320 samples
+at 16 kHz).  The native writer may preserve a hardware rate in a WAV only when
+the contract's negotiated rate and sample counts are stamped in the session;
+the bridge always receives one negotiated rate for both sources.
+
+`timestamp_ns` is a monotonic host-clock timestamp for sample zero of the
+frame.  `sequence` starts at zero for an epoch and increases by one for every
+paired frame.  The expected next timestamp is
+`previous_timestamp_ns + previous_sample_count * 1_000_000_000 / sample_rate`.
+The receiver permits integer rounding plus 125,000 ns; a larger near/far or
+cross-frame skew is an error.  Wall-clock `timestamp` fields in JSONL are ISO
+8601 local timestamps for display only and never drive alignment.
+
+An epoch changes after a pause/resume, bridge restart, or discontinuity.  The
+first frame in an epoch declares `epoch` and `sequence: 0`.  Duplicate or
+regressing sequence numbers, a mismatched pair, non-positive sample counts,
+non-finite timestamps, or an unsupported format are rejected and surfaced.
+
+## JSONL events
+
+Every event has `type`, `schema_version: 1`, `timestamp`, and `elapsed` (whole
+seconds from recording start), except the two lifecycle events where elapsed
+is optional for compatibility with the existing reader.  Unknown event types
+are retained by readers but MUST NOT be interpreted as transcript/audio data.
+
+The first event is exactly one `session_start`:
+
+```json
+{"type":"session_start","schema_version":1,"session_id":"2026-08-21_15-04-05","timestamp":"2026-08-21T15:04:05-04:00","session_dir":"/recordings/2026-08-21_15-04-05","pcm":{"encoding":"s16le","sample_rate":16000,"channels":1},"owner":"native.session.writer"}
+```
+
+`session_start` is written and flushed before capture is enabled.  A native
+session MUST finish with exactly one terminal `session_metrics` event.  It is
+written only after all audio handles have durably closed and the bridge has
+been stopped; it is the last JSONL event.  It includes `terminal: true`,
+`audio_closed: true`, `elapsed`, `word_count`, `near_samples`, `far_samples`,
+`dropped_frames`, `discontinuities`, and `clean_close`.  A legacy
+`session_end` may precede it, but never follows it.
+
+The native writer also emits these typed events as applicable:
+
+- `segment_boundary`: `segment`, `reason`, `session_offset_ns`,
+  `near_sample_offset`, `far_sample_offset`; offsets are absolute within the
+  session epoch and permit later diarization without guessing from filenames.
+- `warning`: user-visible non-fatal condition, with stable `code` and `text`.
+- `error`: terminal or recoverable failure, with stable `code`, `text`, and
+  `recoverable`; raw secrets and third-party responses are forbidden.
+- `note`: existing `NOTE`, `TASK`, or `CONTEXT` annotation shape.
+
+## `.active` phases and cleanup
+
+`.active` is atomically replaced with JSON containing `pid`, `session_id`, and
+one of `recording`, `draining`, `closing`, `compress`, `diarize`, `summarize`,
+`review`, or `complete`.  A live PID protects the directory from cleanup
+(INV-5).  The marker is retained through post-processing and removed only
+after the terminal metrics are flushed and the chosen post-processing
+disposition is durable.  A stale marker is recovery evidence, not permission
+to delete a directory with an `.incomplete` file.
+
+## Start, stop, and failure ordering
+
+Start is transactional: create the directory and marker, open all writers,
+write/flush `session_start`, then enable capture.  If any step fails, close only resources opened by this attempt, mark failed WAVs incomplete, surface a
+stable error, and preserve already-good sessions.
+
+Stop is the following single-owner sequence; no UI actor or audio callback may
+wait on it:
+
+1. Set `stop_requested` and stop accepting new frames.
+2. Disable the tap/aggregate callback and producer timers.
+3. Drain the bounded writer queue.  Any undelivered frame is counted and makes
+   the affected file incomplete; it is never silently discarded.
+4. Flush and durably close each WAV on its owner.  Readers are not started
+   until this step succeeds.
+5. Send bridge `stop`, wait only on the bridge worker for its bounded ack, then
+   close the pipe.  Bridge loss is visible but does not erase raw audio.
+6. Atomically stamp `.active: closing`, append terminal `session_metrics`,
+   flush and `fsync` `transcript.jsonl`.
+7. Stamp the selected post-processing phase (or `complete` for intentional
+   quick quit).  Only then may readers run; remove `.active` after disposition.
+
+The event loop and audio callback never perform disk I/O, socket I/O, an
+unbounded enqueue, `join`, or `Future.result`.  Bounded timeouts produce an
+explicit `shutdown_timeout` error and preserve the raw files for recovery.
+
+## Invariant ownership/check map
+
+The contract checks below are executable in `tests/test_native_contracts.py`;
+the existing invariant gate tests remain authoritative for the Python/TUI
+implementation.
+
+| invariant | native owner obligation | automated contract check |
+| --- | --- | --- |
+| INV-1 | reader starts after owner-only flush/close; incomplete marker on failure | `test_shutdown_order_and_durable_close` |
+| INV-2 | one owner/closer per WAV handle | `test_single_writer_ownership` |
+| INV-3 | shutdown runs on worker; callback/UI stay non-blocking | `test_shutdown_order_and_durable_close` |
+| INV-4 | transactional start closes only resources it opened | `test_start_failure_is_transactional` |
+| INV-5 | live `.active` PID protects the session directory | `test_active_phase_and_cleanup_protection` |
+| INV-6 | drops, write failures, dead bridge, and timeouts become typed visible errors | `test_drop_and_failure_visibility` |
+| INV-9 | one aggregate and one Process Tap per session; far is derived from the paired capture | `test_single_tap_and_no_second_rendezvous` |
+
+## Remote producers (version 1)
+
+A **remote producer** is any device other than the Mac that captures audio and
+produces a session directory conforming to this contract.  Version 1 recognises
+exactly one: the iOS capture client.  This section is normative and additive;
+it changes no existing Mac-origin rule.
+
+### R1 — A remote producer never joins the live bridge
+
+The iPhone does not attach to `docs/native/live-bridge-protocol.md` as a
+producer, in v1 or in any compatibility mode.  Three independent structural
+reasons, each sufficient on its own.  They are listed in order of strength,
+and the first is the one to rely on:
+
+1. **Pairing — decisive, no escape hatch.** An `audio_frame` requires
+   `near_b64` and `far_b64` of equal length, both `sample_count * 2` bytes; a
+   frame with one source missing is *defined* as malformed.  iOS has no
+   CoreAudio Process Tap and no system-audio capture, so there is no far
+   channel to send.  An iOS producer is therefore not merely unsupported in
+   v1, it is **unrepresentable** — a hardware fact meeting a definition, with
+   no parameter anyone can widen to make it fit.
+2. **Clock.** The receiver permits `125,000 ns` of skew on a *monotonic host*
+   clock.  A remote device's monotonic clock is unrelated to the Mac's and no
+   network time discipline reaches inside that tolerance.  A remote frame
+   carrying its own `timestamp_ns` is a `timestamp_skew` error by construction.
+   Note this argument is weaker than (1) on its own, because a tolerance is a
+   number and someone can always propose a larger one; it constrains the design
+   but does not close it.
+3. **Rendezvous.** The bridge is inherited stdin/stdout pipes and nothing else;
+   compatibility adapters "may not add a socket/path rendezvous."  A network
+   wire into the bridge violates that rule and the INV-9 check that enforces it
+   (`test_single_tap_and_no_second_rendezvous`).
+
+Pairing an incoming remote near frame against locally-tapped far frames is
+**specifically rejected**: it fabricates, inside a 125 µs tolerance the contract
+treats as authoritative, an alignment that does not exist.
+
+A remote producer therefore records a complete session **locally, on its own
+device**, and the session is moved only after it is closed (R5).
+
+### R2 — Origin and source set are declared, never inferred
+
+`session_start` carries two additional fields:
+
+```json
+{"type":"session_start","schema_version":1,"session_id":"2026-08-21_15-04-05",
+ "timestamp":"2026-08-21T15:04:05-04:00","session_dir":"…","owner":"native.session.writer",
+ "pcm":{"encoding":"s16le","sample_rate":16000,"channels":1},
+ "producer":{"kind":"ios","device_id":"<stable opaque id>","platform":"iOS 26.5","app_version":"1.0.0 (12)"},
+ "sources":["near"]}
+```
+
+`producer.kind` is `mac` or `ios`.  `device_id` is a stable opaque identifier
+scoped to this app and this device; it is **not** a hardware serial, IDFV, phone
+number, or account identifier, and it never leaves the session directory.
+
+`sources` is the **declared source set**, a subset of `["near","far"]` in that
+order.  It states which WAV files this session is expected to contain: `near` →
+`audio.wav`, `far` → `audio_sys.wav`.  An iOS session declares `["near"]` and
+has no `audio_sys.wav`.
+
+The rule this exists to enforce: **a missing `audio_sys.wav` means "absent by
+design" only when the session declared it absent.**  Undeclared absence is
+absence-by-failure and must be surfaced, not normalised away.  Inferring
+"no far file, so this producer must not have had one" is precisely the silent
+swallow INV-6 forbids — the two cases are indistinguishable after the fact, so
+they must be distinguished *before* the fact, by the writer.
+
+A reader encountering a declared source with no corresponding WAV, or a WAV
+with no corresponding declared source, raises a stable `source_set_mismatch`
+error.  Neither side is repaired.
+
+**Legacy sessions.** A `session_start` written before this amendment has
+neither field.  A reader MUST apply exactly one default —
+`producer: {"kind":"mac"}` and `sources: ["near","far"]` — and MUST surface a
+`warning` with code `legacy_producer_default` when it does.  The default is
+permitted; applying it silently is not.  New writers on both platforms emit
+both fields.
+
+### R3 — Timestamps are producer-local
+
+`timestamp_ns` is monotonic **within one producer's session and nowhere else**.
+Comparing a `timestamp_ns` from one producer against one from another is a
+contract error, not a tolerance question; the 125 µs skew rule has no meaning
+across producers and MUST NOT be applied to them.
+
+Correlating a Mac session with an iOS session is therefore done at the
+session-offset level, using the ISO 8601 wall-clock `timestamp` on
+`session_start` plus each session's own `elapsed`, and any such correlation
+MUST carry a stated error bound.  V1 states that bound as **unbounded**: no
+clock discipline is specified, so cross-session alignment in v1 is a display
+aid and never an input to diarization, speaker attribution, or any decision
+INV-7 governs.
+
+This is stated in the negative on purpose.  Silence on the point reads as
+"they are comparable", which is the failure mode.
+
+### R4 — `.active` is device-scoped; a foreign owner is *not evaluable*
+
+The marker gains an owner device:
+
+```json
+{"pid": 4231, "session_id": "…", "phase": "recording",
+ "owner_device": {"kind": "ios", "id": "<same opaque id as producer.device_id>"}}
+```
+
+`session_is_live()` (`scarecrow/session.py`) is the canonical INV-5
+implementation and answers with a bare `os.kill(pid, 0)`.  That call has **no
+notion of which machine the PID came from**.  A PID is an identity only within
+one running kernel; carried across a device boundary it is just an integer that
+collides.  Evaluating a foreign PID locally fails in *both* directions, and
+both are real:
+
+- **Reads dead (`ProcessLookupError`) → session unprotected.**  INV-5's guard
+  disappears and cleanup moves or discards a directory whose real owner is a
+  phone that is still recording into it.  This is the data-loss direction.
+- **Reads alive (some unrelated local process holds that number) → session
+  stuck forever.**  PIDs are dense and recycled, so the collision is ordinary,
+  not exotic.  Cleanup then refuses in perpetuity to touch a session owned by a
+  device that has been switched off for a week, and the operator diagnoses it
+  as a bug in cleanup rather than as a marker that was never evaluable.
+
+The second failure mode is the one to pin in a test: it is silent, permanent,
+and presents as the wrong component being broken.
+
+Therefore: **liveness is evaluable only when `owner_device.id` matches the
+evaluating host's own id.**  A marker naming a foreign device is neither live
+nor stale but *not evaluable*, and a not-evaluable marker:
+
+- protects the directory from cleanup unconditionally (INV-5 fails safe), and
+- is surfaced as requiring an explicit decision, never resolved by guessing.
+
+A marker with no `owner_device` is legacy and is evaluated as local, matching
+today's behaviour exactly.
+
+### R5 — Only a closed session transfers
+
+A session is transferable only when all of the following hold on the producing
+device:
+
+1. every declared source's WAV is flushed, `fsync`ed, and closed by its owning
+   writer (INV-1, INV-2);
+2. the terminal `session_metrics` event is appended and `transcript.jsonl` is
+   `fsync`ed;
+3. no `.active` marker remains;
+4. the byte count of each WAV is stable across two reads separated by a
+   completed `fsync`.
+
+A session that never closed cleanly still transfers, **with its `*.incomplete`
+markers intact**, and is ingested as incomplete.  It is never repaired,
+back-filled, re-headered, or promoted to complete.  Losing the fact that a file
+was truncated is worse than the truncation.
+
+Transfer is a copy, never a move: the producing device retains its copy until
+the receiver has verified the transfer, because a move makes an interrupted
+transfer a data-loss event.
+
+### R6 — A session directory never lives in a sync container
+
+No session directory, on any device, is created inside an iCloud ubiquity
+container, and no synchronisation service is used as a live session's storage
+or as the transfer mechanism for an open session.  The full reasoning and the
+rules for the one sanctioned sync path are in `docs/icloud/sync-boundary.md`;
+the one-line version is that a synchronisation daemon relocates, evicts and
+dematerialises files under a writer that believes it owns them, which is INV-5
+with the operating system as the offending tool.
+
+### R7 — Ingestion is read-only
+
+The receiving Mac treats a transferred session directory as **immutable
+evidence**.  It may read it, copy it, and derive from it.  It does not rewrite
+`transcript.jsonl`, re-stamp `session_start`, remove `.incomplete` markers,
+synthesise a missing declared source, or renumber sequences.  A transferred
+session keeps its original `session_id`; a collision with an existing local
+session directory is resolved by the receiver's own `-2`, `-3` suffix rule on
+the *directory name* only, leaving the recorded `session_id` untouched.
+
+Speaker identity across a device boundary follows INV-7 unchanged: an
+ephemeral per-clustering `SPEAKER_xx` ordinal from an iOS session is scoped to
+that session's clustering unit and is never treated as the same identity as an
+ordinal from a Mac session.  Voice embeddings never cross the boundary in
+either direction (see `docs/icloud/sync-boundary.md`).
+
+### Invariant map for a remote producer
+
+| invariant | on the producing device | on the receiving Mac |
+| --- | --- | --- |
+| INV-1 | on-device writer flushes, `fsync`s and closes before the session is eligible to transfer | reader starts only after the transfer is verified complete; a placeholder or partial file is "not yet readable", never "empty" |
+| INV-2 | one writer/actor owns and closes each WAV handle; the transfer path never holds an open handle | ingestion opens nothing for writing |
+| INV-3 | capture callback and UI never block on transfer, `fsync`, or network | ingestion runs off the event loop |
+| INV-4 | transactional start on device; a failed start cleans only its own resources | a failed ingest leaves the source copy untouched |
+| INV-5 | `.active` names `owner_device`; the device protects its own live session | a foreign `owner_device` is not evaluable and protects unconditionally |
+| INV-6 | drops, interruptions, route changes, and unclean closes are counted and land in terminal metrics | transfer failures, source-set mismatches and legacy defaults are surfaced, never normalised |
+| INV-7 | per-session clustering ordinals stay per-session | an iOS ordinal is never fused with a Mac ordinal |
+| INV-9 | **not in scope** — iOS has no Process Tap and no aggregate; there is nothing to be single about | unchanged: the Mac still has exactly one tap per Mac session |
+
+### Deferred to protocol version 2 (specified, not implemented)
+
+Live streaming from a remote producer into a running Mac session is **v2** and
+is not built.  When it is, it requires all of:
+
+- a **declared source set in the bridge handshake**, so a near-only producer is
+  validated once at `hello` rather than inferred per frame — this generalises
+  R2 to the wire and is the intended mechanism, so no second one is invented;
+- a **re-clocking rule**: remote frames are re-stamped on arrival with the
+  receiver's monotonic clock, and the original producer timestamp is retained
+  as a separate non-authoritative field.  The 125 µs tolerance then applies to
+  the receiver's own stamps, which is the only clock it can honestly police;
+- a **jitter buffer** with a stated bound, and a rule for what a buffer
+  underrun is: a `discontinuity`, never padded samples;
+- **separate accounting for network loss and producer drop.**  Collapsing both
+  into `dropped_frames` destroys the only signal that distinguishes a
+  saturated Wi-Fi link from a saturated capture queue, and they have opposite
+  remedies;
+- the R5 transfer path anyway, as the fallback for a producer that loses the
+  receiver mid-recording.
+
+V2 does not relax R1's rendezvous rule by default: a network transport is a new
+negotiated transport with its own version, never an adapter bolted onto v1.
+
+## Compatibility
+
+Version 1 is additive to the existing transcript reader: existing event names
+and fields remain valid, and readers ignore recognized future fields.  A
+writer MUST NOT silently downgrade a required field or reinterpret a v1 field.
+Readers accept only `schema_version` 1 and explicitly negotiated bridge
+versions; unsupported versions fail with `unsupported_version`.  Any future
+breaking change requires a new schema/protocol version and a migration or an
+explicitly selected compatibility adapter.  No compatibility mode may create
+a second writer, a second tap, or a second filesystem rendezvous.

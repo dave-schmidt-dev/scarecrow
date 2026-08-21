@@ -1,0 +1,278 @@
+import XCTest
+
+/// The on-device half of INV-1/INV-2/INV-4/INV-6 and the contract's R2/R4/R5.
+/// Every assertion here is about a file on disk, because that is the only thing
+/// the receiving Mac will ever see.
+final class SessionWriterTests: XCTestCase {
+    private var root: URL!
+
+    override func setUpWithError() throws {
+        root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("scarecrow-ios-tests-\(UUID().uuidString)")
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    private func makeWriter(
+        at date: Date = Date(timeIntervalSince1970: 1_755_800_000),
+        capacity: Int = 4_096,
+        clock: (() -> Date)? = nil
+    ) -> IOSSessionWriter {
+        IOSSessionWriter(
+            recordingsRoot: root,
+            producer: ProducerIdentity(
+                deviceID: "opaque-device-id",
+                platform: "iOS 26.5",
+                appVersion: "1.0.0 (1)"
+            ),
+            queueCapacity: capacity,
+            now: clock ?? { date }
+        )
+    }
+
+    private func frames(_ count: Int, sampleValue: Int16 = 1_234) -> FrameProduction {
+        var producer = FrameProducer()
+        return producer.ingest(
+            samples: Array(repeating: sampleValue, count: 320 * count),
+            hostTimestampNS: 0
+        )
+    }
+
+    /// Parses a session directory name back to an instant using the same
+    /// local-timezone rule the contract states, so the assertion is about the
+    /// naming rule rather than about the timezone this test happens to run in.
+    private static func parseDirectoryName(_ name: String) -> Date? {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        return formatter.date(from: name)
+    }
+
+    private func events(in directory: URL) throws -> [[String: Any]] {
+        let text = try String(contentsOf: directory.appendingPathComponent("transcript.jsonl"), encoding: .utf8)
+        return try text
+            .split(separator: "\n")
+            .map { try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]) }
+    }
+
+    // MARK: - Start
+
+    func testStartCreatesAContractShapedSessionDirectory() throws {
+        let writer = makeWriter()
+        let directory = try writer.start()
+        defer { _ = writer.stop() }
+
+        // The contract names the directory in *local* time, so pinning a
+        // literal string would pin this machine's timezone into the test.
+        // Assert the shape, then prove it round-trips to the session's start.
+        let name = directory.lastPathComponent
+        XCTAssertNotNil(
+            name.range(of: #"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$"#, options: .regularExpression),
+            "unexpected session directory name: \(name)"
+        )
+        XCTAssertEqual(SessionWriterTests.parseDirectoryName(name), Date(timeIntervalSince1970: 1_755_800_000))
+
+        let attributes = try FileManager.default.attributesOfItem(atPath: directory.path)
+        XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o700, "a session directory is 0700")
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent("audio.wav").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent("transcript.jsonl").path))
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: directory.appendingPathComponent("audio.wav.incomplete").path),
+            "the file is incomplete until its close is proven"
+        )
+    }
+
+    func testSessionStartIsWrittenAndFlushedBeforeAnyAudio() throws {
+        let writer = makeWriter()
+        let directory = try writer.start()
+        defer { _ = writer.stop() }
+
+        // Read from disk, not from memory: "flushed before capture is enabled".
+        let recorded = try events(in: directory)
+        XCTAssertEqual(recorded.count, 1)
+        let start = try XCTUnwrap(recorded.first)
+        XCTAssertEqual(start["type"] as? String, "session_start")
+        XCTAssertEqual(start["schema_version"] as? Int, 1)
+        XCTAssertEqual(start["owner"] as? String, "ios.session.writer")
+    }
+
+    func testOriginAndSourceSetAreDeclaredNotInferred() throws {
+        let writer = makeWriter()
+        let directory = try writer.start()
+        defer { _ = writer.stop() }
+
+        let start = try XCTUnwrap(events(in: directory).first)
+        let producer = try XCTUnwrap(start["producer"] as? [String: Any])
+        XCTAssertEqual(producer["kind"] as? String, "ios")
+        XCTAssertEqual(producer["device_id"] as? String, "opaque-device-id")
+        XCTAssertEqual(producer["platform"] as? String, "iOS 26.5")
+        XCTAssertEqual(start["sources"] as? [String], ["near"], "R2: near-only is declared once, here")
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: directory.appendingPathComponent("audio_sys.wav").path),
+            "iOS has no far source; the absence is declared, not accidental"
+        )
+    }
+
+    func testActiveMarkerNamesTheOwnerDevice() throws {
+        let writer = makeWriter()
+        let directory = try writer.start()
+        defer { _ = writer.stop() }
+
+        let data = try Data(contentsOf: directory.appendingPathComponent(".active"))
+        let marker = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(marker["phase"] as? String, "recording")
+        XCTAssertEqual(marker["session_id"] as? String, directory.lastPathComponent)
+        let owner = try XCTUnwrap(marker["owner_device"] as? [String: Any])
+        // R4: without this, a Mac evaluating the PID answers a question about
+        // some unrelated local process and calls it liveness.
+        XCTAssertEqual(owner["kind"] as? String, "ios")
+        XCTAssertEqual(owner["id"] as? String, "opaque-device-id")
+    }
+
+    func testSecondSessionInTheSameSecondGetsASuffixRatherThanSharingADirectory() throws {
+        let first = makeWriter()
+        let firstDirectory = try first.start()
+        _ = first.stop()
+
+        let second = makeWriter()
+        let secondDirectory = try second.start()
+        defer { _ = second.stop() }
+
+        XCTAssertEqual(secondDirectory.lastPathComponent, firstDirectory.lastPathComponent + "-2")
+        XCTAssertNotEqual(firstDirectory, secondDirectory, "two sessions never share a directory")
+    }
+
+    // MARK: - Audio durability
+
+    func testAudioIsWrittenAsLittleEndianS16AndTheHeaderIsPatchedOnClose() throws {
+        let writer = makeWriter()
+        let directory = try writer.start()
+        writer.enqueue(frames(3, sampleValue: -2))
+
+        let report = writer.stop()
+
+        XCTAssertEqual(report.nearSamples, 960)
+        let wav = try Data(contentsOf: directory.appendingPathComponent("audio.wav"))
+        XCTAssertEqual(wav.count, 44 + 960 * 2)
+
+        func uint32(at offset: Int) -> UInt32 {
+            wav[offset..<offset + 4].reduce(0) { $0 | UInt32($1) << (8 * UInt32(wav.distance(from: offset, to: 0) == 0 ? 0 : 0)) }
+        }
+        XCTAssertEqual(String(decoding: wav[0..<4], as: UTF8.self), "RIFF")
+        XCTAssertEqual(String(decoding: wav[8..<12], as: UTF8.self), "WAVE")
+        XCTAssertEqual(String(decoding: wav[36..<40], as: UTF8.self), "data")
+        XCTAssertEqual(wav.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 40, as: UInt32.self) }.littleEndian, UInt32(960 * 2))
+        XCTAssertEqual(wav.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 24, as: UInt32.self) }.littleEndian, 16_000)
+        XCTAssertEqual(wav.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 22, as: UInt16.self) }.littleEndian, 1)
+        XCTAssertEqual(wav.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 34, as: UInt16.self) }.littleEndian, 16)
+        // -2 as s16le is FE FF.
+        XCTAssertEqual(wav[44], 0xFE)
+        XCTAssertEqual(wav[45], 0xFF)
+    }
+
+    func testIncompleteMarkerIsClearedOnlyAfterADurableClose() throws {
+        let writer = makeWriter()
+        let directory = try writer.start()
+        let marker = directory.appendingPathComponent("audio.wav.incomplete")
+        writer.enqueue(frames(1))
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path), "still open, still incomplete")
+        let report = writer.stop()
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+        XCTAssertTrue(report.cleanClose)
+    }
+
+    // MARK: - Stop ordering and metrics
+
+    func testTerminalMetricsAreLastAndReportTheDeclaredSourceSet() throws {
+        let writer = makeWriter(clock: { Date(timeIntervalSince1970: 1_755_800_000) })
+        let directory = try writer.start()
+        writer.enqueue(frames(2))
+
+        _ = writer.stop()
+
+        let recorded = try events(in: directory)
+        let terminal = try XCTUnwrap(recorded.last)
+        XCTAssertEqual(terminal["type"] as? String, "session_metrics")
+        XCTAssertEqual(terminal["terminal"] as? Bool, true)
+        XCTAssertEqual(terminal["audio_closed"] as? Bool, true)
+        XCTAssertEqual(terminal["clean_close"] as? Bool, true)
+        XCTAssertEqual(terminal["near_samples"] as? Int, 640)
+        XCTAssertEqual(terminal["far_samples"] as? Int, 0)
+        XCTAssertEqual(terminal["dropped_frames"] as? Int, 0)
+        XCTAssertEqual(
+            recorded.filter { $0["type"] as? String == "session_metrics" }.count, 1,
+            "exactly one terminal event"
+        )
+    }
+
+    func testActiveMarkerIsGoneOnlyAfterTheSessionIsFinished() throws {
+        let writer = makeWriter()
+        let directory = try writer.start()
+        let marker = directory.appendingPathComponent(".active")
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+        let report = writer.stop()
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path), "R5: no marker remains on a transferable session")
+        XCTAssertTrue(report.isTransferable)
+    }
+
+    func testStopIsIdempotent() throws {
+        let writer = makeWriter()
+        _ = try writer.start()
+        writer.enqueue(frames(1))
+
+        let first = writer.stop()
+        let second = writer.stop()
+
+        XCTAssertEqual(first, second, "a second stop must not rewrite a closed session")
+    }
+
+    // MARK: - Visibility of loss (INV-6)
+
+    func testDroppedFramesAreCountedAndReachTheTerminalMetrics() throws {
+        let writer = makeWriter(capacity: 1)
+        let directory = try writer.start()
+
+        // 10 frames at once against a capacity of 1: 9 cannot be taken.
+        writer.enqueue(frames(10))
+        _ = writer.stop()
+
+        let terminal = try XCTUnwrap(events(in: directory).last)
+        let dropped = try XCTUnwrap(terminal["dropped_frames"] as? Int)
+        XCTAssertEqual(dropped, 9, "a drop nobody can count is the failure INV-6 forbids")
+        XCTAssertGreaterThan(try XCTUnwrap(terminal["near_samples"] as? Int), 0, "the frames that fit were still written")
+    }
+
+    func testADiscontinuityIsRecordedAsAVisibleWarningAndCounted() throws {
+        let writer = makeWriter()
+        let directory = try writer.start()
+
+        var producer = FrameProducer()
+        _ = producer.ingest(samples: Array(repeating: 5, count: 320), hostTimestampNS: 0)
+        writer.enqueue(producer.markDiscontinuity(reason: .interruptionBegan))
+        _ = writer.stop()
+
+        let recorded = try events(in: directory)
+        let warning = try XCTUnwrap(recorded.first { $0["type"] as? String == "warning" })
+        XCTAssertEqual(warning["code"] as? String, "audio_discontinuity")
+        XCTAssertEqual(warning["reason"] as? String, "interruption_began")
+        XCTAssertEqual(warning["epoch"] as? Int, 1)
+        XCTAssertEqual(try XCTUnwrap(recorded.last)["discontinuities"] as? Int, 1)
+    }
+
+    func testEnqueueBeforeStartDoesNotCrashOrInventASession() {
+        let writer = makeWriter()
+        writer.enqueue(frames(1))
+
+        let report = writer.stop()
+
+        XCTAssertFalse(report.cleanClose)
+        XCTAssertEqual(report.errors, ["stop_without_start"])
+    }
+}

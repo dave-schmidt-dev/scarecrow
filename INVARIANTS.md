@@ -34,11 +34,11 @@ gate_test: tests/test_recorder.py::test_failed_start_releases_resources
 threshold: 3
 rationale: Prevents fd/thread leaks on a failed device open, and prevents a broad `except` from wiping already-completed segments' sidecars (RC3 + RC5).
 
-### INV-5 — No tool or script moves, renames, or deletes a session directory while it has a live `.active` marker (a running owner PID).
+### INV-5 — No tool or script moves, renames, or deletes a session directory while its `.active` marker is live **or not evaluable**.
 area: ["scripts/cleanup.py", "scripts/report.py", "scarecrow/session.py"]
-gate_test: tests/test_cleanup.py::test_live_session_never_discarded
+gate_test: tests/test_cleanup.py::test_live_session_never_discarded; tests/test_remote_producer_contract.py::ActiveMarkerDeviceScopingTests
 threshold: 3
-rationale: Prevents cleanup from moving an in-progress recording out from under the running process, corrupting/losing the rest of the session (2026-07-01 critical, cleanup.py:111).
+rationale: Prevents cleanup from moving an in-progress recording out from under the running process, corrupting/losing the rest of the session (2026-07-01 critical, cleanup.py:111). Extended 2026-08-21 for remote producers: a PID is an identity only within one running kernel, so a marker naming another device is *not evaluable* here, and evaluating it locally fails destructively in both directions — reads-dead releases a directory a phone is still recording into, and reads-alive (PIDs are dense and recycled) wedges a session owned by a device that has been off for a week. `active_marker_liveness()` is the canonical tri-state primitive; `session_is_protected()` is the INV-5 predicate and `session_is_live()` answers the narrower liveness question only.
 
 ### INV-6 — Dropped audio frames, transcript/recording write failures, and dead capture streams are always surfaced to the user, never silently swallowed.
 area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/session.py", "scarecrow/audio_tap.py", "scarecrow/app.py", "scarecrow/transcriber.py", "scarecrow/batching.py", "scarecrow/devices.py", "scarecrow/shutdown.py", "scarecrow/aec_capture.py"]
@@ -86,3 +86,26 @@ The complete normative details are in `docs/native/session-contract.md` and
 frames, unsupported versions, timestamp/sequence skew, missing terminal
 metrics, shared writer ownership, unsafe shutdown order, hardware
 initialization during import, and a second filesystem rendezvous.
+
+## Remote producer contract ownership (iOS capture client)
+
+The iPhone records its own session directory and transfers it after durable
+close; it is **not** a live-bridge producer.  That is structural rather than a
+preference: a v1 `audio_frame` requires paired near/far of equal length and iOS
+has no Process Tap, so an iOS frame is unrepresentable, not merely unsupported.
+The normative rules are `docs/native/session-contract.md` §"Remote producers
+(version 1)"; the sync boundary is `docs/icloud/sync-boundary.md`.
+
+| invariant | remote-producer obligation | focused automated check |
+| --- | --- | --- |
+| INV-1 | on-device writer flushes, `fsync`s and closes before transfer is permitted; a placeholder or dataless path is "not yet readable", never "empty" | `tests/test_remote_producer_contract.py::TransferPreconditionTests` |
+| INV-5 | `.active` names `owner_device`; a foreign owner is not evaluable and protects unconditionally | `tests/test_remote_producer_contract.py::ActiveMarkerDeviceScopingTests` |
+| INV-6 | origin and source set are **declared** in `session_start`, never inferred; a legacy default is surfaced, not applied silently | `tests/test_remote_producer_contract.py::RemoteProducerDeclarationTests` |
+| INV-7 | per-session clustering ordinals stay per-session across the device boundary; voice embeddings never cross it in either direction | `docs/icloud/sync-boundary.md` §S4 |
+| INV-9 | not in scope on iOS — no Process Tap, no aggregate; the Mac still has exactly one tap per Mac session | `tests/test_native_contracts.py::test_single_tap_and_no_second_rendezvous` |
+
+Additionally: no session directory, on any device, is created inside an iCloud
+ubiquity container.  A synchronisation daemon relocates, evicts and
+dematerialises files under a writer that believes it owns them, which is INV-5
+with the operating system as the offending tool and no defensive coding
+position available.

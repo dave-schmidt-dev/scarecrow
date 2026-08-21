@@ -70,3 +70,6 @@ companion/build/
 
 # Swift spike build products (binaries + signed bundles)
 spikes/*/build/
+
+# Multi-agent coordination scratch (local only, public remote)
+comms/

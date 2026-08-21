@@ -16,6 +16,14 @@
 		A10000000000000000000007 /* CaptureViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000009 /* CaptureViews.swift */; };
 		A10000000000000000000008 /* SessionModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000001 /* SessionModel.swift */; };
 		A10000000000000000000009 /* PlumbingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000000A /* PlumbingTests.swift */; };
+		A1000000000000000000000A /* FrameProducer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000000B /* FrameProducer.swift */; };
+		A1000000000000000000000B /* FrameProducer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000000B /* FrameProducer.swift */; };
+		A1000000000000000000000C /* FrameProducerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000000C /* FrameProducerTests.swift */; };
+		A1000000000000000000000D /* WAVWriter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000000D /* WAVWriter.swift */; };
+		A1000000000000000000000E /* WAVWriter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000000D /* WAVWriter.swift */; };
+		A1000000000000000000000F /* SessionWriter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000000E /* SessionWriter.swift */; };
+		A10000000000000000000010 /* SessionWriter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000000E /* SessionWriter.swift */; };
+		A10000000000000000000011 /* SessionWriterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000000F /* SessionWriterTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -30,6 +38,11 @@
 		A20000000000000000000008 /* ScarecrowiOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScarecrowiOSApp.swift; sourceTree = "<group>"; };
 		A20000000000000000000009 /* CaptureViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureViews.swift; sourceTree = "<group>"; };
 		A2000000000000000000000A /* PlumbingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlumbingTests.swift; sourceTree = "<group>"; };
+		A2000000000000000000000B /* FrameProducer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrameProducer.swift; sourceTree = "<group>"; };
+		A2000000000000000000000C /* FrameProducerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrameProducerTests.swift; sourceTree = "<group>"; };
+		A2000000000000000000000D /* WAVWriter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WAVWriter.swift; sourceTree = "<group>"; };
+		A2000000000000000000000E /* SessionWriter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionWriter.swift; sourceTree = "<group>"; };
+		A2000000000000000000000F /* SessionWriterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionWriterTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -44,8 +57,8 @@
 		A40000000000000000000001 /* ScarecrowCore */ = {isa = PBXGroup; children = ( A20000000000000000000001, A20000000000000000000002, A20000000000000000000003, ); path = ScarecrowCore; sourceTree = "<group>"; };
 		A40000000000000000000002 /* ScarecrowMacTests */ = {isa = PBXGroup; children = ( A20000000000000000000004, ); path = ScarecrowMacTests; sourceTree = "<group>"; };
 		A40000000000000000000003 /* Products */ = {isa = PBXGroup; children = ( A20000000000000000000000, A20000000000000000000005, A20000000000000000000006, A20000000000000000000007, ); name = Products; sourceTree = "<group>"; };
-		A40000000000000000000004 /* ScarecrowiOS */ = {isa = PBXGroup; children = ( A20000000000000000000008, A20000000000000000000009, ); path = ScarecrowiOS; sourceTree = "<group>"; };
-		A40000000000000000000005 /* ScarecrowiOSTests */ = {isa = PBXGroup; children = ( A2000000000000000000000A, ); path = ScarecrowiOSTests; sourceTree = "<group>"; };
+		A40000000000000000000004 /* ScarecrowiOS */ = {isa = PBXGroup; children = ( A20000000000000000000008, A20000000000000000000009, A2000000000000000000000B, A2000000000000000000000D, A2000000000000000000000E, ); path = ScarecrowiOS; sourceTree = "<group>"; };
+		A40000000000000000000005 /* ScarecrowiOSTests */ = {isa = PBXGroup; children = ( A2000000000000000000000A, A2000000000000000000000C, A2000000000000000000000F, ); path = ScarecrowiOSTests; sourceTree = "<group>"; };
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -69,8 +82,8 @@
 /* Begin PBXSourcesBuildPhase section */
 		A70000000000000000000001 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ( A10000000000000000000001, A10000000000000000000002, A10000000000000000000003, ); runOnlyForDeploymentPostprocessing = 0; };
 		A70000000000000000000003 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ( A10000000000000000000004, ); runOnlyForDeploymentPostprocessing = 0; };
-		A70000000000000000000005 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ( A10000000000000000000005, A10000000000000000000006, A10000000000000000000007, ); runOnlyForDeploymentPostprocessing = 0; };
-		A70000000000000000000007 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ( A10000000000000000000008, A10000000000000000000009, ); runOnlyForDeploymentPostprocessing = 0; };
+		A70000000000000000000005 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ( A10000000000000000000005, A10000000000000000000006, A10000000000000000000007, A1000000000000000000000A, A1000000000000000000000D, A1000000000000000000000F, ); runOnlyForDeploymentPostprocessing = 0; };
+		A70000000000000000000007 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ( A10000000000000000000008, A10000000000000000000009, A1000000000000000000000B, A1000000000000000000000C, A1000000000000000000000E, A10000000000000000000010, A10000000000000000000011, ); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */

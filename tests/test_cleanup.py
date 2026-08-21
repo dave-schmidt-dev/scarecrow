@@ -1,8 +1,8 @@
 """Tests for session liveness guard (INV-5).
 
-Verifies that find_sessions() and session_is_live() together prevent live
-sessions from appearing as cleanup candidates, while stale/dead-PID markers
-and missing markers leave sessions cleanable.
+Verifies that find_sessions() and session_is_protected() together prevent
+live sessions from appearing as cleanup candidates, while stale/dead-PID
+markers and missing markers leave sessions cleanable.
 """
 
 from __future__ import annotations
@@ -18,10 +18,10 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
-from report import find_sessions, session_is_live  # noqa: E402
+from report import find_sessions, session_is_protected  # noqa: E402
 
 import scarecrow.session as _scarecrow_session  # noqa: E402
-from scarecrow.session import Session  # noqa: E402
+from scarecrow.session import Session, session_is_live  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # INV-5 has ONE definition, in scarecrow.session — report.py (and
@@ -31,8 +31,8 @@ from scarecrow.session import Session  # noqa: E402
 # ---------------------------------------------------------------------------
 
 
-def test_report_session_is_live_is_the_canonical_implementation() -> None:
-    assert session_is_live is _scarecrow_session.session_is_live
+def test_report_session_guard_is_the_canonical_implementation() -> None:
+    assert session_is_protected is _scarecrow_session.session_is_protected
 
 
 # ---------------------------------------------------------------------------

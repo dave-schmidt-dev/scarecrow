@@ -14,7 +14,7 @@ from pathlib import Path
 
 from scarecrow.runtime import configure_runtime_environment
 from scarecrow.segments import _count_segments, _max_ondisk_segment
-from scarecrow.session import resolve_audio_path, session_is_live
+from scarecrow.session import resolve_audio_path, session_is_protected
 
 configure_runtime_environment()
 
@@ -305,12 +305,12 @@ def _cmd_reprocess(args: list[str]) -> None:
         # nothing stops `scarecrow reprocess <dir>` being pointed at a session
         # the TUI is recording RIGHT NOW (transcript.jsonl exists from the
         # first segment, so the early-exit above won't catch it). The marker
-        # is the only thing making session_is_live() true, and
+        # is the only thing making session_is_protected() true, and
         # scripts/cleanup.py gates shutil.move() on exactly that — so
         # unlinking a *live* marker would leave a running recorder's directory
         # eligible to be moved out from under it. A live session has nothing
         # to recover anyway; leave its marker alone.
-        if session_is_live(session_dir):
+        if session_is_protected(session_dir):
             print(
                 f"  {session_dir.name} is still being recorded — leaving its "
                 f"active marker in place",
