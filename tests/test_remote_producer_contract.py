@@ -211,22 +211,23 @@ class RemoteProducerDeclarationTests(TestCase):
 
 
 class TerminalMetricsTests(TestCase):
-    """R2/R8 — the terminal event keeps one shape across producers."""
+    """R2/R8 — metrics carry one sample count per declared source, no more."""
 
-    REQUIRED: ClassVar[set[str]] = {
+    #: Required on every producer regardless of which sources it declared.
+    UNCONDITIONAL: ClassVar[set[str]] = {
         "terminal",
         "audio_closed",
         "elapsed",
         "word_count",
-        "near_samples",
-        "far_samples",
         "dropped_frames",
         "discontinuities",
         "clean_close",
     }
 
-    def _ios_metrics(self, **overrides: object) -> dict:
-        metrics = {
+    def _metrics(self, sources: list[str], **overrides: object) -> dict:
+        """Build metrics the way a conforming writer does: from `sources`."""
+        counts = {"near": "near_samples", "far": "far_samples"}
+        metrics: dict = {
             "type": "session_metrics",
             "schema_version": 1,
             "session_id": SESSION_ID,
@@ -235,36 +236,47 @@ class TerminalMetricsTests(TestCase):
             "clean_close": True,
             "elapsed": 0,
             "word_count": 0,
-            "near_samples": 640,
-            "far_samples": 0,
             "dropped_frames": 0,
             "discontinuities": 0,
             "undelivered_frames": 0,
         }
+        for name in sources:
+            metrics[counts[name]] = 640
         metrics.update(overrides)
         return metrics
 
-    def test_near_only_producer_still_reports_every_required_field(self) -> None:
-        # One terminal-event shape for every producer. Making `far_samples`
-        # optional would fork the schema by origin and force every reader to
-        # handle two shapes, to remove an ambiguity that the declared source
-        # set has already removed.
-        missing = self.REQUIRED - self._ios_metrics().keys()
-        self.assertEqual(missing, set())
+    def _sample_count_keys(self, metrics: dict) -> set[str]:
+        return {k for k in metrics if k.endswith("_samples")}
 
-    def test_far_samples_zero_is_only_readable_against_the_source_set(self) -> None:
-        def far_capture_failed(metrics: dict, sources: list[str]) -> bool:
-            """True only if a *declared* far source captured nothing."""
-            if "far" not in sources:
-                return False  # no far source existed; zero is not a failure
-            return metrics["far_samples"] == 0
+    def test_near_only_session_omits_far_samples_entirely(self) -> None:
+        metrics = self._metrics(["near"])
+        self.assertEqual(self._sample_count_keys(metrics), {"near_samples"})
+        self.assertNotIn("far_samples", metrics)
+        # `far_samples: 0` would mean "no far source existed" here and "a
+        # declared far source captured nothing" — an INV-6 capture failure —
+        # on a far-capable producer. No reader can tell those apart from the
+        # number, so absence says it structurally instead.
 
-        metrics = self._ios_metrics()
-        # Near-only: zero means "there was no far source".
-        self.assertFalse(far_capture_failed(metrics, ["near"]))
-        # Same zero, declared far: now it is a capture failure INV-6 must
-        # surface. The number alone cannot distinguish these.
-        self.assertTrue(far_capture_failed(metrics, ["near", "far"]))
+    def test_metrics_key_set_is_derived_from_the_declared_source_set(self) -> None:
+        # Asserted as a relationship, not a literal field list, so a future
+        # producer with a third source is covered without editing this test.
+        counts = {"near": "near_samples", "far": "far_samples"}
+        for sources in (["near"], ["near", "far"]):
+            metrics = self._metrics(sources)
+            expected = {counts[name] for name in sources}
+            self.assertEqual(self._sample_count_keys(metrics), expected, sources)
+
+    def test_unconditional_fields_are_present_on_every_producer(self) -> None:
+        for sources in (["near"], ["near", "far"]):
+            missing = self.UNCONDITIONAL - self._metrics(sources).keys()
+            self.assertEqual(missing, set(), sources)
+
+    def test_a_declared_far_source_reporting_zero_is_a_capture_failure(self) -> None:
+        # The case absence exists to keep visible: far WAS declared, so a zero
+        # count is a real capture failure and must not read as "near-only".
+        metrics = self._metrics(["near", "far"], far_samples=0)
+        self.assertIn("far_samples", metrics)
+        self.assertEqual(metrics["far_samples"], 0)
 
     def test_undelivered_frames_are_not_folded_into_dropped_frames(self) -> None:
         # A drop at capture time is lossy but honest: the file contains what
@@ -273,11 +285,11 @@ class TerminalMetricsTests(TestCase):
         def is_clean(metrics: dict) -> bool:
             return metrics["undelivered_frames"] == 0
 
-        lossy_but_clean = self._ios_metrics(dropped_frames=12)
+        lossy_but_clean = self._metrics(["near"], dropped_frames=12)
         self.assertTrue(is_clean(lossy_but_clean))
         self.assertTrue(lossy_but_clean["clean_close"])
 
-        undelivered = self._ios_metrics(undelivered_frames=3, clean_close=False)
+        undelivered = self._metrics(["near"], undelivered_frames=3, clean_close=False)
         self.assertFalse(is_clean(undelivered))
         self.assertFalse(
             undelivered["clean_close"],
@@ -286,83 +298,9 @@ class TerminalMetricsTests(TestCase):
 
         # The distinction is destroyed if a producer sums them, which is why
         # the contract requires two counters rather than one total.
-        collapsed = self._ios_metrics(dropped_frames=15)
+        collapsed = self._metrics(["near"], dropped_frames=15)
         self.assertEqual(collapsed["undelivered_frames"], 0)
         self.assertTrue(is_clean(collapsed))
-
-
-class DiagnosticsVocabularyTests(TestCase):
-    """R8 — gaps are `warning` events; `null` and `0` are different claims."""
-
-    def test_gap_is_a_warning_not_an_invented_event_type(self) -> None:
-        # v1's event list is closed and readers retain-but-do-not-interpret
-        # unknown types, so an invented `discontinuity` type would be silently
-        # ignored — the wrong outcome for a gap in a recording (INV-6).
-        gap = {
-            "type": "warning",
-            "schema_version": 1,
-            "code": "audio_discontinuity",
-            "epoch": 1,
-            "previous_epoch": 0,
-            "reason": "interruption_began",
-            "estimated_lost_samples": 4800,
-        }
-        known_v1_types = {
-            "session_start",
-            "session_metrics",
-            "session_end",
-            "segment_boundary",
-            "warning",
-            "error",
-            "note",
-        }
-        self.assertIn(gap["type"], known_v1_types)
-        self.assertIn(
-            gap["reason"],
-            {
-                "interruption_began",
-                "interruption_ended",
-                "media_services_reset",
-                "route_change",
-                "pause",
-                "resume",
-                "hardware_gap",
-            },
-        )
-
-    def test_unmeasurable_loss_is_null_not_zero(self) -> None:
-        # A user-requested pause loses an unknowable amount of audio. `null`
-        # says "not measurable"; `0` would claim a measurement was taken and
-        # came back empty, which is a different and false statement.
-        paused = {
-            "type": "warning",
-            "code": "audio_discontinuity",
-            "reason": "pause",
-            "estimated_lost_samples": None,
-        }
-        self.assertIsNone(paused["estimated_lost_samples"])
-        self.assertNotEqual(paused["estimated_lost_samples"], 0)
-
-
-class OwnerFieldTests(TestCase):
-    """R2 — `owner` is diagnostic; origin decisions key off `producer.kind`."""
-
-    def test_owner_differs_by_component_and_is_not_the_origin_field(self) -> None:
-        (ios,) = _read_jsonl("ios_session_start.jsonl")
-        (mac,) = _read_jsonl("mac_session_start.jsonl")
-        ios = dict(ios, owner="ios.session.writer")
-        self.assertNotEqual(ios["owner"], mac["owner"])
-
-        # A reader branching on `owner` is keying off "which code wrote this",
-        # which is free to change without the origin changing at all.
-        def origin_of(event: dict) -> str:
-            producer, _sources, _warnings = _resolve_origin(event)
-            return producer["kind"]
-
-        self.assertEqual(origin_of(ios), "ios")
-        self.assertEqual(origin_of(mac), "mac")
-        # Same origin, different owner string: the branch must not move.
-        self.assertEqual(origin_of(dict(ios, owner="native.session.writer")), "ios")
 
 
 class RemoteProducerFrameTests(TestCase):

@@ -226,26 +226,35 @@ whose contract is "which code wrote this", not "which kind of device", and the
 two are free to diverge — one Mac component could be replaced by another
 without the origin changing at all.
 
-#### `far_samples` stays required, and means nothing without `sources`
+#### Terminal metrics carry one sample count per declared source
 
-`session_metrics` keeps its full required field set on every producer,
-including `far_samples`, which a near-only session reports as `0`.
+`session_metrics` reports a sample count for **exactly** the sources
+`session_start` declared, and for no others.  A near-only session emits
+`near_samples` and **omits `far_samples` entirely**.  It does not report
+`far_samples: 0`.
 
-This reverses an earlier draft of this section, which called for the field to
-be *absent* on a near-only producer on the grounds that `0` asserts a far
-source that recorded nothing.  That argument is wrong, for two reasons.  The
-declared source set already carries the fact — `sources: ["near"]` says
-authoritatively that there was no far source, so `far_samples: 0` is not the
-only thing a reader has to go on and cannot mislead a reader that follows R2.
-And an optional field would fork the terminal-event shape by producer, forcing
-every reader to handle two schemas to avoid one ambiguity that R2 has already
-removed.
+This supersedes the base contract's flat required-field list, which names
+`far_samples` unconditionally.  A strict reader validating required fields MUST
+derive the expected sample-count keys from `sources` rather than from that list,
+or it will reject a conforming near-only session.
 
-The rule that does the work: **a reader MUST NOT interpret `far_samples: 0` as
-"the far source recorded nothing" without first checking `sources`.**  Zero
-means "no far source existed" when far is undeclared, and "a far source
-existed and captured nothing" when it is declared — and the second is a
-capture failure that INV-6 requires be surfaced.
+Two drafts of this section said the opposite — that the field should stay
+required with a value of `0`, on the grounds that a stable field set is worth
+more than removing an ambiguity `sources` had already removed.  That reasoning
+depended on omission being a *special case for iOS*, which would indeed fork the
+event shape by producer and make every reader handle two schemas.  It is not a
+special case.  The rule is uniform and mechanical: **one sample-count key per
+declared source, derived from the same declared set, on every producer.**  A
+future producer with a third source needs no contract change, and a writer
+cannot let its metrics drift from its own handshake because both read the same
+data.
+
+That is the stronger property, and it is worth more than a fixed field list:
+the ambiguity is eliminated at the writer instead of being survivable by any
+reader that remembers a rule.  `far_samples: 0` would have meant "no far source
+existed" on a near-only producer and "a declared far source captured nothing" —
+an INV-6 capture failure — on a far-capable one, and no reader could tell those
+apart from the number.  Absent versus present-and-zero says it structurally.
 
 ### R3 — Timestamps are producer-local
 
