@@ -1,0 +1,551 @@
+"""Focused contracts for the version 1 native live bridge (M5).
+
+Lifecycle, one-client ownership, bounded delivery, discontinuity recovery, and
+shutdown ordering.  Envelope validation lives in
+``tests/test_native_protocol.py``.
+"""
+
+from __future__ import annotations
+
+import ast
+import base64
+import io
+import threading
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from scarecrow.native_bridge import (
+    BoundedFrameQueue,
+    BridgeServer,
+    BridgeState,
+    LiveBridge,
+)
+from scarecrow.native_protocol import (
+    PROTOCOL_NAME,
+    MessageDecoder,
+    PCMDescription,
+    decode_audio_frame,
+    encode_message,
+    validate_status,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+SESSION_ID = "2026-08-21_15-04-05"
+FRAME_SAMPLES = 160
+
+
+class FakeClock:
+    """Monotonic-nanosecond clock that only advances when a test says so."""
+
+    def __init__(self, start_ns: int = 1_000_000_000) -> None:
+        self.now_ns = start_ns
+
+    def __call__(self) -> int:
+        self.now_ns += 1_000
+        return self.now_ns
+
+
+def hello_message(**overrides: object) -> dict:
+    message = {
+        "kind": "control",
+        "type": "hello",
+        "protocol": PROTOCOL_NAME,
+        "protocol_version": 1,
+        "min_version": 1,
+        "max_version": 1,
+        "session_id": SESSION_ID,
+        "request_id": 0,
+        "pcm": PCMDescription(frame_samples=FRAME_SAMPLES).to_json(),
+    }
+    message.update(overrides)
+    return message
+
+
+def control_message(control_type: str, request_id: int, **overrides: object) -> dict:
+    message = {
+        "kind": "control",
+        "type": control_type,
+        "protocol_version": 1,
+        "session_id": SESSION_ID,
+        "request_id": request_id,
+    }
+    message.update(overrides)
+    return message
+
+
+def audio_message(
+    sequence: int,
+    *,
+    epoch: int = 0,
+    amplitude: int = 1000,
+    sample_count: int = FRAME_SAMPLES,
+    **overrides: object,
+) -> dict:
+    """One paired frame whose timestamp is derived from its sequence."""
+    near = np.full(sample_count, amplitude, dtype="<i2").tobytes()
+    far = np.zeros(sample_count, dtype="<i2").tobytes()
+    duration_ns = round(sample_count * 1_000_000_000 / 16_000)
+    message = {
+        "kind": "audio_frame",
+        "protocol_version": 1,
+        "session_id": SESSION_ID,
+        "epoch": epoch,
+        "sequence": sequence,
+        "timestamp_ns": 1_000_000_000 + sequence * duration_ns,
+        "sample_rate": 16_000,
+        "sample_count": sample_count,
+        "near_b64": base64.b64encode(near).decode("ascii"),
+        "far_b64": base64.b64encode(far).decode("ascii"),
+    }
+    message.update(overrides)
+    return message
+
+
+def attach(bridge: LiveBridge, *, start: bool = True) -> list[dict]:
+    bridge.handle_message(hello_message())
+    if start:
+        bridge.handle_message(control_message("start", 1))
+    return bridge.pending_statuses()
+
+
+def statuses_of(messages: list[dict], status_type: str) -> list[dict]:
+    return [
+        message
+        for message in messages
+        if message.get("kind") == "status" and message.get("type") == status_type
+    ]
+
+
+class RecordingTransform:
+    """A pass-through frame transform that counts its own resets."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.resets = 0
+
+    def __call__(self, near: np.ndarray, far: np.ndarray) -> np.ndarray:
+        self.calls += 1
+        return near
+
+    def reset(self) -> None:
+        self.resets += 1
+
+
+class ModuleBoundaryTests(unittest.TestCase):
+    def test_bridge_never_imports_audio_hardware(self) -> None:
+        """INV-9 and the protocol's ownership rules: the bridge owns no device."""
+        source = (ROOT / "scarecrow" / "native_bridge.py").read_text()
+        imported: set[str] = set()
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module.split(".")[0])
+        for forbidden in (
+            "sounddevice",
+            "soundfile",
+            "audio_tap",
+            "scarecrow.audio_tap",
+        ):
+            self.assertNotIn(forbidden, imported)
+
+    def test_bridge_never_writes_a_session_file(self) -> None:
+        """The native process owns session files; the bridge owns only pipes."""
+        source = (ROOT / "scarecrow" / "native_bridge.py").read_text()
+        for forbidden in ("open(", "Path(", "os.mkdir", "makedirs", ".active"):
+            self.assertNotIn(forbidden, source)
+
+
+class HandshakeTests(unittest.TestCase):
+    def test_hello_produces_ack_then_ready(self) -> None:
+        bridge = LiveBridge(clock=FakeClock())
+        bridge.handle_message(hello_message())
+        emitted = bridge.pending_statuses()
+        self.assertEqual(emitted[0]["type"], "hello_ack")
+        self.assertEqual(emitted[1]["type"], "ready")
+        self.assertEqual(emitted[1]["queue_capacity"], 64)
+        self.assertEqual(bridge.state, BridgeState.READY)
+        self.assertEqual(bridge.session_id, SESSION_ID)
+
+    def test_second_client_is_refused_and_the_first_keeps_the_session(self) -> None:
+        """One-client ownership: a second attach must not steal the session."""
+        bridge = LiveBridge(clock=FakeClock())
+        attach(bridge, start=False)
+        bridge.handle_message(hello_message(session_id="2030-01-01_00-00-00"))
+        errors = statuses_of(bridge.pending_statuses(), "error")
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["code"], "busy")
+        self.assertTrue(errors[0]["recoverable"])
+        self.assertEqual(bridge.session_id, SESSION_ID)
+
+    def test_control_or_audio_before_hello_is_malformed(self) -> None:
+        for message in (control_message("start", 1), audio_message(0)):
+            with self.subTest(kind=message["kind"]):
+                bridge = LiveBridge(clock=FakeClock())
+                bridge.handle_message(message)
+                errors = statuses_of(bridge.pending_statuses(), "error")
+                self.assertEqual(errors[0]["code"], "malformed_frame")
+
+    def test_stale_version_in_hello_is_reported_as_unsupported_version(self) -> None:
+        bridge = LiveBridge(clock=FakeClock())
+        bridge.handle_message(hello_message(min_version=7, max_version=9))
+        errors = statuses_of(bridge.pending_statuses(), "error")
+        self.assertEqual(errors[0]["code"], "unsupported_version")
+        self.assertFalse(errors[0]["recoverable"])
+        self.assertEqual(bridge.state, BridgeState.STOPPING)
+
+
+class ControlLifecycleTests(unittest.TestCase):
+    def test_start_pause_resume_emit_their_acknowledgements(self) -> None:
+        bridge = LiveBridge(clock=FakeClock())
+        attach(bridge)
+        bridge.handle_message(control_message("pause", 2))
+        bridge.handle_message(control_message("resume", 3))
+        emitted = bridge.pending_statuses()
+        self.assertEqual(statuses_of(emitted, "paused")[0]["request_id"], 2)
+        self.assertEqual(statuses_of(emitted, "resumed")[0]["request_id"], 3)
+        self.assertEqual(bridge.state, BridgeState.RUNNING)
+
+    def test_audio_while_paused_is_discarded_without_counting_a_loss(self) -> None:
+        """A paused producer draining its callback is not a dropped frame."""
+        bridge = LiveBridge(clock=FakeClock())
+        attach(bridge)
+        bridge.handle_message(control_message("pause", 2))
+        bridge.pending_statuses()
+        bridge.handle_message(audio_message(0))
+        self.assertEqual(bridge.dropped_frames, 0)
+        self.assertEqual(bridge.queue_depth, 0)
+        self.assertEqual(statuses_of(bridge.pending_statuses(), "error"), [])
+
+    def test_resume_opens_a_new_epoch_rather_than_joining_across_the_pause(
+        self,
+    ) -> None:
+        bridge = LiveBridge(clock=FakeClock())
+        attach(bridge)
+        bridge.handle_message(audio_message(0))
+        bridge.handle_message(control_message("pause", 2))
+        bridge.handle_message(control_message("resume", 3))
+        breaks = statuses_of(bridge.pending_statuses(), "discontinuity")
+        self.assertEqual(len(breaks), 1)
+        self.assertEqual(breaks[0]["reason"], "resume")
+        self.assertTrue(breaks[0]["aec_reset"])
+        self.assertTrue(breaks[0]["vad_reset"])
+
+    def test_stop_is_idempotent_and_reports_accounted_work(self) -> None:
+        bridge = LiveBridge(clock=FakeClock())
+        attach(bridge)
+        bridge.handle_message(control_message("stop", 4))
+        bridge.handle_message(control_message("stop", 5))
+        stopped = statuses_of(bridge.pending_statuses(), "stopped")
+        self.assertEqual([status["request_id"] for status in stopped], [4, 5])
+        self.assertEqual(stopped[-1]["dropped_frames"], 0)
+        self.assertEqual(bridge.state, BridgeState.STOPPED)
+
+    def test_audio_after_stop_is_a_recoverable_error(self) -> None:
+        bridge = LiveBridge(clock=FakeClock())
+        attach(bridge)
+        bridge.handle_message(control_message("stop", 4))
+        bridge.pending_statuses()
+        bridge.handle_message(audio_message(0))
+        errors = statuses_of(bridge.pending_statuses(), "error")
+        self.assertTrue(errors[0]["recoverable"])
+        self.assertEqual(bridge.queue_depth, 0)
+
+    def test_shutdown_stops_first_then_marks_the_process_done(self) -> None:
+        bridge = LiveBridge(clock=FakeClock())
+        attach(bridge)
+        bridge.handle_message(control_message("shutdown", 9))
+        emitted = bridge.pending_statuses()
+        self.assertEqual(statuses_of(emitted, "stopped")[0]["request_id"], 9)
+        self.assertTrue(bridge.is_stopped)
+
+
+class BoundedDeliveryTests(unittest.TestCase):
+    def test_queue_drops_the_pair_and_never_blocks_the_producer(self) -> None:
+        """The enqueue path must be non-blocking even with no consumer at all."""
+        bridge = LiveBridge(queue_capacity=4, clock=FakeClock())
+        attach(bridge)
+        for sequence in range(6):
+            bridge.handle_message(audio_message(sequence))
+        self.assertEqual(bridge.queue_depth, 4)
+        self.assertEqual(bridge.dropped_frames, 2)
+
+    def test_a_run_of_drops_coalesces_into_one_status(self) -> None:
+        """Three consecutive losses are one report covering 2..4, not three."""
+        bridge = LiveBridge(queue_capacity=2, clock=FakeClock())
+        attach(bridge)
+        for sequence in range(5):
+            bridge.handle_message(audio_message(sequence))
+        bridge.emit_heartbeat()
+        emitted = bridge.pending_statuses()
+        overflows = statuses_of(emitted, "queue_overflow")
+        self.assertEqual(len(overflows), 1)
+        self.assertEqual(overflows[0]["first_sequence"], 2)
+        self.assertEqual(overflows[0]["last_sequence"], 4)
+        self.assertEqual(overflows[0]["dropped_frames"], 3)
+        breaks = statuses_of(emitted, "discontinuity")
+        self.assertEqual(len(breaks), 1)
+        self.assertEqual(breaks[0]["reason"], "queue_overflow")
+
+    def test_a_silent_producer_still_gets_its_loss_surfaced(self) -> None:
+        """Nothing closes the run if the producer stops; the heartbeat must."""
+        bridge = LiveBridge(queue_capacity=1, clock=FakeClock())
+        attach(bridge)
+        bridge.handle_message(audio_message(0))
+        bridge.handle_message(audio_message(1))
+        bridge.pending_statuses()
+        self.assertEqual(statuses_of(bridge.pending_statuses(), "queue_overflow"), [])
+        bridge.emit_heartbeat()
+        self.assertEqual(
+            len(statuses_of(bridge.pending_statuses(), "queue_overflow")), 1
+        )
+
+    def test_a_drop_is_reported_once_not_rediscovered_as_a_gap(self) -> None:
+        """One cause, one report: the counter feeds terminal session metrics."""
+        bridge = LiveBridge(queue_capacity=1, clock=FakeClock())
+        attach(bridge)
+        bridge.handle_message(audio_message(0))
+        bridge.handle_message(audio_message(1))  # dropped, run opens
+        bridge.process_next(timeout=0)  # make room again
+        bridge.pending_statuses()
+
+        bridge.handle_message(audio_message(2))  # closes the run
+        first = bridge.pending_statuses()
+        self.assertEqual(len(statuses_of(first, "queue_overflow")), 1)
+        self.assertEqual(len(statuses_of(first, "discontinuity")), 1)
+        self.assertEqual(bridge.discontinuities, 1)
+
+        bridge.process_next(timeout=0)
+        bridge.handle_message(audio_message(3))
+        follow_up = bridge.pending_statuses()
+        self.assertEqual(statuses_of(follow_up, "discontinuity"), [])
+        self.assertEqual(statuses_of(follow_up, "queue_overflow"), [])
+
+    def test_producer_may_open_a_new_epoch_or_continue_after_a_drop(self) -> None:
+        for epoch, sequence in ((1, 0), (0, 9)):
+            with self.subTest(epoch=epoch, sequence=sequence):
+                bridge = LiveBridge(queue_capacity=1, clock=FakeClock())
+                attach(bridge)
+                bridge.handle_message(audio_message(0))
+                bridge.handle_message(audio_message(1))
+                bridge.process_next(timeout=0)
+                bridge.pending_statuses()
+                bridge.handle_message(
+                    audio_message(sequence, epoch=epoch, timestamp_ns=9_000_000_000)
+                )
+                self.assertEqual(statuses_of(bridge.pending_statuses(), "error"), [])
+
+    def test_sequence_gap_without_a_drop_is_its_own_discontinuity(self) -> None:
+        bridge = LiveBridge(clock=FakeClock())
+        attach(bridge)
+        bridge.handle_message(audio_message(0))
+        bridge.pending_statuses()
+        bridge.handle_message(audio_message(5))
+        breaks = statuses_of(bridge.pending_statuses(), "discontinuity")
+        self.assertEqual(breaks[0]["reason"], "sequence_gap")
+        self.assertEqual(breaks[0]["previous_sequence"], 0)
+        self.assertEqual(breaks[0]["next_sequence"], 5)
+
+    def test_bounded_queue_reports_a_contiguous_drop_range(self) -> None:
+        queue = BoundedFrameQueue(capacity=1)
+        pcm = PCMDescription(frame_samples=FRAME_SAMPLES)
+        frames = [
+            decode_audio_frame(audio_message(sequence), session_id=SESSION_ID, pcm=pcm)
+            for sequence in range(4)
+        ]
+        self.assertTrue(queue.try_put(frames[0]))
+        for frame in frames[1:]:
+            self.assertFalse(queue.try_put(frame))
+        drop = queue.take_drop_range()
+        assert drop is not None
+        self.assertEqual((drop.first_sequence, drop.last_sequence), (1, 3))
+        self.assertEqual(queue.dropped_frames, 3)
+        self.assertIsNone(queue.take_drop_range())
+
+
+class DiscontinuityRecoveryTests(unittest.TestCase):
+    def test_discontinuity_resets_echo_canceller_and_pending_audio(self) -> None:
+        transform = RecordingTransform()
+        bridge = LiveBridge(clock=FakeClock(), frame_transform=transform)
+        attach(bridge)
+        bridge.handle_message(audio_message(0))
+        bridge.handle_message(audio_message(4))
+        self.assertEqual(transform.resets, 1)
+
+    def test_heartbeat_timeout_surfaces_and_opens_a_new_epoch(self) -> None:
+        bridge = LiveBridge(clock=FakeClock())
+        attach(bridge)
+        bridge.handle_message(audio_message(0))
+        bridge.pending_statuses()
+        bridge.note_heartbeat_timeout()
+        emitted = bridge.pending_statuses()
+        errors = statuses_of(emitted, "error")
+        self.assertEqual(errors[0]["code"], "heartbeat_timeout")
+        self.assertTrue(errors[0]["recoverable"])
+        self.assertEqual(
+            statuses_of(emitted, "discontinuity")[0]["reason"], "heartbeat_timeout"
+        )
+
+    def test_heartbeat_reports_depth_and_drops(self) -> None:
+        bridge = LiveBridge(queue_capacity=1, clock=FakeClock())
+        attach(bridge)
+        bridge.handle_message(audio_message(0))
+        bridge.handle_message(audio_message(1))
+        bridge.pending_statuses()
+        bridge.emit_heartbeat()
+        heartbeat = statuses_of(bridge.pending_statuses(), "heartbeat")[0]
+        self.assertEqual(heartbeat["queue_depth"], 1)
+        self.assertEqual(heartbeat["dropped_frames"], 1)
+
+
+class ProcessingTests(unittest.TestCase):
+    def test_frames_reach_the_transform_only_via_the_worker(self) -> None:
+        """Enqueue does no processing; that is what keeps the callback safe."""
+        transform = RecordingTransform()
+        bridge = LiveBridge(clock=FakeClock(), frame_transform=transform)
+        attach(bridge)
+        bridge.handle_message(audio_message(0))
+        self.assertEqual(transform.calls, 0)
+        self.assertTrue(bridge.process_next(timeout=0))
+        self.assertGreater(transform.calls, 0)
+        self.assertEqual(bridge.processed_frames, 1)
+
+    def test_process_next_reports_no_work_on_an_empty_queue(self) -> None:
+        bridge = LiveBridge(clock=FakeClock())
+        attach(bridge)
+        self.assertFalse(bridge.process_next(timeout=0))
+
+    def test_transcript_is_emitted_on_flush(self) -> None:
+        bridge = LiveBridge(clock=FakeClock(), transcribe=lambda audio: "hello there")
+        attach(bridge)
+        bridge.handle_message(audio_message(0))
+        bridge.process_next(timeout=0)
+        bridge.pending_statuses()
+        bridge.handle_message(control_message("flush", 7))
+        transcripts = statuses_of(bridge.pending_statuses(), "transcript")
+        self.assertEqual(transcripts[0]["text"], "hello there")
+        self.assertEqual(transcripts[0]["source"], "near")
+
+    def test_daemon_backpressure_is_surfaced_never_swallowed(self) -> None:
+        """INV-6: a skipped tick the user cannot see is silent data loss."""
+
+        class Busy(Exception):  # noqa: N818 - mirrors speech_stack.client.Busy
+            pass
+
+        def transcribe(audio: np.ndarray) -> str:
+            raise Busy("daemon busy")
+
+        bridge = LiveBridge(clock=FakeClock(), transcribe=transcribe)
+        attach(bridge)
+        bridge.handle_message(audio_message(0))
+        bridge.process_next(timeout=0)
+        bridge.pending_statuses()
+        bridge.handle_message(control_message("flush", 7))
+        errors = statuses_of(bridge.pending_statuses(), "error")
+        self.assertEqual(len(errors), 1)
+        self.assertTrue(errors[0]["recoverable"])
+        self.assertIn("daemon busy", errors[0]["text"])
+
+    def test_a_failing_transform_surfaces_and_keeps_the_bridge_alive(self) -> None:
+        def explode(near: np.ndarray, far: np.ndarray) -> np.ndarray:
+            raise RuntimeError("apm exploded")
+
+        bridge = LiveBridge(clock=FakeClock(), frame_transform=explode)
+        attach(bridge)
+        bridge.handle_message(audio_message(0))
+        self.assertTrue(bridge.process_next(timeout=0))
+        errors = statuses_of(bridge.pending_statuses(), "error")
+        self.assertEqual(errors[0]["code"], "internal")
+        self.assertTrue(errors[0]["recoverable"])
+        self.assertNotEqual(bridge.state, BridgeState.STOPPED)
+
+
+class BridgeServerTests(unittest.TestCase):
+    def _run(self, messages: list[dict]) -> list[dict]:
+        stdin = io.BytesIO(b"".join(encode_message(m) for m in messages))
+        stdout = io.BytesIO()
+        server = BridgeServer(
+            stdin,
+            stdout,
+            LiveBridge(clock=FakeClock()),
+            heartbeat_interval_s=60.0,
+            heartbeat_timeout_s=60.0,
+        )
+        self.assertEqual(server.serve(), 0)
+        decoder = MessageDecoder()
+        return decoder.feed(stdout.getvalue())
+
+    def test_a_whole_session_round_trips_over_the_pipes(self) -> None:
+        emitted = self._run(
+            [
+                hello_message(),
+                control_message("start", 1),
+                audio_message(0),
+                audio_message(1),
+                control_message("flush", 2),
+                control_message("stop", 3),
+                control_message("shutdown", 4),
+            ]
+        )
+        kinds = [message.get("type") for message in emitted]
+        self.assertEqual(kinds[0], "hello_ack")
+        self.assertIn("ready", kinds)
+        self.assertIn("started", kinds)
+        self.assertIn("stopped", kinds)
+        for message in emitted:
+            if message.get("kind") == "status":
+                validate_status(message, session_id=SESSION_ID)
+
+    def test_stopped_is_the_last_status_before_the_pipe_closes(self) -> None:
+        """Shutdown ordering: nothing may follow the terminal acknowledgement."""
+        emitted = self._run(
+            [
+                hello_message(),
+                control_message("start", 1),
+                audio_message(0),
+                control_message("stop", 2),
+                control_message("shutdown", 3),
+            ]
+        )
+        statuses = [m for m in emitted if m.get("kind") == "status"]
+        self.assertEqual(statuses[-1]["type"], "stopped")
+
+    def test_a_framing_violation_stops_reading_instead_of_resyncing(self) -> None:
+        """After a bad length prefix the stream offset is unknown; do not guess."""
+        stdin = io.BytesIO(
+            encode_message(hello_message())
+            + b"\x00\x00\x00\x00"
+            + encode_message(control_message("start", 1))
+        )
+        stdout = io.BytesIO()
+        server = BridgeServer(
+            stdin,
+            stdout,
+            LiveBridge(clock=FakeClock()),
+            heartbeat_interval_s=60.0,
+            heartbeat_timeout_s=60.0,
+        )
+        server.serve()
+        emitted = MessageDecoder().feed(stdout.getvalue())
+        errors = statuses_of(emitted, "error")
+        self.assertEqual(errors[0]["code"], "malformed_frame")
+        self.assertEqual(statuses_of(emitted, "started"), [])
+
+    def test_eof_without_shutdown_terminates_cleanly(self) -> None:
+        """Bridge loss on the native side must not hang the child process."""
+        emitted = self._run([hello_message(), control_message("start", 1)])
+        self.assertTrue(emitted)
+
+    def test_serve_joins_its_workers(self) -> None:
+        before = {thread.name for thread in threading.enumerate()}
+        self._run([hello_message(), control_message("shutdown", 1)])
+        after = {thread.name for thread in threading.enumerate()}
+        self.assertEqual(
+            {name for name in after - before if name.startswith("bridge-")}, set()
+        )
+
+
+if __name__ == "__main__":  # pragma: no cover - direct invocation
+    unittest.main()

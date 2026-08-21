@@ -432,6 +432,44 @@ Some MLX-backed dependencies can abort the interpreter during Metal device initi
 
 Separately, opt-in hardware-touching diagnostics live under `scripts/repro_*.py` (e.g. `repro_portaudio_reinit_kills_streams.py`, `repro_25_raw_mic_dies_on_aec_tier2_reinit.py`) — human-run, never asserting/failing, and not part of the pytest gate.
 
+### Native live bridge (M5)
+
+`scarecrow/native_bridge.py` implements the Python side of the version 1 live
+bridge: the child process the native macOS app launches and speaks to over
+inherited stdin/stdout pipes. `scarecrow/native_protocol.py` holds the
+envelope — 4-byte big-endian length prefix, UTF-8 JSON body, base64 PCM
+payloads — kept separate because the protocol reserves the right to change the
+payload encoding without changing envelope semantics.
+
+Both modules are hardware-free and enforce it in their own tests: importing or
+constructing either one cannot open a device, create a Process Tap, or write a
+session file. The bridge owns processing state and its two pipe endpoints and
+nothing else; the native process owns capture, the WAV/JSONL files, and
+`.active`.
+
+Two behaviours are worth knowing before reading the code:
+
+- **The enqueue path never waits.** `LiveBridge.handle_message` (reader side)
+  and `LiveBridge.process_next` (worker side) are separate synchronous calls
+  and share only a lock-protected queue, so a slow or dead consumer produces a
+  counted, surfaced drop rather than back-pressure on the native audio
+  callback.
+- **A run of dropped frames is reported once, not once per frame.** The run is
+  closed by the first frame actually accepted, or by a heartbeat, flush, or
+  stop if the producer goes quiet — so a drop storm cannot amplify itself into
+  a status storm, and no loss goes unreported.
+
+Run the focused gates with:
+
+```bash
+uv run python -m unittest tests.test_native_protocol tests.test_native_bridge
+```
+
+Both files are in `scripts/run_test_suite.sh`, which remains the mandated gate.
+Live transcription is not wired to the bridge yet: `LiveBridge` takes
+`frame_transform` and `transcribe` seams that M8 supplies. What ships here is
+the protocol, lifecycle, bounded delivery, and discontinuity recovery.
+
 ### Native macOS shell (M6)
 
 The shell-only native macOS target lives in [`native/ScarecrowMac.xcodeproj`](native/ScarecrowMac.xcodeproj).
