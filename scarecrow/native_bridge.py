@@ -153,14 +153,21 @@ class BoundedFrameQueue:
             self._not_empty.notify()
             return True
 
-    def get(self, timeout: float | None = None) -> AudioFrame | None:
-        """Pop the oldest frame, waiting up to ``timeout`` seconds."""
+    def wait_for_frame(self, timeout: float | None = None) -> bool:
+        """Block until a frame is available, :meth:`wake` fires, or timeout.
+
+        Split from the take so a consumer can hold its own processing lock
+        across take-and-process without also holding it across the wait.
+        """
         with self._not_empty:
             if not self._items:
                 self._not_empty.wait(timeout)
-            if not self._items:
-                return None
-            return self._items.popleft()
+            return bool(self._items)
+
+    def get_nowait(self) -> AudioFrame | None:
+        """Pop the oldest frame, or ``None`` if there is none."""
+        with self._lock:
+            return self._items.popleft() if self._items else None
 
     def take_drop_range(self) -> DropRange | None:
         """Consume the pending contiguous drop range, if any."""
@@ -228,7 +235,7 @@ class LiveBridge:
         self._outbox_lock = threading.Lock()
         self._counter_lock = threading.Lock()
         self._alignment_lock = threading.Lock()
-        self._processing_lock = threading.Lock()
+        self._processing_lock = threading.RLock()
 
         self.discontinuities = 0
         self.accepted_frames = 0
@@ -401,7 +408,7 @@ class LiveBridge:
         # native retry after a lost ack cannot wedge the shutdown sequence.
         self._state = BridgeState.STOPPING
         self._surface_queue_overflow()
-        self._flush_batch()
+        self._drain_and_flush()
         self._emit(
             "stopped",
             request_id=control.request_id,
@@ -599,20 +606,29 @@ class LiveBridge:
 
     def process_next(self, timeout: float | None = 0.05) -> bool:
         """Process at most one queued frame.  Returns ``True`` if it did."""
-        frame = self._queue.get(timeout)
-        if frame is None:
+        if not self._queue.wait_for_frame(timeout):
             return False
+        # The take is inside the lock, not just the processing: that is what
+        # lets a concurrent stop prove nothing is in flight simply by
+        # acquiring the lock.  The *wait* stays outside it, so a slow frame
+        # never blocks a reset or a flush for a whole poll interval.
+        with self._processing_lock:
+            frame = self._queue.get_nowait()
+            if frame is None:
+                return False
+            return self._process_frame(frame)
+
+    def _process_frame(self, frame: AudioFrame) -> bool:
+        """Process one frame.  The caller must hold ``_processing_lock``."""
         if self._processor is None:  # pragma: no cover - guarded by handshake
             return False
         near = frame.near.astype(np.float32) / INT16_FULL_SCALE
         far = frame.far.astype(np.float32) / INT16_FULL_SCALE
         try:
-            # Held across push *and* extend so a concurrent reset cannot land
-            # between them and leave post-reset audio appended to a batch that
-            # was supposed to be empty.
-            with self._processing_lock:
-                cleaned = self._processor.push(near, far)
-                self._batch.extend(cleaned)
+            # push and extend are one step: a reset landing between them would
+            # leave post-reset audio in a batch that was supposed to be empty.
+            cleaned = self._processor.push(near, far)
+            self._batch.extend(cleaned)
         except Exception as exc:
             logger.exception("live bridge processing failed")
             self._emit_error(
@@ -622,6 +638,20 @@ class LiveBridge:
         with self._counter_lock:
             self.processed_frames += 1
         return True
+
+    def _drain_and_flush(self) -> None:
+        """Process everything still queued, then transcribe the batch.
+
+        Stop must not strand audio the bridge already acknowledged.  A full
+        queue is 1.28 s at the 20 ms maximum frame, and any frame the worker
+        picks up after the flush lands in a batch nothing would ever flush
+        again -- accepted, counted, and lost without a status, which is the
+        INV-6 failure on the shutdown path rather than the drop path.
+        """
+        with self._processing_lock:
+            while (frame := self._queue.get_nowait()) is not None:
+                self._process_frame(frame)
+            self._flush_batch()
 
     def _flush_batch(self) -> None:
         """Transcribe and emit whatever the batch holds, then clear it."""

@@ -11,6 +11,7 @@ import ast
 import base64
 import io
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -116,6 +117,24 @@ def statuses_of(messages: list[dict], status_type: str) -> list[dict]:
         for message in messages
         if message.get("kind") == "status" and message.get("type") == status_type
     ]
+
+
+class PacedStream:
+    """stdin that yields one message per ``read`` with a pause between.
+
+    ``io.BytesIO`` hands over everything and then EOFs, so ``serve`` returns
+    before the heartbeat thread has ticked even once -- a server test written
+    against it silently covers a single-threaded run no matter how short the
+    heartbeat interval is set.
+    """
+
+    def __init__(self, messages: list[dict], *, delay: float = 0.03) -> None:
+        self._chunks = [encode_message(message) for message in messages]
+        self._delay = delay
+
+    def read(self, size: int = -1) -> bytes:
+        time.sleep(self._delay)
+        return self._chunks.pop(0) if self._chunks else b""
 
 
 class RecordingTransform:
@@ -476,6 +495,40 @@ class ProcessingTests(unittest.TestCase):
         self.assertEqual(len(captured), 1)
         self.assertAlmostEqual(transcript["elapsed"], captured[0] / 16_000, places=6)
 
+    def test_stop_does_not_strand_audio_still_in_the_queue(self) -> None:
+        """INV-6 on the shutdown path: accepted audio cannot just vanish.
+
+        Frames the worker has not reached yet are already acknowledged.  If
+        stop flushes only what is in the batch, up to a full queue -- 1.28 s
+        at the 20 ms maximum frame -- is processed into a batch nothing ever
+        flushes again: counted as accepted, lost without a status.
+        """
+        transcribed: list[int] = []
+
+        def transcribe(audio: np.ndarray) -> str:
+            transcribed.append(len(audio))
+            return "text"
+
+        bridge = LiveBridge(clock=FakeClock(), transcribe=transcribe)
+        attach(bridge)
+        for sequence in range(3):
+            bridge.handle_message(audio_message(sequence))
+        self.assertEqual(bridge.queue_depth, 3)
+        self.assertEqual(bridge.processed_frames, 0)
+        bridge.pending_statuses()
+
+        bridge.handle_message(control_message("stop", 9))
+        self.assertEqual(bridge.queue_depth, 0)
+        self.assertEqual(bridge.processed_frames, 3)
+        self.assertEqual(len(transcribed), 1)
+
+        emitted = bridge.pending_statuses()
+        types = [message.get("type") for message in emitted]
+        self.assertEqual(len(statuses_of(emitted, "transcript")), 1)
+        # The audio has to reach the native side before the ack that tells it
+        # the bridge is finished.
+        self.assertLess(types.index("transcript"), types.index("stopped"))
+
     def test_daemon_backpressure_is_surfaced_never_swallowed(self) -> None:
         """INV-6: a skipped tick the user cannot see is silent data loss."""
 
@@ -534,6 +587,59 @@ class ThreadOwnershipTests(unittest.TestCase):
                 ):
                     offenders.append(f"{node.name}:{inner.attr}")
         self.assertEqual(offenders, [])
+
+    def test_the_server_runs_three_live_threads_against_a_paced_producer(
+        self,
+    ) -> None:
+        """The configuration the earlier tests excluded, actually exercised.
+
+        Every other server test pins ``heartbeat_interval_s=60.0`` against a
+        production default of ``1.0``, so none of them ever ran the reader,
+        worker and heartbeat concurrently.  Asserting that heartbeats were
+        emitted is what stops this reverting to covering nothing.
+        """
+        messages = [hello_message(), control_message("start", 1)]
+        messages += [audio_message(sequence) for sequence in range(6)]
+        messages.append(control_message("shutdown", 9))
+        stdout = io.BytesIO()
+        server = BridgeServer(
+            PacedStream(messages),
+            stdout,
+            LiveBridge(clock=FakeClock(), transcribe=lambda audio: "text"),
+            heartbeat_interval_s=0.01,
+        )
+        self.assertEqual(server.serve(), 0)
+
+        emitted = list(MessageDecoder().feed(stdout.getvalue()))
+        for message in emitted:
+            if message.get("kind") == "status":
+                validate_status(message, session_id=SESSION_ID)
+        self.assertGreaterEqual(len(statuses_of(emitted, "heartbeat")), 1)
+        self.assertEqual(len(statuses_of(emitted, "stopped")), 1)
+        self.assertEqual(statuses_of(emitted, "error"), [])
+        self.assertEqual(server.bridge.processed_frames, 6)
+
+    def test_a_silent_client_trips_the_timeout_on_the_bridges_own_clock(
+        self,
+    ) -> None:
+        """The monitor used to read ``time.monotonic_ns`` against a marker
+        written by the *injected* clock, so the timeout compared two unrelated
+        clocks.  This runs the branch on one real clock end to end."""
+        messages = [hello_message(), control_message("start", 1)]
+        messages += [audio_message(sequence) for sequence in range(4)]
+        messages.append(control_message("shutdown", 9))
+        stdout = io.BytesIO()
+        server = BridgeServer(
+            PacedStream(messages, delay=0.08),
+            stdout,
+            LiveBridge(),  # real monotonic_ns: the marker and the monitor agree
+            heartbeat_interval_s=0.01,
+            heartbeat_timeout_s=0.03,
+        )
+        self.assertEqual(server.serve(), 0)
+        emitted = list(MessageDecoder().feed(stdout.getvalue()))
+        codes = [status["code"] for status in statuses_of(emitted, "error")]
+        self.assertIn("heartbeat_timeout", codes)
 
     def test_a_heartbeat_cannot_reset_processing_state_mid_frame(self) -> None:
         """Closing a drop run resets the canceller and clears the batch.
