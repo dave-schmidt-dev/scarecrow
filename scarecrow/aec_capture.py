@@ -41,6 +41,15 @@ from scarecrow import config
 from scarecrow.audio_tap import create_mic_tap_aggregate, destroy_mic_tap_aggregate
 from scarecrow.audio_util import ChunkBuffer
 from scarecrow.config import Config
+from scarecrow.live_processing import (
+    APM_SAMPLE_RATE,
+    FRAME_SAMPLES,
+    NearFarFrameProcessor,
+    StreamResampler,
+)
+from scarecrow.live_processing import (
+    FRAME_MS as _FRAME_MS,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -53,9 +62,9 @@ log = logging.getLogger(__name__)
 
 # WebRTC APM's native band -- also scarecrow's own STT rate (Config.SAMPLE_RATE
 # default). Matches benchmarks/aec_spike/aec3_ceiling.py's APM_SAMPLE_RATE.
-APM_SAMPLE_RATE = 16000
-FRAME_MS = 10.0
-FRAME_SAMPLES = int(APM_SAMPLE_RATE * FRAME_MS / 1000)  # 160
+# Compatibility alias for callers that imported the old private helper.
+_StreamResampler = StreamResampler
+FRAME_MS = _FRAME_MS
 
 # Liveness watchdog: no audio callback within this many seconds -> not alive.
 # Mirrors AudioRecorder.seconds_since_last_callback's staleness notion; a
@@ -90,56 +99,6 @@ def _corpus_sink_dir() -> Path:
     a temp directory without touching the real gitignored ``.logs/`` tree.
     """
     return Path(__file__).resolve().parent.parent / ".logs" / "aec-corpus"
-
-
-class _StreamResampler:
-    """Continuous linear resampler across arbitrary block boundaries.
-
-    ``benchmarks/aec_spike``'s own ``_resample_linear`` treats each call as
-    an independent ``[0, duration)`` timeline — correct for the spike's
-    offline whole-file resamples, but applying it independently per
-    callback-block here would reintroduce a phase discontinuity at every
-    block boundary. This keeps one carry sample from the tail of the
-    previous block plus a running absolute-sample counter so consecutive
-    ``push()`` calls produce the same output a single linear resample of the
-    whole concatenated stream would.
-    """
-
-    def __init__(self, src_sr: int, dst_sr: int) -> None:
-        self._ratio = src_sr / dst_sr
-        self._carry_sample: float | None = None  # last raw sample of prior block
-        self._total_in = 0  # absolute count of samples fed so far (excl. carry)
-        self._next_out_idx = 0  # next dst-rate sample index to emit
-
-    def push(self, block: np.ndarray) -> np.ndarray:
-        """Feed one new block of src-rate float32 samples; return dst-rate audio."""
-        if len(block) == 0:
-            return np.zeros(0, dtype=np.float32)
-
-        block64 = block.astype(np.float64)
-        if self._carry_sample is None:
-            xp = np.arange(
-                self._total_in, self._total_in + len(block), dtype=np.float64
-            )
-            fp = block64
-        else:
-            xp = np.arange(
-                self._total_in - 1, self._total_in + len(block), dtype=np.float64
-            )
-            fp = np.concatenate(([self._carry_sample], block64))
-
-        last_abs = self._total_in + len(block) - 1
-        max_out_idx = int(last_abs / self._ratio)
-        if max_out_idx >= self._next_out_idx:
-            out_idx = np.arange(self._next_out_idx, max_out_idx + 1)
-            out = np.interp(out_idx * self._ratio, xp, fp).astype(np.float32)
-            self._next_out_idx = max_out_idx + 1
-        else:
-            out = np.zeros(0, dtype=np.float32)
-
-        self._carry_sample = float(block[-1])
-        self._total_in += len(block)
-        return out
 
 
 class FarFrameSinkHolder:
@@ -250,10 +209,16 @@ class EchoCancelledCapture:
         # the rate-limited overflow warning in _handle_corpus_queue_full.
         self._corpus_drop_count = 0
 
-        self._near_resampler = _StreamResampler(APM_SAMPLE_RATE, APM_SAMPLE_RATE)
-        self._far_resampler = _StreamResampler(APM_SAMPLE_RATE, APM_SAMPLE_RATE)
-        self._near_carry = np.zeros(0, dtype=np.float32)
-        self._far_carry = np.zeros(0, dtype=np.float32)
+        self._frame_processor = NearFarFrameProcessor(
+            APM_SAMPLE_RATE,
+            frame_samples=FRAME_SAMPLES,
+            on_frame=lambda near, far: self._process_frame(near, far),
+        )
+        # Compatibility views retained for existing diagnostics/tests.
+        self._near_resampler = self._frame_processor._near_resampler
+        self._far_resampler = self._frame_processor._far_resampler
+        self._near_carry = self._frame_processor._near_carry
+        self._far_carry = self._frame_processor._far_carry
 
         self._mic_channels = 0
         self._lock = threading.Lock()
@@ -315,8 +280,11 @@ class EchoCancelledCapture:
         stream = None
         try:
             self._apm = rtc.AudioProcessingModule(echo_cancellation=True)
-            self._near_resampler = _StreamResampler(handle.sample_rate, APM_SAMPLE_RATE)
-            self._far_resampler = _StreamResampler(handle.sample_rate, APM_SAMPLE_RATE)
+            self._frame_processor.set_source_sample_rate(int(handle.sample_rate))
+            self._near_resampler = self._frame_processor._near_resampler
+            self._far_resampler = self._frame_processor._far_resampler
+            self._near_carry = self._frame_processor._near_carry
+            self._far_carry = self._frame_processor._far_carry
             self._queue = queue.Queue(maxsize=_QUEUE_MAXSIZE)
             self._processing_thread = threading.Thread(
                 target=self._processing_loop, name="aec-processing", daemon=True
@@ -397,8 +365,9 @@ class EchoCancelledCapture:
             return None
 
         self._apm = None
-        self._near_carry = np.zeros(0, dtype=np.float32)
-        self._far_carry = np.zeros(0, dtype=np.float32)
+        self._frame_processor.reset()
+        self._near_carry = self._frame_processor._near_carry
+        self._far_carry = self._frame_processor._far_carry
         return handle
 
     def stop(self) -> None:
@@ -420,8 +389,9 @@ class EchoCancelledCapture:
             self._handle = None
 
         self._apm = None
-        self._near_carry = np.zeros(0, dtype=np.float32)
-        self._far_carry = np.zeros(0, dtype=np.float32)
+        self._frame_processor.reset()
+        self._near_carry = self._frame_processor._near_carry
+        self._far_carry = self._frame_processor._far_carry
 
     def restart_stream(self, on_phase: Callable[[str], None] | None = None) -> None:
         """Reopen the capture stream in place, on the SAME existing aggregate.
@@ -709,32 +679,14 @@ class EchoCancelledCapture:
                 q.task_done()
 
     def _process_pair(self, mic_block: np.ndarray, far_block: np.ndarray) -> None:
-        near_16k = self._near_resampler.push(mic_block)
-        far_16k = self._far_resampler.push(far_block)
-        self._near_carry = np.concatenate([self._near_carry, near_16k])
-        self._far_carry = np.concatenate([self._far_carry, far_16k])
-
-        n_frames = min(len(self._near_carry), len(self._far_carry)) // FRAME_SAMPLES
-        for i in range(n_frames):
-            s = i * FRAME_SAMPLES
-            e = s + FRAME_SAMPLES
-            near_chunk = self._near_carry[s:e]
-            far_chunk = self._far_carry[s:e]
-            # 10ms guard: a non-exact-FRAME_SAMPLES AudioFrame is a Rust
-            # SIGABRT (aec3_ceiling.py's module docstring), not a catchable
-            # exception -- the slicing above guarantees exact-length frames,
-            # this is defense-in-depth against a future refactor breaking that.
-            if len(near_chunk) != FRAME_SAMPLES or len(far_chunk) != FRAME_SAMPLES:
-                raise RuntimeError(
-                    f"AEC frame guard violated: near={len(near_chunk)} "
-                    f"far={len(far_chunk)}, expected {FRAME_SAMPLES} samples "
-                    "each -- refusing to risk an APM SIGABRT"
-                )
-            self._process_frame(near_chunk, far_chunk)
-
-        used = n_frames * FRAME_SAMPLES
-        self._near_carry = self._near_carry[used:]
-        self._far_carry = self._far_carry[used:]
+        # The adapter remains responsible for queueing and APM construction;
+        # frame alignment/resampling is delegated to the hardware-free core.
+        self._frame_processor.process_pair(mic_block, far_block)
+        # Keep legacy introspection attributes synchronized after each push.
+        self._near_resampler = self._frame_processor._near_resampler
+        self._far_resampler = self._frame_processor._far_resampler
+        self._near_carry = self._frame_processor._near_carry
+        self._far_carry = self._frame_processor._far_carry
 
     def _process_frame(self, near_f32: np.ndarray, far_f32: np.ndarray) -> None:
         near_i16 = np.clip(near_f32 * 32767.0, -32768, 32767).astype(np.int16)

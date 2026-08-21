@@ -63,3 +63,26 @@ area: ["scarecrow/audio_tap.py", "scarecrow/sys_audio.py", "scarecrow/aec_captur
 gate_test: tests/test_inv9_single_tap.py
 threshold: 3
 rationale: Two independent taps on the global system-audio source are the precondition for the tap-wedging failure behind INV-6's repeated recoveries. The aggregate is created before live streams open, and its far frames feed the single system-audio writer. The invariant is unconditional: no focus or fallback path may create a second tap. Added 2026-08-07 (unified aggregate capture plan).
+
+## Native Mac contract ownership (M1)
+
+The native session and bridge contracts extend, but do not replace, the gate
+tests above.  Their owner and focused automated check are frozen here so a
+later Swift/Python implementation cannot split a responsibility across
+threads or invent a second rendezvous:
+
+| invariant | native owner | focused automated check |
+| --- | --- | --- |
+| INV-1 | `NativeSessionWriter`; readers start only after owner-only WAV close and `fsync` | `tests/test_native_contracts.py::test_shutdown_order_and_durable_close` |
+| INV-2 | one `NativeWAVWriter` actor/thread per handle; no bridge/UI close path | `tests/test_native_contracts.py::test_single_writer_ownership` |
+| INV-3 | worker-owned stop/drain; callback and UI actor never block | `tests/test_native_contracts.py::test_shutdown_order_and_durable_close` |
+| INV-4 | transactional `NativeSessionWriter.start`; failed attempt cleans only its resources | `tests/test_native_contracts.py::test_start_failure_is_transactional` |
+| INV-5 | native `.active` owner PID and phase marker; cleanup checks liveness | `tests/test_native_contracts.py::test_active_phase_and_cleanup_protection` |
+| INV-6 | bridge status/error publisher and session writer counters; every drop/failure is visible | `tests/test_native_contracts.py::test_drop_and_failure_visibility` |
+| INV-9 | one `NativeTapAggregate`/Process Tap per session; far data comes from its paired frame | `tests/test_native_contracts.py::test_single_tap_and_no_second_rendezvous` |
+
+The complete normative details are in `docs/native/session-contract.md` and
+`docs/native/live-bridge-protocol.md`.  Contract tests also reject malformed
+frames, unsupported versions, timestamp/sequence skew, missing terminal
+metrics, shared writer ownership, unsafe shutdown order, hardware
+initialization during import, and a second filesystem rendezvous.

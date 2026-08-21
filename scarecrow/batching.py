@@ -45,6 +45,8 @@ from typing import TYPE_CHECKING, ClassVar
 
 import numpy as np
 
+from scarecrow.live_processing import vad_decision
+
 if TYPE_CHECKING:
     from scarecrow.config import Config
     from scarecrow.recorder import AudioRecorder
@@ -480,10 +482,13 @@ class BatchCoordinator:
         # quiet utterance, not just delay it.
         cfg = self._bindings.cfg
         if chunk_energies:
-            energy_floor = cfg.VAD_SILENCE_THRESHOLD * 0.5
-            speech_chunks = sum(1 for e in chunk_energies if e >= energy_floor)
-            speech_ratio = speech_chunks / len(chunk_energies)
-            if speech_ratio < cfg.VAD_MIN_SPEECH_RATIO:
+            primary_decision = vad_decision(
+                chunk_energies,
+                silence_threshold=cfg.VAD_SILENCE_THRESHOLD,
+                min_speech_ratio=cfg.VAD_MIN_SPEECH_RATIO,
+            )
+            speech_ratio = primary_decision.speech_ratio
+            if not primary_decision.accepted:
                 low_floor = cfg.VAD_SILENCE_THRESHOLD * 0.15
                 low_speech_ratio = cfg.VAD_MIN_SPEECH_RATIO * 2
                 low_chunks = sum(1 for e in chunk_energies if e >= low_floor)
@@ -727,11 +732,15 @@ class BatchCoordinator:
             return
 
         if chunk_energies:
-            energy_floor = cfg.SYS_VAD_SILENCE_THRESHOLD * 0.5
-            speech_chunks = sum(1 for e in chunk_energies if e >= energy_floor)
-            speech_ratio = speech_chunks / len(chunk_energies)
-            if speech_ratio < cfg.SYS_VAD_MIN_SPEECH_RATIO:
+            decision = vad_decision(
+                chunk_energies,
+                silence_threshold=cfg.SYS_VAD_SILENCE_THRESHOLD,
+                min_speech_ratio=cfg.SYS_VAD_MIN_SPEECH_RATIO,
+            )
+            speech_ratio = decision.speech_ratio
+            if not decision.accepted:
                 max_e = max(chunk_energies) if chunk_energies else 0.0
+                energy_floor = cfg.SYS_VAD_SILENCE_THRESHOLD * 0.5
                 log.debug(
                     "Skipping low-speech sys buffer (%.0f%% < %.0f%%, "
                     "%d chunks, max_rms=%.6f, floor=%.6f)",
@@ -787,10 +796,13 @@ class BatchCoordinator:
         if not chunk_energies:
             return audio
         cfg = self._bindings.cfg
-        energy_floor = cfg.SYS_VAD_SILENCE_THRESHOLD * 0.5
-        speech_chunks = sum(1 for e in chunk_energies if e >= energy_floor)
-        speech_ratio = speech_chunks / len(chunk_energies)
-        if speech_ratio < cfg.SYS_VAD_MIN_SPEECH_RATIO:
+        decision = vad_decision(
+            chunk_energies,
+            silence_threshold=cfg.SYS_VAD_SILENCE_THRESHOLD,
+            min_speech_ratio=cfg.SYS_VAD_MIN_SPEECH_RATIO,
+        )
+        speech_ratio = decision.speech_ratio
+        if not decision.accepted:
             self._sys_suppressed_count += 1
             log.debug(
                 "Suppressing near-silence sys force-flush buffer "

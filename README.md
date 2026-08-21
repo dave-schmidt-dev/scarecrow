@@ -432,6 +432,27 @@ Some MLX-backed dependencies can abort the interpreter during Metal device initi
 
 Separately, opt-in hardware-touching diagnostics live under `scripts/repro_*.py` (e.g. `repro_portaudio_reinit_kills_streams.py`, `repro_25_raw_mic_dies_on_aec_tier2_reinit.py`) — human-run, never asserting/failing, and not part of the pytest gate.
 
+### Native macOS shell (M6)
+
+The shell-only native macOS target lives in [`native/ScarecrowMac.xcodeproj`](native/ScarecrowMac.xcodeproj).
+It provides a shared SwiftUI state model, a session `Window`, a `MenuBarExtra`, and
+`Settings` with explicit ready, idle, recording, paused, degraded, and post-processing
+states. Status text, errors, and post-processing progress are observable in both the
+window and menu-bar surfaces. It intentionally contains no capture, TCC prompts,
+Process Tap, bridge, session writer, post-processing worker, iOS target, signing, or
+publication code; those are later milestones.
+
+With Xcode installed, build and run the app target and its model tests with:
+
+```bash
+xcodebuild -project native/ScarecrowMac.xcodeproj -scheme ScarecrowMac -sdk macosx -configuration Debug build CODE_SIGNING_ALLOWED=NO
+xcodebuild -project native/ScarecrowMac.xcodeproj -scheme ScarecrowMac -sdk macosx -configuration Debug test CODE_SIGNING_ALLOWED=NO
+```
+
+The target is pinned to macOS 14.2 and uses only system SwiftUI/Foundation/
+Combine. These commands validate the native shell separately from the Python
+suite; no hardware or permissions are required.
+
 ### AEC echo-cancellation efficacy analysis
 
 The `SCARECROW_AEC_CAPTURE_CORPUS` flag plus `scripts/efficacy_hallucination_corpus.py` measure how often the speech model hallucinates filler tokens (`mm`/`mmhmm`/`mhm`) on post-AEC near-silence — the audio the live pipeline must avoid transcribing.

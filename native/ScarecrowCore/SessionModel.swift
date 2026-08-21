@@ -1,0 +1,142 @@
+import Foundation
+import Combine
+
+/// The shell-level lifecycle. Capture and post-processing workers are added in
+/// later milestones; this model only exposes their user-visible state.
+public enum SessionPhase: Equatable, Sendable {
+    case ready
+    case idle
+    case recording
+    case paused
+    case degraded
+    case postprocessing
+}
+
+public enum StatusSeverity: Equatable, Sendable {
+    case neutral
+    case success
+    case warning
+    case failure
+}
+
+/// A small, observable status channel for progress and recoverable failures.
+public struct SessionStatus: Equatable, Sendable {
+    public let message: String
+    public let severity: StatusSeverity
+    public let progress: Double?
+
+    public init(
+        message: String,
+        severity: StatusSeverity = .neutral,
+        progress: Double? = nil
+    ) {
+        self.message = message
+        self.severity = severity
+        self.progress = progress
+    }
+}
+
+public enum SessionAccessibilityID {
+    public static let start = "session-start-button"
+    public static let pause = "session-pause-button"
+    public static let resume = "session-resume-button"
+    public static let stop = "session-stop-button"
+    public static let recover = "session-recover-button"
+    public static let recoveryMessage = "session-recovery-message"
+    public static let phase = "session-phase"
+    public static let status = "session-status"
+    public static let progress = "session-progress"
+    public static let menuStatus = "menu-status"
+    public static let menuRecord = "menu-record-button"
+    public static let menuPause = "menu-pause-button"
+    public static let menuResume = "menu-resume-button"
+    public static let menuStop = "menu-stop-button"
+    public static let recordingsDirectory = "settings-recordings-directory"
+}
+
+/// Shared state for the Window, menu-bar extra, and Settings scenes.
+@MainActor
+public final class SessionModel: ObservableObject {
+    @Published public private(set) var phase: SessionPhase
+    @Published public private(set) var status: SessionStatus
+    @Published public private(set) var recoveryMessage: String?
+    @Published public var recordingsDirectory: String
+
+    public init(recordingsDirectory: String = "~/recordings") {
+        self.phase = .ready
+        self.status = SessionStatus(message: "Ready to start a session")
+        self.recoveryMessage = nil
+        self.recordingsDirectory = recordingsDirectory
+    }
+
+    public var canStart: Bool { phase == .ready || phase == .idle }
+    public var canPause: Bool { phase == .recording }
+    public var canResume: Bool { phase == .paused }
+    public var canStop: Bool { phase == .recording || phase == .paused || phase == .degraded }
+    public var canRecover: Bool { phase == .degraded }
+
+    public func markIdle() {
+        phase = .idle
+        recoveryMessage = nil
+        status = SessionStatus(message: "Ready for a new session", severity: .success)
+    }
+
+    public func startRecording() {
+        guard canStart else { return }
+        phase = .recording
+        recoveryMessage = nil
+        status = SessionStatus(message: "Recording", severity: .success)
+    }
+
+    public func pauseRecording() {
+        guard canPause else { return }
+        phase = .paused
+        status = SessionStatus(message: "Recording paused", severity: .warning)
+    }
+
+    public func resumeRecording() {
+        guard canResume else { return }
+        phase = .recording
+        status = SessionStatus(message: "Recording", severity: .success)
+    }
+
+    public func stopRecording() {
+        guard canStop else { return }
+        phase = .postprocessing
+        status = SessionStatus(message: "Preparing session", severity: .neutral, progress: 0)
+    }
+
+    public func markDegraded(_ message: String) {
+        phase = .degraded
+        recoveryMessage = message
+        status = SessionStatus(message: message, severity: .failure)
+    }
+
+    public func recover() {
+        guard canRecover else { return }
+        phase = .idle
+        recoveryMessage = nil
+        status = SessionStatus(message: "Recovered; ready for a new session", severity: .success)
+    }
+
+    public func beginPostProcessing() {
+        phase = .postprocessing
+        status = SessionStatus(message: "Post-processing session", severity: .neutral, progress: 0)
+    }
+
+    public func updatePostProcessing(progress: Double, message: String? = nil) {
+        guard phase == .postprocessing else { return }
+        let boundedProgress = min(max(progress, 0), 1)
+        status = SessionStatus(
+            message: message ?? "Post-processing session",
+            severity: .neutral,
+            progress: boundedProgress
+        )
+    }
+
+    public func finishPostProcessing() {
+        guard phase == .postprocessing else { return }
+        phase = .idle
+        status = SessionStatus(message: "Session complete", severity: .success, progress: 1)
+    }
+}

@@ -1,0 +1,172 @@
+import SwiftUI
+
+public struct SessionView: View {
+    @ObservedObject private var model: SessionModel
+
+    public init(model: SessionModel) {
+        self.model = model
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Scarecrow")
+                        .font(.largeTitle.weight(.semibold))
+                    Text(model.phase.displayName)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                StatusBadge(model: model)
+            }
+
+            GroupBox("Session") {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(model.status.message)
+                        .accessibilityIdentifier(SessionAccessibilityID.status)
+                    if let progress = model.status.progress {
+                        ProgressView(value: progress)
+                            .accessibilityIdentifier(SessionAccessibilityID.progress)
+                    }
+                    SessionControls(model: model)
+                }
+                .padding(4)
+            }
+
+            if let recoveryMessage = model.recoveryMessage {
+                Label(recoveryMessage, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.yellow)
+                    .accessibilityIdentifier(SessionAccessibilityID.recoveryMessage)
+            }
+
+            Spacer()
+        }
+        .padding(28)
+        .frame(minWidth: 520, minHeight: 320)
+        .preferredColorScheme(.dark)
+    }
+}
+
+private struct SessionControls: View {
+    @ObservedObject var model: SessionModel
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button("Start") { model.startRecording() }
+                .keyboardShortcut(.return)
+                .disabled(!model.canStart)
+                .accessibilityIdentifier(SessionAccessibilityID.start)
+
+            if model.canPause {
+                Button("Pause") { model.pauseRecording() }
+                    .accessibilityIdentifier(SessionAccessibilityID.pause)
+            }
+            if model.canResume {
+                Button("Resume") { model.resumeRecording() }
+                    .accessibilityIdentifier(SessionAccessibilityID.resume)
+            }
+            Button("Stop") { model.stopRecording() }
+                .disabled(!model.canStop)
+                .accessibilityIdentifier(SessionAccessibilityID.stop)
+
+            if model.canRecover {
+                Button("Recover") { model.recover() }
+                    .accessibilityIdentifier(SessionAccessibilityID.recover)
+            }
+        }
+    }
+}
+
+private struct StatusBadge: View {
+    @ObservedObject var model: SessionModel
+
+    var body: some View {
+        Label(model.phase.displayName, systemImage: model.phase.systemImage)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(.quaternary, in: Capsule())
+            .accessibilityIdentifier(SessionAccessibilityID.phase)
+    }
+}
+
+public struct MenuBarStatusView: View {
+    @ObservedObject private var model: SessionModel
+
+    public init(model: SessionModel) {
+        self.model = model
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(model.status.message)
+                .accessibilityIdentifier(SessionAccessibilityID.menuStatus)
+            Divider()
+            Button(model.canStart ? "Start recording" : "Recording") {
+                model.startRecording()
+            }
+            .disabled(!model.canStart)
+            .accessibilityIdentifier(SessionAccessibilityID.menuRecord)
+            if model.canPause {
+                Button("Pause") { model.pauseRecording() }
+                    .accessibilityIdentifier(SessionAccessibilityID.menuPause)
+            }
+            if model.canResume {
+                Button("Resume") { model.resumeRecording() }
+                    .accessibilityIdentifier(SessionAccessibilityID.menuResume)
+            }
+            Button("Stop") { model.stopRecording() }
+                .disabled(!model.canStop)
+                .accessibilityIdentifier(SessionAccessibilityID.menuStop)
+        }
+        .padding(8)
+        .preferredColorScheme(.dark)
+    }
+}
+
+public struct SettingsView: View {
+    @ObservedObject private var model: SessionModel
+
+    public init(model: SessionModel) {
+        self.model = model
+    }
+
+    public var body: some View {
+        Form {
+            Section("Recordings") {
+                TextField("Directory", text: $model.recordingsDirectory)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier(SessionAccessibilityID.recordingsDirectory)
+                Text("The native shell stores no audio yet; capture is a later milestone.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .padding()
+        .frame(width: 460)
+        .preferredColorScheme(.dark)
+    }
+}
+
+private extension SessionPhase {
+    var displayName: String {
+        switch self {
+        case .ready: "Ready"
+        case .idle: "Idle"
+        case .recording: "Recording"
+        case .paused: "Paused"
+        case .degraded: "Degraded"
+        case .postprocessing: "Post-processing"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .ready, .idle: "circle"
+        case .recording: "record.circle"
+        case .paused: "pause.circle"
+        case .degraded: "exclamationmark.triangle"
+        case .postprocessing: "gearshape"
+        }
+    }
+}
