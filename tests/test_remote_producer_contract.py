@@ -24,6 +24,7 @@ INV-5 hole rather than a future obligation.
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -520,6 +521,131 @@ class ActiveMarkerDeviceScopingTests(TestCase):
         self.assertTrue((self.recordings / DEVICE_ID_FILENAME).exists())
         found = find_sessions(self.recordings, date(2026, 8, 21), date(2026, 8, 21))
         self.assertEqual([p.name for p in found], [SESSION_ID])
+
+
+class DeviceIdPersistenceFailureTests(TestCase):
+    """R4 — an id that was never written is never stamped into a marker.
+
+    The failure this pins is not "the id is missing"; it is that a *plausible*
+    id makes the session permanently invisible. `ensure_local_device_id()` is
+    called by the writer at session creation, so a transient disk condition
+    would mint an in-memory UUID, stamp it into `.active`, and then fail to
+    match on every subsequent read — `LIVENESS_FOREIGN` forever. That session
+    is never offered by `find_interrupted_sessions()`, never listed by
+    `report.py`, and never cleaned by `cleanup.py`. Degrading to the legacy
+    marker shape is correct instead, because the session really is local.
+    """
+
+    def setUp(self) -> None:
+        import tempfile
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.recordings = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        with contextlib.suppress(OSError):
+            os.chmod(self.recordings, 0o700)
+        self._tmp.cleanup()
+
+    def test_unwritable_root_yields_no_id_rather_than_an_invented_one(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root bypasses directory permissions")
+        os.chmod(self.recordings, 0o500)
+        self.assertIsNone(ensure_local_device_id(self.recordings))
+        self.assertFalse((self.recordings / DEVICE_ID_FILENAME).exists())
+
+    def test_marker_omits_owner_device_when_the_id_could_not_be_persisted(self) -> None:
+        from unittest import mock
+
+        from scarecrow.session import Session
+
+        with mock.patch("scarecrow.session.ensure_local_device_id", return_value=None):
+            session = Session(base_dir=self.recordings)
+        marker = json.loads((session.session_dir / ".active").read_text())
+        self.assertNotIn("owner_device", marker)
+        self.assertEqual(marker["pid"], os.getpid())
+
+    def test_a_marker_written_without_an_id_stays_recoverable(self) -> None:
+        # The consequence, stated as the user sees it: after the crash, the
+        # session is still offered for recovery instead of vanishing.
+        from unittest import mock
+
+        from scarecrow.session import Session, find_interrupted_sessions
+
+        with mock.patch("scarecrow.session.ensure_local_device_id", return_value=None):
+            session = Session(base_dir=self.recordings)
+        _write_marker(session.session_dir, {"pid": DEAD_PID, "start": "2026-08-21"})
+        self.assertEqual(active_marker_liveness(session.session_dir), "stale")
+        interrupted = find_interrupted_sessions(self.recordings)
+        self.assertIn(session.session_dir, [d for d, _ in interrupted])
+
+    def test_an_empty_id_file_does_not_wedge_the_device_forever(self) -> None:
+        # A write that failed after O_CREAT leaves a zero-byte file. Reading it
+        # back as "this device has no id" would be permanent, because the next
+        # exclusive create loses to the corpse.
+        (self.recordings / DEVICE_ID_FILENAME).write_text("")
+        self.assertIsNone(read_local_device_id(self.recordings))
+        self.assertIsNone(ensure_local_device_id(self.recordings))
+        (self.recordings / DEVICE_ID_FILENAME).unlink()
+        self.assertIsNotNone(ensure_local_device_id(self.recordings))
+
+
+class RelocatedSessionTests(TestCase):
+    """R4 — the device-id root is the *device's*, not the session's parent.
+
+    `active_marker_liveness()` defaults its lookup to `session_dir.parent`,
+    which is the recordings root for every scan that walks it. It is not the
+    recordings root for `scarecrow reprocess <dir>`, which takes an arbitrary
+    path. A session this Mac recorded and the user then copied elsewhere has a
+    parent with no `.device_id`, so the default reads this machine's own marker
+    as another device's.
+    """
+
+    def setUp(self) -> None:
+        import tempfile
+
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self.recordings = root / "recordings"
+        self.recordings.mkdir()
+        self.elsewhere = root / "elsewhere"
+        self.elsewhere.mkdir()
+        self.local_id = ensure_local_device_id(self.recordings)
+        self.moved = self.elsewhere / SESSION_ID
+        self.moved.mkdir()
+        _write_marker(
+            self.moved,
+            {
+                "pid": DEAD_PID,
+                "session_id": SESSION_ID,
+                "owner_device": {"kind": LOCAL_DEVICE_KIND, "id": self.local_id},
+            },
+        )
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_the_parent_default_misreads_a_relocated_local_session(self) -> None:
+        # Pinned as the *reason the parameter exists*, not as desired behavior.
+        self.assertEqual(active_marker_liveness(self.moved), "foreign")
+
+    def test_an_explicit_root_resolves_it_correctly(self) -> None:
+        self.assertEqual(active_marker_liveness(self.moved, self.recordings), "stale")
+        self.assertFalse(session_is_protected(self.moved, self.recordings))
+
+    def test_a_genuinely_foreign_marker_is_still_foreign_with_an_explicit_root(
+        self,
+    ) -> None:
+        _write_marker(
+            self.moved,
+            {
+                "pid": os.getpid(),
+                "session_id": SESSION_ID,
+                "owner_device": {"kind": "ios", "id": "not-this-mac"},
+            },
+        )
+        self.assertEqual(active_marker_liveness(self.moved, self.recordings), "foreign")
+        self.assertTrue(session_is_protected(self.moved, self.recordings))
 
 
 class TransferPreconditionTests(TestCase):

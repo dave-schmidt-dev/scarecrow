@@ -310,10 +310,19 @@ def _cmd_reprocess(args: list[str]) -> None:
         # unlinking a *live* marker would leave a running recorder's directory
         # eligible to be moved out from under it. A live session has nothing
         # to recover anyway; leave its marker alone.
-        if session_is_protected(session_dir):
+        #
+        # The recordings root is passed explicitly because this is the one
+        # call site where ``session_dir.parent`` is not it: reprocess takes an
+        # arbitrary path, and a session copied out of the recordings root has
+        # a parent with no ``.device_id``. Defaulting there would read this
+        # Mac's own marker as another device's, protect it, and reinstate
+        # exactly the forever-repeating warning this block exists to end.
+        from scarecrow import config as _cfg
+
+        if session_is_protected(session_dir, _cfg.DEFAULT_RECORDINGS_DIR):
             print(
-                f"  {session_dir.name} is still being recorded — leaving its "
-                f"active marker in place",
+                f"  {session_dir.name} is still being recorded or owned by "
+                f"another device — leaving its active marker in place",
                 file=sys.stderr,
             )
         else:

@@ -312,6 +312,79 @@ nor stale but *not evaluable*, and a not-evaluable marker:
 A marker with no `owner_device` is legacy and is evaluated as local, matching
 today's behaviour exactly.
 
+#### R4.1 — Resolving the evaluating host's own id
+
+The Mac stores its id in `<recordings root>/.device_id`: a random UUID4, mode
+`0600`, created on first use by the session writer and never by a read path.
+It is deliberately not a hardware serial, `IOPlatformUUID`, or account
+identifier — its only job is to answer "did this machine write that marker?",
+and an identifier that also identifies the human is a biometric-adjacent
+liability for no extra capability.  Two rules follow, and both exist because
+an id that cannot be reproduced on a later read is worse than no id at all:
+
+- **Never stamp an id that was not persisted.**  If the file cannot be written
+  (read-only mount, full disk, wrong owner), the writer omits `owner_device`
+  entirely rather than inventing one.  An in-memory UUID matches nothing on the
+  next read, so the session is *not evaluable* forever: protected in
+  perpetuity, never offered for recovery, and invisible to every reporting and
+  cleanup path.  Omission degrades to the legacy shape, which is evaluated
+  locally — correct, because the session really is local.
+- **The lookup root is the device's, not the session's parent.**  Defaulting to
+  `session_dir.parent` is right for every scan that walks the recordings root
+  and wrong for any tool handed an arbitrary path (`scarecrow reprocess
+  <dir>`).  A session this Mac recorded and the user then moved has a parent
+  with no `.device_id`, and the default would read the machine's own marker as
+  a foreign one.  Such call sites pass the configured root explicitly.
+
+#### R4.2 — The iOS launch sweep
+
+iOS runs exactly one instance of an app, so there is no second instance a
+marker in the app's own container could belong to.  A marker found there was
+written by a process that no longer exists — which holds under jetsam kill and
+relaunch, force-quit from the app switcher, crash, and iPadOS multiple windows
+and scenes (same process, so no second writer).
+
+The rule is **not** "any marker in our container is stale".  A suspended app
+that resumes is the *same* process, and a marker it wrote is its own and
+genuinely live.  The rule is: **any marker found in the app's own container
+before this run has written one.**  The sweep therefore runs once at launch,
+before the writer is permitted to create a session, and that ordering is
+structural — the sweep is a static function over the recordings root with no
+dependency on the writer — rather than a comment asking callers to behave.
+
+**The sweep's entire mutation is removing the `.active` marker.**  It appends
+no terminal event, clears no `.incomplete`, re-headers no WAV, and renames
+nothing.  It reports what it found (`session_id`, the marker's last `phase`,
+whether incomplete files are present, whether terminal metrics are present) and
+stops.  This follows from R5: an interrupted session is evidence, and a
+terminal `session_metrics` claiming `audio_closed: true` would be a claim the
+sweep cannot honestly make — the handles closed when the process died, but
+nothing proved durability.  The session transfers as incomplete and the
+receiver decides.
+
+One case is worth naming because it is indistinguishable from truncation
+without looking: a process that died **between** appending terminal metrics and
+removing the marker.  That session is complete in fact.  The sweep reports
+terminal metrics present and no incomplete files, still only removes the
+marker, and the session then satisfies all four of R5's transfer preconditions
+as genuinely complete.  Removing the marker is precisely what lets that be
+true; leaving it would strand a finished recording forever.
+
+Two consequences:
+
+- **The sweep's report is surfaced in the UI, not logged.**  An iOS app
+  recording in the background is killable by the system at any moment with no
+  notice and no chance to run a stop sequence, so "the process died
+  mid-session" is ordinary rather than exceptional, and the sweep is the
+  *primary* close path for a meaningful share of real sessions rather than a
+  recovery corner.  A close path that reports only to a log file is INV-6.
+- **This rule does not transfer to the Mac.**  macOS can run more than one
+  instance, so a marker found at launch there may name a live sibling and the
+  PID check remains the only correct test.  It also stops applying to any
+  future iOS app extension that records, since an extension is a separate
+  process; if one is ever added, this section must be revisited rather than
+  assumed to cover it.
+
 ### R5 — Only a closed session transfers
 
 A session is transferable only when all of the following hold on the producing

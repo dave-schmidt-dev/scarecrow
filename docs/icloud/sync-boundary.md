@@ -142,14 +142,26 @@ direction.  Biometrics do not move.
 and is genuinely inside a ubiquity container.  It is acceptable because of what
 it carries and when:
 
-- **derived text only** — `summary.md`, and never `audio.wav`, `audio_sys.wav`,
-  `transcript.jsonl`, `.active`, `known_speakers.json`, or a session directory;
+- **derived text only** — `summarizer.py:_sync_to_obsidian` takes a
+  `summary_path` and nothing else, and `report.py:save_report` takes a rendered
+  report.  Never `audio.wav`, `audio_sys.wav`, `transcript.jsonl`, `.active`,
+  `known_speakers.json`, or a session directory;
 - **after the fact** — a summary exists only once the session is closed and
   post-processed, so nothing iCloud does to that file can violate INV-1 or
   INV-5.  There is no live writer left to race;
-- **a copy, not the original** — the vault is a destination.  Losing or
-  corrupting a synced summary loses a copy, and the source of truth stays in
-  `~/recordings`.  Nothing downstream reads the vault back.
+- **a copy, not the original** — both writers are `shutil.copy2` into the
+  vault.  Losing or corrupting a synced summary loses a copy, and the source of
+  truth stays in `~/recordings`;
+- **write-only** — every reference to `OBSIDIAN_VAULT_DIR` in `scarecrow/` and
+  `scripts/` is a destination argument threaded to one of those two copies.
+  Nothing reads the vault back, so an evicted, conflicted, or hand-edited
+  summary cannot re-enter the pipeline.  Verified by inspection 2026-08-21;
+  it is a property of the current call graph, not an enforced constraint, so
+  re-check it before adding a vault reader.
+
+There is a **second** sanctioned destination inside the same vault:
+`scripts/report.py:save_report` copies daily/weekly reports to
+`<vault>/Reports/`.  Same class of content, same direction, same reasoning.
 
 Two standing notes on it:
 
@@ -160,6 +172,45 @@ Two standing notes on it:
   A session whose content should not leave the machine should have it disabled
   **before** the session, not cleaned up after; deleting a file out of a
   ubiquity container after it has synced does not unsend it.
+
+### S5 — the vault relaxes the permission posture the recordings root enforces
+
+Measured 2026-08-21:
+
+| path | mode |
+| --- | --- |
+| `~/recordings`, session dirs | `0700` |
+| `known_speakers.json`, session files | `0600` |
+| `…/Documents` (vault parent) | `0700` |
+| `…/Transcriptions Summaries` | **`0755`** |
+| synced `*.md` (147 files) | **`0644`** |
+
+`Session.__init__` chmods the recordings root and each session directory to
+`0700` *explicitly*, with a comment naming the reason: `mkdir`'s mode is subject
+to umask and would otherwise leave directories holding raw audio and
+transcripts group- and world-readable.  Nothing applies that treatment on the
+vault side.  `save_report` calls `reports_dir.mkdir(parents=True,
+exist_ok=True)` with no mode, and `shutil.copy2` preserves the source file's
+mode — so the `0644` on synced summaries says the *source* summaries are `0644`
+too, and the umask defence that covers the directory never covered the files
+inside it.
+
+Consequences, in order of how much they matter:
+
+1. Summaries contain transcribed conversation content and speaker names.  On a
+   single-user Mac `0644` is a posture inconsistency rather than an exposure;
+   on a shared or managed machine it is the difference between "my recordings"
+   and "readable by every local account".
+2. The vault is not scarecrow's directory.  Obsidian, its plugins, and iCloud
+   all write there, so tightening modes on files scarecrow copies in is
+   defensible; tightening the *directory* is reaching into another
+   application's storage and may simply be undone.
+
+The narrow fix is to chmod the copied file to `0600` after `copy2` in both
+sync functions, and to fix the source summaries at their own write site, which
+is where the umask actually leaks.  Recorded here rather than fixed because it
+is `summarizer.py`/`report.py` territory, not the sync boundary's — but it is a
+finding, not a deliberate exception.
 
 ## iCloud is not the iPhone↔Mac transport
 

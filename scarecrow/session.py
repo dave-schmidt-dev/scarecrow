@@ -92,14 +92,26 @@ def read_local_device_id(recordings_dir: Path) -> str | None:
     return value or None
 
 
-def ensure_local_device_id(recordings_dir: Path) -> str:
-    """This device's opaque id, creating it on first use.
+def ensure_local_device_id(recordings_dir: Path) -> str | None:
+    """This device's opaque id, creating it on first use, or None.
 
     A random UUID4 written ``0600``, scoped to this recordings root. It is
     deliberately *not* a hardware serial, IOPlatformUUID, or account
     identifier: its only job is to answer "did this machine write that
     marker?", and an identifier that also identifies the human is a
     biometric-adjacent liability for no extra capability.
+
+    Returns None when the id could not be persisted (read-only mount, full
+    disk, wrong owner). **Never invent one in that case.** An id that exists
+    only in this process's memory gets stamped into ``.active`` and then fails
+    to match on every subsequent read, so :func:`active_marker_liveness`
+    answers ``LIVENESS_FOREIGN`` forever: the session is protected in
+    perpetuity, never offered for recovery by ``find_interrupted_sessions``,
+    and invisible to both ``report.py`` and ``cleanup.py``. A transient disk
+    condition would silently turn every session recorded during it into an
+    unreachable directory. Returning None degrades instead to the legacy
+    marker shape, which is evaluated locally — correct here, because the
+    session *is* local.
 
     Called by the session writer, never by a read path.
     """
@@ -108,19 +120,33 @@ def ensure_local_device_id(recordings_dir: Path) -> str:
         return existing
     device_id = str(uuid.uuid4())
     path = recordings_dir / DEVICE_ID_FILENAME
-    with contextlib.suppress(OSError):
+    try:
         # Exclusive create so two processes starting at once cannot each
         # believe they minted the id; the loser re-reads the winner's.
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            os.write(fd, device_id.encode("utf-8"))
-        finally:
-            os.close(fd)
-        return device_id
-    return read_local_device_id(recordings_dir) or device_id
+    except FileExistsError:
+        # Lost the race, or a previous attempt left an empty file behind.
+        return read_local_device_id(recordings_dir)
+    except OSError:
+        log.warning("Could not create %s; marker will omit owner_device", path)
+        return None
+    try:
+        os.write(fd, device_id.encode("utf-8"))
+    except OSError:
+        os.close(fd)
+        # Remove the empty file so a later run can retry rather than reading
+        # it back as an id-less device forever.
+        with contextlib.suppress(OSError):
+            path.unlink()
+        log.warning("Could not write %s; marker will omit owner_device", path)
+        return None
+    os.close(fd)
+    return device_id
 
 
-def active_marker_liveness(session_dir: Path) -> str:
+def active_marker_liveness(
+    session_dir: Path, recordings_dir: Path | None = None
+) -> str:
     """Tri-state reading of the session's ``.active`` marker.
 
     Returns one of:
@@ -152,6 +178,14 @@ def active_marker_liveness(session_dir: Path) -> str:
     Mac ingesting a transferred iPhone session before it has ever recorded one
     of its own, which is the single most likely real instance of the collision.
 
+    ``recordings_dir`` is where this device's ``.device_id`` lives, defaulting
+    to ``session_dir.parent``. That default holds only while the session sits
+    in its home directory, which is true for every scan that walks the
+    recordings root — and false for ``scarecrow reprocess <dir>`` pointed at a
+    session that was copied or moved. Pass the configured root explicitly
+    there: the identity being resolved belongs to the *device*, and the
+    session's parent is only ever a proxy for it.
+
     This function, not the booleans below, is the canonical INV-5 primitive.
     ``scripts/report.py`` and ``scripts/cleanup.py`` re-export from here rather
     than defining their own, so the in-app scan and the external tools can
@@ -164,7 +198,8 @@ def active_marker_liveness(session_dir: Path) -> str:
     owner_device = data.get("owner_device")
     if isinstance(owner_device, dict):
         declared_id = owner_device.get("id")
-        local_id = read_local_device_id(session_dir.parent)
+        root = recordings_dir if recordings_dir is not None else session_dir.parent
+        local_id = read_local_device_id(root)
         if not isinstance(declared_id, str) or declared_id != local_id:
             # Includes local_id is None: absent local identity cannot confirm
             # ownership, and the safe direction is to protect. Note the check
@@ -188,7 +223,7 @@ def active_marker_liveness(session_dir: Path) -> str:
     return LIVENESS_LIVE
 
 
-def session_is_live(session_dir: Path) -> bool:
+def session_is_live(session_dir: Path, recordings_dir: Path | None = None) -> bool:
     """True if this session is being recorded **by this device, right now**.
 
     Strictly a liveness question. A session owned by another device answers
@@ -196,10 +231,10 @@ def session_is_live(session_dir: Path) -> bool:
     know — use :func:`session_is_protected` for the "may I touch this
     directory?" question, which is what INV-5 actually governs.
     """
-    return active_marker_liveness(session_dir) == LIVENESS_LIVE
+    return active_marker_liveness(session_dir, recordings_dir) == LIVENESS_LIVE
 
 
-def session_is_protected(session_dir: Path) -> bool:
+def session_is_protected(session_dir: Path, recordings_dir: Path | None = None) -> bool:
     """True if nothing may move, rename, delete, or finalize this session.
 
     This is the INV-5 predicate. It is broader than :func:`session_is_live`:
@@ -211,7 +246,7 @@ def session_is_protected(session_dir: Path) -> bool:
     dead". A directory wrongly protected costs disk; a directory wrongly
     released costs a recording.
     """
-    return active_marker_liveness(session_dir) != LIVENESS_STALE
+    return active_marker_liveness(session_dir, recordings_dir) != LIVENESS_STALE
 
 
 def find_interrupted_sessions(recordings_dir: Path) -> list[tuple[Path, str | None]]:
@@ -366,23 +401,20 @@ class Session:
                 "session_dir": str(self._session_dir),
             }
         )
+        marker: dict[str, object] = {
+            "pid": os.getpid(),
+            "start": now.isoformat(timespec="seconds"),
+        }
+        # Names the device, so a PID from a transferred session is never
+        # evaluated against this kernel's process table (INV-5, remote-producer
+        # rule R4). Omitted entirely when the id could not be persisted: a
+        # legacy-shaped marker is evaluated locally, which is right for a local
+        # session, whereas an id no reader can reproduce protects it forever.
+        device_id = ensure_local_device_id(self._session_dir.parent)
+        if device_id is not None:
+            marker["owner_device"] = {"kind": LOCAL_DEVICE_KIND, "id": device_id}
         with contextlib.suppress(OSError):
-            self.active_marker_path.write_text(
-                json.dumps(
-                    {
-                        "pid": os.getpid(),
-                        "start": now.isoformat(timespec="seconds"),
-                        # Names the device, so a PID from a transferred
-                        # session is never evaluated against this kernel's
-                        # process table (INV-5, remote-producer rule R4).
-                        "owner_device": {
-                            "kind": LOCAL_DEVICE_KIND,
-                            "id": ensure_local_device_id(self._session_dir.parent),
-                        },
-                    }
-                ),
-                encoding="utf-8",
-            )
+            self.active_marker_path.write_text(json.dumps(marker), encoding="utf-8")
 
     @property
     def session_dir(self) -> Path:
