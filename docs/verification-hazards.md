@@ -25,6 +25,8 @@ audits a result that matches the hypothesis:
 | red / failed | the check works | a different thing failed |
 | mutant SURVIVED | a coverage gap | the mutant never applied |
 | no match found | the thing is absent | the pattern could not match it |
+| nothing happened | the fix works | it never got as far as the thing being fixed |
+| the build succeeded | the sources compile | a stale artifact satisfied the reference |
 
 ## What has actually happened here
 
@@ -79,6 +81,37 @@ audits a result that matches the hypothesis:
    Extraction converts a coverage gap into a smaller, better-hidden one: the
    part that got easy to test is not the part that was risky.
 
+7. **"Nothing happened" spelled the same as the verdict.**  A regression test
+   asserted that no storage notice surfaced after a mid-session close, and
+   passed against the *unfixed* code: it closed the session during `start()`
+   rather than during the timer tick, so the tick bailed at an earlier guard and
+   surfaced nothing for a reason unrelated to the bug.  Any test whose assertion
+   is an absence has this exposure, because the absence has more than one cause
+   and the test cannot see which one it got.  Mutating the guard back out was
+   the only thing that separated them — which is the argument for mutation
+   testing every negative assertion, not just the interesting ones.
+
+8. **A stale build artifact satisfied a reference the sources cannot.** A new
+   iOS test file used `@testable import ScarecrowiOS` and passed, because warm
+   DerivedData still held a module from an earlier configuration; the iOS test
+   target compiles the app sources directly and no other test file imports at
+   all.  The first clean build failed outright.  This is the only one of the
+   eight whose lie was *"everything is fine"* about a thing that had never
+   worked, and it is invisible to any amount of re-running on the same machine.
+
+## A defensive change no mutant can kill is not safe, it is decoration
+
+Moving a `disarmStorageChecks()` call above a nil-writer guard looked strictly
+safer.  It was unreachable — the timer is armed only by a start that produced a
+writer — so no mutant could kill it and no test could tell the two orderings
+apart.  It was reverted and the assumption pinned by a test instead.
+
+The general form: a change justified as "safer" that no test can distinguish
+from its absence has not made anything safer.  It has added a line that a future
+reader will treat as load-carrying and preserve through refactors, and it hides
+the assumption it was silently relying on.  Pin the assumption; delete the
+decoration.
+
 ## Before believing a verdict
 
 - **Confirm the instrument moved.** Read the mutated file, not the diff you
@@ -94,6 +127,10 @@ audits a result that matches the hypothesis:
 - **After extracting for testability, mutate the seam you left behind.** The
   new tests cover the new function; nothing yet covers the fact that anything
   still calls it, or calls it on the path that mattered.
+- **Mutate every negative assertion.**  A test that asserts nothing happened
+  passes for every reason that nothing happened, including the wrong ones.
+- **Build clean before believing a new import or reference.**  A warm cache
+  answers questions about a configuration that may no longer exist.
 - **Prefer the artifact over the summary.** Reading a clause rather than a
   description of it, call sites rather than a signature, and the log rather than
   the tally, has caught more here than any amount of re-reasoning.
