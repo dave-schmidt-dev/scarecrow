@@ -302,82 +302,77 @@ processing request's only workable assumption, unstated.
 
 ## Transfer, from the phone's side
 
-The protocol is `docs/native/pairing-and-discovery.md`.  What follows is only
-what the platform imposes on the clauses marked **[iOS]** there, established
-from the SDK headers and Apple's TN3179 rather than from how it ought to work.
+The protocol is `docs/native/icloud-transfer.md`: a closed session is sealed
+into a chunked archive and uploaded as `CKAsset`s to the user's own CloudKit
+private database.  What follows is only what the platform imposes on the
+phone's half, taken from the CloudKit and BackgroundTasks headers rather than
+from how it ought to work.
 
-**The local network privilege has to be established in the foreground, and
-pairing is what does it.**  TN3179: "If an iOS app is in the background and
-performs a local network operation while its Local Network privilege is
-undetermined, the system denies that operation without presenting the local
-network alert. The system doesn't record that decision."  Silently, and without
-recording the denial — so a first transfer attempted from a background launch
-does not fail loudly, it fails invisibly and leaves no trace that would explain
-it later.  P4's pairing flow happens to fix this: the user is in the app, the
-first connect provokes the prompt, and the privilege is determined from then
-on.  That ordering is now a requirement rather than an accident, and nothing
-may attempt a transfer before a pairing has completed in the foreground.
+(An earlier revision of this section priced a local-network transport —
+Bonjour discovery, QR pairing, TLS-PSK.  That design was withdrawn in favour of
+iCloud and none of it is being built.  What survives below survives because it
+was never about the transport.)
 
-What TN3179 does **not** say is whether a *granted* privilege permits Bonjour
-browsing from a background launch.  It documents the undetermined case only.
-That gap cannot be closed in the simulator either, because
-`BGTaskSchedulerErrorCodeUnavailable` is documented as covering "The app is
-running on Simulator which doesn't support background processing."  Treat
-unattended transfer as unverified until it runs on a device.
+**The upload does not need the app to be running, and that is the good news.**
+A `CKOperation` with `isLongLived` set is "an operation that continues to run
+after the user closes the app".  So the unattended case is not `BGProcessingTask`
+scheduling an app that then races its own suspension; it is a save the CloudKit
+daemon finishes on its own.  `BGProcessingTaskRequest` remains useful for the
+work *around* the upload — sealing, chunking, digesting — and its terms are
+unchanged: best-effort "within the next two days as long as the user has used
+your app within the past week", `earliestBeginDate` promising only not-sooner,
+and "although processing tasks can run for minutes, the system can interrupt
+the process".  None of that is a durability risk, because the session stays on
+the phone until the receiver acknowledges it.
 
-**Denial is distinguishable from absence, so INV-6 requires distinguishing
-them.**  A local-network-denied connection "enters the `waiting` state and the
-current path lists an unsatisfied reason of `localNetworkDenied`."  "No Mac
-found" and "this phone is not allowed to look" are different sentences and the
-user can only act on the second.  Revocation mid-transfer is also real — "If
-your program successfully made a TCP connection to a local network address and
-then the user changed the Local Network privilege to deny it local network
-access, the connection closes" — which is an interrupted copy, and P9 already
-makes an interrupted copy a retry rather than a loss.
+**Starting a long-lived operation is not the same as having one, and the gap is
+spelled as a silence.**  `longLivedOperationWasPersistedBlock` fires "when the
+server begins to store callbacks for the long-lived operation", and: "If your
+app exits before CloudKit calls this property's value, the system doesn't
+include the operation's ID in the results of calls to
+`allLongLivedOperationIDs()`."  So an operation executed and then lost to an app
+exit is *absent from the list*, which is exactly how a completed one looks.  The
+phone must not record "upload started" until that block has fired; before it,
+the only true statement is "an upload may or may not exist".  This is the day's
+recurring defect in Apple's API rather than in ours — an absence standing in for
+two outcomes — and the fix is the same one: do not let the ambiguous state be
+written down as one of them.
 
-**Two background paths, for two different situations.**
+**Discretionary means it can quietly not happen.**  `CKOperation`'s default
+quality of service is discretionary: "the system schedules them for an optimal
+time according to battery level and other factors. On iPhone, discretionary
+activities pause when the device is in Low Power Mode."  An overnight upload
+that never runs because the phone was in Low Power Mode is a condition the user
+can act on and INV-6 says to surface, not a failure to retry into silence.
 
-`BGContinuedProcessingTaskRequest` (iOS 26) is the attended one: "A request to
-begin a workload immediately, or shortly after submission, which is allowed to
-continue running even if the app is backgrounded."  The user taps send and puts
-the phone away.  It shows a system progress UI, and queued requests "will be
-cancelled when the user removes your app from the app switcher" — which is safe
-only because P9 makes transfer a copy that the phone retains until the receiver
-acknowledges it.  Cancellation costs a retry.  Under a move it would cost the
-recording.
+**The data-protection class binds the daemon, not just the app.**  A `CKAsset`
+holds a `fileURL`, and CloudKit reads that file when the save executes — which,
+for a long-lived operation, is at a time chosen by a process that is not this
+app while nobody is holding the phone.  Under Complete or Protected Unless Open
+that read fails outside any code path here, and the app is not running to
+explain it.  This is a stronger version of the gate described above: the class
+decides not only whether a background *task* can read the session, but whether
+the upload daemon can read an archive the app already handed it.  Staging the
+archive while unlocked does not rescue it, because the daemon reads the file,
+not a copy taken at hand-off.
 
-`BGProcessingTaskRequest` with `requiresExternalPower` and
-`requiresNetworkConnectivity` is the unattended one, and it is best-effort by
-construction: the system "will attempt to fulfill this request to the best of
-its ability within the next two days as long as the user has used your app
-within the past week", `earliestBeginDate` guarantees only that it will not
-start sooner, and "although processing tasks can run for minutes, the system can
-interrupt the process."  A missed window is not a loss for the same reason —
-the session is still on the phone — so this may be relied on for convenience
-and never for durability.  It also has user-facing off switches: background
-refresh disabled in Settings, or an explicit denial of background launches for
-this app, both of which surface as scheduling errors and both of which have to
-be surfaced rather than retried into silence.
+**Not during capture.**  Sealing and chunking a session competes for CPU and
+disk with a real-time audio thread, and the recording is the thing this app
+exists to not drop.  The upload itself is the daemon's problem and may overlap;
+the work that produces the archive may not.
 
-**Not during capture.**  Neither path may run while a recording is in progress.
-A transfer competes for CPU, disk, and network with a real-time audio thread,
-and the recording is the thing this app exists to not drop.
+**Chunk size is a parameter, not a boundary.**  45 MiB is a choice, not a limit
+being cleared — CloudKit documents no maximum asset size, and the reason to
+chunk is resumable, granularly attributable failure.  Nothing here may treat
+the number as a constraint, and nothing may compute a "we fit" check against it.
 
-**Camera denial has no fallback, and P4 has no answer for it.**  Scanning a QR
-needs camera permission; a user who declines it cannot pair at all, which is a
-permanent dead end reached by a single tap on a prompt.  The alternative that
-removes the camera from the critical path is short-authentication-string
-comparison — both devices display a few digits derived from the handshake
-transcript and the user confirms they match — which authenticates the same
-exchange without an optical channel.  Raised here as the gap; it is a change to
-a protocol this document does not own.
-
-**Where the session lives already satisfies P9's harder half.**  Recordings are
-in Application Support, not Caches or `tmp`, so the system does not reclaim them
-under storage pressure; "keeps the session indefinitely" is achievable rather
-than aspirational.  What is left on this side is detecting the pressure and
-surfacing it, which is INV-6 again, and never resolving it by deleting an
+**Where the session lives already satisfies the harder half of retention.**
+Recordings are in Application Support, not Caches or `tmp`, so the system does
+not reclaim them under storage pressure; keeping a session until the receiver
+acknowledges it is achievable rather than aspirational.  What is left here is
+detecting the pressure and surfacing it, and never resolving it by deleting an
 unacknowledged session.
+
 
 ## Device identity
 
