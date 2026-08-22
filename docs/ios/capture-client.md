@@ -198,7 +198,12 @@ broken:
   could read.
 - **`noTranscript` takes the marker off**, which makes it the only branch in the
   sweep whose wrong answer destroys something rather than merely failing to add
-  to it.  File existence is metadata and ought to survive a lock, but "ought to"
+  to it.  `eligibility` makes the *opposite* call on the same check, on purpose:
+  guarding the existence checks there would refuse every failed-start directory
+  on an ordinary locked phone and one of them would stop the drain indefinitely.
+  The exposure accepted is that an unreliable `fileExists` before first unlock
+  would skip a real session — recoverable on the next drain after unlock, where
+  a stripped marker is not.  File existence is metadata and ought to survive a lock, but "ought to"
   is not a thing to stake a session's protection on, so an existence check that
   cannot be corroborated defers as well.  The cost is one launch for a directory
   that was never a session; the alternative cost is the session.

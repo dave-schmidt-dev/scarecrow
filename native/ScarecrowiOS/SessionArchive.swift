@@ -229,6 +229,18 @@ extension SessionArchive {
     ///   relaunches in the background — and the queue skips them all and
     ///   reports an empty backlog.  A locked phone read as a damaged one, in
     ///   the one place that reports it as nothing at all.
+    ///
+    ///   The predicate reaches the transcript *read* and deliberately not the
+    ///   two existence checks above it.  Guarding those would refuse every
+    ///   failed-start directory on an ordinary locked phone — the predicate is
+    ///   false for most of a phone's life under this protection class — and one
+    ///   such directory would stop the whole drain indefinitely.  The exposure
+    ///   accepted in exchange: if `fileExists` is unreliable before first
+    ///   unlock, a real session reads as `noTranscript` and is skipped.  That
+    ///   is recoverable — the next drain after unlock sees it correctly and
+    ///   nothing was changed in the meantime.  The sweep makes the opposite
+    ///   call on the same check for the opposite reason: there, a wrong answer
+    ///   removes the `.active` marker, and that is not recoverable.
     public static func eligibility(
         of session: URL,
         protectedDataAvailable: () -> Bool
