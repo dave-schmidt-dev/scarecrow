@@ -1531,6 +1531,10 @@ def test_the_reprinted_summary_names_the_flac_that_replaced_the_wav(
     app = _shutdown_app(tmp_path)
     session_dir = app._session.session_dir
     (session_dir / "audio.wav").write_bytes(b"RIFF-not-really")
+    # Arm a /mn rename so phase 2 actually moves the directory; the reprint
+    # has to name where the recording ended up, not where it started.
+    app._session.set_pending_name("Board Review")
+    old_dir_name = session_dir.name
 
     app.cleanup_after_exit()
 
@@ -1553,8 +1557,11 @@ def test_the_reprinted_summary_names_the_flac_that_replaced_the_wav(
         f"reprint did not follow the compression; got:\n{summary}"
     )
     assert "audio.wav" not in summary
-    # And it names the directory as it stands now, not a pre-rename path.
-    assert str(app._completed_session.session_dir) in summary
+    # And it names the post-finalize_rename directory, not the pre-rename one.
+    assert "board-review" in summary, (
+        f"reprint named a pre-rename directory; got:\n{summary}"
+    )
+    assert f"{old_dir_name}/transcript.jsonl" not in summary
 
 
 @patch("scarecrow.app.AudioRecorder")

@@ -126,7 +126,7 @@ class CaptureHealth:
     disk_write_failed: bool
 
     @classmethod
-    def of(cls, capture: CaptureHealth | None) -> CaptureHealth | None:
+    def of(cls, capture: SystemAudioCapture | None) -> CaptureHealth | None:
         """Snapshot ``capture``'s counters, or ``None`` if there is none."""
         if capture is None:
             return None
