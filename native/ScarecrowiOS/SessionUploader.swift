@@ -250,8 +250,19 @@ public actor SessionUploader: SessionUploading {
     /// as this run can take it.  Safe to call again on the same session: every
     /// step is either resumed from the ledger or idempotent by record name.
     public func upload(session: URL) async -> UploadOutcome {
-        switch SessionArchive.eligibility(of: session) {
+        switch SessionArchive.eligibility(of: session, protectedDataAvailable: protectedDataAvailable) {
         case let .failure(refusal):
+            // Ahead of the generic arm, and the ordering is the whole point: a
+            // locked phone is not a fact about this session, and
+            // `notEligible` lands in the queue's `skipped` list, which is a
+            // count of sessions that were looked at and passed over.  Every
+            // session on the phone would land there, the drain would move on
+            // through all of them, and the backlog would report zero pending
+            // while nothing had been read at all.
+            if case .deviceLocked = refusal {
+                onStatus(.paused(.deviceLocked))
+                return .paused(.deviceLocked)
+            }
             return .notEligible(refusal)
         case .success:
             break

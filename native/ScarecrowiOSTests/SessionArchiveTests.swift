@@ -81,7 +81,7 @@ final class SessionArchiveTests: XCTestCase {
         // clause 3 makes the marker decisive, and a predicate that reached the
         // terminal record first would send a directory somebody is writing to.
         let directory = try makeClosedSession(marker: true)
-        XCTAssertEqual(SessionArchive.eligibility(of: directory), .failure(.stillHeld))
+        XCTAssertEqual(SessionArchive.eligibility(of: directory, protectedDataAvailable: { true }), .failure(.stillHeld))
         XCTAssertThrowsError(try SessionArchive.seal(session: directory, protectedDataAvailable: { true })) { error in
             XCTAssertEqual(error as? ArchiveRefusal, .stillHeld)
         }
@@ -89,13 +89,13 @@ final class SessionArchiveTests: XCTestCase {
 
     func testASessionWithNoTerminalRecordIsNotSealed() throws {
         let directory = try makeClosedSession(terminalType: nil)
-        XCTAssertEqual(SessionArchive.eligibility(of: directory), .failure(.noTerminalRecord))
+        XCTAssertEqual(SessionArchive.eligibility(of: directory, protectedDataAvailable: { true }), .failure(.noTerminalRecord))
     }
 
     func testASessionWithNoTranscriptIsNotSealed() throws {
         let directory = root.appendingPathComponent("2026-08-21_16-00-00")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        XCTAssertEqual(SessionArchive.eligibility(of: directory), .failure(.noTranscript))
+        XCTAssertEqual(SessionArchive.eligibility(of: directory, protectedDataAvailable: { true }), .failure(.noTranscript))
     }
 
     func testAnAbandonedSessionIsEligibleAndSaysSo() throws {
@@ -103,7 +103,7 @@ final class SessionArchiveTests: XCTestCase {
         // as evidence.  If this ever refused, every session rescued by the
         // launch sweep would be stranded on the phone.
         let directory = try makeClosedSession(terminalType: "session_abandoned")
-        XCTAssertEqual(SessionArchive.eligibility(of: directory), .success("session_abandoned"))
+        XCTAssertEqual(SessionArchive.eligibility(of: directory, protectedDataAvailable: { true }), .success("session_abandoned"))
         let manifest = try SessionArchive.seal(session: directory, protectedDataAvailable: { true })
         XCTAssertEqual(manifest.terminalRecordType, "session_abandoned")
     }
@@ -116,7 +116,7 @@ final class SessionArchiveTests: XCTestCase {
         // out unaltered for a caller to deal with.
         let directory = try makeClosedSession(terminalType: "session_truncated_by_a_later_build")
         XCTAssertEqual(
-            SessionArchive.eligibility(of: directory),
+            SessionArchive.eligibility(of: directory, protectedDataAvailable: { true }),
             .success("session_truncated_by_a_later_build")
         )
         let manifest = try SessionArchive.seal(session: directory, protectedDataAvailable: { true })
@@ -623,4 +623,106 @@ final class SessionArchiveTests: XCTestCase {
         XCTAssertEqual(first, second)
         XCTAssertEqual(try first.jsonData(), try second.jsonData())
     }
+
+    func testALockedPhoneIsNotAnIneligibleSession() throws {
+        // The hole one call earlier than the classifier. Before this,
+        // `eligibility` answered `transcriptUnreadable` for every session on a
+        // phone that had not been unlocked since boot — which is exactly when
+        // an always-on recorder relaunches in the background — and the queue
+        // skipped them all and reported an empty backlog.
+        let directory = try makeClosedSession(files: ["audio.wav": Data(repeating: 1, count: 16)])
+        try makeUnreadable(directory.appendingPathComponent("transcript.jsonl"))
+
+        XCTAssertEqual(
+            SessionArchive.eligibility(of: directory, protectedDataAvailable: { false }),
+            .failure(.deviceLocked("transcript.jsonl"))
+        )
+        XCTAssertEqual(
+            SessionArchive.eligibility(of: directory, protectedDataAvailable: { true }),
+            .failure(.transcriptUnreadable("transcript_read_failed")),
+            "the same failure on an unlocked phone is still damage"
+        )
+    }
+
+    func testAFileThatFailsMidSealIsDeclaredAndTheSealStartsOver() throws {
+        // The only path that reaches the restart. Every other unreadable-file
+        // test makes the file unreadable *before* the seal, so it is caught in
+        // the declaring pass and neither the hashing loop's classifier nor the
+        // catch that retries ever runs.
+        let directory = try makeClosedSession(files: [
+            "audio.wav": Data(repeating: 1, count: 64),
+            "notes.txt": Data(repeating: 2, count: 32),
+        ])
+        var pulled = false
+        var declaredTotals: [Int] = []
+
+        let manifest = try SessionArchive.seal(
+            session: directory,
+            chunkBytes: 16,
+            protectedDataAvailable: { true },
+            onProgress: { progress in
+                guard case let .sealing(_, totalBytes) = progress else { return }
+                // The running byte count is the obvious restart signal and it
+                // is the wrong one: pass two re-hashes the same first file, so
+                // its opening value *ties* pass one's rather than dropping
+                // below it, and "restarted" is spelled the same as "never
+                // did".  The declared total is the honest signal — it can only
+                // change by the seal deciding a different set of files
+                // contributes bytes, which is what a restart is.
+                if declaredTotals.last != totalBytes { declaredTotals.append(totalBytes) }
+                // One shot, from inside the first callback: the seal is past
+                // the stat pass and hashing `audio.wav`, with `notes.txt`
+                // still ahead of it. Sorted by name, so the order is fixed.
+                guard !pulled else { return }
+                pulled = true
+                try? self.makeUnreadable(directory.appendingPathComponent("notes.txt"))
+            }
+        )
+
+        XCTAssertEqual(
+            declaredTotals.count, 2,
+            "the seal must restart exactly once and then terminate"
+        )
+        XCTAssertEqual(
+            declaredTotals[0] - declaredTotals[1], 32,
+            "the second pass must declare notes.txt as contributing nothing"
+        )
+
+        let notes = try XCTUnwrap(manifest.files.first { $0.name == "notes.txt" })
+        XCTAssertEqual(notes.unreadable, "io")
+        XCTAssertEqual(notes.bytes, 0)
+        XCTAssertNil(notes.sha256)
+
+        // The bytes already in the chunk stream when it failed are not
+        // unpicked; they are re-hashed from scratch and still verify.
+        var assembled = Data()
+        for n in 0 ..< manifest.chunkCount {
+            let url = try SessionArchive.materialiseChunk(n, of: manifest, from: directory, into: staging)
+            assembled += try Data(contentsOf: url)
+        }
+        XCTAssertEqual(assembled.count, manifest.totalBytes)
+        let audio = try XCTUnwrap(manifest.files.first { $0.name == "audio.wav" })
+        XCTAssertEqual(sha256(Data(assembled[audio.offset ..< audio.offset + audio.bytes])), audio.sha256)
+    }
+
+    func testTheSealerStillRefusesSomething() throws {
+        // Not a test of any one refusal — each of those has its own. This one
+        // exists so that a sealer which accepted everything cannot pass the
+        // file. Almost every test here asserts a property *of a manifest*, and
+        // a sealer that had stopped refusing would still produce manifests for
+        // all of them: nothing would go red on the day they stopped measuring
+        // anything. Asserting that the fixture set still contains inputs the
+        // sealer must reject is the assertion that stops discriminating last.
+        let refusable: [(what: String, session: URL)] = [
+            ("a session still held by a marker", try makeClosedSession("2026-08-21_15-04-05", marker: true)),
+            ("a session with no terminal record", try makeClosedSession("2026-08-21_15-04-06", terminalType: nil)),
+        ]
+        for case (let what, let session) in refusable {
+            XCTAssertThrowsError(
+                try SessionArchive.seal(session: session, protectedDataAvailable: { true }),
+                "the sealer accepted \(what); every seal test in this file has stopped discriminating"
+            )
+        }
+    }
+
 }

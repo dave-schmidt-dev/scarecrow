@@ -27,6 +27,14 @@ public enum SweepDisposition: Equatable, Sendable {
     /// appending to a transcript you cannot read is the one move that can
     /// destroy evidence rather than merely fail to add to it.
     case transcriptUnreadable(String)
+    /// The phone could not read the session *yet*, so nothing about it was
+    /// decided.  Distinct from `transcriptUnreadable`, which is a claim about
+    /// this transcript: this one is a claim about the phone, it is true of
+    /// every session on it at that moment, and it resolves on the next unlock
+    /// with nobody doing anything.  Reported so the UI can say "not readable
+    /// yet" instead of raising the INV-6 alarm that `transcriptUnreadable`
+    /// deserves — an alarm that fires for a healthy session spends the signal.
+    case deferredUntilUnlock
 }
 
 /// The phase the previous owner had stamped — and the answer `String?` reports
@@ -49,6 +57,11 @@ enum TerminalRecord: Equatable {
     case present(String)
     case absent
     case unreadable(String)
+    /// The read failed and the phone could not have served it.  A fourth
+    /// answer, for the same reason there is a third: "could not read it yet"
+    /// is not "could not read it", and the two want opposite responses —
+    /// suspend versus report.
+    case deviceLocked
 }
 
 /// A session directory found holding an `.active` marker at launch.
@@ -93,8 +106,24 @@ public struct InterruptedSession: Equatable, Sendable {
 public enum SessionRecovery {
     /// Removes stale `.active` markers under `recordingsRoot` and returns what
     /// was reclaimed, newest first, so the caller can surface it.
+    ///
+    /// - Parameter protectedDataAvailable: consulted **only after a read has
+    ///   already failed**, never as a precondition.  The distinction is the
+    ///   whole of it: under `completeUntilFirstUserAuthentication` the
+    ///   predicate is false on every ordinary lock while the files stay
+    ///   perfectly readable, so a sweep that asked first would defer through
+    ///   most of a phone's life.  Asked second, it separates "this transcript
+    ///   is damaged" from "this phone cannot serve it yet", which are the two
+    ///   readings of one failed `read()` and want opposite responses.  No
+    ///   default, for `seal`'s reason: a default of "unlocked" makes every
+    ///   read failure on a locked phone look like damage, which is the one
+    ///   thing this parameter exists to prevent.
     @discardableResult
-    public static func sweep(recordingsRoot: URL, now: () -> Date = Date.init) -> [InterruptedSession] {
+    public static func sweep(
+        recordingsRoot: URL,
+        protectedDataAvailable: () -> Bool,
+        now: () -> Date = Date.init
+    ) -> [InterruptedSession] {
         let manager = FileManager.default
         guard let entries = try? manager.contentsOfDirectory(
             at: recordingsRoot,
@@ -120,11 +149,12 @@ public enum SessionRecovery {
                 .filter { $0.hasSuffix(".\(WAVWriter.incompleteSuffix)") }
                 .map { String($0.dropLast(WAVWriter.incompleteSuffix.count + 1)) }
                 .sorted()
-            let terminal = terminalRecord(in: directory)
+            let terminal = terminalRecord(in: directory, protectedDataAvailable: protectedDataAvailable)
 
             let disposition = record(
                 in: directory,
                 terminal: terminal,
+                protectedDataAvailable: protectedDataAvailable,
                 lastPhase: phase,
                 contents: contents,
                 incompleteFiles: incomplete,
@@ -147,6 +177,12 @@ public enum SessionRecovery {
             // the one a receiver cannot tell from a truncated transfer.
             if case .recordFailed = disposition { continue }
             if case .transcriptUnreadable = disposition { continue }
+            // The third arm, and the one with the sharpest edge: removing the
+            // marker here would make the session eligible, and `eligibility`
+            // would then accept a transcript nothing could read.  That
+            // coupling is the one named in `SessionArchive.eligibility`'s
+            // documentation as invisible, so it is spelled out at both ends.
+            if case .deferredUntilUnlock = disposition { continue }
             try? manager.removeItem(at: marker)
         }
         return reclaimed
@@ -156,6 +192,7 @@ public enum SessionRecovery {
     private static func record(
         in directory: URL,
         terminal: TerminalRecord,
+        protectedDataAvailable: () -> Bool,
         lastPhase: LastPhase,
         contents: [String],
         incompleteFiles: [String],
@@ -167,10 +204,20 @@ public enum SessionRecovery {
         switch terminal {
         case let .present(type): return .alreadyTerminal(type)
         case let .unreadable(reason): return .transcriptUnreadable(reason)
+        case .deviceLocked: return .deferredUntilUnlock
         case .absent: break
         }
         let transcript = directory.appendingPathComponent("transcript.jsonl")
-        guard FileManager.default.fileExists(atPath: transcript.path) else { return .noTranscript }
+        guard FileManager.default.fileExists(atPath: transcript.path) else {
+            // `noTranscript` takes the marker off, which makes this the only
+            // branch here whose wrong answer destroys something rather than
+            // merely failing to add to it.  Existence is metadata and ought to
+            // survive a lock — but "ought to" is not a thing to stake a
+            // session's protection on, so an existence check that cannot be
+            // corroborated defers.  The cost is one launch for a directory
+            // that was never a session; the alternative cost is the session.
+            return protectedDataAvailable() ? .noTranscript : .deferredUntilUnlock
+        }
 
         var observed: [String: Int] = [:]
         for name in contents where name.hasSuffix(".wav") {
@@ -291,10 +338,15 @@ public enum SessionRecovery {
     /// `JSONSerialization` is given the raw bytes rather than a decoded string
     /// so that "not valid UTF-8" and "not valid JSON" reach the same place: a
     /// line that is neither is skipped, not promoted into a verdict.
-    static func terminalRecord(in directory: URL) -> TerminalRecord {
+    static func terminalRecord(
+        in directory: URL,
+        protectedDataAvailable: () -> Bool
+    ) -> TerminalRecord {
         let transcript = directory.appendingPathComponent("transcript.jsonl")
         guard FileManager.default.fileExists(atPath: transcript.path) else { return .absent }
         guard let data = try? Data(contentsOf: transcript) else {
+            // After the failure, never before it.  See `sweep`.
+            guard protectedDataAvailable() else { return .deviceLocked }
             return .unreadable("transcript_read_failed")
         }
         for line in data.split(separator: 0x0A).reversed() {
@@ -343,6 +395,15 @@ extension InterruptedSession {
             // session is held because nothing could tell whether it had already
             // finished.
             return "Its record could not be read — still held. Last phase: \(phase)."
+        case .deferredUntilUnlock:
+            // Deliberately no "Last phase" clause and deliberately not a
+            // warning.  The marker could not be read either, so the phase
+            // would come back `.unavailable` and the sentence would read
+            // "Last phase: unreadable marker" — inventing a second symptom
+            // out of the same one cause, and doing it in the voice the UI
+            // reserves for damage.  Nothing is wrong with this session; the
+            // phone simply has not been unlocked since it booted.
+            return "Not readable until this phone is unlocked. Kept as-is."
         case .noTranscript:
             return "Never started recording. Nothing was captured."
         case let .alreadyTerminal(type):

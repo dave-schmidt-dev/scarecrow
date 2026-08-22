@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 /// Binds the capture stack to SwiftUI.
 ///
@@ -21,13 +22,30 @@ public final class CaptureViewModel: ObservableObject {
     private var controller: CaptureSessionController?
     private weak var model: SessionModel?
     private let work = DispatchQueue(label: "dev.zdelta.scarecrow.ios.capture", qos: .userInitiated)
+    private var unlockObserver: NSObjectProtocol?
 
     public init() {}
+
+    deinit {
+        if let unlockObserver { NotificationCenter.default.removeObserver(unlockObserver) }
+    }
 
     public func bind(to model: SessionModel) {
         guard self.model == nil else { return }
         self.model = model
         sweepPreviousSessions()
+        // A sweep that deferred has to have something that comes back for it.
+        // Without this the deferral is resolved by the next cold launch — the
+        // session stays held and mislabelled for however long the app happens
+        // to keep running, and "it fixes itself eventually" is doing the work
+        // that a stated trigger should.
+        unlockObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.sweepPreviousSessions() }
+        }
     }
 
     public func start() {
@@ -102,19 +120,59 @@ public final class CaptureViewModel: ObservableObject {
     }
 
     private func sweepPreviousSessions() {
+        // Read here, on the main actor, because `isProtectedDataAvailable` is
+        // isolated to it and the sweep itself must not run here (INV-3).  A
+        // snapshot is honest for the one use it has: the predicate is only
+        // consulted after a read has already failed, and under
+        // `completeUntilFirstUserAuthentication` a lock arriving between this
+        // line and that read cannot turn a readable file into an unreadable
+        // one.  The transition this snapshot could miss runs the other way,
+        // and the unlock notification is what covers it.
+        let protectedDataAvailable = UIApplication.shared.isProtectedDataAvailable
         work.async { [weak self] in
             guard let root = try? RecordingsLocation.root() else { return }
-            let reclaimed = SessionRecovery.sweep(recordingsRoot: root)
-            guard !reclaimed.isEmpty else { return }
-            Task { @MainActor in
-                self?.interruptedSessions = reclaimed
-                self?.model?.updateStatus(
-                    "\(reclaimed.count) earlier session\(reclaimed.count == 1 ? "" : "s") "
-                        + "ended without closing and are kept as incomplete.",
-                    severity: .warning
-                )
-            }
+            let reclaimed = SessionRecovery.sweep(
+                recordingsRoot: root,
+                protectedDataAvailable: { protectedDataAvailable }
+            )
+            Task { @MainActor in self?.publish(reclaimed) }
         }
+    }
+
+    /// Merges a sweep's findings into what is already on screen.
+    ///
+    /// Merged rather than replaced because a sweep that runs again after unlock
+    /// finds *only* what was deferred — everything else had its marker removed
+    /// the first time and is no longer discoverable. Replacing would erase the
+    /// earlier findings the second the phone unlocked. Deferred entries are
+    /// dropped from the carried set first, so a session that has since resolved
+    /// appears once, under its real disposition.
+    private func publish(_ reclaimed: [InterruptedSession]) {
+        let carried = interruptedSessions.filter { $0.disposition != .deferredUntilUnlock }
+        let merged = (carried + reclaimed).sorted { $0.sessionID > $1.sessionID }
+        interruptedSessions = merged
+        guard !merged.isEmpty else { return }
+
+        let deferred = merged.filter { $0.disposition == .deferredUntilUnlock }.count
+        // Nothing here is wrong, so nothing here is a warning. The status line
+        // is the only channel this app has for a condition the user must act
+        // on, and spending it on a phone that has simply not been unlocked
+        // teaches people to read past it.
+        if deferred == merged.count {
+            model?.updateStatus(
+                "\(merged.count) earlier session\(merged.count == 1 ? "" : "s") "
+                    + "cannot be read until this phone is unlocked. Nothing was changed.",
+                severity: .neutral
+            )
+            return
+        }
+        let closed = merged.count - deferred
+        var text = "\(closed) earlier session\(closed == 1 ? "" : "s") "
+            + "ended without closing and \(closed == 1 ? "is" : "are") kept as incomplete."
+        if deferred > 0 {
+            text += " \(deferred) more cannot be read until this phone is unlocked."
+        }
+        model?.updateStatus(text, severity: .warning)
     }
 }
 

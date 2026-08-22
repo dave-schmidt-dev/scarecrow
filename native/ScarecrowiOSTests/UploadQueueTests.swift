@@ -403,4 +403,40 @@ final class UploadQueueTests: XCTestCase {
         XCTAssertEqual(report.setAside, 1)
         XCTAssertEqual(report.oldest, "2026-08-18_09-00-00")
     }
+
+    func testALockedPhoneStopsTheDrainBeforeItDecidesTheBacklogIsEmpty() async throws {
+        // The silent half of the same defect. A transcript that cannot be read
+        // is refused by `eligibility`, and `notEligible` lands in `skipped` —
+        // a count of sessions that were looked at and passed over. Every
+        // session on a phone that had not been unlocked since boot would land
+        // there, the drain would walk the whole backlog, and the report would
+        // say nothing was pending while nothing had been read.
+        try makeClosedSession("2026-08-18_09-00-00")
+        try makeClosedSession("2026-08-19_09-00-00")
+        for name in ["2026-08-18_09-00-00", "2026-08-19_09-00-00"] {
+            try FileManager.default.setAttributes(
+                [.posixPermissions: 0],
+                ofItemAtPath: root.appendingPathComponent("\(name)/transcript.jsonl").path
+            )
+        }
+        let transport = ScriptedTransport()
+        let uploader = SessionUploader(
+            transport: transport, staging: staging,
+            isExpensivePath: { false }, protectedDataAvailable: { false }, onStatus: { _ in }
+        )
+        var notices: [BacklogNotice] = []
+        let queue = UploadQueue(
+            uploader: uploader, recordingsRoot: root, staging: staging,
+            onStatus: { notices.append($0) }
+        )
+
+        let summary = await queue.drain()
+
+        XCTAssertEqual(summary.stopped, .deviceLocked)
+        XCTAssertTrue(summary.skipped.isEmpty, "a session nothing could read was not passed over; it was not read")
+        XCTAssertTrue(notices.contains(.stopped(.deviceLocked)))
+        let report = await queue.report()
+        XCTAssertEqual(report.pending, 2, "the backlog is two sessions deep, not empty")
+    }
+
 }

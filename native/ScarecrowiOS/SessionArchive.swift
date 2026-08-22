@@ -222,7 +222,17 @@ extension SessionArchive {
     /// `.active` marker standing for them, which trips `stillHeld` below.  If
     /// the sweep ever removed the marker in those cases, this predicate would
     /// start accepting sessions whose transcripts nothing could read.
-    public static func eligibility(of session: URL) -> Result<String, ArchiveRefusal> {
+    /// - Parameter protectedDataAvailable: consulted only after a read has
+    ///   already failed.  Without it this predicate answers
+    ///   `transcriptUnreadable` for every session on a phone that has not been
+    ///   unlocked since boot — which is precisely when an always-on recorder
+    ///   relaunches in the background — and the queue skips them all and
+    ///   reports an empty backlog.  A locked phone read as a damaged one, in
+    ///   the one place that reports it as nothing at all.
+    public static func eligibility(
+        of session: URL,
+        protectedDataAvailable: () -> Bool
+    ) -> Result<String, ArchiveRefusal> {
         let manager = FileManager.default
         let marker = session.appendingPathComponent(".active")
         if manager.fileExists(atPath: marker.path) { return .failure(.stillHeld) }
@@ -230,10 +240,11 @@ extension SessionArchive {
         let transcript = session.appendingPathComponent("transcript.jsonl")
         guard manager.fileExists(atPath: transcript.path) else { return .failure(.noTranscript) }
 
-        switch SessionRecovery.terminalRecord(in: session) {
+        switch SessionRecovery.terminalRecord(in: session, protectedDataAvailable: protectedDataAvailable) {
         case let .present(type): return .success(type)
         case .absent: return .failure(.noTerminalRecord)
         case let .unreadable(reason): return .failure(.transcriptUnreadable(reason))
+        case .deviceLocked: return .failure(.deviceLocked("transcript.jsonl"))
         }
     }
 }
@@ -265,7 +276,7 @@ extension SessionArchive {
         precondition(chunkBytes > 0, "a chunk size of zero would divide the session into infinitely many chunks")
 
         let terminalType: String
-        switch eligibility(of: session) {
+        switch eligibility(of: session, protectedDataAvailable: protectedDataAvailable) {
         case let .success(type): terminalType = type
         case let .failure(refusal): throw refusal
         }

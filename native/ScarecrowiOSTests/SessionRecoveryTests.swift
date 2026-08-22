@@ -74,7 +74,7 @@ final class SessionRecoveryTests: XCTestCase {
         // another device's live session, so it is simply dead.
         let directory = try makeSession("2026-08-21_10-00-00")
 
-        let reclaimed = SessionRecovery.sweep(recordingsRoot: root)
+        let reclaimed = SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { true })
 
         XCTAssertEqual(reclaimed.map(\.sessionID), ["2026-08-21_10-00-00"])
         XCTAssertEqual(reclaimed.first?.lastPhase, .stamped("recording"))
@@ -87,7 +87,7 @@ final class SessionRecoveryTests: XCTestCase {
     func testTheSweepRecordsWhatItFoundAndRepairsNothing() throws {
         let directory = try makeSession("2026-08-21_11-00-00", audioBytes: 1_024)
 
-        let reclaimed = SessionRecovery.sweep(recordingsRoot: root)
+        let reclaimed = SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { true })
 
         XCTAssertEqual(reclaimed.first?.hasIncompleteFiles, true)
         XCTAssertEqual(reclaimed.first?.disposition, .abandonmentRecorded)
@@ -123,7 +123,7 @@ final class SessionRecoveryTests: XCTestCase {
     func testAnAbandonedSessionBecomesEligibleToTransfer() throws {
         let directory = try makeSession("2026-08-21_11-30-00")
 
-        SessionRecovery.sweep(recordingsRoot: root)
+        SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { true })
 
         let lines = try transcriptLines(in: directory)
         XCTAssertEqual(lines.count, 2, "session_start, then exactly one terminal record")
@@ -136,13 +136,13 @@ final class SessionRecoveryTests: XCTestCase {
     /// not. A second sweep must not write a second terminal record.
     func testASweepThatAlreadyRecordedDoesNotRecordTwice() throws {
         let directory = try makeSession("2026-08-21_11-45-00")
-        SessionRecovery.sweep(recordingsRoot: root)
+        SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { true })
         // Put the marker back: this is exactly the state a crash between the
         // append and the removal leaves behind.
         try Data("{\"phase\":\"recording\"}".utf8)
             .write(to: directory.appendingPathComponent(".active"))
 
-        let second = SessionRecovery.sweep(recordingsRoot: root)
+        let second = SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { true })
 
         XCTAssertEqual(second.first?.disposition, .alreadyTerminal("session_abandoned"))
         XCTAssertEqual(try transcriptLines(in: directory).count, 2)
@@ -162,7 +162,7 @@ final class SessionRecoveryTests: XCTestCase {
         try #"{"type":"session_start"}\#n{"type":"transcript","tex"#
             .write(to: transcript, atomically: true, encoding: .utf8)
 
-        SessionRecovery.sweep(recordingsRoot: root)
+        SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { true })
 
         let lines = try transcriptLines(in: directory)
         XCTAssertEqual(lines.count, 3)
@@ -188,7 +188,7 @@ final class SessionRecoveryTests: XCTestCase {
         {"type":"transcript","tex
         """#.write(to: transcript, atomically: true, encoding: .utf8)
 
-        let reclaimed = SessionRecovery.sweep(recordingsRoot: root)
+        let reclaimed = SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { true })
 
         XCTAssertEqual(reclaimed.first?.disposition, .alreadyTerminal("session_metrics"))
         let lines = try transcriptLines(in: directory)
@@ -207,7 +207,7 @@ final class SessionRecoveryTests: XCTestCase {
     func testAFailedStartIsNotGivenATranscriptToMakeItLookLikeASession() throws {
         let directory = try makeSession("2026-08-21_11-55-00", transcript: false)
 
-        let reclaimed = SessionRecovery.sweep(recordingsRoot: root)
+        let reclaimed = SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { true })
 
         XCTAssertEqual(reclaimed.first?.disposition, .noTranscript)
         XCTAssertFalse(
@@ -235,7 +235,7 @@ final class SessionRecoveryTests: XCTestCase {
         {"type":"session_finalized","schema_version":2,"terminal":true}
         """#.write(to: transcript, atomically: true, encoding: .utf8)
 
-        let reclaimed = SessionRecovery.sweep(recordingsRoot: root)
+        let reclaimed = SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { true })
 
         // Terminal, but not *metrics* — the caller is told what was found, not
         // that it was understood, and the sentence it gets the user says so
@@ -268,7 +268,7 @@ final class SessionRecoveryTests: XCTestCase {
             "the fixture has to be undecodable as a whole, or it proves nothing"
         )
 
-        let reclaimed = SessionRecovery.sweep(recordingsRoot: root)
+        let reclaimed = SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { true })
 
         XCTAssertEqual(reclaimed.first?.disposition, .alreadyTerminal("session_metrics"))
         // Byte-identical: the sweep had nothing to add, and "nothing" is
@@ -289,7 +289,7 @@ final class SessionRecoveryTests: XCTestCase {
             try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: transcript.path)
         }
 
-        let reclaimed = SessionRecovery.sweep(recordingsRoot: root)
+        let reclaimed = SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { true })
 
         XCTAssertEqual(reclaimed.first?.disposition, .transcriptUnreadable("transcript_read_failed"))
         XCTAssertTrue(
@@ -306,7 +306,7 @@ final class SessionRecoveryTests: XCTestCase {
             try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: transcript.path)
         }
 
-        let reclaimed = SessionRecovery.sweep(recordingsRoot: root)
+        let reclaimed = SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { true })
 
         XCTAssertEqual(reclaimed.first?.disposition, .recordFailed("abandon_record_open_failed"))
         XCTAssertTrue(
@@ -320,7 +320,7 @@ final class SessionRecoveryTests: XCTestCase {
         // and distinguishable from a truncated one only by looking.
         try makeSession("2026-08-21_12-00-00", phase: "complete", incomplete: false, terminal: true)
 
-        let reclaimed = SessionRecovery.sweep(recordingsRoot: root)
+        let reclaimed = SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { true })
 
         XCTAssertEqual(reclaimed.first?.hasIncompleteFiles, false)
         // Removing the marker is what *completes* this one. Nothing to add.
@@ -334,19 +334,19 @@ final class SessionRecoveryTests: XCTestCase {
     func testSessionsWithoutAMarkerAreLeftAlone() throws {
         try makeSession("2026-08-21_13-00-00", phase: nil, incomplete: false, terminal: true)
 
-        XCTAssertTrue(SessionRecovery.sweep(recordingsRoot: root).isEmpty)
+        XCTAssertTrue(SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { true }).isEmpty)
     }
 
     func testSweepIsIdempotent() throws {
         try makeSession("2026-08-21_14-00-00")
 
-        XCTAssertEqual(SessionRecovery.sweep(recordingsRoot: root).count, 1)
-        XCTAssertEqual(SessionRecovery.sweep(recordingsRoot: root).count, 0)
+        XCTAssertEqual(SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { true }).count, 1)
+        XCTAssertEqual(SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { true }).count, 0)
     }
 
     func testAMissingRecordingsRootIsNotAnError() {
         let absent = root.appendingPathComponent("never-created")
-        XCTAssertTrue(SessionRecovery.sweep(recordingsRoot: absent).isEmpty)
+        XCTAssertTrue(SessionRecovery.sweep(recordingsRoot: absent, protectedDataAvailable: { true }).isEmpty)
     }
 
     func testEverySessionIsSweptNotJustTheFirst() throws {
@@ -354,7 +354,7 @@ final class SessionRecoveryTests: XCTestCase {
         try makeSession("2026-08-21_16-00-00")
         try makeSession("2026-08-21_17-00-00")
 
-        let reclaimed = SessionRecovery.sweep(recordingsRoot: root)
+        let reclaimed = SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { true })
 
         XCTAssertEqual(reclaimed.map(\.sessionID), [
             "2026-08-21_17-00-00", "2026-08-21_16-00-00", "2026-08-21_15-00-00",
@@ -370,7 +370,7 @@ final class SessionRecoveryTests: XCTestCase {
         try Data("not json at all".utf8)
             .write(to: directory.appendingPathComponent(".active"))
 
-        let reclaimed = SessionRecovery.sweep(recordingsRoot: root)
+        let reclaimed = SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { true })
 
         XCTAssertEqual(reclaimed.first?.lastPhase, .unavailable("marker_unparsable"))
         XCTAssertEqual(reclaimed.first?.disposition, .abandonmentRecorded)
@@ -387,6 +387,148 @@ final class SessionRecoveryTests: XCTestCase {
         // unchanged. The reason in its own key for one that does not.
         XCTAssertTrue(event["last_phase"] is NSNull)
         XCTAssertEqual(event["last_phase_unavailable"] as? String, "marker_unparsable")
+    }
+
+
+    // MARK: - A phone that has not been unlocked (T10)
+
+    func testALockedPhoneDefersRatherThanCallingTheTranscriptDamaged() throws {
+        // One failed `read()`, two readings. `transcriptUnreadable` says this
+        // session is damaged and holds it with an alarm attached; deferring
+        // says the phone cannot serve it yet and resolves on unlock. Before
+        // this, an always-on recorder relaunching in the background after an
+        // overnight reboot raised the alarm for every healthy session it had.
+        let directory = try makeSession("2026-08-21_10-00-00")
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0],
+            ofItemAtPath: directory.appendingPathComponent("transcript.jsonl").path
+        )
+
+        let reclaimed = SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { false })
+
+        XCTAssertEqual(reclaimed.first?.disposition, .deferredUntilUnlock)
+    }
+
+    func testTheSameFailureOnAnUnlockedPhoneIsStillReportedAsDamage() throws {
+        // The other half, and the one that stops the fix laundering real
+        // damage into an indefinite retry: the predicate is consulted *after*
+        // the read failed, so an unlocked phone gets the honest verdict.
+        let directory = try makeSession("2026-08-21_10-00-00")
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0],
+            ofItemAtPath: directory.appendingPathComponent("transcript.jsonl").path
+        )
+
+        let reclaimed = SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { true })
+
+        XCTAssertEqual(
+            reclaimed.first?.disposition,
+            .transcriptUnreadable("transcript_read_failed"),
+            "damage found while the phone happened to be locked must still reach the user"
+        )
+    }
+
+    func testADeferredSessionKeepsItsMarker() throws {
+        // The sharpest edge in the change. Removing the marker makes the
+        // session eligible, and `SessionArchive.eligibility` would then accept
+        // a transcript nothing could read — the coupling both files document
+        // and neither enforces on its own.
+        let directory = try makeSession("2026-08-21_10-00-00")
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0],
+            ofItemAtPath: directory.appendingPathComponent("transcript.jsonl").path
+        )
+
+        SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { false })
+
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: directory.appendingPathComponent(".active").path),
+            "a session nothing could read must stay protected"
+        )
+    }
+
+    func testADeferredSessionAppendsNothing() throws {
+        let directory = try makeSession("2026-08-21_10-00-00")
+        let before = try Data(contentsOf: directory.appendingPathComponent("transcript.jsonl"))
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0],
+            ofItemAtPath: directory.appendingPathComponent("transcript.jsonl").path
+        )
+
+        SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { false })
+
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o600],
+            ofItemAtPath: directory.appendingPathComponent("transcript.jsonl").path
+        )
+        XCTAssertEqual(
+            try Data(contentsOf: directory.appendingPathComponent("transcript.jsonl")),
+            before,
+            "appending to a transcript you could not read is the one move that destroys evidence"
+        )
+    }
+
+    func testADeferredSessionIsNotAnAlarmAndClaimsNoPhase() throws {
+        // The marker is unreadable for the same reason the transcript is, so a
+        // "Last phase:" clause here would invent a second symptom out of one
+        // cause — and say it in the voice the UI keeps for damage.
+        let directory = try makeSession("2026-08-21_10-00-00")
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0],
+            ofItemAtPath: directory.appendingPathComponent("transcript.jsonl").path
+        )
+
+        let reclaimed = SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { false })
+
+        let summary = try XCTUnwrap(reclaimed.first?.summary)
+        XCTAssertEqual(summary, "Not readable until this phone is unlocked. Kept as-is.")
+        XCTAssertFalse(summary.contains("Last phase"))
+        XCTAssertFalse(summary.contains("still held"))
+    }
+
+    func testADirectoryWithNoTranscriptIsNotStrippedWhileLocked() throws {
+        // `noTranscript` takes the marker off, which makes it the only branch
+        // in the sweep whose wrong answer destroys something. Existence is
+        // metadata and ought to survive a lock; "ought to" is not a thing to
+        // stake a session's protection on.
+        let directory = try makeSession("2026-08-21_10-00-00", transcript: false)
+
+        let reclaimed = SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { false })
+
+        XCTAssertEqual(reclaimed.first?.disposition, .deferredUntilUnlock)
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: directory.appendingPathComponent(".active").path)
+        )
+    }
+
+    func testAnUnlockedSweepOfTheSameDirectoryStillCallsItAFailedStart() throws {
+        let directory = try makeSession("2026-08-21_10-00-00", transcript: false)
+
+        let reclaimed = SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { true })
+
+        XCTAssertEqual(reclaimed.first?.disposition, .noTranscript)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: directory.appendingPathComponent(".active").path),
+            "a failed start is not a session and does not stay protected"
+        )
+    }
+
+    func testASweepAfterUnlockFinishesWhatTheLockedOneDeferred() throws {
+        // The deferral has to have something that comes back for it. Without a
+        // second sweep it is resolved by the next cold launch, which is
+        // recovery by process lifetime rather than by a stated trigger.
+        let directory = try makeSession("2026-08-21_10-00-00")
+        let transcript = directory.appendingPathComponent("transcript.jsonl")
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: transcript.path)
+        SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { false })
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: transcript.path)
+
+        let reclaimed = SessionRecovery.sweep(recordingsRoot: root, protectedDataAvailable: { true })
+
+        XCTAssertEqual(reclaimed.first?.disposition, .abandonmentRecorded)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: directory.appendingPathComponent(".active").path)
+        )
     }
 
 }
