@@ -12,6 +12,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import psutil
+
 if TYPE_CHECKING:
     from scarecrow.config import Config
 
@@ -74,6 +76,14 @@ DEVICE_ID_FILENAME = ".device_id"
 LIVENESS_LIVE = "live"
 LIVENESS_STALE = "stale"
 LIVENESS_FOREIGN = "foreign"
+
+# How far a marker's mtime may sit *before* its owner's start time and still be
+# read as live. Guards one direction only: a clock stepped backward mid-session,
+# followed by a ``stamp_active_phase`` rewrite, backdates the marker below the
+# create_time of the process that is still writing it. Without this window that
+# live session reads stale and ``scripts/cleanup.py`` moves it. Kept small —
+# a genuine cross-boot PID reuse is separated by a reboot, not by clock jitter.
+PID_START_GRACE_SECONDS = 5.0
 
 
 def read_local_device_id(recordings_dir: Path) -> str | None:
@@ -142,6 +152,67 @@ def ensure_local_device_id(recordings_dir: Path) -> str | None:
         return None
     os.close(fd)
     return device_id
+
+
+def _live_unless_pid_was_recycled(
+    pid: int, marker_path: Path, *, missing_means: str = LIVENESS_STALE
+) -> str:
+    """LIVE unless the PID's current holder started after the marker was written.
+
+    ``os.kill(pid, 0)`` answers "is some process wearing this number?", which
+    is not the question INV-5 asks. PIDs are reissued, so after the owner dies
+    without releasing its marker, any later process that inherits the number
+    makes the session read live for as long as that process runs — and nothing
+    recovers it, because every path that could (the interrupted-session scan,
+    ``scripts/cleanup.py``, ``reprocess``) is gated on exactly this predicate.
+
+    A process cannot have written a file that predates it. The owner starts,
+    then writes, so ``create_time < mtime`` holds for every genuinely live
+    session; ``stamp_active_phase`` rewrites the marker in place and only ever
+    moves mtime forward within the owner's own life. A holder whose start time
+    is *after* the marker's last write is therefore a different process.
+
+    Both values are absolute epoch seconds, which is why this compares them
+    rather than the marker's ``start`` field: that is written by a naive
+    ``datetime.now()``, and across a DST fall-back the local wall clock is not
+    monotonic — the hour that repeats would read a live session as stale in
+    exactly the direction that costs a recording.
+
+    Every unreadable case resolves to LIVE, and ``missing_means`` lets the
+    caller that already proved the PID occupied say so too. The bias is the
+    charter's: a
+    directory wrongly protected costs disk, a directory wrongly released
+    costs a recording. (A kernel advisory lock held for the session's life is the
+    canonical answer to "is the owner alive" and is immune to clocks entirely,
+    but it cannot be applied retroactively to the markers already on disk.)
+    """
+    try:
+        marker_mtime = marker_path.stat().st_mtime
+    except OSError:
+        return LIVENESS_LIVE  # no mtime is not evidence of death
+    try:
+        started = psutil.Process(pid).create_time()
+    except psutil.ZombieProcess:
+        # BEFORE NoSuchProcess, which it subclasses -- ordered the other way
+        # this branch is unreachable and every zombie reads stale. A zombie
+        # has not released its PID, so nothing else can be wearing it, and
+        # os.kill(pid, 0) succeeds on one today; stale here would be a
+        # behaviour change smuggled in as a fix.
+        return LIVENESS_LIVE
+    except psutil.NoSuchProcess:
+        # os.kill() saw it and psutil did not, so ordinarily it exited between
+        # the two calls and is genuinely gone. ``missing_means`` exists for the
+        # one caller where that inference is invalid: a PermissionError from
+        # os.kill is positive proof the PID is occupied, and psutil failing to
+        # find it afterwards is weaker evidence than the proof we already hold.
+        return missing_means
+    except psutil.AccessDenied:
+        return LIVENESS_LIVE  # matches the PermissionError rule below
+    except Exception:
+        return LIVENESS_LIVE  # unmapped failure → protect
+    if started > marker_mtime + PID_START_GRACE_SECONDS:
+        return LIVENESS_STALE
+    return LIVENESS_LIVE
 
 
 def active_marker_liveness(
@@ -217,10 +288,16 @@ def active_marker_liveness(
     except ProcessLookupError:
         return LIVENESS_STALE  # dead PID → stale marker → cleanable
     except PermissionError:
-        return LIVENESS_LIVE  # exists, owned by another user → live
+        # Exists, owned by another user. Still ask whether it is *the owner* —
+        # a reissued PID picked up by a root daemon lands here, and returning
+        # live unconditionally is what stranded those sessions. But keep the
+        # proof of existence: absence from psutil cannot outrank it.
+        return _live_unless_pid_was_recycled(
+            pid, session_dir / ".active", missing_means=LIVENESS_LIVE
+        )
     except OSError:
         return LIVENESS_STALE
-    return LIVENESS_LIVE
+    return _live_unless_pid_was_recycled(pid, session_dir / ".active")
 
 
 def session_is_live(session_dir: Path, recordings_dir: Path | None = None) -> bool:

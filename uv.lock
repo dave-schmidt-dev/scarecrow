@@ -3761,6 +3761,7 @@ dependencies = [
     { name = "mlx-vlm" },
     { name = "numpy" },
     { name = "parakeet-mlx" },
+    { name = "psutil" },
     { name = "pyannote-audio" },
     { name = "pyobjc-framework-coreaudio" },
     { name = "sounddevice" },
@@ -3774,7 +3775,6 @@ dependencies = [
 [package.dev-dependencies]
 dev = [
     { name = "pre-commit" },
-    { name = "psutil" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-textual-snapshot" },
@@ -3789,6 +3789,7 @@ requires-dist = [
     { name = "mlx-vlm", specifier = ">=0.4" },
     { name = "numpy" },
     { name = "parakeet-mlx", specifier = ">=0.1" },
+    { name = "psutil", specifier = ">=7.2.2" },
     { name = "pyannote-audio", specifier = ">=4.0,<5.0" },
     { name = "pyobjc-framework-coreaudio", specifier = ">=11.0" },
     { name = "sounddevice" },
@@ -3802,7 +3803,6 @@ requires-dist = [
 [package.metadata.requires-dev]
 dev = [
     { name = "pre-commit", specifier = ">=4.5.1" },
-    { name = "psutil", specifier = ">=7.2.2" },
     { name = "pytest", specifier = ">=9.0.2" },
     { name = "pytest-asyncio", specifier = ">=1.3.0" },
     { name = "pytest-textual-snapshot", specifier = ">=1.0.0,<2.0.0" },
