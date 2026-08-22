@@ -714,9 +714,26 @@ provider responses.  The v1 remote-producer set:
 
 `wav_create_failed`, `wav_open_failed`, `wav_write_failed`,
 `wav_write_after_close`, `wav_fsync_failed`, `wav_close_failed`,
-`wav_marker_not_cleared`, `jsonl_create_failed`, `jsonl_write_failed`,
-`jsonl_not_open`, `jsonl_fsync_failed`, `session_dir_create_failed`,
-`undelivered_frames`, `stop_without_start`.
+`wav_marker_not_cleared`, `wav_marker_create_failed`, `wav_abandoned`,
+`wav_too_large`, `jsonl_create_failed`, `jsonl_write_failed`, `jsonl_not_open`,
+`jsonl_fsync_failed`, `session_dir_create_failed`, `undelivered_frames`,
+`stop_without_start`.
+
+`wav_marker_create_failed` is the incomplete marker itself failing to be
+written.  It is first in the start sequence and therefore the first thing that
+can fail, and it is named rather than left to the writer's catch-all because
+`start_failed` is not in this set — a failure whose code is not on this list is
+one a receiver cannot classify.
+
+`wav_abandoned` and `wav_too_large` are close-time refusals that exist so a
+close has no answer it can give by default.  `wav_abandoned` is a close asked
+of a writer that was rolled back rather than finished — its header was never
+patched and its marker is still standing, so reporting success would hand a
+caller a verdict belonging to a different file.  `wav_too_large` is a recording whose
+byte count exceeds what a RIFF header's `UInt32` size fields can describe
+(about 37 hours of 16 kHz mono); the audio is on disk and stays there, but the
+header cannot honestly describe it, so the session reads as incomplete rather
+than as a file whose declared length is a lie.
 
 **A capture drop and an undelivered frame are different failures and MUST NOT
 be collapsed.**  A frame dropped at capture time is lossy but clean: the file

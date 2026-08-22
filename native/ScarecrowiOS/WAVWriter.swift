@@ -23,18 +23,54 @@ final class WAVWriter {
     private var handle: FileHandle
     private(set) var sampleCount: Int = 0
     private(set) var isClosed = false
+    /// Separate from `isClosed` on purpose.  Both states stop writes, but only
+    /// one of them has a durable file behind it, and a single flag would make
+    /// `closeDurably` answer "abandoned" with the verdict belonging to
+    /// "already finished".
+    private var isAbandoned = false
 
     private static let headerByteCount = 44
 
-    init(url: URL, sampleRate: Int, channels: Int = 1) throws {
+    /// The largest data chunk a RIFF header can describe.  Both size fields are
+    /// `UInt32`, and the RIFF field carries the 36 bytes of header on top.
+    ///
+    /// Swift's `UInt32(_:)` **traps** on overflow rather than wrapping, so
+    /// without this the close of a >4 GiB recording is a crash on the one path
+    /// whose entire job is not losing the recording.  Roughly 37 hours of
+    /// 16 kHz mono — remote, and this app records continuously.
+    static let riffCeiling = Int(UInt32.max) - 36
+    private let maxDataByteCount: Int
+
+    /// `maxDataByteCount` is a parameter only so the refusal above it can be
+    /// reached by a test without writing four gigabytes.  Production never
+    /// passes it.
+    init(
+        url: URL,
+        sampleRate: Int,
+        channels: Int = 1,
+        maxDataByteCount: Int = WAVWriter.riffCeiling
+    ) throws {
         self.url = url
         self.incompleteMarkerURL = url.appendingPathExtension(WAVWriter.incompleteSuffix)
         self.sampleRate = sampleRate
         self.channels = channels
+        self.maxDataByteCount = maxDataByteCount
 
         // Marker before bytes: a crash between these two lines must leave a file
         // that reads as incomplete, never one that reads as complete-and-empty.
-        try Data().write(to: incompleteMarkerURL, options: .atomic)
+        //
+        // Guarded like every other step of the start, and it was not.  An
+        // unguarded `try` here throws a raw Foundation error, which
+        // `IOSSessionWriter` maps to its catch-all `start_failed` — a code the
+        // session contract does not list, for the first failure in the sequence.
+        do {
+            try Data().write(to: incompleteMarkerURL, options: .atomic)
+        } catch {
+            throw SessionWriterError.startFailed(
+                code: "wav_marker_create_failed",
+                detail: incompleteMarkerURL.lastPathComponent
+            )
+        }
         guard FileManager.default.createFile(
             atPath: url.path,
             contents: nil,
@@ -77,9 +113,20 @@ final class WAVWriter {
     /// close marks the file incomplete, never silently truncated.
     @discardableResult
     func closeDurably() -> Result<Int, SessionWriterError> {
+        guard !isAbandoned else {
+            return .failure(.closeFailed(code: "wav_abandoned", detail: url.lastPathComponent))
+        }
         guard !isClosed else { return .success(sampleCount) }
         isClosed = true
-        let dataByteCount = sampleCount * channels * 2
+        // `append` takes interleaved samples, so `sampleCount` already counts
+        // every channel.  Scaling it by `channels` again declares a file twice
+        // the size of the one on disk, and a reader that trusts the header runs
+        // off the end of it.
+        let dataByteCount = sampleCount * 2
+        guard dataByteCount <= maxDataByteCount else {
+            try? handle.close()
+            return .failure(.closeFailed(code: "wav_too_large", detail: url.lastPathComponent))
+        }
         do {
             try handle.synchronize()
             try handle.seek(toOffset: 0)
@@ -97,6 +144,7 @@ final class WAVWriter {
             }
             try handle.close()
         } catch {
+            try? handle.close()
             return .failure(.closeFailed(code: "wav_close_failed", detail: url.lastPathComponent))
         }
         do {
@@ -112,6 +160,7 @@ final class WAVWriter {
     func abandon() {
         guard !isClosed else { return }
         isClosed = true
+        isAbandoned = true
         try? handle.close()
     }
 
