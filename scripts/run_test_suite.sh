@@ -222,7 +222,7 @@ done
 #     enough to produce a boot failure on one of them. Waiting is cheaper than
 #     a red leg on a commit that touched nothing native.
 NATIVE_LEGS=(
-  "native/ScarecrowMacTests|ScarecrowMac|platform=macOS,arch=arm64|300|"
+  "native/ScarecrowMacTests|ScarecrowMac|platform=macOS,arch=arm64|300|qualified"
   "native/ScarecrowiOSTests|ScarecrowiOSTests|@ios-simulator|600|qualified"
 )
 # Fixed, not per-run: a lock under $$ would be a lock nobody else can contend
