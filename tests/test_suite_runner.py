@@ -236,7 +236,7 @@ def test_the_unit_total_counts_the_legs_rather_than_a_written_down_number() -> N
     assert "${#NATIVE_LEGS[@]}" in script
     assert (
         "TOTAL_UNITS=$(( ${#TEST_FILES[@]} + ${#NATIVE_LEGS[@]}"
-        " + ${#SUBJECT_TARGET_CHECKS[@]} ))" in script
+        " + ${#SUBJECT_TARGET_CHECKS[@]} + ${#BUILT_PRODUCT_CHECKS[@]} ))" in script
     )
     # Every addend derives from a list; a bare integer among them is the defect.
     total = script.split("TOTAL_UNITS=$((", 1)[1].split("))", 1)[0]

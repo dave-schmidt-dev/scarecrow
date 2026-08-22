@@ -424,13 +424,77 @@ for check in "${SUBJECT_TARGET_CHECKS[@]}"; do
   fi
 done
 
+# --- Built-product checks ---
+# Everything above this line reads sources, project settings or fakes, and that
+# gap has cost this project twice under a green suite. Both times a build
+# setting was present and correct and never reached the binary:
+# `INFOPLIST_KEY_UIBackgroundModes` (Xcode drops unrecognised INFOPLIST_KEY_
+# names silently) and `CODE_SIGNING_ALLOWED = NO` (entitlements are applied at
+# signing time, so an unsigned app carries none). Neither is findable by
+# reading project.pbxproj. The only witness is the product.
+#
+# Under the same lock as the legs: this runs xcodebuild, and the comment on
+# NATIVE_LOCK applies unchanged -- several agents share this machine.
+#
+# Not gated on `qualified` and not a leg, because it counts no tests. It is a
+# list for the same reason NATIVE_LEGS is one; see
+# `test_the_unit_total_counts_the_legs_rather_than_a_written_down_number`.
+# Fields: script|lock-wait-and-run-seconds.
+BUILT_PRODUCT_CHECKS=(
+  "scripts/check_built_ios_app.py|420"
+)
+BUILT_PASSED=0
+for check in "${BUILT_PRODUCT_CHECKS[@]}"; do
+  IFS='|' read -r check_script check_alarm <<< "$check" || true
+  # An `else` rather than a `continue`, and deliberately so:
+  # `test_no_leg_leaves_the_loop_without_naming_itself` scans *every* `continue`
+  # in this file and requires the line above it to be
+  # `native_leg_unmeasured "$leg_dir"`. That is the right rule inside the leg
+  # loop and has no meaning here, but the scan is file-wide, so a `continue` in
+  # this loop fails that test with a message about legs. Restructuring costs
+  # nothing; widening a peer's invariant to accommodate this loop would cost
+  # the invariant.
+  if [ "$(uname -s)" != "Darwin" ] || ! command -v xcodebuild > /dev/null 2>&1; then
+    # Not a skip, for the same reason the iOS leg does not skip: a machine that
+    # cannot build the app is exactly the machine whose silence is worthless.
+    echo "FAIL $check_script: xcodebuild unavailable; the built product was never inspected."
+    FAIL_FILES+=("$check_script")
+    FAILED=1
+  else
+    check_status=0
+    python3 "$ROOT/scripts/exclusive.py" "$NATIVE_LOCK" "$check_alarm" "$check_alarm" \
+      python3 "$ROOT/$check_script" || check_status=$?
+    case "$check_status" in
+      0)
+        BUILT_PASSED=$((BUILT_PASSED + 1))
+        ;;
+      75)
+        echo "FAIL $check_script: another gate run held the native lock for ${check_alarm}s; nothing was inspected."
+        echo "  This is contention between concurrent pushes, not a failure in this change."
+        FAIL_FILES+=("$check_script")
+        FAILED=1
+        ;;
+      124)
+        echo "FAIL $check_script: still running after ${check_alarm}s; nothing was inspected."
+        FAIL_FILES+=("$check_script")
+        FAILED=1
+        ;;
+      *)
+        # The checker prints its own diagnosis; this only records the verdict.
+        FAIL_FILES+=("$check_script")
+        FAILED=1
+        ;;
+    esac
+  fi
+done
+
 rm -rf "$TMPDIR_LOGS"
 
 echo ""
-TOTAL_PASSED=$((PASSED + NATIVE_PASSED + STATIC_PASSED))
+TOTAL_PASSED=$((PASSED + NATIVE_PASSED + STATIC_PASSED + BUILT_PASSED))
 # In the denominator, not reported beside it: a check whose result is outside
 # the totals is one the summary line reads as clean.
-TOTAL_UNITS=$(( ${#TEST_FILES[@]} + ${#NATIVE_LEGS[@]} + ${#SUBJECT_TARGET_CHECKS[@]} ))
+TOTAL_UNITS=$(( ${#TEST_FILES[@]} + ${#NATIVE_LEGS[@]} + ${#SUBJECT_TARGET_CHECKS[@]} + ${#BUILT_PRODUCT_CHECKS[@]} ))
 NATIVE_NAMES=$(printf ', %s' "${NATIVE_SUMMARY[@]:-none run}")
 if [ "$FAILED" -ne 0 ]; then
   echo "${#FAIL_FILES[@]} failed, $TOTAL_PASSED passed of $TOTAL_UNITS units${NATIVE_NAMES}"
