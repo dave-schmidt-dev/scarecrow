@@ -321,3 +321,77 @@ def test_an_unmeasured_leg_fails_the_run_and_still_names_itself() -> None:
     # "0/0" would be a result. This is the absence of one, and it has to read
     # differently or it sails past a reader the same way the omission did.
     assert "0/0" not in seen["SUMMARY"]
+
+
+def _manifest_files() -> set[str]:
+    """The test files `TEST_FILES=( ... )` actually names.
+
+    Scoped to the array rather than grepping the whole script: the runner
+    mentions test paths in comments and in NATIVE_LEGS too, and a comment
+    that happens to name a file would otherwise read as that file being
+    wired in -- the same "the text exists, so the thing must be happening"
+    mistake `scripts/native_case_counts.sh` was split out to avoid.
+    """
+    script = Path("scripts/run_test_suite.sh").read_text(encoding="utf-8")
+    start = script.index("TEST_FILES=(")
+    end = script.index("\n)", start)
+    body = script[start:end]
+    return {
+        line.strip()
+        for line in body.splitlines()[1:]
+        if line.strip().startswith("tests/")
+    }
+
+
+def _selects_no_cases(path: str) -> bool:
+    """True if the gate's own pytest invocation would collect nothing here.
+
+    This is the ONLY honest exemption from the manifest: `pyproject.toml`
+    sets `addopts = "-m 'not integration'"`, so a file whose every case is
+    marked `integration` contributes nothing to a default run and omitting
+    it costs no coverage. Asking pytest -- with project config loaded --
+    beats matching on a marker name or a filename, both of which claim the
+    exemption for a file that also holds unmarked cases nobody is running.
+    """
+    proc = subprocess.run(
+        ["uv", "run", "pytest", "--collect-only", "-q", path],
+        capture_output=True,
+        text=True,
+    )
+    # "no tests collected (N deselected)" is pytest's exact wording for the
+    # deselected-everything case; a file with live cases says "N tests
+    # collected" instead, so this discriminates rather than always exempting.
+    return "no tests collected" in proc.stdout
+
+
+def test_every_test_file_on_disk_is_wired_into_the_runner() -> None:
+    """A test file absent from `TEST_FILES` never runs, and nothing says so.
+
+    The gate reports "N passed (N units: N files, ...)" off the manifest's
+    own length, so an unwired file leaves the count self-consistent and
+    green while its cases sit unexecuted -- a total that is computed from
+    the list of things measured can never report the thing it never looked
+    at. That is the failure this whole file keeps circling, and until now
+    the manifest itself was the one place it wasn't checked.
+
+    Deliberately a set comparison against the filesystem, not a count: a
+    count matches just as well when a file is added and another deleted in
+    the same change, and this runs in a repo where three sessions edit the
+    manifest concurrently.
+    """
+    on_disk = {str(p) for p in Path("tests").glob("test_*.py")}
+    manifest = _manifest_files()
+
+    missing = sorted(on_disk - manifest)
+    unexempt = [path for path in missing if not _selects_no_cases(path)]
+    assert not unexempt, (
+        "test files exist but are not in TEST_FILES, so the gate never runs "
+        f"them and its green count never saw them: {unexempt}. Add them to "
+        "the array in scripts/run_test_suite.sh."
+    )
+
+    stale = sorted(manifest - on_disk)
+    assert not stale, (
+        f"TEST_FILES names files that no longer exist: {stale}. The gate "
+        "counts these as units, so the total overstates what ran."
+    )

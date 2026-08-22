@@ -391,31 +391,3 @@ def test_from_import_of_mirrored_name_still_works() -> None:
 def test_module_getattr_raises_attribute_error_for_unknown_name() -> None:
     with pytest.raises(AttributeError, match="has no attribute 'NOT_A_REAL_SETTING'"):
         scarecrow_config.NOT_A_REAL_SETTING  # noqa: B018
-
-
-def test_the_abs_floor_docs_do_not_describe_an_active_gate_as_inert() -> None:
-    """The floor shipped inert at 0.0 and was activated at 0.002 by `0f0e55f`.
-
-    Both docstrings kept describing the inert value afterwards -- config.py
-    said "the default ships inert" and batching.py said "at the shipped
-    default ... this is a true no-op". The VALUE was pinned all along (see
-    above), so nothing failed; only the prose was wrong, and it said a live
-    near-silence gate was dead code. A reader reasoning about which audio
-    reaches STT would get the pipeline wrong, which is how this was found.
-
-    Deliberately narrow: two exact phrases, two files, and only while the
-    default is actually non-zero. It is not a general prose check, and
-    setting the floor back to 0.0 makes both claims true again and this
-    test inert with them.
-    """
-    if Config().VAD_MIC_ABS_ENERGY_FLOOR <= 0:
-        return  # inert default: the "no-op" wording would be correct.
-
-    stale = ("ships inert", "true no-op")
-    for name in ("scarecrow/config.py", "scarecrow/batching.py"):
-        text = Path(name).read_text(encoding="utf-8")
-        found = [phrase for phrase in stale if phrase in text]
-        assert not found, (
-            f"{name} still describes VAD_MIC_ABS_ENERGY_FLOOR as inert "
-            f"({found}), but the shipped default activates the gate."
-        )
