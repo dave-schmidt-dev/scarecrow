@@ -4,6 +4,18 @@
 > specifies *when* a session may transfer and says nothing about how it gets
 > there.  Clauses marked **[iOS]** constrain the sender, **[Mac]** the receiver.
 > Nothing here is implemented.
+> **Status update, 2026-08-22.**  "Nothing here is implemented" is no longer
+> accurate, and it is important that it is wrong in only one direction.  The
+> **[iOS]** sender exists: sealing, 45 MiB chunking, per-chunk digests, the
+> manifest record, and the CloudKit upload are written and unit-tested
+> (`native/ScarecrowiOS/`, ~7,600 lines).  **It has never been executed against
+> a real container.**  Every test behind it runs against a fake `CKDatabase`.
+> The **[Mac]** receiver does not exist in any form: `import CloudKit` appears
+> nowhere outside `native/ScarecrowiOS/` and its tests, the Mac app is three
+> files in `native/ScarecrowCore/` that read a local `~/recordings` directory,
+> and the Mac target has no entitlements file.  So the upload currently has no
+> consumer, and the first honest milestone is not "write the receiver" but
+> "watch the sender put one record in development CloudKit."
 >
 > **Decision, David, 2026-08-21:** transfer happens over iCloud.  An earlier
 > revision of this document specified local-network discovery with QR pairing;
