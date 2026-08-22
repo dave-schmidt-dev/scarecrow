@@ -719,6 +719,122 @@ final class SessionModelTests: XCTestCase {
         return false
     }
 
+    /// Whether a control is merely present or actually usable.
+    ///
+    /// `.disabled(_:)` looked unobservable in-process and was recorded as such:
+    /// `.disabled(true)` and `.disabled(false)` reflect to *identical* value
+    /// trees, because the flag is captured inside
+    /// `_EnvironmentKeyTransformModifier`'s closure rather than stored beside
+    /// it. Two mutants that flipped a control's `.disabled` argument survived
+    /// the whole Mac suite, and the conclusion drawn was that XCUITest was the
+    /// only place `isEnabled` could be read.
+    ///
+    /// That conclusion looked at the wrong half of the modifier. The flag is
+    /// not stored, but the closure that applies it is -- and a closure can be
+    /// called. `transform(&true)` returns exactly the `isEnabled` the control
+    /// was built with, which is the view's output, not the model's input.
+    private enum Usability: Equatable {
+        case notFound
+        case enabled
+        case disabled
+    }
+
+    /// `nil` unless `modifier` transforms `EnvironmentValues.isEnabled`; else
+    /// what it makes of `enabled`.
+    ///
+    /// Identified by its key path rather than by its type name: a name match
+    /// would also accept some future `Bool` environment transform that has
+    /// nothing to do with being usable, and would break silently -- reporting
+    /// every control enabled -- if the type were ever renamed.
+    private static func applyingIsEnabled(_ modifier: Any, to enabled: Bool) -> Bool? {
+        var transformsIsEnabled = false
+        var transform: ((inout Bool) -> Void)?
+        for child in Mirror(reflecting: modifier).children {
+            if let keyPath = child.value as? WritableKeyPath<EnvironmentValues, Bool>,
+                keyPath == \EnvironmentValues.isEnabled {
+                transformsIsEnabled = true
+            }
+            if let found = child.value as? ((inout Bool) -> Void) { transform = found }
+        }
+        guard transformsIsEnabled, let transform else { return nil }
+        var result = enabled
+        transform(&result)
+        return result
+    }
+
+    /// Does anything under `value` equal `identifier`?
+    private static func mentions(_ identifier: String, _ value: Any, depth: Int) -> Bool {
+        guard depth <= depthCap else { return false }
+        if let string = value as? String { return string == identifier }
+        for child in Mirror(reflecting: value).children {
+            if mentions(identifier, child.value, depth: depth + 1) { return true }
+        }
+        return false
+    }
+
+    /// `enabled` with every `isEnabled` transform under `value` applied.
+    private static func allIsEnabled(_ value: Any, enabled: Bool, depth: Int) -> Bool {
+        guard depth <= depthCap else { return enabled }
+        var result = enabled
+        let children = Mirror(reflecting: value).children
+        if let modifier = children.first(where: { $0.label == "modifier" })?.value,
+            let applied = applyingIsEnabled(modifier, to: result) {
+            result = applied
+        }
+        for child in children {
+            result = allIsEnabled(child.value, enabled: result, depth: depth + 1)
+        }
+        if let view = value as? any View, let body = view.probeBody {
+            result = allIsEnabled(body, enabled: result, depth: depth + 1)
+        }
+        return result
+    }
+
+    private func usability(_ identifier: String, in view: Any) -> Usability {
+        Self.usability(identifier, in: view, enabled: true, depth: 0) ?? .notFound
+    }
+
+    private static func usability(
+        _ identifier: String, in value: Any, enabled: Bool, depth: Int
+    ) -> Usability? {
+        guard depth <= depthCap else { return nil }
+        let children = Array(Mirror(reflecting: value).children)
+        let content = children.first { $0.label == "content" }?.value
+        let modifier = children.first { $0.label == "modifier" }?.value
+
+        if let content, let modifier {
+            let carried = applyingIsEnabled(modifier, to: enabled) ?? enabled
+            if mentions(identifier, modifier, depth: 0) {
+                // `.disabled` may be written either side of
+                // `.accessibilityIdentifier`, so the answer is every transform on
+                // the path combined. Order does not matter: SwiftUI's transform
+                // is `$0 = $0 && !flag`, so `.disabled(false)` cannot re-enable
+                // something an enclosing `.disabled(true)` turned off.
+                return allIsEnabled(content, enabled: carried, depth: depth + 1)
+                    ? .enabled : .disabled
+            }
+            if let hit = usability(identifier, in: content, enabled: carried, depth: depth + 1) {
+                return hit
+            }
+        }
+        if let view = value as? any View, let body = view.probeBody,
+            let hit = usability(identifier, in: body, enabled: enabled, depth: depth + 1) {
+            return hit
+        }
+        // Only skip the two labels that were actually followed above. A node can
+        // carry a `content` child without a `modifier` one -- `VStack` reaches
+        // its children through `_tree.content` -- and skipping `content`
+        // unconditionally walked straight past every stacked control.
+        let alreadyFollowed = content != nil && modifier != nil
+        for child in children {
+            if alreadyFollowed, child.label == "content" || child.label == "modifier" { continue }
+            if let hit = usability(identifier, in: child.value, enabled: enabled, depth: depth + 1) {
+                return hit
+            }
+        }
+        return nil
+    }
+
     /// Where each identifier should appear, and where it must not.
     ///
     /// `absentIn` is the half that gives this teeth. Without it a view that
@@ -814,6 +930,94 @@ final class SessionModelTests: XCTestCase {
                 should be behind a model check.
                 """)
         }
+    }
+
+    /// Every always-present control is usable exactly where the model says it is.
+    ///
+    /// The affordance half of the accessibility contract, and a different claim
+    /// from the attachment tests above: those pin that Start is *there*, this
+    /// pins that pressing it could do something. Before this, Start was
+    /// offered-but-inert in `.recording`, `.paused`, `.degraded` and
+    /// `.postprocessing`, Stop in `.ready` and `.idle`, and nothing failed if
+    /// either became clickable -- the model guards keep the *transition* safe
+    /// (`testARejectedTransitionChangesNothingObservable`), so the exposure was
+    /// a user being invited to press a button that does nothing.
+    ///
+    /// Both polarities are exercised by the table itself, which is what makes it
+    /// self-checking: an instrument stuck on `.enabled` passes the two phases
+    /// where Start is usable and fails the four where it is not.
+    func testEveryControlIsUsableExactlyWhereTheModelSaysItIs() {
+        struct Control {
+            let identifier: String
+            let surface: String
+            let usable: (SessionModel) -> Bool
+            let view: (SessionModel) -> Any
+        }
+        let controls: [Control] = [
+            .init(identifier: SessionAccessibilityID.start, surface: "window",
+                  usable: { $0.canStart }, view: { SessionView(model: $0) }),
+            .init(identifier: SessionAccessibilityID.stop, surface: "window",
+                  usable: { $0.canStop }, view: { SessionView(model: $0) }),
+            .init(identifier: SessionAccessibilityID.menuRecord, surface: "menu bar",
+                  usable: { $0.canStart }, view: { MenuBarStatusView(model: $0) }),
+            .init(identifier: SessionAccessibilityID.menuStop, surface: "menu bar",
+                  usable: { $0.canStop }, view: { MenuBarStatusView(model: $0) })
+        ]
+        for phase in SessionPhase.allCases {
+            for control in controls {
+                let subject = model(in: phase)
+                let wanted: Usability = control.usable(subject) ? .enabled : .disabled
+                XCTAssertEqual(
+                    usability(control.identifier, in: control.view(subject)), wanted,
+                    """
+                    \(control.identifier) on the \(control.surface) is \
+                    \(wanted == .enabled ? "disabled" : "usable") in \(phase), \
+                    and the model says it should be the other way round. \
+                    `.notFound` instead would mean the control or its identifier \
+                    left the hierarchy, which the attachment tests above cover.
+                    """)
+            }
+        }
+    }
+
+    /// A control offered only where it can act carries no `.disabled` at all.
+    ///
+    /// Pause, Resume and Recover are inside `if model.canX` blocks rather than
+    /// disabled in place, so "present" and "usable" are the same fact for them.
+    /// Asserting `.enabled` rather than skipping them is what would catch the
+    /// day one is disabled *and* conditional -- present, allowed by the guard,
+    /// and still not pressable.
+    func testAConditionallyOfferedControlIsUsableWhereverItIsOffered() {
+        let conditional: [(String, (SessionModel) -> Any)] = [
+            (SessionAccessibilityID.pause, { SessionView(model: $0) }),
+            (SessionAccessibilityID.resume, { SessionView(model: $0) }),
+            (SessionAccessibilityID.recover, { SessionView(model: $0) }),
+            (SessionAccessibilityID.menuPause, { MenuBarStatusView(model: $0) }),
+            (SessionAccessibilityID.menuResume, { MenuBarStatusView(model: $0) })
+        ]
+        var everOffered = Set<String>()
+        for phase in SessionPhase.allCases {
+            for (identifier, surface) in conditional {
+                let found = usability(identifier, in: surface(model(in: phase)))
+                if found == .notFound { continue }
+                everOffered.insert(identifier)
+                XCTAssertEqual(
+                    found, .enabled,
+                    """
+                    \(identifier) is offered in \(phase) and disabled there. A \
+                    control behind an `if model.canX` block is either absent or \
+                    pressable; disabled *and* conditional is neither.
+                    """)
+            }
+        }
+        // Otherwise a walk that found nothing anywhere would satisfy the loop
+        // above by never entering it.
+        XCTAssertEqual(
+            everOffered.count, conditional.count,
+            """
+            \(conditional.count - everOffered.count) conditional control(s) were \
+            never found in any phase, so the assertion above never ran for them.
+            """)
     }
 
     func testEveryDeclaredIdentifierHasAReachabilityCase() {
