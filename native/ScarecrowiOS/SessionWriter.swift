@@ -422,12 +422,34 @@ public final class IOSSessionWriter {
 
     /// Idempotent, and separate from `makeSessionDirectory` only so the storage
     /// check has somewhere that exists to measure.
+    ///
+    /// The mapping is the point.  This runs before `start()`'s `do` *and*
+    /// before the storage check, so it is the earliest thing in the sequence
+    /// that can fail — and an unguarded `try` here handed the caller a raw
+    /// `NSCocoaErrorDomain` error (measured: 513, from a parent it could not
+    /// write).  That is not a `SessionWriterError` at all, so
+    /// `CaptureSessionController`'s catch-all relabelled it
+    /// `session_start_failed`, a code `docs/native/session-contract.md` does
+    /// not list and explicitly calls one a receiver cannot classify.
+    ///
+    /// `session_dir_create_failed` rather than a new code: the listed set is
+    /// shared with the receiver, and a root that cannot be made is the reason
+    /// a session directory cannot exist — the same refusal one level up, not
+    /// a different kind of failure.  `detail` carries which directory, so the
+    /// two depths stay distinguishable to a reader.
     private func ensureRecordingsRoot() throws {
-        try FileManager.default.createDirectory(
-            at: recordingsRoot,
-            withIntermediateDirectories: true,
-            attributes: RecordingsLocation.directoryAttributes
-        )
+        do {
+            try FileManager.default.createDirectory(
+                at: recordingsRoot,
+                withIntermediateDirectories: true,
+                attributes: RecordingsLocation.directoryAttributes
+            )
+        } catch {
+            throw SessionWriterError.startFailed(
+                code: "session_dir_create_failed",
+                detail: recordingsRoot.lastPathComponent
+            )
+        }
     }
 
     private func makeSessionDirectory(at date: Date) throws -> URL {

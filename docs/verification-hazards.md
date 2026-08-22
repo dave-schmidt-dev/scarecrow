@@ -1100,6 +1100,50 @@ audits a result that matches the hypothesis:
     helper that raises on non-zero, find out whether that command uses its exit
     status to *report* rather than to *fail*.
 
+40. **Coverage can only report a line that did not run, so it is blind to a
+    guard that was never written — and the code around the gap reads as fully
+    covered.**  `IOSSessionWriter.ensureRecordingsRoot`
+    (`native/ScarecrowiOS/SessionWriter.swift`) created the recordings root
+    with a bare `try` and no mapping of its own.  Its body executes on every
+    successful start, so every line of it was covered on every green run for
+    the whole life of the file.  No report pointed anywhere near it, because
+    what was missing was not a line that failed to run — it was a `catch`
+    nobody had written.
+
+    Measured before the fix, by inducing it from a test: an unwritable parent
+    makes the call throw `NSCocoaErrorDomain` 513 — a raw `NSError`, not a
+    `SessionWriterError` at all.  `ensureRecordingsRoot` is called from
+    `start()` at `:153`, *before* the `do` and before the storage check, so it
+    is the earliest thing in the start sequence that can fail and the one the
+    rollback never sees.  `CaptureSessionController` catches
+    `SessionWriterError` by name and everything else by a catch-all that
+    dispatches `session_start_failed` (`:185`).  That code is not among the
+    seventeen in `docs/native/session-contract.md:711-726`, and the contract
+    says of exactly this case that a failure whose code is not on the list "is
+    one a receiver cannot classify."  So the real-world shape is: a phone that
+    cannot create its recordings directory — a locked device with
+    `.protectionKey` set, which is the ordinary case, not an exotic one —
+    refuses a recording with a code the receiving end has no meaning for.
+
+    The part worth keeping is how it stayed hidden.  I had been working this
+    file by uncovered line for two sessions, and had just written in a doc
+    comment one test above it that `makeSessionDirectory` was "the one step of
+    the start whose failure never reaches the rollback."  It is not.  Two
+    other steps run before the `do`, and the one I had not thought to name was
+    the broken one.  The overclaim and the blindness are a single mistake:
+    I described the start sequence from what the coverage report had shown me
+    rather than from the sequence, and the report is precisely the instrument
+    that cannot show an absent guard.
+
+    Distinct from *A defensive change no mutant can kill* below, where the
+    branch existed and no mutant reached it; here there was no branch to
+    reach.  The rule: **coverage answers "which of the code I wrote did not
+    run", never "what did I not write."  For every step that can fail, find
+    its failure mapping by reading the sequence — a missing one leaves no
+    trace in any instrument that counts lines.**  The corollary that caught
+    this one: enumerate the steps that sit *outside* the `do`, because they
+    are the ones no catch-all will relabel and no rollback will clean up.
+
 **14, 15 and 16 are one hazard seen three ways**, and the thread is worth naming
 because it is the part that predicts the next one.  In each, the instrument
 returned something *plausible* while not looking at the subject: the `elif`

@@ -17,6 +17,7 @@ final class SessionWriterTests: XCTestCase {
 
     private func makeWriter(
         at date: Date = Date(timeIntervalSince1970: 1_755_800_000),
+        rootedAt overrideRoot: URL? = nil,
         capacity: Int = 4_096,
         deviceID: String? = "opaque-device-id",
         clock: (() -> Date)? = nil,
@@ -25,7 +26,7 @@ final class SessionWriterTests: XCTestCase {
         onStorage: @escaping (StorageReserve.Verdict) -> Void = { _ in }
     ) -> IOSSessionWriter {
         IOSSessionWriter(
-            recordingsRoot: root,
+            recordingsRoot: overrideRoot ?? root,
             producer: ProducerIdentity(
                 deviceID: deviceID,
                 platform: "iOS 26.5",
@@ -504,13 +505,18 @@ final class SessionWriterTests: XCTestCase {
 
     // MARK: - a start that cannot make its directory says so in the contract's words
 
-    /// `makeSessionDirectory` runs *before* the `do`, so it is the one step of
-    /// the start whose failure never reaches the rollback — and the only one a
-    /// reader meets with no session directory to inspect afterwards. It carries
-    /// its own code for that reason: an unguarded `try` here would surface a raw
-    /// Foundation error, which the catch-all downstream relabels `start_failed`,
-    /// a code the session contract does not list, for the first thing in the
-    /// sequence that can go wrong.
+    /// `makeSessionDirectory` runs *before* the `do`, so its failure never
+    /// reaches the rollback, and it is the one a reader meets with no session
+    /// directory to inspect afterwards. It carries its own code for that
+    /// reason: an unguarded `try` here would surface a raw Foundation error,
+    /// which the catch-all downstream relabels `session_start_failed`, a code
+    /// the session contract does not list.
+    ///
+    /// It is **not** the only step outside the `do`, and an earlier version of
+    /// this comment said it was. Three run before it: `ensureRecordingsRoot`,
+    /// the storage check, and this. Saying "the one step" here is what kept
+    /// the missing mapping in `ensureRecordingsRoot` out of sight for two
+    /// sessions — see hazard 40, and the test below that now covers it.
     ///
     /// The failure is induced with a **dangling symlink** at the name the writer
     /// is about to choose, rather than by making the root unwritable. Both reach
@@ -561,6 +567,63 @@ final class SessionWriterTests: XCTestCase {
     private func entriesInRoot() throws -> Int {
         guard FileManager.default.fileExists(atPath: root.path) else { return 0 }
         return try FileManager.default.contentsOfDirectory(atPath: root.path).count
+    }
+
+
+    // MARK: - a root that cannot be made is a listed refusal, not a raw error
+
+    /// `ensureRecordingsRoot` is the *earliest* thing a start can fail on —
+    /// ahead of the storage check and ahead of the session directory pinned
+    /// above — and it was the one step whose failure was not a
+    /// `SessionWriterError` at all.  Measured before the fix: a raw
+    /// `NSCocoaErrorDomain` 513.  `CaptureSessionController` catches
+    /// `SessionWriterError` by name and everything else by a catch-all that
+    /// stamps `session_start_failed`, so that raw error reached a receiver as
+    /// a code `docs/native/session-contract.md` does not list and says cannot
+    /// be classified.
+    ///
+    /// **Coverage could not have found this.**  The body of
+    /// `ensureRecordingsRoot` runs on every successful start, so it reads as
+    /// fully covered; a *missing* mapping leaves no uncovered line to point
+    /// at.  It was found by reading the start sequence for steps outside the
+    /// `do`, which is the only instrument that can see it.
+    ///
+    /// The failure is induced with a chmod, and that is sound here in a way it
+    /// was not for the session-directory test above.  There the claim was that
+    /// nothing was left behind, which an unwritable parent makes true whatever
+    /// the writer does.  Here the claim is *which code comes out*, and a
+    /// permission error makes no particular code true — the writer was free to
+    /// return anything, and before the fix it did.
+    func testARootThatCannotBeMadeRefusesWithACodeTheContractLists() throws {
+        let manager = FileManager.default
+        let parent = root.appendingPathComponent("parent")
+        try manager.createDirectory(at: parent, withIntermediateDirectories: true)
+
+        // The positive case first, through the same construction: with the
+        // parent writable the root is created and the start succeeds.  Without
+        // it, the refusal below would be evidence of nothing in particular —
+        // a writer that refused every root would pass the half that matters.
+        let reachable = makeWriter(rootedAt: parent.appendingPathComponent("recordings"))
+        XCTAssertNoThrow(try reachable.start(), "the same shape starts when the parent is writable")
+        _ = reachable.stop()
+
+        try manager.setAttributes([.posixPermissions: 0o500], ofItemAtPath: parent.path)
+        // Restored before teardown, which would otherwise be unable to remove it.
+        defer { try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path) }
+
+        let blocked = makeWriter(rootedAt: parent.appendingPathComponent("unreachable"))
+        XCTAssertThrowsError(try blocked.start()) { error in
+            guard case let .startFailed(code, detail)? = error as? SessionWriterError else {
+                return XCTFail(
+                    "a raw \(type(of: error)) reaches the caller's catch-all, which has no listed code for it"
+                )
+            }
+            XCTAssertEqual(code, "session_dir_create_failed", "the code must be one the contract lists")
+            XCTAssertEqual(
+                detail, "unreachable",
+                "root and session-directory failures share a code, so detail is what tells the two depths apart"
+            )
+        }
     }
 
 }
