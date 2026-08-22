@@ -1159,6 +1159,17 @@ can be paced, kept, and left byte-for-byte intact for a later build that
 understands it.  Another mechanism is acceptable if it has that property; a
 mechanism is not acceptable merely because it paces correctly.
 
+That measurement was taken on the simulator's temp directory, which is not the
+condition the clause has to survive — a record under
+`completeUntilFirstUserAuthentication` before first unlock.  The expectation is
+that the call fails there like every other access and is swallowed, leaving the
+record unpaced until unlock, which is the safe direction since nothing retries
+before unlock either.  Listed under Open questions and repeated here because the
+paragraph above reads as settled and somebody implementing T12.2 has no reason
+to read that section first.  **The requirement is the property, not this
+mechanism**, so a negative answer costs a different implementation and not a
+different contract.
+
 **T12.3 — the counter inside the record is not the pacing state**, even though
 one is already there.  `attempts` resets whenever the record cannot be parsed,
 so pacing derived from it would retry the least recoverable entries at full
