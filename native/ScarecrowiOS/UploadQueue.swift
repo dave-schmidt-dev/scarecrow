@@ -241,7 +241,8 @@ public actor UploadQueue {
             setAsideAfter: setAsideAfter,
             ledgers: ledgers(),
             interrupted: interrupted,
-            root: listing.root
+            root: listing.root,
+            orphans: orphans()
         )
     }
 

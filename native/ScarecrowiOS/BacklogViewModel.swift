@@ -61,6 +61,10 @@ public struct NoTransportConfigured: SessionUploading {
 @MainActor
 public final class BacklogViewModel: ObservableObject {
     @Published public private(set) var entries: [CatalogEntry] = []
+    /// T13.1.  Sessions that are gone from this phone and whose chunks iCloud
+    /// may still hold.  A separate list because they are not sessions on this
+    /// device: nothing here can be played, deleted or retried by hand.
+    @Published public private(set) var orphaned: [OrphanedRow] = []
     /// Set when the phone could not be read.  Separate from `entries` being
     /// empty, which is what a clear phone looks like.
     @Published public private(set) var condition: String?
@@ -117,6 +121,7 @@ public final class BacklogViewModel: ObservableObject {
         switch catalogued.root {
         case .listed:
             entries = catalogued.entries
+            orphaned = catalogued.orphaned
             condition = nil
         case .deferredUntilUnlock:
             // The list is *not* replaced.  A sweep that could not look found

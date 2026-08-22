@@ -203,6 +203,84 @@ final class BacklogViewModelTests: XCTestCase {
             XCTAssertTrue(entry("a", standing).isDeletable, "\(standing) offered no way out")
         }
     }
+
+    // MARK: - T13.1: the orphan list reaches the screen
+
+    private func orphanRow(_ id: String = "2026-08-18_09-00-00") -> OrphanedRow {
+        OrphanedRow(
+            sessionID: id, residentBytes: 94_371_840,
+            lastReason: "the network went away", recourse: .waiting
+        )
+    }
+
+    /// The whole point of T11, T12 and T13: the record survives, the event
+    /// fires, and until this binding existed the only consumer discarded it.
+    func testAnOrphanedSessionReachesTheScreen() async {
+        let source = FakeSource()
+        source.catalogs = [
+            SessionCatalog(entries: [], root: .listed, orphaned: [orphanRow()]),
+        ]
+        let backlog = model(source)
+
+        await backlog.refresh()
+
+        XCTAssertEqual(backlog.orphaned.map(\.sessionID), ["2026-08-18_09-00-00"])
+        XCTAssertTrue(
+            backlog.entries.isEmpty,
+            "an orphan is not a session on this phone and must not appear as one"
+        )
+    }
+
+    /// Same rule as `entries`: a sweep that could not look found nothing, and
+    /// writing that over the list would take the orphans off the screen while
+    /// the user's iCloud is still holding their chunks.
+    func testALockedPhoneKeepsTheOrphansToo() async {
+        let source = FakeSource()
+        source.catalogs = [
+            SessionCatalog(entries: [], root: .listed, orphaned: [orphanRow()]),
+            SessionCatalog(entries: [], root: .deferredUntilUnlock),
+        ]
+        let backlog = model(source)
+
+        await backlog.refresh()
+        await backlog.refresh()
+
+        XCTAssertEqual(
+            backlog.orphaned.count, 1,
+            "a read that could not happen erased the record that somebody's storage is occupied"
+        )
+    }
+
+    func testAnUnreadableRootKeepsTheOrphansToo() async {
+        let source = FakeSource()
+        source.catalogs = [
+            SessionCatalog(entries: [], root: .listed, orphaned: [orphanRow()]),
+            SessionCatalog(entries: [], root: .unreadable("permission denied")),
+        ]
+        let backlog = model(source)
+
+        await backlog.refresh()
+        await backlog.refresh()
+
+        XCTAssertEqual(backlog.orphaned.count, 1)
+        XCTAssertNotNil(backlog.condition)
+    }
+
+    /// A release that succeeded must take the row off, or the screen keeps
+    /// reporting storage that has already come back.
+    func testAReleasedOrphanLeavesTheScreen() async {
+        let source = FakeSource()
+        source.catalogs = [
+            SessionCatalog(entries: [], root: .listed, orphaned: [orphanRow()]),
+            SessionCatalog(entries: [], root: .listed, orphaned: []),
+        ]
+        let backlog = model(source)
+
+        await backlog.refresh()
+        await backlog.refresh()
+
+        XCTAssertTrue(backlog.orphaned.isEmpty)
+    }
 }
 
 /// The phone whose container could not be opened at all.
@@ -290,4 +368,5 @@ final class NoTransportConfiguredTests: XCTestCase {
 
         XCTAssertEqual(outcome, .nothingToRelease)
     }
+
 }
