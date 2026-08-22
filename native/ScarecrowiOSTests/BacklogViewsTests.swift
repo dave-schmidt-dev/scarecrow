@@ -56,7 +56,10 @@ private enum ViewProbe {
 ///
 /// **`BacklogAccessibilityID.delete` is not covered here, and that is a
 /// measured absence rather than an oversight.** It sits inside a `ForEach`
-/// content closure, and this walk cannot enter one. `ForEach` declares
+/// content closure, which this walk cannot call. The `ForEach` itself is
+/// reached and reflected normally — an identifier attached to it is found, and
+/// so is the `data` its rows would be built from. It gets that far and no
+/// further. `ForEach` declares
 /// `Body == Never`, so there is no body to descend into, and its only route to
 /// a row is the `content` child — which `Mirror` hands back as a closure
 /// value, not a view. Nothing here can call it, so the row is never built and
@@ -238,12 +241,31 @@ final class BacklogViewsTests: XCTestCase {
             "an action builder's content is materialised, so it should be reachable"
         )
 
+        // The controlled pair: same `ForEach`, same modifier, the only
+        // difference being which side of the content closure it sits on.
+        // Comparing a `ForEach` against some other shape would leave the
+        // absence explainable by the shape rather than by the closure.
+        let tagged = ForEach(["one"], id: \.self) { _ in Text("row") }
+            .accessibilityIdentifier("probe-on-the-foreach")
+        XCTAssertTrue(
+            ViewProbe.reachableStrings(tagged).contains("probe-on-the-foreach"),
+            "the walk does reach the ForEach itself; it is not opaque"
+        )
+
         let rows = ForEach(["one"], id: \.self) { _ in
             Text("row").accessibilityIdentifier("probe-in-a-foreach")
         }
         XCTAssertFalse(
             ViewProbe.reachableStrings(rows).contains("probe-in-a-foreach"),
             "ForEach stores an uncalled closure, so its rows should be unreachable"
+        )
+
+        // Sharper still: the walk descends far enough to read the `data` the
+        // rows would have been built from, and stops only at the closure.
+        let carrying = ForEach(["probe-in-the-data"], id: \.self) { Text($0) }
+        XCTAssertTrue(
+            ViewProbe.reachableStrings(carrying).contains("probe-in-the-data"),
+            "ForEach's data is reflected; the closure is the only thing that is not"
         )
     }
 

@@ -978,7 +978,10 @@ audits a result that matches the hypothesis:
     `ForEach` declares `Body == Never`, so there is no body to descend into, and
     its only route to a row is the `content` child, which `Mirror` hands back as
     a closure value.  Nothing in the walk can call it, so the row is never built
-    and none of its identifiers exist to be found.  The intended assertion was that `delete` is *absent* for a
+    and none of its identifiers exist to be found.  The boundary is exactly the
+    closure and nothing coarser: an identifier attached to the `ForEach` itself
+    is found, and so is the `data` its rows would have been built from.  The
+    walk gets that far and stops.  The intended assertion was that `delete` is *absent* for a
     non-deletable row.  That assertion passes.  It would have passed against a
     row that was deletable, against a screen with the condition deleted, and
     against a `BacklogView` that had never rendered a swipe action in its life.
