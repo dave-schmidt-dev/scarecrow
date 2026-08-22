@@ -611,6 +611,45 @@ final class SessionModelTests: XCTestCase {
         }
     }
 
+    /// The first value of type `T` satisfying `matches`, stopping the walk there.
+    ///
+    /// Same traversal and same `SessionModel` cutoff as `reachableValues`; the
+    /// difference is that it returns as soon as it has an answer. That matters
+    /// more than it sounds: walking `SettingsView` to exhaustion reaches the same
+    /// handful of bindings along 181,304 distinct paths through SwiftUI's `Form`
+    /// internals, and collecting all of them costs about ten seconds. The
+    /// identifier test above already pays a similar bill for the same reason.
+    ///
+    /// Only sound when any match will do. For an absence claim the full walk is
+    /// still required -- stopping early cannot prove nothing is there.
+    private func firstReachableValue<T>(
+        _ view: some View, as type: T.Type, where matches: (T) -> Bool
+    ) -> T? {
+        Self.firstValue(view, depth: 0, matches: matches)
+    }
+
+    private static func firstValue<T>(
+        _ value: Any, depth: Int, matches: (T) -> Bool
+    ) -> T? {
+        guard depth <= 60 else { return nil }
+        if value is SessionModel { return nil }
+        if let candidate = value as? T {
+            // Deliberately does not descend into a non-matching candidate, so
+            // that this visits exactly the nodes `reachableValues` visits.
+            return matches(candidate) ? candidate : nil
+        }
+        if let view = value as? any View, let body = view.probeBody,
+            let hit: T = firstValue(body, depth: depth + 1, matches: matches) {
+            return hit
+        }
+        for child in Mirror(reflecting: value).children {
+            if let hit: T = firstValue(child.value, depth: depth + 1, matches: matches) {
+                return hit
+            }
+        }
+        return nil
+    }
+
     /// Both spellings of a number, because a dynamic cast does not bridge them.
     ///
     /// Swift converts `CGFloat` and `Double` implicitly at compile time, but
@@ -753,28 +792,110 @@ final class SessionModelTests: XCTestCase {
             """)
     }
 
-    /// The menu bar extra is the only surface up when the window is closed, so
-    /// its record button is frequently the whole of what a user is told about
-    /// the session. Its label is *derived*, and a derived label can lie in
-    /// states nobody thought about when the expression was written.
+    /// The menu bar names its own status, and never names a phase it is not in.
     ///
-    /// Asserted as an absence rather than by matching each expected label,
-    /// because the failure being guarded is specifically a claim of "Recording"
-    /// made by a session that is not recording. Pinning the exact string for
-    /// each phase would fail on any reword and pass on a reword that kept the
-    /// lie.
-    func testTheMenuBarNeverClaimsToBeRecordingWhenItIsNot() {
-        for phase in SessionPhase.allCases where phase != .recording {
-            let strings = reachableStrings(MenuBarStatusView(model: model(in: phase)))
-            XCTAssertFalse(
-                strings.contains("Recording"),
-                "the menu bar renders the bare word \"Recording\" in \(phase). "
-                    + "The record button labels itself from `canStart`, which is "
-                    + "false in every phase that is not .ready or .idle -- so "
-                    + "paused, degraded and post-processing sessions all inherit "
-                    + "the recording label. Derive the label from the phase."
+    /// The menu bar extra is the only surface up when the window is closed, so
+    /// it is frequently the whole of what a user is told about the session.
+    ///
+    /// Written first as the narrower claim "never renders the bare word
+    /// Recording", after finding that the record button labelled itself
+    /// `canStart ? "Start recording" : "Recording"` -- and `canStart` is false in
+    /// four phases, not one, so paused, degraded and post-processing sessions
+    /// were all told they were recording. Fixed by deriving the label from
+    /// `phase.displayName`.
+    ///
+    /// Widened after two further mutants survived the narrow version: hard-coding
+    /// the menu's status line to a constant, and hard-coding the record label to
+    /// "Paused" (a real phase name, just not always the right one). Both are the
+    /// same defect as the original with a different literal in it, which is the
+    /// signal that the assertion was written about the literal rather than about
+    /// the property.
+    ///
+    /// Presence asks the walk that cuts at `SessionModel`, absence the wider one,
+    /// for the reason given on `reachableValues`.
+    func testTheMenuBarNamesItsOwnStatusAndNoForeignPhase() {
+        for phase in SessionPhase.allCases {
+            let model = model(in: phase)
+            let rendered = reachableValues(MenuBarStatusView(model: model), as: String.self)
+            let anywhere = reachableStrings(MenuBarStatusView(model: model))
+
+            XCTAssertTrue(
+                rendered.contains(model.status.message),
+                "the menu bar in \(phase) never renders its own status message "
+                    + "(\"\(model.status.message)\"). With the window closed this is "
+                    + "the only account of the session the user gets, and it is "
+                    + "not coming from the model."
             )
+
+            for other in SessionPhase.allCases where other != phase {
+                XCTAssertFalse(
+                    anywhere.contains(other.displayName),
+                    "the menu bar in \(phase) renders \"\(other.displayName)\", the "
+                        + "display name of \(other). Some element -- most likely the "
+                        + "record button's label, which is chosen by a Bool derived "
+                        + "from a six-valued phase -- is naming a state the session "
+                        + "is not in."
+                )
+            }
         }
+    }
+
+    /// The Settings directory field writes back, rather than displaying a value
+    /// it cannot change.
+    ///
+    /// Found by mutation: replacing `$model.recordingsDirectory` with
+    /// `.constant("~/recordings")` survived every case. The field kept its
+    /// accessibility identifier and its initial text, so every assertion about
+    /// it still held -- a control that looks editable, accepts typing, and
+    /// silently discards it.
+    ///
+    /// The binding is pulled out of the constructed view rather than rebuilt
+    /// here, so this exercises the one the view actually installed. Finding *a*
+    /// `Binding<String>` proves nothing on its own: `.constant` is one too. The
+    /// kill comes from writing through it and reading the model.
+    ///
+    /// Identified by a sentinel rather than by position, and the first draft got
+    /// this wrong by asserting there was exactly one binding to find. A probe
+    /// put the real number at **181,304** -- the walk reaches the same few
+    /// bindings along an enormous number of distinct paths through SwiftUI's
+    /// `Form` internals, so any assertion about how many there are, or about
+    /// which one comes first, is a statement about the reflection order and not
+    /// about the view. Matching on a value the field is the only plausible
+    /// source of is stable against all of that.
+    ///
+    /// It is also why this asks `firstReachableValue` rather than collecting
+    /// them: exhausting that walk cost 9.8 seconds in a suite whose other cases
+    /// run in milliseconds, and every one of those paths after the first is
+    /// redundant here.
+    func testTheSettingsDirectoryFieldWritesThroughToTheModel() {
+        let sentinel = "~/Recordings/only-this-field-could-be-holding-this"
+        let replacement = "~/Recordings/edited-by-the-test"
+        let model = SessionModel(recordingsDirectory: sentinel)
+
+        let directory = firstReachableValue(
+            SettingsView(model: model), as: Binding<String>.self,
+            where: { $0.wrappedValue == sentinel }
+        )
+
+        guard let directory else {
+            XCTFail(
+                "no binding in SettingsView holds the directory the model was "
+                    + "given. The field is bound to a constant or to some other "
+                    + "storage, so it shows a value the model does not have -- or "
+                    + "the walk no longer reaches the field at all."
+            )
+            return
+        }
+
+        directory.wrappedValue = replacement
+
+        XCTAssertEqual(
+            model.recordingsDirectory,
+            replacement,
+            "editing the Settings directory field does not reach the model. The "
+                + "binding reads from the model but does not write back, so the "
+                + "field accepts an edit, shows it, and discards it."
+        )
     }
 
     private func model(in phase: SessionPhase) -> SessionModel {
