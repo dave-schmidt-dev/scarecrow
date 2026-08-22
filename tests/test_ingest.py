@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -387,10 +388,16 @@ def test_a_legacy_session_gets_the_default_and_a_warning_that_says_so(
 def test_origin_is_keyed_off_producer_kind_and_not_off_owner(tmp_path: Path) -> None:
     """R2: `owner` names the component, `producer.kind` names the origin.
 
-    The shipped `tests/fixtures/remote/ios_session_start.jsonl` carries
-    `owner: "native.session.writer"` on an iOS session, which is exactly the
-    divergence R2 says readers must be immune to. Dies to a mutant that
-    derives the kind from the `owner` prefix.
+    This test constructs the divergence deliberately: an iOS session carrying
+    the Mac writer's `owner`, which is exactly what R2 says readers must be
+    immune to. It used to lean on the shipped
+    `tests/fixtures/remote/ios_session_start.jsonl` carrying that value, but
+    the fixture contradicted the prose it illustrates and was corrected to
+    `ios.session.writer`; a fixture is a worked example, and one that
+    disagrees with its own rule misleads whoever reuses it next. Building the
+    contradiction inline is also the more honest shape — the divergence is the
+    subject of this test, not an incidental property of a shared file. Dies to
+    a mutant that derives the kind from the `owner` prefix.
     """
     start = dict(IOS_START, owner="native.session.writer")
     session_dir = _session(
@@ -531,3 +538,211 @@ def test_severity_split_matches_eligibility(tmp_path: Path) -> None:
     assert report.eligible
     assert all(f.severity == SEVERITY_WARNING for f in report.warnings)
     assert all(f.severity == SEVERITY_ERROR for f in report.errors)
+
+
+# --------------------------------------------------------------------------
+# R7, the stronger form: a write that is *attempted* and refused
+# --------------------------------------------------------------------------
+
+
+def test_inspection_of_a_read_only_directory_returns_a_normal_report(
+    tmp_path: Path,
+) -> None:
+    """A stronger R7 proof than hashing, because it fails on an *attempted*
+    write rather than only on a successful one.
+
+    Hashing before and after catches a repair that lands. It says nothing
+    about a directory the receiver cannot write to — a transferred session on
+    a read-only volume, or one whose mode was tightened on arrival — where a
+    hidden write surfaces as an exception instead of a mutation, and the
+    session becomes uninspectable rather than merely mis-inspected. Dies to
+    the same unlink mutant as the hash test, but with `PermissionError` rather
+    than a hash mismatch, so the two fail for genuinely different reasons.
+    """
+    session_dir = _session(
+        tmp_path,
+        start=IOS_START,
+        terminal={"type": "session_abandoned", "swept_by": "ios.launch.sweep"},
+        audio={"audio.wav": b"\x00" * 4096},
+        incomplete=("audio.wav",),
+    )
+    for child in session_dir.iterdir():
+        child.chmod(0o400)
+    session_dir.chmod(0o500)
+    try:
+        report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+        assert report.eligible
+        assert report.measured_bytes == {"audio.wav": 4096}
+        assert report.incomplete_files == ("audio.wav",)
+    finally:
+        # Restored so tmp_path teardown can remove the tree; the assertions
+        # above have already run against the read-only state.
+        session_dir.chmod(0o700)
+        for child in session_dir.iterdir():
+            child.chmod(0o600)
+
+
+# --------------------------------------------------------------------------
+# A transfer in progress is the ordinary case, not an exotic one
+# --------------------------------------------------------------------------
+
+
+def test_a_declared_source_that_vanishes_mid_inspection_is_a_finding_not_a_crash(
+    tmp_path: Path,
+) -> None:
+    """The receiver inspects a directory that arrived over a transfer.
+
+    A file disappearing between two syscalls is ordinary there. This is the
+    race itself, not an approximation of it: the first `stat` succeeds and
+    every later one raises, so code that takes one measurement sees a live
+    file and code that checks-then-measures sees it vanish in the gap.
+
+    An earlier version of this test patched `Path.stat` to raise
+    unconditionally, and it survived its mutant — `is_file()` calls `stat()`
+    too, so the two-step degraded to the same finding by a different route and
+    the test never exercised the window it was named for. Dies to a mutant
+    restoring `is_file()` followed by a bare `wav.stat().st_size`, which was
+    the shipped shape in f403396: it raises `FileNotFoundError` out of a module
+    where every other failure is a `Finding`.
+    """
+    session_dir = _session(
+        tmp_path, start=IOS_START, terminal=METRICS, audio={"audio.wav": b"\x00" * 4096}
+    )
+    real_stat = Path.stat
+    seen = 0
+
+    def _vanishing_after_first_look(
+        self: Path, *a: object, **kw: object
+    ) -> os.stat_result:
+        nonlocal seen
+        if self.name == "audio.wav":
+            seen += 1
+            if seen > 1:
+                raise FileNotFoundError(2, "No such file or directory")
+        return real_stat(self, *a, **kw)  # type: ignore[arg-type]
+
+    with patch.object(Path, "stat", _vanishing_after_first_look):
+        report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert seen == 1, "the file was measured more than once, reopening the race"
+    assert report.eligible
+    assert report.measured_bytes == {"audio.wav": 4096}
+
+
+def test_an_unreadable_source_is_distinguished_from_an_absent_one(
+    tmp_path: Path,
+) -> None:
+    """Absent and unreadable call for opposite responses.
+
+    An absent declared source is the producer violating its own contract; an
+    unreadable one is a problem on this machine, and reporting it as a
+    mismatch would send the operator to look at the wrong device. Dies to a
+    mutant that folds any `OSError` into `source_set_mismatch`.
+    """
+    session_dir = _session(
+        tmp_path, start=IOS_START, terminal=METRICS, audio={"audio.wav": b"\x00" * 4096}
+    )
+    real_stat = Path.stat
+
+    def _refusing(self: Path, *a: object, **kw: object) -> os.stat_result:
+        if self.name == "audio.wav":
+            raise PermissionError(13, "Permission denied")
+        return real_stat(self, *a, **kw)  # type: ignore[arg-type]
+
+    with patch.object(Path, "stat", _refusing):
+        report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert not report.eligible
+    assert "source_unreadable" in _codes(report.errors)
+    assert "source_set_mismatch" not in _codes(report.errors)
+
+
+def test_a_directory_where_a_wav_should_be_is_not_measured_as_audio(
+    tmp_path: Path,
+) -> None:
+    """`st_size` on a directory returns a number that is not a byte count of a
+    recording. Dies to a mutant that drops the `S_ISREG` check, which would
+    report the session as complete with a plausible-looking size."""
+    session_dir = _session(tmp_path, start=IOS_START, terminal=METRICS)
+    (session_dir / "audio.wav").mkdir()
+
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert not report.eligible
+    assert "source_unreadable" in _codes(report.errors)
+    assert "audio.wav" not in report.measured_bytes
+
+
+# --------------------------------------------------------------------------
+# "Could not read it" and "it is not there" are different states
+# --------------------------------------------------------------------------
+
+
+def test_a_torn_multibyte_character_costs_one_line_not_the_transcript(
+    tmp_path: Path,
+) -> None:
+    """A crash mid-write can tear an append inside a multi-byte character.
+
+    `read_text()` fails on invalid UTF-8 anywhere in the file, so this shape
+    made an entire transcript unreadable — and `UnicodeDecodeError` is a
+    `ValueError`, not an `OSError`, so it escaped the module's own error
+    handling rather than becoming a finding. Dies to a mutant restoring
+    `path.read_text(encoding="utf-8")`, which raises out of `inspect_session`.
+
+    Found by agent-ios reporting the same shape in the iOS sweep, where the
+    consequence was worse: unreadable resolved to "no terminal record", and
+    that is the branch that appends one.
+    """
+    session_dir = _session(tmp_path, audio={"audio.wav": b"\x00" * 4096})
+    (session_dir / "transcript.jsonl").write_bytes(
+        json.dumps(IOS_START).encode()
+        + b"\n"
+        + json.dumps(METRICS).encode()
+        + b"\n"
+        + b'{"type":"transcript","text":"caf\xc3'
+    )
+
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert report.eligible
+    assert report.terminal_kind == "session_metrics"
+    assert report.measured_bytes == {"audio.wav": 4096}
+    assert "malformed_transcript_lines" in _codes(report.warnings)
+
+
+def test_an_unreadable_transcript_is_not_reported_as_an_absent_one(
+    tmp_path: Path,
+) -> None:
+    """The two states call for opposite responses from a caller.
+
+    `no_transcript` is a start that failed and never becomes ingestible, so
+    retrying it is retrying forever. `transcript_unreadable` may well succeed
+    after a remount or a mode change, so abandoning it discards a recording
+    that was never damaged. Dies to a mutant that returns `no_transcript` from
+    the read-failure branch, which was the shipped shape in f403396.
+    """
+    session_dir = _session(
+        tmp_path, start=IOS_START, terminal=METRICS, audio={"audio.wav": b"\x00" * 4096}
+    )
+    transcript = session_dir / "transcript.jsonl"
+    transcript.chmod(0o000)
+    try:
+        report = inspect_session(session_dir, recordings_dir=tmp_path)
+    finally:
+        transcript.chmod(0o600)
+
+    assert not report.eligible
+    assert "transcript_unreadable" in _codes(report.errors)
+    assert "no_transcript" not in _codes(report.errors), (
+        "an unreadable transcript is not an absent one"
+    )
+
+
+def test_an_absent_transcript_keeps_its_own_permanent_code(tmp_path: Path) -> None:
+    """The other half of the split: this one really never becomes ingestible."""
+    report = inspect_session(
+        _session(tmp_path, marker={"pid": 999_999}), recordings_dir=tmp_path
+    )
+
+    assert _codes(report.errors) == ["no_transcript"]

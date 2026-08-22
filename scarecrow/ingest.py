@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import json
 import logging
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -151,23 +152,43 @@ def _read_transcript(path: Path) -> tuple[dict | None, list[str], list[Finding]]
     start: dict | None = None
     terminals: list[str] = []
     try:
-        raw_lines = path.read_text(encoding="utf-8").splitlines()
+        raw = path.read_bytes()
     except OSError as exc:
+        # Distinct from `no_transcript` on purpose, and the distinction is the
+        # whole point: a directory with no transcript is a start that failed
+        # and never becomes ingestible, while a transcript this machine cannot
+        # read right now may be readable after a remount or a mode change.
+        # One code for both means a caller either retries the permanent case
+        # forever or abandons the transient one.
         return (
             None,
             [],
             [
                 Finding(
                     SEVERITY_ERROR,
-                    "no_transcript",
-                    f"transcript.jsonl could not be read: {exc.strerror or exc}",
+                    "transcript_unreadable",
+                    f"transcript.jsonl exists but could not be read: "
+                    f"{exc.strerror or exc}",
                 )
             ],
         )
 
     malformed = 0
-    for line in raw_lines:
-        if not line.strip():
+    for raw_line in raw.splitlines():
+        if not raw_line.strip():
+            continue
+        # Decoded per line rather than whole-file. `read_text()` fails on any
+        # invalid UTF-8 anywhere in the file, so a single torn append landing
+        # inside a multi-byte character would make an entire transcript
+        # unreadable — and `UnicodeDecodeError` is a `ValueError`, so it does
+        # not even land in the OSError branch above; it escapes the module.
+        # A torn line should cost that line. agent-ios hit the same shape in
+        # the iOS sweep, where the consequence was worse: unreadable became
+        # "no terminal record", which is the branch that appends one.
+        try:
+            line = raw_line.decode("utf-8")
+        except UnicodeDecodeError:
+            malformed += 1
             continue
         try:
             event = json.loads(line)
@@ -231,6 +252,42 @@ def _marker_finding(session_dir: Path, recordings_dir: Path | None) -> Finding |
     )
 
 
+#: Outcome of :func:`_size_of`: the file is genuinely not there.
+_ABSENT = "absent"
+#: Outcome of :func:`_size_of`: something is there but its length could not be
+#: taken. Distinguished from ``_ABSENT`` because they call for opposite
+#: responses — an absent declared source is a contract violation by the
+#: producer, an unreadable one is a problem on this machine.
+_UNREADABLE = "unreadable"
+
+
+def _size_of(wav: Path) -> tuple[str | None, int | str]:
+    """Byte length of *wav*, as ``(problem, value)``.
+
+    A single ``stat()`` rather than ``is_file()`` followed by ``stat()``. The
+    two-step reads more naturally and is wrong here: a receiver inspects a
+    directory that arrived over a transfer, so a file materialising or
+    vanishing between the two calls is ordinary rather than exotic, and the
+    race surfaces as an unhandled ``FileNotFoundError`` escaping a module where
+    every other failure becomes a :class:`Finding`. One syscall, one answer.
+
+    A dangling symlink resolves to ``_ABSENT`` because ``stat()`` follows it,
+    which is the honest reading: the declared file did not come across.
+    """
+    try:
+        st = wav.stat()
+    except FileNotFoundError:
+        return _ABSENT, 0
+    except OSError as exc:
+        return _UNREADABLE, exc.strerror or str(exc)
+    if not stat.S_ISREG(st.st_mode):
+        # A directory or device node where a WAV should be. `st_size` would
+        # return a number, and reporting it as a byte count would be a
+        # measurement of something that is not the recording.
+        return _UNREADABLE, "not a regular file"
+    return None, st.st_size
+
+
 def _measure(
     session_dir: Path, sources: tuple[str, ...]
 ) -> tuple[dict[str, int], tuple[str, ...], list[Finding]]:
@@ -246,7 +303,8 @@ def _measure(
     for source in sources:
         filename = SOURCE_FILENAMES[source]
         wav = session_dir / filename
-        if not wav.is_file():
+        problem, value = _size_of(wav)
+        if problem == _ABSENT:
             findings.append(
                 Finding(
                     SEVERITY_ERROR,
@@ -256,7 +314,17 @@ def _measure(
                 )
             )
             continue
-        measured[filename] = wav.stat().st_size
+        if problem == _UNREADABLE:
+            findings.append(
+                Finding(
+                    SEVERITY_ERROR,
+                    "source_unreadable",
+                    f"{filename} is present but could not be measured: {value}",
+                )
+            )
+            continue
+        assert isinstance(value, int)
+        measured[filename] = value
         if segment_wav_is_incomplete(wav):
             incomplete.append(filename)
 
@@ -264,22 +332,34 @@ def _measure(
         if source in sources:
             continue
         wav = session_dir / filename
-        if wav.is_file():
+        problem, value = _size_of(wav)
+        if problem == _ABSENT:
+            continue
+        if problem == _UNREADABLE:
+            findings.append(
+                Finding(
+                    SEVERITY_ERROR,
+                    "source_unreadable",
+                    f"{filename} is present but could not be measured: {value}",
+                )
+            )
+        else:
             # Undeclared presence is the mirror of undeclared absence and gets
             # the same stable code. Measured anyway: the report says what is
             # there, and suppressing the number would make the finding harder
             # to act on than it needs to be.
-            measured[filename] = wav.stat().st_size
+            assert isinstance(value, int)
+            measured[filename] = value
             if segment_wav_is_incomplete(wav):
                 incomplete.append(filename)
-            findings.append(
-                Finding(
-                    SEVERITY_ERROR,
-                    "source_set_mismatch",
-                    f"{filename} is present but {source!r} is not in the "
-                    f"session's source set",
-                )
+        findings.append(
+            Finding(
+                SEVERITY_ERROR,
+                "source_set_mismatch",
+                f"{filename} is present but {source!r} is not in the "
+                f"session's source set",
             )
+        )
 
     return measured, tuple(incomplete), findings
 
