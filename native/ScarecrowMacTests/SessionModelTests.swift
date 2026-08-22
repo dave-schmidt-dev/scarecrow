@@ -858,6 +858,33 @@ final class SessionModelTests: XCTestCase {
         return Self.firstAction(control.content, depth: 0)
     }
 
+    /// The keyboard shortcut attached to `identifier`, if any.
+    ///
+    /// `.keyboardShortcut` stores its value where `.disabled` does not.
+    /// `.disabled` goes through `_EnvironmentKeyTransformModifier`, which keeps
+    /// the flag inside a closure; `.keyboardShortcut` goes through
+    /// `_EnvironmentKeyWritingModifier<KeyboardShortcut?>`, which holds the
+    /// shortcut as a plain stored `value`. So this one needs no closure trick --
+    /// the walk just has to find it.
+    private func shortcut(_ identifier: String, in view: Any) -> KeyboardShortcut? {
+        guard let control = Self.control(identifier, in: view, enabled: true, depth: 0)
+        else { return nil }
+        return Self.firstShortcut(control.content, depth: 0)
+    }
+
+    private static func firstShortcut(_ value: Any, depth: Int) -> KeyboardShortcut? {
+        guard depth <= depthCap else { return nil }
+        if let shortcut = value as? KeyboardShortcut { return shortcut }
+        let mirror = Mirror(reflecting: value)
+        for child in mirror.children {
+            if let hit = firstShortcut(child.value, depth: depth + 1) { return hit }
+        }
+        if let view = value as? any View, let body = view.probeBody {
+            return firstShortcut(body, depth: depth + 1)
+        }
+        return nil
+    }
+
     private static func firstAction(_ value: Any, depth: Int) -> (@MainActor () -> Void)? {
         guard depth <= depthCap else { return nil }
         let mirror = Mirror(reflecting: value)
@@ -1583,6 +1610,66 @@ final class SessionModelTests: XCTestCase {
                 "the badge for \(phase) does not draw \(phase.systemImage); "
                     + "either it ignores the phase's symbol, or StatusBadge's "
                     + "modifiers changed and this replica needs the same edit"
+            )
+        }
+    }
+
+    /// `.keyboardShortcut(.return)` does not mean Return.
+    ///
+    /// `keyboardShortcut(_:modifiers:)` defaults `modifiers` to `.command`, so
+    /// the Start button is bound to Command-Return. The bare-Return binding is a
+    /// different value -- `KeyboardShortcut.defaultAction`, whose `modifiers` is
+    /// empty -- and the two are not equal. This test asserts the shortcut that
+    /// is actually there, so that changing it to `.defaultAction` (or to
+    /// anything else) has to be a decision somebody makes on purpose rather than
+    /// a silent drift away from what this row of the backlog claimed for months.
+    ///
+    /// The absence half is not a separate walk: the same helper that finds
+    /// Start's shortcut returns nil for every other control, so a blind walk
+    /// fails the presence assertion before it can pass the absence ones.
+    @MainActor
+    func testTheOnlyKeyboardShortcutIsCommandReturnOnStart() {
+        let model = SessionModel()
+        let window = SessionView(model: model)
+        let menu = MenuBarStatusView(model: model)
+
+        guard let start = shortcut(SessionAccessibilityID.start, in: window) else {
+            return XCTFail("the Start button offers no reachable keyboard shortcut")
+        }
+        XCTAssertEqual(
+            start, KeyboardShortcut(.return),
+            "Start's shortcut changed; if that was deliberate, change this line too"
+        )
+        XCTAssertEqual(
+            start.modifiers, .command,
+            """
+            Start is bound to Command-Return, not Return. \
+            `.keyboardShortcut(.return)` defaults modifiers to .command; \
+            bare Return would be `.keyboardShortcut(.defaultAction)`.
+            """
+        )
+        XCTAssertNotEqual(
+            start, .defaultAction,
+            "if Start became the default button, this test should say so rather than still pass"
+        )
+
+        // Every control named here is unconditionally present in the view it is
+        // paired with, and that is asserted first. Without it, `shortcut` could
+        // return nil because the walk never reached the control at all and the
+        // absence assertions would pass against a view with no buttons in it.
+        let unshortcut: [(String, Any)] = [
+            (SessionAccessibilityID.stop, window),
+            (SessionAccessibilityID.menuRecord, menu),
+            (SessionAccessibilityID.menuStop, menu)
+        ]
+        for (identifier, view) in unshortcut {
+            XCTAssertTrue(
+                offers(identifier, in: view),
+                "\(identifier) is not reachable, so its shortcut assertion below proves nothing"
+            )
+            XCTAssertNil(
+                shortcut(identifier, in: view),
+                "\(identifier) grew a keyboard shortcut that nothing documents"
             )
         }
     }
