@@ -34,6 +34,32 @@ prior grant cannot explain the clean result. Its only three `tccd` lines carry
 no `service=` at all — they are `syspolicyd`'s Gatekeeper launch assessment, not
 a privacy authorization.
 
+## The negative control, and why the CLI number is worthless
+
+A read that succeeds is consistent with two very different worlds: the path is
+ungated, or **this identity can read anything and the probe cannot detect a
+denial at all**. So `read_launchd_plist` is paired with a read that must FAIL —
+`~/Library/Application Support/com.apple.TCC/TCC.db`, gated behind Full Disk
+Access, which is not promptable from a process and so leaves nothing behind.
+
+It caught a false green on its first run:
+
+| identity | plist read | control read | verdict |
+|---|---|---|---|
+| CLI (Terminal's TCC) | ok, 2883 B | **READ 143360 B** | **uninformative** — the terminal holds FDA |
+| signed `.app` | ok, 2883 B | denied, `EPERM` | **evidence** — the instrument can see a refusal |
+
+The CLI reads the plist fine, and that fact proves nothing whatsoever, because
+that same identity also reads the TCC database. Anyone measuring this from a
+terminal — the obvious way to do it — gets a clean pass and a conclusion they
+have not earned. Only the `.app` row is evidence.
+
+The control's verdict is **inverted and reported inverted**: `ok: true` means
+the read was correctly refused. Reporting a denial as `ok: false` would drag
+`allOK` false on a healthy run. As it stands the CLI run now reports
+`allOK: false` — correct, and the point: that run cannot answer the question
+it was asked.
+
 ## The actionable rule
 
 `stat()` and `AF_UNIX connect()` into a TCC-protected directory are **not**
@@ -41,6 +67,15 @@ gated. Directory **enumeration** is. So the Swift client must be handed the
 socket path and dial it directly; a client that lists `.state/` to "find" the
 socket converts a zero-prompt architecture into one that prompts for the user's
 entire Documents folder.
+
+**A file-content read outside the protected tree is also free** — measured on
+`~/Library/LaunchAgents/local.speechd.plist`, which is what the runtime
+self-heal needs. Stated narrowly on purpose: that file is very likely not
+TCC-protected at all, so the result says nothing about a content read *inside*
+`~/Documents`. Writing the broader rule would be claiming a measurement that
+was not taken. The protected-tree case is a stage away (`PROBE_PROTECTED_READ=1`)
+and is opt-in because it prompts if the answer is "gated", and hangs if nobody
+is at the keyboard.
 
 Both TCC grants created by this spike were reset afterwards
 (`tccutil reset SystemPolicyDocumentsFolder …`), so the machine is as found.
@@ -190,13 +225,21 @@ here TCC gates, and leaving it on meant every build prompted the user and left
 a real Documents grant behind. Its finding is recorded above and does not need
 re-deriving.
 
-### Not settled by this
+### Settled 2026-08-22: a file-content read IS TCC-free under the signed app
 
-`SpeechStackEndpoint.swift` is the reusable artifact — it is written to be
-lifted into the real app unchanged. What remains open is a **runtime** read of
-the launchd plist, which would let the app self-heal after a daemon reinstall
-with no rebuild. That is gated on measuring whether a file-content read under a
-signed bundle is TCC-free. `stat` and `connect` were measured; a content read
-was not, and `~/Library/LaunchAgents` being unprotected is currently an
-assumption, not a measurement. Build-time stamping needs no such measurement,
-which is why it ships first.
+`SpeechStackEndpoint.swift` is the reusable artifact — written to be lifted
+into the real app unchanged. The open question was a **runtime** read of the
+launchd plist, which would let the app self-heal after a daemon reinstall with
+no rebuild. `stat` and `connect` were measured; a content read was not, and
+"`~/Library/LaunchAgents` is unprotected" was an assumption.
+
+Measured. Under the signed `.app`, `Data(contentsOf:)` on
+`~/Library/LaunchAgents/local.speechd.plist` returns 2883 B and parses to the
+correct `Sockets.Listener.SockPathName`, agreeing with the stamped value. Zero
+prompts, zero grants, nothing in `TCC.db` for the probe's bundle id.
+
+**The result only means something because of the negative control**, and the
+control immediately proved its worth — see below. A runtime read is therefore
+viable. It is still not wired in: measuring that it *can* work is separate
+from deciding it *should* replace build-time stamping, and that decision wants
+its own entry.

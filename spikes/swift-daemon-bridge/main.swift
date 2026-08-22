@@ -308,6 +308,100 @@ stage("stat_socket") {
     return "mode \(String(st.st_mode & 0o7777, radix: 8)) uid \(st.st_uid) socket=\(isSock)"
 }
 
+// ---------------------------------------------------------------------------
+// Is a FILE-CONTENT read under this identity TCC-free?
+//
+// `stat` and `connect` were already measured and are not gated; enumeration
+// is. A content read sits between them and was never measured, so
+// "~/Library/LaunchAgents is unprotected" has been an assumption. It matters
+// because a runtime read of the launchd plist would let the app self-heal
+// after a daemon reinstall instead of needing a rebuild to re-stamp.
+//
+// This stage MEASURES; it deliberately does not change how the endpoint is
+// resolved. Resolution above still goes UserDefaults -> build-time stamp.
+// Switching to a runtime read is a separate decision that wants this result
+// first.
+// ---------------------------------------------------------------------------
+let launchdPlist = ProcessInfo.processInfo.environment["LAUNCHD_PLIST"]
+    ?? (NSHomeDirectory() as NSString)
+        .appendingPathComponent("Library/LaunchAgents/local.speechd.plist")
+
+stage("read_launchd_plist") {
+    let data = try Data(contentsOf: URL(fileURLWithPath: launchdPlist))
+    let obj = try PropertyListSerialization.propertyList(
+        from: data, options: [], format: nil)
+    guard let dict = obj as? [String: Any],
+          let sockets = dict["Sockets"] as? [String: Any],
+          let listener = sockets["Listener"] as? [String: Any],
+          let sockPath = listener["SockPathName"] as? String
+    else {
+        throw ProbeError("read \(data.count) B but Sockets.Listener.SockPathName is absent")
+    }
+    // Divergence between the runtime read and the resolved (stamped) value is
+    // the exact self-heal case this would serve, so report it rather than
+    // just reporting that the read worked.
+    let agrees = sockPath == socketPath
+    return "\(data.count) B read; SockPathName=\(sockPath); "
+        + "agrees_with_resolved=\(agrees)"
+}
+
+// NEGATIVE CONTROL, and the reason this measurement means anything.
+//
+// A successful read above is consistent with two very different worlds: the
+// path is genuinely ungated, OR this identity can read anything and the probe
+// cannot detect a denial at all. Without a read that MUST fail, the stage
+// above is an instrument with no demonstrated ability to report the thing it
+// is looking for.
+//
+// TCC.db is gated behind Full Disk Access, which is not user-promptable from
+// a process — it is granted only in System Settings. So this is expected to
+// fail with EPERM, silently, leaving no grant behind and the machine as
+// found. `ok: true` here does NOT mean success: it means this identity holds
+// FDA and every other TCC result in this report is uninformative.
+//
+// Its verdict is INVERTED against every other stage here, so it is reported
+// inverted too: `ok: true` means the read was correctly denied and the
+// instrument works. Reporting a denial as `ok: false` would drag `allOK` to
+// false on a perfectly healthy run — a false red, and the same defect class
+// this whole probe is written to avoid.
+stage("read_protected_control_denied_as_expected") {
+    let tccDB = (NSHomeDirectory() as NSString)
+        .appendingPathComponent("Library/Application Support/com.apple.TCC/TCC.db")
+    do {
+        let data = try Data(contentsOf: URL(fileURLWithPath: tccDB))
+        throw ProbeError(
+            "READ \(data.count) B — CONTROL DID NOT FAIL. This identity holds "
+            + "Full Disk Access, so read_launchd_plist proves nothing about TCC "
+            + "under it. Treat this run's TCC verdict as uninformative.")
+    } catch let e as ProbeError {
+        throw e  // the unexpected-success case above, not a denial
+    } catch {
+        return "denied as expected (\(error)) — the instrument can see a TCC "
+            + "refusal under this identity, so read_launchd_plist is evidence"
+    }
+}
+
+// OPT-IN for the same reason the enumeration stage is: this one reads a file
+// INSIDE the TCC-protected tree, and if content reads there are gated it
+// prompts and leaves a real Documents grant behind. Unattended, it would also
+// hang on a dialog nobody is awake to answer.
+//
+// It exists because `read_launchd_plist` does NOT settle the protected-tree
+// case: ~/Library/LaunchAgents is very likely not protected at all, so a
+// successful read there says nothing about ~/Documents. Set
+// PROBE_PROTECTED_READ=1 at a keyboard to close that gap, and reset the grant
+// afterwards with `tccutil reset SystemPolicyDocumentsFolder <bundle-id>`.
+if ProcessInfo.processInfo.environment["PROBE_PROTECTED_READ"] != nil {
+    stage("read_file_in_protected_dir") {
+        // A known exact path -- never a name discovered by enumerating, which
+        // is the call that actually costs a prompt.
+        let probeFile = (stateDir as NSString).appendingPathComponent("gpu.lock")
+        let data = try Data(contentsOf: URL(fileURLWithPath: probeFile))
+        return "\(data.count) B read from \(probeFile) — a content read inside "
+            + "the protected tree is NOT gated"
+    }
+}
+
 // OPT-IN, not opt-out. This stage is the one that costs something: it is the
 // only call here that TCC gates, so running it prompts the user and leaves a
 // real Documents-folder grant behind on a machine that had none. The finding
