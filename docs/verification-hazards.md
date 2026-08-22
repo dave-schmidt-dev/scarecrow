@@ -2,8 +2,9 @@
 
 > A result with the right *shape* is not a result.
 
-Six times in one night, this project produced a verdict from an instrument that
-was not looking at the thing being tested — and in four of those the verdict had
+Seven times in one night, this project produced — or came within one commit of
+producing — a verdict from an instrument that was not looking at the thing being
+tested — and in four of those the verdict had
 the shape everyone expected, so it read as evidence.  This file exists because
 the pattern is not memorable on its own: each instance looks like a local slip,
 and only the tally makes it look like a class.
@@ -66,6 +67,18 @@ audits a result that matches the hypothesis:
    conclusion — "identical shape, same hole, two sites" — would have produced a
    new API for both paths when the fix was a one-line copy from the sibling.
 
+7. **An extraction left its own call site uncovered, and the suite went greener
+   for it.** `main()`'s teardown block was inlined where no test could reach it;
+   lifting it out as `run_console_teardown(app)` made nine tests possible and
+   the coverage real.  What none of them touched was the one line left behind.
+   Changing `finally:` to `else:` in `main()` would have left every one of those
+   nine green while the normal quit still worked and *every interrupt* — Ctrl+C,
+   SIGTERM, SIGHUP, the paths the block exists for — skipped cleanup entirely.
+   Caught before the commit by running that exact mutant, and closed by two
+   structural tests that parse `main()` and assert the call is in `finalbody`.
+   Extraction converts a coverage gap into a smaller, better-hidden one: the
+   part that got easy to test is not the part that was risky.
+
 ## Before believing a verdict
 
 - **Confirm the instrument moved.** Read the mutated file, not the diff you
@@ -78,6 +91,9 @@ audits a result that matches the hypothesis:
 - **Never conclude from a search's silence** without checking that the pattern
   could match the thing you claim is missing.  Search for the assignment as well
   as the declaration, the call site as well as the signature.
+- **After extracting for testability, mutate the seam you left behind.** The
+  new tests cover the new function; nothing yet covers the fact that anything
+  still calls it, or calls it on the path that mattered.
 - **Prefer the artifact over the summary.** Reading a clause rather than a
   description of it, call sites rather than a signature, and the log rather than
   the tally, has caught more here than any amount of re-reasoning.
