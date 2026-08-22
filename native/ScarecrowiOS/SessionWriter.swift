@@ -373,7 +373,7 @@ public final class IOSSessionWriter {
         try manager.createDirectory(
             at: recordingsRoot,
             withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
+            attributes: RecordingsLocation.directoryAttributes
         )
         let base = IOSSessionWriter.directoryFormatter.string(from: date)
         var candidate = base
@@ -389,7 +389,7 @@ public final class IOSSessionWriter {
             try manager.createDirectory(
                 at: directory,
                 withIntermediateDirectories: false,
-                attributes: [.posixPermissions: 0o700]
+                attributes: RecordingsLocation.directoryAttributes
             )
         } catch {
             throw SessionWriterError.startFailed(code: "session_dir_create_failed", detail: candidate)

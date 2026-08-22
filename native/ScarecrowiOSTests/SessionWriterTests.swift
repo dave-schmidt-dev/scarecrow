@@ -369,4 +369,38 @@ final class SessionWriterTests: XCTestCase {
         XCTAssertFalse(report.cleanClose)
         XCTAssertEqual(report.errors, ["stop_without_start"])
     }
+
+    /// The protection class is pinned, not inherited.  Asserted on a file
+    /// inside the session directory as well as on the directory itself,
+    /// because the whole reason for setting it on the directory is that files
+    /// created inside pick it up — an assertion on the directory alone would
+    /// prove the call was made and nothing about what it reached.
+    func testRecordingsArePinnedToUntilFirstUnlock() throws {
+        let writer = makeWriter()
+        let directory = try writer.start()
+        defer { _ = writer.stop() }
+
+        // Checked everywhere, including where the class cannot be observed:
+        // this is the decision itself, so moving it becomes a test failure with
+        // the reason attached rather than a silent change of posture.
+        XCTAssertEqual(RecordingsLocation.fileProtection, .completeUntilFirstUserAuthentication)
+
+        let manager = FileManager.default
+        let directoryClass = try manager.attributesOfItem(atPath: directory.path)[.protectionKey]
+        try XCTSkipIf(
+            directoryClass == nil,
+            "this platform does not report a protection class; the assertion would pass vacuously"
+        )
+        XCTAssertEqual(
+            directoryClass as? FileProtectionType,
+            .completeUntilFirstUserAuthentication
+        )
+        let transcript = directory.appendingPathComponent("transcript.jsonl")
+        XCTAssertEqual(
+            try manager.attributesOfItem(atPath: transcript.path)[.protectionKey] as? FileProtectionType,
+            .completeUntilFirstUserAuthentication,
+            "a file created inside the directory did not pick up its class"
+        )
+    }
+
 }

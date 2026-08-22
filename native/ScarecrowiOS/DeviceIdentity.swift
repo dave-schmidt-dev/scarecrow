@@ -8,6 +8,28 @@ import Foundation
 /// A synchronisation daemon relocating a file under an open writer is INV-5 with
 /// the operating system as the offending tool.
 enum RecordingsLocation {
+    /// Until First Unlock, pinned rather than inherited.
+    ///
+    /// This is already what iOS gives an app that declares nothing, so pinning
+    /// it changes no behaviour today.  It is written down because the default
+    /// is the platform's to change and this one is a decision: a recorder that
+    /// took Complete Protection would stop recording when the screen locked,
+    /// and would lose unattended upload outright, because the CloudKit daemon
+    /// reads the archive at a time of its choosing with nobody holding the
+    /// phone.  The cost accepted in exchange is that a powered-on phone, taken
+    /// after its owner has unlocked it once, has readable recordings.
+    ///
+    /// Set on the directory rather than per file: on iOS the protection class
+    /// of a directory is the default for files created inside it, so this
+    /// reaches the transcript, the WAVs, and the `.active` marker without
+    /// putting a `setAttributes` call in a write path.
+    static let fileProtection: FileProtectionType = .completeUntilFirstUserAuthentication
+
+    static let directoryAttributes: [FileAttributeKey: Any] = [
+        .posixPermissions: 0o700,
+        .protectionKey: fileProtection,
+    ]
+
     static func root() throws -> URL {
         let base = try FileManager.default.url(
             for: .applicationSupportDirectory,
@@ -16,7 +38,18 @@ enum RecordingsLocation {
             create: true
         )
         var root = base.appendingPathComponent("Recordings", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: root,
+            withIntermediateDirectories: true,
+            attributes: directoryAttributes
+        )
+        // Also applied to a root that already exists, so a container created by
+        // a build that pinned nothing is corrected rather than left inheriting
+        // whatever the default was on the day it was made.
+        try? FileManager.default.setAttributes(
+            [.protectionKey: fileProtection],
+            ofItemAtPath: root.path
+        )
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try? root.setResourceValues(values)
