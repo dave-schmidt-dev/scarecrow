@@ -77,7 +77,11 @@ private struct SessionControls: View {
     }
 }
 
-private struct StatusBadge: View {
+// Internal rather than private so it can be rendered on its own. Rendering the
+// whole `SessionView` cannot prove the badge consults the phase: the status
+// message and the control row differ per phase too, so a badge hard-coded to a
+// constant still produced six distinct images and survived the mutation.
+struct StatusBadge: View {
     @ObservedObject var model: SessionModel
 
     var body: some View {
@@ -148,7 +152,10 @@ public struct SettingsView: View {
     }
 }
 
-private extension SessionPhase {
+// Internal rather than private: `displayName` and `systemImage` are the two
+// switches where a phase can render as another phase, and a `private` extension
+// is invisible even to `@testable import`.
+extension SessionPhase {
     var displayName: String {
         switch self {
         case .ready: "Ready"

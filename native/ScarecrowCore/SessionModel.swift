@@ -3,7 +3,10 @@ import Combine
 
 /// The shell-level lifecycle. Capture and post-processing workers are added in
 /// later milestones; this model only exposes their user-visible state.
-public enum SessionPhase: Equatable, Sendable {
+/// `CaseIterable` so the view tests can assert *every* phase renders and has its
+/// own label, and so a seventh phase fails those tests until someone gives it
+/// one, rather than quietly rendering as whatever the switch falls through to.
+public enum SessionPhase: Equatable, Sendable, CaseIterable {
     case ready
     case idle
     case recording

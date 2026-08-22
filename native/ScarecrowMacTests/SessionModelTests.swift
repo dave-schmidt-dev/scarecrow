@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import ScarecrowMac
 
@@ -156,4 +157,143 @@ final class SessionModelTests: XCTestCase {
         XCTAssertEqual(model.phase, .idle)
         XCTAssertNil(model.recoveryMessage)
     }
+
+    // MARK: - Rendered state
+
+    /// Builds a model in `phase`, and fails rather than returning the wrong one.
+    /// A helper that silently produced the wrong state would make every
+    /// assertion below a statement about something else.
+    private func model(in phase: SessionPhase) -> SessionModel {
+        let model = SessionModel()
+        switch phase {
+        case .ready:
+            break
+        case .idle:
+            model.markIdle()
+        case .recording:
+            model.startRecording()
+        case .paused:
+            model.startRecording()
+            model.pauseRecording()
+        case .degraded:
+            model.startRecording()
+            model.markDegraded("Bridge unavailable")
+        case .postprocessing:
+            model.startRecording()
+            model.stopRecording()
+        }
+        XCTAssertEqual(model.phase, phase, "helper built the wrong phase")
+        return model
+    }
+
+    /// Raw pixels, not a TIFF or PNG wrapper, so the comparison is about what
+    /// was drawn and not about container metadata.
+    private func renderedPixels(_ model: SessionModel) -> Data? {
+        let renderer = ImageRenderer(content: SessionView(model: model))
+        renderer.scale = 1
+        guard let image = renderer.cgImage, let pixels = image.dataProvider?.data else {
+            return nil
+        }
+        return pixels as Data
+    }
+
+    /// Snapshot coverage for the six shell states: each one renders, and none of
+    /// them renders as another.
+    ///
+    /// This is deliberately the weaker of the two view assertions. `SessionView`
+    /// draws the phase badge, the status message and sometimes a recovery label,
+    /// so two phases differ for more than one reason and this test cannot say
+    /// which. What it does catch is a view that stopped consulting the phase at
+    /// all, and a phase that fails to render — neither of which the state-machine
+    /// tests can see, because they never build a view.
+    /// `testEveryPhaseHasItsOwnLabelAndSymbol` is where the precision lives.
+    func testEveryPhaseRendersAndNoTwoPhasesRenderAlike() {
+        var renders: [SessionPhase: Data] = [:]
+
+        for phase in SessionPhase.allCases {
+            guard let pixels = renderedPixels(model(in: phase)) else {
+                XCTFail("\(phase) did not render")
+                continue
+            }
+            XCTAssertFalse(pixels.isEmpty, "\(phase) rendered an empty image")
+            renders[phase] = pixels
+        }
+
+        XCTAssertEqual(renders.count, SessionPhase.allCases.count)
+        for (phase, pixels) in renders {
+            for (other, otherPixels) in renders where other != phase {
+                XCTAssertNotEqual(
+                    pixels,
+                    otherPixels,
+                    "\(phase) and \(other) render identically"
+                )
+            }
+        }
+    }
+
+    /// The badge is the one element whose entire job is to show the phase, so
+    /// it is rendered alone. Found by mutation: hard-coding
+    /// `Label("Scarecrow", systemImage: "circle")` survived both tests above,
+    /// because `SessionView` also draws a per-phase status message and a
+    /// per-phase control row and stayed distinct without the badge.
+    func testTheStatusBadgeActuallyConsultsThePhase() {
+        var renders: [SessionPhase: Data] = [:]
+
+        for phase in SessionPhase.allCases {
+            let renderer = ImageRenderer(content: StatusBadge(model: model(in: phase)))
+            renderer.scale = 1
+            guard let image = renderer.cgImage, let pixels = image.dataProvider?.data else {
+                XCTFail("the badge did not render for \(phase)")
+                continue
+            }
+            renders[phase] = pixels as Data
+        }
+
+        XCTAssertEqual(renders.count, SessionPhase.allCases.count)
+        for (phase, pixels) in renders {
+            for (other, otherPixels) in renders where other != phase {
+                XCTAssertNotEqual(
+                    pixels,
+                    otherPixels,
+                    "the badge draws \(phase) and \(other) the same"
+                )
+            }
+        }
+    }
+
+    /// The two switches a phase can be rendered wrong by. Driven from
+    /// `allCases`, so a seventh phase fails here until it is given a label
+    /// rather than inheriting one.
+    func testEveryPhaseHasItsOwnLabelAndSymbol() {
+        let expected: [SessionPhase: (label: String, symbol: String)] = [
+            .ready: ("Ready", "circle"),
+            .idle: ("Idle", "circle"),
+            .recording: ("Recording", "record.circle"),
+            .paused: ("Paused", "pause.circle"),
+            .degraded: ("Degraded", "exclamationmark.triangle"),
+            .postprocessing: ("Post-processing", "gearshape")
+        ]
+
+        XCTAssertEqual(
+            expected.count,
+            SessionPhase.allCases.count,
+            "a phase exists that this table does not describe"
+        )
+
+        for phase in SessionPhase.allCases {
+            guard let want = expected[phase] else {
+                XCTFail("no expectation for \(phase)")
+                continue
+            }
+            XCTAssertEqual(phase.displayName, want.label)
+            XCTAssertEqual(phase.systemImage, want.symbol)
+        }
+
+        // `.ready` and `.idle` deliberately share a symbol, so distinctness has
+        // to be claimed for the labels alone — asserting it over the pairs would
+        // pass on a table where every phase drew the same circle.
+        let labels = SessionPhase.allCases.map(\.displayName)
+        XCTAssertEqual(labels.count, Set(labels).count, "two phases share a label")
+    }
+
 }
