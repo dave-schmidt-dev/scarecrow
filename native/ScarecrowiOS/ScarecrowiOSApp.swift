@@ -86,7 +86,6 @@ struct ScarecrowiOSApp: App {
             .task {
                 capture.bind(to: sessionModel)
                 backlog.observe(ScarecrowiOSApp.activity)
-                await backlog.refresh()
             }
         }
     }

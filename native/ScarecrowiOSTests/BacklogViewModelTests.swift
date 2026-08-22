@@ -12,9 +12,11 @@ final class BacklogViewModelTests: XCTestCase {
         var outcomes: [DeletionOutcome] = []
         private(set) var deleteCalls: [(id: String, confirmed: Bool)] = []
         private(set) var catalogCalls = 0
+        private(set) var askedAbout: Set<String> = []
 
         func catalog(protectedDataAvailable: Bool, interrupted: Set<String>) async -> SessionCatalog {
             catalogCalls += 1
+            askedAbout = interrupted
             return catalogs.count > 1 ? catalogs.removeFirst() : (catalogs.first
                 ?? SessionCatalog(entries: [], root: .listed))
         }
@@ -351,6 +353,26 @@ final class BacklogViewModelTests: XCTestCase {
 
         XCTAssertEqual(source.catalogCalls, before)
         XCTAssertNotNil(backlog.transfer.line, "and it still said what it was doing")
+    }
+
+    /// The badge for a session that ended without closing comes from
+    /// `interrupted`, and only the screen knows that set.  A re-read triggered
+    /// by an orphan notice does not carry it unless it is remembered — and a
+    /// refresh that arrived without it would take every one of those badges off
+    /// while doing the job of keeping the screen current.
+    func testARereadNobodyAskedForStillKnowsWhichSessionsWereInterrupted() async {
+        let source = FakeSource()
+        let backlog = model(source)
+        let activity = TransferActivity()
+
+        await backlog.refresh(interrupted: ["2026-08-22_04-00-00"])
+        activity.record(BacklogNotice.orphanedInCloud(sessionID: "s"))
+        await backlog.absorb(activity)
+
+        XCTAssertEqual(
+            source.askedAbout, ["2026-08-22_04-00-00"],
+            "the re-read forgot which sessions had ended without closing"
+        )
     }
 
     private func eventually(

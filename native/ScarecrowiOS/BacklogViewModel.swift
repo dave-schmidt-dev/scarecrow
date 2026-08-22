@@ -287,6 +287,12 @@ public final class BacklogViewModel: ObservableObject {
     private let source: (any SessionCatalogSource)?
     private let protectedDataReader: @MainActor () -> Bool
     private var seenCatalogChanges = 0
+    /// Remembered so a re-read the screen did not ask for carries the same
+    /// question the screen last asked.  `interrupted` decides which sessions
+    /// are badged as having ended without closing, and a refresh that arrived
+    /// without it would take every one of those badges off — a fact dropped by
+    /// a code path whose job was to keep the screen current.
+    private var lastInterrupted: Set<String> = []
 
     public init(
         source: (any SessionCatalogSource)?,
@@ -303,6 +309,7 @@ public final class BacklogViewModel: ObservableObject {
     }
 
     public func refresh(interrupted: Set<String> = []) async {
+        lastInterrupted = interrupted
         guard let source else {
             // Entries are left exactly as they are, for the same reason an
             // unreadable root leaves them: this is a phone that could not be
@@ -359,7 +366,7 @@ public final class BacklogViewModel: ObservableObject {
         // is the queue's, so it also survives this view model being replaced.
         guard snapshot.catalogChanges != seenCatalogChanges else { return }
         seenCatalogChanges = snapshot.catalogChanges
-        await refresh()
+        await refresh(interrupted: lastInterrupted)
     }
 
     /// Asks. The queue decides whether that is enough.
