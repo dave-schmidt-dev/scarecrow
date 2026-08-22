@@ -686,6 +686,25 @@ came from a read that substituted anything must be re-derived from source or
 not written at all.  Provenance decides which rule applies, and the two do not
 overlap once it does.
 
+**And "the write is not idempotent" is now two different problems, which is
+agent-mac's refinement and worth keeping apart.**  This clause opened by saying
+derived names give idempotent addressing but not an idempotent write.  True,
+but the write can fail to be idempotent for two unrelated reasons, and they
+take opposite remedies:
+
+- *Mechanically*, because a record built fresh from a derived id carries no
+  change tag and the default policy compares tags.  This is what `.allKeys`
+  fixes, and it is the whole of T9.1's original subject.
+- *Semantically*, because a field in the record came from a read that
+  substituted a value for something it could not parse.  `.allKeys` does not
+  fix this and is the instrument of the damage: it writes the substitute over
+  the real value with full confidence.
+
+So `.allKeys` is the answer to the first and the hazard in the second, and a
+reader who has collapsed them will reach for it in the case where it does the
+harm.  Provenance is what tells them apart, which is why the partition is
+stated in terms of provenance rather than of record type.
+
 **T9.2 — `serverRecordChanged` is not a conflict under this schema.**  The
 name carries the manifest digest and the chunk index, so a record sitting under
 that name was produced from these bytes.  There is nothing to merge and nothing
