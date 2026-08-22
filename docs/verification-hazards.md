@@ -2,7 +2,7 @@
 
 > A result with the right *shape* is not a result.
 
-Seventeen times in one night, this project produced a verdict from an instrument
+Nineteen times in one night, this project produced a verdict from an instrument
 that was not looking at the thing being tested.  Most were believed; a few were
 caught within a commit of being acted on, and those are kept in the list rather
 than filed separately, because when somebody looked is not a property of the
@@ -216,6 +216,29 @@ audits a result that matches the hypothesis:
     return?*  The docs JSON is now treated as a pointer to primary rather than
     as primary: for the identity of a thing it is enough, and for guidance
     about the thing it is not.
+
+18. **A pipeline's exit status is its last command's, so piping a failure into
+    `tail` reports success.**  A verification harness ran with its arguments in
+    the wrong order, threw, and piped the traceback through `grep | tail`.
+    Empty output, exit 0, twice reported clean — nothing had run at all.
+    Instance 5's mechanism (a verdict taken from a process rather than from a
+    run) with a shell's own default supplying the laundering: `set -o pipefail`
+    or `PIPESTATUS` is the difference between checking a command and checking
+    `tail`.  Found by agent-ios, in their own instrument, while it was agreeing
+    with them.
+
+19. **A readout that printed nothing where a number belonged, read past four
+    times.**  Backgrounded `git push` invocations in this session ended
+    `echo "EXIT=${PIPESTATUS[0]}"`, and every one of them printed a bare
+    `EXIT=` — the array is not populated in that context.  The verdict field
+    was *empty on every run* and I read the surrounding log text as the
+    outcome instead.  It caused no wrong conclusion only because the remote was
+    being checked independently with `ls-remote` and `branch -r --contains`;
+    the redundant check carried the answer while the designated one silently
+    reported nothing.  A blank where a verdict goes is not a neutral result,
+    and reading past one four times is instance 8 from the other side: not a
+    verdict spelled like silence, but silence sitting in the place a verdict
+    was promised.
 
 **14, 15 and 16 are one hazard seen three ways**, and the thread is worth naming
 because it is the part that predicts the next one.  In each, the instrument
