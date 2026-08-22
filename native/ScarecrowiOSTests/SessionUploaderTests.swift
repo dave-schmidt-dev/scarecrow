@@ -57,7 +57,8 @@ final class SessionUploaderTests: XCTestCase {
         }
 
         func saveChunk(
-            _ n: Int, at url: URL, sessionID: String, onPersisted: @Sendable (String) -> Void
+            _ n: Int, at url: URL, sessionID: String, manifestDigest: String,
+            onPersisted: @Sendable (String) -> Void
         ) async throws {
             chunkURLsAtSaveTime[n] = url
             fileExistedAtSaveTime[n] = FileManager.default.fileExists(atPath: url.path)
@@ -70,7 +71,9 @@ final class SessionUploaderTests: XCTestCase {
             existing.insert(n)
         }
 
-        func chunkExists(_ n: Int, sessionID: String) async -> RecordLookup { existsAnswer }
+        func chunkExists(_ n: Int, sessionID: String, manifestDigest: String) async -> RecordLookup {
+            existsAnswer
+        }
 
         func acknowledgment(sessionID: String) async -> AcknowledgmentLookup {
             defer { acknowledgmentCalls += 1 }
@@ -456,6 +459,33 @@ final class SessionUploaderTests: XCTestCase {
 
         let names = try FileManager.default.contentsOfDirectory(atPath: staging.path)
         XCTAssertEqual(names, ["2026-08-21_15-04-05.upload.json"], "staged chunks outlived their upload")
+    }
+
+    // MARK: - Names both sides derive
+
+    func testAChunkNameChangesWhenTheSealDoesAndNotOtherwise() async throws {
+        // T9.  Same seal must reuse the name, or a re-upload becomes a second
+        // copy billed against the user's quota; a different seal must not,
+        // or a new build overwrites a chunk the old manifest still points at
+        // and the Mac reassembles a mixture of two seals.
+        let a = "aaaaaaaaaaaaaaaabbbbbbbb"
+        let b = "aaaaaaaaaaaaaaaacccccccc"
+        let c = "zzzzzzzzzzzzzzzzbbbbbbbb"
+        XCTAssertEqual(
+            UploadNaming.chunkRecordName(sessionID: "s", manifestDigest: a, n: 7),
+            UploadNaming.chunkRecordName(sessionID: "s", manifestDigest: b, n: 7),
+            "the name is keyed on a prefix; digests sharing it are the same seal for naming"
+        )
+        XCTAssertNotEqual(
+            UploadNaming.chunkRecordName(sessionID: "s", manifestDigest: a, n: 7),
+            UploadNaming.chunkRecordName(sessionID: "s", manifestDigest: c, n: 7)
+        )
+        XCTAssertNotEqual(
+            UploadNaming.chunkRecordName(sessionID: "s", manifestDigest: a, n: 7),
+            UploadNaming.chunkRecordName(sessionID: "s", manifestDigest: a, n: 8)
+        )
+        // The acknowledgment asks a different question and is not qualified.
+        XCTAssertEqual(UploadNaming.ackRecordName(sessionID: "s"), "ack-s")
     }
 
     // MARK: - Helpers

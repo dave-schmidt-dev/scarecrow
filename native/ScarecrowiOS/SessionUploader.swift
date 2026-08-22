@@ -48,7 +48,25 @@ public enum TransportRefusal: Error, Equatable, Sendable {
 /// billed against the user's quota (T7).
 public enum UploadNaming {
     public static func manifestRecordName(sessionID: String) -> String { "manifest-\(sessionID)" }
-    public static func chunkRecordName(sessionID: String, n: Int) -> String { "chunk-\(sessionID)-\(n)" }
+
+    /// The manifest digest is in the name, not only in a field (T9).  The name
+    /// is derived from the session; the *contents* are determined by the
+    /// session and the seal, and those coincide only while the sealer is fixed.
+    /// A backlog session can be days old — long enough to straddle an app
+    /// update that changes the manifest — and under a session-only name the new
+    /// build would overwrite chunk 7 with different bytes under the name the
+    /// old manifest still points at.  Deterministic reseal means same digest,
+    /// same name, so this costs nothing in the normal case: names diverge only
+    /// when bytes do.
+    public static func chunkRecordName(sessionID: String, manifestDigest: String, n: Int) -> String {
+        "chunk-\(sessionID)-\(manifestDigest.prefix(16))-\(n)"
+    }
+
+    /// The acknowledgment deliberately is *not* digest-qualified.  The question
+    /// it answers is "has any seal of this session been ingested" — if the Mac
+    /// ingested seal A and the phone has since resealed to B, the recording is
+    /// delivered and the phone must stop rather than re-send.
+    public static func ackRecordName(sessionID: String) -> String { "ack-\(sessionID)" }
 }
 
 public protocol ChunkTransport: Sendable {
@@ -66,10 +84,11 @@ public protocol ChunkTransport: Sendable {
         _ n: Int,
         at url: URL,
         sessionID: String,
+        manifestDigest: String,
         onPersisted: @Sendable (String) -> Void
     ) async throws
 
-    func chunkExists(_ n: Int, sessionID: String) async -> RecordLookup
+    func chunkExists(_ n: Int, sessionID: String, manifestDigest: String) async -> RecordLookup
     func acknowledgment(sessionID: String) async -> AcknowledgmentLookup
 
     /// T5: only after the Mac's positive record, and never to reclaim quota
@@ -325,7 +344,10 @@ public actor SessionUploader {
             // The cheap question the derived record name buys.  `absent` and
             // `unavailable` both re-upload; only `present` skips, so a failed
             // lookup costs bandwidth rather than a missing chunk.
-            if case .present = await transport.chunkExists(n, sessionID: manifest.sessionID) {
+            let lookup = await transport.chunkExists(
+                n, sessionID: manifest.sessionID, manifestDigest: ledger.manifestDigest
+            )
+            if case .present = lookup {
                 ledger.chunks[n] = .confirmed
                 save(ledger)
                 onStatus(.resumedWithoutReupload(chunk: n, sessionID: manifest.sessionID))
@@ -343,7 +365,9 @@ public actor SessionUploader {
         let sessionID = manifest.sessionID
         let staging = staging
         do {
-            try await transport.saveChunk(n, at: url, sessionID: sessionID) { [ledger] operationID in
+            try await transport.saveChunk(
+                n, at: url, sessionID: sessionID, manifestDigest: ledger.manifestDigest
+            ) { [ledger] operationID in
                 var written = ledger
                 written.chunks[n] = .handedOff(operationID: operationID)
                 SessionUploader.write(written, sessionID: sessionID, in: staging)
