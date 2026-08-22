@@ -1424,8 +1424,10 @@ this list before provisioning the container.
 
 ## Answering the open questions in one device session
 
-All five need a phone, and each is cheap once one is in hand; what is expensive
-is discovering them one at a time across five separate sessions.  They are
+Every question above needs a phone, and each is cheap once one is in hand; what
+is expensive is discovering them one at a time across as many separate sittings.
+The list is numbered here rather than counted in a sentence, because the count in
+that sentence was wrong within an hour of being written.  They are
 listed here in the order that requires the least reconfiguration, so a single
 sitting closes the set.
 
@@ -1460,6 +1462,16 @@ is missing, since the empty result it would return is the very thing under test.
    normal backlog release against a real container.  If the pair never appears,
    that is not an answer — record it as not observed rather than as absence.
 
-The first four are yes/no and can be recorded in one line each.  Only the fifth
-may end the session still open, and it should be written down as still open
-rather than resolved toward the convenient branch.
+6. **`fetchUserRecordID` across a sign-out and sign-back-in.**  Record the id,
+   sign out of iCloud, sign back into the *same* account, record it again.  Equal
+   means T6.1's witness works as written.  Different means the witness needs a
+   different construction — and it is worth knowing before anything is built on
+   it, because an unstable witness fails in the safe direction and would look
+   like a working release path that has simply never released anything.  While
+   signed out, also print `accountStatus`: it should read `NoAccount` (3), and if
+   it reads `CouldNotDetermine` (0) instead, T6.1's fourth bullet is doing more
+   work than expected.
+
+Questions 1 to 4 and 6 are yes/no and can be recorded in one line each.  Only
+the fifth may end the session still open, and it should be written down as still
+open rather than resolved toward the convenient branch.
