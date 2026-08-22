@@ -35,18 +35,29 @@ public struct CaptureView: View {
                     .accessibilityIdentifier(SessionAccessibilityID.recoveryMessage)
             }
 
-            if !capture.interruptedSessions.isEmpty {
-                InterruptedSessionList(sessions: capture.interruptedSessions)
-            }
-
             NavigationLink {
                 BacklogView(
                     backlog: backlog,
                     interrupted: Set(capture.interruptedSessions.map(\.sessionID))
                 )
             } label: {
-                Label("Stored on this phone", systemImage: "externaldrive")
-                    .font(.footnote)
+                VStack(alignment: .leading, spacing: 2) {
+                    Label("Stored on this phone", systemImage: "externaldrive")
+                        .font(.footnote)
+                    // A count and a way in, rather than a second list of the
+                    // same sessions.  The backlog badges these on the row that
+                    // also says where the session is in the queue; two lists
+                    // would show one session twice, saying different things
+                    // about it, which is what `BacklogViews` refuses to do.
+                    if !capture.interruptedSessions.isEmpty {
+                        Text(capture.interruptedSessions.count == 1
+                            ? "1 session ended without closing"
+                            : "\(capture.interruptedSessions.count) sessions ended without closing")
+                            .font(.caption)
+                            .foregroundStyle(.yellow)
+                            .accessibilityIdentifier(SessionAccessibilityID.recoveryMessage + "-count")
+                    }
+                }
             }
             .accessibilityIdentifier(BacklogAccessibilityID.list + "-link")
 
@@ -92,30 +103,3 @@ public struct CaptureView: View {
     }
 }
 
-/// Sessions the launch sweep reclaimed.  Shown rather than logged: a phone can
-/// kill a background recorder without warning, so an interrupted session is an
-/// ordinary outcome the user needs to know about, and INV-6 makes surfacing it
-/// an obligation rather than a nicety.
-private struct InterruptedSessionList: View {
-    let sessions: [InterruptedSession]
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Ended without closing")
-                .font(.headline)
-            ForEach(sessions, id: \.sessionID) { session in
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(session.sessionID)
-                        .font(.subheadline.monospaced())
-                    Text(session.summary)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
-    }
-
-}

@@ -205,6 +205,71 @@ final class BacklogViewModelTests: XCTestCase {
     }
 }
 
+/// The phone whose container could not be opened at all.
+///
+/// Split out because these are the only cases where the view model has nothing
+/// to ask.  The app used to paper over this by handing it a temporary directory,
+/// which listed fine and reported an empty phone.
+final class BacklogWithNoContainerTests: XCTestCase {
+    @MainActor
+    private func model() -> BacklogViewModel {
+        BacklogViewModel(source: nil, protectedDataReader: { true })
+    }
+
+    /// The assertion that matters is the pairing: `BacklogView` prints
+    /// "Nothing is waiting to transfer." only when `condition` is nil, so an
+    /// empty list *plus* a set condition is the difference between a phone with
+    /// nothing on it and a phone nobody could look at.
+    @MainActor
+    func testItReportsThatItCouldNotLookRatherThanThatThereIsNothingThere() async {
+        let backlog = model()
+
+        await backlog.refresh()
+
+        XCTAssertTrue(backlog.entries.isEmpty)
+        XCTAssertNotNil(backlog.condition, "an unopenable container rendered as an empty phone")
+        XCTAssertTrue(backlog.condition?.contains("recordings folder") == true,
+                      "the condition did not say what could not be opened: \(backlog.condition ?? "nil")")
+    }
+
+    /// A delete button that cannot reach anything has to say so.  Returning
+    /// quietly is a delete that looks like it worked and reclaimed nothing.
+    @MainActor
+    func testDeletingSaysNothingWasDeletedRatherThanReturningQuietly() async {
+        let backlog = model()
+        let entry = CatalogEntry(
+            sessionID: "s",
+            directory: URL(fileURLWithPath: "/tmp/s"),
+            standing: .delivered,
+            endedWithoutClosing: false
+        )
+
+        await backlog.requestDelete(entry)
+
+        XCTAssertNil(backlog.confirming, "a dialog was raised over a container that cannot be reached")
+        XCTAssertNotNil(backlog.notice, "a delete that could do nothing reported nothing")
+    }
+    /// `confirming` is a public `@Published var` because the dialog binds to it,
+    /// so SwiftUI can put a pending deletion there without `requestDelete` ever
+    /// having run.  A mutation run caught this: the guard in `confirmDelete`
+    /// read like a defence against something unreachable, and it is reachable
+    /// from the one caller that is not this file.
+    @MainActor
+    func testConfirmingADialogRaisedByTheViewAlsoSaysNothingWasDeleted() async {
+        let backlog = model()
+        backlog.confirming = BacklogViewModel.PendingDeletion(
+            sessionID: "s",
+            consequence: "this is the only copy"
+        )
+
+        await backlog.confirmDelete()
+
+        XCTAssertNil(backlog.confirming)
+        XCTAssertNotNil(backlog.notice, "a confirmed delete that could do nothing reported nothing")
+    }
+}
+
+
 /// The stand-in for a phone with no CloudKit entitlement yet.
 final class NoTransportConfiguredTests: XCTestCase {
     func testItRefusesToUploadWithAReasonRatherThanFailing() async {

@@ -12,16 +12,27 @@ struct ScarecrowiOSApp: App {
     /// entitlement yet.  That is not a placeholder for this screen — it is its
     /// primary case.  A phone that has never transferred anything is a phone
     /// where every session is waiting, which is the one that fills up.
-    @StateObject private var backlog = BacklogViewModel(
-        source: UploadQueue(
+    @StateObject private var backlog = BacklogViewModel(source: ScarecrowiOSApp.catalogSource())
+
+    /// `nil` rather than a working stand-in when the container cannot be opened.
+    ///
+    /// Substituting a temporary directory would make the listing *succeed* and
+    /// the screen report an empty phone — and it would put `queue.json`, the
+    /// stuck reasons and the orphan entries somewhere iOS may purge while the
+    /// app is not running, which is the one property the orphan ledger depends
+    /// on. Staging is outside the recordings root precisely so it outlives a
+    /// session; a purgeable substitute gives that up silently.
+    private static func catalogSource() -> (any SessionCatalogSource)? {
+        guard let root = try? RecordingsLocation.root(),
+              let staging = try? SessionArchive.stagingRoot()
+        else { return nil }
+        return UploadQueue(
             uploader: NoTransportConfigured(),
-            recordingsRoot: (try? RecordingsLocation.root())
-                ?? URL(fileURLWithPath: NSTemporaryDirectory()),
-            staging: (try? SessionArchive.stagingRoot())
-                ?? URL(fileURLWithPath: NSTemporaryDirectory()),
+            recordingsRoot: root,
+            staging: staging,
             onStatus: { _ in }
         )
-    )
+    }
 
     var body: some Scene {
         WindowGroup {

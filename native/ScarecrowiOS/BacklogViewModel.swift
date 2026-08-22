@@ -67,11 +67,20 @@ public final class BacklogViewModel: ObservableObject {
         public var id: String { sessionID }
     }
 
-    private let source: any SessionCatalogSource
+    /// Optional, and there is no substitute for it.
+    ///
+    /// The app used to build this with `(try? RecordingsLocation.root()) ?? tmp`.
+    /// That is the collapse `RootStatus` exists to prevent, arriving from the
+    /// far side: substituting a path that *works* means the listing succeeds,
+    /// `.listed` is returned, and the screen says "Nothing is waiting" about a
+    /// phone whose container could not be opened. Nothing failed, so nothing
+    /// reported. And `root()` fails on a full disk — so the phone that most
+    /// needs this screen is the one it would lie to.
+    private let source: (any SessionCatalogSource)?
     private let protectedDataReader: @MainActor () -> Bool
 
     public init(
-        source: any SessionCatalogSource,
+        source: (any SessionCatalogSource)?,
         protectedDataReader: @escaping @MainActor () -> Bool = {
             #if canImport(UIKit)
             UIApplication.shared.isProtectedDataAvailable
@@ -85,6 +94,14 @@ public final class BacklogViewModel: ObservableObject {
     }
 
     public func refresh(interrupted: Set<String> = []) async {
+        guard let source else {
+            // Entries are left exactly as they are, for the same reason an
+            // unreadable root leaves them: this is a phone that could not be
+            // checked, not a phone with nothing on it.
+            condition = "Could not open the recordings folder on this phone, so what "
+                + "is stored here cannot be listed."
+            return
+        }
         let available = protectedDataReader()
         let catalogued = await source.catalog(
             protectedDataAvailable: available, interrupted: interrupted
@@ -108,6 +125,7 @@ public final class BacklogViewModel: ObservableObject {
 
     /// Asks. The queue decides whether that is enough.
     public func requestDelete(_ entry: CatalogEntry, interrupted: Set<String> = []) async {
+        guard let source else { return unavailable() }
         let available = protectedDataReader()
         let outcome = await source.delete(
             sessionID: entry.sessionID,
@@ -120,6 +138,7 @@ public final class BacklogViewModel: ObservableObject {
     public func confirmDelete(interrupted: Set<String> = []) async {
         guard let pending = confirming else { return }
         confirming = nil
+        guard let source else { return unavailable() }
         let available = protectedDataReader()
         let outcome = await source.delete(
             sessionID: pending.sessionID,
@@ -127,6 +146,12 @@ public final class BacklogViewModel: ObservableObject {
             confirmingLossOfOnlyCopy: true
         )
         await apply(outcome, for: pending.sessionID, interrupted: interrupted)
+    }
+
+    /// A button that cannot do anything says so.  Silence here would be a delete
+    /// that looks like it worked.
+    private func unavailable() {
+        notice = "Could not open the recordings folder on this phone, so nothing was deleted."
     }
 
     public func cancelDelete() {

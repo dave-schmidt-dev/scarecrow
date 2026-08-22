@@ -966,7 +966,70 @@ nothing was ever uploaded — a `.failed` there would record orphan entries for
 chunks that do not exist and leave the phone retrying against an account it has
 never contacted.
 
-Proven, headless, on the iPhone 17 simulator — 283 tests, two skipped:
+### A phone that cannot be looked at is not a phone with nothing on it
+
+The screen above was wired up with two `??` fallbacks:
+
+    recordingsRoot: (try? RecordingsLocation.root()) ?? URL(fileURLWithPath: NSTemporaryDirectory()),
+    staging: (try? SessionArchive.stagingRoot()) ?? URL(fileURLWithPath: NSTemporaryDirectory()),
+
+Every guard on this screen is built to distinguish a failed look from an empty
+phone. `RootStatus` exists for it, the merge was fixed for it, the empty-state
+text is gated on `condition == nil` for it. And the wiring defeated all of it in
+two lines, by substituting a path that *works*: nothing throws, the listing
+succeeds, `.listed` comes back with no entries, and the screen says "Nothing is
+waiting to transfer." about a container it never opened.
+
+The trigger is the worst possible one. `RecordingsLocation.root()` fails when
+`createDirectory` fails, and a full disk is how that happens — so the phone that
+is full reports an empty backlog, and the screen built to let the user free
+space tells them there is nothing to free. That is the dead end T8 exists to
+prevent, reached from the opposite side of the one the delete refusal reached it
+from. `CaptureViewModel.start()` handles the same failure honestly, with
+`markDegraded("Could not open the recordings folder on this device.")`, so the
+two would have contradicted each other on one screen.
+
+The staging fallback is the quieter half. `queue.json`, the stuck reasons and
+the orphan entries all live there, and `NSTemporaryDirectory()` is purgeable by
+iOS while the app is not running. Staging sits outside the recordings root
+precisely so a record outlives the session it describes; a purgeable substitute
+gives that up without saying so, and the orphan ledger's whole premise is that
+it survives.
+
+So the source is optional and there is no substitute:
+
+    private static func catalogSource() -> (any SessionCatalogSource)? {
+        guard let root = try? RecordingsLocation.root(),
+              let staging = try? SessionArchive.stagingRoot()
+        else { return nil }
+        ...
+    }
+
+`nil` reaches `refresh()`, which sets a condition and leaves the entries alone —
+the same shape as the deferred-until-unlock case, for the same reason. Both
+delete paths report that nothing was deleted rather than returning quietly.
+
+One of those two delete guards started as an accident. `confirmDelete` unwraps
+the source again, which read like a defence against something unreachable:
+`confirming` is only set by `apply`, after a delete returned, and the source is
+immutable. A mutant that replaced it with a silent `return` survived, which
+looked at first like the case for deleting the guard. It was the opposite.
+`confirming` is a public `@Published var` because the dialog binds to it, so
+SwiftUI writes to it from outside this file — the branch is reachable by the one
+caller that is not the code you are reading. The mutant did not find a redundant
+guard; it found that the guard's only real caller had no test.
+
+The list on the capture screen went at the same time. Interrupted sessions had
+their own panel there, and the backlog now badges them on a row that also says
+where the session is in the queue — two lists showing one session twice, saying
+different things about it. The capture screen keeps a count and a way in.
+
+The substitution itself is not covered by a test, and cannot be honestly: the
+simulator's container always opens. What is covered is every consequence of the
+source being absent, and the substitution is now impossible to write by
+accident, because there is nothing of the right type to substitute.
+
+Proven, headless, on the iPhone 17 simulator — 286 tests, two skipped:
 
 - framing, timestamps, epochs, discontinuity classification, losslessness
 - WAV bytes, RIFF header, `.incomplete` lifecycle, transactional start, stop
@@ -1009,6 +1072,10 @@ Proven, headless, on the iPhone 17 simulator — 283 tests, two skipped:
 - what a sweep's findings become on screen: that a second sweep merges rather
   than replacing, that a still-deferred session is listed once, and that an
   empty sweep says nothing rather than overwriting the status line with ""
+- that the backlog screen with no container at all says it could not look
+  rather than that there is nothing there, that both delete paths report that
+  nothing was deleted rather than returning quietly, and that the confirmation
+  path holds when the dialog raised it rather than `requestDelete`
 - sealing: eligibility, manifest offsets and digests, chunk boundaries
   interior to a file and file boundaries interior to a chunk, the exact
   multiple that must not gain an empty tail chunk, reassembly back to the
