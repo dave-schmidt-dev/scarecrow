@@ -634,19 +634,57 @@ Changes that affect **observable behavior** — audio quality, TUI rendering, ha
 
 ### Git hooks
 
-Install the repo hooks after syncing the environment:
+**Do not run `pre-commit install`.** `.git/hooks/pre-commit` and
+`.git/hooks/pre-push` are hand-written, and that command overwrites both. Each
+file carries a header explaining why: pre-commit's runner wraps every hook in
+`staged_files_only`, which on a tree with unstaged changes writes them to a
+patch and then runs `git -c submodule.recurse=0 checkout -- .`, reverting the
+whole working tree for the duration of the run. Three agents share this
+checkout, so that revert made the tree lie to whoever read it mid-run. The
+behaviour is derived rather than configurable, so there is no flag that turns
+it off — calling the linters directly is the fix. Overwriting the hook would
+also drop the audit-doc snapshot below, which fails silently: the restore path
+keeps working and starts serving stale content.
+
+`.pre-commit-config.yaml` is still the record of *what* runs; the hand-written
+hooks call the same tools with the same arguments in the same order.
+
+Set up a fresh clone with:
 
 ```bash
-uv run pre-commit install --hook-type pre-commit --hook-type pre-push
+scripts/audit_docs_guard.sh install    # writes .git/hooks/post-checkout
 ```
 
-The hooks enforce these repo rules:
+and copy `pre-commit`/`pre-push` from another clone, or re-create them from
+their headers. The hooks enforce these repo rules:
 
 - fail the commit if `README.md` or `HISTORY.md` is missing
 - fail the commit if staged code changes do not include an update to `HISTORY.md`
 - fail the commit if `HISTORY.md` contains a squashed `### [BUG-]` entry without a regression test reference
 - run `ruff` and `vulture` on pre-commit
 - run the full test suite on pre-push
+- snapshot `HISTORY.md`/`TASKS.md` on pre-commit, and restore them on post-checkout
+
+### Why the audit docs need a hook
+
+`HISTORY.md` and `TASKS.md` are gitignored, but commits before `00ead68`
+(2026-07-07) still **track** those paths. Git protects untracked files from
+being clobbered by a checkout; it does not protect ignored ones. So checking
+out a pre-July commit overwrites the live files with their months-old
+committed contents, and returning to `main` deletes them outright — which is
+how both were destroyed on 2026-08-14.
+
+`scripts/audit_docs_guard.sh` snapshots them into `.git/audit-docs-snapshot/`
+at each commit and restores them after a checkout that lost them. Restore
+never discards: whatever it finds on disk is copied to a timestamped sidecar
+first and both paths are printed, because the snapshot is only as fresh as the
+last commit. Treat a restore as an invitation to diff, not as a completed
+recovery.
+
+This covers `checkout` and `switch`. It does **not** cover `stash`, `clean`,
+`reset --hard` or `restore`, which do not fire `post-checkout`. For
+archaeology, prefer `git worktree add <path> <rev>` or `git show <rev>:<path>`
+— both leave the working tree alone.
 
 ## Troubleshooting
 

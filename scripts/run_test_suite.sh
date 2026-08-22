@@ -34,6 +34,7 @@ run_pytest() {
 
 # --- Run all test files in parallel ---
 TEST_FILES=(
+  tests/test_audit_docs_guard.py
   tests/test_native_contracts.py
   tests/test_native_protocol.py
   tests/test_native_bridge.py

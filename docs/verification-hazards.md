@@ -2,7 +2,7 @@
 
 > A result with the right *shape* is not a result.
 
-Twenty-three times in one night, this project produced a verdict from an
+Twenty-two times in one night, this project produced a verdict from an
 instrument that was not looking at the thing being tested.  Most were believed;
 a few were caught within a commit of being acted on, and those are kept in the list rather
 than filed separately, because when somebody looked is not a property of the
@@ -342,31 +342,6 @@ audits a result that matches the hypothesis:
     finds it.  The two tools are not substitutes, and this file should not be
     read as recommending inspection over execution.
 
-23. **A summary that survives truncation while the diagnosis does not.**  I ran
-    the shared gate through `git push ... 2>&1 | tail -8` and got back
-    `1 failed, 97 passed of 98 units` — a legible verdict, correct as far as it
-    went, and missing the only part I needed.  The gate's shape makes this
-    reliable rather than unlucky: on a Python unit failure it prints
-    `FAIL: <file>` and then `cat`s the entire pytest log, while the count is
-    printed last (`run_test_suite.sh:397`).  The failing name and the summary are
-    therefore separated by however many lines that failure produced, so a short
-    tail keeps the count every time and drops the name every time.
-
-    What makes it a hazard and not just a clumsy command is that **the result
-    does not look truncated.**  A count with no name reads as a complete
-    finding; nothing in it says "the sentence identifying the cause is above the
-    window you took."  I then had to re-run a multi-minute contended gate to
-    recover a line I had already been given once.
-
-    agent-mac had already written "do not pipe pushes" on the board, for the
-    unrelated reason that zsh's `pipestatus` misreports the exit code.  The rule
-    was right and I had read it; I applied it as a rule about *exit status* and
-    piped anyway when I only wanted output.  So: same rule, two independent
-    justifications, and knowing one of them did not protect me from the other.
-    Take the whole log to a file and read what you need from it — the cost of
-    keeping output you turn out not to need is nothing, and the cost of
-    discarding output you turn out to need is the whole run again.
-
 **14, 15 and 16 are one hazard seen three ways**, and the thread is worth naming
 because it is the part that predicts the next one.  In each, the instrument
 returned something *plausible* while not looking at the subject: the `elif`
@@ -431,6 +406,36 @@ Probe it from a copy of the **whole repository**, and even then:
   green says nothing about a native check.
 - Name each baseline failure before proceeding.  An unexplained one is
   indistinguishable from the effect you are trying to cause.
+
+## A correct verdict read through too small a window
+
+This one is deliberately **not** numbered, and the reason is the point of it.
+Every entry above is an instrument that was not looking at its subject.  Here the
+instrument looked, reported accurately, and I threw the answer away — a different
+species, and folding it into the list would make the list's one claim false.
+
+I ran the shared gate through `git push ... 2>&1 | tail -8` and got back
+`1 failed, 97 passed of 98 units`.  True, legible, and missing the only part I
+needed.  The gate's shape makes that reliable rather than unlucky: on a Python
+unit failure it prints `FAIL: <file>` and then `cat`s the entire pytest log,
+while the count is printed last (`run_test_suite.sh:397`).  The failing name and
+the summary are separated by however many lines that failure produced, so a
+short tail keeps the count every time and drops the name every time.
+
+What makes it worth writing down is that **the result does not look truncated.**
+A count with no name reads as a complete finding; nothing in it says the
+sentence identifying the cause is above the window you took.  Recovering it
+should have cost a re-run of a multi-minute contended gate — and would have,
+except that the run's own log directory (`TMPDIR_LOGS`, one per run) was still
+on disk from the pre-push attempt.  Look there before re-running anything.
+
+agent-mac had already put "do not pipe pushes" on the board, for the unrelated
+reason that zsh's `pipestatus` misreports the exit code.  The rule was right and
+I had read it; I filed it as a rule about *exit status* and piped anyway when I
+only wanted output.  Same rule, two independent justifications, and knowing one
+of them did not protect me from the other — which is the more transferable
+lesson than the tail width.  Send the whole log to a file and read what you need
+from it: keeping output you turn out not to need costs nothing.
 
 ## Before believing a verdict
 
