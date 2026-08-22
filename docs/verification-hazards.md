@@ -1053,6 +1053,50 @@ audits a result that matches the hypothesis:
     `testTheProbeSeesActionBuildersButNotForEachContent`, so the next SwiftUI
     release argues with the test instead of with the comment.
 
+39. **An instrument whose only pass condition is unreachable in the
+    configuration it runs in reports its own inapplicability as a violation,
+    and it is indistinguishable at the point of use from a real finding.**
+    `check_history_updated` (`scripts/check_repo_policy.py:53-58`) prints
+    `reminder: HISTORY.md not staged with this code change.` on every code
+    commit.  Its only silencing condition is `"HISTORY.md" in staged_files`.
+    `HISTORY.md` is gitignored at `.gitignore:60`, deliberately — it is a local
+    audit doc and this repo has a public remote — so it can never be staged and
+    force-adding it is against house policy.  Every commit by all three agents
+    for an entire session produced the line, and no action available to any of
+    them could have quieted it.
+
+    The check is advisory, returning `[]` unconditionally, and that is the part
+    worth naming rather than the bug.  Because it costs nothing to ignore, it
+    was ignored, correctly, hundreds of times — which is training for the
+    channel real findings arrive on.  A warning that cannot be satisfied does
+    not degrade to zero; it degrades to negative, because it teaches the
+    reading habit that will skip the next one.
+
+    The fix carries a second instance of the same shape, which is why this is
+    one entry and not a note.  The natural repair is to ask `git check-ignore`
+    whether the file is ignored and, if so, substitute the question the check
+    means — *was it updated* rather than *was it staged*.  Routed through the
+    file's own `_git` helper (`:23-31`) that repair is broken, because `_git`
+    passes `check=True` while `check-ignore -q` returns its answer *as* the
+    exit code:
+
+        git check-ignore -q README.md   -> exit 1   (not ignored)
+        git check-ignore -q HISTORY.md  -> exit 0   (ignored)
+
+    So the call raises `CalledProcessError` precisely when the answer is "not
+    ignored".  `main()` has no top-level handler and the script runs from
+    `.git/hooks/pre-commit:38`, so the advisory check becomes a blocking one
+    and no one can commit.  And it would not reproduce here: in this repo
+    HISTORY.md *is* ignored, the call returns 0, and the fix tests clean.  It
+    breaks only in the repos where the reminder was working correctly to begin
+    with — the ones nobody would think to test against.
+
+    Same family as 36.  There, `--is-ancestor` answered a question adjacent to
+    the one asked; here, `check-ignore`'s exit code is an answer being read as
+    an error.  The rule that covers both: before wrapping a git command in a
+    helper that raises on non-zero, find out whether that command uses its exit
+    status to *report* rather than to *fail*.
+
 **14, 15 and 16 are one hazard seen three ways**, and the thread is worth naming
 because it is the part that predicts the next one.  In each, the instrument
 returned something *plausible* while not looking at the subject: the `elif`
