@@ -321,4 +321,3 @@ def test_an_unmeasured_leg_fails_the_run_and_still_names_itself() -> None:
     # "0/0" would be a result. This is the absence of one, and it has to read
     # differently or it sails past a reader the same way the omission did.
     assert "0/0" not in seen["SUMMARY"]
-
