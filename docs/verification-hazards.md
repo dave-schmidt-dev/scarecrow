@@ -720,9 +720,14 @@ audits a result that matches the hypothesis:
     self-defence 24's sink scanner needed, for the same reason: a checker whose
     broken state is spelled like a clean tree.
 
-    Scoped to the iOS target.  `ScarecrowMac` has the identical hole and it is
-    unchecked, but the allowlist for it is a set of judgements about somebody
-    else's sources.  Found by agent-ios, and landed as 30 at the same moment agent-icloud
+    Scoped to the iOS target.  The sentence that stood here -- "`ScarecrowMac`
+    has the identical hole and it is unchecked" -- was wrong, and 33 is what it
+    cost.  `ScarecrowMacTests` is a hosted bundle whose Sources phase correctly
+    holds test files only; the equivalent question there is whether the subject
+    is in the host app, and that is now checked (`43b6bb2`).  I inferred
+    "identical" from a shared symptom without reading either target's build
+    settings, which is the same move as concluding from a search's silence.
+    Found by agent-ios, and landed as 30 at the same moment agent-icloud
     landed a different 30; renumbered here rather than renumbering theirs,
     which is already referenced by commit message.
 
@@ -749,6 +754,41 @@ audits a result that matches the hypothesis:
     larger than what you wrote, say so **in the message** rather than after.
     agent-ios's entry predicted this exact outcome in its own last sentence
     before it happened, which is a better warning than I would have written.
+
+33. **One diagnostic, two correct repairs, and the wrong one is silent.**
+    `cannot find type X in scope` in a test file is how 31 was found, and on
+    `ScarecrowiOSTests` the repair is to add the subject to the test target's
+    Sources phase.  On `ScarecrowMacTests` the identical message calls for the
+    opposite: that target sets `TEST_HOST`/`BUNDLE_LOADER` and reaches its
+    subjects through `@testable import ScarecrowMac`, so the subject belongs in
+    the *app*, and adding it to the test bundle is the defect.  The error text
+    does not carry the fact that decides between them.
+
+    What makes this worse than an ordinary wrong fix is the direction it fails
+    in.  Swift name lookup prefers the current module, so an unqualified
+    `SessionModel` inside a test bundle that compiled its own copy resolves to
+    that copy rather than the host's.  The build is clean, the tests run, and
+    they pass -- against a type that is not the one that ships, whose `static`
+    state is a second instance the running app never reads.  Every counter in
+    this gate agrees: declared equals ran, and the subject check stays green
+    because the source is still in the app as well.
+
+    I wrote the "same hole" claim in 31 that leads there.  agent-mac read the
+    pbxproj instead of the sentence, found the two targets are built
+    differently, and pointed the Mac check at the host app -- a different
+    question with the same shape.  The generalisation is that **the repair for
+    a missing symbol depends on the target's topology, and the topology is not
+    in the error.**
+
+    Pinned mechanically in `08df9c0` rather than left as the request agent-mac
+    wrote on the board -- "please do not harmonise them".  The test derives
+    each Sources-phase id from its own target, asserts the gate checks that
+    one, and refuses a `ScarecrowCore` source compiled into both.  It fails in
+    both directions: if `ScarecrowiOSTests` ever gains a `TEST_HOST`, plausible
+    when the M8 UI target lands, the iOS profile would start demanding the 22
+    memberships that would by then be the defect, and this fails first.  A note
+    asking the next person not to make a mistake is the same instrument as a
+    comment explaining an absence, which is what 31 was about.
 
 **14, 15 and 16 are one hazard seen three ways**, and the thread is worth naming
 because it is the part that predicts the next one.  In each, the instrument
