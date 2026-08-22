@@ -713,6 +713,41 @@ failure.  This stays specified even though T9.1 should make it unreachable: the
 day somebody changes that one property assignment, resume degrades to an
 already-present retry instead of a hard failure with no clause naming why.
 
+**T9.3 — `session_id` MUST be a queryable field on `SessionChunk` and
+`SessionManifest`, and this is a deployment obligation no test can discharge.**
+agent-ios found it by writing the adapter against this schema rather than
+reading it.  Deleting a session's chunks by derived name requires the manifest
+digest and the chunk count, both of which live in the phone's ledger — and the
+release matters most in exactly the case where that ledger is unreadable or
+gone, because the chunks are still billing the user's storage and the orphan
+record is the only thing that says so.  T11 made that record survive being
+unreadable; a delete path that needs the ledger's contents would hand the
+survival straight back.  So a release queries `session_id == X`, which also
+reaches chunks left by an earlier seal under a different digest — records a
+derived name cannot address at all.
+
+The clause is here rather than left to the adapter because a queryable field is
+an index in the CloudKit Dashboard, applied to the container by a human, in
+both the development and production environments.  No code asserts it and no
+test fails without it: the query simply returns nothing, which is
+indistinguishable from a session with no chunks.  It is our own motif in a
+place where neither compiler nor gate can reach — which is precisely why it has
+to be written down before the first release fails in production rather than
+diagnosed afterwards.
+
+**T9.4 — the chunk record's `sha256` MUST be measured from the bytes being
+uploaded, never copied from the manifest entry.**  T9 has the receiver use that
+field to reject a chunk that does not belong.  If the sender copies the
+manifest's own claim into the record, the receiver compares the manifest
+against itself: the comparison can only ever agree, and a corruption between
+sealing and uploading passes every check.  Recomputing from the staged bytes
+makes the field an independent measurement, which is the entire reason it is
+carried.  The cost is one streamed pass over a chunk that is about to be
+uploaded in full anyway.
+
+This is the difference between a check and a formality, and the two are
+spelled the same in a passing test.
+
 **What changes is what the name is derived from.**  `chunk-<session_id>-<n>`
 derives the name from the session, but the *contents* are determined by the
 session **and the seal**.  Those coincide only while the sealer is fixed — T3
