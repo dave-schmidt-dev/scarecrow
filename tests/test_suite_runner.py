@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
 
@@ -432,3 +433,166 @@ def test_every_test_file_on_disk_is_wired_into_the_runner() -> None:
         f"TEST_FILES names files that no longer exist: {stale}. The gate "
         "counts these as units, so the total overstates what ran."
     )
+
+
+_PROJECT = Path("native/ScarecrowMac.xcodeproj/project.pbxproj")
+
+
+def _sources_phase_id(text: str, target: str) -> str:
+    """The id of one native target's Compile Sources phase.
+
+    Derived from the target rather than remembered, because the whole point
+    below is that pointing a check at the wrong phase asks a question whose
+    answer is confidently wrong rather than obviously missing.
+    """
+    tgt = re.search(
+        r"[A-F0-9]{24} /\* " + re.escape(target) + r" \*/ = \{isa = "
+        r"PBXNativeTarget;[^\n]*?buildPhases = \(([^)]*)\)",
+        text,
+    )
+    assert tgt, f"no native target named {target} in {_PROJECT}"
+    phases = set(re.findall(r"[A-F0-9]{24}", tgt.group(1)))
+    sources = set(
+        re.findall(
+            r"([A-F0-9]{24}) /\* Sources \*/ = \{isa = PBXSourcesBuildPhase;",
+            text,
+        )
+    )
+    found = sorted(phases & sources)
+    assert len(found) == 1, f"{target} has {len(found)} Sources phases, expected 1"
+    return found[0]
+
+
+def _sources_phase_files(text: str, phase_id: str) -> set[str]:
+    """The file names one Sources phase compiles.
+
+    Asserts instead of returning an empty set when the parse misses. An empty
+    set satisfies every membership question asked of it, so a regex that
+    stopped matching after a project-format change would read as a clean tree.
+    """
+    phase = re.search(
+        re.escape(phase_id) + r" /\* Sources \*/ = \{isa = "
+        r"PBXSourcesBuildPhase;[^\n]*?files = \(([^)]*)\)",
+        text,
+    )
+    assert phase, f"no Sources phase {phase_id} in {_PROJECT}"
+    ids = re.findall(r"[A-F0-9]{24}", phase.group(1))
+    assert ids, f"Sources phase {phase_id} holds no build files"
+    names = dict(
+        re.findall(
+            r"([A-F0-9]{24}) /\* (\S+\.swift) in Sources \*/ = \{isa = PBXBuildFile",
+            text,
+        )
+    )
+    return {names[i] for i in ids if i in names}
+
+
+def _build_settings(text: str, target: str) -> str:
+    """Every build configuration of one target, concatenated."""
+    tgt = re.search(
+        r"[A-F0-9]{24} /\* " + re.escape(target) + r" \*/ = \{isa = "
+        r"PBXNativeTarget; buildConfigurationList = ([A-F0-9]{24})",
+        text,
+    )
+    assert tgt, f"no native target named {target} in {_PROJECT}"
+    lst = re.search(
+        re.escape(tgt.group(1)) + r"[^\n]*?buildConfigurations = \(([^)]*)\)",
+        text,
+    )
+    assert lst, f"no configuration list for {target}"
+    ids = re.findall(r"[A-F0-9]{24}", lst.group(1))
+    assert ids, f"{target} has no build configurations"
+    bodies = []
+    for cfg in ids:
+        body = re.search(re.escape(cfg) + r"[^\n]*?buildSettings = \{([^}]*)\}", text)
+        assert body, f"no build settings for {target} configuration {cfg}"
+        bodies.append(body.group(1))
+    return "\n".join(bodies)
+
+
+def _subject_check_phases() -> dict[str, str]:
+    """sources-dir -> sources-phase-id, as the gate is actually configured."""
+    script = Path("scripts/run_test_suite.sh").read_text(encoding="utf-8")
+    assert "SUBJECT_TARGET_CHECKS=(" in script
+    block = script.split("SUBJECT_TARGET_CHECKS=(", 1)[1].split(")", 1)[0]
+    entries = re.findall(r'"([^"|]+)\|[^"|]+\|([A-F0-9]{24})"', block)
+    assert entries, "SUBJECT_TARGET_CHECKS parsed as empty"
+    return dict(entries)
+
+
+def assert_bundle_topology(text: str) -> None:
+    """Each subject check asks the question its target's topology makes true.
+
+    `native_subject_in_test_target.py` asks whether a subject is compiled into
+    a phase, and *which* phase is the right one is not a property of the
+    checker. It follows from how the test bundle reaches its subjects, and the
+    two bundles here differ:
+
+    * `ScarecrowiOSTests` sets no `TEST_HOST`, so it is standalone and has to
+      compile each subject into itself. Its own Sources phase is the question.
+    * `ScarecrowMacTests` sets `TEST_HOST`/`BUNDLE_LOADER` and reaches its
+      subjects through `@testable import ScarecrowMac`. The *app's* Sources
+      phase is the question, and a subject additionally compiled into the test
+      bundle is a defect: Swift name lookup prefers the current module, so the
+      tests would bind to the test bundle's own copy and pass while exercising
+      a type that is not the one that ships.
+
+    That derivation existed only in the checker's docstring, in the file whose
+    thesis is that prose explaining an absence is the last thing that makes
+    anyone check the absence. A peer hitting `cannot find type X in scope` on a
+    Mac test would reasonably apply the fix that worked on iOS -- add the
+    subject to the test target -- and nothing in this gate would notice: the
+    build is clean, declared still equals ran, and the ScarecrowCore check
+    still passes because the sources are also still in the app.
+
+    It cuts the other way too. If `ScarecrowiOSTests` ever gains a `TEST_HOST`
+    -- plausible when the M8 UI target lands -- the iOS profile would start
+    demanding the 22 memberships that would by then be the defect.
+
+    Split from its test so the mutation proofs can drive it with a doctored
+    project file rather than the real one.
+    """
+    hosted = _build_settings(text, "ScarecrowMacTests")
+    standalone = _build_settings(text, "ScarecrowiOSTests")
+    checks = _subject_check_phases()
+
+    assert "TEST_HOST = " in hosted, (
+        "ScarecrowMacTests no longer sets TEST_HOST, so it is not a hosted "
+        "bundle and cannot reach ScarecrowMac through @testable import. The "
+        "ScarecrowCore check in SUBJECT_TARGET_CHECKS is asking about the "
+        "wrong target."
+    )
+    for setting in ("TEST_HOST = ", "BUNDLE_LOADER = "):
+        assert setting not in standalone, (
+            f"ScarecrowiOSTests now sets {setting.strip(' =')}, so it reaches "
+            "its subjects through a host and must no longer compile them in. "
+            "The ScarecrowiOS check in SUBJECT_TARGET_CHECKS now demands the "
+            "memberships that are the defect."
+        )
+
+    assert checks["native/ScarecrowiOS"] == _sources_phase_id(
+        text, "ScarecrowiOSTests"
+    ), "the standalone iOS bundle is checked against some other target's phase."
+    assert checks["native/ScarecrowCore"] == _sources_phase_id(text, "ScarecrowMac"), (
+        "the hosted Mac bundle's subjects are checked against some other "
+        "target's phase. Pointing this at ScarecrowMacTests reports all three "
+        "as missing while they are correctly configured."
+    )
+
+    core = {p.name for p in Path("native/ScarecrowCore").glob("*.swift")}
+    assert core, "no ScarecrowCore sources on disk; this test proved nothing."
+    test_bundle = _sources_phase_files(
+        text, _sources_phase_id(text, "ScarecrowMacTests")
+    )
+    both = sorted(core & test_bundle)
+    assert not both, (
+        f"compiled into both ScarecrowMac and ScarecrowMacTests: {both}. The "
+        "test bundle gets its own copy and Swift resolves the unqualified name "
+        "to that one, so the Mac tests pass against a type that is not the one "
+        "that ships. Remove it from the test target; @testable import reaches "
+        "it through the host."
+    )
+
+
+def test_each_subject_check_matches_how_its_bundle_finds_subjects() -> None:
+    assert_bundle_topology(_PROJECT.read_text(encoding="utf-8"))
