@@ -410,3 +410,30 @@ def test_aggregate_rate_is_explicit_and_preserved(output_path: Path, mock_sf) ->
     assert mock_sf[0].SoundFile.call_args.kwargs["samplerate"] == 44100
     assert capture.buffer_seconds == pytest.approx(441 / 44100)
     assert mock_file.close.call_count == 1
+
+
+def test_sys_close_failure_is_surfaced_as_a_write_failure(
+    output_path: Path, mock_sf
+) -> None:
+    """A close that raises is a write that did not land (INV-6).
+
+    ``SoundFile.close()`` flushes, so a failure there loses whatever was
+    still buffered. The writer already records it — ``_close_failed`` — and
+    correctly leaves the ``.incomplete`` marker so downstream refuses the
+    segment (INV-1), but ``disk_write_failed`` did not report it, so the
+    post-quit summary called it a clean capture. ``recorder.py`` sets both
+    flags in the byte-identical block (``recorder.py:225-226``); this side
+    set only the private one.
+    """
+    _, mock_file = mock_sf
+    mock_file.close.side_effect = OSError("no space left on device")
+    capture = _make_capture(output_path)
+    capture.start()
+    capture.ingest_frames(np.zeros(1024, dtype=np.float32))
+    capture.stop()
+    if capture._writer_thread is not None:
+        capture._writer_thread.join(timeout=5)
+
+    assert capture._close_failed is True, "the close failure was not even detected"
+    assert capture.is_durably_closed is False
+    assert capture.disk_write_failed is True

@@ -1351,7 +1351,7 @@ class ScarecrowApp(App[None]):
                 self._audio_recorder._last_warning = None
                 self._warn_transcript(warning)
 
-            if self._audio_recorder._disk_write_failed and not self._disk_warn_shown:
+            if self._audio_recorder.disk_write_failed and not self._disk_warn_shown:
                 self._disk_warn_shown = True
                 self._warn_transcript("Audio file write failed \u2014 disk may be full")
 

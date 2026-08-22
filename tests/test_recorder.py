@@ -1251,3 +1251,30 @@ def test_failed_start_surfaces_hung_writer_instead_of_silent_leak(
     block.set()
     mock_file.close.side_effect = None
     hung_writer.join(timeout=5)
+
+
+def test_mic_close_failure_is_surfaced_as_a_write_failure(
+    tmp_path: Path, mock_sd, mock_sf
+) -> None:
+    """The mic half of the same INV-6 contract as
+    ``test_sys_close_failure_is_surfaced_as_a_write_failure``.
+
+    This side already folded a failed close into ``disk_write_failed``
+    (``recorder.py:225-226``) while ``sys_audio.py`` set only the private
+    ``_close_failed``, and the divergence went unnoticed because neither
+    close path was pinned. Pinned here so the two writers cannot drift
+    apart again silently.
+    """
+    _, mock_file = mock_sf
+    mock_file.close.side_effect = OSError("no space left on device")
+    wav_path = tmp_path / "audio.wav"
+    recorder = AudioRecorder(wav_path)
+    recorder.start()
+    recorder._callback(np.ones((1024, 1), dtype="int16") * 500, 1024, None, None)
+    recorder.stop()
+    if recorder._writer_thread is not None:
+        recorder._writer_thread.join(timeout=5)
+
+    assert recorder._close_failed is True, "the close failure was not even detected"
+    assert recorder.is_durably_closed is False
+    assert recorder.disk_write_failed is True
