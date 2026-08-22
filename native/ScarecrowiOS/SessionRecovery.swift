@@ -45,7 +45,7 @@ public enum LastPhase: Equatable, Sendable {
 /// `String?` cannot carry.  "Could not read it" is not "has none", and
 /// collapsing the two makes the sweep append a second terminal record to a
 /// session it never actually looked at.
-private enum TerminalRecord: Equatable {
+enum TerminalRecord: Equatable {
     case present(String)
     case absent
     case unreadable(String)
@@ -291,7 +291,7 @@ public enum SessionRecovery {
     /// `JSONSerialization` is given the raw bytes rather than a decoded string
     /// so that "not valid UTF-8" and "not valid JSON" reach the same place: a
     /// line that is neither is skipped, not promoted into a verdict.
-    private static func terminalRecord(in directory: URL) -> TerminalRecord {
+    static func terminalRecord(in directory: URL) -> TerminalRecord {
         let transcript = directory.appendingPathComponent("transcript.jsonl")
         guard FileManager.default.fileExists(atPath: transcript.path) else { return .absent }
         guard let data = try? Data(contentsOf: transcript) else {
