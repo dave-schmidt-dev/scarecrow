@@ -173,44 +173,61 @@ Two standing notes on it:
   **before** the session, not cleaned up after; deleting a file out of a
   ubiquity container after it has synced does not unsend it.
 
-### S5 — the vault relaxes the permission posture the recordings root enforces
+### S5 — derived artifacts do not inherit the recordings root's posture
 
-Measured 2026-08-21:
+Measured 2026-08-21, and **corrected the same day** — the first version of this
+section overstated the exposure and understated the actual gap.
 
 | path | mode |
 | --- | --- |
-| `~/recordings`, session dirs | `0700` |
-| `known_speakers.json`, session files | `0600` |
-| `…/Documents` (vault parent) | `0700` |
-| `…/Transcriptions Summaries` | **`0755`** |
-| synced `*.md` (147 files) | **`0644`** |
+| `~/recordings`, session dirs (Jul 2026 onward) | `0700` |
+| `~/recordings` session dirs (Jun 2026 and earlier, 76 of 176) | `0755` |
+| most files under `~/recordings` | **`0644`** |
+| `~/Library/Mobile Documents` | `0500` |
+| `…/iCloud~md~obsidian/Documents` | `0700` |
+| `…/Transcriptions Summaries` | `0755` |
+| synced summaries (147) | `0644`, now `0600` on new writes |
 
-`Session.__init__` chmods the recordings root and each session directory to
-`0700` *explicitly*, with a comment naming the reason: `mkdir`'s mode is subject
-to umask and would otherwise leave directories holding raw audio and
-transcripts group- and world-readable.  Nothing applies that treatment on the
-vault side.  `save_report` calls `reports_dir.mkdir(parents=True,
-exist_ok=True)` with no mode, and `shutil.copy2` preserves the source file's
-mode — so the `0644` on synced summaries says the *source* summaries are `0644`
-too, and the umask defence that covers the directory never covered the files
-inside it.
+**What the first draft got wrong.** It called the 147 synced `0644` summaries a
+posture inconsistency that on a shared machine would be "readable by every
+local account".  They are not reachable: `~/Library/Mobile Documents` is `0500`
+and `Documents` is `0700`, so no other local user can traverse to them
+regardless of the files' own modes.  The fix is still right, but the reason is
+that `OBSIDIAN_VAULT_DIR` is user-settable and could be pointed at a shared
+tree — not that the shipped default leaks.  *(Measurement and correction:
+agent-mac.)*
 
-Consequences, in order of how much they matter:
+**What the first draft missed, which is the larger gap.** The exposure is not
+the summaries.  Under `~/recordings`, essentially every file is `0644` — 635
+FLAC, 400 Markdown, 390 JSON, 175 JSONL, 149 WAV, 62 HTML, 58 PDF, with only 3
+files at `0600`.  That is raw audio and transcripts, not derived summaries, and
+most of it never passes through a `write_text` call: the FLACs come from
+libsndfile and the WAVs from SoundFile.  Chmodding scarecrow's own `open()`
+sites would reach roughly 400 of about 1,800 files while reading as solved,
+which is the worse outcome.
 
-1. Summaries contain transcribed conversation content and speaker names.  On a
-   single-user Mac `0644` is a posture inconsistency rather than an exposure;
-   on a shared or managed machine it is the difference between "my recordings"
-   and "readable by every local account".
-2. The vault is not scarecrow's directory.  Obsidian, its plugins, and iCloud
-   all write there, so tightening modes on files scarecrow copies in is
-   defensible; tightening the *directory* is reaching into another
-   application's storage and may simply be undone.
+The whole-container answer is `os.umask(0o077)` at process start in
+`__main__.py`, which changes the mode of everything the process creates
+regardless of which library creates it.  It is a startup-wide behaviour change
+and is escalated rather than applied.
 
-The narrow fix is to chmod the copied file to `0600` after `copy2` in both
-sync functions, and to fix the source summaries at their own write site, which
-is where the umask actually leaks.  Recorded here rather than fixed because it
-is `summarizer.py`/`report.py` territory, not the sync boundary's — but it is a
-finding, not a deliberate exception.
+The 76 lax *directories* are historical rather than a live defect: they split
+cleanly by date (7 Apr, 2 May, 63 Jun, 4 Jul), and every directory from July
+onward is `0700`.  The crossover is `Session.__init__`'s explicit chmod landing
+mid-July, and `tests/test_startup.py::test_main_startup_chmods_recordings_root_and_library_file_only`
+deliberately pins that startup does not walk history.
+
+**Closed.** `summarizer.py:_sync_to_obsidian` now chmods the vault copy to
+`0600` (agent-mac, `4d8f6b3`).  It is the single egress chokepoint — all four
+summarization call sites funnel through it.  `scripts/report.py:save_report` is
+the *other* egress point and creates `<vault>/Reports/` with a bare `mkdir`;
+it is in `scripts/`, not `scarecrow/`, which is why a search of the package
+does not find it.
+
+**Open, escalated to David:** the `os.umask(0o077)` question, and whether to
+remediate the 147 already-synced files.  Remediation means an agent modifying
+files in a synced vault outside this repo, which propagates to every device on
+the account before anyone reviews it; neither agent will do it unasked.
 
 ## iCloud is not the iPhone↔Mac transport
 

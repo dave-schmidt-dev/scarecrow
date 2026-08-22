@@ -392,8 +392,9 @@ device:
 
 1. every declared source's WAV is flushed, `fsync`ed, and closed by its owning
    writer (INV-1, INV-2);
-2. the terminal `session_metrics` event is appended and `transcript.jsonl` is
-   `fsync`ed;
+2. exactly one terminal record is appended and `transcript.jsonl` is
+   `fsync`ed — either a `session_metrics` event, or a `session_abandoned`
+   event written by the launch sweep (R5.1);
 3. no `.active` marker remains;
 4. the byte count of each WAV is stable across two reads separated by a
    completed `fsync`.
@@ -406,6 +407,53 @@ was truncated is worse than the truncation.
 Transfer is a copy, never a move: the producing device retains its copy until
 the receiver has verified the transfer, because a move makes an interrupted
 transfer a data-loss event.
+
+#### R5.1 — `session_abandoned`, the terminal record for a session nothing closed
+
+A process killed mid-recording never appends `session_metrics`, and R4.2's
+launch sweep does not fabricate one.  Without a second terminal type, clause 2
+makes such a session permanently non-transferable — and on a phone, where the
+system may kill a background recorder with no notice, that is the *ordinary*
+shutdown path rather than a corner.
+
+The record is a distinct type, not a `session_metrics` with softened fields.  A
+`session_metrics` carrying `clean_close: false` still asserts that a close
+happened; nothing closed here.  The unknown-type rule cuts the protective way
+for a terminal record: a reader that does not know `session_abandoned` sees a
+session with no terminal record, refuses to ingest it, and is *right* to — the
+conservative answer is also the true one.  (Contrast a discontinuity, which is
+reported as a `warning` precisely because an unknown type would be retained,
+uninterpreted, and the gap would silently vanish.)
+
+```json
+{"type":"session_abandoned","schema_version":1,"session_id":"…",
+ "timestamp":"2026-08-21T09:14:22-04:00","terminal":true,
+ "last_phase":"recording","observed_bytes":{"near":10321920},
+ "incomplete_sources":["near"],"swept_by":"ios.launch.sweep"}
+```
+
+Rules, each closing a specific failure:
+
+- **Append and `fsync` the record *before* removing the marker.**  The reverse
+  order leaves a window where a crash produces a session that is both
+  unprotected and terminal-record-less — the worst state available, and the one
+  neither the sweep nor the receiver can distinguish from a truncated transfer.
+- **Append only if no terminal record is already present.**  This is the
+  idempotence guard, and it is the same check the died-between-metrics-and-marker
+  case needs: a crash after the append but before the marker removal leaves a
+  session that already ends terminally, so the next sweep only removes the
+  marker.  Clause 2's "exactly one" survives a sweep that runs twice.
+- **Observed bytes, never derived sample counts.**  `observed_bytes` comes from
+  file length and `incomplete_sources` from the surviving markers.  A sample
+  count would be arithmetic over a header that was never patched, which is
+  exactly the claim the sweep is not entitled to make.  The receiver derives
+  what it needs from bytes it can re-measure.
+- **No `audio_closed`, no `clean_close`, no `elapsed`.**  The sweep does not
+  know when the session ended, only when it was found.
+- **`timestamp` is discovery time, not end-of-recording.**  This is the one
+  field whose meaning differs from every other terminal record, and a reader
+  that treats it as the session's end is wrong by however long the device was
+  off.  Stated here because the difference is invisible in the shape.
 
 ### R6 — A session directory never lives in a sync container
 

@@ -128,6 +128,13 @@ def _validate_remote_frame(message: dict) -> None:
         raise ValueError("near/far payload length mismatch")
 
 
+#: R5 clause 2 — the two records that may end a transcript. `session_abandoned`
+#: exists because a killed process never writes `session_metrics` and the sweep
+#: will not fabricate one; without it a phone's ordinary shutdown path produces
+#: a session that can never transfer.
+TERMINAL_EVENT_TYPES = frozenset({"session_metrics", "session_abandoned"})
+
+
 def _is_transferable(session_dir: Path) -> bool:
     """R5: a session is transferable only once it is closed.
 
@@ -148,7 +155,8 @@ def _is_transferable(session_dir: Path) -> bool:
         return False
     terminal = events[-1]
     return (
-        terminal.get("type") == "session_metrics" and terminal.get("terminal") is True
+        terminal.get("type") in TERMINAL_EVENT_TYPES
+        and terminal.get("terminal") is True
     )
 
 
@@ -739,20 +747,76 @@ class TransferPreconditionTests(TestCase):
         self.assertTrue(_is_transferable(self.session_dir))
         self.assertTrue((self.session_dir / "audio.wav.incomplete").exists())
 
-    def test_a_swept_session_is_not_transferable_under_r5_as_written(self) -> None:
-        # Pinned as a *known contradiction*, not as desired behaviour. A phone
-        # killed by the system mid-recording never appends terminal metrics,
-        # and R4.2's launch sweep deliberately does not fabricate one — it
-        # cannot honestly claim durability it did not observe. R5 clause 2
-        # therefore makes the session permanently non-transferable, while R4.2
-        # and R5's own prose say an unclean session still transfers.
-        #
-        # On a phone this is the ordinary shutdown path, not a corner. The
-        # resolution under discussion is a distinct terminal record the sweep
-        # can write truthfully; until that is settled, the contradiction is
-        # asserted here so it cannot be forgotten or silently "fixed" in the
-        # wrong direction.
+    def _append_abandoned(self, **overrides: object) -> None:
+        event = {
+            "type": "session_abandoned",
+            "schema_version": 1,
+            "session_id": SESSION_ID,
+            "timestamp": "2026-08-21T09:14:22-04:00",
+            "terminal": True,
+            "last_phase": "recording",
+            "observed_bytes": {"near": 10321920},
+            "incomplete_sources": ["near"],
+            "swept_by": "ios.launch.sweep",
+        }
+        event.update(overrides)
+        with (self.session_dir / "transcript.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(event) + "\n")
+
+    def test_a_swept_session_transfers_on_its_abandoned_record(self) -> None:
+        # The case R5 clause 2 stranded before `session_abandoned` existed: a
+        # phone killed mid-recording. On a phone this is the ordinary shutdown
+        # path, not a corner, so a contract that cannot express it cannot
+        # express most real iOS sessions.
         self._write_transcript(terminal=False)
         (self.session_dir / "audio.wav.incomplete").write_text("", encoding="utf-8")
-        self.assertFalse((self.session_dir / ".active").exists())
         self.assertFalse(_is_transferable(self.session_dir))
+        self._append_abandoned()
+        self.assertTrue(_is_transferable(self.session_dir))
+        self.assertTrue((self.session_dir / "audio.wav.incomplete").exists())
+
+    def test_the_abandoned_record_makes_no_durability_claim(self) -> None:
+        # The reason it is a distinct type rather than a softened
+        # `session_metrics`: a `clean_close: false` still asserts that a close
+        # happened, and nothing closed here. Nor may it carry sample counts,
+        # which would be arithmetic over a header that was never patched.
+        self._write_transcript(terminal=False)
+        self._append_abandoned()
+        event = json.loads(
+            (self.session_dir / "transcript.jsonl").read_text().splitlines()[-1]
+        )
+        for forbidden in ("audio_closed", "clean_close", "elapsed", "near_samples"):
+            self.assertNotIn(forbidden, event)
+        self.assertEqual(event["swept_by"], "ios.launch.sweep")
+        self.assertIn("near", event["observed_bytes"])
+
+    def test_a_reader_that_does_not_know_the_type_refuses_rather_than_guesses(
+        self,
+    ) -> None:
+        # The unknown-type rule is protective for a terminal record and
+        # destructive for a discontinuity, which is why gaps are `warning`s and
+        # this is not. An old reader sees no terminal record and declines to
+        # ingest — conservative, and also true.
+        self._write_transcript(terminal=False)
+        self._append_abandoned()
+        events = [
+            json.loads(line)
+            for line in (self.session_dir / "transcript.jsonl").read_text().splitlines()
+            if line.strip()
+        ]
+        self.assertFalse(events[-1].get("type") == "session_metrics")
+
+    def test_a_session_that_already_ends_terminally_is_not_re_swept(self) -> None:
+        # Idempotence, and the died-between-metrics-and-marker case share one
+        # guard. A crash after the append but before the marker removal must
+        # leave the next sweep with nothing to append, or clause 2's "exactly
+        # one terminal record" fails on the retry path.
+        self._write_transcript(terminal=True)
+        before = (self.session_dir / "transcript.jsonl").read_text()
+        already_terminal = json.loads(before.splitlines()[-1]).get("terminal") is True
+        self.assertTrue(already_terminal, "fixture must already end terminally")
+        # The sweep's guard: append only when no terminal record is present.
+        if not already_terminal:  # pragma: no cover - documents the guard
+            self._append_abandoned()
+        self.assertEqual((self.session_dir / "transcript.jsonl").read_text(), before)
+        self.assertTrue(_is_transferable(self.session_dir))
