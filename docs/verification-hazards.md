@@ -251,6 +251,31 @@ audits a result that matches the hypothesis:
     status of the command directly and stop piping something whose success you
     intend to check.
 
+20. **A tested thing that is not in any code path is this failure with a
+    passing gate on top.**  `CloudKitClassification` — 346 lines, 24 tests, a
+    night of peer review and three defects fixed in it — was called by nothing
+    in the app.  The only conformers to `ChunkTransport` were two test doubles,
+    so the entire upload stack was driven exclusively by fakes and there was no
+    way for the phone to speak to CloudKit at all.  Every gate through that
+    period was green, and correctly so: each test really did exercise the thing
+    it named.
+
+    What makes it this class rather than ordinary incompleteness is *where the
+    silence was*.  Test count, pass rate, coverage of the classifier, review
+    depth — every instrument pointed at the code and every one returned a true
+    answer.  None of them was asking whether anything called it, and "no
+    production caller" is spelled, in all of them, exactly like "a component
+    with excellent tests".  The absence had no readout of its own.
+
+    Cheap check, and it is not a coverage tool: for each protocol that exists
+    to be substituted in tests, list its conformers and ask which ones ship.
+    A protocol whose only conformers are fakes is a seam with nothing on the
+    far side of it.  `grep -rn ": ProtocolName" --include=*.swift` answers it in
+    one command, and the answer is a name or it is a finding.
+
+    Related but distinct from 12 (a check that could never fire): this check
+    fired every time and was aimed at code nobody ran.
+
 **14, 15 and 16 are one hazard seen three ways**, and the thread is worth naming
 because it is the part that predicts the next one.  In each, the instrument
 returned something *plausible* while not looking at the subject: the `elif`
