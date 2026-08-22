@@ -143,8 +143,14 @@ def main() -> int:
     project = pathlib.Path(pbxproj_path).read_text()
     phase = re.search(
         re.escape(phase_id)
-        + r" /\* Sources \*/ = \{isa = PBXSourcesBuildPhase; "
-        + r"buildActionMask = \d+; files = \(([^)]*)\);",
+        # Whitespace-tolerant on purpose: Xcode rewrites this file in an
+        # expanded form (newline after every "{") when it edits the project,
+        # e.g. when a capability is added. A pattern that assumed the compact
+        # one-line form matched nothing after such a rewrite, and this checker
+        # reports "cannot see the target" -- which reads as a missing source
+        # file rather than as a reformat.
+        + r"\s*/\* Sources \*/\s*=\s*\{\s*isa = PBXSourcesBuildPhase;\s*"
+        + r"buildActionMask = \d+;\s*files = \(([^)]*)\);",
         project,
     )
     if not phase:
@@ -160,7 +166,8 @@ def main() -> int:
     build_ids = set(re.findall(r"[A-F0-9]{24}", phase.group(1)))
     names = dict(
         re.findall(
-            r"([A-F0-9]{24}) /\* (\S+\.swift) in Sources \*/ = \{isa = PBXBuildFile",
+            r"([A-F0-9]{24})\s*/\* (\S+\.swift) in Sources \*/"
+            r"\s*=\s*\{\s*isa = PBXBuildFile",
             project,
         )
     )
