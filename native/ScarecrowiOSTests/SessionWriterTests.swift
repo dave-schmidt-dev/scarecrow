@@ -502,4 +502,65 @@ final class SessionWriterTests: XCTestCase {
         )
     }
 
+    // MARK: - a start that cannot make its directory says so in the contract's words
+
+    /// `makeSessionDirectory` runs *before* the `do`, so it is the one step of
+    /// the start whose failure never reaches the rollback — and the only one a
+    /// reader meets with no session directory to inspect afterwards. It carries
+    /// its own code for that reason: an unguarded `try` here would surface a raw
+    /// Foundation error, which the catch-all downstream relabels `start_failed`,
+    /// a code the session contract does not list, for the first thing in the
+    /// sequence that can go wrong.
+    ///
+    /// The failure is induced with a **dangling symlink** at the name the writer
+    /// is about to choose, rather than by making the root unwritable. Both reach
+    /// the same line, but an unwritable root would make the second assertion —
+    /// that the refusal left nothing behind — true by filesystem permission no
+    /// matter how the writer behaved. Green for free is not evidence. With the
+    /// root still writable the writer *could* leave a stray directory, so the
+    /// claim that it did not is one that can fail.
+    ///
+    /// The name is discovered rather than predicted: a start that succeeds is
+    /// run first at the same instant and its directory name read back, which
+    /// also demonstrates that the counting instrument moves when a directory
+    /// appears before it is asked to report that one did not.
+    func testAStartThatCannotCreateItsDirectoryUsesTheContractsOwnCode() throws {
+        let manager = FileManager.default
+        XCTAssertEqual(try entriesInRoot(), 0, "nothing exists before the first start")
+
+        let instant = Date(timeIntervalSince1970: 1_755_800_000)
+        let rehearsal = makeWriter(at: instant)
+        let chosen = try rehearsal.start().lastPathComponent
+        XCTAssertEqual(try entriesInRoot(), 1, "the count does move when a directory appears")
+        _ = rehearsal.stop()
+        try manager.removeItem(at: root.appendingPathComponent(chosen))
+        XCTAssertEqual(try entriesInRoot(), 0, "and back down again when one is taken away")
+
+        // Dangling on purpose. `fileExists(atPath:)` resolves symlinks, so this
+        // reads as *absent* to the writer's collision loop — it picks the name,
+        // and `mkdir` then refuses it because the link itself is in the way.
+        try manager.createSymbolicLink(
+            at: root.appendingPathComponent(chosen),
+            withDestinationURL: root.appendingPathComponent("a-target-that-was-never-created")
+        )
+
+        let refused = makeWriter(at: instant)
+        XCTAssertThrowsError(try refused.start()) { error in
+            XCTAssertEqual(
+                (error as? SessionWriterError)?.code,
+                "session_dir_create_failed",
+                "the first failure in the start sequence must not arrive as the catch-all"
+            )
+        }
+        XCTAssertEqual(try entriesInRoot(), 1, "the refusal added nothing to a root it could have written to")
+    }
+
+    /// Counts *everything*, not just directories: a refusal that dropped a stray
+    /// file would be a leak too, and a filter looking only for directories would
+    /// report it as a clean refusal.
+    private func entriesInRoot() throws -> Int {
+        guard FileManager.default.fileExists(atPath: root.path) else { return 0 }
+        return try FileManager.default.contentsOfDirectory(atPath: root.path).count
+    }
+
 }
