@@ -673,6 +673,19 @@ record with no change tag, so an unset policy makes it fail in the shape that
 is hardest to see — the Mac believing it published while the phone waits on an
 acknowledgment that never lands, which T5 reads as `notYet` forever.
 
+**The requirement is not unconditional, and this clause was a trap read on its
+own.**  agent-mac found that as written it contradicts R7.1 of the session
+contract, which forbids writing back a value a reader substituted for a field
+it could not parse.  `.allKeys` is a blanket overwrite of every field, so
+applying it to a record whose fields came from such a read is exactly the
+operation R7.1 exists to prevent — and both clauses bind the Mac's ack path.
+The boundary is theirs and it is stated in full at R7.1; restated here so this
+doc does not send a reader over it: **`.allKeys` is permitted only for a record
+built entirely from values the writer holds directly.**  A record whose fields
+came from a read that substituted anything must be re-derived from source or
+not written at all.  Provenance decides which rule applies, and the two do not
+overlap once it does.
+
 **T9.2 — `serverRecordChanged` is not a conflict under this schema.**  The
 name carries the manifest digest and the chunk index, so a record sitting under
 that name was produced from these bytes.  There is nothing to merge and nothing
