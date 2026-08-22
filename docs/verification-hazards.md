@@ -2,7 +2,7 @@
 
 > A result with the right *shape* is not a result.
 
-Sixteen times in one night, this project produced a verdict from an instrument
+Seventeen times in one night, this project produced a verdict from an instrument
 that was not looking at the thing being tested.  Most were believed; a few were
 caught within a commit of being acted on, and those are kept in the list rather
 than filed separately, because when somebody looked is not a property of the
@@ -201,6 +201,21 @@ audits a result that matches the hypothesis:
     nothing, here it never applied.  The check is to assert the tamper landed —
     the new state present, the old state gone, and an unrelated metric unmoved —
     before reading the verdict at all.
+
+17. **A summary of a source is not the source, and the summary was missing the
+    only sentence that mattered.**  A CloudKit comment cited Apple as saying
+    "don't delete any cached data" on a particular error.  Checking it against
+    the published documentation JSON returned a one-line abstract with no such
+    guidance, and the citation was reported as unsourced.  The sentence is in
+    `CKError.h` in the installed SDK, verbatim, along with a second paragraph
+    naming the notification to wait on — the headers carry discussion prose the
+    documentation pages omit.  This is instance 6 committed a second time, by
+    the author of instance 6, against a peer who had read the header.  Knowing
+    the shape did not help, because the failure is not in the reasoning that
+    follows the lookup, it is in never asking *what can this instrument not
+    return?*  The docs JSON is now treated as a pointer to primary rather than
+    as primary: for the identity of a thing it is enough, and for guidance
+    about the thing it is not.
 
 **14, 15 and 16 are one hazard seen three ways**, and the thread is worth naming
 because it is the part that predicts the next one.  In each, the instrument
