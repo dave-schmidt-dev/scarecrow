@@ -1067,6 +1067,22 @@ request one when only the user can act — signed out of iCloud, or storage full
 under T7.  A row that asks for help the user cannot give and a row that stays
 silent about help only they can give are the same defect from opposite sides.
 
+**There is a third recourse and this clause originally omitted it.**  Some
+failures can be cleared by neither party: a missing entitlement, a rejected
+request, a container misconfigured at provisioning.  The app cannot retry its
+way out and the person holding the phone has nothing to do about it.  Such a
+row MUST say the transfer is not working and MUST NOT ask for an action —
+inventing one to fill the space is the first half of the defect above, and it
+sends somebody to re-enter an iCloud password that was never the problem.
+
+Note also that recourse is a **separate axis from disposition**, and the two
+genuinely disagree.  `notAuthenticated` is correctly transient — waiting must
+not abandon a recording over a signed-out account — and is simultaneously the
+one transient failure that no amount of waiting clears, because only signing in
+does.  A surface deriving what to tell the user from the retry classification
+will therefore get exactly that case wrong, which is the case a user is most
+able to fix.  Recourse must be carried as its own value, not inferred.
+
 **T13.2 — the metered byte count, and it must be visible before the spend.**
 This was asked as a direct question and the answer changes what the uploader
 emits, so it is stated as a requirement on both.
