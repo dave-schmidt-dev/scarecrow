@@ -405,6 +405,55 @@ final class CloudKitClassificationTests: XCTestCase {
         XCTAssertEqual(TransportRefusal.notSignedIn.recourse, .user)
     }
 
+    /// The recourse path must walk as deep as the disposition path.
+    ///
+    /// Otherwise the same condition gets two different answers depending only
+    /// on how CloudKit chose to wrap it, and the wrapped one is the one that
+    /// goes silent about the only thing the user could have fixed.
+    func test_being_signed_out_inside_an_envelope_is_still_the_users_to_fix() {
+        let wrapped = partial([ckError(.notAuthenticated)])
+
+        XCTAssertEqual(CloudKitClassification.refusal(for: wrapped), .notSignedIn)
+        XCTAssertEqual(
+            CloudKitClassification.refusal(forOperationThatSavesNothing: wrapped), .notSignedIn
+        )
+    }
+
+    /// Nested, because `disposition` unwraps to `maxPartialDepth` and a
+    /// single-level walk would agree with it at depth one and diverge at two.
+    func test_being_signed_out_two_envelopes_deep_is_still_the_users_to_fix() {
+        XCTAssertEqual(
+            CloudKitClassification.refusal(for: partial([partial([ckError(.notAuthenticated)])])),
+            .notSignedIn
+        )
+    }
+
+    /// It wins over a more severe sibling deliberately: nothing else in the
+    /// envelope can be judged fixable until somebody signs in.
+    func test_a_signed_out_account_beside_a_permanent_error_still_asks_the_user() {
+        let mixed = partial([ckError(.notAuthenticated), ckError(.serverRejectedRequest)])
+
+        XCTAssertEqual(CloudKitClassification.refusal(for: mixed), .notSignedIn)
+        XCTAssertEqual(
+            CloudKitClassification.disposition(of: mixed), .permanent(
+                ckError(.serverRejectedRequest).localizedDescription
+            ),
+            """
+            The two axes are meant to disagree here. If the disposition followed the \
+            recourse, a rejected request would become retryable and spin forever.
+            """
+        )
+    }
+
+    /// An envelope with nothing user-actionable in it must not acquire a
+    /// recourse just by being walked.
+    func test_an_envelope_with_no_account_failure_is_not_the_users_to_fix() {
+        XCTAssertNotEqual(
+            CloudKitClassification.refusal(for: partial([ckError(.networkUnavailable)])),
+            .notSignedIn
+        )
+    }
+
     /// Quota is deliberately *not* routed through the user-actionable list: its
     /// two axes already agree, so a second source for it could disagree.
     func test_a_full_account_reaches_recourse_through_its_ordinary_disposition() {

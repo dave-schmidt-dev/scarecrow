@@ -423,6 +423,65 @@ public actor UploadQueue {
         }
     }
 
+    /// T12.2/T12.3.  Whether enough time has passed since the last attempt.
+    ///
+    /// The clock is the orphan file's modification time, deliberately not a
+    /// field.  A `lastAttemptAt` inside the record would have to be written on
+    /// every tick, and writing is the one action an unreadable record cannot
+    /// survive -- it would pace correctly while destroying exactly the records
+    /// T11 exists to protect.  `attempts` is not the clock either: it resets
+    /// whenever the record cannot be parsed, so pacing derived from it would
+    /// retry the least recoverable entries at full cadence forever.
+    private func dueForRetry(_ sessionID: String, _ record: OrphanedUpload) -> Bool {
+        guard let attributes = try? FileManager.default
+            .attributesOfItem(atPath: orphanURL(sessionID).path),
+            let attempted = attributes[.modificationDate] as? Date
+        else {
+            // No readable clock is not "not due".  A record whose timestamp we
+            // could not read is retried, which costs one request; treating it
+            // as recently attempted would park it forever, and it would be the
+            // damaged records -- the ones with the least else going for them --
+            // that got parked.
+            return true
+        }
+        let elapsed = now().timeIntervalSince(attempted)
+        // A clock reading in the future means the mtime is not something we
+        // can reason about (a device clock that moved, a restore). Retry.
+        guard elapsed >= 0 else { return true }
+        return elapsed >= UploadQueue.backoff(for: record.recourse)
+    }
+
+    static func backoff(for recourse: Recourse?) -> TimeInterval {
+        switch recourse {
+        case .waiting: return retryWaitingAfter
+        case .user: return retryUserActionAfter
+        case .neither: return retryPermanentAfter
+        case nil:
+            // Never classified -- a record from a build before the field
+            // existed. Given the shortest wait deliberately: one attempt is all
+            // it takes to classify it, after which it paces like everything
+            // else. The alternative is guessing a cadence from the one thing
+            // the record does not say.
+            return retryWaitingAfter
+        }
+    }
+
+    /// Advances the retry clock without touching the record's bytes.
+    ///
+    /// Measured, not assumed: `setAttributes([.modificationDate:])` advanced
+    /// the clock by 3599s without opening the file for reading, leaving the
+    /// contents intact and still unparseable.  T12.2 accepts another mechanism
+    /// only if it has that property -- pacing correctly is not enough.
+    ///
+    /// `try?` because under `completeUntilFirstUserAuthentication` this fails
+    /// before first unlock like every other access.  Unpaced-until-unlock is
+    /// the safe direction: nothing retries before unlock either.
+    private func pace(_ sessionID: String) {
+        try? FileManager.default.setAttributes(
+            [.modificationDate: now()], ofItemAtPath: orphanURL(sessionID).path
+        )
+    }
+
     private func orphanURL(_ sessionID: String) -> URL {
         staging.appendingPathComponent("\(sessionID).orphan.json")
     }
@@ -477,6 +536,11 @@ public actor UploadQueue {
         )
         guard let data = try? JSONEncoder().encode(record) else { return }
         try? data.write(to: orphanURL(entry.sessionID), options: .atomic)
+        // This record exists *because* a release just failed, so the file's
+        // creation is itself the last attempt and the retry clock starts here.
+        // Stamped with this queue's `now` rather than the filesystem's, so
+        // there is one clock and a test that moves time moves all of it.
+        pace(entry.sessionID)
         // The upload ledger goes: it is keyed to a session that no longer
         // exists, and leaving it would put a deleted session's bytes into the
         // resident-cap arithmetic under a record that reads like a live upload.
@@ -485,6 +549,19 @@ public actor UploadQueue {
             at: staging.appendingPathComponent("\(entry.sessionID).upload.json")
         )
     }
+
+    /// T12.  How long to leave an orphan alone after a failed release, by who
+    /// can actually clear it.
+    ///
+    /// Not tuned against anything measured; these are stated assumptions.  What
+    /// is not an assumption is the ordering: a condition the app is waiting out
+    /// deserves the next drain, one the user must act on deserves time for them
+    /// to act, and one nobody can fix deserves to stop spending battery on the
+    /// same answer.  T12.1 is explicit that permanence changes the cadence and
+    /// never the persistence -- none of these ever drops the record.
+    public static let retryWaitingAfter: TimeInterval = 60
+    public static let retryUserActionAfter: TimeInterval = 15 * 60
+    public static let retryPermanentAfter: TimeInterval = 6 * 60 * 60
 
     /// Try again for the sessions whose chunks were left behind.
     ///
@@ -497,6 +574,7 @@ public actor UploadQueue {
     public func releaseOrphans() async -> [String] {
         var cleared: [String] = []
         for (id, record) in orphans() {
+            guard dueForRetry(id, record) else { continue }
             switch await uploader.release(sessionID: id) {
             case .released, .nothingToRelease:
                 try? FileManager.default.removeItem(at: orphanURL(id))
@@ -514,6 +592,13 @@ public actor UploadQueue {
                 // The bytes stay as they are, in case a later build can read
                 // them; the filename is what keeps the retry reachable, and
                 // nothing here touches that.
+                //
+                // It is still *paced*, which is the point of keeping the clock
+                // outside the contents (T12.2): `pace` advances the file's
+                // modification time without opening it, so a record we cannot
+                // read is slowed down and kept byte-for-byte for a later build
+                // that can.
+                pace(id)
                 guard !record.unreadable else { continue }
                 var updated = record
                 updated.attempts += 1
@@ -521,6 +606,12 @@ public actor UploadQueue {
                 updated.recourse = refusal.recourse
                 if let data = try? JSONEncoder().encode(updated) {
                     try? data.write(to: orphanURL(id), options: .atomic)
+                    // Re-stamped after the write, because the write set the
+                    // clock to whatever the filesystem thought "now" was rather
+                    // than to this queue's `now`.  One clock, read and written
+                    // in one place, or a test can move time and the pacing
+                    // will not notice.
+                    pace(id)
                 }
             }
         }

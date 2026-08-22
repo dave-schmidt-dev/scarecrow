@@ -3,6 +3,24 @@ import XCTest
 
 /// T8.  These are tests about ordering, about what a failure costs the sessions
 /// behind it, and about what the user is told while nothing is happening.
+/// A clock a test can move, so pacing can be exercised without a test that
+/// sleeps for six hours.  `@Sendable` closures cannot capture a `var`, and the
+/// clock has to move after the queue has already been handed it.
+private final class Clock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = Date(timeIntervalSince1970: 1_770_000_000)
+    var now: Date {
+        lock.lock(); defer { lock.unlock() }
+        return value
+    }
+
+    func advance(_ seconds: TimeInterval) {
+        lock.lock()
+        value += seconds
+        lock.unlock()
+    }
+}
+
 final class UploadQueueTests: XCTestCase {
     private var root: URL!
     private var staging: URL!
@@ -536,12 +554,20 @@ final class BacklogDeletionTests: XCTestCase {
             .write(to: staging.appendingPathComponent("\(id).upload.json"))
     }
 
+    /// T12 paces orphan retries off the record file's modification time, so a
+    /// test that wants a second attempt has to move time rather than simply
+    /// call again.  Shared by every queue this class builds, so the pacing is
+    /// exercised rather than sidestepped.
+    private let clock = Clock()
+
     private func makeQueue(
         _ uploader: Uploader,
         status: (@Sendable (BacklogNotice) -> Void)? = nil
     ) -> UploadQueue {
-        UploadQueue(
+        let clock = self.clock
+        return UploadQueue(
             uploader: uploader, recordingsRoot: root, staging: staging,
+            now: { clock.now },
             onStatus: status ?? { _ in }
         )
     }
@@ -689,6 +715,7 @@ final class BacklogDeletionTests: XCTestCase {
         XCTAssertEqual(before.count, 1)
 
         uploader.releaseFails = []
+        clock.advance(UploadQueue.retryPermanentAfter)
         let summary = await queue.drain()
 
         XCTAssertEqual(summary.releasedOrphans, ["2026-08-18_09-00-00"])
@@ -713,6 +740,7 @@ final class BacklogDeletionTests: XCTestCase {
 
         uploader.releaseFails = []
         uploader.releaseOutcome = .nothingToRelease
+        clock.advance(UploadQueue.retryPermanentAfter)
         _ = await queue.releaseOrphans()
 
         let after = await queue.orphans()
@@ -733,7 +761,9 @@ final class BacklogDeletionTests: XCTestCase {
             confirmingLossOfOnlyCopy: true
         )
 
+        clock.advance(UploadQueue.retryPermanentAfter)
         _ = await queue.releaseOrphans()
+        clock.advance(UploadQueue.retryPermanentAfter)
         _ = await queue.releaseOrphans()
 
         let after = await queue.orphans()
@@ -1019,8 +1049,30 @@ final class OrphanRecordDurabilityTests: XCTestCase {
         UploadQueue(uploader: uploader, recordingsRoot: root, staging: staging, onStatus: { _ in })
     }
 
+    /// A queue whose clock a test can move, so pacing can be exercised without
+    /// a test that sleeps for six hours.
+    private func makeQueue(_ uploader: Uploader, at clock: Clock) -> UploadQueue {
+        UploadQueue(
+            uploader: uploader, recordingsRoot: root, staging: staging,
+            now: { clock.now }, onStatus: { _ in }
+        )
+    }
+
     private func write(_ json: String, as name: String) throws {
         try Data(json.utf8).write(to: staging.appendingPathComponent(name))
+    }
+
+    private func lastAttempt(_ name: String) throws -> Date {
+        let attributes = try FileManager.default
+            .attributesOfItem(atPath: staging.appendingPathComponent(name).path)
+        return try XCTUnwrap(attributes[.modificationDate] as? Date)
+    }
+
+    private func stamp(_ name: String, _ date: Date) throws {
+        try FileManager.default.setAttributes(
+            [.modificationDate: date],
+            ofItemAtPath: staging.appendingPathComponent(name).path
+        )
     }
 
     /// A record written by a build that did not have the fields this build has.
@@ -1052,6 +1104,151 @@ final class OrphanRecordDurabilityTests: XCTestCase {
             contain -- a row would then say the app is handling something nobody ever \
             decided was the app's.
             """
+        )
+    }
+
+    // MARK: - T12: pacing a record you must not touch
+
+    func testAFreshlyFailedOrphanIsNotRetriedOnTheVeryNextDrain() async throws {
+        let clock = Clock()
+        let uploader = Uploader()
+        uploader.releaseOutcome = .failed(
+            ReleaseRefusal(reason: "the network went away", recourse: .waiting)
+        )
+        try write(
+            #"{"sessionID":"2026-08-18_09-00-00","recourse":"waiting"}"#,
+            as: "2026-08-18_09-00-00.orphan.json"
+        )
+        try stamp("2026-08-18_09-00-00.orphan.json", clock.now)
+
+        let queue = makeQueue(uploader, at: clock)
+        _ = await queue.releaseOrphans()
+
+        XCTAssertEqual(
+            uploader.released, [],
+            "a release that failed a moment ago was asked again immediately"
+        )
+
+        clock.advance(UploadQueue.retryWaitingAfter)
+        _ = await queue.releaseOrphans()
+
+        XCTAssertEqual(
+            uploader.released, ["2026-08-18_09-00-00"],
+            "the backoff elapsed and the record was still not retried, which is abandonment"
+        )
+    }
+
+    /// T12.1: permanence changes the cadence, never the persistence.
+    func testAPermanentFailureIsSlowedRightDownAndStillKept() async throws {
+        let clock = Clock()
+        let uploader = Uploader()
+        uploader.releaseOutcome = .failed(
+            ReleaseRefusal(reason: "the container is misconfigured", recourse: .neither)
+        )
+        try write(
+            #"{"sessionID":"2026-08-18_09-00-00","recourse":"neither"}"#,
+            as: "2026-08-18_09-00-00.orphan.json"
+        )
+        try stamp("2026-08-18_09-00-00.orphan.json", clock.now)
+
+        let queue = makeQueue(uploader, at: clock)
+        clock.advance(UploadQueue.retryUserActionAfter)
+        _ = await queue.releaseOrphans()
+
+        XCTAssertEqual(
+            uploader.released, [],
+            "a permanent failure was retried on the cadence of one the user can fix"
+        )
+
+        clock.advance(UploadQueue.retryPermanentAfter)
+        _ = await queue.releaseOrphans()
+
+        XCTAssertEqual(uploader.released, ["2026-08-18_09-00-00"])
+        let stillTracked = await queue.orphans()["2026-08-18_09-00-00"]
+        XCTAssertNotNil(
+            stillTracked,
+            """
+            T12.1: the chunks may genuinely be in the user's storage and this record is the \
+            only thing that says so. Rarely retried is not the same as dropped.
+            """
+        )
+    }
+
+    /// The clause's whole content: the clock advances and the bytes do not move.
+    ///
+    /// A `lastAttemptAt` field would pace this correctly and destroy it, because
+    /// writing the record is the one action an unreadable record cannot survive.
+    func testAnUnreadableRecordIsPacedWithoutBeingRewritten() async throws {
+        let clock = Clock()
+        let uploader = Uploader()
+        uploader.releaseOutcome = .failed(
+            ReleaseRefusal(reason: "the network went away", recourse: .waiting)
+        )
+        let name = "2026-08-18_09-00-00.orphan.json"
+        let corrupt = #"{ truncated mid-writ"#
+        try write(corrupt, as: name)
+        try stamp(name, clock.now.addingTimeInterval(-UploadQueue.retryWaitingAfter))
+
+        _ = await makeQueue(uploader, at: clock).releaseOrphans()
+
+        XCTAssertEqual(
+            try String(contentsOf: staging.appendingPathComponent(name), encoding: .utf8),
+            corrupt,
+            "the one copy of what iCloud is holding was overwritten by a pacing tick"
+        )
+        XCTAssertEqual(
+            try lastAttempt(name), clock.now,
+            """
+            T12.2: an unreadable record that cannot be paced is retried at full cadence \
+            forever -- the inverse of the intent, on exactly the records that most need it.
+            """
+        )
+    }
+
+    /// T12.3, from the direction that bites: `attempts` resets whenever the
+    /// record cannot be parsed, so a clock derived from it would run fastest on
+    /// the least recoverable entries.
+    func testPacingSurvivesTheCounterBeingReset() async throws {
+        let clock = Clock()
+        let uploader = Uploader()
+        uploader.releaseOutcome = .failed(
+            ReleaseRefusal(reason: "the network went away", recourse: .waiting)
+        )
+        let name = "2026-08-18_09-00-00.orphan.json"
+        // Unparseable, so `orphans()` synthesizes a placeholder whose `attempts`
+        // is 0 no matter how many times this has been tried.
+        try write(#"{ truncated mid-writ"#, as: name)
+        try stamp(name, clock.now)
+
+        let queue = makeQueue(uploader, at: clock)
+        _ = await queue.releaseOrphans()
+        _ = await queue.releaseOrphans()
+
+        XCTAssertEqual(
+            uploader.released, [],
+            "a record whose attempt count is stuck at zero was retried every drain"
+        )
+        let placeholder = await queue.orphans()["2026-08-18_09-00-00"]
+        XCTAssertEqual(placeholder?.attempts, 0)
+    }
+
+    func testARecordWithNoReadableClockIsRetriedRatherThanParked() async throws {
+        let clock = Clock()
+        let uploader = Uploader()
+        uploader.releaseOutcome = .failed(
+            ReleaseRefusal(reason: "the network went away", recourse: .waiting)
+        )
+        let name = "2026-08-18_09-00-00.orphan.json"
+        try write(#"{"sessionID":"2026-08-18_09-00-00"}"#, as: name)
+        // A device clock that moved, or a restore: the last attempt is in the
+        // future, so the elapsed time is negative and means nothing.
+        try stamp(name, clock.now.addingTimeInterval(86_400))
+
+        _ = await makeQueue(uploader, at: clock).releaseOrphans()
+
+        XCTAssertEqual(
+            uploader.released, ["2026-08-18_09-00-00"],
+            "an unreasonable timestamp parked the record instead of costing one request"
         )
     }
 
@@ -1129,10 +1326,16 @@ final class OrphanRecordDurabilityTests: XCTestCase {
     /// And it is not merely present in a dictionary: the release actually runs
     /// for it, which is the only thing the record is for.
     func testAnUnparseableRecordIsStillReleasedFromICloud() async throws {
+        let clock = Clock()
         try write("\u{0}\u{1}garbage", as: "2026-08-18_09-00-00.orphan.json")
+        // T12 paces retries off this file's modification time, and the file was
+        // written a moment ago. Backdated so the attempt is due -- the subject
+        // here is whether an unreadable record is released at all, not when.
+        try stamp("2026-08-18_09-00-00.orphan.json",
+                  clock.now.addingTimeInterval(-UploadQueue.retryPermanentAfter))
         let uploader = Uploader()
 
-        let cleared = await makeQueue(uploader).releaseOrphans()
+        let cleared = await makeQueue(uploader, at: clock).releaseOrphans()
 
         XCTAssertEqual(uploader.released, ["2026-08-18_09-00-00"])
         XCTAssertEqual(cleared, ["2026-08-18_09-00-00"])
@@ -1165,13 +1368,27 @@ final class OrphanRecordDurabilityTests: XCTestCase {
     func testAFailedReleaseDoesNotOverwriteWhatItCouldNotRead() async throws {
         let name = "2026-08-18_09-00-00.orphan.json"
         let original = "{ truncated mid-writ"
+        let clock = Clock()
         try write(original, as: name)
+        // Backdated, and this one matters more than the others.  Both of this
+        // test's assertions -- nothing cleared, bytes unchanged -- also hold if
+        // the release is never attempted at all, so under T12's pacing it would
+        // pass without the guard it exists to check ever running.  A green test
+        // that never reached its subject is the failure this file is about.
+        try stamp(name, clock.now.addingTimeInterval(-UploadQueue.retryPermanentAfter))
         let uploader = Uploader()
-        uploader.releaseOutcome = .failed(ReleaseRefusal(reason: "the network went away", recourse: .waiting))
+        uploader.releaseOutcome = .failed(
+            ReleaseRefusal(reason: "the network went away", recourse: .waiting)
+        )
 
-        let cleared = await makeQueue(uploader).releaseOrphans()
+        let queue = makeQueue(uploader, at: clock)
+        let cleared = await queue.releaseOrphans()
 
         XCTAssertEqual(cleared, [], "nothing was released")
+        XCTAssertEqual(
+            uploader.released, ["2026-08-18_09-00-00"],
+            "the release was never attempted, so the guard under test never ran"
+        )
         XCTAssertEqual(
             try String(contentsOf: staging.appendingPathComponent(name), encoding: .utf8),
             original,
@@ -1190,9 +1407,14 @@ final class OrphanRecordDurabilityTests: XCTestCase {
             """#,
             as: name
         )
+        let clock = Clock()
+        // As above: due, so the failure arm is reached at all.
+        try stamp(name, clock.now.addingTimeInterval(-UploadQueue.retryPermanentAfter))
         let uploader = Uploader()
-        uploader.releaseOutcome = .failed(ReleaseRefusal(reason: "the network went away", recourse: .waiting))
-        let queue = makeQueue(uploader)
+        uploader.releaseOutcome = .failed(
+            ReleaseRefusal(reason: "the network went away", recourse: .waiting)
+        )
+        let queue = makeQueue(uploader, at: clock)
 
         _ = await queue.releaseOrphans()
         let after = await queue.orphans()["2026-08-18_09-00-00"]

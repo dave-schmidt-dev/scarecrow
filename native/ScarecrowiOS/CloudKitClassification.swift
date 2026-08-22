@@ -274,8 +274,30 @@ public enum CloudKitClassification {
     /// can drift.  `quotaExceeded` is deliberately *not* here: its disposition
     /// and its recourse already agree, so routing it through here as well would
     /// give one fact two sources.
+    /// Reads the flattened tree rather than the top-level code, because
+    /// `disposition(of:)` does and two paths in one file that disagree about
+    /// how deep the same structure goes is finding 3 all over again.  A
+    /// `notAuthenticated` arriving inside a `partialFailure` envelope has a
+    /// top-level code of `.partialFailure`; a direct cast would miss it, the
+    /// disposition path would unwrap it correctly to `.retry`, and the same
+    /// condition would get two different recourses depending only on how it was
+    /// delivered -- with the wrapped one silent about the one action only the
+    /// user can take.
+    ///
+    /// Whether CloudKit ever actually delivers an account-level failure inside
+    /// an envelope is not settled here: it may well surface only at the
+    /// operation level, in which case this walk is redundant.  It is written
+    /// this way anyway, because the *second* code added to this list is where a
+    /// depth disagreement would bite, and whoever adds it will not be thinking
+    /// about envelopes.
+    ///
+    /// Wins over a more severe sibling on purpose.  A signed-out account blocks
+    /// everything, so nothing else in the envelope can be evaluated for
+    /// fixability until it is cleared -- and this decides only what the user is
+    /// told, never whether the record is kept.
     private static func onlyTheUserCanClear(_ error: Error) -> TransportRefusal? {
-        guard (error as? CKError)?.code == .notAuthenticated else { return nil }
+        guard let ck = error as? CKError else { return nil }
+        guard flattened(ck).contains(where: { $0.code == .notAuthenticated }) else { return nil }
         return .notSignedIn
     }
 
