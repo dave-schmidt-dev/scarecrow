@@ -334,6 +334,19 @@ public enum UploadProgress: Equatable, Sendable {
     /// number of gigabytes, so the volume is reported as it accrues rather than
     /// discovered on a bill.
     case cellularBytes(Int)
+    /// T13.2.  What this transfer is about to cost on a metered path, before it
+    /// costs it.  After the fact is not a disclosure; it is a receipt for a
+    /// decision the user was never offered.
+    ///
+    /// *Remaining*, never total: T0.1 and T2 make resume normal, so a total
+    /// overstates the cost every time a resume succeeds.
+    ///
+    /// Optional, and the nil is the point.  The remaining set is known only
+    /// after asking which chunks are already up there, and that ask is exactly
+    /// the fragile step T9.3 exists for.  When it fails the surface says the
+    /// cost is not yet known -- it must not substitute the total and must not
+    /// show zero, both of which are numbers the user would act on.
+    case projectedRemainingBytes(Int?, sessionID: String)
     case paused(UploadPause)
     case acknowledged(sessionID: String)
 }
@@ -486,6 +499,14 @@ public actor SessionUploader: SessionUploading {
             return .paused(pause)
         }
 
+        // T13.2.  Before the first byte, and only on a path that charges for
+        // them -- on wifi there is no spend to disclose and the lookups would
+        // be a round trip bought for nothing.
+        if isExpensivePath() {
+            let projected = await projectRemainingBytes(of: manifest, ledger: &ledger)
+            onStatus(.projectedRemainingBytes(projected, sessionID: manifest.sessionID))
+        }
+
         do {
             try await sendManifest(manifest, json: json, ledger: &ledger)
             for n in ledger.chunks.indices {
@@ -546,6 +567,63 @@ public actor SessionUploader: SessionUploading {
         save(ledger)
     }
 
+    /// Asks whether a handed-off chunk is already up there, and writes the
+    /// answer down if it is.
+    ///
+    /// Shared by the send and by T13.2's projection rather than written twice.
+    /// Two copies would be two places that decide what "already there" means,
+    /// and they would drift in the direction that matters most: a projection
+    /// disagreeing with the send is a quoted cost that is not the cost.
+    /// Sharing it also means the projection's lookups are not wasted -- a chunk
+    /// it confirms is one `sendChunk` no longer has to ask about.
+    private func confirmIfAlreadyPresent(
+        _ n: Int, of manifest: SessionManifest, ledger: inout UploadLedger
+    ) async -> RecordLookup {
+        let lookup = await transport.chunkExists(
+            n, sessionID: manifest.sessionID, manifestDigest: ledger.manifestDigest
+        )
+        if case .present = lookup {
+            ledger.chunks[n] = .confirmed
+            save(ledger)
+            onStatus(.resumedWithoutReupload(chunk: n, sessionID: manifest.sessionID))
+        }
+        return lookup
+    }
+
+    /// T13.2.  Bytes still to send, or nil when that could not be established.
+    ///
+    /// The nil is reachable and has to be.  A projection derived only from the
+    /// ledger's own `confirmed` set would never fail, so the optionality would
+    /// be decoration and the clause's "must not substitute the total, must not
+    /// show zero" would be satisfied by construction while exercising neither.
+    /// So a handed-off chunk is *asked* about, and one unanswerable question
+    /// makes the whole figure unknown rather than being quietly counted as
+    /// either sent or unsent.
+    ///
+    /// Not a partial total with a caveat: a number that is wrong by an unknown
+    /// amount is worse than no number, because a user acts on the number and
+    /// cannot act on the caveat.
+    private func projectRemainingBytes(
+        of manifest: SessionManifest, ledger: inout UploadLedger
+    ) async -> Int? {
+        var remaining = 0
+        for n in ledger.chunks.indices {
+            switch ledger.chunks[n] {
+            case .confirmed:
+                continue
+            case .notStarted:
+                remaining += ledger.size(ofChunk: n)
+            case .handedOff:
+                switch await confirmIfAlreadyPresent(n, of: manifest, ledger: &ledger) {
+                case .present: continue
+                case .absent: remaining += ledger.size(ofChunk: n)
+                case .unavailable: return nil
+                }
+            }
+        }
+        return remaining
+    }
+
     private func sendChunk(
         _ n: Int,
         of manifest: SessionManifest,
@@ -559,13 +637,7 @@ public actor SessionUploader: SessionUploading {
             // The cheap question the derived record name buys.  `absent` and
             // `unavailable` both re-upload; only `present` skips, so a failed
             // lookup costs bandwidth rather than a missing chunk.
-            let lookup = await transport.chunkExists(
-                n, sessionID: manifest.sessionID, manifestDigest: ledger.manifestDigest
-            )
-            if case .present = lookup {
-                ledger.chunks[n] = .confirmed
-                save(ledger)
-                onStatus(.resumedWithoutReupload(chunk: n, sessionID: manifest.sessionID))
+            if case .present = await confirmIfAlreadyPresent(n, of: manifest, ledger: &ledger) {
                 return
             }
         case .notStarted:

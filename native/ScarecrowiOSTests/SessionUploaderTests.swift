@@ -455,6 +455,103 @@ final class SessionUploaderTests: XCTestCase {
         XCTAssertTrue(reported.isEmpty)
     }
 
+    // MARK: - T13.2: the cost is quoted before it is spent
+
+    func testTheProjectedCostArrivesBeforeAnythingIsSent() async throws {
+        let directory = try makeClosedSession()
+        let transport = FakeTransport()
+        var order: [String] = []
+        let uploader = makeUploader(transport, cellular: true, status: {
+            switch $0 {
+            case .projectedRemainingBytes: order.append("projected")
+            case .uploadingManifest: order.append("manifest")
+            case .uploadingChunk: order.append("chunk")
+            case .cellularBytes: order.append("spent")
+            default: break
+            }
+        })
+
+        _ = await uploader.upload(session: directory)
+
+        XCTAssertEqual(
+            order.first, "projected",
+            """
+            After the fact is not a disclosure, it is a receipt for a decision the user \
+            was never offered. Order was: \(order)
+            """
+        )
+        XCTAssertTrue(order.contains("spent"), "the running count is the other half of T13.2")
+    }
+
+    func testTheProjectionIsWhatIsLeftRatherThanWhatTheSessionWeighs() async throws {
+        // A chunk that was handed off and did land: resume is normal (T0.1, T2),
+        // and quoting the total would overstate the cost every time it succeeds.
+        let directory = try makeClosedSession()
+        let transport = FakeTransport()
+        transport.failChunk = { $0 == 0 ? TransportRefusal.failed("killed") : nil }
+        transport.persistsBeforeFailing = true
+        _ = await makeUploader(transport).upload(session: directory)
+
+        transport.failChunk = { _ in nil }
+        transport.existsAnswer = .present
+        var projected: [Int?] = []
+        let uploader = makeUploader(transport, cellular: true, status: {
+            if case let .projectedRemainingBytes(bytes, _) = $0 { projected.append(bytes) }
+        })
+        _ = await uploader.upload(session: directory)
+
+        let total = try ledger(for: "2026-08-21_15-04-05").totalBytes
+        XCTAssertEqual(projected, [0])
+        XCTAssertNotEqual(
+            projected.first ?? nil, total,
+            "the total was quoted as the remaining cost, which overstates every resume"
+        )
+    }
+
+    /// The nil has to be reachable or the optionality is decoration.
+    ///
+    /// A projection derived only from the ledger's own `confirmed` set could
+    /// never fail, so it would satisfy "must not substitute the total" and
+    /// "must not show zero" by construction while exercising neither. The
+    /// remaining set is known only after an ask, and that ask is the fragile
+    /// step T9.3 exists for.
+    func testACostThatCouldNotBeWorkedOutIsSaidToBeUnknown() async throws {
+        let directory = try makeClosedSession()
+        let transport = FakeTransport()
+        transport.failChunk = { $0 == 0 ? TransportRefusal.failed("killed") : nil }
+        transport.persistsBeforeFailing = true
+        _ = await makeUploader(transport).upload(session: directory)
+
+        transport.failChunk = { _ in nil }
+        transport.existsAnswer = .unavailable("no network")
+        var projected: [Int?] = []
+        let uploader = makeUploader(transport, cellular: true, status: {
+            if case let .projectedRemainingBytes(bytes, _) = $0 { projected.append(bytes) }
+        })
+        _ = await uploader.upload(session: directory)
+
+        XCTAssertEqual(projected.count, 1, "the quote was not given at all")
+        let quote = try XCTUnwrap(projected.first)
+        XCTAssertNil(quote, "an unanswerable question became a number the user would act on")
+        // Spelled out, because these are the two specific wrong answers: both
+        // are figures somebody would act on and neither is measured.
+        XCTAssertNotEqual(quote, 0)
+        XCTAssertNotEqual(quote, try ledger(for: "2026-08-21_15-04-05").totalBytes)
+    }
+
+    func testNoCostIsQuotedOnWiFiBecauseThereIsNoneToDisclose() async throws {
+        let directory = try makeClosedSession()
+        let transport = FakeTransport()
+        var projected: [Int?] = []
+        let uploader = makeUploader(transport, cellular: false, status: {
+            if case let .projectedRemainingBytes(bytes, _) = $0 { projected.append(bytes) }
+        })
+
+        _ = await uploader.upload(session: directory)
+
+        XCTAssertTrue(projected.isEmpty)
+    }
+
     // MARK: - Staging hygiene
 
     func testAConfirmedChunkIsNotLeftInStaging() async throws {
