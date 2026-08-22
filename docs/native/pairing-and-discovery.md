@@ -77,6 +77,30 @@ whatever is out there is not a line of code; it is an approval gate with
 unbounded lead time and the possibility of refusal.  Design as though the
 entitlement is unavailable, because until Apple grants it, it is.
 
+**[iOS] No transfer may be attempted before a pairing has completed in the
+foreground.**  This is the more dangerous half of the same technote, found by
+agent-ios and verified here against TN3179:
+
+> If an iOS app is in the background and performs a local network operation
+> while its Local Network privilege is undetermined, the system denies that
+> operation without presenting the local network alert.  The system doesn't
+> record that decision.
+
+Denied silently, and *unrecorded* — so a first transfer attempted from a
+background launch does not fail loudly.  It fails invisibly and leaves nothing
+behind that would explain it later, which is the failure shape INV-6 exists to
+outlaw.  P4's flow happens to prevent this, because pairing puts the user in
+the app and the first connect provokes the prompt.  That ordering is therefore
+a **precondition, not a happy accident**, and is written down here so nobody
+later moves pairing into a background path and reintroduces it.
+
+**[iOS] "Not allowed to look" and "nothing found" are different sentences.**
+The path's unsatisfied reason distinguishes `localNetworkDenied` from an empty
+browse, and only one of them is something the user can act on.  Collapsing them
+into "no Mac found" is a silent swallow under INV-6, and it is the exact
+condition a user would otherwise spend an evening misdiagnosing as a network
+problem.
+
 ### P3 — Nothing device-stable is published in the clear
 
 **[Mac]** The TXT record carries the protocol version, a display name the user
@@ -139,6 +163,40 @@ channel an attacker on the network cannot reach.
 **[Mac]** The QR expires after 60 seconds and on first successful pairing,
 whichever comes first.  A code that is still live is still an attack window;
 this bounds it to roughly as long as a human needs.
+
+**The optical direction is fixed: Mac displays, phone scans.**  A Mac mini has
+no camera and no way to scan, so the optical channel has to point at the device
+with a guaranteed one.
+
+#### P4a — The fallback when there is no camera to use
+
+The camera is a single point of failure that P4 alone does not survive: **if the
+user declines the camera prompt, pairing becomes unreachable, permanently, from
+one tap** (agent-ios).  A design whose only path to trust can be closed by a
+misread permission dialog is not finished.
+
+**[iOS] [Mac]** The fallback is a short authentication string, and it is offered
+whenever the camera is unavailable or its permission is denied:
+
+1. Mac sends `H(mac_ephemeral_public)` — a **commitment**, before seeing
+   anything from the phone.
+2. Phone sends its ephemeral public key.
+3. Mac reveals its ephemeral public key; the phone checks it against the
+   commitment.
+4. Both derive `SAS = HKDF(ECDH ‖ mac_epk ‖ phone_epk, info="scarecrow-sas-v1")`
+   truncated to six digits, and display it.  The user confirms they match, on
+   both devices.
+
+The commitment in step 1 is the part that must not be dropped.  Without it, a
+man-in-the-middle can choose its ephemeral key *after* seeing both sides' and
+grind for one that produces a matching SAS on each leg; committing first means
+it has to guess before it can see, which reduces the attack to a one-in-a-million
+shot per pairing attempt that a failed comparison makes visible.
+
+This preserves P4's actual property — the displayed value is not the key, and is
+worthless after pairing — while removing the camera from the critical path.  It
+is a fallback rather than the default because comparing digits on two screens is
+a step users skip, and a QR scan cannot be skipped without failing.
 
 ### P5 — Where the key lives, and what unpairing means
 
@@ -242,19 +300,73 @@ deletes unacknowledged recordings under storage pressure has converted a full
 disk into permanent data loss, and the user cannot tell afterward that it
 happened.  Surface the pressure; never resolve it by discarding.
 
+Recordings live in Application Support rather than Caches or `tmp`, so the
+system does not reclaim them under pressure and "keeps it indefinitely" is
+achievable rather than aspirational (agent-ios).
+
+**This clause is what makes backgrounded transfer safe to attempt at all**, and
+the dependency runs the opposite way from how it looks.  A queued
+`BGContinuedProcessingTaskRequest` "will be cancelled when the user removes your
+app from the app switcher", and a `BGProcessingTaskRequest` can be interrupted
+mid-run.  Under a *move*, an app-switcher swipe would cost the recording.  Under
+a copy retained until acknowledged, both are a retry.  Stated explicitly because
+it is the kind of dependency that looks incidental right up until someone
+"optimises" the retention rule and silently converts every interruption into
+data loss.
+
+Mid-transfer revocation of local network access closes the connection outright
+(TN3179).  That is an interrupted copy, so this clause already covers it; it is
+recorded so it is not later diagnosed as a mystery disconnect.
+
+## Unattended transfer
+
+**P1 does not need a rethink.**  The phone stays the connector, because a missed
+window is not a loss: the session is still on the phone, by P9.  Two mechanisms,
+for two situations (agent-ios, from the SDK headers):
+
+- **Attended** — the user taps send and pockets the phone:
+  `BGContinuedProcessingTaskRequest` (iOS 26) begins immediately, continues
+  backgrounded, and shows system progress UI.
+- **Unattended** — `BGProcessingTaskRequest` with `requiresExternalPower` and
+  `requiresNetworkConnectivity`: on the charger, on Wi-Fi, overnight.
+
+Both are **best-effort by construction**.  The system "will attempt to fulfill
+this request to the best of its ability within the next two days as long as the
+user has used your app within the past week", `earliestBeginDate` promises only
+that it will not start *sooner*, and a running processing task can be
+interrupted.  So: rely on this for convenience, never for durability.  The
+durability claim is P9's and only P9's.
+
+**Two things gate this, and neither is settled here.**
+
+- **Unverified, and not verifiable in a simulator.**  TN3179 documents the
+  *undetermined* case in the background (see P2).  Whether a **granted** local
+  network privilege permits Bonjour browsing from a background launch is not
+  stated anywhere in Apple's documentation — confirmed by reading TN3179
+  directly, not inferred from its silence.  `BGTaskSchedulerErrorCodeUnavailable`
+  covers "The app is running on Simulator which doesn't support background
+  processing", so this cannot be settled before it runs on a device.  Treat
+  unattended transfer as unproven until it does.
+- **The data-protection class decides whether unattended transfer exists at
+  all.**  A background task wakes with nobody holding the phone.  Under Class C
+  the session files are readable, because the device has been unlocked since
+  boot; under Complete or Protected Unless Open they are not, so the task wakes,
+  cannot read the session it exists to send, and correctly gives up.  The
+  stricter classes do not make transfer less reliable — they **remove** the
+  unattended mode.  This is a user decision and agent-ios is putting it to them;
+  it is recorded here because it is a precondition of this section rather than a
+  storage-posture detail.
+
 ## Open questions
 
-- **Multiple Macs, or multiple phones.**  Discovery returns a set.  The current
-  design pairs 1:1 and shows the user a list; whether a phone may pair with two
-  Macs and transfer to whichever it sees first is unspecified, and it interacts
-  with P9 (does an ack from one Mac release the phone's copy?).  Provisional
-  answer: no — the ack releases nothing, since P9 already says the phone keeps
-  its copy until acknowledged, and "acknowledged by someone" is a weaker claim
-  than the rule intends.
+- **Multiple Macs, or multiple phones.**  Discovery returns a set; the design
+  pairs 1:1 and shows the user a list.  An acknowledgment from *some* paired Mac
+  does not release the phone's copy — only one from the receiver it actually
+  sent to.  The two readings differ exactly when it matters, which is when one
+  Mac is the wrong one.  Whether a phone may pair with several Macs at all is
+  still open; nothing above forbids it.
 - **Resumption.**  A large session over a flaky link currently restarts.  Range
-  requests are straightforward but interact with P8: a resumed transfer must
-  re-verify the whole digest, never just the appended range.
-- **Whether the Mac should ever initiate.**  P1 makes the phone the connector.
-  If the Mac wants to pull a session it must wait for the phone to browse, which
-  means an unattended overnight transfer needs the phone awake and the app
-  running.  Not solved here.
+  requests are straightforward, but a resumed transfer MUST re-verify the whole
+  digest and never only the appended range: a range check's "this part is fine"
+  and a whole-file check's "this is the file" are different claims, and letting
+  one answer for the other is how the second silently becomes wrong.
