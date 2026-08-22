@@ -81,6 +81,60 @@ final class SessionModelTests: XCTestCase {
         XCTAssertEqual(model.status.progress, 1)
     }
 
+    /// The lower half of the same clamp. The case above passes 1.5 and gets 1,
+    /// which leaves `max(progress, 0)` free to be deleted with nothing
+    /// noticing: no test had ever passed a negative. `ProgressView(value:)`
+    /// takes the value against its total, so a negative renders as a bar that
+    /// un-fills itself part way through a run.
+    func testProgressBelowZeroIsClampedRatherThanPassedThrough() {
+        let model = SessionModel()
+        model.beginPostProcessing()
+        model.updatePostProcessing(progress: -0.5, message: "Summarizing")
+
+        XCTAssertEqual(model.status.progress, 0)
+        XCTAssertEqual(model.phase, .postprocessing)
+    }
+
+    /// `updatePostProcessing` guards on the phase, and every call to it in this
+    /// file is preceded by `beginPostProcessing()` -- so the guard had only
+    /// ever been observed letting calls *through*. Its rejection is the half
+    /// that matters: `SessionView` renders the progress bar on
+    /// `if let progress = model.status.progress` and never consults the phase,
+    /// so without the guard a live recording grows a post-processing bar.
+    func testPostProcessingUpdatesAreIgnoredWhileRecording() {
+        let model = SessionModel()
+        model.startRecording()
+        XCTAssertNil(model.status.progress, "a recording session has no progress to report")
+
+        model.updatePostProcessing(progress: 0.5, message: "Summarizing")
+
+        XCTAssertEqual(model.phase, .recording, "the update must not move the session")
+        XCTAssertNil(model.status.progress, "and must not give it a progress bar")
+        XCTAssertFalse(
+            model.status.message.contains("Summarizing"),
+            "nor relabel it, got: \(model.status.message)"
+        )
+    }
+
+    /// The same unobserved guard on the more expensive door. Without it,
+    /// `finishPostProcessing()` called from `.recording` sends a session that
+    /// is still recording straight to `.idle` and reports "Session complete" --
+    /// a running recording described to the user as finished, with the start
+    /// control offered again.
+    func testFinishingIsIgnoredWhileRecording() {
+        let model = SessionModel()
+        model.startRecording()
+
+        model.finishPostProcessing()
+
+        XCTAssertEqual(
+            model.phase, .recording,
+            "a live session must not be completed out from under itself"
+        )
+        XCTAssertNotEqual(model.status.message, "Session complete")
+        XCTAssertNil(model.status.progress)
+    }
+
     func testAccessibilityIdentifiersCoverReachableControlsAndStatus() {
         let identifiers = [
             SessionAccessibilityID.start,
