@@ -194,6 +194,12 @@ public final class CaptureSessionController {
             let tail = frames.finish()
             writer = nil
             lock.unlock()
+            // The disarm sits after the guard, not before it.  The timer is
+            // armed only by a `.startSession` that produced a writer, so a
+            // `.stopSession` finding none never had one running — moving it
+            // above the guard protects against nothing and reads like it
+            // protects against something.  `ANoTimerIsArmed...` below fails the
+            // day that stops being true.
             guard let session else { return }
             if !tail.isEmpty {
                 session.enqueue(FrameProduction(frames: tail, discontinuity: nil))
@@ -270,9 +276,18 @@ public final class CaptureSessionController {
             floor: storageFloor
         )
         lock.lock()
+        // Asked a second time, on purpose.  `DispatchSourceTimer.cancel()` does
+        // not wait for a handler already running, so a tick that read the rate
+        // above can have been overtaken by `stop()` during the filesystem call
+        // between — and the coordinator accepts a storage event in every state,
+        // including `.finished`.  Without this the user gets a warning about
+        // how much room is left for a recording that has already ended, which
+        // is the same defect `takePendingStorageEvent` drops the pending event
+        // to avoid, arriving from the other side.
+        let stillOpen = writer != nil
         let event = StorageWatch.event(for: storageWatch.observe(verdict))
         lock.unlock()
-        guard let event else { return }
+        guard stillOpen, let event else { return }
         dispatch(event)
     }
 

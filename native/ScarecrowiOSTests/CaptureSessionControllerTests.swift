@@ -71,6 +71,14 @@ final class CaptureSessionControllerTests: XCTestCase {
         }
 
         func tick() { body?() }
+
+        /// The handler a real `DispatchSourceTimer.cancel()` does not wait for.
+        /// Cancelling stops future ticks; it does nothing about one already
+        /// inside its handler, so a test that only ever ticks a live timer never
+        /// looks at the window where the session closes underneath one.
+        private var retained: (() -> Void)?
+        func retainForInFlightTest() { retained = body }
+        func tickAsIfAlreadyInFlight() { retained?() }
     }
 
     private func makeController(
@@ -140,6 +148,70 @@ final class CaptureSessionControllerTests: XCTestCase {
         controller.checkStorage()
 
         XCTAssertTrue(surfaced.isEmpty)
+    }
+
+    /// A tick that was already inside its handler when the session closed.
+    ///
+    /// `cancel()` does not wait for a running handler, so the measurement — a
+    /// filesystem call, deliberately made off the lock — can be overtaken by
+    /// `stop()`.  The coordinator accepts a storage event in every state,
+    /// `.finished` included, so without a second check the user is told how much
+    /// room is left for a recording that has already ended.  The close is driven
+    /// from inside `availableBytes` because that is exactly where the real
+    /// overtaking happens.
+    /// The assumption `.stopSession`'s disarm-after-the-guard rests on: a start
+    /// that never produced a writer never armed a timer either, so there is
+    /// nothing for the nil-writer path to stop.  Pinned rather than defended
+    /// against, because a defence against an unreachable case is indistinguishable
+    /// from one that is doing something.
+    func testAStartThatNeverOpenedASessionArmsNoTimerToStop() {
+        let engine = FakeEngine()
+        let scheduler = FakeScheduler()
+        let controller = makeController(
+            engine: engine, granted: false, scheduler: scheduler
+        )
+
+        controller.start()
+
+        XCTAssertFalse(scheduler.isArmed, "armed a reserve check with no session behind it")
+        _ = controller.stop()
+        XCTAssertEqual(scheduler.cancelCount, 0, "cancelled a timer that was never armed")
+    }
+
+    func testATickOvertakenByStopDoesNotWarnAboutARecordingThatEnded() {
+        let engine = FakeEngine()
+        let scheduler = FakeScheduler()
+        var surfaced: [CaptureNotice] = []
+        var free: Int64 = .max
+        // Armed only after `start()`, because `availableBytes` is also what the
+        // writer consults for its start-time reserve check.  Arming it at
+        // construction closed the session during `start()` instead, and the tick
+        // then returned at the first guard — a test that passed for a reason
+        // that had nothing to do with what it claimed to be checking.
+        var closeMidMeasurement: (() -> Void)?
+        let controller = makeController(
+            engine: engine, notices: { surfaced.append($0) },
+            availableBytes: { _ in
+                closeMidMeasurement?()
+                closeMidMeasurement = nil
+                return free
+            },
+            scheduler: scheduler
+        )
+
+        controller.start()
+        scheduler.retainForInFlightTest()
+        free = self.bytesLeaving(seconds: 100)
+        closeMidMeasurement = { _ = controller.stop() }
+        surfaced.removeAll()
+        scheduler.tickAsIfAlreadyInFlight()
+
+        XCTAssertEqual(controller.state, .finished)
+        XCTAssertTrue(
+            surfaced.filter { $0.code.hasPrefix("storage") }.isEmpty,
+            "warned about free space for a session that had already closed: "
+                + surfaced.map(\.code).joined(separator: ",")
+        )
     }
 
     /// The whole point of the periodic check: a session that began with plenty

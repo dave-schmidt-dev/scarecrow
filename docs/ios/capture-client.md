@@ -775,7 +775,41 @@ second of every session disappears.
 
 ## What is proven, and what is not
 
-Proven, headless, on the iPhone 17 simulator — 241 tests, two skipped:
+### A warning that arrives after the thing it warns about
+
+`DispatchSourceTimer.cancel()` stops future ticks. It says nothing about a tick
+already inside its handler, and the periodic reserve check spends most of its
+handler in a filesystem call it deliberately makes off the lock. So the ordinary
+close — `writer = nil`, then the engine stops, then the timer is cancelled — can
+land in the middle of one, and the check would come back from measuring a disk to
+announce how much room is left for a recording that had already ended.
+
+Nothing in the coordinator would have stopped it. The storage arms are
+state-agnostic on purpose: a reserve is a fact about the phone, not about the
+session, and making the arm care about state would mean a low reserve during
+`.starting` says nothing. That generality is right for the event and wrong for
+this caller, so the caller checks — `checkStorage` re-reads `writer != nil` after
+the measurement and drops the event if the session closed underneath it. Same
+defect as the pending start-time event that is dropped when the engine fails to
+start, arriving from the other end.
+
+The first test written for this passed against the bug. It asserted that no
+storage notice surfaced, and it had closed the session during `start()` rather
+than during the tick — because `availableBytes` is also what the writer consults
+for its own start-time reserve check — so the tick returned at the first guard
+and surfaced nothing for a reason that had nothing to do with the fix. "Nothing
+happened" spelled the same as the verdict, in the test written to catch exactly
+that. Only mutating the guard back out told the two apart.
+
+The same run found the neighbouring change was worth less than it looked. Moving
+`disarmStorageChecks()` above `.stopSession`'s `guard let session` seemed strictly
+safer, but no mutant of that move can be killed: the timer is armed only by a
+`.startSession` that produced a writer, so a `.stopSession` that finds none never
+had one running. It went back where it was, with the assumption pinned by a test
+instead — a defence against an unreachable case is indistinguishable from one
+that is doing something.
+
+Proven, headless, on the iPhone 17 simulator — 243 tests, two skipped:
 
 - framing, timestamps, epochs, discontinuity classification, losslessness
 - WAV bytes, RIFF header, `.incomplete` lifecycle, transactional start, stop
