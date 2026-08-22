@@ -53,6 +53,7 @@ TEST_FILES=(
   tests/test_startup.py
   tests/test_suite_runner.py
   tests/test_native_gate_helpers.py
+  tests/test_cloudkit_code_coverage.py
   tests/test_summarizer.py
   tests/test_summary_review.py
   tests/test_task_review.py

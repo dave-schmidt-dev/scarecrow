@@ -8,8 +8,11 @@ import Foundation
 /// deliberate — no CloudKit operation can be executed in a simulator, so a
 /// coordinator that talked to `CKDatabase` directly would be a coordinator
 /// whose logic is unprovable until it runs on a device against a real account.
-/// The adapter that does talk to CloudKit holds no branches, so there is
-/// nothing in it for a test to have caught.
+/// The adapter that does talk to CloudKit holds no branches — but that is a
+/// property of `CloudKitClassification`, not a happy accident.  One error
+/// domain fans out to four destinations here, and every one of those judgements
+/// lives in that file precisely so it can be constructed and asserted on in a
+/// simulator.  What is left in the adapter is calls.
 
 // MARK: - What a transport has to be able to answer
 
@@ -35,6 +38,14 @@ public enum AcknowledgmentLookup: Equatable, Sendable {
 public enum TransportRefusal: Error, Equatable, Sendable {
     /// T7.  Not a transient — no backoff clears it, only the user can.
     case quotaExceeded
+    /// The records this operation addressed are not there.
+    ///
+    /// Distinct from `failed` because only this one is *finished*: a delete
+    /// that found nothing has achieved what it was for, and a delete that could
+    /// not reach iCloud has not.  Folding them together is what left
+    /// `ReleaseOutcome.nothingToRelease` unreachable from a real transport, and
+    /// an unreachable case is a rule nobody is enforcing.
+    case notFound
     case unavailable(String)
     case failed(String)
 }
@@ -484,13 +495,19 @@ public actor SessionUploader: SessionUploading {
     public func release(sessionID: String) async -> ReleaseOutcome {
         do {
             try await transport.deleteUploaded(sessionID: sessionID)
+        } catch TransportRefusal.notFound {
+            // The one error that is an answer.  Telling "already gone" from
+            // "could not reach iCloud" is the transport's job and not this
+            // actor's — guessing it from an error's shape here would drop the
+            // orphan entry for chunks still occupying somebody's storage, which
+            // is the one outcome the entry exists to prevent.
+            //
+            // The ledger goes with it: there is nothing left for it to track.
+            try? FileManager.default.removeItem(
+                at: SessionUploader.ledgerURL(sessionID: sessionID, in: staging)
+            )
+            return .nothingToRelease
         } catch {
-            // Not classified as `.nothingToRelease` on any error, however much
-            // one might look like a missing record.  Telling "already gone" from
-            // "could not reach iCloud" needs the CloudKit error domain, and the
-            // adapter that would supply it is not written; guessing here would
-            // drop an orphan entry for chunks that are still occupying somebody's
-            // storage, which is the one outcome the entry exists to prevent.
             return .failed(error.localizedDescription)
         }
         try? FileManager.default.removeItem(
