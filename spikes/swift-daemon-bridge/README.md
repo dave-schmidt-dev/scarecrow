@@ -240,6 +240,33 @@ prompts, zero grants, nothing in `TCC.db` for the probe's bundle id.
 
 **The result only means something because of the negative control**, and the
 control immediately proved its worth — see below. A runtime read is therefore
-viable. It is still not wired in: measuring that it *can* work is separate
-from deciding it *should* replace build-time stamping, and that decision wants
-its own entry.
+viable, and as of 2026-08-22 it is wired in.
+
+**Decided: additive, not a replacement.** Resolution is now UserDefaults →
+launchd plist (read at launch) → build-time stamp. The stamp is kept, and the
+reason is not caution. Once a runtime read exists the stamp stops being a
+fallback and becomes *the baseline that makes divergence observable*: it is the
+only record of where the daemon was when this binary was built, so a pure
+runtime read could not distinguish "the daemon moved since the build" from "it
+has always been here". Dropping it would also trade a loud build failure for a
+quiet runtime one — `build.sh` fails the BUILD on a missing `SockPathName`,
+which a developer sees immediately instead of a user hitting it at launch.
+
+A divergence is reported, never fatal: the app dials the fresher of two real
+answers, which is right, but silently preferring one would hide a daemon
+reinstall or a stale operator override — the states that produce a baffling
+`ENOENT` later.
+
+One consequence worth stating, because it is the kind that goes unnoticed: the
+`read_launchd_plist` stage used to compare the plist against `resolved`, and
+`resolved` was the stamp. Now `resolved` *is* the plist value, so that
+comparison would have been the plist against itself — permanently true and
+unable to fail. It now compares against the stamp, and reports honestly that
+drift is undetectable under the bare CLI, which has no bundle to stamp.
+
+`choose` is pure — no `Bundle`, no filesystem, no `UserDefaults` — so the part
+that can be wrong is testable without a host app. `./run_checks.sh` exercises
+nine cases. It is **not** in the push gate (the gate's native legs are
+xcodebuild schemes that cannot see this spike), so it cannot fail a push;
+it is the seed for real XCTest cases when the resolver ports into
+`native/ScarecrowCore`.

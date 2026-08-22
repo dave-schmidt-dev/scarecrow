@@ -58,36 +58,144 @@ enum SpeechStackEndpoint {
     static let defaultsKey = "SpeechStackSocketPath"
     static let infoPlistKey = "SpeechStackSocketPath"
     static let sunPathMax = 104
+    static let launchdPlistRelative = "Library/LaunchAgents/local.speechd.plist"
 
-    /// Resolve the daemon socket path, or throw with an actionable message.
+    struct Resolution {
+        let path: String
+        /// Where the winning value came from, for the status line.
+        let source: String
+        /// Set when two sources that should agree do not. Never fatal: a
+        /// divergence means the app is about to dial the fresher of two real
+        /// answers, which is the right move -- but silently preferring one
+        /// would hide a daemon reinstall or a stale operator override, and
+        /// those are exactly the states that produce a baffling ENOENT later.
+        let divergence: String?
+    }
+
+    /// DECIDED 2026-08-22: additive, not a replacement.
     ///
-    /// Order: UserDefaults override, then the build-time stamp. There is no
-    /// derived fallback on purpose — guessing `~/Documents/Projects/...` would
-    /// reintroduce the silent divergence this whole mechanism exists to close.
-    /// An unconfigured build should fail loudly, not dial a plausible path.
-    static func resolve() throws -> String {
-        let candidate =
-            UserDefaults.standard.string(forKey: defaultsKey)
-            ?? Bundle.main.object(forInfoDictionaryKey: infoPlistKey) as? String
+    /// The measurement that unblocked this is in this spike's README: under the
+    /// signed `.app`, reading `~/Library/LaunchAgents/local.speechd.plist` takes
+    /// 0.47 ms with zero TCC prompts and zero grants, and it is real evidence
+    /// rather than an unfalsifiable pass because the paired negative control
+    /// (a TCC.db read that must fail) was denied EPERM under the same identity.
+    /// Compare 4352 ms for the directory enumeration that does prompt. So a
+    /// runtime read is affordable on the launch path.
+    ///
+    /// It still does not REPLACE the build-time stamp, and the reason is not
+    /// belt-and-braces. Once a runtime read exists, the stamp stops being a
+    /// fallback and becomes the *baseline that makes divergence observable*: it
+    /// is the only record of where the daemon was when this binary was built. A
+    /// pure runtime read cannot tell "the daemon moved since the build" from
+    /// "it has always been here", because it has nothing to compare against.
+    /// Dropping the stamp would trade a loud build failure for a silent runtime
+    /// one -- `build.sh` fails the BUILD when SockPathName is missing, which is
+    /// a developer seeing it immediately instead of a user hitting it at launch.
+    ///
+    /// Order: operator override, then launchd (authoritative and current), then
+    /// the stamp. Still no derived fallback -- guessing a path would reintroduce
+    /// the silent divergence this whole mechanism exists to close.
+    ///
+    /// Pure on purpose: no Bundle, no filesystem, no UserDefaults. The three
+    /// candidates are gathered by the caller, so the part that can be wrong --
+    /// which value wins and what gets reported -- is testable without a host
+    /// app. Lift this function as-is when porting into `native/`.
+    static func choose(override: String?, runtime: String?, stamp: String?) throws
+        -> Resolution
+    {
+        // Empty is not a value. A plist key present but blank, or a `defaults
+        // write` of "", would otherwise win and dial "" -- the stamp-an-empty-
+        // string failure `build.sh` refuses to ship.
+        func present(_ v: String?) -> String? {
+            guard let v, !v.isEmpty else { return nil }
+            return v
+        }
+        let ovr = present(override), run = present(runtime), stamp = present(stamp)
 
-        guard let path = candidate, !path.isEmpty else { throw EndpointError.notConfigured }
+        let path: String
+        let source: String
+        var divergence: String?
+
+        if let ovr {
+            path = ovr
+            source = "UserDefaults[\(defaultsKey)]"
+            // Checked against launchd, not against the stamp: the override
+            // exists to relocate without a rebuild, so disagreeing with the
+            // stamp is its whole job and warning about that would cry wolf on
+            // every correct use. Disagreeing with what launchd is binding
+            // right now is the case that actually fails to connect.
+            if let run, run != ovr {
+                divergence =
+                    "override dials \(ovr) but launchd binds \(run); "
+                    + "the override is stale or points at a dev-mode socket"
+            }
+        } else if let run {
+            path = run
+            source = "launchd plist Sockets.Listener.SockPathName (read at launch)"
+            if let stamp, stamp != run {
+                divergence =
+                    "built against \(stamp) but launchd now binds \(run); "
+                    + "dialing the current value -- the daemon was reinstalled "
+                    + "or relocated since this build"
+            }
+        } else if let stamp {
+            path = stamp
+            // Not an error: the daemon may simply not be installed on this
+            // machine yet, and the stamp is still the best answer available.
+            source = "Info.plist[\(infoPlistKey)] (build-time stamp; launchd plist unreadable)"
+        } else {
+            throw EndpointError.notConfigured
+        }
 
         // sun_path holds a NUL terminator too, so the usable budget is 103.
         let bytes = path.utf8.count
         guard bytes < sunPathMax else {
             throw EndpointError.tooLongForSunPath(path: path, bytes: bytes)
         }
-        return path
+        return Resolution(path: path, source: source, divergence: divergence)
+    }
+
+    /// Read `Sockets.Listener.SockPathName` out of the launchd plist.
+    ///
+    /// Returns nil on every failure rather than throwing. A runtime read is an
+    /// enhancement over the stamp, so it must never introduce a way to fail
+    /// that did not exist before it was added -- an uninstalled daemon or an
+    /// unreadable plist has to leave the app exactly as capable as it was.
+    static func readLaunchdSockPath(at path: String? = nil) -> String? {
+        let plistPath =
+            path
+            ?? ProcessInfo.processInfo.environment["LAUNCHD_PLIST"]
+            ?? (NSHomeDirectory() as NSString)
+                .appendingPathComponent(launchdPlistRelative)
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: plistPath)),
+            let obj = try? PropertyListSerialization.propertyList(
+                from: data, options: [], format: nil),
+            let dict = obj as? [String: Any],
+            let sockets = dict["Sockets"] as? [String: Any],
+            let listener = sockets["Listener"] as? [String: Any],
+            let sock = listener["SockPathName"] as? String
+        else { return nil }
+        return sock
+    }
+
+    /// Gather the three candidates and decide. See `choose` for the rationale.
+    static func resolveFully() throws -> Resolution {
+        try choose(
+            override: UserDefaults.standard.string(forKey: defaultsKey),
+            runtime: readLaunchdSockPath(),
+            stamp: Bundle.main.object(forInfoDictionaryKey: infoPlistKey) as? String
+        )
+    }
+
+    /// Resolve the daemon socket path, or throw with an actionable message.
+    static func resolve() throws -> String {
+        try resolveFully().path
     }
 
     /// Human-readable note on where the resolved value came from.
     static func provenance() -> String {
-        if UserDefaults.standard.string(forKey: defaultsKey) != nil {
-            return "UserDefaults[\(defaultsKey)]"
-        }
-        if Bundle.main.object(forInfoDictionaryKey: infoPlistKey) is String {
-            return "Info.plist[\(infoPlistKey)] (stamped at build from launchd SockPathName)"
-        }
-        return "unconfigured"
+        guard let resolution = try? resolveFully() else { return "unconfigured" }
+        guard let divergence = resolution.divergence else { return resolution.source }
+        return "\(resolution.source) -- DIVERGENCE: \(divergence)"
     }
 }

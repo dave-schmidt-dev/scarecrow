@@ -317,10 +317,19 @@ stage("stat_socket") {
 // because a runtime read of the launchd plist would let the app self-heal
 // after a daemon reinstall instead of needing a rebuild to re-stamp.
 //
-// This stage MEASURES; it deliberately does not change how the endpoint is
-// resolved. Resolution above still goes UserDefaults -> build-time stamp.
-// Switching to a runtime read is a separate decision that wants this result
-// first.
+// ANSWERED, and the answer is now wired in. Under the signed .app this read
+// costs 0.47 ms with zero prompts and zero grants, and it is evidence rather
+// than an unfalsifiable pass because the negative control below was denied
+// EPERM under the same identity. Resolution now goes UserDefaults -> launchd
+// plist -> build-time stamp; see SpeechStackEndpoint.choose for why the stamp
+// is kept rather than replaced.
+//
+// That rewiring changes what this stage can prove, which is the point of this
+// note. It used to compare the plist against `resolved`, and `resolved` was
+// the stamp -- an informative comparison. Now `resolved` IS this plist value
+// whenever no override is set, so that comparison would be the plist against
+// itself: permanently true, and unable to fail. The baseline moved, so the
+// comparison moves with it, to the stamp.
 // ---------------------------------------------------------------------------
 let launchdPlist = ProcessInfo.processInfo.environment["LAUNCHD_PLIST"]
     ?? (NSHomeDirectory() as NSString)
@@ -337,12 +346,25 @@ stage("read_launchd_plist") {
     else {
         throw ProbeError("read \(data.count) B but Sockets.Listener.SockPathName is absent")
     }
-    // Divergence between the runtime read and the resolved (stamped) value is
-    // the exact self-heal case this would serve, so report it rather than
-    // just reporting that the read worked.
-    let agrees = sockPath == socketPath
-    return "\(data.count) B read; SockPathName=\(sockPath); "
-        + "agrees_with_resolved=\(agrees)"
+    // Compared against the STAMP, not against `resolved`. `resolved` now
+    // prefers this same value, so comparing to it would be comparing this
+    // read to itself. The stamp is the only independent record of where the
+    // daemon was when this binary was built, which makes "has it moved since"
+    // answerable at all.
+    let stamp = Bundle.main.object(forInfoDictionaryKey: SpeechStackEndpoint.infoPlistKey)
+        as? String
+    let verdict: String
+    switch stamp {
+    case .none, .some(""):
+        // The bare CLI has no bundle, so there is nothing to compare against.
+        // Saying so beats reporting agreement that was never tested.
+        verdict = "no build-time stamp in this identity (bare CLI) -- drift undetectable here"
+    case .some(let stamped) where stamped == sockPath:
+        verdict = "agrees_with_stamp=true"
+    case .some(let stamped):
+        verdict = "agrees_with_stamp=false -- built against \(stamped), launchd now binds \(sockPath)"
+    }
+    return "\(data.count) B read; SockPathName=\(sockPath); \(verdict)"
 }
 
 // NEGATIVE CONTROL, and the reason this measurement means anything.
