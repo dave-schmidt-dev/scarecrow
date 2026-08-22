@@ -19,7 +19,10 @@ final class SessionWriterTests: XCTestCase {
         at date: Date = Date(timeIntervalSince1970: 1_755_800_000),
         capacity: Int = 4_096,
         deviceID: String? = "opaque-device-id",
-        clock: (() -> Date)? = nil
+        clock: (() -> Date)? = nil,
+        storageFloor: StorageReserve.Floor = StorageReserve.Floor(),
+        availableBytes: @escaping (URL) -> Int64? = { _ in .max },
+        onStorage: @escaping (StorageReserve.Verdict) -> Void = { _ in }
     ) -> IOSSessionWriter {
         IOSSessionWriter(
             recordingsRoot: root,
@@ -29,7 +32,10 @@ final class SessionWriterTests: XCTestCase {
                 appVersion: "1.0.0 (1)"
             ),
             queueCapacity: capacity,
-            now: clock ?? { date }
+            now: clock ?? { date },
+            storageFloor: storageFloor,
+            availableBytes: availableBytes,
+            onStorage: onStorage
         )
     }
 
@@ -39,6 +45,99 @@ final class SessionWriterTests: XCTestCase {
             samples: Array(repeating: sampleValue, count: 320 * count),
             hostTimestampNS: 0
         )
+    }
+
+    // MARK: - T8: the phone stops recording before it deletes a recording
+
+    /// The refusal itself, and the assertion that matters more than the throw:
+    /// nothing was created.  A refusal that still leaves a session directory
+    /// behind is the failure it was written to prevent, one directory shallower
+    /// — the sweep would find it, it would carry no transcript, and the
+    /// `noTranscript` branch would take its marker off.
+    func testAPhoneWithNoRoomIsNeverAskedToOpenASession() throws {
+        let writer = makeWriter(availableBytes: { _ in 0 })
+
+        XCTAssertThrowsError(try writer.start()) { error in
+            guard case let .storageRefused(remaining)? = error as? SessionWriterError else {
+                return XCTFail("expected a refusal, got \(error)")
+            }
+            XCTAssertEqual(remaining, 0)
+            XCTAssertEqual((error as? SessionWriterError)?.code, "storage_exhausted")
+        }
+
+        XCTAssertEqual(
+            try FileManager.default.contentsOfDirectory(atPath: root.path),
+            [],
+            "a refused start left something behind; the refusal has to cost nothing"
+        )
+    }
+
+    /// The bug this would have shipped with: the capacity query used to run
+    /// before anything created the root, and a query against a path that is not
+    /// there returns nothing.  Every first launch on every device would have
+    /// reported "could not check free space".
+    func testTheReserveIsMeasuredAgainstADirectoryThatAlreadyExists() throws {
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path), "the root exists before start; this test proves nothing")
+
+        var measured: [URL] = []
+        let writer = makeWriter(availableBytes: { url in
+            measured.append(url)
+            return .max
+        })
+        _ = try writer.start()
+        defer { _ = writer.stop() }
+
+        XCTAssertEqual(measured.count, 1, "the reserve is measured once per start, or the number on screen is not the number that decided")
+        let measuredPath = try XCTUnwrap(measured.first)
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: measuredPath.path),
+            "measured a path that did not exist yet; every first launch would read as unmeasurable"
+        )
+    }
+
+    func testAReserveThatCouldNotBeMeasuredStartsTheSessionAndSaysSo() throws {
+        var verdicts: [StorageReserve.Verdict] = []
+        let writer = makeWriter(availableBytes: { _ in nil }, onStorage: { verdicts.append($0) })
+
+        let directory = try writer.start()
+        defer { _ = writer.stop() }
+
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: directory.appendingPathComponent("transcript.jsonl").path),
+            "a failed measurement stopped the recorder; it is not evidence of a full disk"
+        )
+        XCTAssertEqual(verdicts, [.unmeasurable("capacity_unavailable")])
+    }
+
+    func testALowReserveRecordsAndReportsRatherThanChoosingOneOfThem() throws {
+        var verdicts: [StorageReserve.Verdict] = []
+        // One hour of headroom plus half an hour of audio: inside the warning
+        // band, well clear of the refusal.
+        let bytes = Int64(SessionManifest.defaultChunkBytes) + 1_800 * 32_000
+        let writer = makeWriter(availableBytes: { _ in bytes }, onStorage: { verdicts.append($0) })
+
+        let directory = try writer.start()
+        writer.enqueue(frames(5))
+        let report = writer.stop()
+
+        XCTAssertEqual(verdicts, [.low(remainingSeconds: 1_800)])
+        XCTAssertEqual(report.sessionDirectory, directory)
+        XCTAssertTrue(report.isTransferable, "the warning cost the session")
+    }
+
+    /// INV-6, at the one place a start-time condition can be lost: `start()`
+    /// returns a URL and throws an error, and neither shape carries a condition
+    /// that stopped nothing.  If this callback ever fires zero times, `.low` and
+    /// `.unmeasurable` have nowhere to go and both vanish silently.
+    func testEveryStartReportsExactlyOneVerdictIncludingTheOnesThatChangeNothing() throws {
+        var verdicts: [StorageReserve.Verdict] = []
+        let writer = makeWriter(availableBytes: { _ in .max }, onStorage: { verdicts.append($0) })
+        _ = try writer.start()
+        defer { _ = writer.stop() }
+        XCTAssertEqual(verdicts.count, 1)
+        if case .sufficient = try XCTUnwrap(verdicts.first) {} else {
+            XCTFail("an empty phone did not read as sufficient: \(verdicts)")
+        }
     }
 
     /// Parses a session directory name back to an instant using the same

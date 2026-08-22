@@ -54,7 +54,8 @@ final class CaptureSessionControllerTests: XCTestCase {
     private func makeController(
         engine: FakeEngine,
         granted: Bool = true,
-        notices: @escaping (CaptureNotice) -> Void = { _ in }
+        notices: @escaping (CaptureNotice) -> Void = { _ in },
+        availableBytes: @escaping (URL) -> Int64? = { _ in .max }
     ) -> CaptureSessionController {
         CaptureSessionController(
             recordingsRoot: root,
@@ -62,8 +63,84 @@ final class CaptureSessionControllerTests: XCTestCase {
             engine: engine,
             requestPermission: { completion in completion(granted) },
             onStatus: notices,
-            now: { Date(timeIntervalSince1970: 1_755_800_000) }
+            now: { Date(timeIntervalSince1970: 1_755_800_000) },
+            availableBytes: availableBytes
         )
+    }
+
+    // MARK: - T8: a full phone
+
+    /// The end-to-end shape of the refusal: nothing on disk, no microphone
+    /// opened, one notice that says why, and a recorder that can be asked again.
+    func testAFullPhoneRefusesTheWholeStartRatherThanHalfOfIt() throws {
+        let engine = FakeEngine()
+        var surfaced: [CaptureNotice] = []
+        let controller = makeController(engine: engine, notices: { surfaced.append($0) }, availableBytes: { _ in 0 })
+
+        controller.start()
+
+        XCTAssertEqual(
+            engine.startCount, 0,
+            "the microphone was opened for a session that does not exist; the coordinator's isSessionOpen gate is what stops this"
+        )
+        XCTAssertEqual(surfaced.map(\.code), ["storage_exhausted"])
+        XCTAssertEqual(controller.state, .idle)
+        XCTAssertEqual(
+            try FileManager.default.contentsOfDirectory(atPath: root.path),
+            [],
+            "a refused start left a directory behind"
+        )
+        XCTAssertNil(controller.stop(), "there was never a session to close")
+    }
+
+    /// The warning is discovered in the middle of `session.start()` and the
+    /// coordinator surfaces "Recording" a few milliseconds later.  Raised where
+    /// it is found, the storage warning is the notice the user never sees — and
+    /// T8 asks for one early enough to act on, which a notice overwritten before
+    /// it renders is not.
+    func testALowReserveIsSaidAfterRecordingStartsRatherThanBeingOverwrittenByIt() throws {
+        let engine = FakeEngine()
+        var surfaced: [CaptureNotice] = []
+        let bytes = Int64(SessionManifest.defaultChunkBytes) + 1_200 * 32_000
+        let controller = makeController(engine: engine, notices: { surfaced.append($0) }, availableBytes: { _ in bytes })
+
+        controller.start()
+        defer { _ = controller.stop() }
+
+        XCTAssertEqual(surfaced.map(\.code), ["recording", "storage_low"])
+        XCTAssertEqual(surfaced.last?.text.contains("about 20 minutes"), true)
+        XCTAssertEqual(controller.state, .recording, "the warning stopped the recording")
+    }
+
+    /// An engine that fails takes the storage warning with it: "could not start
+    /// recording" is the condition now, and following it with a note about free
+    /// space would describe a recording that is not happening.
+    func testAStorageWarningIsDroppedWhenTheEngineFailsRatherThanTrailingTheFailure() throws {
+        let engine = FakeEngine()
+        engine.startError = NSError(domain: "test", code: 1)
+        var surfaced: [CaptureNotice] = []
+        let bytes = Int64(SessionManifest.defaultChunkBytes) + 1_200 * 32_000
+        let controller = makeController(engine: engine, notices: { surfaced.append($0) }, availableBytes: { _ in bytes })
+
+        controller.start()
+
+        XCTAssertEqual(surfaced.map(\.code), ["engine_start_failed"])
+    }
+
+    /// A phone whose free space cannot be read still records.  The condition is
+    /// surfaced because INV-6 requires it, and it is surfaced *after* the
+    /// recording notice for the same reason the low warning is.
+    func testAnUnreadableReserveRecordsAndSaysItCouldNotCheck() throws {
+        let engine = FakeEngine()
+        var surfaced: [CaptureNotice] = []
+        let controller = makeController(engine: engine, notices: { surfaced.append($0) }, availableBytes: { _ in nil })
+
+        controller.start()
+        engine.emit(frames: 5)
+        let report = try XCTUnwrap(controller.stop())
+
+        XCTAssertEqual(surfaced.map(\.code), ["recording", "storage_unmeasurable"])
+        XCTAssertTrue(report.isTransferable, "a failed measurement cost the session")
     }
 
     private func events(in directory: URL) throws -> [[String: Any]] {

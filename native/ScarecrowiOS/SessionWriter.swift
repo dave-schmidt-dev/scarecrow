@@ -7,10 +7,18 @@ public enum SessionWriterError: Error, Equatable {
     case startFailed(code: String, detail: String)
     case writeFailed(code: String, detail: String)
     case closeFailed(code: String, detail: String)
+    /// T8's refusal.  A case of its own rather than a `startFailed` code,
+    /// because it is the one start-time outcome that is not a failure: nothing
+    /// broke, the phone declined, and it will decline again until the user acts.
+    /// The remaining time rides on the case because the caller has to say *how
+    /// full* — `detail` is contractually a filename or a phase name, and a
+    /// number smuggled through it would be the first exception to that.
+    case storageRefused(remainingSeconds: Int)
 
     public var code: String {
         switch self {
         case let .startFailed(code, _), let .writeFailed(code, _), let .closeFailed(code, _): code
+        case .storageRefused: "storage_exhausted"
         }
     }
 }
@@ -70,6 +78,17 @@ public final class IOSSessionWriter {
     private let configuration: FrameProducerConfiguration
     private let queueCapacity: Int
     private let now: () -> Date
+    private let storageFloor: StorageReserve.Floor
+    /// Injected so the refusal is reachable in a test without filling a phone.
+    /// Takes the root rather than closing over it: a capacity query needs a path
+    /// that exists, and the root is the one this writer has just guaranteed.
+    private let availableBytes: (URL) -> Int64?
+    /// Every start-time verdict, including the ones that do not refuse.  `.low`
+    /// and `.unmeasurable` have nowhere else to go — `start()` returns a URL and
+    /// throws an error, and neither shape carries a condition that did not stop
+    /// anything.  T8 requires the warning to arrive early enough to act on, and
+    /// a warning with no way out of this function arrives never.
+    private let onStorage: (StorageReserve.Verdict) -> Void
     /// R2's declared source set. Held as data, not spelled inline, because the
     /// terminal metrics must report exactly this set and no other — the two must
     /// not be able to drift apart.
@@ -95,13 +114,19 @@ public final class IOSSessionWriter {
         producer: ProducerIdentity,
         configuration: FrameProducerConfiguration = FrameProducerConfiguration(),
         queueCapacity: Int = 4_096,
-        now: @escaping () -> Date = Date.init
+        now: @escaping () -> Date = Date.init,
+        storageFloor: StorageReserve.Floor = StorageReserve.Floor(),
+        availableBytes: @escaping (URL) -> Int64? = { StorageReserve.availableBytes(onVolumeContaining: $0) },
+        onStorage: @escaping (StorageReserve.Verdict) -> Void = { _ in }
     ) {
         self.recordingsRoot = recordingsRoot
         self.producer = producer
         self.configuration = configuration
         self.queueCapacity = queueCapacity
         self.now = now
+        self.storageFloor = storageFloor
+        self.availableBytes = availableBytes
+        self.onStorage = onStorage
     }
 
     // MARK: - Start
@@ -112,6 +137,25 @@ public final class IOSSessionWriter {
     @discardableResult
     public func start() throws -> URL {
         let started = now()
+        // Before anything is created, and after the root exists — in that order,
+        // because a capacity query needs a path that is there and `nil` from a
+        // missing one would report every first launch as unmeasurable.  The root
+        // is a directory, not a session: creating one and then refusing leaves
+        // an empty folder the sweep enumerates and finds nothing in.
+        try ensureRecordingsRoot()
+        let verdict = StorageReserve.verdict(
+            availableBytes: availableBytes(recordingsRoot),
+            bytesPerSecond: StorageReserve.bytesPerSecond(sampleRate: configuration.sampleRate),
+            floor: storageFloor
+        )
+        onStorage(verdict)
+        if case let .exhausted(remaining) = verdict {
+            // The refusal, and the reason it is here and not one layer out: this
+            // is the only place that knows nothing has been opened yet.  Every
+            // other refusal in this client costs something already recorded.
+            throw SessionWriterError.storageRefused(remainingSeconds: remaining)
+        }
+
         let directory = try makeSessionDirectory(at: started)
         let identifier = directory.lastPathComponent
 
@@ -368,13 +412,19 @@ public final class IOSSessionWriter {
         }
     }
 
-    private func makeSessionDirectory(at date: Date) throws -> URL {
-        let manager = FileManager.default
-        try manager.createDirectory(
+    /// Idempotent, and separate from `makeSessionDirectory` only so the storage
+    /// check has somewhere that exists to measure.
+    private func ensureRecordingsRoot() throws {
+        try FileManager.default.createDirectory(
             at: recordingsRoot,
             withIntermediateDirectories: true,
             attributes: RecordingsLocation.directoryAttributes
         )
+    }
+
+    private func makeSessionDirectory(at date: Date) throws -> URL {
+        let manager = FileManager.default
+        try ensureRecordingsRoot()
         let base = IOSSessionWriter.directoryFormatter.string(from: date)
         var candidate = base
         var suffix = 2

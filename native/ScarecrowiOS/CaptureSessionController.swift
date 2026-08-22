@@ -24,6 +24,8 @@ public final class CaptureSessionController {
     private let requestPermission: (@escaping (Bool) -> Void) -> Void
     private let onStatus: (CaptureNotice) -> Void
     private let now: () -> Date
+    private let storageFloor: StorageReserve.Floor
+    private let availableBytes: (URL) -> Int64?
 
     private let lock = NSLock()
     private var coordinator = CaptureCoordinator()
@@ -43,6 +45,16 @@ public final class CaptureSessionController {
     /// before it, so the gate closes when the gap is declared, not when the
     /// notification lands.
     private var acceptingSamples = false
+    /// A `.low` or `.unmeasurable` reserve, held from the moment the writer
+    /// reports it until the engine is actually running.
+    ///
+    /// Not dispatched where it is discovered, which is the middle of
+    /// `session.start()`: the coordinator surfaces "Recording" on
+    /// `.engineStarted` a few milliseconds later, and a storage warning raised
+    /// first is a warning the user never sees.  T8 asks for a warning early
+    /// enough to act on, and one that is overwritten before it renders is not
+    /// early, it is absent.
+    private var pendingStorageEvent: CaptureEvent?
 
     public init(
         recordingsRoot: URL,
@@ -50,7 +62,9 @@ public final class CaptureSessionController {
         engine: CaptureEngine,
         requestPermission: @escaping (@escaping (Bool) -> Void) -> Void,
         onStatus: @escaping (CaptureNotice) -> Void,
-        now: @escaping () -> Date = Date.init
+        now: @escaping () -> Date = Date.init,
+        storageFloor: StorageReserve.Floor = StorageReserve.Floor(),
+        availableBytes: @escaping (URL) -> Int64? = { StorageReserve.availableBytes(onVolumeContaining: $0) }
     ) {
         self.recordingsRoot = recordingsRoot
         self.producerIdentity = producer
@@ -58,6 +72,8 @@ public final class CaptureSessionController {
         self.requestPermission = requestPermission
         self.onStatus = onStatus
         self.now = now
+        self.storageFloor = storageFloor
+        self.availableBytes = availableBytes
 
         engine.onSamples = { [weak self] samples, hostTimestampNS in
             self?.ingest(samples: samples, hostTimestampNS: hostTimestampNS)
@@ -107,10 +123,14 @@ public final class CaptureSessionController {
             }
 
         case .startSession:
+            var reserve: StorageReserve.Verdict?
             let session = IOSSessionWriter(
                 recordingsRoot: recordingsRoot,
                 producer: producerIdentity,
-                now: now
+                now: now,
+                storageFloor: storageFloor,
+                availableBytes: availableBytes,
+                onStorage: { reserve = $0 }
             )
             do {
                 _ = try session.start()
@@ -119,9 +139,27 @@ public final class CaptureSessionController {
                 frames = FrameProducer()
                 staleSamplesDiscarded = 0
                 closeReport = nil
+                // Exhaustive on purpose.  A fifth verdict must not compile until
+                // somebody has decided what the recorder does about it — the
+                // silent arm is the one that loses a condition.
+                switch reserve {
+                case let .low(seconds):
+                    pendingStorageEvent = .storageLow(remainingSeconds: seconds)
+                case let .unmeasurable(reason):
+                    pendingStorageEvent = .storageUnmeasurable(reason: reason)
+                case .sufficient, .exhausted, nil:
+                    // `.exhausted` cannot reach here — it threw — and if it ever
+                    // did, the throw is what carries both the number and the
+                    // refusal.  Two notices for one condition is worse than one.
+                    pendingStorageEvent = nil
+                }
                 lock.unlock()
             } catch let error as SessionWriterError {
-                dispatch(.engineFailed(code: error.code))
+                if case let .storageRefused(remaining) = error {
+                    dispatch(.startRefused(remainingSeconds: remaining))
+                } else {
+                    dispatch(.engineFailed(code: error.code))
+                }
             } catch {
                 dispatch(.engineFailed(code: "session_start_failed"))
             }
@@ -159,7 +197,14 @@ public final class CaptureSessionController {
                 acceptingSamples = true
                 lock.unlock()
                 dispatch(.engineStarted)
+                // After "Recording", so a low reserve is the last thing on
+                // screen rather than the first thing overwritten.
+                if let pending = takePendingStorageEvent() { dispatch(pending) }
             } catch {
+                // Dropped rather than dispatched: "could not start recording" is
+                // the condition now, and following it with a note about free
+                // space would describe a recording that is not happening.
+                _ = takePendingStorageEvent()
                 dispatch(.engineFailed(code: "engine_start_failed"))
             }
 
@@ -177,6 +222,13 @@ public final class CaptureSessionController {
         case let .surface(notice):
             onStatus(notice)
         }
+    }
+
+    private func takePendingStorageEvent() -> CaptureEvent? {
+        lock.lock(); defer { lock.unlock() }
+        let pending = pendingStorageEvent
+        pendingStorageEvent = nil
+        return pending
     }
 
     // MARK: - Audio path

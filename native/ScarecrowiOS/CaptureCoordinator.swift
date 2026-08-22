@@ -42,6 +42,18 @@ public enum CaptureEvent: Equatable, Sendable {
     case routeChanged(inputChanged: Bool)
     case mediaServicesWereReset
     case stopRequested
+    /// T8: the phone declined to open a session because local storage cannot
+    /// hold one.  Not an `engineFailed` code, because nothing failed and the
+    /// two want opposite states — see the transition.
+    case startRefused(remainingSeconds: Int)
+    /// Enough room to record, little enough to say so now.  Accepted in any
+    /// state: today it arrives just after a start, but the periodic check that
+    /// makes "early enough to act on" actually true will raise it mid-session,
+    /// and that consumer should not need a new arm here.
+    case storageLow(remainingSeconds: Int)
+    /// The free-space measurement did not come back.  Surfaced, never acted on:
+    /// a broken ruler is not a full disk.
+    case storageUnmeasurable(reason: String)
 }
 
 public enum CaptureState: Equatable, Sendable {
@@ -112,6 +124,43 @@ public struct CaptureCoordinator {
         case (.interrupted, .engineStarted):
             state = .recording
             return [.surface(CaptureNotice(code: "resumed", text: "Recording", severity: .success))]
+
+        case let (.starting, .startRefused(seconds)):
+            // `.idle`, deliberately, and not `.degraded`.  Nothing is wrong with
+            // the recorder; the phone is full, and that is a condition the user
+            // can clear and then try again.  `.degraded` accepts no
+            // `.startRequested` — it falls through to the default arm — so
+            // parking here would mean the user frees space, taps record, and
+            // nothing happens for the rest of the process's life.
+            state = .idle
+            // No `.stopSession` either, unlike the `engineFailed` arm below it:
+            // that one closes a session that *was* opened a moment ago, and the
+            // whole point of refusing at start is that this one never was.
+            return [.surface(CaptureNotice(
+                code: "storage_exhausted",
+                text: "Not enough space to start recording. Room for "
+                    + "\(StorageReserve.describe(remainingSeconds: seconds)) more. "
+                    + "Free up space on this phone, then start again.",
+                severity: .failure
+            ))]
+
+        case let (_, .storageLow(seconds)):
+            // Surface only.  A low reserve does not change what the recorder is
+            // doing, and a warning that also stopped the recording would be the
+            // thing T8 spends its whole clause refusing to do.
+            return [.surface(CaptureNotice(
+                code: "storage_low",
+                text: "Storage is running low. Room for "
+                    + "\(StorageReserve.describe(remainingSeconds: seconds)) of recording.",
+                severity: .warning
+            ))]
+
+        case (_, .storageUnmeasurable):
+            return [.surface(CaptureNotice(
+                code: "storage_unmeasurable",
+                text: "Could not check free space on this phone. Recording anyway.",
+                severity: .warning
+            ))]
 
         case let (.starting, .engineFailed(code)):
             state = .degraded(code)

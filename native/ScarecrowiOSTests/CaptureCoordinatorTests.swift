@@ -188,6 +188,92 @@ final class CaptureCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.state, .finished)
     }
 
+    // MARK: - T8: refusing to start
+
+    private func starting() -> CaptureCoordinator {
+        var coordinator = CaptureCoordinator()
+        _ = coordinator.handle(.startRequested)
+        _ = coordinator.handle(.permissionResolved(granted: true))
+        return coordinator
+    }
+
+    /// The distinction the whole event exists for.  `.degraded` accepts no
+    /// `.startRequested` — it falls to the default arm — so a refusal parked
+    /// there would mean the user frees space, taps record, and nothing happens
+    /// again for the life of the process.  A full phone is a condition the user
+    /// clears, not a recorder that has broken.
+    func testARefusalReturnsToIdleSoFreeingSpaceIsEnoughToRecordAgain() {
+        var coordinator = starting()
+
+        _ = coordinator.handle(.startRefused(remainingSeconds: 12))
+
+        XCTAssertEqual(coordinator.state, .idle)
+        XCTAssertEqual(
+            coordinator.handle(.startRequested),
+            [.requestPermission],
+            "the recorder would not start again after the user cleared the condition"
+        )
+    }
+
+    func testARefusalDoesNotCloseASessionThatWasNeverOpened() {
+        var coordinator = starting()
+
+        let commands = coordinator.handle(.startRefused(remainingSeconds: 0))
+
+        XCTAssertFalse(commands.contains(.stopSession), "there is no session to stop; that is the point of refusing at start")
+        XCTAssertFalse(commands.contains(.stopEngine))
+        XCTAssertFalse(coordinator.isSessionOpen, "the queued startEngine is gated on this and would resurrect capture into nothing")
+    }
+
+    /// T8 requires the phone to refuse **and say why**.  A refusal the user
+    /// cannot act on is the correct end state with no exit from it.
+    func testTheRefusalSaysHowMuchRoomIsLeftAndWhatWouldClearIt() {
+        var coordinator = starting()
+
+        let surfaced = coordinator.handle(.startRefused(remainingSeconds: 180)).compactMap(notice)
+
+        let message = try? XCTUnwrap(surfaced.first)
+        XCTAssertEqual(surfaced.count, 1)
+        XCTAssertEqual(message?.code, "storage_exhausted")
+        XCTAssertEqual(message?.severity, .failure)
+        XCTAssertEqual(message?.text.contains("about 3 minutes"), true, "the notice did not say how much room is left: \(message?.text ?? "")")
+        XCTAssertEqual(message?.text.contains("Free up space"), true, "the notice did not say what to do: \(message?.text ?? "")")
+    }
+
+    func testALowReserveWarnsWithoutChangingWhatTheRecorderIsDoing() {
+        var coordinator = started()
+
+        let commands = coordinator.handle(.storageLow(remainingSeconds: 2_700))
+
+        XCTAssertEqual(commands.compactMap(notice).map(\.severity), [.warning])
+        XCTAssertEqual(commands.compactMap(notice).first?.text.contains("about 45 minutes"), true)
+        XCTAssertEqual(coordinator.state, .recording, "a warning stopped the recording, which is what T8 spends its clause refusing to do")
+        XCTAssertTrue(coordinator.isAcceptingAudio)
+        XCTAssertFalse(commands.contains(.stopSession))
+    }
+
+    func testAnUnmeasurableReserveIsSurfacedRatherThanActedOn() {
+        var coordinator = started()
+
+        let commands = coordinator.handle(.storageUnmeasurable(reason: "capacity_unavailable"))
+
+        XCTAssertEqual(commands.compactMap(notice).map(\.code), ["storage_unmeasurable"])
+        XCTAssertEqual(coordinator.state, .recording)
+    }
+
+    /// Accepted in any state on purpose: today the warning arrives just after a
+    /// start, but the periodic check that makes "early enough to act on"
+    /// actually true will raise it mid-session and during an interruption, and
+    /// that consumer should not need a new arm added here to be heard.
+    func testAStorageWarningIsHeardInEveryStateARecorderCanBeIn() {
+        var interrupted = started()
+        _ = interrupted.handle(.interruptionBegan)
+        XCTAssertEqual(interrupted.handle(.storageLow(remainingSeconds: 60)).compactMap(notice).count, 1)
+
+        var idle = CaptureCoordinator()
+        XCTAssertEqual(idle.handle(.storageLow(remainingSeconds: 60)).compactMap(notice).count, 1)
+    }
+
     // MARK: - Helper
 
     private func notice(_ command: CaptureCommand) -> CaptureNotice? {

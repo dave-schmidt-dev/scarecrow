@@ -370,6 +370,79 @@ declare the protection class its data needs — and its default is
 `NSFileProtectionCompleteUntilFirstUserAuthentication`, which is the ordinary
 processing request's only workable assumption, unstated.
 
+## A full phone refuses to start, and says how full
+
+T8's hard case. With the Mac away, T5 forbidding deletion and T7 capping iCloud
+residency, local storage eventually fills. At that point the phone **refuses to
+start a new session**. It does not overwrite the oldest, does not drop the
+unacknowledged, and does not quietly record into a space that cannot hold the
+result.
+
+The trade, stated rather than discovered: a full device costs the user *the
+ability to record*, never a recording they already made. The first is visible
+the moment it happens and recoverable by acting; the second is discovered later,
+if ever, and is not recoverable at all. `SessionWriter.start()` is where this
+lives because it is the only refusal in the client that costs nothing already
+captured — every layer above it is refusing to *finish* something.
+
+**The reserve is expressed in seconds of recording, not bytes.** "412 MB free"
+is a number a user cannot act on and that means different things at different
+sample rates; "about twenty minutes left" is the same fact in the unit the
+decision is actually made in. The floors are declared in that unit too, so
+changing the sample rate moves the byte threshold automatically rather than
+silently invalidating a constant somebody tuned once. Refuse below five minutes,
+warn below an hour.
+
+**One chunk of headroom is subtracted before the answer.** Sealing does not
+duplicate the session — `materialiseChunk` writes one chunk and the uploader
+calls `discardChunk` before asking for the next, which bounds the extra
+footprint at exactly one — but it is not zero either. A reserve computed from
+the WAV bitrate alone would let the phone record a session it could then never
+seal, which is the T5 failure (a recording that exists and cannot be delivered)
+arrived at through the T8 door.
+
+**A failed measurement is not a full disk.** The verdict has a fourth case for
+the same reason `terminalRecord` does: *"I could not tell"* must not be spelled
+the same as any answer, or which answer absorbs it is decided by whatever the
+reader happened to be expecting. A missing capacity, a zero bitrate, a negative
+capacity, and a warn line that would make the warning band unreachable all
+produce `unmeasurable` — and `unmeasurable` records anyway. Refusing on a broken
+ruler would stop an always-on recorder over an instrument fault; the write path
+still fails loudly if the space really is gone, which is a recoverable order of
+discovery where "never started because the ruler broke" is not.
+
+**The refusal returns the policy to `idle`, not `degraded`.** `degraded`
+accepts no `startRequested` — it falls to the coordinator's default arm — so a
+refusal parked there would mean the user frees space, taps record, and nothing
+happens again for the life of the process. A full phone is a condition the user
+clears, not a recorder that has broken. And unlike the `engineFailed` arm beside
+it, the refusal issues no `stopSession`: that one closes a session opened a
+moment ago, and the whole point of refusing at start is that this one never was.
+
+**The warning is raised after "Recording", not where it is discovered.** It is
+found in the middle of `start()`, and the coordinator surfaces "Recording" a few
+milliseconds later. Raised in place, the storage warning is the notice the user
+never sees. T8 asks for a warning early enough to act on, and one overwritten
+before it renders is not early, it is absent. It is dropped entirely if the
+engine then fails, because "could not start recording" is the condition at that
+point and a note about free space would describe a recording that is not
+happening.
+
+### What this does not yet do
+
+The start-time check is the wrong moment for the warning and it is here anyway.
+A session on this client is open-ended — nothing rotates it — so a phone that
+starts with fifty-nine minutes of room crosses every threshold below that with
+no check between. **The periodic check is the piece that makes "early enough to
+act on it" true, and it is not built.** `StorageReserve` is pure and the
+coordinator accepts `storageLow` in every state precisely so that consumer needs
+no new code here.
+
+T8 also requires the app to give the user a way to see what is pending and clear
+it deliberately — "delete nothing" constrains the software, not the user. That
+surface does not exist yet either, which is why the refusal text says "free up
+space on this phone" rather than pointing at a button that is not there.
+
 ## Transfer, from the phone's side
 
 The protocol is `docs/native/icloud-transfer.md`: a closed session is sealed
@@ -591,7 +664,7 @@ second of every session disappears.
 
 ## What is proven, and what is not
 
-Proven, headless, on the iPhone 17 simulator — 170 tests, two skipped:
+Proven, headless, on the iPhone 17 simulator — 198 tests, two skipped:
 
 - framing, timestamps, epochs, discontinuity classification, losslessness
 - WAV bytes, RIFF header, `.incomplete` lifecycle, transactional start, stop
@@ -624,6 +697,29 @@ Proven, headless, on the iPhone 17 simulator — 170 tests, two skipped:
   unreadable before the seal begins and so never enters that path
 - that the sealer still refuses something: a guard against the day the seal
   tests, which otherwise assert properties of manifests, stop discriminating
+- T8's refusal to start: that a phone with no room throws rather than opening a
+  session, that the refusal leaves nothing behind, that the chunk the transfer
+  needs is not counted as recordable space, that the refusal returns the policy
+  to `idle` (so freeing space and tapping record works) rather than to
+  `degraded` (which accepts no further start), that the microphone is never
+  opened, and that the refusal names both the remaining time and the action that
+  clears it
+- that every band of the shipped floor is reachable, which is what stops a
+  future edit from making the recorder refuse always or never while every other
+  assertion here still passes
+- that a reserve which could not be *measured* records anyway and says so: a
+  broken ruler is not a full disk, and each way the measurement can fail — no
+  bitrate, no capacity, a negative capacity, a floor that would delete the
+  warning band — produces the answer that says so rather than a verdict
+- that the reserve is measured against a directory that already exists, which is
+  the difference between a working check and one that reports every first launch
+  as unmeasurable
+- that the low-storage warning is surfaced *after* the recording notice rather
+  than before it, and is dropped entirely when the engine then fails
+- the real `volumeAvailableCapacityForImportantUsage` query, asserted to return
+  something: a mistyped resource key returns `nil` rather than failing to
+  compile, and would route every device to `unmeasurable` while the injected-
+  closure tests above stayed green
 - concurrent `enqueue` from eight threads against a deliberately tiny queue,
   asserting the conservation law (written + dropped == submitted) rather than
   a scheduling-dependent drop count — clean under Thread Sanitizer
@@ -649,6 +745,16 @@ Proven, headless, on the iPhone 17 simulator — 170 tests, two skipped:
 - the protection class of the staging root itself: the simulator reports no
   class, so that one assertion skips.  Its siblings — backup exclusion, and the
   root not sitting under the recordings root — run
+- what `volumeAvailableCapacityForImportantUsage` actually reports on a device
+  under memory and storage pressure.  It is an estimate of what iOS is *willing*
+  to give up, including purgeable space, so the figure can move without any file
+  being written or deleted.  The tests pin the key and the arithmetic; whether
+  the number is stable enough that "about 20 minutes left" stays true for twenty
+  minutes is not measured
+- whether a phone genuinely at zero can still create the recordings root.  The
+  refusal runs after `ensureRecordingsRoot`, so on a device with no room at all
+  the start fails as a directory-creation error rather than as the refusal — a
+  loud failure either way, but the wrong sentence on screen
 - the deferral against a *real* pre-first-unlock phone.  The tests drive the
   predicate directly and make files unreadable with `chmod 000`, which produces
   the same `EPERM` the platform does but does not prove the platform produces it
