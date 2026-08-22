@@ -3,11 +3,33 @@ import Foundation
 
 /// The part that is not tested, kept as small as it can be made.
 ///
-/// Everything this type does is turn CloudKit's completion blocks into `async`
-/// and hand the operation to a real database.  It contains no decision: no
-/// classification, no naming, no policy, no retry.  That is deliberate and it
-/// is the point of the seam — anything with a judgement in it belongs above
-/// this line, where a test can see it.
+/// Most of what this type does is turn CloudKit's completion blocks into
+/// `async` and hand the operation to a real database, and the seam's rule is
+/// that anything with a judgement in it belongs above this line, where a test
+/// can see it.
+///
+/// This comment used to claim the rule was met — "it contains no decision: no
+/// classification, no naming, no policy, no retry."  Three of them are in
+/// `query`, and a sentence accounting for an absence is the last thing that
+/// makes anyone check whether the absence is real:
+///
+/// * The cursor is followed to exhaustion.  A caller that stopped at page one
+///   would delete some of a session's chunks and leave the rest, which reads
+///   afterwards as a release that worked.
+/// * `zoneID` and `desiredKeys` are carried onto each follow-up operation and
+///   nothing else is.  Complete for the only caller — `deleteUploaded` sets
+///   exactly those two — but a caller that set `resultsLimit` would silently
+///   lose it from page two on.
+/// * Records accumulate through a dictionary keyed by id, so a duplicate within
+///   a page collapses and page order is not preserved.  Harmless while nothing
+///   here sets `sortDescriptors`, and nothing does.
+///
+/// They stay below the line because moving them above it would cost more than
+/// it buys.  `CKQueryOperation.Cursor` has no public initialiser, so no test can
+/// script a second page; a seam generic over the cursor type would be exercised
+/// only at a type production never uses, and a mutation in the real
+/// instantiation would survive every test written against it.  Open in TASKS.md
+/// rather than half-solved here.
 ///
 /// **Nothing here has ever run against a real container.**  It is written from
 /// the SDK headers and cannot be exercised until the iCloud entitlement exists,

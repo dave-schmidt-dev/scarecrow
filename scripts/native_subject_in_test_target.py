@@ -76,8 +76,17 @@ PROFILES = {
                 "declares @main; a second entry point in the test bundle does not link."
             ),
             "CaptureViews.swift": (
-                "not yet: SwiftUI view bodies, which need a UI test target (M8) "
-                "before compiling them in would prove anything."
+                "not yet, and not for the reason this entry used to give. It "
+                "stores an @ObservedObject CaptureViewModel, so it cannot "
+                "compile into a bundle that omits that type: this entry is "
+                "downstream of CaptureViewModel's and clears when that one "
+                "does. The old reason -- that SwiftUI view bodies need the M8 "
+                "UI test target before compiling them in proves anything -- is "
+                "disproved by BacklogViews.swift, which is equally a view and "
+                "is in the target. A reason that is not the operative one is "
+                "worse than none: it is the line review is supposed to be able "
+                "to disagree with, and it would keep this file out for a "
+                "milestone after its actual blocker had gone."
             ),
             "CaptureViewModel.swift": (
                 "not yet: constructs AVAudioCaptureEngine and "
