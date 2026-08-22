@@ -167,6 +167,38 @@ something this reader does not, which is a reason to show the user, never a
 reason to go quiet.  This is what would have let a new code be added without a
 version at all.
 
+### Pre-handshake statuses are stamped `MIN_SUPPORTED_VERSION`
+
+A status emitted *before* a version is negotiated has no negotiated version to
+carry, and the ones that matter are exactly the statuses explaining why
+negotiation failed.  No stamp is readable by every possible peer: one too old
+cannot read a newer frame, and one too new may refuse an older one.  The choice
+is therefore which side to strand.
+
+**Stamp `MIN_SUPPORTED_VERSION`.**  The asymmetry that decides it is that the two
+peers are not equally reachable.  A peer that is too old is a build already
+shipped and unchangeable; a peer that is too new is a future build of our own
+software, which this document can bind.  Stamping the minimum puts the burden on
+the side still under our control, and leaves the unreachable side able to read
+the one message that tells it what is wrong.
+
+Two obligations follow, and the choice is unsound without them:
+
+1. **Every future protocol version must remain able to parse a status stamped at
+   `MIN_SUPPORTED_VERSION`.**  This is a standing requirement on all later
+   versions, not advice.  A version that hard-compares the stamp against its own
+   is the defect this rule exists to prevent, and it fails at precisely the
+   moment its diagnostics are needed.
+2. **A pre-handshake status uses a fixed field set that no version may extend.**
+   Stamping an old version buys nothing if the frame carries fields an old
+   parser requires and does not recognise.  The stamp and the shape have to be
+   stable together, or only the stamp is.
+
+Note that `MIN_SUPPORTED_VERSION` may itself rise when a version is dropped.  A
+peer below the new floor then cannot read the rejection — correctly, because it
+is by definition no longer supported, and the alternative is keeping a parser
+alive forever for the sole purpose of telling someone they are unsupported.
+
 ## Ownership and safety rules
 
 The native process owns capture, raw WAV/JSONL files, `.active`, and user
