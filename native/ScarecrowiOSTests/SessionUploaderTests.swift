@@ -115,6 +115,7 @@ final class SessionUploaderTests: XCTestCase {
             staging: staging,
             residentByteCap: cap,
             isExpensivePath: { cellular },
+            protectedDataAvailable: { true },
             onStatus: status ?? { _ in }
         )
     }
@@ -491,7 +492,7 @@ final class SessionUploaderTests: XCTestCase {
     // MARK: - Helpers
 
     private func manifestDigest(of session: URL) throws -> String {
-        let manifest = try SessionArchive.seal(session: session)
+        let manifest = try SessionArchive.seal(session: session, protectedDataAvailable: { true })
         return SessionArchive.hex(SHA256.hash(data: try manifest.jsonData()))
     }
 }

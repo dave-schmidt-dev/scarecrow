@@ -28,7 +28,38 @@ public struct ArchiveFileEntry: Equatable, Sendable {
     /// Offset into the virtual concatenation, not into any file on disk.
     public let offset: Int
     public let bytes: Int
-    public let sha256: String
+    /// Absent exactly when the file could not be read (T10).  Optional rather
+    /// than an empty string, so nothing can compare a digest against a
+    /// placeholder and conclude the bytes matched.
+    public let sha256: String?
+    /// `io` or `absent`.  A file the sender cannot read is declared with its
+    /// condition rather than dropped: refusing the whole session over one
+    /// damaged file costs the user the hours of audio that are intact, and R5
+    /// already decided the analogous question the same way for truncated WAVs.
+    public let unreadable: String?
+
+    init(name: String, offset: Int, bytes: Int, sha256: String? = nil, unreadable: String? = nil) {
+        self.name = name
+        self.offset = offset
+        self.bytes = bytes
+        self.sha256 = sha256
+        self.unreadable = unreadable
+    }
+}
+
+/// The values `unreadable` may take.
+///
+/// An enum rather than a string literal at the throw site because the receiver
+/// puts this value in a *path* — `<name>.unreadable.<reason>` — so it is
+/// constrained rather than trusted: `[a-z0-9_]{1,32}`, and never `invalid`,
+/// which the receiver reserves for a value it had to reject.  A new case is
+/// fine and is preserved verbatim on the far side; a new case that breaks the
+/// shape is a test failure here rather than a path there.
+public enum UnreadableReason: String, CaseIterable, Sendable {
+    /// The read failed and the file is still there.
+    case io
+    /// The file the session names is not there.
+    case absent
 }
 
 public struct ArchiveChunkEntry: Equatable, Sendable {
@@ -85,7 +116,14 @@ public struct SessionManifest: Equatable, Sendable {
             "chunk_bytes": chunkBytes,
             "chunk_count": chunkCount,
             "chunks": chunks.map { ["n": $0.n, "sha256": $0.sha256] },
-            "files": files.map { ["name": $0.name, "offset": $0.offset, "bytes": $0.bytes, "sha256": $0.sha256] },
+            "files": files.map { file -> [String: Any] in
+                var entry: [String: Any] = ["name": file.name, "offset": file.offset, "bytes": file.bytes]
+                // Exactly one of the two, never both and never neither: T10
+                // says an unreadable entry has no `sha256`, and a readable one
+                // without a digest would be a file the receiver cannot check.
+                if let reason = file.unreadable { entry["unreadable"] = reason } else { entry["sha256"] = file.sha256 }
+                return entry
+            },
         ]
         return try JSONSerialization.data(
             withJSONObject: object,
@@ -124,6 +162,19 @@ public enum ArchiveRefusal: Error, Equatable, Sendable {
     case stabilityUncheckable(String)
     case readFailed(String)
     case writeFailed(String)
+    /// T10.  The device is locked and the file is protected, so the read
+    /// failure says nothing about the file.  Kept apart from every permanent
+    /// cause because a sender that counted these would eventually declare a
+    /// locked phone a damaged one.
+    case deviceLocked(String)
+    /// Internal to sealing: one file could not be read, so the pass restarts
+    /// with that file declared unreadable in the manifest.  Never returned to a
+    /// caller, which is why it is spelled with the reason it will carry.
+    case unreadableFile(String, String)
+    /// Every file in the session is unreadable, so there is nothing to send.
+    /// T10's one genuinely stuck case: not retried, not deleted, not counted
+    /// against the cap, and surfaced for the user to decide.
+    case sessionUnreadable
     /// A materialised chunk did not match the digest the manifest declared for
     /// it — a storage fault between sealing and staging, caught here rather
     /// than by the receiver over the network.
@@ -200,9 +251,14 @@ extension SessionArchive {
     ///
     /// `onProgress` is called from the calling thread — this method does no
     /// dispatching of its own and must not be run on the main actor (INV-3).
+    /// - Parameter protectedDataAvailable: T10's classifier.  No default: a
+    ///   default of "unlocked" would make every read failure on a locked phone
+    ///   look like damage, which is the one reading this parameter exists to
+    ///   prevent.
     public static func seal(
         session: URL,
         chunkBytes: Int = SessionManifest.defaultChunkBytes,
+        protectedDataAvailable: () -> Bool,
         onProgress: (ArchiveProgress) -> Void = { _ in },
         isCancelled: () -> Bool = { false }
     ) throws -> SessionManifest {
@@ -215,16 +271,62 @@ extension SessionArchive {
         }
 
         let names = try fileNames(in: session)
+        // A file that fails mid-read has already put bytes into the chunk
+        // stream, so the pass restarts with it declared unreadable rather than
+        // trying to unpick them.  Bounded: each restart adds one name to a set
+        // that cannot exceed the file count, and the common case restarts zero
+        // times.
+        var unreadable: [String: String] = [:]
+        while true {
+            do {
+                return try sealPass(
+                    session: session, names: names, chunkBytes: chunkBytes,
+                    terminalType: terminalType, unreadable: unreadable,
+                    protectedDataAvailable: protectedDataAvailable,
+                    onProgress: onProgress, isCancelled: isCancelled
+                )
+            } catch let ArchiveRefusal.unreadableFile(name, reason) {
+                unreadable[name] = reason
+            }
+        }
+    }
+
+    private static func sealPass(
+        session: URL,
+        names: [String],
+        chunkBytes: Int,
+        terminalType: String,
+        unreadable: [String: String],
+        protectedDataAvailable: () -> Bool,
+        onProgress: (ArchiveProgress) -> Void,
+        isCancelled: () -> Bool
+    ) throws -> SessionManifest {
         // Sorted by name.  The order is the *sender's* to choose because T3
         // gives every file an explicit `offset` and the receiver reassembles
         // from those, not by re-deriving a sequence.  Sorted rather than
         // directory order so that two seals of one session agree, which is what
         // makes a resumed upload's manifest match the one already sent.
         var offset = 0
-        var declared: [(name: String, bytes: Int)] = []
+        var declared: [(name: String, bytes: Int, unreadable: String?)] = []
         for name in names {
             let url = session.appendingPathComponent(name)
-            declared.append((name, try stableByteCount(of: url, name: name)))
+            if let reason = unreadable[name] {
+                declared.append((name, 0, reason))
+                continue
+            }
+            do {
+                declared.append((name, try stableByteCount(of: url, name: name), nil))
+            } catch ArchiveRefusal.readFailed {
+                switch classify(name, at: url, protectedDataAvailable: protectedDataAvailable) {
+                case let .unreadableFile(_, reason): declared.append((name, 0, reason))
+                case let other: throw other
+                }
+            }
+        }
+        // Everything unreadable is not a session with damage in it; it is a
+        // session with nothing in it, and no amount of retrying changes that.
+        if !declared.isEmpty, declared.allSatisfy({ $0.unreadable != nil }) {
+            throw ArchiveRefusal.sessionUnreadable
         }
         let totalBytes = declared.reduce(0) { $0 + $1.bytes }
 
@@ -236,8 +338,15 @@ extension SessionArchive {
 
         for entry in declared {
             let url = session.appendingPathComponent(entry.name)
+            if let reason = entry.unreadable {
+                // Declared, not dropped, and contributing no bytes: the offset
+                // does not advance, so the chunk stream is exactly the stream of
+                // the files that could be read.
+                files.append(ArchiveFileEntry(name: entry.name, offset: offset, bytes: 0, unreadable: reason))
+                continue
+            }
             guard let handle = try? FileHandle(forReadingFrom: url) else {
-                throw ArchiveRefusal.readFailed(entry.name)
+                throw classify(entry.name, at: url, protectedDataAvailable: protectedDataAvailable)
             }
             defer { try? handle.close() }
 
@@ -247,7 +356,7 @@ extension SessionArchive {
                 if isCancelled() { throw ArchiveRefusal.cancelled }
                 let block: Data?
                 do { block = try handle.read(upToCount: readBlockBytes) } catch {
-                    throw ArchiveRefusal.readFailed(entry.name)
+                    throw classify(entry.name, at: url, protectedDataAvailable: protectedDataAvailable)
                 }
                 guard let block, !block.isEmpty else { break }
                 fileHasher.update(data: block)
@@ -293,6 +402,24 @@ extension SessionArchive {
         )
     }
 
+    /// T10's classification, and the reason it is a condition and not a count:
+    /// at the errno level a protected file on a locked device and a file that
+    /// is simply gone look identical, so `isProtectedDataAvailable` is asked
+    /// *first*, and while it is false the failure is transient whatever the
+    /// errno said.
+    private static func classify(
+        _ name: String,
+        at url: URL,
+        protectedDataAvailable: () -> Bool
+    ) -> ArchiveRefusal {
+        guard protectedDataAvailable() else { return .deviceLocked(name) }
+        // Permanent by construction on a sealed session: the seal froze the
+        // file set and R5 forbids anything writing it again, so waiting cannot
+        // bring an absent file back or repair a bad read.
+        let reason: UnreadableReason = FileManager.default.fileExists(atPath: url.path) ? .io : .absent
+        return .unreadableFile(name, reason.rawValue)
+    }
+
     /// Feeds a block into the chunk digest, closing chunks at every boundary the
     /// block crosses.  A single read can span more than one boundary whenever
     /// `readBlockBytes` exceeds `chunkBytes`, which is exactly the shape the
@@ -335,7 +462,13 @@ extension SessionArchive {
             var isDirectory: ObjCBool = false
             let path = session.appendingPathComponent(name).path
             guard manager.fileExists(atPath: path, isDirectory: &isDirectory) else {
-                throw ArchiveRefusal.readFailed(name)
+                // Listed by the directory but not there when asked about: a
+                // dangling link, or a file that went away between the two
+                // calls.  Kept in the list so the seal classifies it (T10)
+                // rather than refusing the whole session here, where the only
+                // answer available is "read failed".
+                names.append(name)
+                continue
             }
             if isDirectory.boolValue { throw ArchiveRefusal.unexpectedDirectory(name) }
             names.append(name)
@@ -463,7 +596,11 @@ extension SessionArchive {
         var hasher = SHA256()
         do {
             defer { try? out.close() }
-            for file in manifest.files where file.offset < end && file.offset + file.bytes > start {
+            // `unreadable` first: such an entry declares zero bytes, and opening
+            // the file to read none of them would fail for exactly the reason
+            // the manifest already recorded.
+            for file in manifest.files
+            where file.unreadable == nil && file.offset < end && file.offset + file.bytes > start {
                 let from = max(start, file.offset) - file.offset
                 let upTo = min(end, file.offset + file.bytes) - file.offset
                 guard let input = try? FileHandle(forReadingFrom: session.appendingPathComponent(file.name)) else {

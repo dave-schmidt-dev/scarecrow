@@ -14,6 +14,10 @@ import Foundation
 public enum BacklogNotice: Equatable, Sendable {
     case pending(sessions: Int, oldest: String?, ageDays: Int?)
     case setAside(sessionID: String, failures: Int)
+    /// T10.  A session that cannot be sealed and never will be.  Surfaced
+    /// because both resolutions — keep it or delete it — are the user's, and
+    /// the software does neither on its own.
+    case needsDecision(sessionID: String, reason: String)
     case retryingSetAside(sessionID: String)
     /// The drain stopped for a reason that will apply equally to every later
     /// session, so continuing would only repeat it.
@@ -24,6 +28,10 @@ public enum BacklogNotice: Equatable, Sendable {
 public struct BacklogReport: Equatable, Sendable {
     public let pending: Int
     public let setAside: Int
+    /// Not part of `pending`: a stuck session is waiting on the user, not on
+    /// the network, and folding the two would make "14 sessions waiting" a
+    /// number that no amount of connectivity ever reduces.
+    public let stuck: Int
     public let oldest: String?
     public let oldestAgeDays: Int?
 }
@@ -35,6 +43,7 @@ public struct DrainSummary: Equatable, Sendable {
     public var uploaded: [String] = []
     public var skipped: [String] = []
     public var setAside: [String] = []
+    public var stuck: [String] = []
     public var stopped: UploadPause?
 }
 
@@ -44,7 +53,7 @@ public actor UploadQueue {
     /// without holding the queue for long if it is the former.
     public static let defaultSetAsideAfter = 3
 
-    private let uploader: SessionUploader
+    private let uploader: any SessionUploading
     private let recordingsRoot: URL
     private let staging: URL
     private let setAsideAfter: Int
@@ -52,7 +61,7 @@ public actor UploadQueue {
     private let onStatus: @Sendable (BacklogNotice) -> Void
 
     public init(
-        uploader: SessionUploader,
+        uploader: any SessionUploading,
         recordingsRoot: URL,
         staging: URL,
         setAsideAfter: Int = UploadQueue.defaultSetAsideAfter,
@@ -73,9 +82,12 @@ public actor UploadQueue {
     /// retried, and nothing about them is deleted or presumed delivered.  They
     /// are simply not allowed to stand in front of everyone else.
     public func queued() -> [QueuedSession] {
-        let failures = loadFailures()
+        let state = loadState()
+        let failures = state.failures
         let delivered = acknowledgedSessionIDs()
         let sessions = sessionDirectories()
+            // T10: a session that cannot succeed must not hold a queue slot.
+            .filter { !state.stuck.contains($0.lastPathComponent) }
             // A delivered session stays on the phone — T5 releases the iCloud
             // copies, not the recording — so without this it would sit in the
             // queue forever and be re-sealed, and re-hashed, on every drain.
@@ -94,6 +106,7 @@ public actor UploadQueue {
         return BacklogReport(
             pending: sessions.count,
             setAside: sessions.filter(\.setAside).count,
+            stuck: loadState().stuck.count,
             oldest: oldest,
             oldestAgeDays: oldest.flatMap(ageInDays)
         )
@@ -104,7 +117,8 @@ public actor UploadQueue {
     @discardableResult
     public func drain() async -> DrainSummary {
         var summary = DrainSummary()
-        var failures = loadFailures()
+        var state = loadState()
+        var failures = state.failures
         let sessions = queued()
         announce(sessions)
 
@@ -131,10 +145,17 @@ public actor UploadQueue {
                 // reached a terminal record.  Neither is a transfer failure and
                 // neither is fixed by retrying, so no count is kept.
                 summary.skipped.append(session.sessionID)
+            case let .stuck(id, reason):
+                // Recorded, not retried, and the drain continues: one dead
+                // session must not become a phone that transfers nothing.
+                state.stuck.insert(id)
+                failures[id] = nil
+                summary.stuck.append(id)
+                onStatus(.needsDecision(sessionID: id, reason: reason))
             case .cancelled:
                 onStatus(.cancelled)
                 summary.stopped = nil
-                save(failures)
+                save(state, failures)
                 return summary
             case let .paused(pause):
                 if let pause = queueLevel(pause) {
@@ -143,7 +164,7 @@ public actor UploadQueue {
                     // the same condition n times.
                     onStatus(.stopped(pause))
                     summary.stopped = pause
-                    save(failures)
+                    save(state, failures)
                     return summary
                 }
                 record(&failures, session, into: &summary)
@@ -152,7 +173,7 @@ public actor UploadQueue {
             }
         }
 
-        save(failures)
+        save(state, failures)
         announce(queued())
         return summary
     }
@@ -183,7 +204,7 @@ public actor UploadQueue {
     /// one may be fine; a full account is not.
     private func queueLevel(_ pause: UploadPause) -> UploadPause? {
         switch pause {
-        case .quotaExceeded, .residentCapReached, .transportUnavailable:
+        case .quotaExceeded, .residentCapReached, .transportUnavailable, .deviceLocked:
             return pause
         case .acknowledgmentMismatch:
             return nil
@@ -231,22 +252,29 @@ public actor UploadQueue {
         return delivered
     }
 
-    private var failuresURL: URL { staging.appendingPathComponent("queue.json") }
+    private var stateURL: URL { staging.appendingPathComponent("queue.json") }
 
-    private func loadFailures() -> [String: Int] {
-        guard let data = try? Data(contentsOf: failuresURL),
-              let counts = try? JSONDecoder().decode([String: Int].self, from: data)
-        else { return [:] }
-        return counts
+    private struct QueueState: Codable {
+        var failures: [String: Int] = [:]
+        var stuck: Set<String> = []
     }
 
-    private func save(_ failures: [String: Int]) {
+    private func loadState() -> QueueState {
+        guard let data = try? Data(contentsOf: stateURL),
+              let state = try? JSONDecoder().decode(QueueState.self, from: data)
+        else { return QueueState() }
+        return state
+    }
+
+    private func save(_ state: QueueState, _ failures: [String: Int]) {
+        var written = state
+        written.failures = failures
         try? FileManager.default.createDirectory(
             at: staging, withIntermediateDirectories: true,
             attributes: RecordingsLocation.directoryAttributes
         )
-        guard let data = try? JSONEncoder().encode(failures) else { return }
-        try? data.write(to: failuresURL, options: .atomic)
+        guard let data = try? JSONEncoder().encode(written) else { return }
+        try? data.write(to: stateURL, options: .atomic)
     }
 }
 

@@ -163,6 +163,10 @@ public enum UploadPause: Equatable, Sendable {
     /// The Mac acknowledged a *different* seal of this session id.  Nothing is
     /// deleted and nothing is presumed; a collision is surfaced, not resolved.
     case acknowledgmentMismatch(theirs: String, ours: String)
+    /// T10.  The device is locked and the session's files are protected.  It
+    /// resolves itself the moment the user unlocks, and it applies to every
+    /// session equally, so it is a pause rather than anything's failure.
+    case deviceLocked
 }
 
 public enum UploadProgress: Equatable, Sendable {
@@ -188,13 +192,25 @@ public enum UploadOutcome: Equatable, Sendable {
     case uploaded(sessionID: String)
     case acknowledged(sessionID: String)
     case paused(UploadPause)
+    /// T10's one genuinely stuck case: the session cannot be sealed and never
+    /// will be.  It is not retried, not deleted, and not counted against
+    /// anything — a session that cannot succeed must not spend the budget of
+    /// the ones that can.  Both resolutions are the user's.
+    case stuck(sessionID: String, reason: String)
     case failed(String)
     case cancelled
 }
 
 // MARK: - The coordinator
 
-public actor SessionUploader {
+/// The queue depends on this rather than on the actor, so a test can hand it
+/// outcomes the real uploader can only produce against conditions a simulator
+/// cannot create — a locked device, a session with nothing readable in it.
+public protocol SessionUploading: Sendable {
+    func upload(session: URL) async -> UploadOutcome
+}
+
+public actor SessionUploader: SessionUploading {
     /// No number for this exists in T7, so this is an assumption, stated: two
     /// gibibytes is a handful of sessions' worth of backlog — enough that a Mac
     /// away for a weekend keeps flowing, small enough that a Mac gone for a
@@ -206,6 +222,7 @@ public actor SessionUploader {
     private let staging: URL
     private let residentByteCap: Int
     private let isExpensivePath: @Sendable () -> Bool
+    private let protectedDataAvailable: @Sendable () -> Bool
     private let onStatus: @Sendable (UploadProgress) -> Void
     private var cellularBytesSent = 0
 
@@ -218,12 +235,14 @@ public actor SessionUploader {
         staging: URL,
         residentByteCap: Int = SessionUploader.defaultResidentByteCap,
         isExpensivePath: @escaping @Sendable () -> Bool,
+        protectedDataAvailable: @escaping @Sendable () -> Bool,
         onStatus: @escaping @Sendable (UploadProgress) -> Void
     ) {
         self.transport = transport
         self.staging = staging
         self.residentByteCap = residentByteCap
         self.isExpensivePath = isExpensivePath
+        self.protectedDataAvailable = protectedDataAvailable
         self.onStatus = onStatus
     }
 
@@ -243,16 +262,26 @@ public actor SessionUploader {
         do {
             manifest = try SessionArchive.seal(
                 session: session,
+                protectedDataAvailable: protectedDataAvailable,
                 onProgress: { [onStatus] in onStatus(.sealing($0)) },
                 isCancelled: { Task.isCancelled }
             )
             json = try manifest.jsonData()
         } catch ArchiveRefusal.cancelled {
             return .cancelled
+        } catch ArchiveRefusal.deviceLocked {
+            // Transient and self-resolving, and it says nothing about this
+            // session in particular.
+            onStatus(.paused(.deviceLocked))
+            return .paused(.deviceLocked)
+        } catch ArchiveRefusal.sessionUnreadable {
+            return .stuck(sessionID: session.lastPathComponent, reason: "unreadable")
         } catch let refusal as ArchiveRefusal {
             return .notEligible(refusal)
         } catch {
-            return .failed("\(error)")
+            // The manifest could not be written at all, which T10 puts in the
+            // same state as a session with nothing readable in it.
+            return .stuck(sessionID: session.lastPathComponent, reason: "\(error)")
         }
 
         let digest = SessionArchive.hex(SHA256.hash(data: json))

@@ -82,7 +82,7 @@ final class SessionArchiveTests: XCTestCase {
         // terminal record first would send a directory somebody is writing to.
         let directory = try makeClosedSession(marker: true)
         XCTAssertEqual(SessionArchive.eligibility(of: directory), .failure(.stillHeld))
-        XCTAssertThrowsError(try SessionArchive.seal(session: directory)) { error in
+        XCTAssertThrowsError(try SessionArchive.seal(session: directory, protectedDataAvailable: { true })) { error in
             XCTAssertEqual(error as? ArchiveRefusal, .stillHeld)
         }
     }
@@ -104,7 +104,7 @@ final class SessionArchiveTests: XCTestCase {
         // launch sweep would be stranded on the phone.
         let directory = try makeClosedSession(terminalType: "session_abandoned")
         XCTAssertEqual(SessionArchive.eligibility(of: directory), .success("session_abandoned"))
-        let manifest = try SessionArchive.seal(session: directory)
+        let manifest = try SessionArchive.seal(session: directory, protectedDataAvailable: { true })
         XCTAssertEqual(manifest.terminalRecordType, "session_abandoned")
     }
 
@@ -119,7 +119,7 @@ final class SessionArchiveTests: XCTestCase {
             SessionArchive.eligibility(of: directory),
             .success("session_truncated_by_a_later_build")
         )
-        let manifest = try SessionArchive.seal(session: directory)
+        let manifest = try SessionArchive.seal(session: directory, protectedDataAvailable: { true })
         XCTAssertEqual(manifest.terminalRecordType, "session_truncated_by_a_later_build")
     }
 
@@ -132,7 +132,7 @@ final class SessionArchiveTests: XCTestCase {
             at: directory.appendingPathComponent("segments"),
             withIntermediateDirectories: true
         )
-        XCTAssertThrowsError(try SessionArchive.seal(session: directory)) { error in
+        XCTAssertThrowsError(try SessionArchive.seal(session: directory, protectedDataAvailable: { true })) { error in
             XCTAssertEqual(error as? ArchiveRefusal, .unexpectedDirectory("segments"))
         }
     }
@@ -148,7 +148,7 @@ final class SessionArchiveTests: XCTestCase {
         ])
         let transcript = try Data(contentsOf: directory.appendingPathComponent("transcript.jsonl"))
 
-        let manifest = try SessionArchive.seal(session: directory)
+        let manifest = try SessionArchive.seal(session: directory, protectedDataAvailable: { true })
 
         // Sorted by name, which is the sender's free choice precisely because
         // T3 gives every file an explicit offset.  Pinned so a change to the
@@ -171,13 +171,13 @@ final class SessionArchiveTests: XCTestCase {
 
     func testHiddenFilesAreListedRatherThanSkipped() throws {
         let directory = try makeClosedSession(files: [".provenance": Data(repeating: 1, count: 4)])
-        let manifest = try SessionArchive.seal(session: directory)
+        let manifest = try SessionArchive.seal(session: directory, protectedDataAvailable: { true })
         XCTAssertTrue(manifest.files.contains { $0.name == ".provenance" })
     }
 
     func testTheManifestJSONCarriesExactlyTheKeysTheContractDeclares() throws {
         let directory = try makeClosedSession(files: ["audio.wav": Data(repeating: 3, count: 20)])
-        let manifest = try SessionArchive.seal(session: directory, chunkBytes: 16)
+        let manifest = try SessionArchive.seal(session: directory, chunkBytes: 16, protectedDataAvailable: { true })
         let object = try XCTUnwrap(
             JSONSerialization.jsonObject(with: try manifest.jsonData()) as? [String: Any]
         )
@@ -213,7 +213,7 @@ final class SessionArchiveTests: XCTestCase {
         // 30 + transcript bytes, split at 16: several boundaries, at least one
         // interior to a file and at least one file interior to a chunk.
         let directory = try makeClosedSession(files: ["audio.wav": Data(repeating: 0xCD, count: 30)])
-        let manifest = try SessionArchive.seal(session: directory, chunkBytes: 16)
+        let manifest = try SessionArchive.seal(session: directory, chunkBytes: 16, protectedDataAvailable: { true })
         let bytes = try concatenation(of: manifest, in: directory)
 
         XCTAssertEqual(manifest.chunkCount, (bytes.count + 15) / 16)
@@ -232,7 +232,7 @@ final class SessionArchiveTests: XCTestCase {
     func testASessionThatDividesExactlyGainsNoEmptyTrailingChunk() throws {
         let directory = try makeClosedSession(files: ["audio.wav": Data(repeating: 9, count: 8)])
         let total = try concatenation(
-            of: try SessionArchive.seal(session: directory, chunkBytes: 1),
+            of: try SessionArchive.seal(session: directory, chunkBytes: 1, protectedDataAvailable: { true }),
             in: directory
         ).count
 
@@ -240,14 +240,14 @@ final class SessionArchiveTests: XCTestCase {
         // byte and then finds nothing left.  An implementation that flushes a
         // tail unconditionally produces a second chunk here, whose digest is
         // the digest of nothing — and the receiver would wait forever for it.
-        let manifest = try SessionArchive.seal(session: directory, chunkBytes: total)
+        let manifest = try SessionArchive.seal(session: directory, chunkBytes: total, protectedDataAvailable: { true })
         XCTAssertEqual(manifest.chunkCount, 1)
         XCTAssertEqual(manifest.chunks.map(\.n), [0])
     }
 
     func testAChunkLargerThanTheSessionProducesOneChunk() throws {
         let directory = try makeClosedSession(files: ["audio.wav": Data(repeating: 2, count: 5)])
-        let manifest = try SessionArchive.seal(session: directory)
+        let manifest = try SessionArchive.seal(session: directory, protectedDataAvailable: { true })
         XCTAssertEqual(manifest.chunkCount, 1)
         XCTAssertEqual(
             manifest.chunks[0].sha256,
@@ -262,7 +262,7 @@ final class SessionArchiveTests: XCTestCase {
             "audio.wav": Data((0 ..< 40).map { UInt8($0) }),
             "audio.wav.incomplete": Data(),
         ])
-        let manifest = try SessionArchive.seal(session: directory, chunkBytes: 16)
+        let manifest = try SessionArchive.seal(session: directory, chunkBytes: 16, protectedDataAvailable: { true })
         let expected = try concatenation(of: manifest, in: directory)
 
         var reassembled = Data()
@@ -286,7 +286,7 @@ final class SessionArchiveTests: XCTestCase {
 
     func testAChunkFileIsNeverLeftBehindAsAPartial() throws {
         let directory = try makeClosedSession(files: ["audio.wav": Data(repeating: 4, count: 40)])
-        let manifest = try SessionArchive.seal(session: directory, chunkBytes: 16)
+        let manifest = try SessionArchive.seal(session: directory, chunkBytes: 16, protectedDataAvailable: { true })
         try SessionArchive.materialiseChunk(0, of: manifest, from: directory, into: staging)
 
         let contents = try FileManager.default.contentsOfDirectory(
@@ -297,7 +297,7 @@ final class SessionArchiveTests: XCTestCase {
 
     func testAChunkIndexOutsideTheManifestIsRefused() throws {
         let directory = try makeClosedSession(files: ["audio.wav": Data(repeating: 5, count: 8)])
-        let manifest = try SessionArchive.seal(session: directory, chunkBytes: 16)
+        let manifest = try SessionArchive.seal(session: directory, chunkBytes: 16, protectedDataAvailable: { true })
         for n in [-1, manifest.chunkCount] {
             XCTAssertThrowsError(
                 try SessionArchive.materialiseChunk(n, of: manifest, from: directory, into: staging)
@@ -313,7 +313,7 @@ final class SessionArchiveTests: XCTestCase {
         // the device costs a re-read while catching it on the Mac costs a
         // 45 MiB upload and a re-fetch.
         let directory = try makeClosedSession(files: ["audio.wav": Data(repeating: 6, count: 40)])
-        let manifest = try SessionArchive.seal(session: directory, chunkBytes: 16)
+        let manifest = try SessionArchive.seal(session: directory, chunkBytes: 16, protectedDataAvailable: { true })
         try Data(repeating: 7, count: 40).write(to: directory.appendingPathComponent("audio.wav"))
 
         XCTAssertThrowsError(
@@ -332,7 +332,7 @@ final class SessionArchiveTests: XCTestCase {
 
     func testAFileTruncatedAfterSealingIsReportedAsUnstableNotAsAShortChunk() throws {
         let directory = try makeClosedSession(files: ["audio.wav": Data(repeating: 8, count: 40)])
-        let manifest = try SessionArchive.seal(session: directory, chunkBytes: 16)
+        let manifest = try SessionArchive.seal(session: directory, chunkBytes: 16, protectedDataAvailable: { true })
         try Data(repeating: 8, count: 4).write(to: directory.appendingPathComponent("audio.wav"))
 
         XCTAssertThrowsError(
@@ -344,7 +344,7 @@ final class SessionArchiveTests: XCTestCase {
 
     func testDiscardingAChunkRemovesIt() throws {
         let directory = try makeClosedSession(files: ["audio.wav": Data(repeating: 1, count: 40)])
-        let manifest = try SessionArchive.seal(session: directory, chunkBytes: 16)
+        let manifest = try SessionArchive.seal(session: directory, chunkBytes: 16, protectedDataAvailable: { true })
         let url = try SessionArchive.materialiseChunk(0, of: manifest, from: directory, into: staging)
         SessionArchive.discardChunk(0, of: manifest, in: staging)
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
@@ -357,7 +357,7 @@ final class SessionArchiveTests: XCTestCase {
         // sweep, to a support log, to the next author — like a hundred
         // transfers still in flight.
         let directory = try makeClosedSession(files: ["audio.wav": Data(repeating: 9, count: 40)])
-        let manifest = try SessionArchive.seal(session: directory, chunkBytes: 16)
+        let manifest = try SessionArchive.seal(session: directory, chunkBytes: 16, protectedDataAvailable: { true })
         // Not a fixed number: the fixture's transcript contributes bytes too,
         // and the property under test only needs more than one chunk.
         XCTAssertGreaterThan(manifest.chunkCount, 1)
@@ -383,13 +383,143 @@ final class SessionArchiveTests: XCTestCase {
 
     func testAStagedChunkCarriesNoExecuteBit() throws {
         let directory = try makeClosedSession(files: ["audio.wav": Data(repeating: 10, count: 8)])
-        let manifest = try SessionArchive.seal(session: directory, chunkBytes: 16)
+        let manifest = try SessionArchive.seal(session: directory, chunkBytes: 16, protectedDataAvailable: { true })
         let url = try SessionArchive.materialiseChunk(0, of: manifest, from: directory, into: staging)
 
         let mode = try XCTUnwrap(
             FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber
         )
         XCTAssertEqual(mode.intValue, 0o600, "a chunk is data; the directory's 0o700 is not its mode")
+    }
+
+    // MARK: - Files the sender cannot read (T10)
+
+    /// Unreadable by permission, which is the closest a simulator gets to a
+    /// storage fault: the read fails and the file is demonstrably still there.
+    private func makeUnreadable(_ url: URL) throws {
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: url.path)
+    }
+
+    func testAnUnreadableFileIsDeclaredRatherThanDroppedOrFatal() throws {
+        // R5 already decided this direction for truncated WAVs: losing the fact
+        // that a file was damaged is worse than the damage.  Refusing the whole
+        // session would cost the user the hours of audio that are intact.
+        let directory = try makeClosedSession(files: [
+            "audio.wav": Data(repeating: 1, count: 40),
+            "notes.txt": Data(repeating: 2, count: 8),
+        ])
+        try makeUnreadable(directory.appendingPathComponent("notes.txt"))
+
+        let manifest = try SessionArchive.seal(
+            session: directory, chunkBytes: 16, protectedDataAvailable: { true }
+        )
+
+        let notes = try XCTUnwrap(manifest.files.first { $0.name == "notes.txt" })
+        XCTAssertEqual(notes.unreadable, "io")
+        XCTAssertEqual(notes.bytes, 0)
+        XCTAssertNil(notes.sha256, "an unreadable entry must not carry a digest of nothing")
+        let audio = try XCTUnwrap(manifest.files.first { $0.name == "audio.wav" })
+        XCTAssertEqual(audio.bytes, 40)
+        XCTAssertNotNil(audio.sha256)
+        let transcript = try Data(contentsOf: directory.appendingPathComponent("transcript.jsonl"))
+        XCTAssertEqual(
+            manifest.totalBytes, 40 + transcript.count,
+            "the damaged file contributes no bytes"
+        )
+    }
+
+    func testAFileTheDirectoryNamesButDoesNotHaveIsDeclaredAbsent() throws {
+        // A dangling link: listed, and gone.  "absent" and "io" are different
+        // facts about a session and the receiver stores whichever it is told.
+        let directory = try makeClosedSession(files: ["audio.wav": Data(repeating: 1, count: 16)])
+        try FileManager.default.createSymbolicLink(
+            atPath: directory.appendingPathComponent("gone.wav").path,
+            withDestinationPath: directory.appendingPathComponent("never-existed.wav").path
+        )
+
+        let manifest = try SessionArchive.seal(
+            session: directory, chunkBytes: 16, protectedDataAvailable: { true }
+        )
+
+        XCTAssertEqual(manifest.files.first { $0.name == "gone.wav" }?.unreadable, "absent")
+    }
+
+    func testALockedDeviceIsNotReportedAsDamage() throws {
+        // The errno is identical either way, so the condition is asked about
+        // first.  A sender that got this wrong would eventually declare a phone
+        // left locked overnight a damaged one.
+        let directory = try makeClosedSession(files: ["audio.wav": Data(repeating: 1, count: 16)])
+        try makeUnreadable(directory.appendingPathComponent("audio.wav"))
+
+        XCTAssertThrowsError(
+            try SessionArchive.seal(
+                session: directory, chunkBytes: 16, protectedDataAvailable: { false }
+            )
+        ) { error in
+            XCTAssertEqual(error as? ArchiveRefusal, .deviceLocked("audio.wav"))
+        }
+    }
+
+    func testTheChunkStreamSkipsAnUnreadableFileAndStillReassembles() throws {
+        let directory = try makeClosedSession(files: [
+            "audio.wav": Data(repeating: 1, count: 40),
+            "notes.txt": Data(repeating: 2, count: 8),
+        ])
+        try makeUnreadable(directory.appendingPathComponent("notes.txt"))
+        let manifest = try SessionArchive.seal(
+            session: directory, chunkBytes: 16, protectedDataAvailable: { true }
+        )
+
+        var assembled = Data()
+        for n in 0 ..< manifest.chunkCount {
+            let url = try SessionArchive.materialiseChunk(n, of: manifest, from: directory, into: staging)
+            assembled += try Data(contentsOf: url)
+        }
+
+        XCTAssertEqual(assembled.count, manifest.totalBytes)
+        for file in manifest.files where file.unreadable == nil {
+            let slice = assembled[file.offset ..< file.offset + file.bytes]
+            XCTAssertEqual(sha256(Data(slice)), file.sha256, "\(file.name) did not land where it said")
+        }
+    }
+
+    func testTheManifestJSONDeclaresAnUnreadableEntryWithNoDigest() throws {
+        let directory = try makeClosedSession(files: [
+            "audio.wav": Data(repeating: 1, count: 16),
+            "notes.txt": Data(repeating: 2, count: 8),
+        ])
+        try makeUnreadable(directory.appendingPathComponent("notes.txt"))
+        let manifest = try SessionArchive.seal(
+            session: directory, chunkBytes: 16, protectedDataAvailable: { true }
+        )
+
+        let object = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: manifest.jsonData()) as? [String: Any]
+        )
+        let files = try XCTUnwrap(object["files"] as? [[String: Any]])
+        let notes = try XCTUnwrap(files.first { $0["name"] as? String == "notes.txt" })
+        XCTAssertEqual(Set(notes.keys), ["name", "offset", "bytes", "unreadable"])
+        XCTAssertEqual(notes["unreadable"] as? String, "io")
+        XCTAssertEqual(notes["bytes"] as? Int, 0)
+        let audio = try XCTUnwrap(files.first { $0["name"] as? String == "audio.wav" })
+        XCTAssertEqual(Set(audio.keys), ["name", "offset", "bytes", "sha256"])
+    }
+
+    func testEveryUnreadableReasonIsSafeToPutInAPath() throws {
+        // The receiver writes `<name>.unreadable.<reason>`, so this value ends
+        // up in a filename on another machine.  Constrained here rather than
+        // trusted there, and pinned as a test so a future reason cannot quietly
+        // become a path separator.
+        for reason in UnreadableReason.allCases {
+            let value = reason.rawValue
+            XCTAssertFalse(value.isEmpty)
+            XCTAssertLessThanOrEqual(value.count, 32)
+            XCTAssertNotEqual(value, "invalid", "the receiver reserves this for a value it rejected")
+            XCTAssertNil(
+                value.rangeOfCharacter(from: CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789_").inverted),
+                "\(value) is not [a-z0-9_]"
+            )
+        }
     }
 
     // MARK: - The real staging root
@@ -437,6 +567,7 @@ final class SessionArchiveTests: XCTestCase {
         let manifest = try SessionArchive.seal(
             session: directory,
             chunkBytes: 16,
+            protectedDataAvailable: { true },
             onProgress: { seen.append($0) }
         )
 
@@ -456,7 +587,7 @@ final class SessionArchiveTests: XCTestCase {
         // Mac while missing the audio.
         let directory = try makeClosedSession(files: ["audio.wav": Data(repeating: 0, count: 40)])
         XCTAssertThrowsError(
-            try SessionArchive.seal(session: directory, chunkBytes: 16, isCancelled: { true })
+            try SessionArchive.seal(session: directory, chunkBytes: 16, protectedDataAvailable: { true }, isCancelled: { true })
         ) { error in
             XCTAssertEqual(error as? ArchiveRefusal, .cancelled)
         }
@@ -464,7 +595,7 @@ final class SessionArchiveTests: XCTestCase {
 
     func testACancelledMaterialisationLeavesNothingForAnUploaderToFind() throws {
         let directory = try makeClosedSession(files: ["audio.wav": Data(repeating: 0, count: 40)])
-        let manifest = try SessionArchive.seal(session: directory, chunkBytes: 16)
+        let manifest = try SessionArchive.seal(session: directory, chunkBytes: 16, protectedDataAvailable: { true })
         XCTAssertThrowsError(
             try SessionArchive.materialiseChunk(
                 0, of: manifest, from: directory, into: staging, isCancelled: { true }
@@ -487,8 +618,8 @@ final class SessionArchiveTests: XCTestCase {
             "audio.wav": Data((0 ..< 40).map { UInt8($0) }),
             "audio.wav.incomplete": Data(),
         ])
-        let first = try SessionArchive.seal(session: directory, chunkBytes: 16)
-        let second = try SessionArchive.seal(session: directory, chunkBytes: 16)
+        let first = try SessionArchive.seal(session: directory, chunkBytes: 16, protectedDataAvailable: { true })
+        let second = try SessionArchive.seal(session: directory, chunkBytes: 16, protectedDataAvailable: { true })
         XCTAssertEqual(first, second)
         XCTAssertEqual(try first.jsonData(), try second.jsonData())
     }

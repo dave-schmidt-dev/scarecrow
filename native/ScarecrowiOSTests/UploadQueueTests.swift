@@ -106,7 +106,7 @@ final class UploadQueueTests: XCTestCase {
     ) -> UploadQueue {
         let uploader = SessionUploader(
             transport: transport, staging: staging, residentByteCap: cap,
-            isExpensivePath: { false }, onStatus: { _ in }
+            isExpensivePath: { false }, protectedDataAvailable: { true }, onStatus: { _ in }
         )
         return UploadQueue(
             uploader: uploader, recordingsRoot: root, staging: staging,
@@ -265,6 +265,95 @@ final class UploadQueueTests: XCTestCase {
             FileManager.default.fileExists(atPath: directory.appendingPathComponent("audio.wav").path),
             "leaving the queue is not leaving the phone"
         )
+    }
+
+    // MARK: - Sessions that cannot be sealed (T10)
+
+    /// An uploader whose outcome the test chooses.  The real one produces
+    /// `.stuck` only against conditions a simulator cannot create, and the
+    /// queue's handling of it is the part that matters here.
+    private struct ScriptedUploader: SessionUploading {
+        let outcomes: [String: UploadOutcome]
+        func upload(session: URL) async -> UploadOutcome {
+            outcomes[session.lastPathComponent] ?? .uploaded(sessionID: session.lastPathComponent)
+        }
+    }
+
+    private func makeQueue(
+        uploader: any SessionUploading,
+        status: (@Sendable (BacklogNotice) -> Void)? = nil
+    ) -> UploadQueue {
+        UploadQueue(
+            uploader: uploader, recordingsRoot: root, staging: staging,
+            onStatus: status ?? { _ in }
+        )
+    }
+
+    func testAStuckSessionStepsOutOfTheQueueWithoutStoppingIt() async throws {
+        try makeClosedSession("2026-08-18_09-00-00")
+        try makeClosedSession("2026-08-19_09-00-00")
+        let uploader = ScriptedUploader(outcomes: [
+            "2026-08-18_09-00-00": .stuck(sessionID: "2026-08-18_09-00-00", reason: "unreadable"),
+        ])
+        var notices: [BacklogNotice] = []
+
+        let summary = await makeQueue(uploader: uploader, status: { notices.append($0) }).drain()
+
+        XCTAssertEqual(summary.stuck, ["2026-08-18_09-00-00"])
+        XCTAssertEqual(summary.uploaded, ["2026-08-19_09-00-00"], "the queue proceeded past it")
+        XCTAssertNil(summary.stopped)
+        XCTAssertTrue(notices.contains(
+            .needsDecision(sessionID: "2026-08-18_09-00-00", reason: "unreadable")
+        ))
+    }
+
+    func testAStuckSessionIsNotRetriedAndIsCountedSeparately() async throws {
+        let directory = try makeClosedSession("2026-08-18_09-00-00")
+        let uploader = ScriptedUploader(outcomes: [
+            "2026-08-18_09-00-00": .stuck(sessionID: "2026-08-18_09-00-00", reason: "unreadable"),
+        ])
+        _ = await makeQueue(uploader: uploader).drain()
+
+        let queue = makeQueue(uploader: uploader)
+        let report = await queue.report()
+        let summary = await queue.drain()
+
+        XCTAssertEqual(report.pending, 0, "a session waiting on the user is not waiting on the network")
+        XCTAssertEqual(report.stuck, 1)
+        XCTAssertTrue(summary.stuck.isEmpty, "it must not be retried")
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: directory.appendingPathComponent("audio.wav").path),
+            "stuck is not deleted; both resolutions are the user's"
+        )
+    }
+
+    func testALockedPhoneStopsTheDrainAndCountsAgainstNothing() async throws {
+        // The real uploader, because this is the one T10 condition a simulator
+        // can produce: a read that fails while protected data is unavailable.
+        try makeClosedSession("2026-08-18_09-00-00")
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0],
+            ofItemAtPath: root.appendingPathComponent("2026-08-18_09-00-00/audio.wav").path
+        )
+        let transport = ScriptedTransport()
+        let uploader = SessionUploader(
+            transport: transport, staging: staging,
+            isExpensivePath: { false }, protectedDataAvailable: { false }, onStatus: { _ in }
+        )
+        var notices: [BacklogNotice] = []
+        let queue = UploadQueue(
+            uploader: uploader, recordingsRoot: root, staging: staging,
+            onStatus: { notices.append($0) }
+        )
+
+        let summary = await queue.drain()
+
+        XCTAssertEqual(summary.stopped, .deviceLocked)
+        XCTAssertTrue(notices.contains(.stopped(.deviceLocked)))
+        let queued = await queue.queued()
+        XCTAssertEqual(queued.first?.failures, 0, "a locked phone is not a failing session")
+        let stuck = await queue.report().stuck
+        XCTAssertEqual(stuck, 0, "and it is not a damaged one")
     }
 
     // MARK: - What the user is told (INV-6)
