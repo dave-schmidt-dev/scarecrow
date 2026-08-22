@@ -864,9 +864,25 @@ audits a result that matches the hypothesis:
     the three low readings are low for three unrelated structural reasons:
     `AVAudioCaptureEngine` at 50% has its remainder behind `start()` and a real
     microphone; `NetworkCost` at 50% is small; and `SessionModel` at 15/98 is a
-    `ScarecrowCore` file whose real tests run on the **Mac** leg, which this
-    report cannot see.  So its 15% is not a fact about how well `SessionModel` is
-    tested.  It is a fact about which bundle was measured.
+    `ScarecrowCore` file compiled into both bundles.
+
+    That last one was written here as an inference first — "its real tests run on
+    the Mac leg" — which is an explanation that accounts for an absence, and this
+    file exists largely because those are the hardest claims to doubt.  So it was
+    measured: coverage on the `ScarecrowMac` scheme reads `SessionModel.swift` at
+    **98/98**.  Identical denominator, so it is unambiguously the same file seen
+    twice, fully exercised on one leg and 15% on the other.  The inference held,
+    but it held on the run rather than on the reasoning, and the peer commit
+    `89e9569` — three surviving mutants pinned in `SessionModel` that same hour —
+    was live evidence pointing the other way at the time it was written.
+
+    So the 15% is not a fact about how well `SessionModel` is tested.  It is a
+    fact about which bundle was measured.  Worth noting from the same run: the
+    Mac report has **two** targets where the iOS one has a single target, because
+    the hosted topology puts `SessionModel.swift` under `ScarecrowMac.app` rather
+    than the test bundle.  Their file sets are disjoint, so no file is reported
+    twice on either leg — but a check that globbed by source path across targets
+    would still have to know which topology it was standing in.
 
     Any floor that admits 15% admits a stub in a 160-line file; any floor that
     excludes a stub fails a well-tested shared type for being shared.  The
