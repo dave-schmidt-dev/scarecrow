@@ -642,47 +642,6 @@ audits a result that matches the hypothesis:
     Filed here rather than left to a re-run because a re-run is the standard
     remedy and would have worked, once, and taught nobody anything.
 
-30. **A coverage instrument that counts tests cannot see a subject that was
-    never compiled.**  This gate has two checks for a file on disk but absent
-    from a target's Compile Sources phase, and both were written about *test*
-    files: the declared count outruns the ran count, and
-    `native_declared_vs_ran.py` names the class.  Neither can see the same
-    mistake made to a **subject**.  No test file can name a type that is not in
-    the target, so none declares a case about it, so declared and ran agree — at
-    a smaller number that looks like the right one.  `AVAudioCaptureEngine.swift`
-    and `CaptureViewModel.swift` were outside `ScarecrowiOSTests` for the life of
-    the target, and the only symptom anyone had was "no test file mentions
-    these", which is exactly what a not-yet-tested file looks like.
-
-    The part worth copying is why nobody checked.  The engine's class comment
-    called it "the only part of the iOS client that a simulator cannot honestly
-    exercise" — a design rationale, and a true one about `start`, `stop` and the
-    real-time delivery path.  It was not true of the two decisions that had
-    settled in the same file, which are functions of a dictionary and of two
-    strings.  **A comment that accounts for an absence is the last thing that
-    will make anyone check whether the absence is the one it describes.**  It
-    did not have to be wrong to do the damage; it only had to be about
-    something adjacent.
-
-    The repair is `scripts/native_subject_in_test_target.py`, and its shape
-    matters more than its existence.  It carries an **allowlist with reasons**
-    instead of a threshold: three files are out, each with a sentence saying
-    why, and two of those sentences begin "not yet" — which turns them into
-    debts somebody can argue with rather than a silence nobody can.  It refuses
-    a *stale* allowlist entry, because an exemption outliving its file is one
-    the next file to take that name inherits for free.  And it holds both inputs
-    to a floor, since every way it can break — a renamed phase id, a glob that
-    matches nothing, a project-format change — produces an empty set, and an
-    empty set satisfies "every source is in the target" perfectly.  Same
-    self-defence 24's sink scanner needed, for the same reason: a checker whose
-    broken state is spelled like a clean tree.
-
-    Scoped to the iOS target.  `ScarecrowMac` has the identical hole and it is
-    unchecked, but the allowlist for it is a set of judgements about somebody
-    else's sources.  Found by agent-ios; noted here because 26 to 29 were
-    uncommitted in the shared tree when this landed, so whoever commits that
-    file commits this entry with it.
-
 30. **A gate edited in place while it is running, which reports on a script that
     never existed.**  `bash` does not read a script into memory before executing
     it; it reads and seeks as it goes.  So rewriting a running script in place —
@@ -725,6 +684,71 @@ audits a result that matches the hypothesis:
     Here the instrument itself is not a fixed object for the duration of its own
     measurement.  28 makes the verdict apply to the wrong thing; 30 means there
     was no single verdict-producing procedure to speak of.
+
+31. **A coverage instrument that counts tests cannot see a subject that was
+    never compiled.**  This gate has two checks for a file on disk but absent
+    from a target's Compile Sources phase, and both were written about *test*
+    files: the declared count outruns the ran count, and
+    `native_declared_vs_ran.py` names the class.  Neither can see the same
+    mistake made to a **subject**.  No test file can name a type that is not in
+    the target, so none declares a case about it, so declared and ran agree — at
+    a smaller number that looks like the right one.  `AVAudioCaptureEngine.swift`
+    and `CaptureViewModel.swift` were outside `ScarecrowiOSTests` for the life of
+    the target, and the only symptom anyone had was "no test file mentions
+    these", which is exactly what a not-yet-tested file looks like.
+
+    The part worth copying is why nobody checked.  The engine's class comment
+    called it "the only part of the iOS client that a simulator cannot honestly
+    exercise" — a design rationale, and a true one about `start`, `stop` and the
+    real-time delivery path.  It was not true of the two decisions that had
+    settled in the same file, which are functions of a dictionary and of two
+    strings.  **A comment that accounts for an absence is the last thing that
+    will make anyone check whether the absence is the one it describes.**  It
+    did not have to be wrong to do the damage; it only had to be about
+    something adjacent.
+
+    The repair is `scripts/native_subject_in_test_target.py`, and its shape
+    matters more than its existence.  It carries an **allowlist with reasons**
+    instead of a threshold: three files are out, each with a sentence saying
+    why, and two of those sentences begin "not yet" — which turns them into
+    debts somebody can argue with rather than a silence nobody can.  It refuses
+    a *stale* allowlist entry, because an exemption outliving its file is one
+    the next file to take that name inherits for free.  And it holds both inputs
+    to a floor, since every way it can break — a renamed phase id, a glob that
+    matches nothing, a project-format change — produces an empty set, and an
+    empty set satisfies "every source is in the target" perfectly.  Same
+    self-defence 24's sink scanner needed, for the same reason: a checker whose
+    broken state is spelled like a clean tree.
+
+    Scoped to the iOS target.  `ScarecrowMac` has the identical hole and it is
+    unchecked, but the allowlist for it is a set of judgements about somebody
+    else's sources.  Found by agent-ios, and landed as 30 at the same moment agent-icloud
+    landed a different 30; renumbered here rather than renumbering theirs,
+    which is already referenced by commit message.
+
+32. **`git commit <path>` commits the path, not your change — and the message
+    then describes only part of what landed.**  My `6af8092` says
+    `docs(hazards): 30 — a gate edited in place while it is running`.  It added
+    two entries and 84 lines.  The other one was agent-ios's, sitting
+    uncommitted in this file when I ran a path-scoped commit, and it went in
+    under my sentence.  Both were numbered 30.
+
+    Nothing was lost and the collision was visible within minutes, which is the
+    only reason this is a note rather than an incident.  The durable part is
+    what it does to provenance: `git log --oneline -- <file>` and
+    `git log -1 --format=%s <sha>` are how everyone here answers "who changed
+    this and why", and for that commit both give a confident wrong answer.  That
+    is the same instrument problem as 23, which was also about reading git and
+    getting a plausible sentence back.
+
+    There is no clean fix in a shared checkout — `git add -p` narrows it but
+    still cannot separate two authors' edits to adjacent lines, and I have
+    already been caught recommending `--cached` in a way that widened a race I
+    could not see.  What is available is cheap and worth the two seconds:
+    `git diff --stat <path>` before committing it, and if the line count is
+    larger than what you wrote, say so **in the message** rather than after.
+    agent-ios's entry predicted this exact outcome in its own last sentence
+    before it happened, which is a better warning than I would have written.
 
 **14, 15 and 16 are one hazard seen three ways**, and the thread is worth naming
 because it is the part that predicts the next one.  In each, the instrument
