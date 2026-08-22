@@ -1309,3 +1309,167 @@ async def test_execute_discard_quit_relocation_failure_keeps_marker_live(
         "fallback (post_exit_cleanup) still needs to see this session as "
         "live throughout its own run"
     )
+
+
+# ---------------------------------------------------------------------------
+# Phase 7.4 pre-work: pin the two parts of cleanup_after_exit's orchestration
+# that the step-order test above does NOT cover — the per-step except that
+# must CONTINUE (not abort), and the exact discard skip set.  Both are policy
+# living in the orchestrator itself, so they must keep holding no matter
+# where that orchestrator lives.
+# ---------------------------------------------------------------------------
+
+_CLEANUP_STEP_NAMES = [
+    "pause_timers",
+    "stop_recorder",
+    "flush_audio",
+    "clear_recorder",
+    "shutdown_executor",
+    "shutdown_transcriber",
+    "session_metrics",
+    "session_end_header",
+    "session_finalize",
+    "reset_state",
+]
+
+
+def _instrument_cleanup_steps(
+    app: ScarecrowApp, order: list[str], *, raise_in: str | None = None
+) -> None:
+    """Wrap every ``_cleanup_<name>`` so it appends ``<name>`` to ``order``.
+
+    ``raise_in`` names one step that records itself and then raises, standing
+    in for a mis-wired step at runtime.
+    """
+    for step_name in _CLEANUP_STEP_NAMES:
+        original_step = getattr(app, f"_cleanup_{step_name}")
+
+        def make_wrapper(name=step_name, fn=original_step):
+            def wrapper(*args, **kwargs):
+                order.append(name)
+                if name == raise_in:
+                    raise RuntimeError(f"induced failure in {name}")
+                return fn(*args, **kwargs)
+
+            return wrapper
+
+        setattr(app, f"_cleanup_{step_name}", make_wrapper())  # type: ignore[method-assign]
+
+
+def _shutdown_app(tmp_path: Path) -> ScarecrowApp:
+    from scarecrow.config import Config
+    from scarecrow.session import Session
+
+    cfg = Config(DEFAULT_RECORDINGS_DIR=tmp_path, OBSIDIAN_VAULT_DIR=None)
+    app = ScarecrowApp(transcriber=_mock_transcriber(), cfg=cfg)
+    app._audio_recorder = _mock_recorder()
+    app._session = Session(base_dir=tmp_path)
+    app._reactive_state = AppState.RECORDING
+    return app
+
+
+def test_a_failing_cleanup_step_does_not_abort_the_remaining_steps(
+    tmp_path: Path,
+) -> None:
+    """One step raising must be logged and stepped over, not propagated.
+
+    The steps after the failure are the ones that release resources
+    (``clear_recorder``) and close the session (``session_finalize``), so an
+    abort here is a resource/data-loss bug, not a cosmetic one.  Fails if the
+    per-step ``try/except`` is removed, narrowed to a non-matching exception
+    type, or turned into a ``break``.
+    """
+    app = _shutdown_app(tmp_path)
+    order: list[str] = []
+    _instrument_cleanup_steps(app, order, raise_in="shutdown_executor")
+
+    with patch("scarecrow.app.log") as mock_log:
+        app.cleanup_after_exit()
+
+    assert order == _CLEANUP_STEP_NAMES, (
+        "A raising step must not stop the remaining cleanup steps from "
+        f"running; got {order}"
+    )
+    failed_steps = [
+        call.args[1]
+        for call in mock_log.exception.call_args_list
+        if call.args and call.args[0] == "Cleanup step %s failed"
+    ]
+    assert failed_steps == ["shutdown_executor"], (
+        f"The failure must be logged, exactly once, by name; got {failed_steps}"
+    )
+
+
+def _instrument_ignore_results(app: ScarecrowApp, order: list[str]) -> None:
+    """Record ``set_ignore_results(True)`` into the same list as the steps, so
+    the assertion can pin WHEN it happens relative to them."""
+    original = app._batch.set_ignore_results
+
+    def spy(value: bool) -> None:
+        order.append(f"ignore_results({value})")
+        return original(value)
+
+    app._batch.set_ignore_results = spy  # type: ignore[method-assign]
+
+
+def test_discard_sets_ignore_results_before_any_step_runs(tmp_path: Path) -> None:
+    """Discard must skip exactly flush_audio/session_metrics/session_end_header,
+    and must set ``ignore_results`` BEFORE the first step.
+
+    The ordering is the whole point: on a normal quit ``flush_audio`` is what
+    calls ``set_ignore_results(True)`` (shutdown.py:154), and discard skips
+    ``flush_audio`` — so without the orchestrator's own early set, a discard
+    would run its remaining steps with results still live and let an in-flight
+    batch callback write into the session being moved under ``.discarded/``.
+    Fails if the early set is dropped, moved after the loop, or if the skip
+    set gains/loses a step.
+    """
+    app = _shutdown_app(tmp_path)
+    order: list[str] = []
+    _instrument_ignore_results(app, order)
+    _instrument_cleanup_steps(app, order)
+
+    app.cleanup_after_exit(discard=True)
+
+    expected = ["ignore_results(True)"] + [
+        name
+        for name in _CLEANUP_STEP_NAMES
+        if name not in {"flush_audio", "session_metrics", "session_end_header"}
+    ]
+    assert order == expected, (
+        "discard must set ignore_results first, then run exactly the seven "
+        f"non-data steps; got {order}"
+    )
+
+
+def test_a_normal_quit_defers_ignore_results_to_flush_audio(tmp_path: Path) -> None:
+    """The counterpart that stops the discard test from passing vacuously.
+
+    Without ``discard`` no step is skipped, and ``ignore_results`` is set by
+    ``flush_audio`` in its normal position — not up front by the orchestrator.
+    A mutant that sets it unconditionally would silence live batch results on
+    every quit, which is the INV-6 "never silently swallowed" failure.
+    """
+    app = _shutdown_app(tmp_path)
+    order: list[str] = []
+    _instrument_ignore_results(app, order)
+    _instrument_cleanup_steps(app, order)
+
+    app.cleanup_after_exit()
+
+    assert order[0] == "pause_timers", (
+        f"A normal quit must not set ignore_results before the steps; got {order}"
+    )
+    assert order == [
+        "pause_timers",
+        "stop_recorder",
+        "flush_audio",
+        "ignore_results(True)",
+        "clear_recorder",
+        "shutdown_executor",
+        "shutdown_transcriber",
+        "session_metrics",
+        "session_end_header",
+        "session_finalize",
+        "reset_state",
+    ], f"got {order}"
