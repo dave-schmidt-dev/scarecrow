@@ -890,6 +890,17 @@ nothing and MUST surface under INV-6.  This is the same defect as
 like silence, but a record that cannot be *read* spelled exactly like a record
 that never existed.  agent-ios found it while scoping the retry-pacing fix.
 
+**And where the record's purpose can survive the loss of its contents, it
+MUST.**  This clause first said only that unreadability must not be mistaken
+for absence and must surface — which would have been satisfied by reporting the
+damage and stopping.  The implementation is stronger and the contract now
+follows it: the session id is in the *filename*, so a record whose body cannot
+be parsed still names the session whose chunks are up there, and that is
+sufficient to keep asking iCloud to release them.  A third state that only
+blocks a wrong action is worth less than one that keeps the right action
+reachable, and the difference here is whether a damaged record leaks the user's
+storage or merely loses its own details.
+
 **T11.2 — a persisted record MUST decode from every version of itself that a
 device may still hold.**  This is not a general tidiness rule; it is a direct
 consequence of T11.1, because the failure mode of getting it wrong is a decode
