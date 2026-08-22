@@ -560,7 +560,7 @@ def _resolve_log_path() -> Path:
 
 
 def _migrate_legacy_debug_log(log_path: Path) -> None:
-    """Move ``~/.cache/scarecrow/debug.log*`` to *log_path* once, then stop.
+    """Copy ``~/.cache/scarecrow/debug.log*`` to *log_path* once, then stop.
 
     Copy rather than start fresh: the old log is the only record of past runs,
     and several analysis scripts key on its contents. Guarded on the
