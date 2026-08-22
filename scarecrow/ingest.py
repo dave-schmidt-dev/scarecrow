@@ -1,0 +1,416 @@
+"""Receiver-side inspection of a transferred session directory.
+
+This is the Mac half of ``docs/native/session-contract.md``: it answers "may
+this directory be ingested, and what does it actually contain?" for a session
+directory produced by some *other* device.
+
+Three properties shape everything here.
+
+**It never writes.**  R7 makes a transferred directory immutable evidence.
+Nothing in this module opens a file for writing, removes a ``.incomplete``
+marker, re-stamps ``session_start``, or synthesises a declared source that is
+missing.  A derived record belongs in a sidecar the receiver owns, outside the
+transferred directory; :func:`inspect_session` returns one in memory and leaves
+persistence to its caller.
+
+**It reads a terminal record for its existence, never for its claims.**  R5.1's
+``session_abandoned`` is written by a launch sweep that found a directory whose
+owner had already died.  It asserts nothing — no ``clean_close``, no
+``audio_closed``, no sample count, no ``elapsed`` — because the sweep is not
+entitled to claim any of them, and its ``timestamp`` is *discovery* time rather
+than end-of-recording.  So the scan below extracts exactly one thing from a
+terminal record, its ``type``, and every quantity comes from re-measuring the
+files.  ``session_abandoned`` does carry ``observed_bytes``, and this module
+deliberately ignores it: that map is the sweep's observation at discovery time,
+which can differ from the bytes on disk now, and code that measures only when
+the record is missing has two behaviours to keep consistent where code that
+always measures has one.
+
+**A session can be permanently ineligible without being damaged.**  A sweep
+whose ``fsync`` failed leaves the ``.active`` marker standing on purpose,
+preferring protected-and-unrecorded to unprotected-and-unrecorded.  Eligibility
+here therefore turns on the marker's *presence*, never on its liveness — see
+:func:`_marker_finding`.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from scarecrow.session import (
+    LIVENESS_FOREIGN,
+    active_marker_liveness,
+    segment_wav_is_incomplete,
+)
+
+log = logging.getLogger(__name__)
+
+#: Severity levels for a :class:`Finding`. ``ERROR`` blocks ingestion;
+#: ``WARNING`` is surfaced and ingestion proceeds. Named to match R8's
+#: ``warning``/``error`` split, but the *codes* below are the receiver's own
+#: namespace — R8's ``wav_*``/``jsonl_*`` codes belong to the producer and are
+#: never minted here.
+SEVERITY_ERROR = "error"
+SEVERITY_WARNING = "warning"
+
+#: R2's declared source set, mapped to the filenames it names. This is a
+#: separate mapping from ``session.resolve_audio_path()`` on purpose, and the
+#: difference is not an oversight: that function answers "what is the canonical
+#: playable audio for this local session's channel and segment", so it prefers a
+#: post-compression ``.flac`` and speaks the local channel vocabulary
+#: (``mic``/``sys``). Ingestion asks a narrower question — "is the file the
+#: contract names present" — about a directory that has not been through this
+#: Mac's compression stage, and R5 requires the WAVs to be closed before
+#: transfer. Answering it through the flac-preferring resolver would report a
+#: session as complete on the strength of a file the contract never described.
+SOURCE_FILENAMES = {"near": "audio.wav", "far": "audio_sys.wav"}
+
+#: The two terminal record types of R5 clause 2. A reader that does not know
+#: ``session_abandoned`` sees a session with no terminal record and refuses it,
+#: which is both the conservative answer and the true one.
+TERMINAL_TYPES = ("session_metrics", "session_abandoned")
+
+#: R2's legacy default, applied as a unit and never silently.
+LEGACY_PRODUCER = {"kind": "mac"}
+LEGACY_SOURCES = ("near", "far")
+
+
+@dataclass(frozen=True)
+class Finding:
+    """One surfaced observation about a session directory.
+
+    ``code`` is stable and machine-readable; ``detail`` is for a human and is
+    never parsed. Neither ever carries transcript text.
+    """
+
+    severity: str
+    code: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class IngestReport:
+    """What inspection found. Every quantity is measured, never quoted.
+
+    There is deliberately no "session ended at" field. For a
+    ``session_metrics`` session one could be derived; for a
+    ``session_abandoned`` one it cannot, because the sweep only knows when it
+    *found* the directory. Offering the field would mean either a value that
+    silently means two different things or a ``None`` every caller has to
+    remember to check, and the contract calls that difference "invisible in the
+    shape". Callers that need a wall clock use :attr:`started_at`, whose R3
+    error bound against another producer's clock is unbounded.
+    """
+
+    session_dir: Path
+    session_id: str | None = None
+    started_at: str | None = None
+    producer_kind: str | None = None
+    device_id: str | None = None
+    #: The source set in force: declared by ``session_start``, or R2's legacy
+    #: default. :attr:`sources_defaulted` says which.
+    sources: tuple[str, ...] = ()
+    sources_defaulted: bool = False
+    terminal_kind: str | None = None
+    #: Filename → byte length, re-measured from disk at inspection time, for
+    #: every source in :attr:`sources` and every contract-named audio file
+    #: present. A source whose file is absent is absent from this map too.
+    measured_bytes: dict[str, int] = field(default_factory=dict)
+    #: Filenames carrying a ``.incomplete`` marker. Keyed by the WAV's own name
+    #: (``audio.wav``), matching R5.1's convention rather than the marker's
+    #: name on disk (``audio.wav.incomplete``).
+    incomplete_files: tuple[str, ...] = ()
+    findings: tuple[Finding, ...] = ()
+
+    @property
+    def eligible(self) -> bool:
+        """True when nothing found blocks ingestion."""
+        return not any(f.severity == SEVERITY_ERROR for f in self.findings)
+
+    @property
+    def errors(self) -> tuple[Finding, ...]:
+        return tuple(f for f in self.findings if f.severity == SEVERITY_ERROR)
+
+    @property
+    def warnings(self) -> tuple[Finding, ...]:
+        return tuple(f for f in self.findings if f.severity == SEVERITY_WARNING)
+
+
+def _read_transcript(path: Path) -> tuple[dict | None, list[str], list[Finding]]:
+    """Return (session_start, terminal types in order, findings).
+
+    Exactly two things are taken from the transcript: the ``session_start``
+    event, which is where R5.1 says the source declaration lives, and the
+    *types* of any terminal records. No other event is interpreted, and no
+    field of a terminal record is read.
+    """
+    findings: list[Finding] = []
+    start: dict | None = None
+    terminals: list[str] = []
+    try:
+        raw_lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        return (
+            None,
+            [],
+            [
+                Finding(
+                    SEVERITY_ERROR,
+                    "no_transcript",
+                    f"transcript.jsonl could not be read: {exc.strerror or exc}",
+                )
+            ],
+        )
+
+    malformed = 0
+    for line in raw_lines:
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            # A torn final append is the ordinary shape of a crash mid-write.
+            # Counted and surfaced rather than raised: the events already
+            # parsed remain true, and refusing the whole directory over a
+            # partial trailing line would discard a recording to protect a
+            # byte.
+            malformed += 1
+            continue
+        if not isinstance(event, dict):
+            malformed += 1
+            continue
+        kind = event.get("type")
+        if kind == "session_start" and start is None:
+            start = event
+        elif kind in TERMINAL_TYPES:
+            terminals.append(kind)
+
+    if malformed:
+        findings.append(
+            Finding(
+                SEVERITY_WARNING,
+                "malformed_transcript_lines",
+                f"{malformed} line(s) in transcript.jsonl did not parse as an event",
+            )
+        )
+    return start, terminals, findings
+
+
+def _marker_finding(session_dir: Path, recordings_dir: Path | None) -> Finding | None:
+    """The ``.active`` marker's bearing on eligibility, if it has one.
+
+    R5 clause 3 requires that no marker remain, so *presence* is what decides
+    this — not liveness. The distinction matters because R5.1 describes a sweep
+    that leaves the marker standing when its ``fsync`` failed, which produces a
+    session that is permanently ineligible without being damaged. Reading the
+    marker as "still recording" makes a receiver wait forever on an owner that
+    died months ago.
+
+    Liveness is still consulted, but only to word the finding honestly: R4 says
+    a foreign PID is not evaluable here, so a foreign marker is reported as
+    unknowable rather than as either alive or dead.
+    """
+    if not (session_dir / ".active").exists():
+        return None
+    liveness = active_marker_liveness(session_dir, recordings_dir)
+    if liveness == LIVENESS_FOREIGN:
+        note = (
+            "the marker names another device, so whether its owner is still "
+            "running is not evaluable here"
+        )
+    else:
+        note = "the marker names this device"
+    return Finding(
+        SEVERITY_ERROR,
+        "active_marker_present",
+        f"an .active marker remains, so the session never closed on its "
+        f"producer ({note})",
+    )
+
+
+def _measure(
+    session_dir: Path, sources: tuple[str, ...]
+) -> tuple[dict[str, int], tuple[str, ...], list[Finding]]:
+    """Re-measure the contract-named audio files. The only path to a byte count.
+
+    Both directions of R2's mismatch rule are checked here and neither side is
+    repaired: a source with no file, and a file with no source.
+    """
+    findings: list[Finding] = []
+    measured: dict[str, int] = {}
+    incomplete: list[str] = []
+
+    for source in sources:
+        filename = SOURCE_FILENAMES[source]
+        wav = session_dir / filename
+        if not wav.is_file():
+            findings.append(
+                Finding(
+                    SEVERITY_ERROR,
+                    "source_set_mismatch",
+                    f"source {source!r} is in the session's source set but "
+                    f"{filename} is not present",
+                )
+            )
+            continue
+        measured[filename] = wav.stat().st_size
+        if segment_wav_is_incomplete(wav):
+            incomplete.append(filename)
+
+    for source, filename in SOURCE_FILENAMES.items():
+        if source in sources:
+            continue
+        wav = session_dir / filename
+        if wav.is_file():
+            # Undeclared presence is the mirror of undeclared absence and gets
+            # the same stable code. Measured anyway: the report says what is
+            # there, and suppressing the number would make the finding harder
+            # to act on than it needs to be.
+            measured[filename] = wav.stat().st_size
+            if segment_wav_is_incomplete(wav):
+                incomplete.append(filename)
+            findings.append(
+                Finding(
+                    SEVERITY_ERROR,
+                    "source_set_mismatch",
+                    f"{filename} is present but {source!r} is not in the "
+                    f"session's source set",
+                )
+            )
+
+    return measured, tuple(incomplete), findings
+
+
+def inspect_session(
+    session_dir: Path, recordings_dir: Path | None = None
+) -> IngestReport:
+    """Inspect a transferred session directory. Reads only; never writes.
+
+    Args:
+        session_dir: The transferred directory, as received.
+        recordings_dir: This Mac's recordings root, used only to resolve the
+            local device id when evaluating an ``.active`` marker's ownership.
+
+    Returns:
+        An :class:`IngestReport`. ``report.eligible`` is False when any finding
+        blocks ingestion; the findings say why, and nothing is repaired.
+    """
+    findings: list[Finding] = []
+
+    transcript = session_dir / "transcript.jsonl"
+    if not transcript.is_file():
+        # R5.1: a swept directory with a marker but no transcript is a start
+        # that failed before it got that far. The sweep does not fabricate a
+        # transcript, because a transcript whose only event is terminal would
+        # dress a failed start as a session. Such a directory is never
+        # transferable and never becomes so.
+        findings.append(
+            Finding(
+                SEVERITY_ERROR,
+                "no_transcript",
+                "no transcript.jsonl: this is a start that failed before "
+                "recording began, and it never becomes ingestible",
+            )
+        )
+        return IngestReport(session_dir=session_dir, findings=tuple(findings))
+
+    start, terminals, transcript_findings = _read_transcript(transcript)
+    findings.extend(transcript_findings)
+
+    if start is None:
+        findings.append(
+            Finding(
+                SEVERITY_ERROR,
+                "no_session_start",
+                "transcript.jsonl contains no session_start event, so the "
+                "session's origin and source set were never declared",
+            )
+        )
+        return IngestReport(session_dir=session_dir, findings=tuple(findings))
+
+    if not terminals:
+        findings.append(
+            Finding(
+                SEVERITY_ERROR,
+                "no_terminal_record",
+                "no session_metrics or session_abandoned event: the session "
+                "was never closed on its producer",
+            )
+        )
+    elif len(terminals) > 1:
+        findings.append(
+            Finding(
+                SEVERITY_ERROR,
+                "multiple_terminal_records",
+                f"{len(terminals)} terminal records ({', '.join(terminals)}); "
+                "R5 clause 2 admits exactly one",
+            )
+        )
+
+    # R2: origin is keyed off producer.kind alone. `owner` names the component
+    # that held the file handles and is free to diverge from the kind of device
+    # — branching on it would be a second, drifting encoding of origin.
+    producer = start.get("producer")
+    declared_sources = start.get("sources")
+    if not isinstance(producer, dict) or not isinstance(declared_sources, list):
+        # R2 permits exactly one default and forbids applying it silently. It
+        # is applied as a unit: a session_start carrying one field but not the
+        # other is malformed rather than legacy, and treating it as legacy
+        # would mean inventing whichever half is missing.
+        producer = LEGACY_PRODUCER
+        sources = LEGACY_SOURCES
+        defaulted = True
+        findings.append(
+            Finding(
+                SEVERITY_WARNING,
+                "legacy_producer_default",
+                "session_start declares no producer and no source set; "
+                "applying the legacy default producer.kind='mac', "
+                "sources=['near','far']",
+            )
+        )
+    else:
+        unknown = [s for s in declared_sources if s not in SOURCE_FILENAMES]
+        if unknown:
+            findings.append(
+                Finding(
+                    SEVERITY_ERROR,
+                    "unknown_declared_source",
+                    f"session_start declares source(s) this reader cannot map "
+                    f"to a file: {', '.join(map(str, unknown))}",
+                )
+            )
+        sources = tuple(s for s in declared_sources if s in SOURCE_FILENAMES)
+        defaulted = False
+
+    measured, incomplete, measure_findings = _measure(session_dir, sources)
+    findings.extend(measure_findings)
+
+    marker = _marker_finding(session_dir, recordings_dir)
+    if marker is not None:
+        findings.append(marker)
+
+    report = IngestReport(
+        session_dir=session_dir,
+        session_id=start.get("session_id"),
+        started_at=start.get("timestamp"),
+        producer_kind=producer.get("kind"),
+        device_id=producer.get("device_id"),
+        sources=sources,
+        sources_defaulted=defaulted,
+        terminal_kind=terminals[0] if terminals else None,
+        measured_bytes=measured,
+        incomplete_files=incomplete,
+        findings=tuple(findings),
+    )
+    log.info(
+        "Inspected %s: eligible=%s producer=%s findings=%s",
+        session_dir.name,
+        report.eligible,
+        report.producer_kind,
+        [f.code for f in report.findings] or "none",
+    )
+    return report

@@ -1,0 +1,533 @@
+"""Receiver-side ingestion inspection (`scarecrow/ingest.py`).
+
+Every negative assertion in this file names the mutant it dies to. An
+assertion that something did *not* happen passes trivially when nothing ran at
+all, so the mutation result is part of the test's evidence — and unlike a
+positive assertion, that evidence is invisible in the file unless it is
+written down.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from scarecrow.ingest import (
+    SEVERITY_ERROR,
+    SEVERITY_WARNING,
+    Finding,
+    inspect_session,
+)
+
+IOS_START = {
+    "type": "session_start",
+    "schema_version": 1,
+    "session_id": "2026-08-21_15-04-05",
+    "timestamp": "2026-08-21T15:04:05-04:00",
+    "session_dir": "/var/mobile/…/2026-08-21_15-04-05",
+    "pcm": {"encoding": "s16le", "sample_rate": 16000, "channels": 1},
+    "owner": "ios.session.writer",
+    "producer": {
+        "kind": "ios",
+        "device_id": "a3f1c0de-0000-4000-8000-000000000001",
+        "platform": "iOS 26.5",
+        "app_version": "1.0.0 (12)",
+    },
+    "sources": ["near"],
+}
+
+LEGACY_START = {
+    "type": "session_start",
+    "schema_version": 1,
+    "session_id": "2026-05-02_09-00-00",
+    "timestamp": "2026-05-02T09:00:00-04:00",
+    "session_dir": "/recordings/2026-05-02_09-00-00",
+    "pcm": {"encoding": "s16le", "sample_rate": 16000, "channels": 1},
+    "owner": "native.session.writer",
+}
+
+METRICS = {"type": "session_metrics", "schema_version": 1, "clean_close": True}
+
+
+def _codes(findings: tuple[Finding, ...]) -> list[str]:
+    return [f.code for f in findings]
+
+
+def _session(
+    tmp_path: Path,
+    *,
+    start: dict | None = None,
+    terminal: dict | list[dict] | None = None,
+    audio: dict[str, bytes] | None = None,
+    incomplete: tuple[str, ...] = (),
+    marker: dict | None = None,
+    name: str = "2026-08-21_15-04-05",
+    extra_lines: tuple[str, ...] = (),
+) -> Path:
+    """Build a session directory as a producer would have left it."""
+    session_dir = tmp_path / name
+    session_dir.mkdir()
+    lines: list[str] = []
+    if start is not None:
+        lines.append(json.dumps(start))
+    if terminal is not None:
+        for event in terminal if isinstance(terminal, list) else [terminal]:
+            lines.append(json.dumps(event))
+    lines.extend(extra_lines)
+    if start is not None or terminal is not None or extra_lines:
+        (session_dir / "transcript.jsonl").write_text("\n".join(lines) + "\n")
+    for filename, payload in (audio or {}).items():
+        (session_dir / filename).write_bytes(payload)
+    for filename in incomplete:
+        (session_dir / f"{filename}.incomplete").write_text("")
+    if marker is not None:
+        (session_dir / ".active").write_text(json.dumps(marker))
+    return session_dir
+
+
+def _snapshot(root: Path) -> dict[str, str]:
+    """Relative path → sha256, for every file under *root*."""
+    return {
+        str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in sorted(root.rglob("*"))
+        if p.is_file()
+    }
+
+
+# --------------------------------------------------------------------------
+# R7 — ingestion is read-only
+# --------------------------------------------------------------------------
+
+
+def test_inspection_leaves_the_transferred_directory_byte_identical(
+    tmp_path: Path,
+) -> None:
+    """R7: the directory is immutable evidence.
+
+    Asserted on the file *set* as well as on contents, so a future derived
+    record cannot satisfy this by being written inside the session directory —
+    a sidecar the receiver owns goes outside it. Dies to a mutant that unlinks
+    the `.incomplete` marker after measuring it, which is exactly the
+    "promote it to complete" repair R7 forbids.
+    """
+    session_dir = _session(
+        tmp_path,
+        start=IOS_START,
+        terminal={"type": "session_abandoned", "swept_by": "ios.launch.sweep"},
+        audio={"audio.wav": b"\x00" * 4096},
+        incomplete=("audio.wav",),
+        marker={"pid": 999999, "session_id": "x", "phase": "recording"},
+    )
+    before = _snapshot(session_dir)
+
+    inspect_session(session_dir, recordings_dir=tmp_path)
+
+    after = _snapshot(session_dir)
+    assert after == before, "inspection mutated the transferred directory"
+    assert set(after) == set(before), "inspection added or removed a file"
+
+
+# --------------------------------------------------------------------------
+# A terminal record is read for its existence, never for its claims
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "observed",
+    [
+        {"audio.wav": 999_999_999},  # wildly high
+        {"audio.wav": 0},  # wildly low
+        {"audio_sys.wav": 4096},  # a file the session never declared
+        {},  # absent entirely
+    ],
+)
+def test_measured_bytes_ignore_whatever_the_sweep_observed(
+    tmp_path: Path, observed: dict[str, int]
+) -> None:
+    """R5.1: `observed_bytes` is the sweep's observation at discovery time.
+
+    Re-measuring is the only path to a byte count, not a fallback for when the
+    record is missing — code that measures only sometimes has two behaviours to
+    keep consistent. Dies to a mutant that seeds `measured_bytes` from
+    `observed_bytes` when the key is present.
+    """
+    session_dir = _session(
+        tmp_path,
+        start=IOS_START,
+        terminal={
+            "type": "session_abandoned",
+            "terminal": True,
+            "last_phase": "recording",
+            "observed_bytes": observed,
+            "incomplete_files": ["audio.wav"],
+            "swept_by": "ios.launch.sweep",
+        },
+        audio={"audio.wav": b"\x00" * 4096},
+    )
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert report.measured_bytes == {"audio.wav": 4096}
+    assert report.terminal_kind == "session_abandoned"
+    assert report.eligible
+
+
+def test_an_abandoned_session_is_as_ingestible_as_a_closed_one(tmp_path: Path) -> None:
+    """R5.1 exists so the ordinary phone shutdown path stays transferable."""
+    abandoned = inspect_session(
+        _session(
+            tmp_path,
+            start=IOS_START,
+            terminal={"type": "session_abandoned", "swept_by": "ios.launch.sweep"},
+            audio={"audio.wav": b"\x00" * 4096},
+            name="abandoned",
+        ),
+        recordings_dir=tmp_path,
+    )
+    closed = inspect_session(
+        _session(
+            tmp_path,
+            start=IOS_START,
+            terminal=METRICS,
+            audio={"audio.wav": b"\x00" * 4096},
+            name="closed",
+        ),
+        recordings_dir=tmp_path,
+    )
+    assert abandoned.eligible and closed.eligible
+    assert abandoned.measured_bytes == closed.measured_bytes
+
+
+def test_an_unknown_terminal_type_is_refused_rather_than_assumed_terminal(
+    tmp_path: Path,
+) -> None:
+    """R5.1: for a terminal record the unknown-type rule cuts protective.
+
+    A reader that does not recognise the type sees a session with no terminal
+    record and is right to refuse it. Dies to a mutant that treats any event
+    carrying `"terminal": true` as terminal.
+    """
+    session_dir = _session(
+        tmp_path,
+        start=IOS_START,
+        terminal={"type": "session_vanished", "terminal": True},
+        audio={"audio.wav": b"\x00" * 4096},
+    )
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert not report.eligible
+    assert "no_terminal_record" in _codes(report.errors)
+    assert report.terminal_kind is None
+
+
+def test_two_terminal_records_are_refused(tmp_path: Path) -> None:
+    """R5 clause 2 admits exactly one — the sweep's idempotence guard failing
+    open is the way this shape reaches a receiver."""
+    session_dir = _session(
+        tmp_path,
+        start=IOS_START,
+        terminal=[METRICS, {"type": "session_abandoned"}],
+        audio={"audio.wav": b"\x00" * 4096},
+    )
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert not report.eligible
+    assert "multiple_terminal_records" in _codes(report.errors)
+
+
+# --------------------------------------------------------------------------
+# A session can be permanently ineligible without being damaged
+# --------------------------------------------------------------------------
+
+
+def test_a_stale_marker_still_blocks_ingestion(tmp_path: Path) -> None:
+    """R5 clause 3 turns on the marker's presence, not on its liveness.
+
+    This marker names a dead local PID, so `session_is_live()` answers False —
+    the session is not recording, and it is still not transferable, because a
+    sweep whose fsync failed leaves the marker standing on purpose. Dies to a
+    mutant that gates on `session_is_live(session_dir)` instead of on
+    `.active` existing, which is the natural-looking version of this check and
+    the one that silently ingests a session the producer never closed.
+    """
+    session_dir = _session(
+        tmp_path,
+        start=IOS_START,
+        terminal=METRICS,
+        audio={"audio.wav": b"\x00" * 4096},
+        marker={"pid": 999_999, "session_id": "x", "phase": "recording"},
+    )
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert not report.eligible
+    assert "active_marker_present" in _codes(report.errors)
+
+
+def test_a_foreign_marker_is_reported_as_unevaluable_not_as_recording(
+    tmp_path: Path,
+) -> None:
+    """R4: a PID carried across a device boundary is just an integer.
+
+    The marker names *this* process's live PID under another device's id. A
+    reader that evaluated it locally would call the session live and wait
+    forever on an owner that may have been off for months. Dies to a mutant
+    that words the finding from `session_is_live()` — the wording flips to
+    "the marker names this device", which is false.
+    """
+    session_dir = _session(
+        tmp_path,
+        start=IOS_START,
+        terminal=METRICS,
+        audio={"audio.wav": b"\x00" * 4096},
+        marker={
+            "pid": os.getpid(),
+            "session_id": "x",
+            "phase": "recording",
+            "owner_device": {"kind": "ios", "id": "a-phone-not-this-mac"},
+        },
+    )
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert not report.eligible
+    marker_finding = next(f for f in report.errors if f.code == "active_marker_present")
+    assert "not evaluable" in marker_finding.detail
+
+
+def test_a_marker_with_no_transcript_is_never_ingestible(tmp_path: Path) -> None:
+    """R5.1: a start that failed before it got that far.
+
+    Distinguished from `no_terminal_record` on purpose — the sweep does not
+    fabricate a transcript, so this directory never becomes eligible, and a
+    caller that retries the two cases the same way retries this one forever.
+    """
+    session_dir = _session(tmp_path, marker={"pid": 999_999, "session_id": "x"})
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert not report.eligible
+    assert _codes(report.errors) == ["no_transcript"]
+
+
+# --------------------------------------------------------------------------
+# R2 — origin and source set are declared, never inferred
+# --------------------------------------------------------------------------
+
+
+def test_a_near_only_ios_session_with_no_far_file_is_correct_not_missing(
+    tmp_path: Path,
+) -> None:
+    """R2: absence is by design when the session declared it absent."""
+    session_dir = _session(
+        tmp_path,
+        start=IOS_START,
+        terminal=METRICS,
+        audio={"audio.wav": b"\x00" * 4096},
+    )
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert report.eligible
+    assert report.sources == ("near",)
+    assert report.producer_kind == "ios"
+    assert "source_set_mismatch" not in _codes(report.findings)
+
+
+def test_a_declared_source_with_no_file_is_a_mismatch(tmp_path: Path) -> None:
+    """R2: undeclared absence is absence-by-failure and must be surfaced."""
+    start = dict(IOS_START, sources=["near", "far"])
+    session_dir = _session(
+        tmp_path, start=start, terminal=METRICS, audio={"audio.wav": b"\x00" * 4096}
+    )
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert not report.eligible
+    assert "source_set_mismatch" in _codes(report.errors)
+    assert report.measured_bytes == {"audio.wav": 4096}
+
+
+def test_a_file_with_no_declared_source_is_a_mismatch(tmp_path: Path) -> None:
+    """R2 checks both directions and repairs neither."""
+    session_dir = _session(
+        tmp_path,
+        start=IOS_START,
+        terminal=METRICS,
+        audio={"audio.wav": b"\x00" * 4096, "audio_sys.wav": b"\x00" * 8192},
+    )
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert not report.eligible
+    assert "source_set_mismatch" in _codes(report.errors)
+    # Measured anyway: the report says what is on disk. Dies to a mutant that
+    # skips measurement for an undeclared file, which would leave the operator
+    # with a mismatch and no size to judge it by.
+    assert report.measured_bytes["audio_sys.wav"] == 8192
+
+
+def test_a_legacy_session_gets_the_default_and_a_warning_that_says_so(
+    tmp_path: Path,
+) -> None:
+    """R2: exactly one default, and applying it silently is not permitted."""
+    session_dir = _session(
+        tmp_path,
+        start=LEGACY_START,
+        terminal=METRICS,
+        audio={"audio.wav": b"\x00" * 4096, "audio_sys.wav": b"\x00" * 8192},
+        name="2026-05-02_09-00-00",
+    )
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert report.producer_kind == "mac"
+    assert report.sources == ("near", "far")
+    assert report.sources_defaulted is True
+    assert "legacy_producer_default" in _codes(report.warnings)
+    assert report.eligible, "the default is permitted; only silence is not"
+
+
+def test_origin_is_keyed_off_producer_kind_and_not_off_owner(tmp_path: Path) -> None:
+    """R2: `owner` names the component, `producer.kind` names the origin.
+
+    The shipped `tests/fixtures/remote/ios_session_start.jsonl` carries
+    `owner: "native.session.writer"` on an iOS session, which is exactly the
+    divergence R2 says readers must be immune to. Dies to a mutant that
+    derives the kind from the `owner` prefix.
+    """
+    start = dict(IOS_START, owner="native.session.writer")
+    session_dir = _session(
+        tmp_path, start=start, terminal=METRICS, audio={"audio.wav": b"\x00" * 4096}
+    )
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert report.producer_kind == "ios"
+
+
+def test_a_half_declared_session_start_is_malformed_not_legacy(tmp_path: Path) -> None:
+    """R2's default is applied as a unit.
+
+    A `session_start` with `producer` but no `sources` never existed as a
+    written shape: treating it as legacy would mean inventing the missing half
+    and then reporting a source set the producer never declared.
+    """
+    start = dict(IOS_START)
+    del start["sources"]
+    session_dir = _session(
+        tmp_path, start=start, terminal=METRICS, audio={"audio.wav": b"\x00" * 4096}
+    )
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert report.sources_defaulted is True
+    assert "legacy_producer_default" in _codes(report.warnings)
+    assert report.producer_kind == "mac", "the default is applied whole"
+
+
+def test_an_unmappable_declared_source_is_refused_rather_than_dropped(
+    tmp_path: Path,
+) -> None:
+    """A source this reader cannot map to a file is surfaced, not skipped.
+
+    Dies to a mutant that filters unknown sources out of the declared set
+    without a finding, which would ingest a session while silently ignoring
+    a channel the producer said it recorded.
+    """
+    start = dict(IOS_START, sources=["near", "ambient"])
+    session_dir = _session(
+        tmp_path, start=start, terminal=METRICS, audio={"audio.wav": b"\x00" * 4096}
+    )
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert not report.eligible
+    assert "unknown_declared_source" in _codes(report.errors)
+
+
+# --------------------------------------------------------------------------
+# Incompleteness is preserved, never repaired
+# --------------------------------------------------------------------------
+
+
+def test_an_incomplete_transfer_is_ingested_as_incomplete(tmp_path: Path) -> None:
+    """R5: losing the fact that a file was truncated is worse than the
+    truncation. Reported by the WAV's own name, matching R5.1's convention
+    rather than the marker's name on disk."""
+    session_dir = _session(
+        tmp_path,
+        start=IOS_START,
+        terminal={"type": "session_abandoned", "swept_by": "ios.launch.sweep"},
+        audio={"audio.wav": b"\x00" * 4096},
+        incomplete=("audio.wav",),
+    )
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert report.incomplete_files == ("audio.wav",)
+    assert report.eligible, "incomplete is ingested as incomplete, not refused"
+    assert (session_dir / "audio.wav.incomplete").exists()
+
+
+# --------------------------------------------------------------------------
+# Transcript damage
+# --------------------------------------------------------------------------
+
+
+def test_a_torn_trailing_line_is_warned_about_not_refused(tmp_path: Path) -> None:
+    """A partial final append is the ordinary shape of a crash mid-write.
+
+    The events that did parse remain true, so the session is still readable.
+    Dies to a mutant that raises on the first JSONDecodeError, which discards a
+    whole recording to protect a byte.
+    """
+    session_dir = _session(
+        tmp_path,
+        start=IOS_START,
+        terminal=METRICS,
+        audio={"audio.wav": b"\x00" * 4096},
+        extra_lines=('{"type":"transcript","text":"half a li',),
+    )
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert report.eligible
+    assert "malformed_transcript_lines" in _codes(report.warnings)
+    assert report.session_id == "2026-08-21_15-04-05"
+
+
+def test_a_transcript_with_no_session_start_is_refused(tmp_path: Path) -> None:
+    """Without `session_start` there is no declaration to check anything
+    against, and R2 forbids inferring one."""
+    session_dir = _session(
+        tmp_path, terminal=METRICS, audio={"audio.wav": b"\x00" * 4096}
+    )
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert not report.eligible
+    assert "no_session_start" in _codes(report.errors)
+
+
+def test_findings_carry_no_transcript_text(tmp_path: Path) -> None:
+    """R8's rule for producer diagnostics, held to on the receiver side too."""
+    secret = "the merger closes on Tuesday"
+    session_dir = _session(
+        tmp_path,
+        start=IOS_START,
+        extra_lines=(json.dumps({"type": "transcript", "text": secret}),),
+        audio={"audio.wav": b"\x00" * 4096},
+    )
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert not report.eligible  # no terminal record
+    assert all(secret not in f.detail for f in report.findings)
+
+
+def test_severity_split_matches_eligibility(tmp_path: Path) -> None:
+    """`eligible` is derived from severity, so a finding cannot be surfaced as
+    a warning while quietly blocking ingestion."""
+    session_dir = _session(
+        tmp_path,
+        start=LEGACY_START,
+        terminal=METRICS,
+        audio={"audio.wav": b"\x00" * 4096, "audio_sys.wav": b"\x00" * 8192},
+        name="2026-05-02_09-00-00",
+    )
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert report.warnings and not report.errors
+    assert report.eligible
+    assert all(f.severity == SEVERITY_WARNING for f in report.warnings)
+    assert all(f.severity == SEVERITY_ERROR for f in report.errors)

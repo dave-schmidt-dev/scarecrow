@@ -38,6 +38,7 @@ TEST_FILES=(
   tests/test_native_protocol.py
   tests/test_native_bridge.py
   tests/test_remote_producer_contract.py
+  tests/test_ingest.py
   tests/test_live_processing.py
   tests/test_app.py
   tests/test_jsonl_schema.py
