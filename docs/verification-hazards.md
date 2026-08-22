@@ -112,7 +112,11 @@ audits a result that matches the hypothesis:
     2.  `sort -u` is the right instrument for "how many distinct things exist"
     and the wrong one for "does the run account for everything declared".  An
     instrument that agrees with reality for a structural reason nobody wrote
-    down is not measuring; it is about to stop agreeing.
+    down is not measuring; it is about to stop agreeing.  That is not a weaker
+    version of a wrong measurement — it is how a correct one rots without
+    anyone touching it, and it is why every instance here came from a check
+    somebody had already been satisfied with.  Nothing decayed.  The ground
+    moved.
 
 11. **Two verifications either side of an unwatched branch read as covering
     it.**  The gate's swift-testing refusal was checked twice and never once
@@ -124,8 +128,13 @@ audits a result that matches the hypothesis:
     any future macro sharing the prefix would have hard-failed somebody else's
     work over a name that only resembled the thing.  A helper proven correct
     and a sibling branch proven to fire are not evidence about the branch
-    between them, and being the same commit, file and night as instance 7 is
-    what makes it worth writing down.
+    between them.  What makes this its own entry rather than a clause under 7
+    is that neither verification was weak — the fixture test was real and the
+    decoy falsification was real, and it is the *pair* that produced the
+    confidence.  A single thin check is caught by the instinct that asks "did
+    I actually verify this?"; here that instinct answers yes, twice, and
+    stops.  Nothing had to be extracted for it to happen, which is the test
+    for whether it is separable from 7 at all.
 
 ## A defensive change no mutant can kill is not safe, it is decoration
 
@@ -173,6 +182,8 @@ Probe it from a copy of the **whole repository**, and even then:
 - **Never conclude from a search's silence** without checking that the pattern
   could match the thing you claim is missing.  Search for the assignment as well
   as the declaration, the call site as well as the signature.
+- **A branch adjacent to two verified branches is not verified.**  Verifying
+  a helper and verifying its sibling say nothing about the code between them.
 - **After extracting for testability, mutate the seam you left behind.** The
   new tests cover the new function; nothing yet covers the fact that anything
   still calls it, or calls it on the path that mattered.
