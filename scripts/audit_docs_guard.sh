@@ -104,6 +104,38 @@ cmd_snapshot() {
     return 0
 }
 
+# Seconds since epoch that $1 was last modified. BSD stat on macOS, GNU
+# elsewhere; the fallback is not exercised by the suite, so treat it as
+# unproven rather than covered.
+_mtime() {
+    stat -f %m "$1" 2> /dev/null || stat -c %Y "$1" 2> /dev/null
+}
+
+# Warn when the snapshot is much older than the commit we are standing on.
+#
+# The pre-commit hook writes the snapshot, so in a healthy repo it is only ever
+# a few seconds OLDER than the commit it accompanies -- which is why this needs
+# a grace window and not a strict inequality. A large gap means the hook stopped
+# running, and the way that happens is silent and specific: `pre-commit install`
+# replaces .git/hooks/pre-commit, and does NOT manage the post-checkout stage.
+# So the snapshot freezes while restore keeps working perfectly, and weeks later
+# hands back a month-old file with a confident message. The tracked-at-HEAD
+# refusal covers clobbered content; nothing else covers stale content.
+_snapshot_age_note() {
+    local saved="$1" ref="$2" snap_t commit_t gap days
+    snap_t=$(_mtime "$saved") || return 0
+    commit_t=$(git log -1 --format=%ct "$ref" 2> /dev/null) || return 0
+    [ -n "$snap_t" ] && [ -n "$commit_t" ] || return 0
+    gap=$((commit_t - snap_t))
+    # 300s absorbs the pre-commit-to-commit gap and any clock skew.
+    [ "$gap" -gt 300 ] || return 0
+    days=$((gap / 86400))
+    echo "  WARNING: this snapshot predates the commit you are on by ${days}d" >&2
+    echo "  ${gap}s. pre-commit refreshes it, so a gap this size means that hook" >&2
+    echo "  stopped running -- most likely 'pre-commit install' replaced it. The" >&2
+    echo "  restore above is that stale. Re-check .git/hooks/pre-commit." >&2
+}
+
 # post-checkout <prev-head> <new-head> <is-branch-checkout>
 #
 # Per file, exactly one of three states holds after git has updated the tree:
@@ -165,6 +197,7 @@ cmd_post_checkout() {
             echo "  The snapshot is only as fresh as the last commit -- diff it" >&2
             echo "  against your notes before trusting it." >&2
             [ -n "$kept" ] && echo "  What was on disk is kept at $kept" >&2
+            _snapshot_age_note "$saved" "$new"
         else
             echo "audit-docs-guard: could not restore $name from $saved" >&2
         fi
@@ -185,7 +218,9 @@ cmd_post_checkout() {
 cmd_install() {
     local root hook
     root=$(_root) || { echo "audit-docs-guard: not a git repo" >&2; return 1; }
-    hook="$(dirname "$(_snapdir)")/hooks/post-checkout"
+    local gitdir
+    gitdir=$(dirname "$(_snapdir)")
+    hook="$gitdir/hooks/post-checkout"
     if [ -e "$hook" ] && ! grep -q 'audit_docs_guard.sh' "$hook" 2> /dev/null; then
         echo "audit-docs-guard: $hook exists and is not ours; not overwriting." >&2
         echo "  Add this line to it by hand:" >&2

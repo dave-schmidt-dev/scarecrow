@@ -26,6 +26,7 @@ Every fixture is built with read-only-to-the-worktree plumbing (`init`, `add`,
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -304,3 +305,37 @@ def test_install_refuses_to_overwrite_a_hook_it_did_not_write(repo: Path) -> Non
     assert result.returncode != 0
     assert existing.read_text() == "#!/bin/sh\necho someone elses hook\n"
     assert "not ours" in result.stderr
+
+
+def test_a_stale_snapshot_says_so_when_it_is_restored(repo: Path) -> None:
+    # `pre-commit install` replaces .git/hooks/pre-commit and does NOT manage
+    # the post-checkout stage, so the snapshot can freeze while restore keeps
+    # working perfectly -- handing back a month-old file with a confident
+    # message. The tracked-at-HEAD refusal covers clobbered content; this is
+    # the only thing that covers stale content.
+    _run(repo, "snapshot")
+    saved = _snap(repo) / "HISTORY.md"
+    month_ago = saved.stat().st_mtime - 30 * 86400
+    os.utime(saved, (month_ago, month_ago))
+    (repo / "HISTORY.md").unlink()
+
+    result = _run(repo, "post-checkout", _old(repo), _head(repo), "1")
+
+    assert (repo / "HISTORY.md").read_text() == LIVE_HISTORY
+    assert "predates the commit you are on by 30d" in result.stderr
+    assert "pre-commit" in result.stderr
+
+
+def test_a_fresh_snapshot_does_not_cry_stale(repo: Path) -> None:
+    # The snapshot is written by pre-commit, so in a healthy repo it is always
+    # a few seconds OLDER than the commit it accompanies. A strict inequality
+    # here would fire on every checkout in every repo, and a warning that is
+    # always on is worse than no warning -- it trains the reader past the one
+    # occasion it matters.
+    _run(repo, "snapshot")
+    (repo / "HISTORY.md").unlink()
+
+    result = _run(repo, "post-checkout", _old(repo), _head(repo), "1")
+
+    assert "restored HISTORY.md" in result.stderr
+    assert "predates" not in result.stderr

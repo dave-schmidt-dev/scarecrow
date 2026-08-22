@@ -681,6 +681,13 @@ first and both paths are printed, because the snapshot is only as fresh as the
 last commit. Treat a restore as an invitation to diff, not as a completed
 recovery.
 
+A restore also checks its own freshness: the snapshot is written by
+`pre-commit`, so it should never be much older than the commit you are
+standing on. If it is, the restore message says so. That gap is the signature
+of `pre-commit install` having replaced `.git/hooks/pre-commit` — which does
+not touch the `post-checkout` stage, so the snapshot silently freezes while
+restore keeps working and starts handing back month-old files.
+
 This covers `checkout` and `switch`. It does **not** cover `stash`, `clean`,
 `reset --hard` or `restore`, which do not fire `post-checkout`. For
 archaeology, prefer `git worktree add <path> <rev>` or `git show <rev>:<path>`
