@@ -139,41 +139,13 @@ public final class CaptureViewModel: ObservableObject {
         }
     }
 
-    /// Merges a sweep's findings into what is already on screen.
-    ///
-    /// Merged rather than replaced because a sweep that runs again after unlock
-    /// finds *only* what was deferred — everything else had its marker removed
-    /// the first time and is no longer discoverable. Replacing would erase the
-    /// earlier findings the second the phone unlocked. Deferred entries are
-    /// dropped from the carried set first, so a session that has since resolved
-    /// appears once, under its real disposition.
     private func publish(_ reclaimed: [InterruptedSession]) {
-        let carried = interruptedSessions.filter { $0.disposition != .deferredUntilUnlock }
-        let merged = (carried + reclaimed).sorted { $0.sessionID > $1.sessionID }
-        interruptedSessions = merged
-        guard !merged.isEmpty else { return }
-
-        let deferred = merged.filter { $0.disposition == .deferredUntilUnlock }.count
-        // Nothing here is wrong, so nothing here is a warning. The status line
-        // is the only channel this app has for a condition the user must act
-        // on, and spending it on a phone that has simply not been unlocked
-        // teaches people to read past it.
-        if deferred == merged.count {
-            model?.updateStatus(
-                "\(merged.count) earlier session\(merged.count == 1 ? "" : "s") "
-                    + "cannot be read until this phone is unlocked. Nothing was changed.",
-                severity: .neutral
-            )
-            return
-        }
-        let closed = merged.count - deferred
-        var text = "\(closed) earlier session\(closed == 1 ? "" : "s") "
-            + "ended without closing and \(closed == 1 ? "is" : "are") kept as incomplete."
-        if deferred > 0 {
-            text += " \(deferred) more cannot be read until this phone is unlocked."
-        }
-        model?.updateStatus(text, severity: .warning)
+        let result = SweepPresentation.merge(existing: interruptedSessions, reclaimed: reclaimed)
+        interruptedSessions = result.sessions
+        guard let status = result.status else { return }
+        model?.updateStatus(status, severity: result.severity)
     }
+
 }
 
 extension Bundle {

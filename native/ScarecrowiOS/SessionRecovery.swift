@@ -429,3 +429,57 @@ extension InterruptedSession {
         }
     }
 }
+
+
+/// What the UI does with a sweep's findings.
+///
+/// Pure, and deliberately not a method on the view model. The two decisions in
+/// here — which entries survive a second sweep, and whether the result is
+/// something the user must act on — are claims about sessions, not about
+/// SwiftUI, and while they lived inside a `private func` on a `@MainActor`
+/// class nothing could reach them. A merge that silently kept a resolved
+/// session on screen forever would have looked exactly like one that worked.
+enum SweepPresentation {
+    struct Result: Equatable {
+        let sessions: [InterruptedSession]
+        /// Absent when there is nothing to say. Not an empty string: the view
+        /// model must be able to tell "say nothing" from "say nothing, loudly".
+        let status: String?
+        let severity: StatusSeverity
+    }
+
+    static func merge(
+        existing: [InterruptedSession],
+        reclaimed: [InterruptedSession]
+    ) -> Result {
+        // A sweep that runs again after unlock finds *only* what was deferred,
+        // because everything else had its marker removed the first time and is
+        // no longer discoverable. Replacing would erase the earlier findings
+        // the moment the phone unlocked. Dropping the carried deferrals first
+        // keeps a session that has since resolved from appearing twice.
+        let carried = existing.filter { $0.disposition != .deferredUntilUnlock }
+        let merged = (carried + reclaimed).sorted { $0.sessionID > $1.sessionID }
+        guard !merged.isEmpty else { return Result(sessions: merged, status: nil, severity: .neutral) }
+
+        let deferred = merged.filter { $0.disposition == .deferredUntilUnlock }.count
+        // Nothing here is wrong, so nothing here is a warning. The status line
+        // is the only channel this app has for a condition the user has to act
+        // on, and spending it on a phone that has simply not been unlocked
+        // teaches people to read past it.
+        if deferred == merged.count {
+            return Result(
+                sessions: merged,
+                status: "\(merged.count) earlier session\(merged.count == 1 ? "" : "s") "
+                    + "cannot be read until this phone is unlocked. Nothing was changed.",
+                severity: .neutral
+            )
+        }
+        let closed = merged.count - deferred
+        var text = "\(closed) earlier session\(closed == 1 ? "" : "s") "
+            + "ended without closing and \(closed == 1 ? "is" : "are") kept as incomplete."
+        if deferred > 0 {
+            text += " \(deferred) more cannot be read until this phone is unlocked."
+        }
+        return Result(sessions: merged, status: text, severity: .warning)
+    }
+}

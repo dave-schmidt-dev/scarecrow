@@ -531,4 +531,87 @@ final class SessionRecoveryTests: XCTestCase {
         )
     }
 
+
+    // MARK: - What the sweep's findings become on screen
+
+    private func found(_ id: String, _ disposition: SweepDisposition) -> InterruptedSession {
+        InterruptedSession(
+            directory: root.appendingPathComponent(id),
+            sessionID: id,
+            lastPhase: .stamped("recording"),
+            hasIncompleteFiles: false,
+            disposition: disposition
+        )
+    }
+
+    func testASecondSweepKeepsWhatTheFirstOneFound() {
+        // The second sweep finds only what was deferred — everything else lost
+        // its marker the first time and is no longer discoverable. Replacing
+        // would erase the earlier findings the moment the phone unlocked.
+        let first = SweepPresentation.merge(
+            existing: [],
+            reclaimed: [found("2026-08-20_09-00-00", .abandonmentRecorded),
+                        found("2026-08-21_09-00-00", .deferredUntilUnlock)]
+        )
+
+        let second = SweepPresentation.merge(
+            existing: first.sessions,
+            reclaimed: [found("2026-08-21_09-00-00", .abandonmentRecorded)]
+        )
+
+        XCTAssertEqual(second.sessions.map(\.sessionID),
+                       ["2026-08-21_09-00-00", "2026-08-20_09-00-00"])
+        XCTAssertEqual(
+            second.sessions.filter { $0.disposition == .deferredUntilUnlock }.count, 0,
+            "a session that has since resolved must not also still be listed as deferred"
+        )
+    }
+
+    func testADeferralThatStaysDeferredIsListedOnceNotTwice() {
+        let first = SweepPresentation.merge(
+            existing: [], reclaimed: [found("2026-08-21_09-00-00", .deferredUntilUnlock)])
+
+        let second = SweepPresentation.merge(
+            existing: first.sessions,
+            reclaimed: [found("2026-08-21_09-00-00", .deferredUntilUnlock)])
+
+        XCTAssertEqual(second.sessions.count, 1)
+    }
+
+    func testASweepThatOnlyDeferredIsNotAWarning() {
+        // The status line is the only channel this app has for a condition the
+        // user must act on. Spending it on a phone that has not been unlocked
+        // teaches people to read past it.
+        let result = SweepPresentation.merge(
+            existing: [], reclaimed: [found("2026-08-21_09-00-00", .deferredUntilUnlock)])
+
+        XCTAssertEqual(result.severity, .neutral)
+        XCTAssertEqual(
+            result.status,
+            "1 earlier session cannot be read until this phone is unlocked. Nothing was changed."
+        )
+    }
+
+    func testASweepThatFoundBothCountsThemApart() {
+        let result = SweepPresentation.merge(
+            existing: [],
+            reclaimed: [found("2026-08-20_09-00-00", .abandonmentRecorded),
+                        found("2026-08-21_09-00-00", .deferredUntilUnlock)]
+        )
+
+        XCTAssertEqual(result.severity, .warning)
+        XCTAssertEqual(
+            result.status,
+            "1 earlier session ended without closing and is kept as incomplete."
+                + " 1 more cannot be read until this phone is unlocked."
+        )
+    }
+
+    func testAnEmptySweepSaysNothingRatherThanSayingNothingLoudly() {
+        let result = SweepPresentation.merge(existing: [], reclaimed: [])
+
+        XCTAssertNil(result.status, "a status of \"\" would still overwrite whatever was on screen")
+        XCTAssertTrue(result.sessions.isEmpty)
+    }
+
 }
