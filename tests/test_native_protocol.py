@@ -91,7 +91,10 @@ def _frame(
 
 def _decoded(sequence: int, **kwargs: object) -> AudioFrame:
     return decode_audio_frame(
-        _frame(sequence, **kwargs), session_id=SESSION_ID, pcm=_pcm()
+        _frame(sequence, **kwargs),
+        session_id=SESSION_ID,
+        pcm=_pcm(),
+        protocol_version=1,
     )
 
 
@@ -115,7 +118,12 @@ class ModuleBoundaryTests(unittest.TestCase):
 
     def test_import_is_side_effect_free(self) -> None:
         module = importlib.import_module("scarecrow.native_protocol")
-        self.assertEqual(module.PROTOCOL_VERSION, 1)
+        self.assertEqual(module.MIN_SUPPORTED_VERSION, 1)
+        self.assertEqual(module.MAX_SUPPORTED_VERSION, 2)
+        # PROTOCOL_VERSION is what this build offers in a hello, never what a
+        # negotiated session stamps.  Pinning it to the maximum is what stops
+        # the two drifting apart the next time the maximum moves.
+        self.assertEqual(module.PROTOCOL_VERSION, module.MAX_SUPPORTED_VERSION)
 
 
 class FramingTests(unittest.TestCase):
@@ -173,16 +181,29 @@ class FramingTests(unittest.TestCase):
 class HandshakeTests(unittest.TestCase):
     def test_hello_selects_a_supported_version(self) -> None:
         hello = validate_hello(_hello(min_version=1, max_version=3))
-        self.assertEqual(hello.protocol_version, 1)
+        self.assertEqual(hello.protocol_version, 2)
         ack = build_hello_ack(hello, queue_capacity=64)
         self.assertEqual(ack["type"], "hello_ack")
         self.assertEqual(ack["session_id"], SESSION_ID)
         self.assertEqual(ack["queue_capacity"], 64)
+        self.assertEqual(ack["protocol_version"], 2)
+
+    def test_a_v1_only_client_still_negotiates_v1(self) -> None:
+        """The version bump must not drop the clients the old version served.
+
+        A bridge that answers ``2`` to a peer offering ``1..1`` has told it to
+        speak a version it does not implement, which is the failure the whole
+        negotiation exists to prevent.  The acknowledgement has to carry the
+        agreed number too: a peer reads the ack to learn what was chosen.
+        """
+        hello = validate_hello(_hello(min_version=1, max_version=1))
+        self.assertEqual(hello.protocol_version, 1)
+        self.assertEqual(build_hello_ack(hello)["protocol_version"], 1)
 
     def test_no_version_overlap_is_unsupported_version_not_malformed(self) -> None:
         """A well-formed message from a too-new peer is a different failure."""
         with self.assertRaises(ProtocolError) as caught:
-            validate_hello(_hello(min_version=2, max_version=5))
+            validate_hello(_hello(min_version=3, max_version=5))
         self.assertEqual(caught.exception.code, "unsupported_version")
 
     def test_wrong_protocol_name_is_malformed(self) -> None:
@@ -238,6 +259,7 @@ class HandshakeTests(unittest.TestCase):
                 "request_id": 1,
             },
             session_id=SESSION_ID,
+            protocol_version=1,
         )
         self.assertEqual(control.type, "start")
         with self.assertRaises(ProtocolError):
@@ -250,6 +272,7 @@ class HandshakeTests(unittest.TestCase):
                     "request_id": 1,
                 },
                 session_id=SESSION_ID,
+                protocol_version=1,
             )
         with self.assertRaises(ProtocolError) as caught:
             validate_control(
@@ -261,17 +284,57 @@ class HandshakeTests(unittest.TestCase):
                     "request_id": 1,
                 },
                 session_id=SESSION_ID,
+                protocol_version=1,
             )
         self.assertEqual(caught.exception.code, "unsupported_version")
+
+    def test_a_control_is_checked_against_the_negotiated_version_both_ways(
+        self,
+    ) -> None:
+        """The check must reject in both directions, not just against v1.
+
+        Comparing against the module constant passed the old test by accident
+        once the constant moved to 2: a v2-stamped control would have been
+        accepted on a v1 session.  Pinning only the too-new direction would let
+        that back in, so this pins the too-old one against a v2 session as well.
+        """
+        for negotiated, declared in ((2, 1), (1, 2)):
+            with self.subTest(negotiated=negotiated, declared=declared):
+                with self.assertRaises(ProtocolError) as caught:
+                    validate_control(
+                        {
+                            "kind": "control",
+                            "type": "start",
+                            "protocol_version": declared,
+                            "session_id": SESSION_ID,
+                            "request_id": 1,
+                        },
+                        session_id=SESSION_ID,
+                        protocol_version=negotiated,
+                    )
+                self.assertEqual(caught.exception.code, "unsupported_version")
+        accepted = validate_control(
+            {
+                "kind": "control",
+                "type": "start",
+                "protocol_version": 2,
+                "session_id": SESSION_ID,
+                "request_id": 1,
+            },
+            session_id=SESSION_ID,
+            protocol_version=2,
+        )
+        self.assertEqual(accepted.type, "start")
 
 
 class AudioFrameTests(unittest.TestCase):
     def test_roundtrip_preserves_pcm(self) -> None:
         original = _decoded(0)
         rebuilt = decode_audio_frame(
-            encode_audio_frame(original, session_id=SESSION_ID),
+            encode_audio_frame(original, session_id=SESSION_ID, protocol_version=1),
             session_id=SESSION_ID,
             pcm=_pcm(),
+            protocol_version=1,
         )
         np.testing.assert_array_equal(rebuilt.near, original.near)
         np.testing.assert_array_equal(rebuilt.far, original.far)
@@ -281,7 +344,9 @@ class AudioFrameTests(unittest.TestCase):
         message = _frame(0)
         del message["far_b64"]
         with self.assertRaises(ProtocolError) as caught:
-            decode_audio_frame(message, session_id=SESSION_ID, pcm=_pcm())
+            decode_audio_frame(
+                message, session_id=SESSION_ID, pcm=_pcm(), protocol_version=1
+            )
         self.assertEqual(caught.exception.code, "malformed_frame")
         self.assertIn("far_b64", caught.exception.text)
 
@@ -289,7 +354,10 @@ class AudioFrameTests(unittest.TestCase):
         short = base64.b64encode(b"\x00\x01").decode("ascii")
         with self.assertRaises(ProtocolError):
             decode_audio_frame(
-                _frame(0, far_b64=short), session_id=SESSION_ID, pcm=_pcm()
+                _frame(0, far_b64=short),
+                session_id=SESSION_ID,
+                pcm=_pcm(),
+                protocol_version=1,
             )
 
     def test_rejects_wrong_session_rate_and_oversized_frame(self) -> None:
@@ -300,19 +368,26 @@ class AudioFrameTests(unittest.TestCase):
         ]
         for message in cases:
             with self.subTest(message=message), self.assertRaises(ProtocolError):
-                decode_audio_frame(message, session_id=SESSION_ID, pcm=_pcm())
+                decode_audio_frame(
+                    message, session_id=SESSION_ID, pcm=_pcm(), protocol_version=1
+                )
 
     def test_rejects_non_integer_and_negative_counters(self) -> None:
         for override in ({"sequence": -1}, {"epoch": "0"}, {"timestamp_ns": 1.5}):
             message = _frame(0)
             message.update(override)
             with self.subTest(override=override), self.assertRaises(ProtocolError):
-                decode_audio_frame(message, session_id=SESSION_ID, pcm=_pcm())
+                decode_audio_frame(
+                    message, session_id=SESSION_ID, pcm=_pcm(), protocol_version=1
+                )
 
     def test_rejects_non_base64_payload(self) -> None:
         with self.assertRaises(ProtocolError):
             decode_audio_frame(
-                _frame(0, near_b64="not base64!"), session_id=SESSION_ID, pcm=_pcm()
+                _frame(0, near_b64="not base64!"),
+                session_id=SESSION_ID,
+                pcm=_pcm(),
+                protocol_version=1,
             )
 
 
@@ -391,7 +466,12 @@ class FrameAlignmentTests(unittest.TestCase):
 class StatusTests(unittest.TestCase):
     def test_build_status_enforces_required_fields(self) -> None:
         with self.assertRaises(ValueError):
-            build_status("queue_overflow", session_id=SESSION_ID, timestamp_ns=1)
+            build_status(
+                "queue_overflow",
+                session_id=SESSION_ID,
+                timestamp_ns=1,
+                protocol_version=1,
+            )
         status = build_status(
             "queue_overflow",
             session_id=SESSION_ID,
@@ -399,12 +479,17 @@ class StatusTests(unittest.TestCase):
             dropped_frames=2,
             first_sequence=1,
             last_sequence=2,
+            protocol_version=1,
         )
-        self.assertEqual(validate_status(status, session_id=SESSION_ID), status)
+        self.assertEqual(
+            validate_status(status, session_id=SESSION_ID, protocol_version=1), status
+        )
 
     def test_unknown_status_type_and_error_code_are_rejected(self) -> None:
         with self.assertRaises(ValueError):
-            build_status("nonsense", session_id=SESSION_ID, timestamp_ns=1)
+            build_status(
+                "nonsense", session_id=SESSION_ID, timestamp_ns=1, protocol_version=1
+            )
         with self.assertRaises(ValueError):
             build_status(
                 "error",
@@ -413,6 +498,7 @@ class StatusTests(unittest.TestCase):
                 code="not_a_code",
                 text="x",
                 recoverable=False,
+                protocol_version=1,
             )
         with self.assertRaises(ProtocolError):
             validate_status(
@@ -424,20 +510,145 @@ class StatusTests(unittest.TestCase):
                     "timestamp_ns": 1,
                 },
                 session_id=SESSION_ID,
+                protocol_version=1,
             )
 
     def test_every_documented_status_type_has_a_required_field_list(self) -> None:
-        """Guards against a status being added to one table and not the other."""
-        from scarecrow.native_protocol import _STATUS_REQUIRED_FIELDS, STATUS_TYPES
+        """Guards against a status being added to one table and not the other.
 
-        self.assertEqual(set(_STATUS_REQUIRED_FIELDS), set(STATUS_TYPES))
+        Checked per version rather than against the newest set alone: a status
+        introduced in v3 with no field list would otherwise be caught only once
+        v3 became the maximum, which is after it had already shipped.
+        """
+        from scarecrow.native_protocol import (
+            _STATUS_REQUIRED_FIELDS,
+            _STATUS_TYPES_BY_VERSION,
+            MAX_SUPPORTED_VERSION,
+            MIN_SUPPORTED_VERSION,
+        )
+
+        every = set().union(*_STATUS_TYPES_BY_VERSION.values())
+        self.assertEqual(set(_STATUS_REQUIRED_FIELDS), every)
+        self.assertEqual(
+            sorted(_STATUS_TYPES_BY_VERSION),
+            list(range(MIN_SUPPORTED_VERSION, MAX_SUPPORTED_VERSION + 1)),
+            "every negotiable version needs a status table",
+        )
+
+    def test_a_v2_status_cannot_be_built_for_a_v1_session(self) -> None:
+        """Emitting it would break the v1 peer the status exists to inform.
+
+        The two rejections must also read differently.  ``speech_busy`` under
+        v1 is a version problem and ``nonsense`` is a typo, and an
+        implementer who sees the same message for both learns nothing about
+        which one they have.
+        """
+        with self.assertRaises(ValueError) as too_new:
+            build_status(
+                "speech_busy",
+                session_id=SESSION_ID,
+                timestamp_ns=1,
+                protocol_version=1,
+                source="near",
+                skipped_ticks=1,
+            )
+        self.assertIn("newer protocol version", str(too_new.exception))
+        with self.assertRaises(ValueError) as unknown:
+            build_status(
+                "nonsense", session_id=SESSION_ID, timestamp_ns=1, protocol_version=2
+            )
+        self.assertIn("unknown status type", str(unknown.exception))
+        built = build_status(
+            "speech_busy",
+            session_id=SESSION_ID,
+            timestamp_ns=1,
+            protocol_version=2,
+            source="near",
+            skipped_ticks=3,
+        )
+        self.assertEqual(built["protocol_version"], 2)
+        self.assertEqual(
+            validate_status(built, session_id=SESSION_ID, protocol_version=2), built
+        )
+
+    def test_speech_busy_requires_both_of_its_fields(self) -> None:
+        """A field a sender may omit is one the condition can be dropped through."""
+        for omitted in ("source", "skipped_ticks"):
+            with self.subTest(omitted=omitted):
+                fields = {"source": "near", "skipped_ticks": 1}
+                del fields[omitted]
+                with self.assertRaises(ValueError):
+                    build_status(
+                        "speech_busy",
+                        session_id=SESSION_ID,
+                        timestamp_ns=1,
+                        protocol_version=2,
+                        **fields,
+                    )
+
+    def test_an_unrecognised_error_code_is_fatal_in_v1_and_readable_in_v2(
+        self,
+    ) -> None:
+        """V2's rule: an unfamiliar code means the sender knows something we do not.
+
+        Receiver-side only.  A sender stays strict at every version, because a
+        code this build does not define can only be a typo on the way out.
+        """
+        message = {
+            "kind": "status",
+            "type": "error",
+            "protocol_version": 1,
+            "session_id": SESSION_ID,
+            "timestamp_ns": 1,
+            "code": "invented_by_a_newer_peer",
+            "text": "something happened",
+            "recoverable": True,
+        }
+        with self.assertRaises(ProtocolError):
+            validate_status(message, session_id=SESSION_ID, protocol_version=1)
+        as_v2 = dict(message, protocol_version=2)
+        self.assertEqual(
+            validate_status(as_v2, session_id=SESSION_ID, protocol_version=2)["code"],
+            "invented_by_a_newer_peer",
+        )
+        with self.assertRaises(ValueError):
+            build_status(
+                "error",
+                session_id=SESSION_ID,
+                timestamp_ns=1,
+                protocol_version=2,
+                code="invented_by_a_newer_peer",
+                text="x",
+                recoverable=True,
+            )
+
+    def test_an_unknown_status_type_stays_fatal_even_in_v2(self) -> None:
+        """The relaxation is codes, not types: an unknown type is a disagreement."""
+        with self.assertRaises(ProtocolError):
+            validate_status(
+                {
+                    "kind": "status",
+                    "type": "invented",
+                    "protocol_version": 2,
+                    "session_id": SESSION_ID,
+                    "timestamp_ns": 1,
+                },
+                session_id=SESSION_ID,
+                protocol_version=2,
+            )
+
+    def test_a_version_that_never_negotiated_is_a_bug_not_a_peer_problem(self) -> None:
+        from scarecrow.native_protocol import status_types_for
+
+        with self.assertRaises(ValueError):
+            status_types_for(99)
 
 
 class GoldenFixtureTests(unittest.TestCase):
     """The M1 fixtures are the cross-language contract; M5 must accept them."""
 
-    def _fixture_messages(self) -> list[dict]:
-        path = FIXTURES / "live_bridge_frames.jsonl"
+    def _fixture_messages(self, name: str = "live_bridge_frames.jsonl") -> list[dict]:
+        path = FIXTURES / name
         return [
             json.loads(line)
             for line in path.read_text(encoding="utf-8").splitlines()
@@ -451,19 +662,53 @@ class GoldenFixtureTests(unittest.TestCase):
                 if message.get("type") == "hello":
                     pcm = validate_hello(message).pcm
                 elif message["kind"] == "control":
-                    validate_control(message, session_id=SESSION_ID)
+                    validate_control(message, session_id=SESSION_ID, protocol_version=1)
                 elif message["kind"] == "status":
-                    validate_status(message, session_id=SESSION_ID)
+                    validate_status(message, session_id=SESSION_ID, protocol_version=1)
                 else:
                     self.assertIsNotNone(pcm, "hello must precede audio")
                     assert pcm is not None
-                    decode_audio_frame(message, session_id=SESSION_ID, pcm=pcm)
+                    decode_audio_frame(
+                        message, session_id=SESSION_ID, pcm=pcm, protocol_version=1
+                    )
 
     def test_golden_messages_survive_a_framing_roundtrip(self) -> None:
         messages = self._fixture_messages()
         wire = b"".join(encode_message(message) for message in messages)
         decoder = MessageDecoder()
         self.assertEqual(decoder.feed(wire), messages)
+
+    def test_the_v2_fixture_is_a_v2_conversation_and_not_a_v1_one(self) -> None:
+        """The cross-language contract for the version the Swift client will speak.
+
+        Validated at 2, and asserted to fail at 1.  A fixture that passes under
+        both versions would be pinning nothing about the version: the point of
+        the file is that a v1 reader cannot accept it, which is exactly why the
+        bridge must not emit it to one.
+        """
+        messages = self._fixture_messages("live_bridge_v2_frames.jsonl")
+        pcm: PCMDescription | None = None
+        for index, message in enumerate(messages):
+            with self.subTest(index=index, kind=message.get("kind")):
+                if message.get("type") == "hello":
+                    hello = validate_hello(message)
+                    self.assertEqual(hello.protocol_version, 2)
+                    pcm = hello.pcm
+                elif message["kind"] == "control":
+                    validate_control(message, session_id=SESSION_ID, protocol_version=2)
+                else:
+                    validate_status(message, session_id=SESSION_ID, protocol_version=2)
+        self.assertIsNotNone(pcm)
+
+        busy = [m for m in messages if m.get("type") == "speech_busy"]
+        self.assertEqual([m["skipped_ticks"] for m in busy], [1, 2])
+        for message in busy:
+            with self.assertRaises(ProtocolError):
+                validate_status(
+                    dict(message, protocol_version=1),
+                    session_id=SESSION_ID,
+                    protocol_version=1,
+                )
 
 
 if __name__ == "__main__":  # pragma: no cover - direct invocation

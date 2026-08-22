@@ -1,4 +1,4 @@
-"""Focused contracts for the version 1 native live bridge (M5).
+"""Focused contracts for the native live bridge (M5), versions 1 and 2.
 
 Lifecycle, one-client ownership, bounded delivery, discontinuity recovery, and
 shutdown ordering.  Envelope validation lives in
@@ -16,6 +16,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+from speech_stack import client
 
 from scarecrow.native_bridge import (
     BoundedFrameQueue,
@@ -104,10 +105,18 @@ def audio_message(
     return message
 
 
-def attach(bridge: LiveBridge, *, start: bool = True) -> list[dict]:
-    bridge.handle_message(hello_message())
+def attach(bridge: LiveBridge, *, start: bool = True, version: int = 1) -> list[dict]:
+    """Attach a client that offers ``1..version`` and speaks what it negotiated.
+
+    The default stays v1 because most of this file is about lifecycle rather
+    than versioning, and because a bridge that quietly stopped serving v1 the
+    day the maximum moved is the regression this parameter exists to expose.
+    """
+    bridge.handle_message(
+        hello_message(protocol_version=version, min_version=1, max_version=version)
+    )
     if start:
-        bridge.handle_message(control_message("start", 1))
+        bridge.handle_message(control_message("start", 1, protocol_version=version))
     return bridge.pending_statuses()
 
 
@@ -391,7 +400,12 @@ class BoundedDeliveryTests(unittest.TestCase):
         queue = BoundedFrameQueue(capacity=1)
         pcm = PCMDescription(frame_samples=FRAME_SAMPLES)
         frames = [
-            decode_audio_frame(audio_message(sequence), session_id=SESSION_ID, pcm=pcm)
+            decode_audio_frame(
+                audio_message(sequence),
+                session_id=SESSION_ID,
+                pcm=pcm,
+                protocol_version=1,
+            )
             for sequence in range(4)
         ]
         self.assertTrue(queue.try_put(frames[0]))
@@ -529,25 +543,153 @@ class ProcessingTests(unittest.TestCase):
         # the bridge is finished.
         self.assertLess(types.index("transcript"), types.index("stopped"))
 
-    def test_daemon_backpressure_is_surfaced_never_swallowed(self) -> None:
-        """INV-6: a skipped tick the user cannot see is silent data loss."""
-
-        class Busy(Exception):  # noqa: N818 - mirrors speech_stack.client.Busy
-            pass
-
-        def transcribe(audio: np.ndarray) -> str:
-            raise Busy("daemon busy")
-
-        bridge = LiveBridge(clock=FakeClock(), transcribe=transcribe)
-        attach(bridge)
-        bridge.handle_message(audio_message(0))
+    def _flush_once(
+        self, bridge: LiveBridge, *, version: int, sequence: int = 0
+    ) -> list[dict]:
+        """Push one frame through and flush, returning only the flush output."""
+        attach(bridge, version=version)
+        bridge.handle_message(audio_message(sequence, protocol_version=version))
         bridge.process_next(timeout=0)
         bridge.pending_statuses()
-        bridge.handle_message(control_message("flush", 7))
-        errors = statuses_of(bridge.pending_statuses(), "error")
+        bridge.handle_message(control_message("flush", 7, protocol_version=version))
+        return bridge.pending_statuses()
+
+    def test_daemon_backpressure_under_v1_keeps_the_documented_conflation(
+        self,
+    ) -> None:
+        """INV-6: a skipped tick the user cannot see is silent data loss.
+
+        V1 has no status for backpressure and treats an unknown status type as
+        a protocol error, so the bridge may not invent one -- it reports the
+        skip as a recoverable ``internal`` error, indistinguishable from a real
+        fault.  That conflation is the limitation v2 exists to remove, and this
+        test pins that v1 still *reports* rather than swallows, which is the
+        one option INV-6 rules out.
+        """
+        bridge = LiveBridge(
+            clock=FakeClock(),
+            transcribe=lambda audio: (_ for _ in ()).throw(client.Busy("daemon busy")),
+        )
+        emitted = self._flush_once(bridge, version=1)
+        self.assertEqual(statuses_of(emitted, "speech_busy"), [])
+        errors = statuses_of(emitted, "error")
         self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["code"], "internal")
         self.assertTrue(errors[0]["recoverable"])
-        self.assertIn("daemon busy", errors[0]["text"])
+        self.assertIn("busy", errors[0]["text"])
+        self.assertEqual(bridge.skipped_ticks, 1)
+
+    def test_daemon_backpressure_under_v2_is_its_own_status(self) -> None:
+        """The whole point of the version: normal operation stops reading as a fault."""
+        bridge = LiveBridge(
+            clock=FakeClock(),
+            transcribe=lambda audio: (_ for _ in ()).throw(client.Busy("daemon busy")),
+        )
+        emitted = self._flush_once(bridge, version=2)
+        self.assertEqual(statuses_of(emitted, "error"), [])
+        busy = statuses_of(emitted, "speech_busy")
+        self.assertEqual(len(busy), 1)
+        self.assertEqual(busy[0]["source"], "near")
+        self.assertEqual(busy[0]["skipped_ticks"], 1)
+        self.assertEqual(busy[0]["protocol_version"], 2)
+
+    def test_skipped_ticks_counts_the_session_not_the_occurrence(self) -> None:
+        """A rate is actionable where a single skip is noise, so it accumulates."""
+        bridge = LiveBridge(
+            clock=FakeClock(),
+            transcribe=lambda audio: (_ for _ in ()).throw(client.Busy("daemon busy")),
+        )
+        attach(bridge, version=2)
+        seen = []
+        for sequence in range(3):
+            bridge.handle_message(audio_message(sequence, protocol_version=2))
+            bridge.process_next(timeout=0)
+            bridge.handle_message(
+                control_message("flush", 7 + sequence, protocol_version=2)
+            )
+            seen.extend(
+                status["skipped_ticks"]
+                for status in statuses_of(bridge.pending_statuses(), "speech_busy")
+            )
+        self.assertEqual(seen, [1, 2, 3])
+
+    def test_a_real_fault_is_not_reported_as_backpressure(self) -> None:
+        """The half of the split that says a fault is still a fault."""
+        bridge = LiveBridge(
+            clock=FakeClock(),
+            transcribe=lambda audio: (_ for _ in ()).throw(RuntimeError("gpu died")),
+        )
+        emitted = self._flush_once(bridge, version=2)
+        self.assertEqual(statuses_of(emitted, "speech_busy"), [])
+        errors = statuses_of(emitted, "error")
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["code"], "internal")
+        self.assertIn("gpu died", errors[0]["text"])
+        self.assertEqual(bridge.skipped_ticks, 0)
+
+    def test_a_busy_lookalike_is_not_mistaken_for_backpressure(self) -> None:
+        """The split keys off the daemon's type, not off a name or a message.
+
+        Written because the test this replaces raised a *locally defined* class
+        called ``Busy`` and asserted the resulting error -- so it never
+        exercised the daemon's exception at all, and passed identically whether
+        the bridge distinguished backpressure or not.  A lookalike must land on
+        the fault path, or the classification is by spelling.
+        """
+
+        class Busy(Exception):  # noqa: N818 - deliberately not speech_stack's
+            pass
+
+        bridge = LiveBridge(
+            clock=FakeClock(),
+            transcribe=lambda audio: (_ for _ in ()).throw(Busy("daemon busy")),
+        )
+        emitted = self._flush_once(bridge, version=2)
+        self.assertEqual(statuses_of(emitted, "speech_busy"), [])
+        self.assertEqual(len(statuses_of(emitted, "error")), 1)
+        self.assertEqual(bridge.skipped_ticks, 0)
+
+    def test_what_the_bridge_emits_matches_the_v2_fixture_the_client_reads(
+        self,
+    ) -> None:
+        """Ties the document, the fixture, and the implementation together.
+
+        The fixture is hand-written from the protocol table rather than dumped
+        from this code, so it is an independent statement of the shape.  If the
+        bridge grows or drops a field, one of the two moves without the other
+        and this fails -- which is the only way a fixture is worth having.
+        """
+        import json
+
+        fixture = next(
+            json.loads(line)
+            for line in (ROOT / "tests/fixtures/native/live_bridge_v2_frames.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.strip() and json.loads(line).get("type") == "speech_busy"
+        )
+        bridge = LiveBridge(
+            clock=FakeClock(),
+            transcribe=lambda audio: (_ for _ in ()).throw(client.Busy("daemon busy")),
+        )
+        emitted = statuses_of(self._flush_once(bridge, version=2), "speech_busy")[0]
+        self.assertEqual(set(emitted), set(fixture))
+        self.assertEqual(emitted["source"], fixture["source"])
+
+    def test_a_v1_session_is_still_served_after_the_bump(self) -> None:
+        """A version bump that drops the old clients is not a bump, it is a break."""
+        bridge = LiveBridge(clock=FakeClock(), transcribe=lambda audio: "hello there")
+        emitted = self._flush_once(bridge, version=1)
+        transcripts = statuses_of(emitted, "transcript")
+        self.assertEqual(transcripts[0]["text"], "hello there")
+        self.assertTrue(
+            all(
+                status["protocol_version"] == 1
+                for status in emitted
+                if status.get("kind") == "status"
+            ),
+            f"a v1 session emitted a non-v1 stamp: {emitted}",
+        )
 
     def test_a_failing_transform_surfaces_and_keeps_the_bridge_alive(self) -> None:
         def explode(near: np.ndarray, far: np.ndarray) -> np.ndarray:
@@ -613,7 +755,7 @@ class ThreadOwnershipTests(unittest.TestCase):
         emitted = list(MessageDecoder().feed(stdout.getvalue()))
         for message in emitted:
             if message.get("kind") == "status":
-                validate_status(message, session_id=SESSION_ID)
+                validate_status(message, session_id=SESSION_ID, protocol_version=1)
         self.assertGreaterEqual(len(statuses_of(emitted, "heartbeat")), 1)
         self.assertEqual(len(statuses_of(emitted, "stopped")), 1)
         self.assertEqual(statuses_of(emitted, "error"), [])
@@ -719,7 +861,7 @@ class BridgeServerTests(unittest.TestCase):
         self.assertIn("stopped", kinds)
         for message in emitted:
             if message.get("kind") == "status":
-                validate_status(message, session_id=SESSION_ID)
+                validate_status(message, session_id=SESSION_ID, protocol_version=1)
 
     def test_stopped_is_the_last_status_before_the_pipe_closes(self) -> None:
         """Shutdown ordering: nothing may follow the terminal acknowledgement."""

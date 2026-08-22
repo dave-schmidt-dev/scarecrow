@@ -25,9 +25,19 @@ from dataclasses import dataclass, field
 import numpy as np
 
 PROTOCOL_NAME = "scarecrow.live-bridge"
-PROTOCOL_VERSION = 1
 MIN_SUPPORTED_VERSION = 1
-MAX_SUPPORTED_VERSION = 1
+MAX_SUPPORTED_VERSION = 2
+PROTOCOL_VERSION = MAX_SUPPORTED_VERSION
+"""The newest version this build speaks, which is what it *offers* in a hello.
+
+It is deliberately not what a live session stamps.  Every function that reads
+or writes a versioned message takes the negotiated version as a required
+argument, because a bridge that serves both versions cannot infer which one a
+given message belongs to -- the same reason R2 makes a session declare its
+source set instead of guessing it.  Defaulting the stamp to this constant is
+exactly the bug that would silently drop v1 clients the moment the maximum
+moved.
+"""
 
 LENGTH_PREFIX_BYTES = 4
 MAX_MESSAGE_BYTES = 1 << 20
@@ -46,7 +56,7 @@ DEFAULT_QUEUE_CAPACITY = 64
 CONTROL_TYPES = frozenset(
     {"hello", "start", "pause", "resume", "flush", "heartbeat", "stop", "shutdown"}
 )
-STATUS_TYPES = frozenset(
+_STATUS_TYPES_V1 = frozenset(
     {
         "ready",
         "started",
@@ -61,6 +71,34 @@ STATUS_TYPES = frozenset(
         "stopped",
     }
 )
+_STATUS_TYPES_V2 = _STATUS_TYPES_V1 | {"speech_busy"}
+_STATUS_TYPES_BY_VERSION: dict[int, frozenset[str]] = {
+    1: _STATUS_TYPES_V1,
+    2: _STATUS_TYPES_V2,
+}
+STATUS_TYPES = _STATUS_TYPES_BY_VERSION[MAX_SUPPORTED_VERSION]
+"""Every status the newest supported version defines.
+
+Kept as a module-level name because callers that genuinely mean "any status
+this build knows about" should not have to pick a version.  Anything on the
+wire goes through :func:`status_types_for` instead.
+"""
+
+
+def status_types_for(protocol_version: int) -> frozenset[str]:
+    """Return the status set defined by *protocol_version*.
+
+    An unsupported version is a :class:`ValueError` rather than a
+    :class:`ProtocolError`: reaching here with one means the caller passed a
+    version that never survived negotiation, which is a bug in this process and
+    not a claim about the peer.
+    """
+    try:
+        return _STATUS_TYPES_BY_VERSION[protocol_version]
+    except KeyError:
+        raise ValueError(f"unsupported protocol version: {protocol_version}") from None
+
+
 ERROR_CODES = frozenset(
     {
         "unsupported_version",
@@ -94,6 +132,11 @@ _STATUS_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
         "far_sample_offset",
     ),
     "transcript": ("text", "source", "elapsed"),
+    # Version 2 only.  ``skipped_ticks`` is cumulative for the session, like
+    # ``dropped_frames``: one skip is noise and a rate is actionable.  Both
+    # fields are required rather than optional, because a field a receiver may
+    # omit is one the condition can be silently dropped through.
+    "speech_busy": ("source", "skipped_ticks"),
     "error": ("code", "text", "recoverable"),
     "stopped": ("request_id", "queue_depth", "dropped_frames"),
 }
@@ -356,17 +399,20 @@ class Control:
     request_id: int
 
 
-def validate_control(message: Mapping[str, object], *, session_id: str) -> Control:
-    """Validate one control against the negotiated session."""
+def validate_control(
+    message: Mapping[str, object], *, session_id: str, protocol_version: int
+) -> Control:
+    """Validate one control against the negotiated session and version."""
     if message.get("kind") != "control":
         raise ProtocolError("malformed_frame", "not a control message")
     control_type = message.get("type")
     if control_type not in CONTROL_TYPES:
         raise ProtocolError("malformed_frame", f"unknown control {control_type!r}")
-    if message.get("protocol_version") != PROTOCOL_VERSION:
+    if message.get("protocol_version") != protocol_version:
         raise ProtocolError(
             "unsupported_version",
-            f"control declares version {message.get('protocol_version')!r}",
+            f"control declares version {message.get('protocol_version')!r}, "
+            f"session negotiated {protocol_version}",
         )
     if message.get("session_id") != session_id:
         raise ProtocolError(
@@ -415,7 +461,11 @@ def _decode_pcm(value: object, field_name: str, sample_count: int) -> np.ndarray
 
 
 def decode_audio_frame(
-    message: Mapping[str, object], *, session_id: str, pcm: PCMDescription
+    message: Mapping[str, object],
+    *,
+    session_id: str,
+    pcm: PCMDescription,
+    protocol_version: int,
 ) -> AudioFrame:
     """Decode and validate one ``audio_frame`` message.
 
@@ -428,10 +478,11 @@ def decode_audio_frame(
         raise ProtocolError("malformed_frame", f"audio frame missing {sorted(missing)}")
     if message["kind"] != "audio_frame":
         raise ProtocolError("malformed_frame", "not an audio frame")
-    if message["protocol_version"] != PROTOCOL_VERSION:
+    if message["protocol_version"] != protocol_version:
         raise ProtocolError(
             "unsupported_version",
-            f"frame declares version {message['protocol_version']!r}",
+            f"frame declares version {message['protocol_version']!r}, "
+            f"session negotiated {protocol_version}",
         )
     if message["session_id"] != session_id:
         raise ProtocolError(
@@ -471,7 +522,7 @@ def decode_audio_frame(
 
 
 def encode_audio_frame(
-    frame: AudioFrame, *, session_id: str, protocol_version: int = PROTOCOL_VERSION
+    frame: AudioFrame, *, session_id: str, protocol_version: int
 ) -> dict:
     """Build the wire object for a frame; the inverse of :func:`decode_audio_frame`."""
     return {
@@ -593,43 +644,78 @@ class FrameAlignment:
 
 
 def build_status(
-    status_type: str, *, session_id: str, timestamp_ns: int, **fields: object
+    status_type: str,
+    *,
+    session_id: str,
+    timestamp_ns: int,
+    protocol_version: int,
+    **fields: object,
 ) -> dict:
-    """Build one bridge-to-native status, enforcing its required fields."""
-    if status_type not in STATUS_TYPES:
-        raise ValueError(f"unknown status type: {status_type}")
+    """Build one bridge-to-native status, enforcing its required fields.
+
+    The status set is the one *protocol_version* defines, so building a
+    ``speech_busy`` for a session that negotiated v1 fails here rather than on
+    the wire.  That is the point: a v1 reader treats an unknown status type as
+    a protocol error, so emitting one would break the peer the status exists to
+    inform.
+    """
+    permitted = status_types_for(protocol_version)
+    if status_type not in permitted:
+        known = status_types_for(MAX_SUPPORTED_VERSION)
+        detail = (
+            f"status {status_type} requires a newer protocol version than "
+            f"{protocol_version}"
+            if status_type in known
+            else f"unknown status type: {status_type}"
+        )
+        raise ValueError(detail)
     required = _STATUS_REQUIRED_FIELDS[status_type]
     missing = [name for name in required if name not in fields]
     if missing:
         raise ValueError(f"status {status_type} missing {missing}")
+    # Senders stay strict at every version.  The v2 relaxation is a *receiver*
+    # obligation -- read an unfamiliar code and surface it -- and it exists so a
+    # reader can understand a newer peer.  It is not licence to emit a code this
+    # build does not define, which would only ever be a typo.
     if status_type == "error" and fields["code"] not in ERROR_CODES:
         raise ValueError(f"unknown error code: {fields['code']}")
     return {
         "kind": "status",
         "type": status_type,
-        "protocol_version": PROTOCOL_VERSION,
+        "protocol_version": protocol_version,
         "session_id": session_id,
         "timestamp_ns": timestamp_ns,
         **fields,
     }
 
 
-def validate_status(message: Mapping[str, object], *, session_id: str) -> dict:
+def validate_status(
+    message: Mapping[str, object], *, session_id: str, protocol_version: int
+) -> dict:
     """Validate a status message as a native-side reader would.
 
-    Unknown status types are protocol errors rather than ignorable noise: v1
-    negotiated no optional-feature list, so an unrecognised type means the two
-    sides disagree about the protocol.
+    Unknown status *types* are protocol errors rather than ignorable noise: the
+    handshake negotiated no optional-feature list, so an unrecognised type means
+    the two sides disagree about the protocol itself.
+
+    Unknown *codes* are different, and v2 says so explicitly where v1 was
+    silent.  A code this reader does not recognise means the sender knows
+    something the reader does not, which is a reason to show the user rather
+    than to go quiet -- so from v2 an unrecognised code is accepted and passed
+    through, and the receiver must surface it as recoverable.  Under v1 it stays
+    a protocol error, because a v1 reader had no defined behaviour for one and
+    changing that retroactively would be inventing a guarantee v1 never made.
     """
     if message.get("kind") != "status":
         raise ProtocolError("malformed_frame", "not a status message")
     status_type = message.get("type")
-    if status_type not in STATUS_TYPES:
+    if status_type not in status_types_for(protocol_version):
         raise ProtocolError("malformed_frame", f"unknown status {status_type!r}")
-    if message.get("protocol_version") != PROTOCOL_VERSION:
+    if message.get("protocol_version") != protocol_version:
         raise ProtocolError(
             "unsupported_version",
-            f"status declares version {message.get('protocol_version')!r}",
+            f"status declares version {message.get('protocol_version')!r}, "
+            f"session negotiated {protocol_version}",
         )
     if message.get("session_id") != session_id:
         raise ProtocolError("malformed_frame", "status session_id does not match")
@@ -645,7 +731,11 @@ def validate_status(message: Mapping[str, object], *, session_id: str) -> dict:
         raise ProtocolError(
             "malformed_frame", f"status {status_type} missing {missing}"
         )
-    if status_type == "error" and message.get("code") not in ERROR_CODES:
+    if (
+        status_type == "error"
+        and protocol_version < 2
+        and message.get("code") not in ERROR_CODES
+    ):
         raise ProtocolError(
             "malformed_frame", f"unknown error code {message.get('code')!r}"
         )
@@ -682,6 +772,7 @@ __all__ = [
     "encode_audio_frame",
     "encode_message",
     "parse_pcm_description",
+    "status_types_for",
     "validate_control",
     "validate_hello",
     "validate_status",

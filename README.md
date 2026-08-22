@@ -434,9 +434,12 @@ Separately, opt-in hardware-touching diagnostics live under `scripts/repro_*.py`
 
 ### Native live bridge (M5)
 
-`scarecrow/native_bridge.py` implements the Python side of the version 1 live
-bridge: the child process the native macOS app launches and speaks to over
-inherited stdin/stdout pipes. `scarecrow/native_protocol.py` holds the
+`scarecrow/native_bridge.py` implements the Python side of the live bridge: the
+child process the native macOS app launches and speaks to over inherited
+stdin/stdout pipes. It serves protocol versions 1 and 2, chosen once at the
+handshake; every message it then reads or writes is stamped and checked against
+*that* version rather than against the newest one the build knows, so a v1
+client keeps working after the maximum moves. `scarecrow/native_protocol.py` holds the
 envelope — 4-byte big-endian length prefix, UTF-8 JSON body, base64 PCM
 payloads — kept separate because the protocol reserves the right to change the
 payload encoding without changing envelope semantics.
@@ -458,6 +461,14 @@ Two behaviours are worth knowing before reading the code:
   closed by the first frame actually accepted, or by a heartbeat, flush, or
   stop if the producer goes quiet — so a drop storm cannot amplify itself into
   a status storm, and no loss goes unreported.
+- **Speech-daemon backpressure is not a failure, and from v2 it does not read
+  like one.** A `speech_stack.client.Busy` means "skip this tick, take the
+  next"; anything else from the transcriber is a fault. v2 gives backpressure
+  its own `speech_busy` status carrying a cumulative `skipped_ticks`, so a
+  receiver can show a rate instead of an error. v1 has no such status and a v1
+  reader rejects unknown ones, so under a negotiated v1 the bridge keeps
+  reporting the skip as a recoverable `internal` error — a documented
+  limitation of that version, and the reason for the bump.
 
 Run the focused gates with:
 

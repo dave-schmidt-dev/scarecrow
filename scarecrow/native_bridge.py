@@ -16,7 +16,10 @@ Structure mirrors the two obligations that are easy to violate together:
   worker never reads the pipe, so a slow consumer cannot stall the producer:
   it can only cause a counted, surfaced drop.
 
-Normative source: ``docs/native/live-bridge-protocol.md`` (version 1).
+Normative source: ``docs/native/live-bridge-protocol.md`` (versions 1 and 2).
+The bridge serves both: the version is chosen once at the handshake and every
+message it reads or writes afterwards is stamped and checked against *that*
+version, never against the newest one this build knows.
 """
 
 from __future__ import annotations
@@ -31,10 +34,12 @@ from enum import StrEnum
 from typing import BinaryIO, Protocol
 
 import numpy as np
+from speech_stack import client
 
 from scarecrow.live_processing import APM_SAMPLE_RATE, NearFarFrameProcessor
 from scarecrow.native_protocol import (
     DEFAULT_QUEUE_CAPACITY,
+    MIN_SUPPORTED_VERSION,
     AudioFrame,
     Control,
     Discontinuity,
@@ -55,6 +60,12 @@ logger = logging.getLogger(__name__)
 #: Session id used for statuses emitted before a handshake has named one.
 #: Deliberately not stored as the bridge's session: see :meth:`_emit_error`.
 UNATTACHED_SESSION_ID = ""
+
+# Daemon backpressure (PM-3), the same tuple ``transcriber.py`` catches on.  A
+# ``Busy`` is a non-retryable "skip this tick, take the next one" and is normal
+# operation; every other daemon exception is a fault.  Catching both together is
+# what protocol v2 exists to stop.
+_BUSY: tuple[type[BaseException], ...] = (client.Busy,)
 
 INT16_FULL_SCALE = 32768.0
 DEFAULT_HEARTBEAT_TIMEOUT_S = 5.0
@@ -230,6 +241,19 @@ class LiveBridge:
         self._state = BridgeState.AWAITING_HELLO
         self._session_id: str | None = None
         self._pcm: PCMDescription | None = None
+        # Written once by the reader thread inside the handshake and read by
+        # the worker and heartbeat threads afterwards, exactly like
+        # ``_session_id``: one writer, and only before either other thread has
+        # anything to emit.
+        #
+        # Before the handshake there is no negotiated version, and the statuses
+        # that go out here are the ones reporting *why* it failed.  They are
+        # stamped with the lowest version this build speaks, on the grounds
+        # that a peer too old to read v2 can still read the error telling it
+        # so.  The protocol document does not say what to stamp pre-handshake;
+        # this is a choice, raised with the contract owner rather than left
+        # implicit.
+        self._protocol_version: int = MIN_SUPPORTED_VERSION
 
         self._outbox: deque[dict] = deque()
         self._outbox_lock = threading.Lock()
@@ -240,6 +264,7 @@ class LiveBridge:
         self.discontinuities = 0
         self.accepted_frames = 0
         self.processed_frames = 0
+        self.skipped_ticks = 0
         self.last_client_message_ns: int | None = None
         self._pending_break_reason: str | None = None
         self._batch: list[np.ndarray] = []
@@ -288,6 +313,7 @@ class LiveBridge:
                     status_type,
                     session_id=session_id,
                     timestamp_ns=self._clock(),
+                    protocol_version=self._protocol_version,
                     **fields,
                 )
             )
@@ -343,7 +369,11 @@ class LiveBridge:
             return
         if self._session_id is None:
             raise ProtocolError("malformed_frame", "control before hello")
-        control = validate_control(message, session_id=self._session_id)
+        control = validate_control(
+            message,
+            session_id=self._session_id,
+            protocol_version=self._protocol_version,
+        )
         handler = {
             "start": self._control_start,
             "pause": self._control_pause,
@@ -367,6 +397,10 @@ class LiveBridge:
             )
         hello = validate_hello(message)
         self._session_id = hello.session_id
+        # Set before the ack, so every message from the ack onward -- including
+        # the ack itself, which carries the same number -- is stamped with what
+        # was agreed rather than with what this build prefers.
+        self._protocol_version = hello.protocol_version
         self._pcm = hello.pcm
         self._processor = self._processor_factory(
             hello.pcm.sample_rate,
@@ -426,7 +460,12 @@ class LiveBridge:
     def _handle_audio(self, message: Mapping[str, object]) -> None:
         if self._session_id is None or self._pcm is None:
             raise ProtocolError("malformed_frame", "audio frame before hello")
-        frame = decode_audio_frame(message, session_id=self._session_id, pcm=self._pcm)
+        frame = decode_audio_frame(
+            message,
+            session_id=self._session_id,
+            pcm=self._pcm,
+            protocol_version=self._protocol_version,
+        )
         if self._state in (BridgeState.STOPPING, BridgeState.STOPPED):
             raise ProtocolError(
                 "malformed_frame",
@@ -663,11 +702,48 @@ class LiveBridge:
             self._batch.clear()
         try:
             text = self._transcribe(audio)
+        except _BUSY as exc:
+            # Backpressure, not a failure (PM-3).  The daemon declined this
+            # tick and the next one proceeds, so nothing is retried and no
+            # failure is counted -- the same treatment ``transcriber.py`` gives
+            # it for the TUI.  What differs is only how it reaches the peer.
+            with self._counter_lock:
+                self.skipped_ticks += 1
+                skipped = self.skipped_ticks
+            logger.info(
+                "speech daemon busy -- skipped this tick (%d skipped this session)",
+                skipped,
+            )
+            if self._protocol_version >= 2:
+                # ``source`` matches what the transcript would have carried, so
+                # a receiver can attribute the skip to the same stream it was
+                # waiting on rather than to the session at large.
+                self._emit("speech_busy", source="near", skipped_ticks=skipped)
+            else:
+                # A v1 peer has no status for this and treats an unknown type
+                # as a protocol error, so emitting ``speech_busy`` would break
+                # the client the status exists to inform.  v1 therefore keeps
+                # the conflation with a genuine fault -- a documented limitation
+                # of that version, not an accident, and the reason v2 exists.
+                # Surfaced rather than dropped either way: INV-6 forbids the
+                # silent skip, which is the one option not on the table.
+                self._emit_error(
+                    ProtocolError(
+                        "internal",
+                        f"speech daemon busy, tick skipped: {exc}",
+                        recoverable=True,
+                    )
+                )
+            return
         except Exception as exc:
-            # Daemon backpressure lands here.  v1's status table has no
-            # distinct code for "the speech daemon was Busy and this tick was
-            # skipped", so it is surfaced as a recoverable error rather than
-            # being swallowed, which INV-6 forbids.
+            # Everything that is not backpressure is a fault, and now says so.
+            # It stays recoverable because the bridge really does continue: the
+            # batch is already cleared and the next tick is unaffected.  What it
+            # does *not* claim is that repetition is harmless -- the bridge has
+            # neither a retry nor a circuit breaker, where ``transcriber.py``
+            # has both, so consecutive-failure policy belongs to whatever wires
+            # the real transcriber in (M8) and deliberately is not invented
+            # here.
             logger.warning("live bridge transcription failed: %s", exc)
             self._emit_error(
                 ProtocolError(
