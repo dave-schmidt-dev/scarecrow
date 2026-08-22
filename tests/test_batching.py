@@ -2422,3 +2422,52 @@ def test_reap_source_future_reaps_done_future() -> None:
     assert coordinator._mic_future is None
     assert done not in coordinator._batch_futures
     assert done not in coordinator._batch_meta
+
+
+# ---------------------------------------------------------------------------
+# The soft (VAD-boundary) sys path's own gate. The three suppression tests
+# above cover the force-flush call sites, and the pause_drain one comments
+# that its window-start behavior "mirrors _drain_sys_gate_and_submit's
+# return-before-swap" -- but nothing exercised _drain_sys_gate_and_submit
+# itself, so the reference the mirrors are checked against was the one thing
+# not being checked. These two drive the soft path directly.
+# ---------------------------------------------------------------------------
+
+
+def test_soft_drain_sys_suppresses_a_low_speech_buffer_and_holds_the_window() -> None:
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    coordinator._sys_batch_window_start = 4
+    # drain_to_silence returns a real buffer -- the VAD boundary was found and
+    # audio came back. The speech-ratio gate is what rejects it, which is the
+    # branch under test; a None drain would exit above the gate and prove
+    # nothing about it.
+    sys_cap = FakeRecorder(drain_to_silence_result=(AUDIO, _silence_energies()))
+
+    coordinator._soft_drain_sys(sys_cap, elapsed=20)
+
+    # FakeTranscriber does not dispatch on_transcript, so the call record --
+    # not the transcripts list -- is what shows whether audio reached it.
+    assert bindings.transcriber.calls == []
+    assert coordinator._sys_future is None
+    # Held, not advanced: the rejected span has to stay inside the next
+    # accepted batch's window. Advancing here would silently redate the
+    # following batch to start after audio that was never transcribed.
+    assert coordinator._sys_batch_window_start == 4
+
+
+def test_soft_drain_sys_submits_real_speech_and_advances_the_window() -> None:
+    # The other half: the gate must not be suppressing everything. Without
+    # this, deleting the accept path entirely would leave the test above green.
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    coordinator._sys_batch_window_start = 4
+    sys_cap = FakeRecorder(drain_to_silence_result=(AUDIO, _speech_energies()))
+
+    coordinator._soft_drain_sys(sys_cap, elapsed=20)
+
+    assert coordinator._sys_future is not None
+    _wait(coordinator._sys_future)
+    assert len(bindings.transcriber.calls) == 1
+    assert bindings.transcriber.calls[0]["source"] == "sys"
+    assert coordinator._sys_batch_window_start == 20
