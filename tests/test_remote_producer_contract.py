@@ -144,11 +144,16 @@ def _is_transferable(session_dir: Path) -> bool:
     """
     if (session_dir / ".active").exists():
         return False
+    transcript = session_dir / "transcript.jsonl"
+    if not transcript.exists():
+        # A start that failed before writing a transcript. "Never
+        # transferable" is the contract answer; raising here would make the
+        # absence of a file an error rather than a state, and R7 forbids the
+        # reader creating the file to find out.
+        return False
     events = [
         json.loads(line)
-        for line in (session_dir / "transcript.jsonl")
-        .read_text(encoding="utf-8")
-        .splitlines()
+        for line in transcript.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
     if not events:
@@ -158,6 +163,51 @@ def _is_transferable(session_dir: Path) -> bool:
         terminal.get("type") in TERMINAL_EVENT_TYPES
         and terminal.get("terminal") is True
     )
+
+
+def _sweep_once(session_dir: Path, record: dict) -> bool:
+    """R5.1: the iOS launch sweep's append-then-remove, modelling its guard.
+
+    Returns True when it appended a `session_abandoned` record.
+
+    The guard is "a terminal record exists *anywhere* in the transcript", not
+    "the transcript's last line is terminal" (agent-ios, `03f80f3`). The two
+    readings diverge on a torn append after a clean close: the last line stops
+    being terminal while a terminal record is still plainly there, and the
+    line-based reading would then append a second one and report a completed
+    session as abandoned. Clause 2's "exactly one terminal record" would rest
+    on no writer ever appending after `session_metrics` — true today, and not
+    a thing the guard should depend on.
+
+    An unrecognised terminal type also counts as present, for the same reason
+    the unknown-type rule cuts the protective way: the sweep may not
+    adjudicate a type it does not know, and the one move that makes an already
+    odd transcript worse is adding a second terminal record to it. Note this
+    is deliberately *more* permissive than `_is_transferable`, which requires
+    a known terminal type on the last line — "do not make it worse" and "I am
+    sure this is complete" are different questions and should not share a
+    predicate.
+    """
+    transcript = session_dir / "transcript.jsonl"
+    appended = False
+    if transcript.exists():
+        events = [
+            json.loads(line)
+            for line in transcript.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        if not any(event.get("terminal") is True for event in events):
+            with transcript.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            appended = True
+    # The marker goes last and unconditionally: the owner is dead in every
+    # branch. Ordering is the durability rule — a crash between the append and
+    # this leaves the retry with nothing to append, never a marker removed
+    # over a record that did not land.
+    (session_dir / ".active").unlink(missing_ok=True)
+    return appended
 
 
 def _write_marker(session_dir: Path, marker: dict) -> None:
@@ -747,7 +797,7 @@ class TransferPreconditionTests(TestCase):
         self.assertTrue(_is_transferable(self.session_dir))
         self.assertTrue((self.session_dir / "audio.wav.incomplete").exists())
 
-    def _append_abandoned(self, **overrides: object) -> None:
+    def _abandoned_record(self, **overrides: object) -> dict:
         event = {
             "type": "session_abandoned",
             "schema_version": 1,
@@ -760,8 +810,10 @@ class TransferPreconditionTests(TestCase):
             "swept_by": "ios.launch.sweep",
         }
         event.update(overrides)
-        with (self.session_dir / "transcript.jsonl").open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(event) + "\n")
+        return event
+
+    def _append_abandoned(self, **overrides: object) -> None:
+        _sweep_once(self.session_dir, self._abandoned_record(**overrides))
 
     def test_a_swept_session_transfers_on_its_abandoned_record(self) -> None:
         # The case R5 clause 2 stranded before `session_abandoned` existed: a
@@ -818,9 +870,11 @@ class TransferPreconditionTests(TestCase):
         # a session. R5 otherwise reads as though sweeping makes every session
         # eligible.
         (self.session_dir / "transcript.jsonl").unlink()
+        _write_marker(self.session_dir, {"pid": DEAD_PID, "session_id": SESSION_ID})
+        self.assertFalse(_sweep_once(self.session_dir, self._abandoned_record()))
         self.assertFalse((self.session_dir / ".active").exists())
-        with self.assertRaises(OSError):
-            _is_transferable(self.session_dir)
+        self.assertFalse((self.session_dir / "transcript.jsonl").exists())
+        self.assertFalse(_is_transferable(self.session_dir))
 
     def test_a_protected_session_may_be_permanently_ineligible_yet_undamaged(
         self,
@@ -843,11 +897,22 @@ class TransferPreconditionTests(TestCase):
         # leave the next sweep with nothing to append, or clause 2's "exactly
         # one terminal record" fails on the retry path.
         self._write_transcript(terminal=True)
+        _write_marker(self.session_dir, {"pid": DEAD_PID, "session_id": SESSION_ID})
         before = (self.session_dir / "transcript.jsonl").read_text()
-        already_terminal = json.loads(before.splitlines()[-1]).get("terminal") is True
-        self.assertTrue(already_terminal, "fixture must already end terminally")
-        # The sweep's guard: append only when no terminal record is present.
-        if not already_terminal:  # pragma: no cover - documents the guard
-            self._append_abandoned()
+        self.assertFalse(_sweep_once(self.session_dir, self._abandoned_record()))
         self.assertEqual((self.session_dir / "transcript.jsonl").read_text(), before)
+        # It still clears the marker: the owner is dead either way, and a
+        # sweep that declined to append but left the marker would strand a
+        # session that already has its terminal record.
+        self.assertFalse((self.session_dir / ".active").exists())
+        self.assertTrue(_is_transferable(self.session_dir))
+
+    def test_the_sweep_appends_when_no_terminal_record_is_present(self) -> None:
+        # The other side of the same guard. Without this the assertion above
+        # holds for a sweep that never appends anything at all, which would
+        # pass while sweeping was completely broken.
+        self._write_transcript(terminal=False)
+        _write_marker(self.session_dir, {"pid": DEAD_PID, "session_id": SESSION_ID})
+        self.assertTrue(_sweep_once(self.session_dir, self._abandoned_record()))
+        self.assertFalse((self.session_dir / ".active").exists())
         self.assertTrue(_is_transferable(self.session_dir))

@@ -81,6 +81,13 @@ The native writer also emits these typed events as applicable:
   `recoverable`; raw secrets and third-party responses are forbidden.
 - `note`: existing `NOTE`, `TASK`, or `CONTEXT` annotation shape.
 
+The terminal vocabulary is **two** types, not one.  `session_metrics` above is
+the only terminal record a *native writer* produces, but a remote producer's
+session may instead end in `session_abandoned` — written by the launch sweep
+for a session nothing closed, never by a writer.  Its shape and the rules
+governing it are R5.1; a reader implementing terminal handling from this
+section alone would build one that rejects most real iOS sessions.
+
 ## `.active` phases and cleanup
 
 `.active` is atomically replaced with JSON containing `pid`, `session_id`, and
@@ -188,6 +195,19 @@ device**, and the session is moved only after it is closed (R5).
 `producer.kind` is `mac` or `ios`.  `device_id` is a stable opaque identifier
 scoped to this app and this device; it is **not** a hardware serial, IDFV, phone
 number, or account identifier, and it never leaves the session directory.
+
+`device_id` is **optional in `session_start`, and its absence means the id did
+not persist** — R4.1's never-stamp-an-unpersisted-id rule applies here for the
+same reason it applies to the marker, with one difference that makes it sharper
+on iOS: `UserDefaults.set` returns nothing, and the read-back is answered from
+the in-memory cache, so a naive write-then-read cannot distinguish a persisted
+id from a volatile one.  A producer that cannot confirm the id landed omits the
+field.  It does not emit `null`, an empty string, or a fresh UUID.  A reader
+treats an absent `device_id` as "this producer could not identify itself", and
+in particular **never groups two sessions because both lack it** — absence is
+not a device.  The marker case degrades to a legacy shape that is evaluated
+locally and is correct; this one has no such fallback, and the available wrong
+answer — two id-less sessions read as the same producer — is silent.
 
 `sources` is the **declared source set**, a subset of `["near","far"]` in that
 order.  It states which WAV files this session is expected to contain: `near` →
@@ -443,6 +463,19 @@ Rules, each closing a specific failure:
   case needs: a crash after the append but before the marker removal leaves a
   session that already ends terminally, so the next sweep only removes the
   marker.  Clause 2's "exactly one" survives a sweep that runs twice.
+  The predicate is **a terminal record exists anywhere in the transcript**, not
+  "the transcript's last line is terminal".  The two diverge on a torn append
+  after a clean close: the last line stops being terminal while a terminal
+  record is still plainly present, and the line-based reading would append a
+  second one and report a completed session as abandoned.  Not reachable while
+  nothing appends after `session_metrics`, but clause 2's "exactly one" should
+  not also rest on that.  An **unrecognised** terminal type counts as present,
+  for the same reason the unknown-type rule cuts the protective way: the sweep
+  may not adjudicate a type it does not know, and the one move that makes an
+  already odd transcript worse is adding a second terminal record to it.  This
+  is deliberately more permissive than R5's transferability test, which
+  requires a *known* terminal type — "do not make it worse" and "I am sure this
+  is complete" are different questions and must not share a predicate.
 - **Observed bytes, never derived sample counts.**  `observed_bytes` comes from
   file length.  A sample count would be arithmetic over a header that was never
   patched, which is exactly the claim the sweep is not entitled to make.  The
