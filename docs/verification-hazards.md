@@ -642,6 +642,90 @@ audits a result that matches the hypothesis:
     Filed here rather than left to a re-run because a re-run is the standard
     remedy and would have worked, once, and taught nobody anything.
 
+30. **A coverage instrument that counts tests cannot see a subject that was
+    never compiled.**  This gate has two checks for a file on disk but absent
+    from a target's Compile Sources phase, and both were written about *test*
+    files: the declared count outruns the ran count, and
+    `native_declared_vs_ran.py` names the class.  Neither can see the same
+    mistake made to a **subject**.  No test file can name a type that is not in
+    the target, so none declares a case about it, so declared and ran agree — at
+    a smaller number that looks like the right one.  `AVAudioCaptureEngine.swift`
+    and `CaptureViewModel.swift` were outside `ScarecrowiOSTests` for the life of
+    the target, and the only symptom anyone had was "no test file mentions
+    these", which is exactly what a not-yet-tested file looks like.
+
+    The part worth copying is why nobody checked.  The engine's class comment
+    called it "the only part of the iOS client that a simulator cannot honestly
+    exercise" — a design rationale, and a true one about `start`, `stop` and the
+    real-time delivery path.  It was not true of the two decisions that had
+    settled in the same file, which are functions of a dictionary and of two
+    strings.  **A comment that accounts for an absence is the last thing that
+    will make anyone check whether the absence is the one it describes.**  It
+    did not have to be wrong to do the damage; it only had to be about
+    something adjacent.
+
+    The repair is `scripts/native_subject_in_test_target.py`, and its shape
+    matters more than its existence.  It carries an **allowlist with reasons**
+    instead of a threshold: three files are out, each with a sentence saying
+    why, and two of those sentences begin "not yet" — which turns them into
+    debts somebody can argue with rather than a silence nobody can.  It refuses
+    a *stale* allowlist entry, because an exemption outliving its file is one
+    the next file to take that name inherits for free.  And it holds both inputs
+    to a floor, since every way it can break — a renamed phase id, a glob that
+    matches nothing, a project-format change — produces an empty set, and an
+    empty set satisfies "every source is in the target" perfectly.  Same
+    self-defence 24's sink scanner needed, for the same reason: a checker whose
+    broken state is spelled like a clean tree.
+
+    Scoped to the iOS target.  `ScarecrowMac` has the identical hole and it is
+    unchecked, but the allowlist for it is a set of judgements about somebody
+    else's sources.  Found by agent-ios; noted here because 26 to 29 were
+    uncommitted in the shared tree when this landed, so whoever commits that
+    file commits this entry with it.
+
+30. **A gate edited in place while it is running, which reports on a script that
+    never existed.**  `bash` does not read a script into memory before executing
+    it; it reads and seeks as it goes.  So rewriting a running script in place —
+    same inode, which is what a plain `open(path, "w")` or `cat >` does — moves
+    every byte offset past the edit, and the interpreter resumes at an offset
+    that now points somewhere else.
+
+    Measured on this machine rather than recalled, because a claim about bash is
+    exactly the kind I have been getting wrong.  A two-second script rewritten
+    0.4s in:
+
+        A: start
+        REPLACED-TAIL-THIS-LINE-IS-MUCH-LONGER-THAN-THE-ORIGINAL-ONE
+        A: extra line added
+        A exit=0
+
+    It ran the **new** tail.  Not the version it started as, not an error, exit 0.
+    The same script replaced by writing a temp file and `mv`-ing it over was
+    untouched — a new inode, and the running process keeps its handle on the old
+    one.  That asymmetry is the whole remedy.
+
+    The occasion was live: `run_test_suite.sh` has an mtime eighteen seconds
+    inside a push of mine that was still in its pre-push hook, +24/−2 lines.
+    Three agents share this checkout, so "somebody is editing the gate" and
+    "somebody is running the gate" are not mutually exclusive states and nothing
+    coordinates them.
+
+    Two limits, and they are the interesting part.  I **cannot** say that push
+    executed hybrid content — my test edited a tiny script where bash had
+    certainly not read ahead, and a 400-line script may be buffered further.  The
+    honest finding is not "it was corrupted" but *it is not knowable from here
+    whether it was*, which for a verification instrument is the same problem.
+    And case A produced coherent output only because the replacement happened to
+    land on a line boundary; resume mid-line and bash executes whatever the tail
+    of one line plus the head of another spells, which would not look like this
+    at all.
+
+    Note where it sits relative to 28.  There, the gate certifies the tree rather
+    than the commit — the instrument is sound, the subject is misidentified.
+    Here the instrument itself is not a fixed object for the duration of its own
+    measurement.  28 makes the verdict apply to the wrong thing; 30 means there
+    was no single verdict-producing procedure to speak of.
+
 **14, 15 and 16 are one hazard seen three ways**, and the thread is worth naming
 because it is the part that predicts the next one.  In each, the instrument
 returned something *plausible* while not looking at the subject: the `elif`
