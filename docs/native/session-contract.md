@@ -517,6 +517,14 @@ Rules, each closing a specific failure:
   to sources using `session_start`, which is where the declaration lives.
 - **No `audio_closed`, no `clean_close`, no `elapsed`.**  The sweep does not
   know when the session ended, only when it was found.
+- **Equally ingestible is not equally closed** (agent-mac).  A terminal
+  `session_abandoned` may come from the phone's own launch sweep or from a
+  later sweep that gave up on a session an earlier one had already left; both
+  are R5-transferable, and neither is a clean close.  A reader MUST keep the
+  terminal record's *kind* available rather than collapsing every transferable
+  session into one state — "may be ingested" and "closed properly" are
+  different facts about a session, and anything that summarises an arriving
+  session for a human needs the second, not the first.
 - **`last_phase: null` never means "no phase was recorded".**  It means the
   sweep could not recover one, and the reason travels beside it in the optional
   `last_phase_unavailable` — `marker_read_failed` or `marker_unparsable`

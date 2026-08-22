@@ -21,6 +21,28 @@ copy until the Mac acknowledges.  There is no pairing step, no discovery, and no
 key management: both devices are already signed into the same account, and that
 account **is** the trust relationship.
 
+## iCloud is the first transport, not the only one
+
+David, deciding this: *"We can add other methods later.  But for now I want
+iCloud."*  So the design is layered on purpose, and the layering is worth
+keeping when a second transport arrives.
+
+**Transport-independent** — these hold for any mechanism that ever carries a
+session, and a new transport inherits them rather than restating them: sealing a
+closed session (T1), the chunk-and-manifest format and its verification (T2,
+T3), staging outside the recordings root with promotion by rename (T4), and
+copy-never-move with the sender retaining until acknowledged (T5).
+
+**iCloud-specific** — only these change when something else carries the bytes:
+where chunks are put, how the receiver is notified, and T6's answer to identity.
+T6 is the one that does not generalise at all: "both devices are on the same
+account" is a trust relationship iCloud provides for free, and a local-network
+transport would have to build one, which is what the withdrawn design spent all
+its complexity on.
+
+The practical consequence: adding a second transport later is implementing an
+upload/download pair and an identity story, not redesigning verification.
+
 ## Why this shape, given R6
 
 R6 says no session directory is created inside a ubiquity container, and no sync
