@@ -210,6 +210,52 @@ kill a background recorder with no notice and no chance to run a stop sequence,
 so for a meaningful share of real sessions the launch sweep **is** the close
 path, not a corner case.  Its results are surfaced in the UI rather than logged.
 
+## Data protection — an open decision, not a default
+
+**No protection class is declared anywhere in this target.**  Every file the
+capture client creates — the WAV, `transcript.jsonl`, the `.active` marker —
+inherits the container default, which for third-party app data is Class C,
+*Protected Until First User Authentication*.  That is correct for a background
+recorder by luck rather than by choice, and the luck runs out the moment anyone
+sets `com.apple.developer.default-data-protection`, which is the obvious
+hardening move for an app whose entire output is private conversation.  Writing
+this down so the next person makes it a decision.
+
+What each class does to a session in progress:
+
+| class | while recording, screen locks | at launch, before the first unlock after boot |
+| --- | --- | --- |
+| A — Complete | writes fail ~10s after lock | unreadable |
+| B — Protected Unless Open | open files keep writing; a closed file cannot be reopened | unreadable |
+| C — Until First User Authentication (today's default) | unaffected | unreadable |
+| D — None | unaffected | readable |
+
+Class B looks like the tailored answer for a recorder — the WAV is opened while
+unlocked and stays open for the session's life — and **it is the marker, not the
+audio, that breaks first.**  `.active` is written with `.atomic`, so it is
+created and closed on every phase change and reopened by the launch sweep.
+Under B, a phase stamp taken while locked lands in a file the sweep cannot read
+afterwards.  Anyone evaluating B needs to change how the marker is written
+before they evaluate anything else.
+
+The failure is survivable rather than destructive, and only since the sweep
+started distinguishing "could not read it" from "has no terminal record": an
+unreadable transcript now holds the session and surfaces it, where before it
+would have appended a terminal record to a session nothing had looked at.  A
+protection class is still not something to switch on and find out.
+
+Choosing one is a security-posture decision with an entitlement attached and a
+real cost to the user — for a recorder, more protection means more ways for a
+recording in progress to stop — so it is left to the project owner rather than
+settled here.
+
+(Class C's behaviour before the first unlock after boot is stated here from the
+class's definition — it behaves as Complete Protection except that the key
+survives later locks — rather than from a primary source that addresses the
+pre-first-unlock case directly.  It also barely matters in practice: iOS does
+not relaunch an app into the background for audio, so reaching that state needs
+a launch path this app does not have.)
+
 ## Device identity
 
 `producer.device_id` and the marker's `owner_device.id` are the same per-install
