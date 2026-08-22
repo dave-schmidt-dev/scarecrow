@@ -218,6 +218,78 @@ final class SessionRecoveryTests: XCTestCase {
     /// If the record cannot be written, the marker stays. A session that is
     /// both unprotected and has no terminal record is the one state a receiver
     /// cannot tell apart from a truncated transfer.
+    /// The guard is "a terminal record is present", not "a terminal record of a
+    /// type I recognise is present".  The sweep is not entitled to adjudicate a
+    /// type it does not know, and the only thing it could do about one — append
+    /// a second terminal record — is strictly worse than leaving it alone.
+    func testAnUnrecognisedTerminalTypeStillCountsAsATerminalRecord() throws {
+        let directory = try makeSession("2026-08-21_12-10-00")
+        let transcript = directory.appendingPathComponent("transcript.jsonl")
+        try #"""
+        {"type":"session_start","schema_version":1}
+        {"type":"session_finalized","schema_version":2,"terminal":true}
+        """#.write(to: transcript, atomically: true, encoding: .utf8)
+
+        let reclaimed = SessionRecovery.sweep(recordingsRoot: root)
+
+        XCTAssertEqual(reclaimed.first?.disposition, .alreadyTerminal)
+        // Terminal, but not *metrics* — the caller is told what was found, not
+        // that it was understood.
+        XCTAssertEqual(reclaimed.first?.hasTerminalMetrics, false)
+        XCTAssertEqual(try transcriptLines(in: directory).count, 2)
+    }
+
+    /// A torn append inside a multi-byte character makes the file invalid
+    /// UTF-8.  Decoded as one string it reads as empty, empty reads as "no
+    /// terminal record", and that is the one wrong answer with a write attached
+    /// to it: a second terminal record on a session that closed cleanly.
+    func testATornMultibyteAppendDoesNotBlindTheSweepToTheWholeTranscript() throws {
+        let directory = try makeSession("2026-08-21_12-15-00")
+        let transcript = directory.appendingPathComponent("transcript.jsonl")
+        var bytes = Data(#"""
+        {"type":"session_start","schema_version":1}
+        {"type":"session_metrics","schema_version":1,"terminal":true}
+        {"type":"transcript","text":"caf
+        """#.utf8)
+        // The leading byte of "é", written; its continuation byte, not.
+        bytes.append(contentsOf: [0xC3])
+        try bytes.write(to: transcript)
+        XCTAssertNil(
+            try? String(contentsOf: transcript, encoding: .utf8),
+            "the fixture has to be undecodable as a whole, or it proves nothing"
+        )
+
+        let reclaimed = SessionRecovery.sweep(recordingsRoot: root)
+
+        XCTAssertEqual(reclaimed.first?.disposition, .alreadyTerminal)
+        XCTAssertEqual(reclaimed.first?.hasTerminalMetrics, true)
+        // Byte-identical: the sweep had nothing to add, and "nothing" is
+        // checkable without decoding a file the test deliberately made
+        // undecodable.
+        XCTAssertEqual(try Data(contentsOf: transcript), bytes)
+    }
+
+    /// "Could not read it" is not "has none".  A transcript that cannot be read
+    /// but can be written is the exact shape where collapsing the two appends a
+    /// terminal record to a session nothing looked at.
+    func testAnUnreadableTranscriptIsHeldRatherThanAppendedTo() throws {
+        let directory = try makeSession("2026-08-21_12-20-00")
+        let transcript = directory.appendingPathComponent("transcript.jsonl")
+        // Write-only: the read fails, the append would have succeeded.
+        try FileManager.default.setAttributes([.posixPermissions: 0o222], ofItemAtPath: transcript.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: transcript.path)
+        }
+
+        let reclaimed = SessionRecovery.sweep(recordingsRoot: root)
+
+        XCTAssertEqual(reclaimed.first?.disposition, .transcriptUnreadable("transcript_read_failed"))
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: directory.appendingPathComponent(".active").path),
+            "a session nothing could read keeps its protection"
+        )
+    }
+
     func testAFailedRecordLeavesTheMarkerStanding() throws {
         let directory = try makeSession("2026-08-21_11-58-00")
         let transcript = directory.appendingPathComponent("transcript.jsonl")

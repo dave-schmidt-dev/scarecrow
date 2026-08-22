@@ -112,6 +112,11 @@ private struct InterruptedSessionList: View {
             // INV-6: the one outcome the user has to act on, because the
             // session stays protected until it can be written down.
             return "Could not be written down — still held. Last phase: \(phase)."
+        case .transcriptUnreadable:
+            // Also actionable, and for a worse reason than a failed write: the
+            // session is held because nothing could tell whether it had already
+            // finished.
+            return "Its record could not be read — still held. Last phase: \(phase)."
         case .noTranscript:
             return "Never started recording. Nothing was captured."
         case .alreadyTerminal:

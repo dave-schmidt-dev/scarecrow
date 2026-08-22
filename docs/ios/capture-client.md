@@ -164,6 +164,42 @@ A crash mid-write can leave a transcript line with no terminator.  The record is
 separated from it rather than appended onto it: the fragment stays a visible
 fragment instead of silently merging with, and destroying, both records.
 
+The guard reads *the transcript*, not its last line, and that distinction has
+teeth.  "Is a terminal record present?" and "is the last line terminal?" agree
+in every case that is not a defect, and diverge exactly when a torn append
+follows a clean close — where the second question answers "no" and the sweep
+appends a *second* terminal record, reporting a completed session as abandoned.
+Nothing appends after `session_metrics` today, so this is not currently
+reachable; the contract's "exactly one terminal record" rests on this predicate,
+and it should not also rest on that staying true.
+
+For the same reason the transcript is read as bytes and parsed one line at a
+time.  Decoding the file as a single UTF-8 string fails on *any* invalid byte in
+it, so one torn append inside a multi-byte character would make the entire
+transcript read as empty — and empty reads as "no terminal record", which is the
+one wrong answer with a write attached to it.  The damage a torn line can do has
+to stop at that line.  No writer here emits non-ASCII into the transcript today;
+every one of them will the moment transcript text lands, and the failure would
+have arrived with it.
+
+**A transcript that exists but cannot be read is its own outcome, not a missing
+one.**  "Could not read it" is not "has none", and a transcript can be
+unreadable while still being writable — a wrong protection class, a permissions
+change, a bad block.  Collapsing the two appends a terminal record to a session
+nothing ever looked at.  Such a session is held: no append, marker left
+standing, surfaced for a decision.  It joins the failed-write case as a session
+that is permanently ineligible to transfer **without being damaged** — which is
+a state any transfer design has to handle, because reading "has a marker" as
+"still recording" waits forever on it.
+
+An unrecognised terminal type counts as a terminal record present.  The sweep is
+not entitled to adjudicate a type it does not know, and the only thing it could
+do about one — add a second terminal record — is strictly worse than leaving it
+alone.  Note this makes the sweep's guard deliberately *more permissive* than
+the transferability test, which requires a known terminal type: "do not make
+this worse" and "I am sure this is complete" are different questions, and one
+predicate answering both is how one of them silently becomes wrong.
+
 A session with no `transcript.jsonl` at all is a failed start, not a session.  It
 gets no invented transcript — one whose only event is terminal is a shape no
 reader should have to accept — but it does lose its marker, because its owner is

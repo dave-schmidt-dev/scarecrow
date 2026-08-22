@@ -16,6 +16,21 @@ public enum SweepDisposition: Equatable, Sendable {
     /// session that is both unprotected and has no terminal record is the one
     /// state nobody downstream can tell apart from a truncated transfer.
     case recordFailed(String)
+    /// `transcript.jsonl` exists but could not be read, so whether it already
+    /// ends terminally is unknown.  Nothing is appended and the marker stays:
+    /// appending to a transcript you cannot read is the one move that can
+    /// destroy evidence rather than merely fail to add to it.
+    case transcriptUnreadable(String)
+}
+
+/// Whether the transcript already ends terminally — and the third answer, which
+/// `String?` cannot carry.  "Could not read it" is not "has none", and
+/// collapsing the two makes the sweep append a second terminal record to a
+/// session it never actually looked at.
+private enum TerminalRecord: Equatable {
+    case present(String)
+    case absent
+    case unreadable(String)
 }
 
 /// A session directory found holding an `.active` marker at launch.
@@ -92,7 +107,7 @@ public enum SessionRecovery {
                 .filter { $0.hasSuffix(".\(WAVWriter.incompleteSuffix)") }
                 .map { String($0.dropLast(WAVWriter.incompleteSuffix.count + 1)) }
                 .sorted()
-            let terminal = terminalRecordType(in: directory)
+            let terminal = terminalRecord(in: directory)
 
             let disposition = record(
                 in: directory,
@@ -109,7 +124,7 @@ public enum SessionRecovery {
                     sessionID: directory.lastPathComponent,
                     lastPhase: phase,
                     hasIncompleteFiles: !incomplete.isEmpty,
-                    hasTerminalMetrics: terminal == "session_metrics",
+                    hasTerminalMetrics: terminal == .present("session_metrics"),
                     disposition: disposition
                 )
             )
@@ -119,6 +134,7 @@ public enum SessionRecovery {
             // protected nor closed — strictly the worst of the two states, and
             // the one a receiver cannot tell from a truncated transfer.
             if case .recordFailed = disposition { continue }
+            if case .transcriptUnreadable = disposition { continue }
             try? manager.removeItem(at: marker)
         }
         return reclaimed
@@ -127,7 +143,7 @@ public enum SessionRecovery {
     /// Appends the terminal record, unless the session already has one.
     private static func record(
         in directory: URL,
-        terminal: String?,
+        terminal: TerminalRecord,
         lastPhase: String?,
         contents: [String],
         incompleteFiles: [String],
@@ -136,7 +152,11 @@ public enum SessionRecovery {
         // Idempotence, and the died-between-metrics-and-marker case in one
         // check: a sweep that ran, wrote, and crashed before removing the marker
         // must not write a second terminal record when it runs again.
-        if terminal != nil { return .alreadyTerminal }
+        switch terminal {
+        case .present: return .alreadyTerminal
+        case let .unreadable(reason): return .transcriptUnreadable(reason)
+        case .absent: break
+        }
         let transcript = directory.appendingPathComponent("transcript.jsonl")
         guard FileManager.default.fileExists(atPath: transcript.path) else { return .noTranscript }
 
@@ -199,7 +219,7 @@ public enum SessionRecovery {
         return byte
     }
 
-    /// The type of the transcript's terminal record, or nil if it has none.
+    /// Whether the transcript already ends terminally.
     ///
     /// R5.1's guard is "append only if no terminal record is already present",
     /// and reading only the final line answers a narrower question: whether the
@@ -207,26 +227,40 @@ public enum SessionRecovery {
     /// terminal record — a torn append, or any writer added later — and they
     /// differ in the damaging direction, because the sweep would then append a
     /// second terminal record to a session that closed cleanly, break R5
-    /// clause 2, and report a complete session as abandoned.  Nothing here
-    /// appends after `session_metrics` today; the guard is what "exactly one"
-    /// rests on, so it should not also rest on that staying true.  Scanned
-    /// backward because the terminal record is the last line in every case
-    /// that is not a defect.
-    private static func terminalRecordType(in directory: URL) -> String? {
+    /// clause 2, and report a complete session as abandoned.  Scanned backward
+    /// because the terminal record is the last line in every case that is not a
+    /// defect.
+    ///
+    /// Read as bytes and parsed per line, never decoded as one string.
+    /// `String(contentsOf:encoding:.utf8)` fails on *any* invalid UTF-8 in the
+    /// file, so a single torn append inside a multi-byte character would make
+    /// the whole transcript read as empty — and empty reads as "no terminal
+    /// record", which is the one wrong answer with a write attached to it.  The
+    /// blast radius of a torn line has to be that line.  (No iOS writer emits
+    /// non-ASCII into the transcript today; every one of them will the moment
+    /// transcript text lands, and the failure would arrive with it.)
+    ///
+    /// `JSONSerialization` is given the raw bytes rather than a decoded string
+    /// so that "not valid UTF-8" and "not valid JSON" reach the same place: a
+    /// line that is neither is skipped, not promoted into a verdict.
+    private static func terminalRecord(in directory: URL) -> TerminalRecord {
         let transcript = directory.appendingPathComponent("transcript.jsonl")
-        guard let text = try? String(contentsOf: transcript, encoding: .utf8) else { return nil }
-        for line in text.split(separator: "\n").reversed() {
+        guard FileManager.default.fileExists(atPath: transcript.path) else { return .absent }
+        guard let data = try? Data(contentsOf: transcript) else {
+            return .unreadable("transcript_read_failed")
+        }
+        for line in data.split(separator: 0x0A).reversed() {
             // An unrecognised terminal type still counts as a terminal record
             // present.  The sweep is not entitled to adjudicate a type it does
             // not know, and adding a second one is the only move that makes an
             // already-odd transcript worse.
-            guard let event = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+            guard let event = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
                   event["terminal"] as? Bool == true,
                   let type = event["type"] as? String
             else { continue }
-            return type
+            return .present(type)
         }
-        return nil
+        return .absent
     }
 
     private static func iso8601(_ date: Date) -> String {
