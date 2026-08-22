@@ -6,8 +6,13 @@ Sixteen times in one night, this project produced a verdict from an instrument
 that was not looking at the thing being tested.  Most were believed; a few were
 caught within a commit of being acted on, and those are kept in the list rather
 than filed separately, because when somebody looked is not a property of the
-mistake.  A running count of which is which rots — that it is a long list is
-the point.
+mistake.  A running count of which is which used to sit here and was
+wrong after three of the last four edits, so it is gone: the split asks a
+question this file cannot answer.  "Caught in time" is knowable only when
+somebody recorded the catch, and the ones nobody caught are by construction the
+ones missing from the list.  Caught-over-recorded measures how well we write
+things down and reads as how well we catch things — which is instance 8 pointed
+at this file.  That the list is long is the point.
 
 The cost of catching one is under a minute — `grep` the mutated file, read the
 count the runner printed, check which branch emitted the message.  The expensive
@@ -196,6 +201,24 @@ audits a result that matches the hypothesis:
     nothing, here it never applied.  The check is to assert the tamper landed —
     the new state present, the old state gone, and an unrelated metric unmoved —
     before reading the verdict at all.
+
+**14, 15 and 16 are one hazard seen three ways**, and the thread is worth naming
+because it is the part that predicts the next one.  In each, the instrument
+returned something *plausible* while not looking at the subject: the `elif`
+short-circuit ran a real check on the wrong branch, `found is not None` succeeded
+on most of a file, and a `sed` that matched nothing produced a control and a
+treatment that were the same run.  Read separately they are three unrelated
+mistakes by three mechanisms.  Read together they are one question — *did the
+instrument look at the thing?* — and the individual proofs are what make the
+general claim credible, which is why they stay as four entries rather than one.
+
+The fix that falls out is not more skepticism, which has no stopping rule.  It is
+that **the intervention's landing must be asserted separately from the verdict**.
+What ended the check in 14 was that the number moved and the checker stopped;
+"I made it fail" is terminal in a way "it passed" never is, so nobody asks the
+next question.  Assert that the change landed — new state present, old state
+gone, unrelated metrics unmoved — as its own step, and there is something left
+to check after the failure arrives.
 
 ## When the machine, not the change, is what broke
 
