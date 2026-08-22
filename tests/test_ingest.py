@@ -21,6 +21,7 @@ from scarecrow.ingest import (
     SEVERITY_ERROR,
     SEVERITY_WARNING,
     Finding,
+    _unreadable_marker,
     inspect_session,
 )
 
@@ -1192,3 +1193,65 @@ def test_the_reserved_reason_is_carried_like_any_other(tmp_path: Path) -> None:
     assert report.unreadable_files == {"audio.wav": "invalid"}
     assert _codes(report.warnings) == ["unreadable_at_sender"]
     assert report.eligible
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "audio[1].wav",
+        "audio[!x].wav",
+        "take*.wav",
+        "take?2.wav",
+    ],
+)
+def test_a_marker_is_found_by_name_not_by_pattern(
+    tmp_path: Path, filename: str
+) -> None:
+    """The lookup must not read the file's own name as a glob.
+
+    Called directly, because this is a property of the helper rather than of
+    any path through `inspect_session`: today's two call sites pass fixed
+    names — `SOURCE_FILENAMES`' two values and the literal `transcript.jsonl`
+    — and none of them contains a metacharacter, so no session directory can
+    currently reach this. The signature takes an arbitrary `filename` and the
+    marker's whole purpose is to survive a name the *sender* chose, so the
+    first caller handed a manifest-derived name reopens it. Pinned at the
+    helper so that caller finds it closed.
+
+    `[...]` is the case that actually loses data: it becomes a character class
+    and matches nothing. `*` and `?` over-match and are then caught by the
+    `startswith` filter, so they were never wrong — they are here to keep the
+    test honest about which metacharacter did the damage rather than implying
+    all four were broken.
+    """
+    (tmp_path / f"{filename}.unreadable.io").write_text("")
+
+    reason, findings = _unreadable_marker(tmp_path, filename)
+
+    # Mutant: restoring `session_dir.glob(prefix + "*")` fails the two
+    # bracketed cases with `reason is None` — the marker on disk, unreported.
+    assert reason == "io"
+    # The helper reports only what it can see from the marker set. Whether a
+    # file *also* sits beside it is `_measure`'s call and produces
+    # `unreadable_marker_contradicted` there, so a clean read is silent here.
+    assert findings == []
+
+
+def test_a_missing_session_directory_is_reported_not_raised(tmp_path: Path) -> None:
+    """`inspect_session` probes the transcript before anything proves the
+    directory exists, and this module answers in findings, never exceptions.
+
+    The order is what makes this reachable: the first statement builds
+    `session_dir / "transcript.jsonl"`, finds `is_file()` False — which a
+    nonexistent parent also gives — and goes straight to the marker lookup.
+    `glob` returns empty for a directory that is not there; `iterdir` raises.
+    Swapping one for the other without a guard converts a silent data loss
+    into a crash on the caller's first bad path, which is a worse trade than
+    the bug it fixes.
+    """
+    report = inspect_session(tmp_path / "never-transferred", recordings_dir=tmp_path)
+
+    # Mutant: dropping the `except OSError` raises FileNotFoundError here
+    # rather than returning a report at all.
+    assert not report.eligible
+    assert _codes(report.errors) == ["no_transcript"]

@@ -306,11 +306,29 @@ def _unreadable_marker(
     """
     findings: list[Finding] = []
     prefix = filename + UNREADABLE_MARKER_SUFFIX
+    # ``iterdir`` rather than ``glob``: ``prefix`` is built from a filename the
+    # *sender* chose, and ``glob`` reads ``[``, ``]``, ``*`` and ``?`` in a
+    # pattern as syntax. ``audio[1].wav`` turns ``[1]`` into a character class,
+    # matches nothing, and loses a marker sitting on disk -- reporting the file
+    # as ordinarily missing, which is the single outcome §T10 exists to
+    # prevent. Escaping the prefix would also close it; iterating removes the
+    # pattern surface rather than relying on the escape being re-applied every
+    # time this line is edited.
+    #
     # Sorted so a directory holding more than one marker reports them in a
     # stable order rather than in readdir order, which varies by filesystem.
-    markers = sorted(
-        path for path in session_dir.glob(prefix + "*") if path.name.startswith(prefix)
-    )
+    try:
+        markers = sorted(
+            path for path in session_dir.iterdir() if path.name.startswith(prefix)
+        )
+    except OSError:
+        # ``glob`` returned empty for a directory that is missing or cannot be
+        # listed, and this module reports through findings rather than raising
+        # -- ``inspect_session`` probes ``transcript.jsonl`` and reaches here
+        # before anything has established the directory exists. Preserving the
+        # empty result keeps that contract; the caller's own probe of the file
+        # is what reports the condition.
+        return None, findings
     if not markers:
         return None, findings
 
