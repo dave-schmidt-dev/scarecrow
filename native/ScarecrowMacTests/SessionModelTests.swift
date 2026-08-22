@@ -545,6 +545,10 @@ final class SessionModelTests: XCTestCase {
         return found
     }
 
+    /// The recursion ceiling, shared by all three walks and by `offers`.
+    /// The reasoning behind the number is on `walk` below.
+    private static let depthCap = 60
+
     private static func walk(_ value: Any, depth: Int, into found: inout Set<String>) {
         // Generous, because the cost of being wrong is asymmetric: an
         // identifier sits ~5 levels under its own ModifiedContent, and nesting
@@ -559,7 +563,7 @@ final class SessionModelTests: XCTestCase {
         // turned all four of these red at once. It bounds recursion; it is not
         // an error condition, and the missing-identifier message below carries
         // the warning instead.
-        guard depth <= 60 else { return }
+        guard depth <= depthCap else { return }
         if let string = value as? String {
             found.insert(string)
             return
@@ -597,7 +601,7 @@ final class SessionModelTests: XCTestCase {
     }
 
     private static func walkValues<T>(_ value: Any, depth: Int, into found: inout [T]) {
-        guard depth <= 60 else { return }
+        guard depth <= depthCap else { return }
         if value is SessionModel { return }
         if let match = value as? T {
             found.append(match)
@@ -625,13 +629,13 @@ final class SessionModelTests: XCTestCase {
     private func firstReachableValue<T>(
         _ view: some View, as type: T.Type, where matches: (T) -> Bool
     ) -> T? {
-        Self.firstValue(view, depth: 0, matches: matches)
+        Self.firstValue(view, depth: 0, cap: Self.depthCap, matches: matches)
     }
 
     private static func firstValue<T>(
-        _ value: Any, depth: Int, matches: (T) -> Bool
+        _ value: Any, depth: Int, cap: Int, matches: (T) -> Bool
     ) -> T? {
-        guard depth <= 60 else { return nil }
+        guard depth <= cap else { return nil }
         if value is SessionModel { return nil }
         if let candidate = value as? T {
             // Deliberately does not descend into a non-matching candidate, so
@@ -639,11 +643,11 @@ final class SessionModelTests: XCTestCase {
             return matches(candidate) ? candidate : nil
         }
         if let view = value as? any View, let body = view.probeBody,
-            let hit: T = firstValue(body, depth: depth + 1, matches: matches) {
+            let hit: T = firstValue(body, depth: depth + 1, cap: cap, matches: matches) {
             return hit
         }
         for child in Mirror(reflecting: value).children {
-            if let hit: T = firstValue(child.value, depth: depth + 1, matches: matches) {
+            if let hit: T = firstValue(child.value, depth: depth + 1, cap: cap, matches: matches) {
                 return hit
             }
         }
@@ -663,10 +667,56 @@ final class SessionModelTests: XCTestCase {
     }
 
     /// Just the accessibility identifiers among them.
-    private func identifiers(_ view: some View) -> Set<String> {
-        reachableStrings(view).filter {
+    ///
+    /// Takes `Any` rather than `some View` because the reachability cases below
+    /// hold a heterogeneous list -- `SessionView`, `MenuBarStatusView` and
+    /// `SettingsView` are unrelated types -- and the walk underneath has always
+    /// been `Any`-based anyway.
+    private func identifiers(in view: Any) -> Set<String> {
+        var found = Set<String>()
+        Self.walk(view, depth: 0, into: &found)
+        return found.filter {
             $0.hasPrefix("session-") || $0.hasPrefix("menu-") || $0.hasPrefix("settings-")
         }
+    }
+
+    /// Whether one particular identifier is reachable, stopping at the first hit.
+    ///
+    /// Sound for the same reason `firstReachableValue` is: the claim is that a
+    /// named control is present, and one occurrence settles it. The absence half
+    /// cannot use this and does not -- an early exit can confirm something is
+    /// there, never that nothing is.
+    ///
+    /// This walk also cuts at `SessionModel`, which `identifiers(in:)` does not.
+    /// That only tightens the claim: identifier constants are declared in the
+    /// view layer and never held by the model, so cutting removes paths along
+    /// which a hit would have proved nothing about what the view renders.
+    ///
+    /// Deepens in steps instead of running one search at the full cap, which is
+    /// not a micro-optimisation. Measured on `SettingsView`, finding
+    /// `settings-recordings-directory` costs 0.002s with a limit of 20 and
+    /// 3.382s with a limit of 60 -- and the identifier itself sits at depth 20,
+    /// unreachable at 15. The extra three seconds buy nothing: they are spent in
+    /// `Form` subtrees that a depth-first walk falls into *before* it reaches the
+    /// field, and that a shallower limit simply turns back from. Depth-first
+    /// order is not breadth order, so a shallow answer can sit behind a deep
+    /// detour.
+    ///
+    /// Re-walking the shallow levels on each pass is the price. It is small,
+    /// because each pass visits what the previous one did plus one level more,
+    /// so the total is a constant factor over the pass that finally succeeds --
+    /// and it is bounded by the same cap, so nothing reachable before becomes
+    /// unreachable now.
+    private func offers(_ identifier: String, in view: Any) -> Bool {
+        // The last limit is always the cap itself, whatever the cap is, so this
+        // can never conclude "not here" from a shallower sweep than the walkers.
+        var limits = Array(stride(from: 10, to: Self.depthCap, by: 10))
+        limits.append(Self.depthCap)
+        for limit in limits {
+            let hit: String? = Self.firstValue(view, depth: 0, cap: limit) { $0 == identifier }
+            if hit != nil { return true }
+        }
+        return false
     }
 
     /// Where each identifier should appear, and where it must not.
@@ -675,18 +725,25 @@ final class SessionModelTests: XCTestCase {
     /// attached every control unconditionally -- offering Pause during
     /// playback, Recover when nothing is broken -- would satisfy every
     /// present-case here.
+    ///
+    /// Both halves hand over the view itself rather than a finished
+    /// `Set<String>`, so that each test walks it the way its own claim allows.
+    /// Returning the set forced the exhaustive walk on both halves, and the
+    /// presence half was paying about thirteen seconds for an answer it could
+    /// have had at the first hit -- the same 181,304-paths-to-the-same-binding
+    /// problem `firstReachableValue` was added for, in a different view.
     private struct Reachability {
         let identifier: String
-        let presentIn: () -> Set<String>
-        let absentIn: (() -> Set<String>)?
+        let presentIn: () -> Any
+        let absentIn: (() -> Any)?
     }
 
     private func reachabilityCases() -> [Reachability] {
-        func session(_ phase: SessionPhase) -> () -> Set<String> {
-            { self.identifiers(SessionView(model: self.model(in: phase))) }
+        func session(_ phase: SessionPhase) -> () -> Any {
+            { SessionView(model: self.model(in: phase)) }
         }
-        func menu(_ phase: SessionPhase) -> () -> Set<String> {
-            { self.identifiers(MenuBarStatusView(model: self.model(in: phase))) }
+        func menu(_ phase: SessionPhase) -> () -> Any {
+            { MenuBarStatusView(model: self.model(in: phase)) }
         }
         return [
             // Always offered; `.disabled()` governs whether they are usable,
@@ -706,7 +763,7 @@ final class SessionModelTests: XCTestCase {
             .init(identifier: SessionAccessibilityID.menuStop,
                   presentIn: menu(.recording), absentIn: nil),
             .init(identifier: SessionAccessibilityID.recordingsDirectory,
-                  presentIn: { self.identifiers(SettingsView(model: self.model(in: .ready))) },
+                  presentIn: { SettingsView(model: self.model(in: .ready)) },
                   absentIn: nil),
 
             // Offered only in the state that can act on them.
@@ -733,14 +790,14 @@ final class SessionModelTests: XCTestCase {
     func testEveryIdentifierIsAttachedInTheStateThatOffersIt() {
         for reachability in reachabilityCases() {
             XCTAssertTrue(
-                reachability.presentIn().contains(reachability.identifier),
+                offers(reachability.identifier, in: reachability.presentIn()),
                 """
                 \(reachability.identifier) is declared but not reachable in the \
                 state that offers it. Either the .accessibilityIdentifier is \
                 gone from ScarecrowViews.swift, or the control it labels is no \
                 longer in the hierarchy. If the modifier is plainly still \
                 there, suspect the walk's depth cap before suspecting SwiftUI: \
-                deeper nesting pushes an identifier past 60 levels and this \
+                deeper nesting pushes an identifier past \(Self.depthCap) levels and \
                 reads exactly the same as absence.
                 """)
         }
@@ -750,7 +807,7 @@ final class SessionModelTests: XCTestCase {
         for reachability in reachabilityCases() {
             guard let absentIn = reachability.absentIn else { continue }
             XCTAssertFalse(
-                absentIn().contains(reachability.identifier),
+                identifiers(in: absentIn()).contains(reachability.identifier),
                 """
                 \(reachability.identifier) is reachable in a state that cannot \
                 act on it -- the control is attached unconditionally where it \
