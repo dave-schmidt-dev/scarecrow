@@ -181,7 +181,18 @@ def test_swift_testing_is_detected_because_neither_counter_can_see_it(tmp_path) 
         "@Test func somethingIsTrue() { #expect(true) }\n", encoding="utf-8"
     )
 
+    lookalike = tmp_path / "lookalike"
+    lookalike.mkdir()
+    (lookalike / "T.swift").write_text(
+        "@TestScoped final class T: XCTestCase { func testOne() {} }\n",
+        encoding="utf-8",
+    )
+
     assert _count("native_uses_swift_testing", str(xctest_only)) == 0
+    # This branch is a hard push-blocker, so a macro that merely shares the
+    # prefix must not trip it -- stopping someone's work over a name that looks
+    # like the thing is a worse failure than the one being guarded against.
+    assert _count("native_uses_swift_testing", str(lookalike)) == 0
     # Both counters would stay consistent while the @Test cases went entirely
     # unmeasured, so the gate has to refuse rather than report a pass it
     # cannot substantiate.

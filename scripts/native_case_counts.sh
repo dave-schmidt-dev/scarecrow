@@ -50,7 +50,11 @@ native_ran_cases() {
 # does not match. Both counts would stay consistent while the new cases went
 # unmeasured, so the gate refuses instead of passing something it cannot count.
 native_uses_swift_testing() {
-  if grep -rqE '^[[:space:]]*@Test' --include='*.swift' "$1" 2> /dev/null; then
+  # The trailing class matters: without it this matches @TestScoped and any
+  # future macro sharing the prefix, and this branch is a hard push-blocker --
+  # a false positive here stops someone's work over a name that merely looks
+  # like the thing. `@Test` may be followed by a space, a `(`, or end of line.
+  if grep -rqE '^[[:space:]]*@Test([^A-Za-z0-9_]|$)' --include='*.swift' "$1" 2> /dev/null; then
     echo 1
   else
     echo 0
