@@ -508,6 +508,15 @@ Device-side details — framing, durability, the interruption/route-change polic
 launch recovery, and the list of what a simulator cannot prove — are in
 [`docs/ios/capture-client.md`](docs/ios/capture-client.md).
 
+How the two devices find and trust each other is
+[`docs/native/pairing-and-discovery.md`](docs/native/pairing-and-discovery.md)
+(**proposed, not implemented**): the Mac advertises one declared Bonjour service
+and the phone browses for it, trust is bootstrapped once through a QR code that
+authenticates an ephemeral key exchange rather than being the key itself, and
+the receiver stages every transfer outside the recordings root before promoting
+it by rename. iCloud is not the transport, and neither is a relay or a share
+sheet — see [`docs/icloud/sync-boundary.md`](docs/icloud/sync-boundary.md).
+
 Build and test it with:
 
 ```bash

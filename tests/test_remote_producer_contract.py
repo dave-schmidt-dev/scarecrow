@@ -191,21 +191,36 @@ def _sweep_once(session_dir: Path, record: dict) -> bool:
     transcript = session_dir / "transcript.jsonl"
     appended = False
     if transcript.exists():
-        events = [
-            json.loads(line)
-            for line in transcript.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+        raw = transcript.read_bytes()
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            # Third held state: the transcript exists and could not be read.
+            # Whether it already ends terminally is unknown, and appending to a
+            # transcript nothing could read destroys evidence rather than
+            # merely failing to add to it. Hold the session, marker included.
+            #
+            # Decoding the whole file at once is what makes this reachable at
+            # all: one torn append inside a multi-byte character fails the
+            # decode for the entire file, and if that collapses to "no events"
+            # the sweep gives a cleanly-closed session a second terminal
+            # record (agent-ios, `1c81bb8`). Parse per line, and never let a
+            # decode failure present as an empty result.
+            return False
+        events = [json.loads(line) for line in text.splitlines() if line.strip()]
         if not any(event.get("terminal") is True for event in events):
             with transcript.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(record) + "\n")
                 fh.flush()
                 os.fsync(fh.fileno())
             appended = True
-    # The marker goes last and unconditionally: the owner is dead in every
-    # branch. Ordering is the durability rule — a crash between the append and
-    # this leaves the retry with nothing to append, never a marker removed
-    # over a record that did not land.
+    # The marker goes last, and in every branch the sweep actually reached a
+    # conclusion in: the owner is dead whether or not there was anything to
+    # append. Ordering is the durability rule — a crash between the append and
+    # this leaves the retry with nothing to append, never a marker removed over
+    # a record that did not land. The unreadable-transcript path above returns
+    # before this on purpose; it is the one case where the sweep never
+    # established what the session is, so it holds rather than releases.
     (session_dir / ".active").unlink(missing_ok=True)
     return appended
 
@@ -906,6 +921,25 @@ class TransferPreconditionTests(TestCase):
         # session that already has its terminal record.
         self.assertFalse((self.session_dir / ".active").exists())
         self.assertTrue(_is_transferable(self.session_dir))
+
+    def test_an_unreadable_transcript_is_held_not_swept(self) -> None:
+        # The state that collapses into "no terminal record" if the transcript
+        # is decoded as one blob: a torn append inside a multi-byte character
+        # fails the decode for the whole file, and an empty result means
+        # "append a terminal record" — to a session that already closed
+        # cleanly. Compared as raw bytes, because the fixture is deliberately
+        # undecodable and asserting over a decode this test guaranteed would
+        # fail is the shape agent-ios and I both wrote by accident.
+        self._write_transcript(terminal=True)
+        transcript = self.session_dir / "transcript.jsonl"
+        transcript.write_bytes(transcript.read_bytes() + b'{"type":"no\xff')
+        before = transcript.read_bytes()
+        _write_marker(self.session_dir, {"pid": DEAD_PID, "session_id": SESSION_ID})
+        self.assertFalse(_sweep_once(self.session_dir, self._abandoned_record()))
+        self.assertEqual(transcript.read_bytes(), before)
+        # Held, not released: unlike every other non-appending path, the marker
+        # stays, because the sweep never established what this session is.
+        self.assertTrue((self.session_dir / ".active").exists())
 
     def test_the_sweep_appends_when_no_terminal_record_is_present(self) -> None:
         # The other side of the same guard. Without this the assertion above

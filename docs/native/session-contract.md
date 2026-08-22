@@ -194,7 +194,19 @@ device**, and the session is moved only after it is closed (R5).
 
 `producer.kind` is `mac` or `ios`.  `device_id` is a stable opaque identifier
 scoped to this app and this device; it is **not** a hardware serial, IDFV, phone
-number, or account identifier, and it never leaves the session directory.
+number, or account identifier.
+
+It *does* leave the device: the session directory transfers, and `session_start`
+carries the id to the receiver by design — that is what it is for.  (An earlier
+revision of this rule said it "never leaves the session directory", which read
+as a prohibition on something the contract requires.)  The real rule is
+narrower and about a different channel: `device_id` must never appear in an
+**unauthenticated broadcast**.  A Bonjour TXT record is readable by everyone on
+the network, so a stable app-scoped id published there is passively trackable
+across every network the device joins — coffee shop, office, airport — which is
+precisely the correlation an opaque per-app id exists to prevent.  Discovery
+therefore carries nothing device-stable, and the pairing identity is a separate
+value from `device_id`; see `docs/native/pairing-and-discovery.md` §P3.
 
 `device_id` is **optional in `session_start`, and its absence means the id did
 not persist** — R4.1's never-stamp-an-unpersisted-id rule applies here for the
@@ -231,6 +243,24 @@ neither field.  A reader MUST apply exactly one default —
 `warning` with code `legacy_producer_default` when it does.  The default is
 permitted; applying it silently is not.  New writers on both platforms emit
 both fields.
+
+**A defaulted source set is a presumption, and never raises
+`source_set_mismatch`.**  The mismatch error applies only where `sources` was
+**explicitly present** in `session_start`.  This is not a softening; it is the
+declared-never-inferred rule applied to the reader instead of the writer.  A
+legacy session declared nothing, so `["near","far"]` is the reader's own guess,
+and erroring when disk disagrees would be the reader inferring that the session
+*had* far audio and then treating its own inference as evidence of a fault.
+Measured on this machine (agent-mac, 175 local sessions with a transcript): all
+175 are legacy, and 17 have no far audio in any form, so the strict reading
+turns ~10% of a correct corpus into hard errors.
+
+A legacy session's real source set is therefore **observed**, not defaulted:
+the reader records what is on disk, marks the record `sources_defaulted` so a
+consumer can tell a presumption from a declaration without ingestion having
+pre-decided, and still emits `legacy_producer_default`.  Note this clause is
+not dead code for want of a transfer path — a legacy directory is the *only*
+kind the default exists for, since every new writer declares both fields.
 
 #### `owner` names the component; `producer.kind` names the origin
 
@@ -492,7 +522,7 @@ Rules, each closing a specific failure:
   that treats it as the session's end is wrong by however long the device was
   off.  Stated here because the difference is invisible in the shape.
 
-Two states a swept directory can be left in that never become transferable.
+Three states a swept directory can be left in that never become transferable.
 R5 otherwise reads as though the sweep makes every session eligible, and it
 does not:
 
@@ -510,6 +540,22 @@ does not:
   as "still recording" will wait forever on a session whose owner died months
   ago.  This is the one sweep outcome the user must act on, so it is surfaced,
   never logged.
+- **The transcript exists but could not be read.**  Whether it already ends
+  terminally is unknown, and appending to a transcript nothing could read is
+  the one move that destroys evidence rather than merely failing to add to it.
+  The sweep holds the session exactly as it does for a failed write.  The two
+  are worth separating despite the identical outcome: a failed write is a
+  session the sweep understood and could not record, and an unreadable
+  transcript is one it never looked at.  A receiver that ever offers to *retry*
+  must not retry the second.
+
+  This state has to be reachable in the implementation, not just named here.
+  agent-ios found it collapsing into "no terminal record" (`1c81bb8`): a
+  whole-file UTF-8 decode fails on invalid bytes *anywhere* in the file, so one
+  torn append inside a multi-byte character made an entire transcript read as
+  empty — and that value flowed straight into "append a terminal record",
+  giving a cleanly-closed session a second one.  Read bytes and parse per line;
+  a decode failure is a distinct state, never an empty result.
 
 ### R6 — A session directory never lives in a sync container
 
