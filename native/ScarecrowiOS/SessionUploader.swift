@@ -116,7 +116,7 @@ public protocol ChunkTransport: Sendable {
     func saveManifest(
         _ manifest: SessionManifest,
         json: Data,
-        onPersisted: @Sendable (String) -> Void
+        onPersisted: @escaping @Sendable (String) -> Void
     ) async throws
 
     func saveChunk(
@@ -124,7 +124,7 @@ public protocol ChunkTransport: Sendable {
         at url: URL,
         sessionID: String,
         manifestDigest: String,
-        onPersisted: @Sendable (String) -> Void
+        onPersisted: @escaping @Sendable (String) -> Void
     ) async throws
 
     func chunkExists(_ n: Int, sessionID: String, manifestDigest: String) async -> RecordLookup
