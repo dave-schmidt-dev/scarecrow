@@ -790,13 +790,15 @@ final class SessionModelTests: XCTestCase {
         return result
     }
 
-    private func usability(_ identifier: String, in view: Any) -> Usability {
-        Self.usability(identifier, in: view, enabled: true, depth: 0) ?? .notFound
-    }
-
-    private static func usability(
+    /// The subtree of the control carrying `identifier`, plus the `isEnabled`
+    /// accumulated on the way down to it.
+    ///
+    /// One walker for both questions asked of a control -- whether it is usable
+    /// and what it does -- because they are the same search with different
+    /// readings of the same node.
+    private static func control(
         _ identifier: String, in value: Any, enabled: Bool, depth: Int
-    ) -> Usability? {
+    ) -> (content: Any, enabled: Bool)? {
         guard depth <= depthCap else { return nil }
         let children = Array(Mirror(reflecting: value).children)
         let content = children.first { $0.label == "content" }?.value
@@ -805,20 +807,14 @@ final class SessionModelTests: XCTestCase {
         if let content, let modifier {
             let carried = applyingIsEnabled(modifier, to: enabled) ?? enabled
             if mentions(identifier, modifier, depth: 0) {
-                // `.disabled` may be written either side of
-                // `.accessibilityIdentifier`, so the answer is every transform on
-                // the path combined. Order does not matter: SwiftUI's transform
-                // is `$0 = $0 && !flag`, so `.disabled(false)` cannot re-enable
-                // something an enclosing `.disabled(true)` turned off.
-                return allIsEnabled(content, enabled: carried, depth: depth + 1)
-                    ? .enabled : .disabled
+                return (content, carried)
             }
-            if let hit = usability(identifier, in: content, enabled: carried, depth: depth + 1) {
+            if let hit = control(identifier, in: content, enabled: carried, depth: depth + 1) {
                 return hit
             }
         }
         if let view = value as? any View, let body = view.probeBody,
-            let hit = usability(identifier, in: body, enabled: enabled, depth: depth + 1) {
+            let hit = control(identifier, in: body, enabled: enabled, depth: depth + 1) {
             return hit
         }
         // Only skip the two labels that were actually followed above. A node can
@@ -828,9 +824,51 @@ final class SessionModelTests: XCTestCase {
         let alreadyFollowed = content != nil && modifier != nil
         for child in children {
             if alreadyFollowed, child.label == "content" || child.label == "modifier" { continue }
-            if let hit = usability(identifier, in: child.value, enabled: enabled, depth: depth + 1) {
+            if let hit = control(identifier, in: child.value, enabled: enabled, depth: depth + 1) {
                 return hit
             }
+        }
+        return nil
+    }
+
+    private func usability(_ identifier: String, in view: Any) -> Usability {
+        guard let control = Self.control(identifier, in: view, enabled: true, depth: 0)
+        else { return .notFound }
+        // `.disabled` may be written either side of `.accessibilityIdentifier`,
+        // so the answer is every transform on the path combined. Order does not
+        // matter: SwiftUI's transform is `$0 = $0 && !flag`, so `.disabled(false)`
+        // cannot re-enable something an enclosing `.disabled(true)` turned off.
+        return Self.allIsEnabled(control.content, enabled: control.enabled, depth: 0)
+            ? .enabled : .disabled
+    }
+
+    /// What the control carrying `identifier` does when pressed.
+    ///
+    /// `Button` stores its action as `ButtonAction.closure`, and the closure can
+    /// be called. The cast has to name the isolation -- `as? () -> Void` fails
+    /// and `as? @MainActor () -> Void` succeeds -- because the global actor is
+    /// part of the runtime function type, not an annotation erased before it.
+    ///
+    /// Invoking it is not the same as pressing the control: SwiftUI stops a
+    /// *press* on a disabled button, not a call to its closure. Usability is the
+    /// separate question, asked separately above.
+    private func action(_ identifier: String, in view: Any) -> (@MainActor () -> Void)? {
+        guard let control = Self.control(identifier, in: view, enabled: true, depth: 0)
+        else { return nil }
+        return Self.firstAction(control.content, depth: 0)
+    }
+
+    private static func firstAction(_ value: Any, depth: Int) -> (@MainActor () -> Void)? {
+        guard depth <= depthCap else { return nil }
+        let mirror = Mirror(reflecting: value)
+        for child in mirror.children where child.label == "closure" {
+            if let closure = child.value as? (@MainActor () -> Void) { return closure }
+        }
+        for child in mirror.children {
+            if let hit = firstAction(child.value, depth: depth + 1) { return hit }
+        }
+        if let view = value as? any View, let body = view.probeBody {
+            return firstAction(body, depth: depth + 1)
         }
         return nil
     }
@@ -1018,6 +1056,71 @@ final class SessionModelTests: XCTestCase {
             \(conditional.count - everOffered.count) conditional control(s) were \
             never found in any phase, so the assertion above never ran for them.
             """)
+    }
+
+    /// Every control drives the transition its label promises.
+    ///
+    /// The last third of the accessibility contract, and the one nothing checked:
+    /// the attachment tests pin that Start is *there*, the usability tests pin
+    /// that it is *pressable*, and neither would notice if it called
+    /// `stopRecording()`. `Button` stores its action as `ButtonAction.closure`
+    /// and the closure can be called, so the wiring is observable in-process
+    /// after all -- no UI test target needed for this either.
+    ///
+    /// Reached through the same `control(_:in:)` walk as usability, so a control
+    /// that moved out of the hierarchy fails here as `.notFound` rather than
+    /// silently passing.
+    func testEveryControlDrivesTheTransitionItsLabelPromises() {
+        struct Press {
+            let identifier: String
+            let surface: String
+            let from: SessionPhase
+            let to: SessionPhase
+            let view: (SessionModel) -> Any
+        }
+        func window(_ id: String, _ from: SessionPhase, _ to: SessionPhase) -> Press {
+            Press(identifier: id, surface: "window", from: from, to: to,
+                  view: { SessionView(model: $0) })
+        }
+        func menu(_ id: String, _ from: SessionPhase, _ to: SessionPhase) -> Press {
+            Press(identifier: id, surface: "menu bar", from: from, to: to,
+                  view: { MenuBarStatusView(model: $0) })
+        }
+        let presses: [Press] = [
+            window(SessionAccessibilityID.start, .ready, .recording),
+            window(SessionAccessibilityID.start, .idle, .recording),
+            window(SessionAccessibilityID.pause, .recording, .paused),
+            window(SessionAccessibilityID.resume, .paused, .recording),
+            window(SessionAccessibilityID.stop, .recording, .postprocessing),
+            window(SessionAccessibilityID.stop, .paused, .postprocessing),
+            window(SessionAccessibilityID.stop, .degraded, .postprocessing),
+            window(SessionAccessibilityID.recover, .degraded, .idle),
+            menu(SessionAccessibilityID.menuRecord, .ready, .recording),
+            menu(SessionAccessibilityID.menuRecord, .idle, .recording),
+            menu(SessionAccessibilityID.menuPause, .recording, .paused),
+            menu(SessionAccessibilityID.menuResume, .paused, .recording),
+            menu(SessionAccessibilityID.menuStop, .recording, .postprocessing),
+            menu(SessionAccessibilityID.menuStop, .paused, .postprocessing)
+        ]
+        for press in presses {
+            let subject = model(in: press.from)
+            guard let action = action(press.identifier, in: press.view(subject)) else {
+                XCTFail("""
+                    \(press.identifier) on the \(press.surface) offers no reachable \
+                    action in \(press.from). Either the control left the hierarchy \
+                    or it is no longer a Button.
+                    """)
+                continue
+            }
+            action()
+            XCTAssertEqual(
+                subject.phase, press.to,
+                """
+                pressing \(press.identifier) on the \(press.surface) in \
+                \(press.from) left the session in \(subject.phase), not \(press.to). \
+                The control is wired to the wrong model call.
+                """)
+        }
     }
 
     func testEveryDeclaredIdentifierHasAReachabilityCase() {
