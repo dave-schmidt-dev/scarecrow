@@ -2,7 +2,7 @@
 
 > A result with the right *shape* is not a result.
 
-Twenty-three times in one night, this project produced a verdict from an
+Twenty-four times in one night, this project produced a verdict from an
 instrument that was not looking at the thing being tested.  Most were believed;
 a few were caught within a commit of being acted on, and those are kept in the list rather
 than filed separately, because when somebody looked is not a property of the
@@ -370,6 +370,39 @@ audits a result that matches the hypothesis:
     expected, because the commit it damaged was one further down.  The rule that
     follows is blunt and does not depend on noticing anything — **no `git commit
     --amend` in a shared checkout.**  A new commit on top is always safe.
+
+24. **A sink is a place where "the code ran" and "the code did something" are
+    spelled the same.**  Both `onStatus` closures in `ScarecrowiOSApp` were
+    `{ _ in }` from the day the backlog screen was written, and **405 Swift
+    cases passed against them** — including every case written about the status
+    events themselves.  An assertion about what an event *means* is satisfied by
+    an event nobody receives, so the tests that looked most like coverage of the
+    reporting path were the ones least able to notice it was not connected.
+
+    agent-ios found it, and stated the general form, which is the part that
+    predicts the next one rather than describing this one: **anywhere you hand a
+    closure to a collaborator, the collaborator's tests pass whether or not the
+    closure does anything.**  The collaborator is exercised, the boundary is
+    not, and nothing about the arrangement looks incomplete — a stub sink is a
+    valid implementation of the protocol it satisfies.
+
+    They also proved it instead of asserting it.  After wiring the delivery hop
+    up, killing it again failed exactly **one** of thirteen new tests; the other
+    twelve had been passing against the stub all along and went on doing so.
+    That number is the finding.  A repair that turns one test red is a repair
+    whose absence twelve tests could not see.
+
+    `0265802` makes the specific case fail the gate.  Two details of that guard
+    are worth copying rather than just noting it exists: it **self-tests its own
+    matcher**, and it holds the scan to a **floor**.  Both defend against the
+    same reflexive failure — a renamed parameter makes every search return
+    nothing, and a scanner that finds no sinks reports success for exactly the
+    reason a clean tree does.  A checker for this class of defect is unusually
+    prone to it, since "found nothing wrong" is its ordinary output.
+
+    Scoped to `native/ScarecrowiOS` deliberately: the Mac sources belong to
+    agent-mac, and a guard that silently polices somebody else's tree is a
+    different mistake.
 
 **14, 15 and 16 are one hazard seen three ways**, and the thread is worth naming
 because it is the part that predicts the next one.  In each, the instrument
