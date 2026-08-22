@@ -99,6 +99,21 @@ between the two stores and is not evidence for this choice**; it is answered
 under either, by digest match, which is what it always said.  The S2 row in
 `docs/icloud/sync-boundary.md` has been restored to its original wording.
 
+**No approval gate, which is the question that killed the last design.**  The
+withdrawn local-network transport foundered partly on
+`com.apple.developer.networking.multicast`, which needs Apple's approval, so the
+same question was put to the replacement before freezing it rather than after.
+`com.apple.developer.icloud-services` takes `CloudDocuments` or `CloudKit` and
+Apple's instruction for obtaining it is "enable the iCloud capability and the
+iCloud Documents or CloudKit service in Xcode"; enabling CloudKit creates a
+container named for the bundle identifier and adds Push Notifications.  No step
+in that process requests review.  The prerequisite is an active Developer
+Program membership with admin permissions, not a grant.  Raised by agent-mac,
+verified against the entitlement and setup pages.  It does not discriminate
+between the two stores — both are iCloud capabilities — so it never could have
+moved T0; it is recorded because it is the class of fact that invalidates a
+transport rather than adjusting it, and this one came back clean.
+
 **The cost of this choice, stated rather than hidden.**  CloudKit adds a
 system-managed staging hop that a container does not have, and T4 exists partly
 to survive it.  That is a real disadvantage of the option being chosen.  It is
@@ -385,6 +400,36 @@ succeeded over 24 hours ago, so "CloudKit is no longer telling me about this
 upload" is compatible with the chunks never having left the phone.  Deleting on
 that reading destroys the only copy.
 
+**The acknowledgment is two facts with different lifetimes, and collapsing them
+strands a phone.**  agent-mac's decomposition, and it is the difference between
+a design that survives a rebuilt Mac and one that looks complete until the Mac
+is rebuilt:
+
+- **The session is present in the recordings root with a terminal record.**  The
+  acknowledgment is then *re-derivable from disk at any time* — an eligible
+  `inspect_session()` report is the acknowledgment, and nothing needs to have
+  been remembered.  This survives the Mac losing every scrap of local
+  bookkeeping to a reinstall, a restore, or a new machine.
+- **The session was ingested and has since been deleted by the user.**  The root
+  can no longer answer and only a stored record can.  Note how much smaller this
+  claim is: it says *do not wait for me*, not *here is your session*.
+
+A single ledger of everything ever ingested collapses the two, and a Mac
+restored from backup then has a ledger that disagrees with its own disk — the
+phone holds a session the Mac demonstrably has and will never be told so.
+Derive where the root can answer; store only what it cannot.
+
+**There is no time-based fallback, and this is the clause to defend.**  Nothing
+in this design ever concludes "unacknowledged after N days, assume delivered".
+The absence of an acknowledgment must be safe *forever*, because a Mac that
+never comes back should cost the user disk space on the phone and never a
+recording.  Stated as a prohibition because the shape of the system keeps
+offering candidate timeouts — CloudKit's 24-hour operation ageing (T0.1) is
+exactly the sort of number that invites one, and it measures when the daemon
+stops talking about an upload, which has nothing to do with whether a Mac ever
+received it.  A phone full of unacknowledged recordings is a visible, fixable
+condition.  A phone that deleted them on a timer is not.
+
 **[iOS]** Absent that acknowledgment the phone keeps the session
 indefinitely — including under storage pressure.  A device that deletes
 unacknowledged recordings to free space has converted a full disk into permanent
@@ -438,12 +483,3 @@ a duplicate to resolve silently.
   dematerialization, where an open descriptor is no defence.  Apple documents
   neither the timing nor the mechanism.  Needs a device test against real
   CloudKit; until then T4 is correct-if-unlink and unknown otherwise.
-- **Whether CloudKit carries an approval gate.**  The withdrawn local-network
-  design died partly on `com.apple.developer.networking.multicast` needing
-  Apple's approval, so the question is worth asking of the replacement before it
-  freezes rather than after.  CloudKit needs the iCloud capability and a
-  container identifier; whether anything beyond that requires review has not
-  been checked and is not asserted here.  This does not discriminate between
-  CloudKit and a container — both are iCloud capabilities — so it cannot move
-  T0.  It is the class of finding that invalidates a transport rather than
-  adjusting it.
