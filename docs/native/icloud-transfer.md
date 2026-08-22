@@ -653,6 +653,34 @@ phone must ask "is chunk 7 already there"; T0.1 establishes that
 id, and turns a blind re-upload into an overwrite rather than a second copy
 billed against the user's storage.
 
+**T9.1 — the save policy is part of this contract, not an implementation
+detail.**  agent-ios caught that the paragraph above was true of the *naming*
+and false of the *behaviour*, and the two had been conflated here since the
+schema was settled.  Derived names give idempotent **addressing**; they do not
+give an idempotent **write**.  From `CKModifyRecordsOperation.h` in the
+iPhoneOS SDK on this machine, verbatim: "The default value is
+`ifServerRecordUnchanged`."  That policy compares record change tags, and a
+`CKRecord` built fresh from a derived id has no change tag — so under the
+default, every resumed save of an already-present record fails with
+`serverRecordChanged`, and the resume path that T0.1 and T2 both rest on does
+not work.
+
+So, normatively: **an adapter writing chunks, manifests or acknowledgments
+under a derived name MUST set `savePolicy = .allKeys`.**  This binds the Mac as
+well as the phone.  T9 already says a Mac restored from backup re-derives and
+republishes `ack-<session_id>`; that republish is a save over an existing
+record with no change tag, so an unset policy makes it fail in the shape that
+is hardest to see — the Mac believing it published while the phone waits on an
+acknowledgment that never lands, which T5 reads as `notYet` forever.
+
+**T9.2 — `serverRecordChanged` is not a conflict under this schema.**  The
+name carries the manifest digest and the chunk index, so a record sitting under
+that name was produced from these bytes.  There is nothing to merge and nothing
+to lose, and a receiver MUST treat it as *already present* rather than as a
+failure.  This stays specified even though T9.1 should make it unreachable: the
+day somebody changes that one property assignment, resume degrades to an
+already-present retry instead of a hard failure with no clause naming why.
+
 **What changes is what the name is derived from.**  `chunk-<session_id>-<n>`
 derives the name from the session, but the *contents* are determined by the
 session **and the seal**.  Those coincide only while the sealer is fixed — T3
