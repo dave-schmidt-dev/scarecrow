@@ -110,11 +110,14 @@ exactly 45 MiB, except the last.  Each chunk carries its ordinal and a SHA-256
 of its own bytes.
 
 **45 MiB is the size David specified, and it is not derived from a platform
-limit.**  Stated plainly because a number in a manifest looks derived: `CKAsset`
-is built for large files and imposes no such bound, so nothing here would break
-at 32 or 64.  The justification for chunking at all is resumability and granular
-failure, below, and that argument is indifferent to the exact figure.  If a real
-limit is ever found, this is the line to correct.
+limit.**  Stated plainly because a number sitting in a manifest looks derived.
+Apple's `CKAsset` documentation states no maximum asset size — which is not the
+same as guaranteeing there is none, and is written that way deliberately.  What
+it does say is that assets are the mechanism for values "more than a few
+kilobytes in size", so 45 MiB is comfortably the shape of thing they are for.
+The justification for chunking at all is resumability and granular failure,
+below, and that argument is indifferent to the exact figure.  If a real limit
+ever turns up, this is the line to correct.
 
 Chunking is what makes the transfer resumable and the failure granular.  A
 session is hours of audio; a single-object upload that fails at 90% restarts at
@@ -189,10 +192,30 @@ window it exists to eliminate.  **[Mac]** The receiver checks this at startup an
 refuses to accept transfers if it does not hold.  Failing to receive is
 recoverable; silently degrading the one atomic step is not.
 
-**[Mac]** Staging is also not a ubiquity container.  Downloaded chunks are
-materialised into local storage the receiver owns, and a placeholder or
-dataless path is treated as **not yet readable**, never as evidence about the
-recording (sync-boundary S2).
+**[Mac] CloudKit's own staging area is not the receiver's staging directory,
+and a chunk left there can be deleted by the system.**  A fetched `CKAsset` is
+materialised at its `fileURL` in a system-managed staging location, and Apple's
+documentation is explicit about what happens next:
+
+> The system regularly deletes files in the staging area to reclaim disk space.
+> To avoid this behavior, move the data into your app's container as soon as you
+> fetch it.
+
+So the receiver copies each chunk out of `fileURL` into storage it owns before
+doing anything else with it — before verifying its digest, and certainly before
+counting it against the manifest.  Two consequences worth naming, because both
+are silent:
+
+- A chunk that verified an hour ago may not exist now.  Reassembly reads only
+  from the receiver's own staging directory, never back through a `fileURL`.
+- A *missing* staged file is "evicted, re-fetch it", never "the transfer is
+  corrupt".  Deleting the phone's copy on that reading would destroy a recording
+  to reclaim disk space, which is T5's rule doing the opposite of its job.
+
+This is the same class as the ubiquity-container hazard T0 rules out — storage
+the operating system may reclaim under a reader that believes it owns the file.
+Choosing CloudKit narrows that window to one well-documented hop with an
+explicit instruction attached; it does not remove it.
 
 ## T5 — Copy, never move; and what may be deleted, when
 
