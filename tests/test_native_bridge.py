@@ -19,12 +19,15 @@ import numpy as np
 from speech_stack import client
 
 from scarecrow.native_bridge import (
+    UNATTACHED_SESSION_ID,
     BoundedFrameQueue,
     BridgeServer,
     BridgeState,
     LiveBridge,
 )
 from scarecrow.native_protocol import (
+    MAX_SUPPORTED_VERSION,
+    MIN_SUPPORTED_VERSION,
     PROTOCOL_NAME,
     MessageDecoder,
     PCMDescription,
@@ -243,6 +246,115 @@ class HandshakeTests(unittest.TestCase):
         self.assertEqual(statuses_of(emitted, "error"), [])
         self.assertEqual(len(statuses_of(emitted, "ready")), 1)
         self.assertEqual(bridge.session_id, SESSION_ID)
+
+
+class PreHandshakeStampTests(unittest.TestCase):
+    """What a status carries when there is no negotiated version to carry.
+
+    Settled in ``docs/native/live-bridge-protocol.md``: a status emitted before
+    negotiation is stamped ``MIN_SUPPORTED_VERSION``, because the peer that
+    cannot read a newer frame is a build already shipped while the peer that
+    must accept an older one is a future build of ours.  The choice is unsound
+    without the two obligations these tests hold -- the stamp is the floor
+    rather than whatever this build prefers, and the frame keeps a shape an old
+    parser can read.
+    """
+
+    #: The exact keys a shipped v1 parser expects on a pre-handshake status,
+    #: written out rather than derived from ``_STATUS_REQUIRED_FIELDS``.  Both
+    #: the builder and the validator read that table, so a test consulting it
+    #: would agree with any change made to it -- including the one this
+    #: obligation forbids.  Frozen here, an added field fails the assertion.
+    V1_PRE_HANDSHAKE_KEYS = frozenset(
+        {
+            "kind",
+            "type",
+            "protocol_version",
+            "session_id",
+            "timestamp_ns",
+            "code",
+            "text",
+            "recoverable",
+        }
+    )
+
+    def pre_handshake_errors(self) -> list[tuple[str, dict]]:
+        """Every status the bridge can emit before a session has been named."""
+        cases: list[tuple[str, dict]] = []
+        for label, message in (
+            ("control before hello", control_message("start", 1)),
+            ("audio before hello", audio_message(0)),
+            ("no shared version", hello_message(min_version=7, max_version=9)),
+        ):
+            bridge = LiveBridge(clock=FakeClock())
+            bridge.handle_message(message)
+            errors = statuses_of(bridge.pending_statuses(), "error")
+            self.assertEqual(len(errors), 1, label)
+            cases.append((label, errors[0]))
+        return cases
+
+    def test_the_floor_and_the_ceiling_still_differ(self) -> None:
+        """Without this the stamp tests below could pass on a one-version build.
+
+        Not a claim that they must always differ: when v1 is eventually dropped
+        they will not.  This failing is the signal to re-check that the stamp
+        tests still discriminate, rather than to quietly keep trusting them.
+        """
+        self.assertLess(MIN_SUPPORTED_VERSION, MAX_SUPPORTED_VERSION)
+
+    def test_a_pre_handshake_status_is_stamped_at_the_floor_not_the_ceiling(
+        self,
+    ) -> None:
+        for label, error in self.pre_handshake_errors():
+            with self.subTest(case=label):
+                self.assertEqual(error["protocol_version"], MIN_SUPPORTED_VERSION)
+                self.assertEqual(error["session_id"], UNATTACHED_SESSION_ID)
+
+    def test_a_pre_handshake_status_keeps_the_shape_a_v1_parser_expects(self) -> None:
+        for label, error in self.pre_handshake_errors():
+            with self.subTest(case=label):
+                self.assertEqual(set(error), set(self.V1_PRE_HANDSHAKE_KEYS))
+                # Corroboration, not the check: ``validate_status`` shares the
+                # required-field table with the builder, so it accepts an extra
+                # field the frozen key set above is what actually catches.
+                validate_status(
+                    error,
+                    session_id=UNATTACHED_SESSION_ID,
+                    protocol_version=MIN_SUPPORTED_VERSION,
+                )
+
+    def test_nothing_but_an_error_can_be_emitted_before_a_session_exists(self) -> None:
+        """The floor stamp only covers the one shape it was chosen for.
+
+        Every pre-handshake status is an ``error`` because :meth:`_emit` refuses
+        to run without a session id, which makes the fixed field set a property
+        of the bridge rather than a convention.  Relaxing that guard would put a
+        status with some other field set on the wire under the same stamp.
+        """
+        bridge = LiveBridge(clock=FakeClock())
+        with self.assertRaises(RuntimeError):
+            bridge._emit("ready", queue_capacity=1, queue_depth=0, dropped_frames=0)
+        self.assertEqual(bridge.pending_statuses(), [])
+
+    def test_a_refused_second_hello_answers_at_the_negotiated_version(self) -> None:
+        """``busy`` is the one refusal that reaches an already-negotiated peer.
+
+        The floor rule is about a peer holding no negotiated version.  Over a
+        stdio pair there is only ever one peer, so a second hello comes from the
+        process that already agreed v2 and can read a v2 status -- stamping the
+        floor here would answer it in a version it never negotiated.  What makes
+        that safe is the transport rather than the protocol, so it is pinned
+        here and not assumed.
+        """
+        bridge = LiveBridge(clock=FakeClock())
+        attach(bridge, start=False, version=2)
+        bridge.handle_message(
+            hello_message(session_id="2030-01-01_00-00-00", max_version=2)
+        )
+        error = statuses_of(bridge.pending_statuses(), "error")[0]
+        self.assertEqual(error["code"], "busy")
+        self.assertEqual(error["protocol_version"], 2)
+        self.assertEqual(error["session_id"], SESSION_ID)
 
 
 class ControlLifecycleTests(unittest.TestCase):
