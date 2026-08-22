@@ -792,6 +792,32 @@ makes the field an independent measurement, which is the entire reason it is
 carried.  The cost is one streamed pass over a chunk that is about to be
 uploaded in full anyway.
 
+**T9.4.1 — the measurement MUST distinguish a complete read from a truncated
+one, and a hash that could not be measured MUST stop the chunk rather than
+travel as an absent field.**  T9.4 buys an independent check; both of the ways a
+streamed hash normally fails give it back, quietly.
+
+The first is the loop.  A read loop written `while let block = try? handle.read(
+upToCount: n), !block.isEmpty` exits identically on end-of-file and on a read
+error — `try?` turns the throw into nil, the binding fails, and control leaves
+the loop the same way a clean EOF leaves it.  Whatever was hashed so far is then
+finalised and returned as the hash of the file.  I confirmed this by running it
+rather than by reading it: a stub throwing on its second call accumulated the
+first block and reported no error.  The result is a hash **of a prefix, presented
+as a hash of the whole**, and it is worse than no hash at all, because the
+receiver will compare it, disagree, and report the chunk as not belonging — a
+transient read failure on the sender turned into a durable verdict about the
+data.  The error exit MUST be distinguishable from the EOF exit.
+
+The second is the empty case.  If the hash cannot be computed at all — the file
+would not open — assigning the result to the record leaves the field simply
+absent, and the upload proceeds.  A chunk with a verified hash and a chunk with
+no hash then upload the same way and are the same object on the server, which is
+the collapse this contract keeps naming.  The sender MUST NOT ship a chunk it
+could not measure.  It reports the read failure as the reason and the chunk stays
+pending, which is recoverable under T12; an uncheckable chunk sitting on the
+server is not.
+
 This is the difference between a check and a formality, and the two are
 spelled the same in a passing test.
 
