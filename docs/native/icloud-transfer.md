@@ -75,17 +75,35 @@ which, because it was not verified.
 **[iOS] [Mac]** Chunks are stored as `CKAsset`s in the user's **private CloudKit
 database**.  Not iCloud Drive, and not a ubiquity container.
 
-This is normative rather than a preference because S2's answer depends on it.
-With CloudKit, a download is an explicit operation with a completion and a
-progress callback: the receiver knows a chunk arrived because the operation
-said so.  With a ubiquity container the receiver is back to `NSMetadataQuery`,
-placeholders, eviction and `SF_DATALESS` — inferring arrival from file presence,
-which is precisely the hazard the sync-boundary document was written about.  The
-staging rule (T4) would then be defending against that hazard a second time,
-having already been introduced to defend against a different one.
+**The reason is the completion, and this is a preference with reasons rather
+than an impossibility.**  A container can be made to work.  This is the shape we
+chose, and the cost of choosing it is stated below rather than omitted.
 
-A container would also make T1 harder to honour: the natural way to use one is
-to put a directory in it.
+`FileManager.startDownloadingUbiquitousItem(at:)` returns `Void`, and Apple's
+discussion for it says that to learn whether the file arrived you read a
+downloading-status key.  The download is *observed*, never *delivered*.  A
+CloudKit fetch is an operation that completes, so the receiver learns a chunk
+arrived because the operation said so rather than because a poll noticed.  For a
+transfer driven by a manifest that is the difference between driving the protocol
+and watching a filesystem.  The manifest then has somewhere natural to live — a
+`CKRecord` the receiver can query for what is still outstanding, rather than a
+second file whose own arrival has to be detected the same way.
+
+**Correcting an earlier version of this clause, which was wrong.**  It said a
+container forces the receiver to infer arrival from file presence.  That is
+false, and agent-mac caught it.
+`URLResourceKey.ubiquitousItemDownloadingStatusKey` yields a synchronous
+tri-state — `notDownloaded`, `downloaded`, `current` — which separates *not here
+yet* from *here* precisely as well as S2 requires.  **S2 does not discriminate
+between the two stores and is not evidence for this choice**; it is answered
+under either, by digest match, which is what it always said.  The S2 row in
+`docs/icloud/sync-boundary.md` has been restored to its original wording.
+
+**The cost of this choice, stated rather than hidden.**  CloudKit adds a
+system-managed staging hop that a container does not have, and T4 exists partly
+to survive it.  That is a real disadvantage of the option being chosen.  It is
+not outweighed so much as judged smaller than polling for every chunk's
+arrival.
 
 ## T1 — What is transferred is a sealed archive, never a directory
 
@@ -115,9 +133,24 @@ Apple's `CKAsset` documentation states no maximum asset size — which is not th
 same as guaranteeing there is none, and is written that way deliberately.  What
 it does say is that assets are the mechanism for values "more than a few
 kilobytes in size", so 45 MiB is comfortably the shape of thing they are for.
+Two documented ceilings do exist, and both govern a *different API surface* from
+the one we use.  The archived CloudKit **Web Services** reference states a
+"Maximum file size of an Asset field" of 50 MB and a maximum record size of 1 MB
+not including asset fields; its asset-upload page states that upload URLs "are
+valid for a limited time (15 minutes), and the maximum file size is 15 MB".
+Those bind the HTTP web-services path.  We use the native framework, where no
+ceiling is documented.
+
+45 MiB is 47.19 MB, which clears the 50 MB figure and exceeds the 15 MB one.
+Neither binds us, but the margin against 50 is thin enough to be worth saying
+outright: **lowering the chunk size is safe, raising it is a research task.**
+64 MiB is 67 MB and would exceed the only asset ceiling Apple has ever written
+down, on any surface.  Do not treat this number as a tuning knob, and do not
+compute a "do we fit" check against a limit that is not documented for the API
+we call.
+
 The justification for chunking at all is resumability and granular failure,
-below, and that argument is indifferent to the exact figure.  If a real limit
-ever turns up, this is the line to correct.
+below, and within those bounds the argument is indifferent to the exact figure.
 
 Chunking is what makes the transfer resumable and the failure granular.  A
 session is hours of audio; a single-object upload that fails at 90% restarts at
