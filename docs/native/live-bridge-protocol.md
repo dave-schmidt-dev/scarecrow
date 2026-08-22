@@ -1,4 +1,4 @@
-# Native live bridge protocol (version 1)
+# Native live bridge protocol (versions 1-2)
 
 The bridge is a single child process speaking over inherited stdin/stdout
 pipes.  stdin carries native-to-Python frames and controls; stdout carries
@@ -101,6 +101,71 @@ breaking envelope, timestamp unit, PCM encoding, queue/drop meaning, or
 ownership rule requires a new protocol version.  Compatibility adapters may
 translate versions in memory, but may not add a socket/path rendezvous, share
 file handles, or hide drops/discontinuities.
+
+## Version 2 — a distinct status for speech-daemon backpressure
+
+**Decision, 2026-08-21.**  Raised by agent-mac as a v1 gap with two proposed
+resolutions — add a code, or accept the v1 framing as an MVP limitation.  Taking
+the first, because the second institutionalises the defect this project has
+spent the day removing.
+
+**The condition.**  `speech_stack.client.Busy` is documented backpressure: skip
+this tick, take the next one.  It is normal operation, not a fault, and
+`transcriber.py` already treats it that way — it is non-retryable, logged, and
+surfaced to the TUI through `on_busy` (PM-3).  V1's status table has no
+representation for it, so `native_bridge.py` maps it to `error` with code
+`internal` and `recoverable: true`.
+
+**Why the v1 framing is not acceptable to keep.**  It satisfies the letter of
+INV-6 — nothing is silently swallowed — while leaving the receiver unable to act
+on what it is told.  A native client that displays `internal` errors shows the
+user a fault during ordinary operation, which teaches them that this app's
+errors are noise.  One that suppresses them hides real internal failures.  There
+is no third behaviour available to the receiver, because the two conditions
+arrive identically.  That is the same defect as an evicted chunk read as a
+corrupt transfer, and an absent transcript read as an unreadable one: two
+conditions needing opposite responses, collapsed because one value had nowhere
+to put the difference.
+
+Worse than the gap as reported: `native_bridge.py` reaches this mapping through
+a bare `except Exception`, so a genuine transcription failure and routine
+backpressure are not merely indistinguishable to the receiver — they are also
+both marked `recoverable`.  A real fault is currently described as normal.
+
+**V2 adds one status, bridge-to-native:**
+
+| status | required fields | meaning |
+| --- | --- | --- |
+| `speech_busy` | `source`, `skipped_ticks` | the speech daemon applied backpressure; this tick was skipped; the next proceeds |
+
+`skipped_ticks` is cumulative for the session, matching `dropped_frames` — a
+rate is what makes backpressure actionable, where a single occurrence is noise.
+It is **required** in v2 rather than optional: a receiver that may ignore it is
+a receiver that can silently drop the condition, which is what INV-6 forbids.
+
+**V2 also narrows `internal`.**  With backpressure carrying its own status, the
+bridge distinguishes `client.Busy` from every other exception at the call site
+rather than catching both.  `internal` then means what it says, and its
+`recoverable` flag becomes information instead of a default.  `transcriber.py`
+already makes this distinction; the bridge does not, and that is the wiring
+half of this decision.
+
+**V1 is retained for negotiation and is documented as limited.**  Under a
+negotiated v1 the bridge does not emit `speech_busy` — v1 readers treat unknown
+status types as protocol errors, so emitting it would break the peer it is meant
+to inform.  V1 keeps the `internal` mapping, and that conflation is a known v1
+limitation rather than an accident.  No v1 native client exists today, so this
+costs nothing in practice and the bump is cheap now and progressively less so.
+
+**Unknown codes, which is the gap that made this expensive.**  V1 says unknown
+status *types* are protocol errors but says nothing about unknown *codes*, so a
+receiver meeting one has no defined behaviour and an implementer would
+reasonably choose either "ignore" or "fail".  From v2: a receiver that meets an
+unrecognised code MUST surface it and treat it as recoverable, and MUST NOT
+treat it as fatal or drop it.  An unfamiliar code means the sender knows
+something this reader does not, which is a reason to show the user, never a
+reason to go quiet.  This is what would have let a new code be added without a
+version at all.
 
 ## Ownership and safety rules
 
