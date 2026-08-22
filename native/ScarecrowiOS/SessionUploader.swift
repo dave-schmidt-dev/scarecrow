@@ -47,7 +47,59 @@ public enum TransportRefusal: Error, Equatable, Sendable {
     /// an unreachable case is a rule nobody is enforcing.
     case notFound
     case unavailable(String)
+    /// Nobody is signed in to iCloud on this phone.
+    ///
+    /// Split out of `unavailable` because the two axes disagree here and only
+    /// here.  On the *retry* axis this is `unavailable`: signing in resolves it,
+    /// so the classifier calls it `.retry` and the uploader must keep the
+    /// session rather than abandon a recording over a signed-out account.  On
+    /// the *recourse* axis it is the opposite of `unavailable`: waiting will
+    /// never clear it, and the only thing that will is an action the app cannot
+    /// take.  T13.1 needs the second axis to decide whether a row asks the user
+    /// for help, and folding this back into `unavailable` would make every such
+    /// row silent about the one thing the user could actually fix.
+    case notSignedIn
     case failed(String)
+}
+
+/// Who, if anyone, can clear a refusal.
+///
+/// Deliberately not derived from `CloudKitDisposition`, which answers a
+/// different question: `notAuthenticated` is `.retry` there — correctly, the
+/// app should keep the session — while being squarely the user's to fix.  And
+/// `badContainer`/`missingEntitlement` are `.permanent` there while being
+/// nobody's to fix from the phone.  A row that asked the user to resolve a
+/// build problem, and a row that stayed silent about a sign-in, would both be
+/// wrong in the way T13.1 names.
+///
+/// Carries no sentence.  The reason travels alongside in `ReleaseRefusal`, and
+/// a second string here would be a second copy of it, free to drift.
+public enum Recourse: String, Codable, Equatable, Sendable {
+    /// The app will keep trying and waiting is the whole of the answer.  A row
+    /// MUST NOT ask for help here: it is asking for an action it will take
+    /// itself.
+    case waiting
+    /// Only the person holding the phone can clear this — signed out, or
+    /// storage full under T7.  A row MUST ask.
+    case user
+    /// Waiting cannot help and neither can they.  A row says so and asks for
+    /// nothing, which is not the same as staying silent.
+    case neither
+}
+
+public extension TransportRefusal {
+    /// `nil` for `notFound`, which is an answer rather than a refusal and has
+    /// no recourse to offer.  Optional rather than a fifth `Recourse` case, so
+    /// that "this was not a failure" cannot be mistaken at a call site for
+    /// "this failed and nobody can help".
+    var recourse: Recourse? {
+        switch self {
+        case .notFound: return nil
+        case .quotaExceeded, .notSignedIn: return .user
+        case .unavailable: return .waiting
+        case .failed: return .neither
+        }
+    }
 }
 
 /// Why a refusal's own sentence has to survive `localizedDescription`.
@@ -72,6 +124,8 @@ extension TransportRefusal: LocalizedError {
             return "iCloud holds nothing under this session."
         case let .unavailable(why):
             return why
+        case .notSignedIn:
+            return "This phone is not signed in to iCloud."
         case let .failed(why):
             return why
         }
@@ -224,6 +278,11 @@ public enum UploadPause: Equatable, Sendable {
     /// also holds their backups and photos.  Local storage is ours to fill.
     case residentCapReached(bytes: Int, cap: Int)
     case transportUnavailable(String)
+    /// Distinct from `transportUnavailable` on the recourse axis: the network
+    /// coming back does not fix a signed-out account, and a queue reporting
+    /// "waiting for a connection" about one teaches the user to wait for
+    /// something that will never arrive.
+    case notSignedIn
     /// The Mac acknowledged a *different* seal of this session id.  Nothing is
     /// deleted and nothing is presumed; a collision is surfaced, not resolved.
     case acknowledgmentMismatch(theirs: String, ours: String)
@@ -244,7 +303,24 @@ public enum ReleaseOutcome: Equatable, Sendable {
     /// iCloud holds nothing under this session id.  Terminal: whatever record
     /// was tracking it can go.
     case nothingToRelease
-    case failed(String)
+    case failed(ReleaseRefusal)
+}
+
+/// Why a release did not happen, and whose problem that is.
+///
+/// The reason alone was not enough.  `OrphanedUpload.lastReason` is a sentence,
+/// and deciding from a sentence whether the user can act would mean matching on
+/// its wording — which stops matching the day somebody rewords it, silently and
+/// with every test still green.  The recourse is carried as a value for the
+/// same reason `batchRequestFailed` is filtered by code and not by its message.
+public struct ReleaseRefusal: Equatable, Sendable {
+    public let reason: String
+    public let recourse: Recourse
+
+    public init(reason: String, recourse: Recourse) {
+        self.reason = reason
+        self.recourse = recourse
+    }
 }
 
 public enum UploadProgress: Equatable, Sendable {
@@ -422,6 +498,13 @@ public actor SessionUploader: SessionUploading {
         } catch let TransportRefusal.unavailable(reason) {
             onStatus(.paused(.transportUnavailable(reason)))
             return .paused(.transportUnavailable(reason))
+        } catch TransportRefusal.notSignedIn {
+            // A pause, exactly like `unavailable`: the session stays, nothing is
+            // deleted, and the drain resumes when the condition clears.  What
+            // differs is only what the user is told, which is the whole reason
+            // the case exists.
+            onStatus(.paused(.notSignedIn))
+            return .paused(.notSignedIn)
         } catch ArchiveRefusal.cancelled {
             return .cancelled
         } catch {
@@ -560,8 +643,23 @@ public actor SessionUploader: SessionUploading {
                 at: SessionUploader.ledgerURL(sessionID: sessionID, in: staging)
             )
             return .nothingToRelease
+        } catch let refusal as TransportRefusal {
+            return .failed(ReleaseRefusal(
+                reason: refusal.errorDescription ?? "\(refusal)",
+                // `notFound` is caught above, so `recourse` is never nil here.
+                // `.neither` rather than `.waiting` if it somehow were: claiming
+                // the app is still working on it would be the worse guess.
+                recourse: refusal.recourse ?? .neither
+            ))
         } catch {
-            return .failed(error.localizedDescription)
+            // Not a `TransportRefusal` at all, so nothing classified it and
+            // nothing here is entitled to.  `.neither` states that as far as
+            // this phone knows nobody can clear it, rather than promising a
+            // retry that may never help or asking the user for an action the
+            // error has not named.
+            return .failed(ReleaseRefusal(
+                reason: error.localizedDescription, recourse: .neither
+            ))
         }
         try? FileManager.default.removeItem(
             at: SessionUploader.ledgerURL(sessionID: sessionID, in: staging)

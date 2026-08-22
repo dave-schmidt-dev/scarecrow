@@ -533,7 +533,11 @@ final class SessionUploaderTests: XCTestCase {
 
         let outcome = await makeUploader(transport).release(sessionID: "2026-08-21_15-04-05")
 
-        XCTAssertEqual(outcome, .failed("the network is unavailable"))
+        XCTAssertEqual(
+            outcome,
+            .failed(ReleaseRefusal(reason: "the network is unavailable", recourse: .waiting)),
+            "a network that went away is the app's to keep retrying, not the user's to fix"
+        )
         XCTAssertTrue(
             FileManager.default.fileExists(atPath: ledger.path),
             "the chunks may really be up there; forgetting them is the one outcome to avoid"
@@ -553,13 +557,60 @@ final class SessionUploaderTests: XCTestCase {
 
         let outcome = await makeUploader(transport).release(sessionID: "2026-08-21_15-04-05")
 
-        guard case let .failed(reason) = outcome else {
+        guard case let .failed(refusal) = outcome else {
             return XCTFail("expected a failure, got \(outcome)")
         }
-        XCTAssertEqual(reason, "iCloud storage is full.")
+        XCTAssertEqual(refusal.reason, "iCloud storage is full.")
         XCTAssertFalse(
-            reason.contains("TransportRefusal"),
-            "the bridged NSError description reached the user: \(reason)"
+            refusal.reason.contains("TransportRefusal"),
+            "the bridged NSError description reached the user: \(refusal.reason)"
+        )
+        XCTAssertEqual(
+            refusal.recourse, .user,
+            "T13.1: a full account is the one thing here only the user can clear"
+        )
+    }
+
+    // MARK: - T13.1: which failures are the user's to fix
+
+    func test_a_signed_out_account_is_the_users_to_fix_and_a_dead_network_is_not() async {
+        // The pair is the test. Both are retryable -- neither abandons the
+        // session -- and they differ on the only axis a row can act on.
+        let cases: [(TransportRefusal, Recourse, String)] = [
+            (.notSignedIn, .user, "signing in is an action the app cannot take"),
+            (.quotaExceeded, .user, "T7: clearing space is the user's"),
+            (.unavailable("no route to host"), .waiting, "the app is already retrying this"),
+            (.failed("the container is misconfigured"), .neither,
+             "a build problem is not something the person holding the phone can fix"),
+        ]
+
+        for (refusal, expected, why) in cases {
+            let transport = FakeTransport()
+            transport.failDelete = refusal
+            let outcome = await makeUploader(transport).release(sessionID: "2026-08-21_15-04-05")
+            guard case let .failed(got) = outcome else {
+                return XCTFail("expected a failure for \(refusal), got \(outcome)")
+            }
+            XCTAssertEqual(got.recourse, expected, why)
+        }
+    }
+
+    func test_a_release_error_that_is_not_a_refusal_claims_no_recourse_at_all() async {
+        struct Unclassified: Error {}
+        let transport = FakeTransport()
+        transport.failDelete = Unclassified()
+
+        let outcome = await makeUploader(transport).release(sessionID: "2026-08-21_15-04-05")
+
+        guard case let .failed(refusal) = outcome else {
+            return XCTFail("expected a failure, got \(outcome)")
+        }
+        XCTAssertEqual(
+            refusal.recourse, .neither,
+            """
+            Nothing classified this, so nothing is entitled to promise a retry or to send \
+            the user off to fix something the error never named.
+            """
         )
     }
 

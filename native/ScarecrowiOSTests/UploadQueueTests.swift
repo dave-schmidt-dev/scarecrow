@@ -293,7 +293,7 @@ final class UploadQueueTests: XCTestCase {
 
         func release(sessionID: String) async -> ReleaseOutcome {
             released.append(sessionID)
-            if releaseFails.contains(sessionID) { return .failed("no connection") }
+            if releaseFails.contains(sessionID) { return .failed(ReleaseRefusal(reason: "no connection", recourse: .waiting)) }
             return releaseOutcome
         }
         var releaseOutcome: ReleaseOutcome = .released
@@ -498,7 +498,7 @@ final class BacklogDeletionTests: XCTestCase {
 
         func release(sessionID: String) async -> ReleaseOutcome {
             released.append(sessionID)
-            if releaseFails.contains(sessionID) { return .failed("no connection") }
+            if releaseFails.contains(sessionID) { return .failed(ReleaseRefusal(reason: "no connection", recourse: .waiting)) }
             return releaseOutcome
         }
         var releaseOutcome: ReleaseOutcome = .released
@@ -1044,6 +1044,64 @@ final class OrphanRecordDurabilityTests: XCTestCase {
             found["2026-08-18_09-00-00"]?.attempts, 0,
             "a field the older build never wrote should default, not throw"
         )
+        XCTAssertNil(
+            found["2026-08-18_09-00-00"]?.recourse,
+            """
+            T13.1: this record was written before anything classified who could clear it, \
+            and defaulting to .waiting would state as a finding the one thing it does not \
+            contain -- a row would then say the app is handling something nobody ever \
+            decided was the app's.
+            """
+        )
+    }
+
+    /// The nil has to stay visible all the way to the row.
+    ///
+    /// A classification and its absence are three states, not two, and the
+    /// third one renders like the first if nobody separates them: "the app is
+    /// retrying" and "nobody ever said" both come out as a row that asks the
+    /// user for nothing.
+    func testAnUnclassifiedRecordIsNotTheSameAsOneKnownToBeRetrying() async throws {
+        try write(
+            #"{"sessionID":"2026-08-18_09-00-00","lastReason":"the network went away"}"#,
+            as: "2026-08-18_09-00-00.orphan.json"
+        )
+        try write(
+            #"{"sessionID":"2026-08-19_09-00-00","lastReason":"x","recourse":"waiting"}"#,
+            as: "2026-08-19_09-00-00.orphan.json"
+        )
+
+        let found = await makeQueue(Uploader()).orphans()
+
+        XCTAssertNil(found["2026-08-18_09-00-00"]?.recourse)
+        XCTAssertEqual(found["2026-08-19_09-00-00"]?.recourse, .waiting)
+        XCTAssertNotEqual(
+            found["2026-08-18_09-00-00"]?.recourse,
+            found["2026-08-19_09-00-00"]?.recourse,
+            "an unclassified record and a retrying one became indistinguishable"
+        )
+    }
+
+    /// Persisted as its raw string, so an older build reading a newer record
+    /// gets a value it can ignore rather than a decode failure -- and so the
+    /// spelling is pinned rather than being whatever the enum's case order
+    /// happens to make it.
+    func testTheRecourseSurvivesBeingWrittenAndReadBack() async throws {
+        let record = UploadQueue.OrphanedUpload(
+            sessionID: "2026-08-18_09-00-00",
+            manifestDigest: "abc",
+            residentBytes: 94_371_840,
+            attempts: 2,
+            lastReason: "iCloud storage is full.",
+            recourse: .user
+        )
+
+        let data = try JSONEncoder().encode(record)
+        let text = try XCTUnwrap(String(data: data, encoding: .utf8))
+        XCTAssertTrue(text.contains(#""recourse":"user""#), "written as: \(text)")
+        XCTAssertEqual(
+            try JSONDecoder().decode(UploadQueue.OrphanedUpload.self, from: data).recourse, .user
+        )
     }
 
     /// The one that used to be fatal: unreadable spelled the same as absent.
@@ -1109,7 +1167,7 @@ final class OrphanRecordDurabilityTests: XCTestCase {
         let original = "{ truncated mid-writ"
         try write(original, as: name)
         let uploader = Uploader()
-        uploader.releaseOutcome = .failed("the network went away")
+        uploader.releaseOutcome = .failed(ReleaseRefusal(reason: "the network went away", recourse: .waiting))
 
         let cleared = await makeQueue(uploader).releaseOrphans()
 
@@ -1133,7 +1191,7 @@ final class OrphanRecordDurabilityTests: XCTestCase {
             as: name
         )
         let uploader = Uploader()
-        uploader.releaseOutcome = .failed("the network went away")
+        uploader.releaseOutcome = .failed(ReleaseRefusal(reason: "the network went away", recourse: .waiting))
         let queue = makeQueue(uploader)
 
         _ = await queue.releaseOrphans()

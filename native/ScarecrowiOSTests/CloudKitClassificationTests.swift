@@ -380,6 +380,56 @@ final class CloudKitClassificationTests: XCTestCase {
         )
     }
 
+    /// The two axes disagree on exactly one code, and both readings are right.
+    ///
+    /// If this ever collapses to one answer, something has decided that
+    /// retryable and user-actionable are the same question. They are not, and
+    /// this code is the proof: waiting never signs anybody in, and giving up
+    /// would abandon a recording over a signed-out account.
+    func test_being_signed_out_is_retryable_and_still_the_users_to_fix() {
+        let error = ckError(.notAuthenticated)
+
+        guard case let .retry(why) = CloudKitClassification.disposition(of: error) else {
+            return XCTFail("a signed-out account must not be terminal: the session stays")
+        }
+        XCTAssertEqual(why, "not signed in to iCloud")
+
+        XCTAssertEqual(
+            CloudKitClassification.refusal(for: error), .notSignedIn,
+            "folded back into .unavailable, a row goes silent about the one fixable thing"
+        )
+        XCTAssertEqual(
+            CloudKitClassification.refusal(forOperationThatSavesNothing: error), .notSignedIn,
+            "both surfaces consult the same list, or the disagreement has two homes"
+        )
+        XCTAssertEqual(TransportRefusal.notSignedIn.recourse, .user)
+    }
+
+    /// Quota is deliberately *not* routed through the user-actionable list: its
+    /// two axes already agree, so a second source for it could disagree.
+    func test_a_full_account_reaches_recourse_through_its_ordinary_disposition() {
+        XCTAssertEqual(CloudKitClassification.refusal(for: ckError(.quotaExceeded)), .quotaExceeded)
+        XCTAssertEqual(TransportRefusal.quotaExceeded.recourse, .user)
+    }
+
+    /// A build problem is nobody's to fix from the phone, and T13.1 names a row
+    /// that asks anyway as the same defect as a row that stays silent.
+    func test_a_misconfigured_container_asks_the_user_for_nothing() {
+        guard case let .failed(why) = CloudKitClassification
+            .refusal(forOperationThatSavesNothing: ckError(.missingEntitlement))
+        else {
+            return XCTFail("a missing entitlement is not a condition that clears")
+        }
+        XCTAssertEqual(TransportRefusal.failed(why).recourse, .neither)
+    }
+
+    /// `notFound` is an answer, not a refusal, and has no recourse to offer.
+    /// Optional rather than a fourth case so that "this did not fail" cannot be
+    /// read at a call site as "this failed and nobody can help".
+    func test_an_answer_is_not_a_refusal_and_offers_no_recourse() {
+        XCTAssertNil(TransportRefusal.notFound.recourse)
+    }
+
     /// The absence case has to survive the split intact: `.notFound` is the one
     /// refusal `SessionUploader.release` treats as licence to drop the ledger,
     /// so a delete that genuinely found nothing must still say so.

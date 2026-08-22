@@ -299,8 +299,8 @@ public actor UploadQueue {
             switch await uploader.release(sessionID: sessionID) {
             case .released, .nothingToRelease:
                 break
-            case let .failed(reason):
-                recordOrphan(entry, reason: reason)
+            case let .failed(refusal):
+                recordOrphan(entry, refusal: refusal)
             }
         }
 
@@ -345,6 +345,16 @@ public actor UploadQueue {
         /// The last thing iCloud said.  Carried so a user asking why their
         /// storage has not come back gets the reason rather than a count.
         public var lastReason: String
+        /// Who can clear `lastReason`, as a value rather than as something to
+        /// be inferred from its wording.
+        ///
+        /// Optional, and the `nil` is load-bearing: a record written before this
+        /// field existed was never classified, and nothing here is entitled to
+        /// decide retrospectively that it was somebody's to fix.  T13.1's row
+        /// MUST treat `nil` as its own case -- neither "the app is handling it"
+        /// nor "please go and fix this" -- because a `nil` that renders like
+        /// `.waiting` is this file's own defect wearing a fourth hat.
+        public var recourse: Recourse?
         /// True when this record was reconstructed from a filename because the
         /// file's contents could not be read.
         ///
@@ -359,7 +369,7 @@ public actor UploadQueue {
 
         /// Only the persisted fields.  `unreadable` is not one of them.
         private enum CodingKeys: String, CodingKey {
-            case sessionID, manifestDigest, residentBytes, attempts, lastReason
+            case sessionID, manifestDigest, residentBytes, attempts, lastReason, recourse
         }
 
         init(
@@ -368,6 +378,7 @@ public actor UploadQueue {
             residentBytes: Int,
             attempts: Int,
             lastReason: String,
+            recourse: Recourse? = nil,
             unreadable: Bool = false
         ) {
             self.sessionID = sessionID
@@ -375,6 +386,7 @@ public actor UploadQueue {
             self.residentBytes = residentBytes
             self.attempts = attempts
             self.lastReason = lastReason
+            self.recourse = recourse
             self.unreadable = unreadable
         }
 
@@ -401,6 +413,10 @@ public actor UploadQueue {
             residentBytes = try values.decodeIfPresent(Int.self, forKey: .residentBytes) ?? 0
             attempts = try values.decodeIfPresent(Int.self, forKey: .attempts) ?? 0
             lastReason = try values.decodeIfPresent(String.self, forKey: .lastReason) ?? ""
+            // No `?? .waiting`.  An older record carries a reason and no
+            // classification, and defaulting it would state as a finding the
+            // one thing this record does not contain.
+            recourse = try values.decodeIfPresent(Recourse.self, forKey: .recourse)
             // It decoded, so it was readable.  Stated rather than left to the
             // property's default, because that is the whole claim.
             unreadable = false
@@ -445,14 +461,15 @@ public actor UploadQueue {
         return found
     }
 
-    private func recordOrphan(_ entry: CatalogEntry, reason: String) {
+    private func recordOrphan(_ entry: CatalogEntry, refusal: ReleaseRefusal) {
         let ledger = ledgers()[entry.sessionID]
         let record = OrphanedUpload(
             sessionID: entry.sessionID,
             manifestDigest: ledger?.manifestDigest ?? "",
             residentBytes: ledger?.residentBytes ?? resident(of: entry),
             attempts: (orphans()[entry.sessionID]?.attempts ?? 0) + 1,
-            lastReason: reason
+            lastReason: refusal.reason,
+            recourse: refusal.recourse
         )
         try? FileManager.default.createDirectory(
             at: staging, withIntermediateDirectories: true,
@@ -485,7 +502,7 @@ public actor UploadQueue {
                 try? FileManager.default.removeItem(at: orphanURL(id))
                 cleared.append(id)
                 onStatus(.releasedOrphan(sessionID: id))
-            case let .failed(reason):
+            case let .failed(refusal):
                 // A record we could not read is not rewritten.  `record` would
                 // be the placeholder `orphans()` synthesized, and encoding it
                 // would replace the one copy of what iCloud is holding with a
@@ -500,7 +517,8 @@ public actor UploadQueue {
                 guard !record.unreadable else { continue }
                 var updated = record
                 updated.attempts += 1
-                updated.lastReason = reason
+                updated.lastReason = refusal.reason
+                updated.recourse = refusal.recourse
                 if let data = try? JSONEncoder().encode(updated) {
                     try? data.write(to: orphanURL(id), options: .atomic)
                 }
@@ -571,7 +589,10 @@ public actor UploadQueue {
     /// one may be fine; a full account is not.
     private func queueLevel(_ pause: UploadPause) -> UploadPause? {
         switch pause {
-        case .quotaExceeded, .residentCapReached, .transportUnavailable, .deviceLocked:
+        case .quotaExceeded, .residentCapReached, .transportUnavailable, .deviceLocked,
+             .notSignedIn:
+            // A signed-out account is as queue-level as a full one: it will
+            // refuse the next session for the same reason it refused this one.
             return pause
         case .acknowledgmentMismatch:
             return nil

@@ -260,6 +260,25 @@ public enum CloudKitClassification {
 
     // MARK: - The five surfaces
 
+    /// The codes whose disposition and whose *recourse* disagree.
+    ///
+    /// Exactly one today.  `notAuthenticated` is classified `.retry` above, and
+    /// that is right on its own axis: signing in resolves it, and a terminal
+    /// classification would abandon a recording over a signed-out account.  But
+    /// no amount of waiting signs anybody in, so on the axis T13.1 asks about --
+    /// can the person holding the phone do something -- it is the opposite of
+    /// every other `.retry`.
+    ///
+    /// Consulted by both refusal surfaces before the disposition switch, so
+    /// there is one place this disagreement is recorded rather than two that
+    /// can drift.  `quotaExceeded` is deliberately *not* here: its disposition
+    /// and its recourse already agree, so routing it through here as well would
+    /// give one fact two sources.
+    private static func onlyTheUserCanClear(_ error: Error) -> TransportRefusal? {
+        guard (error as? CKError)?.code == .notAuthenticated else { return nil }
+        return .notSignedIn
+    }
+
     /// What to throw from **a save**, or `nil` when the error is not a refusal
     /// at all -- the server already holding the record is the outcome the save
     /// wanted.
@@ -275,6 +294,7 @@ public enum CloudKitClassification {
     ///   and the operation reported success it never had.  For those, use
     ///   ``refusal(forOperationThatSavesNothing:)``, which cannot return nil.
     public static func refusal(for error: Error) -> TransportRefusal? {
+        if let userAction = onlyTheUserCanClear(error) { return userAction }
         switch disposition(of: error) {
         case .alreadyPresent: return nil
         case .absent: return .notFound
@@ -300,6 +320,7 @@ public enum CloudKitClassification {
     /// note that chunks still occupy the user's iCloud, which is what T11 and
     /// T12 exist to keep alive.
     public static func refusal(forOperationThatSavesNothing error: Error) -> TransportRefusal {
+        if let userAction = onlyTheUserCanClear(error) { return userAction }
         switch disposition(of: error) {
         case .alreadyPresent:
             return .unavailable("iCloud reported a record change we did not expect")
