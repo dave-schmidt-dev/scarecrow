@@ -17,10 +17,12 @@ from unittest.mock import patch
 
 import pytest
 
+from scarecrow.__main__ import _cmd_inspect
 from scarecrow.ingest import (
     SEVERITY_ERROR,
     SEVERITY_WARNING,
     Finding,
+    IngestReport,
     _unreadable_marker,
     inspect_session,
 )
@@ -1255,3 +1257,112 @@ def test_a_missing_session_directory_is_reported_not_raised(tmp_path: Path) -> N
     # rather than returning a report at all.
     assert not report.eligible
     assert _codes(report.errors) == ["no_transcript"]
+
+
+# --------------------------------------------------------------------------
+# The `scarecrow inspect` subcommand — the only consumer of `inspect_session`
+# that does not presuppose a transfer path.
+# --------------------------------------------------------------------------
+
+
+def test_a_mistyped_path_does_not_claim_a_recording_failed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The guard that keeps a typo from being reported as a failed recording.
+
+    `inspect_session` answers a directory that isn't there with
+    `no_transcript`, and that is right for the library: it reports in findings
+    and never raises. But that finding says the recording failed before it
+    began. Printed for a path the user simply mistyped, it asserts something
+    about a session that was never named -- the reader manufacturing a claim
+    out of an input it could not resolve, which is the same objection §T10
+    raises against substituting a reason for a marker it could not parse.
+
+    The two are told apart by exit status as well as text: 2 means "could not
+    look", 1 means "looked, and something blocks ingestion".
+    """
+    with pytest.raises(SystemExit) as exc:
+        _cmd_inspect([str(tmp_path / "typo-not-a-session")])
+
+    captured = capsys.readouterr()
+    assert exc.value.code == 2
+    assert "Not a directory" in captured.err
+    # Mutant: dropping the `is_dir()` guard prints `no_transcript` and its
+    # "start that failed before recording began" text, and exits 1.
+    assert "no_transcript" not in captured.out + captured.err
+    assert "start that failed" not in captured.out + captured.err
+
+
+def test_inspect_exit_status_separates_blocked_from_unlookable(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A directory that exists but cannot be ingested is not the same answer.
+
+    Paired with the test above deliberately: an empty directory reaches
+    `no_transcript` legitimately -- it *is* a start that failed -- and must
+    exit 1, while the mistyped path exits 2. Without the pair, one exit code
+    could stand in for both and a script could not tell "your session is
+    broken" from "you gave me a bad path".
+    """
+    empty = tmp_path / "2026-08-21_15-04-05"
+    empty.mkdir()
+
+    with pytest.raises(SystemExit) as exc:
+        _cmd_inspect([str(empty)])
+
+    captured = capsys.readouterr()
+    assert exc.value.code == 1
+    assert "no_transcript" in captured.out
+    assert "NOT ingestible" in captured.out
+
+
+def test_an_ingestible_session_exits_zero(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Third leg of the tri-state, and it must be reachable.
+
+    Without this the two failure tests above would pass on a command that
+    could only ever fail.
+    """
+    session_dir = _session(
+        tmp_path,
+        start=IOS_START,
+        terminal=METRICS,
+        audio={"audio.wav": b"\0" * 4096},
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        _cmd_inspect([str(session_dir)])
+
+    captured = capsys.readouterr()
+    assert exc.value.code == 0
+    assert "Verdict:    ingestible" in captured.out
+    assert "4,096 bytes" in captured.out
+
+
+def test_the_device_is_stated_from_config_not_inferred_from_the_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`recordings_dir` must not be derived from the directory being inspected.
+
+    The parameter is required rather than defaulted so a caller *states* the
+    device instead of inferring it from where a directory happens to sit, and
+    §P7 guarantees a transferred session sits in a staging area rather than in
+    its home directory. Passing `session_dir.parent` would resolve this Mac's
+    identity from the staging area, find no `.device_id`, and report every
+    `.active` marker as foreign -- reintroducing the exact bug the parameter
+    exists to prevent, from the one caller that has a staged path in hand.
+    """
+    from scarecrow import config
+
+    session_dir = _session(tmp_path, start=IOS_START, terminal=METRICS)
+
+    with patch("scarecrow.ingest.inspect_session") as spy:
+        spy.return_value = IngestReport(session_dir=session_dir)
+        with pytest.raises(SystemExit):
+            _cmd_inspect([str(session_dir)])
+
+    passed = spy.call_args.kwargs["recordings_dir"]
+    # Mutant: `recordings_dir=session_dir.parent` passes tmp_path here.
+    assert passed == config.DEFAULT_RECORDINGS_DIR
+    assert passed != session_dir.parent

@@ -580,6 +580,27 @@ A marker whose name does not match `[a-z0-9_]{1,32}` is reported and given no
 reason at all: substituting one would manufacture a specific claim about a
 recording out of a name that could not be parsed.
 
+`scarecrow inspect <session-dir>` is the reader's one consumer. It takes a
+directory named on the command line rather than one handed over by a transfer,
+which is the documented input: §P7 puts a transferred session in a staging area
+outside the recordings root, so "some directory, stated" is the ordinary case.
+The device is resolved from configuration and never from the inspected path —
+inferring it from a staged directory would find no `.device_id` there and report
+every `.active` marker as foreign.
+
+Exit status is a tri-state, so it is usable from a script:
+
+| status | meaning |
+| ------ | ------- |
+| `0` | the session can be ingested |
+| `1` | it was inspected and something blocks ingestion |
+| `2` | it could not be inspected (not a directory, or bad usage) |
+
+`1` and `2` are kept apart deliberately. A path that does not exist would reach
+`no_transcript` — "a start that failed before recording began" — which is true of
+an empty session directory and false of a typo. Reporting a mistyped path that
+way would assert a failed recording the user never named.
+
 ```bash
 uv run python -m unittest tests.test_ingest
 ```

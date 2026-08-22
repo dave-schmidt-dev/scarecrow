@@ -340,7 +340,93 @@ def _cmd_speakers(args: list[str]) -> None:
     sys.exit(cli_speakers(args))
 
 
+def _cmd_inspect(args: list[str]) -> None:
+    """Report what receiver-side inspection finds in a transferred session.
+
+    Read-only, and the only consumer of ``inspect_session()`` that does not
+    presuppose a transfer path. It takes a directory a human names on argv,
+    which is the input the reader already documents: R7/§P7 put a transferred
+    session in a *staging* area outside the recordings root, so "some
+    directory, stated" is the shape, not a special case.
+
+    Exit status is a tri-state so this is usable from a script: 0 ingestible,
+    1 something blocks it, 2 the command could not look.
+    """
+    from scarecrow import config
+    from scarecrow.ingest import SEVERITY_ERROR, inspect_session
+
+    paths = [a for a in args if not a.startswith("-")]
+    if len(paths) != 1 or len(paths) != len(args):
+        print("Usage: scarecrow inspect <session-dir>", file=sys.stderr)
+        sys.exit(2)
+
+    session_dir = Path(paths[0]).expanduser()
+    if not session_dir.is_dir():
+        # Checked here and not left to the reader. `inspect_session` answers a
+        # missing directory with `no_transcript`, which is correct for the
+        # library -- it reports in findings and never raises -- but that
+        # finding's text says the recording failed before it began. Printed
+        # for a mistyped path it would tell the user a recording they never
+        # named had failed: the reader manufacturing a claim about a session
+        # out of an input it could not resolve. Two different questions, and
+        # only this one can distinguish them.
+        print(f"  Not a directory: {session_dir}", file=sys.stderr)
+        sys.exit(2)
+
+    # From config, never from `session_dir.parent`. The parameter is required
+    # precisely so a caller states the device instead of inferring it from
+    # where a directory sits, and a staged session does not sit in its home
+    # directory -- inferring here would resolve this Mac's identity from the
+    # staging area and report every `.active` marker as foreign.
+    report = inspect_session(
+        session_dir.resolve(), recordings_dir=config.DEFAULT_RECORDINGS_DIR
+    )
+
+    print()
+    print(f"  Directory:  {report.session_dir}")
+    if report.session_id:
+        print(f"  Session:    {report.session_id}")
+    if report.producer_kind or report.device_id:
+        producer = report.producer_kind or "unknown"
+        if report.device_id:
+            producer = f"{producer} ({report.device_id})"
+        print(f"  Producer:   {producer}")
+    if report.started_at:
+        print(f"  Started:    {report.started_at}")
+    if report.sources:
+        how = "defaulted" if report.sources_defaulted else "declared"
+        print(f"  Sources:    {', '.join(report.sources)}  ({how})")
+    if report.terminal_kind:
+        print(f"  Terminal:   {report.terminal_kind}")
+
+    if report.measured_bytes:
+        print("  Audio:")
+        for name, size in sorted(report.measured_bytes.items()):
+            flag = "  (incomplete)" if name in report.incomplete_files else ""
+            print(f"    {name}  {size:,} bytes{flag}")
+
+    if report.unreadable_files:
+        # Printed separately from the findings because it is the *sender's*
+        # damage, and a reader scanning findings alone would not learn which
+        # file the reason belongs to.
+        print("  Unreadable at sender:")
+        for name, reason in sorted(report.unreadable_files.items()):
+            print(f"    {name}  ({reason})")
+
+    if report.findings:
+        print("  Findings:")
+        for f in report.findings:
+            label = "ERROR  " if f.severity == SEVERITY_ERROR else "WARNING"
+            print(f"    {label}  {f.code}: {f.detail}")
+
+    print()
+    print(f"  Verdict:    {'ingestible' if report.eligible else 'NOT ingestible'}")
+    print()
+    sys.exit(0 if report.eligible else 1)
+
+
 _SUBCOMMANDS = {
+    "inspect": _cmd_inspect,
     "reprocess": _cmd_reprocess,
     "speakers": _cmd_speakers,
 }
@@ -374,6 +460,7 @@ usage: scarecrow [subcommand] [options]
 Live captions TUI — launch with no arguments to start recording.
 
 subcommands:
+  inspect <session-dir>        Report what a transferred session contains
   reprocess <dir> | --latest   Re-run diarization and/or summarization
   speakers precompute ...       Precompute diarization + embeddings sidecars
 
@@ -392,6 +479,9 @@ reprocess options:
 examples:
   scarecrow                    Launch TUI with mic + system audio
   scarecrow reprocess --latest Re-diarize + re-summarize latest session
+  scarecrow inspect ~/staged/2026-08-21_15-04-05
+                               Inspect a transferred session (0 ok, 1 blocked,
+                               2 could not look)
   scarecrow --help             Show this help
 """
 
