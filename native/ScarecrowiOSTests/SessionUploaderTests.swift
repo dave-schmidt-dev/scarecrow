@@ -508,6 +508,38 @@ final class SessionUploaderTests: XCTestCase {
         )
     }
 
+    /// A chunk the ledger already calls confirmed is excluded without an ask.
+    ///
+    /// Split from the handed-off case above deliberately: that one leaves the
+    /// chunk `.handedOff`, so it exercises the *lookup* arm and never touches
+    /// the `.confirmed` one. Mutating `.confirmed` to count towards the total
+    /// left it green, which is how this gap was found -- the projection agreed
+    /// with the send by accident rather than by test.
+    func testAChunkTheLedgerAlreadyConfirmedIsNotQuotedAgain() async throws {
+        let directory = try makeClosedSession()
+        let transport = FakeTransport()
+        // `.notYet` keeps the ledger alive after a fully successful run, so the
+        // second pass sees a confirmed chunk rather than a fresh session.
+        transport.acknowledgments = [.notYet]
+        _ = await makeUploader(transport).upload(session: directory)
+        XCTAssertEqual(
+            try ledger(for: "2026-08-21_15-04-05").chunks, [.confirmed],
+            "the fixture did not reach the state this test is about"
+        )
+
+        var projected: [Int?] = []
+        let uploader = makeUploader(transport, cellular: true, status: {
+            if case let .projectedRemainingBytes(bytes, _) = $0 { projected.append(bytes) }
+        })
+        _ = await uploader.upload(session: directory)
+
+        XCTAssertEqual(projected, [0])
+        XCTAssertGreaterThan(
+            try ledger(for: "2026-08-21_15-04-05").totalBytes, 0,
+            "a zero-byte session would make the assertion above true for the wrong reason"
+        )
+    }
+
     /// The nil has to be reachable or the optionality is decoration.
     ///
     /// A projection derived only from the ledger's own `confirmed` set could
