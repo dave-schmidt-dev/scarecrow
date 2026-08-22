@@ -2,7 +2,7 @@
 
 > A result with the right *shape* is not a result.
 
-Twenty-one times in one night, this project produced a verdict from an instrument
+Twenty-two times in one night, this project produced a verdict from an instrument
 that was not looking at the thing being tested.  Most were believed; a few were
 caught within a commit of being acted on, and those are kept in the list rather
 than filed separately, because when somebody looked is not a property of the
@@ -302,6 +302,34 @@ audits a result that matches the hypothesis:
     corrected comment — a signature with no nil in it, so the swallowing branch
     cannot be written by accident.  Where a doc comment is the only thing
     keeping two callers apart, the type should be.
+
+22. **A test whose assertions are all satisfied by its subject never running,
+    turned vacuous by a change nowhere near it.**
+    `testAFailedReleaseDoesNotOverwriteWhatItCouldNotRead` asserts that nothing
+    was cleared and that the bytes are unchanged.  Both hold when the release is
+    attempted and correctly declines to overwrite — and both hold just as well
+    when no release is attempted at all.  T12's pacing then landed *upstream* of
+    it: retries became deferred by the record's mtime, the test writes its file
+    and releases immediately, and the guard it exists to check stopped running.
+    It stayed green.  Not skipped, not disabled, not slow — green, in the suite,
+    protecting nothing, and it is the test standing between this project and the
+    write-back defect at 21's sibling.
+
+    Distinct from 20 in the direction of the silence: there the code had no
+    caller, here the test has no subject.  What makes it specific rather than
+    generic vacuity is that **nothing about the test changed**.  A later,
+    unrelated change upstream of its subject converted a real pass into an empty
+    one, with no edit, no failure and no signal of any kind.  Every negative
+    assertion carries this latent — "X did not happen" is always also true when
+    nothing happened — and it activates the day something starts short-circuiting
+    the path in.
+
+    The check is 16's, aimed one level further back: assert the subject was
+    **reached**, not only that it behaved.  The repair here adds
+    `uploader.released == [sessionID]`, so the test can no longer pass by not
+    arriving.  Found by agent-ios, and found only because the two *red* tests
+    beside it were investigated rather than adjusted to agree with the new
+    behaviour — the green one was never going to ask for attention.
 
 **14, 15 and 16 are one hazard seen three ways**, and the thread is worth naming
 because it is the part that predicts the next one.  In each, the instrument

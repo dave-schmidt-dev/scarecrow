@@ -1111,6 +1111,15 @@ which follow from clauses already here:
   the surface says the cost is not yet known.  It MUST NOT substitute the total,
   and it MUST NOT show zero.
 
+  agent-ios raised the corollary while implementing this, and it is the part
+  that keeps the requirement honest: **the absence must be genuinely
+  reachable.**  A projection computed locally from the ledger's confirmed set
+  could never be nil, so it would satisfy both prohibitions above by
+  construction while never exercising either.  The optionality would be
+  decorative and this clause would be checking nothing — which is the shape
+  recorded at 20 and 22, arriving in a requirement written to prevent it.  The
+  projection must come from the ask that can actually fail.
+
 So `SessionUploader` emits both: a running count that always exists, and a
 projected remaining that is explicitly absent when it could not be computed.
 An implementation that emits only one of the two cannot satisfy this clause,
