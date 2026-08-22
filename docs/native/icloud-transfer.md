@@ -751,8 +751,37 @@ which is why it must never be inferred from a retry count:
   is damage on the storage.  Neither improves with time.
 
 So the test is the condition, not the count.  **Check `isProtectedDataAvailable`
-before classifying any read failure; while it is `false` the failure is
-transient regardless of errno.**
+before classifying any read failure; while it is `false`, classification is
+suspended — not concluded.**
+
+An earlier draft of this clause said the failure was "transient regardless of
+errno" while the predicate is false.  That is wrong, and wrong in the dangerous
+direction.  `isProtectedDataAvailable` tracks the *lock state*: Apple's wording
+is "the value of this property is `false` if data protection is enabled and the
+device is currently locked."  The recordings root is written at
+`completeUntilFirstUserAuthentication`, where Apple is equally explicit — "after
+the user unlocks the device for the first time, your app can access the file and
+continue to access it even if the user subsequently locks the device."  Those
+two facts together mean the predicate is false on every lock while the files
+remain perfectly readable, which is most of a phone's life.  Concluding
+"transient" there would take genuine damage discovered while the phone happened
+to be locked and launder it into an indefinite retry — the session never reaches
+the stuck state, never leaves the T7 cap, never reaches the user.  This clause
+would have caused the exact failure it was written to prevent.
+
+Suspending is the correct response and it is what agent-ios in fact built: a
+locked phone aborts the seal and pauses the drain, classifying nothing, and the
+next attempt after unlock classifies by errno against files that are genuinely
+readable or genuinely not.  It is also the only answer that survives a change of
+protection class.  Under `.complete` the predicate and the readable window
+coincide; under `completeUntilFirstUserAuthentication` they do not.  Deferral is
+correct under both, "conclude transient" only under one, and a rule whose
+correctness depends on a constant declared in another file is a rule that breaks
+silently when someone changes it.
+
+The general form is the one this design keeps arriving at: given two conditions
+and a signal that cannot separate them, the third state is *undetermined*, and
+the move is to wait for a signal that can — not to pick the likelier of the two.
 
 **A file the sender cannot read does not make the session unsendable.**  This is
 the part that matters.  Refusing the whole session over one damaged file costs
