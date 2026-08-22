@@ -194,12 +194,57 @@ for i in "${!BATCH_PIDS[@]}"; do
   collect_job "$i"
 done
 
+# --- Native (Swift) tests ---
+# The Mac shell's XCTest bundle is part of this gate, not a separate ritual: a
+# test target nothing runs is a test target that has already stopped working.
+#
+# Two decisions worth keeping:
+#
+#   * xcodebuild's exit status is read from `if xcodebuild ...`, never from the
+#     tail of its log. A verdict taken from log text instead of from the process
+#     that produced it is how this project previously reported a pass that was
+#     not one.
+#   * The build stays in Xcode's default DerivedData rather than a project-local
+#     path. Building under ~/Documents puts the test host app bundle inside a
+#     TCC-protected directory, and launching it there blocks on a system prompt
+#     no unattended run can answer -- observed as an indefinite hang, twice,
+#     against the same sources that pass in seconds from the default location.
+NATIVE_TARGET="native/ScarecrowMacTests"
+NATIVE_PASSED=0
+
+if [ "$(uname -s)" = "Darwin" ] && command -v xcodebuild > /dev/null 2>&1; then
+  native_log="$TMPDIR_LOGS/native-mac.log"
+  # An alarm rather than a bare invocation: the failure mode above is a hang,
+  # and a gate that waits forever reports nothing at all.
+  if perl -e 'alarm 300; exec @ARGV' \
+      xcodebuild test \
+      -project native/ScarecrowMac.xcodeproj \
+      -scheme ScarecrowMac \
+      -destination 'platform=macOS,arch=arm64' \
+      -quiet > "$native_log" 2>&1; then
+    NATIVE_PASSED=1
+  else
+    echo "FAIL: $NATIVE_TARGET"
+    tail -60 "$native_log"
+    FAIL_FILES+=("$NATIVE_TARGET")
+    FAILED=1
+  fi
+else
+  # Not a silent skip. The native target is macOS-only and this project is a
+  # macOS project; a missing toolchain is a broken gate, not an exemption.
+  echo "FAIL: $NATIVE_TARGET (xcodebuild unavailable)"
+  FAIL_FILES+=("$NATIVE_TARGET")
+  FAILED=1
+fi
+
 rm -rf "$TMPDIR_LOGS"
 
 echo ""
+TOTAL_PASSED=$((PASSED + NATIVE_PASSED))
+TOTAL_UNITS=$(( ${#TEST_FILES[@]} + 1 ))
 if [ "$FAILED" -ne 0 ]; then
-  echo "${#FAIL_FILES[@]} failed, $PASSED passed (${#TEST_FILES[@]} files)"
+  echo "${#FAIL_FILES[@]} failed, $TOTAL_PASSED passed (${#TEST_FILES[@]} files + $NATIVE_TARGET)"
   exit 1
 else
-  echo "$PASSED passed (${#TEST_FILES[@]} files)"
+  echo "$TOTAL_PASSED passed ($TOTAL_UNITS units: ${#TEST_FILES[@]} files + $NATIVE_TARGET)"
 fi

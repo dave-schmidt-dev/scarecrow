@@ -73,3 +73,7 @@ spikes/*/build/
 
 # Multi-agent coordination scratch (local only, public remote)
 comms/
+
+# Xcode DerivedData for the native targets (hermetic, project-local per the
+# self-containment convention; never committed).
+.build/

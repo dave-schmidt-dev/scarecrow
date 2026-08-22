@@ -75,7 +75,14 @@ public final class SessionModel: ObservableObject {
     public var canStop: Bool { phase == .recording || phase == .paused || phase == .degraded }
     public var canRecover: Bool { phase == .degraded }
 
+    /// Refuses while degraded, for the same reason `updateStatus` does: a
+    /// routine transition must not paper over a failure the user has not
+    /// acknowledged. `recover()` is the sanctioned exit from `.degraded`, and
+    /// `finishPostProcessing()` is the one that reports the failure on the way
+    /// out. This guard was missing while its twin on `updateStatus` was already
+    /// written and commented — the rule existed, one door was left open.
     public func markIdle() {
+        guard phase != .degraded else { return }
         phase = .idle
         recoveryMessage = nil
         status = SessionStatus(message: "Ready for a new session", severity: .success)
@@ -148,6 +155,22 @@ public final class SessionModel: ObservableObject {
     public func finishPostProcessing() {
         guard phase == .postprocessing else { return }
         phase = .idle
-        status = SessionStatus(message: "Session complete", severity: .success, progress: 1)
+        // Every other door into `.idle` clears `recoveryMessage`; this one did
+        // not, and a degraded session can legitimately be post-processed — the
+        // audio is on disk whatever failed upstream. That left a yellow warning
+        // label stranded in a finished, healthy shell with no reachable control
+        // to dismiss it, because `recover()` guards on `canRecover` and that is
+        // false outside `.degraded`.
+        //
+        // Clearing it must not also erase the degradation. A session that failed
+        // and then finished post-processing is not an unqualified success, and
+        // reporting one would trade a stale warning for a false reassurance.
+        let failure = recoveryMessage
+        recoveryMessage = nil
+        status = SessionStatus(
+            message: failure.map { "Session complete after a failure: \($0)" } ?? "Session complete",
+            severity: failure == nil ? .success : .warning,
+            progress: 1
+        )
     }
 }
