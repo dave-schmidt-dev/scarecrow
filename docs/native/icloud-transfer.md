@@ -1031,7 +1031,13 @@ mechanism is not acceptable merely because it paces correctly.
 one is already there.  `attempts` resets whenever the record cannot be parsed,
 so pacing derived from it would retry the least recoverable entries at full
 cadence forever — the inverse of the intent, and reachable exactly when it does
-the most harm.  It remains useful for display; it is not a clock.
+the most harm.  It is diagnostic only — not a clock, and
+**not a user-facing figure either**.  This clause originally said it "remains
+useful for display", which T13.1 then contradicted with a `MUST NOT`, and the
+looser sentence came first so a reader following the document in order would
+have taken the licence before meeting the prohibition.  T13.1 governs: how many
+times something failed is not a fact anyone can act on, and what belongs in
+front of the user is the last reason, not the tally.
 
 *Unmeasured, and on the hardware list rather than assumed:* what
 `setAttributes` does under `completeUntilFirstUserAuthentication` before first
