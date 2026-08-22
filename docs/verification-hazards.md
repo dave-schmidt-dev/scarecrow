@@ -499,6 +499,27 @@ audits a result that matches the hypothesis:
     thing a matcher has to be able to say.  Corrected on the board within the
     hour, which is the only reason it is here as a caught one.
 
+    **And the correction was itself half-tested, which is the part worth
+    keeping.**  I validated the anchored pattern against the *clean* log, saw
+    zero, and called it fixed.  Zero on clean input proves only the absence of a
+    false positive; it says nothing about whether the thing fires when it should.
+    Run against a fixture holding a real link failure —
+
+        ld: symbol(s) not found for architecture arm64
+        undefined symbol: _swift_missing_thing
+
+    — the anchored pattern returned **0**.  No `error:` line, and I had dropped
+    `-i` along with `fatal`, so lowercase `undefined symbol` missed too.  A build
+    can fail carrying neither token.  The version that survives both directions
+    adds `symbol\(s\) not found` and `BUILD FAILED`, and scores 5 and 3 against
+    two bad fixtures and 0 against the clean log.
+
+    So this entry has two halves and they are one mistake pointed opposite ways:
+    a matcher checked only where it must stay silent, then only where it must
+    speak.  **A matcher is not tested until it has been shown a case it must
+    catch and a case it must not.**  The procedure costs about twenty seconds and
+    I skipped it twice inside an hour, in the file that exists to say so.
+
 27. **A per-record result whose failure arm is dropped, so "no such record" and
     "the record could not be read" arrive as the same absence.**
     `CKDatabaseFacade.runPage` collects a CloudKit query's matches with
@@ -516,8 +537,22 @@ audits a result that matches the hypothesis:
     retrieved simply never appears; `queryResultBlock` still reports success,
     because the *operation* succeeded and only some records did not.
 
-    The page therefore comes back short, with no error, and downstream
-    `deleteUploaded` computes a delete list from it.  The defence there — a
+    **Where the chain becomes inference, marked because the severity turns on
+    it.**  The headers establish that the per-record error is delivered and
+    discarded.  They do not say what `queryResultBlock` reports when a matched
+    record fails to retrieve.  If it reports success, everything below follows.
+    If CloudKit instead completes the query with `CKErrorPartialFailure`,
+    `runPage` throws, `deleteUploaded`'s existing `catch` fires, and this is a
+    lost diagnostic rather than a lost session.  `CKError.h` glosses that code as
+    "an operation completes with partial failures" and does not scope it to
+    modifications, so it is genuinely open.  The deprecation note leans my way —
+    a per-record error channel is close to redundant if the operation already
+    fails — but that is my inference and not the header's statement, and I had
+    written the conclusion as established in three places before catching it.
+    Settling it needs a device, and is on the list of things blocked on hardware.
+
+    *If* the operation reports success, the page comes back short with no error,
+    and downstream `deleteUploaded` computes a delete list from it.  The defence there — a
     `catch` with a comment saying in as many words that a short list "is not
     'fewer records to delete', it is a delete that silently skips them, reported
     to the caller as a release that worked" — is correct and sits on the
@@ -539,9 +574,21 @@ audits a result that matches the hypothesis:
     commit.**  `run_test_suite.sh` tests the files on disk.  In a repository with
     one author that is indistinguishable from testing `HEAD`, and the difference
     never comes up.  Three of us share this checkout, and push12 made the gap
-    visible: two of my commits reached `origin/main` inside a *peer's* push,
-    admitted by a gate run they started, against a tree that was neither of ours
-    at the moment either of us committed.
+    visible.
+
+    What was *measured*: my push exited 1 with `cannot lock ref ... is at
+    c606825 but expected 2dab4e6`; `c606825` was already `origin/main`; its
+    parent was the one I committed against.  What is *reconstruction* — labelled
+    so, because being strict about that difference is this file's only value —
+    is that a peer's push carried my commits and that a gate ran for it.  I
+    cannot read the remote's reflog, cannot tell whose push moved the ref, and
+    did not observe their gate.  It is the most economical account of a shared
+    checkout where any push sends everything committed, and it is still a story.
+
+    **The entry does not need it.**  The claim follows from `run_test_suite.sh`
+    alone: it reads the working tree, so what it certifies is a property of the
+    tree at that moment, and any commit riding along is admitted on the strength
+    of a measurement not taken of it.
 
     So the sentence everybody says — "that commit passed the gate" — is not
     established for any commit pushed here tonight, mine included.  What is
@@ -566,6 +613,34 @@ audits a result that matches the hypothesis:
     --format=%P -1 <sha>` against the parent you committed on, plus
     `git merge-base --is-ancestor`, answered both — and neither is answerable
     from the push's own output.
+
+29. **A test that passes only when two subprocess calls land inside the same
+    whole second.**  `test_a_stale_snapshot_says_so_when_it_is_restored` seeds a
+    snapshot's mtime at exactly `30 * 86400` seconds before its own value, then
+    asserts the warning reads `by 30d`.  The guard computes
+    `days=$((gap / 86400))` from `commit_t - snap_t`, and the fixture commits
+    *before* it snapshots, so the real gap is `30*86400 - δ` where δ is the
+    fixture's own setup latency.  Integer division turns δ ≥ 1s into `29d`.
+
+    It had been green all night and went red between two of my pushes four
+    minutes apart with nothing relevant edited in between, which is the only
+    reason I looked at it instead of re-running — the shared-checkout protocol
+    says re-run what you did not touch, and that advice is right up until the
+    failure is a function of how busy the machine is.  Three agents running
+    concurrent `xcodebuild` legs is exactly the condition that supplies the
+    missing second, so it will now fail semi-randomly for whoever pushes.
+
+    The entry is not "flaky test."  It is that the test's stated claim and its
+    actual claim differ by an invisible conjunct: it says *a 30-day-old snapshot
+    is reported as 30 days old*, and tests that **and this machine was not
+    busy**.  Nothing in the source shows the second half; it is contributed by
+    the scheduler.  The implementation is right — flooring to whole days is
+    correct for a human-facing warning, and the 300s grace window is well
+    reasoned — so every part of this that looks like code review passes.  Seeding
+    an hour past the boundary rather than exactly on it removes the conjunct.
+
+    Filed here rather than left to a re-run because a re-run is the standard
+    remedy and would have worked, once, and taught nobody anything.
 
 **14, 15 and 16 are one hazard seen three ways**, and the thread is worth naming
 because it is the part that predicts the next one.  In each, the instrument

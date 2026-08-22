@@ -1277,10 +1277,15 @@ the local record.  The other two are the orphaning this clause exists to
 prevent.  **The empty answer does not identify which one it is**, and no error
 is raised in any of them, so the caller cannot tell by looking.
 
-A second cause, in this codebase specifically, is filed against
-`CKDatabaseFacade.runPage`: a per-record failure is dropped, so a page can come
-back short — or empty — while the operation reports success.  T9.3.1 covers the
-outcome; the defect is agent-ios's to fix and is reported to them.
+A second *possible* cause, in this codebase specifically, is filed against
+`CKDatabaseFacade.runPage`, which discards the per-record error that
+`recordMatchedBlock` exists to deliver.  Whether that can leave a page short — or
+empty — while the operation still reports success turns on something the CloudKit
+headers do not state, namely what `queryResultBlock` returns when a matched
+record fails to retrieve.  It is named here rather than relied on.  **T9.3.1
+stands on the index-lag warning above, which is documented; it must not be
+justified by this one** until somebody has a device to settle it.  The defect is
+agent-ios's to fix either way, and is reported to them.
 
 Concretely: where the ledger is legible and records confirmed chunks, an empty
 query **contradicts** it, and a contradiction MUST be surfaced rather than
