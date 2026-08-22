@@ -144,8 +144,14 @@ final class SessionRecoveryTests: XCTestCase {
 
         let second = SessionRecovery.sweep(recordingsRoot: root)
 
-        XCTAssertEqual(second.first?.disposition, .alreadyTerminal)
+        XCTAssertEqual(second.first?.disposition, .alreadyTerminal("session_abandoned"))
         XCTAssertEqual(try transcriptLines(in: directory).count, 2)
+        // And it is still not called complete: the record it found is its own
+        // give-up note, not a close.
+        XCTAssertEqual(
+            second.first?.summary,
+            "Ended without closing; already recorded as abandoned. Last phase: recording."
+        )
     }
 
     /// A crash mid-write leaves a line with no terminator. Appending onto it
@@ -184,8 +190,7 @@ final class SessionRecoveryTests: XCTestCase {
 
         let reclaimed = SessionRecovery.sweep(recordingsRoot: root)
 
-        XCTAssertEqual(reclaimed.first?.disposition, .alreadyTerminal)
-        XCTAssertTrue(try XCTUnwrap(reclaimed.first).hasTerminalMetrics)
+        XCTAssertEqual(reclaimed.first?.disposition, .alreadyTerminal("session_metrics"))
         let lines = try transcriptLines(in: directory)
         XCTAssertEqual(lines.count, 3, "the sweep appended to a session that had already ended")
         XCTAssertFalse(lines.contains { $0.contains("session_abandoned") })
@@ -232,10 +237,14 @@ final class SessionRecoveryTests: XCTestCase {
 
         let reclaimed = SessionRecovery.sweep(recordingsRoot: root)
 
-        XCTAssertEqual(reclaimed.first?.disposition, .alreadyTerminal)
         // Terminal, but not *metrics* — the caller is told what was found, not
-        // that it was understood.
-        XCTAssertEqual(reclaimed.first?.hasTerminalMetrics, false)
+        // that it was understood, and the sentence it gets the user says so
+        // rather than guessing which of the two known endings it resembles.
+        XCTAssertEqual(reclaimed.first?.disposition, .alreadyTerminal("session_finalized"))
+        XCTAssertEqual(
+            reclaimed.first?.summary,
+            "Already ended, in a form this build does not recognise (session_finalized)."
+        )
         XCTAssertEqual(try transcriptLines(in: directory).count, 2)
     }
 
@@ -261,8 +270,7 @@ final class SessionRecoveryTests: XCTestCase {
 
         let reclaimed = SessionRecovery.sweep(recordingsRoot: root)
 
-        XCTAssertEqual(reclaimed.first?.disposition, .alreadyTerminal)
-        XCTAssertEqual(reclaimed.first?.hasTerminalMetrics, true)
+        XCTAssertEqual(reclaimed.first?.disposition, .alreadyTerminal("session_metrics"))
         // Byte-identical: the sweep had nothing to add, and "nothing" is
         // checkable without decoding a file the test deliberately made
         // undecodable.
@@ -314,10 +322,13 @@ final class SessionRecoveryTests: XCTestCase {
 
         let reclaimed = SessionRecovery.sweep(recordingsRoot: root)
 
-        XCTAssertEqual(reclaimed.first?.hasTerminalMetrics, true)
         XCTAssertEqual(reclaimed.first?.hasIncompleteFiles, false)
         // Removing the marker is what *completes* this one. Nothing to add.
-        XCTAssertEqual(reclaimed.first?.disposition, .alreadyTerminal)
+        XCTAssertEqual(reclaimed.first?.disposition, .alreadyTerminal("session_metrics"))
+        XCTAssertEqual(
+            reclaimed.first?.summary,
+            "Complete — closed before the app stopped."
+        )
     }
 
     func testSessionsWithoutAMarkerAreLeftAlone() throws {

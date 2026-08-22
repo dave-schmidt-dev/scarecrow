@@ -7,7 +7,13 @@ public enum SweepDisposition: Equatable, Sendable {
     case abandonmentRecorded
     /// The transcript already ended terminally — the process died after finishing
     /// the session but before clearing the marker.  Nothing to add.
-    case alreadyTerminal
+    ///
+    /// Carries the type that was found, because *which* terminal record it is
+    /// changes what the session is.  A `session_metrics` means it closed; a
+    /// `session_abandoned` means a previous sweep already gave up on it and
+    /// died before removing the marker.  Collapsing the two would let a caller
+    /// report a truncated recording as a complete one.
+    case alreadyTerminal(String)
     /// There is no `transcript.jsonl`.  A start that never got that far is a
     /// failed start, not a session, and inventing a transcript whose only event
     /// is terminal would produce a shape no reader should have to accept.
@@ -43,9 +49,6 @@ public struct InterruptedSession: Equatable, Sendable {
     /// True when at least one `*.incomplete` marker survives, i.e. a writer never
     /// proved its close.
     public let hasIncompleteFiles: Bool
-    /// True when the transcript ends in a terminal `session_metrics`, meaning the
-    /// process died after finishing the session but before clearing the marker.
-    public let hasTerminalMetrics: Bool
     /// What the sweep wrote, or why it did not.
     public let disposition: SweepDisposition
 }
@@ -124,7 +127,6 @@ public enum SessionRecovery {
                     sessionID: directory.lastPathComponent,
                     lastPhase: phase,
                     hasIncompleteFiles: !incomplete.isEmpty,
-                    hasTerminalMetrics: terminal == .present("session_metrics"),
                     disposition: disposition
                 )
             )
@@ -153,7 +155,7 @@ public enum SessionRecovery {
         // check: a sweep that ran, wrote, and crashed before removing the marker
         // must not write a second terminal record when it runs again.
         switch terminal {
-        case .present: return .alreadyTerminal
+        case let .present(type): return .alreadyTerminal(type)
         case let .unreadable(reason): return .transcriptUnreadable(reason)
         case .absent: break
         }
@@ -267,5 +269,49 @@ public enum SessionRecovery {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
         return formatter.string(from: date)
+    }
+}
+
+/// The one sentence this session gets in the UI.
+///
+/// It lives on the model rather than inside the view because it is a claim
+/// about what happened, not about layout — and a claim about a possibly
+/// truncated recording is exactly the kind a test has to be able to reach.
+extension InterruptedSession {
+    var summary: String {
+        let phase = lastPhase ?? "unknown"
+        switch disposition {
+        case .recordFailed:
+            // INV-6: the one outcome the user has to act on, because the
+            // session stays protected until it can be written down.
+            return "Could not be written down — still held. Last phase: \(phase)."
+        case .transcriptUnreadable:
+            // Also actionable, and for a worse reason than a failed write: the
+            // session is held because nothing could tell whether it had already
+            // finished.
+            return "Its record could not be read — still held. Last phase: \(phase)."
+        case .noTranscript:
+            return "Never started recording. Nothing was captured."
+        case let .alreadyTerminal(type):
+            // *Which* terminal record it is decides what this sentence may
+            // claim. `.alreadyTerminal` fires for any of them, including the
+            // `session_abandoned` a previous sweep wrote before dying on the
+            // marker removal — and that session never closed. One message for
+            // both would tell the user a truncated recording
+            // is complete, which is the failure INV-6 exists to prevent.
+            switch type {
+            case "session_metrics":
+                return "Complete — closed before the app stopped."
+            case "session_abandoned":
+                return "Ended without closing; already recorded as abandoned. Last phase: \(phase)."
+            default:
+                return "Already ended, in a form this build does not recognise (\(type))."
+            }
+        case .abandonmentRecorded:
+            if hasIncompleteFiles {
+                return "Ended without closing; incomplete audio kept as-is. Last phase: \(phase)."
+            }
+            return "Ended without closing; recorded as abandoned. Last phase: \(phase)."
+        }
     }
 }

@@ -200,6 +200,21 @@ the transferability test, which requires a known terminal type: "do not make
 this worse" and "I am sure this is complete" are different questions, and one
 predicate answering both is how one of them silently becomes wrong.
 
+But "a terminal record is present" is the answer to the sweep's question, not to
+the user's.  The disposition therefore carries *which* type was found, because
+`session_metrics` and `session_abandoned` are both terminal and only one of them
+is a close.  The second is what a previous sweep writes before it dies on the
+marker removal — a reachable state, since that crash window is the reason the
+idempotence guard exists at all — and the session behind it is truncated.  One
+message for both told the user a truncated recording was complete, which is the
+failure INV-6 exists to prevent, arriving through the reporting path rather than
+the recording one.  An unrecognised type gets a sentence that names it and
+claims nothing, on the same grounds that the sweep will not adjudicate it.
+
+The sentence lives on `InterruptedSession` rather than inside the view: a claim
+about a possibly truncated recording is one a test has to be able to reach, and
+a `private func` on a SwiftUI struct is not reachable from the test bundle.
+
 A session with no `transcript.jsonl` at all is a failed start, not a session.  It
 gets no invented transcript — one whose only event is terminal is a shape no
 reader should have to accept — but it does lose its marker, because its owner is
