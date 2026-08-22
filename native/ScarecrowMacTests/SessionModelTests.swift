@@ -575,6 +575,54 @@ final class SessionModelTests: XCTestCase {
         }
     }
 
+    /// Values of type `T` the view hierarchy holds, **excluding** the model's own.
+    ///
+    /// The exclusion is the whole point. `SessionView` stores the `SessionModel`,
+    /// so an unfiltered walk reaches `status.progress` through the model
+    /// reference whatever the view does with it -- a bar hard-coded to zero
+    /// would still "find" the right number, and the assertion would be reading
+    /// its own input rather than the view's output. Cutting the walk at
+    /// `SessionModel` leaves only values the view actually copied into the
+    /// hierarchy.
+    ///
+    /// Separate from `reachableStrings`, which deliberately does *not* cut:
+    /// every assertion built on it is either about an accessibility identifier
+    /// (a constant that lives in the view, never in the model) or about a string
+    /// being absent, and an absence assertion is only made stronger by searching
+    /// a wider hierarchy.
+    private func reachableValues<T>(_ view: some View, as type: T.Type) -> [T] {
+        var found = [T]()
+        Self.walkValues(view, depth: 0, into: &found)
+        return found
+    }
+
+    private static func walkValues<T>(_ value: Any, depth: Int, into found: inout [T]) {
+        guard depth <= 60 else { return }
+        if value is SessionModel { return }
+        if let match = value as? T {
+            found.append(match)
+            return
+        }
+        if let view = value as? any View, let body = view.probeBody {
+            walkValues(body, depth: depth + 1, into: &found)
+        }
+        for child in Mirror(reflecting: value).children {
+            walkValues(child.value, depth: depth + 1, into: &found)
+        }
+    }
+
+    /// Both spellings of a number, because a dynamic cast does not bridge them.
+    ///
+    /// Swift converts `CGFloat` and `Double` implicitly at compile time, but
+    /// `anyCGFloat as? Double` fails at runtime. SwiftUI stores some numeric
+    /// arguments as one and some as the other, and which it uses for a given
+    /// argument is not a documented promise -- asking for only `Double` would
+    /// make this silently blind the day an argument changes representation.
+    private func reachableDoubles(_ view: some View) -> [Double] {
+        reachableValues(view, as: Double.self)
+            + reachableValues(view, as: CGFloat.self).map(Double.init)
+    }
+
     /// Just the accessibility identifiers among them.
     private func identifiers(_ view: some View) -> Set<String> {
         reachableStrings(view).filter {
@@ -750,6 +798,147 @@ final class SessionModelTests: XCTestCase {
         }
         XCTAssertEqual(model.phase, phase, "helper built the wrong phase")
         return model
+    }
+
+    /// The window's own text agrees with the model, and never names a phase the
+    /// session is not in.
+    ///
+    /// Found by mutation: hard-coding the phase line under the title to
+    /// `Text("Ready")`, and the session status to `Text("")`, each survived
+    /// every other case in this file. `testEveryPhaseRendersAndNoTwoPhasesRenderAlike`
+    /// cannot see either, and its own docstring says why -- the badge alone
+    /// makes the six renders pairwise distinct, so any *other* element may go
+    /// constant while all fifteen comparisons stay green. Presence and
+    /// truthfulness are separate properties, and only presence was gated.
+    ///
+    /// The second half is what catches a hard-coded phase line, because the
+    /// badge renders `displayName` too: asserting the right name is reachable
+    /// passes on the mutant. Asserting no *other* phase's name is reachable does
+    /// not, and it states the stronger property anyway -- a window in
+    /// `.degraded` has no business with the word "Ready" anywhere in it.
+    ///
+    /// The two halves ask two different walks, and the first draft got this
+    /// wrong. Written against `reachableStrings`, the status-message assertion
+    /// was vacuous: `SessionView` stores the `SessionModel`, so
+    /// `status.message` is reachable through the model reference no matter what
+    /// the `Text` renders, and `Text("")` survived. Presence therefore asks
+    /// `reachableValues`, which cuts the walk at `SessionModel` and sees only
+    /// what the view copied out. Absence keeps the wider walk, where searching
+    /// more of the hierarchy can only make the claim stronger.
+    func testTheWindowNamesItsOwnPhaseAndItsOwnStatusAndNoOthers() {
+        for phase in SessionPhase.allCases {
+            let model = model(in: phase)
+            // Presence is asked of the walk that cuts at `SessionModel`;
+            // absence is asked of the wider one. See the note above.
+            let rendered = reachableValues(SessionView(model: model), as: String.self)
+            let strings = reachableStrings(SessionView(model: model))
+
+            XCTAssertTrue(
+                rendered.contains(model.status.message),
+                "the window in \(phase) never renders its own status message "
+                    + "(\"\(model.status.message)\"). The status Text is either "
+                    + "constant or reading something other than model.status."
+            )
+            XCTAssertTrue(
+                rendered.contains(phase.displayName),
+                "the window in \(phase) never renders \"\(phase.displayName)\" -- "
+                    + "neither the line under the title nor the badge names the "
+                    + "phase the session is actually in."
+            )
+
+            for other in SessionPhase.allCases where other != phase {
+                // Two phases could legitimately share a display name, and that
+                // would make this unsatisfiable rather than false;
+                // `testEveryPhaseHasItsOwnLabelAndSymbol` is what forbids it, so
+                // this can assume it.
+                XCTAssertFalse(
+                    strings.contains(other.displayName),
+                    "the window in \(phase) renders \"\(other.displayName)\", "
+                        + "the display name of \(other). Some element is naming a "
+                        + "phase from a constant rather than from the model."
+                )
+            }
+        }
+    }
+
+    /// The bar is handed the progress the model reports, not a constant.
+    ///
+    /// Found by mutation: `ProgressView(value: 0)` survived every other case in
+    /// this file, because the only thing asserted about the bar was that its
+    /// accessibility identifier is reachable in `.postprocessing` and absent in
+    /// `.recording`. A bar pinned at empty satisfies both.
+    ///
+    /// Written first as a pixel comparison -- two renders of the same phase with
+    /// the same message, differing only in progress -- and that test failed
+    /// against unmodified production code. It was the instrument that was wrong,
+    /// not the view. A standalone probe settled it: `ImageRenderer` renders
+    /// `ProgressView(value: 0.2)` and `ProgressView(value: 0.8)` to byte-identical
+    /// output, bare, framed, in a `VStack`, and with an explicit `.linear` style,
+    /// while a `Text` control in the same size band renders differently. The
+    /// determinate fill is simply not rasterised by the offscreen renderer, so
+    /// no pixel assertion about it can ever be more than a coin flip. Recorded
+    /// here because the obvious next idea, when someone finds this test, is to
+    /// rewrite it as a snapshot.
+    func testThePostProcessingBarIsHandedTheProgressTheModelReports() {
+        // Deliberately not round and not near any layout constant in
+        // `ScarecrowViews.swift` (4, 8, 10, 12, 20, 28, 320, 460, 520): the
+        // assertion is that a specific Double is reachable, so a value that
+        // could plausibly be a padding would make a coincidence look like a pass.
+        for value in [0.37, 0.62, 0.91] {
+            let model = model(in: .postprocessing)
+            model.updatePostProcessing(progress: value, message: "Transcribing")
+
+            let reachable = reachableDoubles(SessionView(model: model))
+
+            XCTAssertTrue(
+                reachable.contains { abs($0 - value) < 1e-9 },
+                "the window renders \(value) nowhere while post-processing is "
+                    + "\(Int(value * 100))% done. The bar is being handed a "
+                    + "constant, or a value from somewhere other than "
+                    + "`model.status.progress` -- it shows a fixed amount of work "
+                    + "done for any amount of work actually done."
+            )
+        }
+    }
+
+    /// The recovery banner is drawn as a warning, and only when there is one.
+    ///
+    /// Found by mutation: `.foregroundStyle(.green)` on the recovery label
+    /// survived every case in this file. Colour is a severity channel -- a
+    /// failure the user has not acknowledged, rendered in the same green the
+    /// rest of the app uses for success, is the same class of untruth as a
+    /// paused session labelled "Recording", and equally invisible to a test that
+    /// only asks whether the label is present.
+    ///
+    /// Reflection rather than pixels, though a probe confirmed both work here:
+    /// the rendered bytes do differ when the style changes, unlike
+    /// `ProgressView`'s fill. Reflection is preferred because it names the
+    /// colour in the failure message instead of reporting that two images
+    /// differ, and because it does not re-fail every time an unrelated layout
+    /// constant moves.
+    func testTheRecoveryBannerIsDrawnAsAWarningAndOnlyWhereThereIsOne() {
+        let degraded = reachableValues(SessionView(model: model(in: .degraded)), as: Color.self)
+        XCTAssertTrue(
+            degraded.contains(.yellow),
+            "the recovery banner in .degraded is not drawn in yellow -- it is "
+                + "\(degraded.isEmpty ? "not styled with any Color at all" : "\(degraded)"). "
+                + "An unacknowledged failure is being reported in a colour that "
+                + "does not read as one."
+        )
+
+        for phase in SessionPhase.allCases where phase != .degraded {
+            let model = model(in: phase)
+            guard model.recoveryMessage == nil else { continue }
+            XCTAssertEqual(
+                reachableValues(SessionView(model: model), as: Color.self),
+                [],
+                "the window in \(phase) carries an explicit Color while holding no "
+                    + "recovery message. The banner is the only element in "
+                    + "ScarecrowViews.swift styled with one, so either it renders "
+                    + "with nothing to say, or a second colour was added and this "
+                    + "test can no longer tell them apart."
+            )
+        }
     }
 
     /// Raw pixels, not a TIFF or PNG wrapper, so the comparison is about what
