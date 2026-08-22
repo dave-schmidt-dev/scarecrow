@@ -49,17 +49,23 @@ def test_runner_gates_on_the_native_swift_tests() -> None:
     script = Path("scripts/run_test_suite.sh").read_text(encoding="utf-8")
     assert "xcodebuild test" in script
     assert "native/ScarecrowMac.xcodeproj" in script
-    assert "-scheme ScarecrowMac" in script
-    assert "native/ScarecrowMacTests" in script
+    # Both targets, by name. The legs are a list now, so a target silently
+    # dropped from it is the failure this has to die to -- and a list makes
+    # that a one-line deletion no count would notice.
+    for leg in (
+        "native/ScarecrowMacTests|ScarecrowMac|",
+        "native/ScarecrowiOSTests|ScarecrowiOSTests|",
+    ):
+        assert leg in script, f"leg missing from NATIVE_LEGS: {leg}"
     # The verdict comes from the process, not from its log: the whole invocation
-    # from `if` to `then` must contain no pipe, so the exit status belongs to
-    # xcodebuild and not to whatever was downstream of it. Pinning only the
+    # up to the status capture must contain no pipe, so the exit status belongs
+    # to xcodebuild and not to whatever was downstream of it. Pinning only the
     # opening of the command let `... 2>&1 | tail -1; then` survive.
-    condition = script[script.index("  if perl -e") :]
-    condition = condition[: condition.index("; then")]
+    condition = script[script.index('    python3 "$ROOT/scripts/exclusive.py"') :]
+    condition = condition[: condition.index("|| leg_status=$?")]
     assert "xcodebuild test" in condition
     assert "|" not in condition, f"verdict read through a pipe: {condition!r}"
-    assert '> "$native_log" 2>&1' in condition
+    assert '> "$leg_log" 2>&1' in condition
 
 
 def test_runner_does_not_build_the_test_host_under_documents() -> None:
@@ -209,6 +215,17 @@ def test_the_mac_target_declares_exactly_what_the_gate_will_demand() -> None:
     assert swift_files, "the counter would report 0 against an empty directory"
 
 
+def test_the_unit_total_counts_the_legs_rather_than_a_written_down_number() -> None:
+    """A leg skipped by `continue` has to change the total, not vanish into it.
+
+    The summary line is where a multi-leg gate quietly loses one: a literal
+    `+ 2` keeps printing two legs' worth of units after one stops running.
+    """
+    script = Path("scripts/run_test_suite.sh").read_text(encoding="utf-8")
+    assert "${#NATIVE_LEGS[@]}" in script
+    assert "TOTAL_UNITS=$(( ${#TEST_FILES[@]} + ${#NATIVE_LEGS[@]} ))" in script
+
+
 def test_the_gate_requires_the_run_to_account_for_every_declared_case() -> None:
     script = Path("scripts/run_test_suite.sh").read_text(encoding="utf-8")
     assert "native_case_counts.sh" in script
@@ -216,4 +233,12 @@ def test_the_gate_requires_the_run_to_account_for_every_declared_case() -> None:
     assert "native_ran_cases" in script
     assert "native_uses_swift_testing" in script
     # A floor of one still passes a suite that shrank from eleven cases to one.
-    assert '"$NATIVE_CASES" -ne "$NATIVE_DECLARED"' in script
+    assert '"$leg_cases" -ne "$leg_declared"' in script
+    # The counters must be per-leg. A surviving scalar would report the last
+    # leg's numbers as if they were every leg's, and a leg that never ran would
+    # read exactly like two that passed.
+    for scalar in ("NATIVE_CASES", "NATIVE_DECLARED"):
+        assert scalar not in script, f"{scalar} is a scalar shared across legs"
+    # Equal totals are not the same cases: one class running twice while another
+    # never runs at all leaves both counts intact.
+    assert "native_declared_vs_ran.py" in script
