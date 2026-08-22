@@ -55,16 +55,26 @@ private enum ViewProbe {
 /// it refuses to offer in a state that cannot support it.
 ///
 /// **`BacklogAccessibilityID.delete` is not covered here, and that is a
-/// measured absence rather than an oversight.** It lives inside
-/// `.swipeActions`, which SwiftUI does not materialise during reflection: a
-/// state holding a plainly deletable entry yields a set without it at every cap
-/// tried (20, 40, 60, 120). So this instrument cannot see that identifier at
-/// all, and an "absent for a non-deletable row" assertion written against it
-/// would have passed because the walk is blind rather than because the button
-/// is withheld — a green test standing guard over nothing. Its withholding is
+/// measured absence rather than an oversight.** It sits inside a `ForEach`
+/// content closure, and this walk cannot enter one. `ForEach` declares
+/// `Body == Never`, so there is no body to descend into, and its only route to
+/// a row is the `content` child — which `Mirror` hands back as a closure
+/// value, not a view. Nothing here can call it, so the row is never built and
+/// none of its identifiers exist to be found. The row type is even fully known
+/// statically (`(String) -> ModifiedContent<Text, AccessibilityAttachmentModifier>`)
+/// and still unreachable, because it exists only as a function's return type.
+///
+/// The wall is *not* `.swipeActions`. Action builders materialise into the
+/// modifier and reflect perfectly well — pinned below. The wall is the
+/// `ForEach`, and it stands in front of every row on this screen.
+///
+/// So an "absent for a non-deletable row" assertion written here would have
+/// passed because the walk never reached the row, not because the button was
+/// withheld — a green test standing guard over nothing. That withholding is
 /// pinned instead by `CatalogEntry.isDeletable` in `BacklogViewModelTests`,
-/// which is reached by ordinary calls. If a future SwiftUI does start
-/// reflecting swipe actions, the right move is to add the pair here.
+/// which is reached by ordinary calls. If a future SwiftUI starts materialising
+/// `ForEach` content, the reach test below turns red; that is the signal to
+/// bring the delete pair up here.
 @MainActor
 final class BacklogViewsTests: XCTestCase {
     private let root = URL(fileURLWithPath: "/tmp/backlog-views")
@@ -207,4 +217,34 @@ final class BacklogViewsTests: XCTestCase {
             )
         }
     }
+    // MARK: - the instrument itself
+
+    /// Pins how far the walk reaches, because every claim the doc comment makes
+    /// about what is *not* covered rests on it.
+    ///
+    /// The two halves are one test on purpose. The absence assertion is only
+    /// evidence because the presence assertion above it shows the same walk
+    /// finding the same kind of identifier attached the same way — without that,
+    /// `XCTAssertFalse` here would be green for free.
+    ///
+    /// A failure is not the screen breaking. It means the reach changed and the
+    /// blindness recorded above is now false: go add the assertions it excused.
+    func testTheProbeSeesActionBuildersButNotForEachContent() {
+        let builder = Text("row").swipeActions(edge: .trailing) {
+            Button("Delete") {}.accessibilityIdentifier("probe-in-a-builder")
+        }
+        XCTAssertTrue(
+            ViewProbe.reachableStrings(builder).contains("probe-in-a-builder"),
+            "an action builder's content is materialised, so it should be reachable"
+        )
+
+        let rows = ForEach(["one"], id: \.self) { _ in
+            Text("row").accessibilityIdentifier("probe-in-a-foreach")
+        }
+        XCTAssertFalse(
+            ViewProbe.reachableStrings(rows).contains("probe-in-a-foreach"),
+            "ForEach stores an uncalled closure, so its rows should be unreachable"
+        )
+    }
+
 }

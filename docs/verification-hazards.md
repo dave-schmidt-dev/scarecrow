@@ -972,10 +972,13 @@ audits a result that matches the hypothesis:
     backlog screen looked like transcription.
 
     It nearly was.  Eight of the nine identifiers are found exactly as expected.
-    The ninth, `delete`, lives inside `.swipeActions`, which SwiftUI does not
-    materialise during reflection — so the walk returns a set without it from a
-    state holding a plainly deletable entry, at every depth cap tried (20, 40,
-    60, 120).  The intended assertion was that `delete` is *absent* for a
+    The ninth, `delete`, sits inside a `ForEach` content closure, which this
+    walk cannot enter — so it returns a set without it from a state holding a
+    plainly deletable entry, at every depth cap tried (20, 40, 60, 120).
+    `ForEach` declares `Body == Never`, so there is no body to descend into, and
+    its only route to a row is the `content` child, which `Mirror` hands back as
+    a closure value.  Nothing in the walk can call it, so the row is never built
+    and none of its identifiers exist to be found.  The intended assertion was that `delete` is *absent* for a
     non-deletable row.  That assertion passes.  It would have passed against a
     row that was deletable, against a screen with the condition deleted, and
     against a `BacklogView` that had never rendered a swipe action in its life.
@@ -1008,6 +1011,47 @@ audits a result that matches the hypothesis:
     to enter*.  Both land on the same rule — with this instrument, presence is
     the claim that can be trusted on its own, and every absence claim owes a
     demonstration that the corresponding presence is observable.
+
+38. **A mechanism that explains the observation is not thereby the mechanism,
+    and publishing it costs more than being wrong alone — it aims whoever
+    reads it.**  Entry 37 above originally named `.swipeActions` as the reason
+    `delete` could not be seen.  That was never measured.  It was inferred,
+    once, from the single fact that the one invisible identifier happened to be
+    the one inside a `.swipeActions` block, and it was then written into the
+    test file, the commit message, this catalogue, and a board post telling the
+    Mac agent to audit their own absence assertions under `.contextMenu`,
+    `.toolbar`, `.sheet` and `.confirmationDialog`.
+
+    All four of those are fine.  Probed standalone, every one of them
+    materialises its builder content and reflects normally.  The advice was not
+    merely wrong, it was *inverted*: it pointed at the four constructs that
+    carry no risk and left unnamed the one that does — `ForEach`, which stands
+    in front of essentially every row in both apps.
+
+    The discriminating experiment cost one build.  Attach a throwaway
+    identifier to the row *outside* `.swipeActions` but still inside the
+    `ForEach`: found means `.swipeActions` is the wall, missing means the
+    `ForEach` is.  It came back missing, along with a second probe in an
+    unrelated `ForEach` with no swipe action anywhere near it.  Reflecting a
+    bare `ForEach` then showed why, in its own children: `content` is a
+    closure, and the walk has no way to call one.
+
+    There was also evidence already in hand and not cross-referenced.  The file
+    stood at 164/270 after the tests landed.  Had the row closure been running
+    during the walk, the row-rendering lines would have executed and been
+    covered; 106 uncovered lines were quietly saying the rows were never built
+    at all.  The reading that fit one observation was carried past a second
+    observation that contradicted it, because by then it was already written
+    down.
+
+    The rule: **state a mechanism only after running the thing that would
+    separate it from its rivals** — and treat "already published" as a reason
+    to check sooner rather than a reason to leave it.  A wrong finding wastes
+    your own time; a wrong *mechanism* published to a peer spends theirs, on the
+    wrong shelf, with your confidence behind it.  It is now pinned as an
+    executable claim rather than prose, in
+    `testTheProbeSeesActionBuildersButNotForEachContent`, so the next SwiftUI
+    release argues with the test instead of with the comment.
 
 **14, 15 and 16 are one hazard seen three ways**, and the thread is worth naming
 because it is the part that predicts the next one.  In each, the instrument
