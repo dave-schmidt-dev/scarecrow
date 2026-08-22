@@ -400,8 +400,16 @@ fi
 # worth of credit after the check stops being invoked, which is the shape
 # `test_the_unit_total_counts_the_legs_rather_than_a_written_down_number`
 # exists to refuse.  Fields: sources-dir|pbxproj|sources-phase-id.
+# The Mac entry points at the *app* target (A7...01), not ScarecrowMacTests.
+# That is not a copy-paste slip: ScarecrowMacTests sets BUNDLE_LOADER/TEST_HOST
+# and reaches its subjects through `@testable import ScarecrowMac`, so its own
+# Sources phase holds test files only and pointing this at it would report all
+# three Mac subjects as missing while they are correctly configured. The iOS
+# test target has no host and must compile its subjects in. Same hazard, two
+# topologies -- see the checker's module docstring before harmonising these.
 SUBJECT_TARGET_CHECKS=(
   "native/ScarecrowiOS|native/ScarecrowMac.xcodeproj/project.pbxproj|A70000000000000000000007"
+  "native/ScarecrowCore|native/ScarecrowMac.xcodeproj/project.pbxproj|A70000000000000000000001"
 )
 STATIC_PASSED=0
 for check in "${SUBJECT_TARGET_CHECKS[@]}"; do
