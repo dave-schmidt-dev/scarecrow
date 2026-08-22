@@ -3,7 +3,7 @@
 	archiveVersion = 1;
 	classes = {
 	};
-	objectVersion = 77;
+	objectVersion = 71;
 	objects = {
 
 /* Begin PBXBuildFile section */
@@ -30,12 +30,6 @@
 		A10000000000000000000015 /* SessionRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000012 /* SessionRecovery.swift */; };
 		A10000000000000000000016 /* SessionRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000012 /* SessionRecovery.swift */; };
 		A10000000000000000000017 /* SessionRecoveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000013 /* SessionRecoveryTests.swift */; };
-		A1000000000000000000002C /* StorageReserve.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000022 /* StorageReserve.swift */; };
-		A1000000000000000000002D /* StorageReserve.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000022 /* StorageReserve.swift */; };
-		A1000000000000000000002E /* StorageReserveTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000023 /* StorageReserveTests.swift */; };
-		A10000000000000000000023 /* SessionArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000001C /* SessionArchive.swift */; };
-		A10000000000000000000024 /* SessionArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000001C /* SessionArchive.swift */; };
-		A10000000000000000000025 /* SessionArchiveTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000001D /* SessionArchiveTests.swift */; };
 		A10000000000000000000018 /* CaptureCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000014 /* CaptureCoordinator.swift */; };
 		A10000000000000000000019 /* CaptureCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000014 /* CaptureCoordinator.swift */; };
 		A1000000000000000000001A /* CaptureCoordinatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000015 /* CaptureCoordinatorTests.swift */; };
@@ -47,16 +41,21 @@
 		A10000000000000000000020 /* DeviceIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000001A /* DeviceIdentity.swift */; };
 		A10000000000000000000021 /* DeviceIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000001A /* DeviceIdentity.swift */; };
 		A10000000000000000000022 /* DeviceIdentityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000001B /* DeviceIdentityTests.swift */; };
+		A10000000000000000000023 /* SessionArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000001C /* SessionArchive.swift */; };
+		A10000000000000000000024 /* SessionArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000001C /* SessionArchive.swift */; };
+		A10000000000000000000025 /* SessionArchiveTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000001D /* SessionArchiveTests.swift */; };
 		A10000000000000000000026 /* SessionUploader.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000001E /* SessionUploader.swift */; };
 		A10000000000000000000027 /* SessionUploader.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000001E /* SessionUploader.swift */; };
 		A10000000000000000000028 /* SessionUploaderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000001F /* SessionUploaderTests.swift */; };
 		A10000000000000000000029 /* UploadQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000020 /* UploadQueue.swift */; };
 		A1000000000000000000002A /* UploadQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000020 /* UploadQueue.swift */; };
 		A1000000000000000000002B /* UploadQueueTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000021 /* UploadQueueTests.swift */; };
+		A1000000000000000000002C /* StorageReserve.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000022 /* StorageReserve.swift */; };
+		A1000000000000000000002D /* StorageReserve.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000022 /* StorageReserve.swift */; };
+		A1000000000000000000002E /* StorageReserveTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000023 /* StorageReserveTests.swift */; };
 		A1000000000000000000002F /* StorageWatch.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000024 /* StorageWatch.swift */; };
 		A10000000000000000000030 /* StorageWatch.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000024 /* StorageWatch.swift */; };
 		A10000000000000000000031 /* StorageWatchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000025 /* StorageWatchTests.swift */; };
-		A10000000000000000000047 /* WAVWriterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000033 /* WAVWriterTests.swift */; };
 		A10000000000000000000032 /* SessionCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000026 /* SessionCatalog.swift */; };
 		A10000000000000000000033 /* SessionCatalogTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000027 /* SessionCatalogTests.swift */; };
 		A10000000000000000000034 /* SessionCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000026 /* SessionCatalog.swift */; };
@@ -78,12 +77,24 @@
 		A10000000000000000000044 /* NetworkCost.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000031 /* NetworkCost.swift */; };
 		A10000000000000000000045 /* NetworkCost.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000031 /* NetworkCost.swift */; };
 		A10000000000000000000046 /* CloudKitAvailabilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000032 /* CloudKitAvailabilityTests.swift */; };
+		A10000000000000000000047 /* WAVWriterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000033 /* WAVWriterTests.swift */; };
 		A10000000000000000000048 /* AVAudioCaptureEngineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000034 /* AVAudioCaptureEngineTests.swift */; };
 		A10000000000000000000049 /* AVAudioCaptureEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000018 /* AVAudioCaptureEngine.swift */; };
 		A1000000000000000000004A /* BacklogViewsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000035 /* BacklogViewsTests.swift */; };
 /* End PBXBuildFile section */
 
+/* Begin PBXContainerItemProxy section */
+		A80000000000000000000002 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A90000000000000000000000 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A50000000000000000000001;
+			remoteInfo = ScarecrowMac;
+		};
+/* End PBXContainerItemProxy section */
+
 /* Begin PBXFileReference section */
+		55D8588B3039D45300033DD4 /* ScarecrowiOS.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ScarecrowiOS.entitlements; sourceTree = "<group>"; };
 		A20000000000000000000000 /* ScarecrowMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ScarecrowMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A20000000000000000000001 /* SessionModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionModel.swift; sourceTree = "<group>"; };
 		A20000000000000000000002 /* ScarecrowViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScarecrowViews.swift; sourceTree = "<group>"; };
@@ -104,10 +115,6 @@
 		A20000000000000000000011 /* PCMConverterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PCMConverterTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000012 /* SessionRecovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionRecovery.swift; sourceTree = "<group>"; };
 		A20000000000000000000013 /* SessionRecoveryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionRecoveryTests.swift; sourceTree = "<group>"; };
-		A20000000000000000000022 /* StorageReserve.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StorageReserve.swift; sourceTree = "<group>"; };
-		A20000000000000000000023 /* StorageReserveTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StorageReserveTests.swift; sourceTree = "<group>"; };
-		A2000000000000000000001C /* SessionArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionArchive.swift; sourceTree = "<group>"; };
-		A2000000000000000000001D /* SessionArchiveTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionArchiveTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000014 /* CaptureCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureCoordinator.swift; sourceTree = "<group>"; };
 		A20000000000000000000015 /* CaptureCoordinatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureCoordinatorTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000016 /* CaptureSessionController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureSessionController.swift; sourceTree = "<group>"; };
@@ -116,13 +123,16 @@
 		A20000000000000000000019 /* CaptureViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureViewModel.swift; sourceTree = "<group>"; };
 		A2000000000000000000001A /* DeviceIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceIdentity.swift; sourceTree = "<group>"; };
 		A2000000000000000000001B /* DeviceIdentityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceIdentityTests.swift; sourceTree = "<group>"; };
+		A2000000000000000000001C /* SessionArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionArchive.swift; sourceTree = "<group>"; };
+		A2000000000000000000001D /* SessionArchiveTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionArchiveTests.swift; sourceTree = "<group>"; };
 		A2000000000000000000001E /* SessionUploader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionUploader.swift; sourceTree = "<group>"; };
 		A2000000000000000000001F /* SessionUploaderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionUploaderTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000020 /* UploadQueue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UploadQueue.swift; sourceTree = "<group>"; };
 		A20000000000000000000021 /* UploadQueueTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UploadQueueTests.swift; sourceTree = "<group>"; };
+		A20000000000000000000022 /* StorageReserve.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StorageReserve.swift; sourceTree = "<group>"; };
+		A20000000000000000000023 /* StorageReserveTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StorageReserveTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000024 /* StorageWatch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StorageWatch.swift; sourceTree = "<group>"; };
 		A20000000000000000000025 /* StorageWatchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StorageWatchTests.swift; sourceTree = "<group>"; };
-		A20000000000000000000033 /* WAVWriterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WAVWriterTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000026 /* SessionCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionCatalog.swift; sourceTree = "<group>"; };
 		A20000000000000000000027 /* SessionCatalogTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionCatalogTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000028 /* BacklogViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BacklogViewModel.swift; sourceTree = "<group>"; };
@@ -136,78 +146,638 @@
 		A20000000000000000000030 /* CloudKitAvailability.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudKitAvailability.swift; sourceTree = "<group>"; };
 		A20000000000000000000031 /* NetworkCost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkCost.swift; sourceTree = "<group>"; };
 		A20000000000000000000032 /* CloudKitAvailabilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudKitAvailabilityTests.swift; sourceTree = "<group>"; };
+		A20000000000000000000033 /* WAVWriterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WAVWriterTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000034 /* AVAudioCaptureEngineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AVAudioCaptureEngineTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000035 /* BacklogViewsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BacklogViewsTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
-		A30000000000000000000001 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = ( ); runOnlyForDeploymentPostprocessing = 0; };
-		A30000000000000000000002 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = ( ); runOnlyForDeploymentPostprocessing = 0; };
-		A30000000000000000000003 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = ( ); runOnlyForDeploymentPostprocessing = 0; };
-		A30000000000000000000004 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = ( ); runOnlyForDeploymentPostprocessing = 0; };
+		A30000000000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A30000000000000000000002 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A30000000000000000000003 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A30000000000000000000004 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
-		A40000000000000000000000 = {isa = PBXGroup; children = ( A40000000000000000000001, A40000000000000000000002, A40000000000000000000004, A40000000000000000000005, A40000000000000000000003, ); sourceTree = "<group>"; };
-		A40000000000000000000001 /* ScarecrowCore */ = {isa = PBXGroup; children = ( A20000000000000000000001, A20000000000000000000002, A20000000000000000000003, ); path = ScarecrowCore; sourceTree = "<group>"; };
-		A40000000000000000000002 /* ScarecrowMacTests */ = {isa = PBXGroup; children = ( A20000000000000000000004, ); path = ScarecrowMacTests; sourceTree = "<group>"; };
-		A40000000000000000000003 /* Products */ = {isa = PBXGroup; children = ( A20000000000000000000000, A20000000000000000000005, A20000000000000000000006, A20000000000000000000007, ); name = Products; sourceTree = "<group>"; };
-		A40000000000000000000004 /* ScarecrowiOS */ = {isa = PBXGroup; children = ( A2000000000000000000001C, A20000000000000000000008, A20000000000000000000009, A2000000000000000000000B, A2000000000000000000000D, A2000000000000000000000E, A20000000000000000000010, A20000000000000000000012, A20000000000000000000014, A20000000000000000000016, A20000000000000000000018, A20000000000000000000019, A2000000000000000000001A, A2000000000000000000001E, A20000000000000000000020, A20000000000000000000022, A20000000000000000000024, A20000000000000000000026, A20000000000000000000028, A2000000000000000000002A, A2000000000000000000002B, A2000000000000000000002D, A2000000000000000000002F, A20000000000000000000030, A20000000000000000000031, ); path = ScarecrowiOS; sourceTree = "<group>"; };
-		A40000000000000000000005 /* ScarecrowiOSTests */ = {isa = PBXGroup; children = ( A2000000000000000000001D, A2000000000000000000000A, A2000000000000000000000C, A2000000000000000000000F, A20000000000000000000011, A20000000000000000000013, A20000000000000000000015, A20000000000000000000017, A2000000000000000000001B, A2000000000000000000001F, A20000000000000000000021, A20000000000000000000023, A20000000000000000000025, A20000000000000000000027, A20000000000000000000029, A2000000000000000000002C, A2000000000000000000002E, A20000000000000000000032, A20000000000000000000033,  A20000000000000000000034, A20000000000000000000035, ); path = ScarecrowiOSTests; sourceTree = "<group>"; };
+		A40000000000000000000000 = {
+			isa = PBXGroup;
+			children = (
+				A40000000000000000000001 /* ScarecrowCore */,
+				A40000000000000000000002 /* ScarecrowMacTests */,
+				A40000000000000000000004 /* ScarecrowiOS */,
+				A40000000000000000000005 /* ScarecrowiOSTests */,
+				A40000000000000000000003 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A40000000000000000000001 /* ScarecrowCore */ = {
+			isa = PBXGroup;
+			children = (
+				A20000000000000000000001 /* SessionModel.swift */,
+				A20000000000000000000002 /* ScarecrowViews.swift */,
+				A20000000000000000000003 /* ScarecrowMacApp.swift */,
+			);
+			path = ScarecrowCore;
+			sourceTree = "<group>";
+		};
+		A40000000000000000000002 /* ScarecrowMacTests */ = {
+			isa = PBXGroup;
+			children = (
+				A20000000000000000000004 /* SessionModelTests.swift */,
+			);
+			path = ScarecrowMacTests;
+			sourceTree = "<group>";
+		};
+		A40000000000000000000003 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A20000000000000000000000 /* ScarecrowMac.app */,
+				A20000000000000000000005 /* ScarecrowMacTests.xctest */,
+				A20000000000000000000006 /* ScarecrowiOS.app */,
+				A20000000000000000000007 /* ScarecrowiOSTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		A40000000000000000000004 /* ScarecrowiOS */ = {
+			isa = PBXGroup;
+			children = (
+				55D8588B3039D45300033DD4 /* ScarecrowiOS.entitlements */,
+				A2000000000000000000001C /* SessionArchive.swift */,
+				A20000000000000000000008 /* ScarecrowiOSApp.swift */,
+				A20000000000000000000009 /* CaptureViews.swift */,
+				A2000000000000000000000B /* FrameProducer.swift */,
+				A2000000000000000000000D /* WAVWriter.swift */,
+				A2000000000000000000000E /* SessionWriter.swift */,
+				A20000000000000000000010 /* PCMConverter.swift */,
+				A20000000000000000000012 /* SessionRecovery.swift */,
+				A20000000000000000000014 /* CaptureCoordinator.swift */,
+				A20000000000000000000016 /* CaptureSessionController.swift */,
+				A20000000000000000000018 /* AVAudioCaptureEngine.swift */,
+				A20000000000000000000019 /* CaptureViewModel.swift */,
+				A2000000000000000000001A /* DeviceIdentity.swift */,
+				A2000000000000000000001E /* SessionUploader.swift */,
+				A20000000000000000000020 /* UploadQueue.swift */,
+				A20000000000000000000022 /* StorageReserve.swift */,
+				A20000000000000000000024 /* StorageWatch.swift */,
+				A20000000000000000000026 /* SessionCatalog.swift */,
+				A20000000000000000000028 /* BacklogViewModel.swift */,
+				A2000000000000000000002A /* BacklogViews.swift */,
+				A2000000000000000000002B /* CloudKitClassification.swift */,
+				A2000000000000000000002D /* CloudKitChunkTransport.swift */,
+				A2000000000000000000002F /* CKDatabaseFacade.swift */,
+				A20000000000000000000030 /* CloudKitAvailability.swift */,
+				A20000000000000000000031 /* NetworkCost.swift */,
+			);
+			path = ScarecrowiOS;
+			sourceTree = "<group>";
+		};
+		A40000000000000000000005 /* ScarecrowiOSTests */ = {
+			isa = PBXGroup;
+			children = (
+				A2000000000000000000001D /* SessionArchiveTests.swift */,
+				A2000000000000000000000A /* PlumbingTests.swift */,
+				A2000000000000000000000C /* FrameProducerTests.swift */,
+				A2000000000000000000000F /* SessionWriterTests.swift */,
+				A20000000000000000000011 /* PCMConverterTests.swift */,
+				A20000000000000000000013 /* SessionRecoveryTests.swift */,
+				A20000000000000000000015 /* CaptureCoordinatorTests.swift */,
+				A20000000000000000000017 /* CaptureSessionControllerTests.swift */,
+				A2000000000000000000001B /* DeviceIdentityTests.swift */,
+				A2000000000000000000001F /* SessionUploaderTests.swift */,
+				A20000000000000000000021 /* UploadQueueTests.swift */,
+				A20000000000000000000023 /* StorageReserveTests.swift */,
+				A20000000000000000000025 /* StorageWatchTests.swift */,
+				A20000000000000000000027 /* SessionCatalogTests.swift */,
+				A20000000000000000000029 /* BacklogViewModelTests.swift */,
+				A2000000000000000000002C /* CloudKitClassificationTests.swift */,
+				A2000000000000000000002E /* CloudKitChunkTransportTests.swift */,
+				A20000000000000000000032 /* CloudKitAvailabilityTests.swift */,
+				A20000000000000000000033 /* WAVWriterTests.swift */,
+				A20000000000000000000034 /* AVAudioCaptureEngineTests.swift */,
+				A20000000000000000000035 /* BacklogViewsTests.swift */,
+			);
+			path = ScarecrowiOSTests;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
-		A50000000000000000000001 /* ScarecrowMac */ = {isa = PBXNativeTarget; buildConfigurationList = A60000000000000000000001 /* Build configuration list for PBXNativeTarget "ScarecrowMac" */; buildPhases = ( A70000000000000000000001, A30000000000000000000001, A70000000000000000000002, ); buildRules = ( ); dependencies = ( ); name = ScarecrowMac; packageProductDependencies = ( ); productName = ScarecrowMac; productReference = A20000000000000000000000 /* ScarecrowMac.app */; productType = "com.apple.product-type.application"; };
-		A50000000000000000000002 /* ScarecrowMacTests */ = {isa = PBXNativeTarget; buildConfigurationList = A60000000000000000000002 /* Build configuration list for PBXNativeTarget "ScarecrowMacTests" */; buildPhases = ( A70000000000000000000003, A30000000000000000000002, A70000000000000000000004, ); buildRules = ( ); dependencies = ( A80000000000000000000001 /* PBXTargetDependency */ ); name = ScarecrowMacTests; packageProductDependencies = ( ); productName = ScarecrowMacTests; productReference = A20000000000000000000005 /* ScarecrowMacTests.xctest */; productType = "com.apple.product-type.bundle.unit-test"; };
-		A50000000000000000000003 /* ScarecrowiOS */ = {isa = PBXNativeTarget; buildConfigurationList = A60000000000000000000003 /* Build configuration list for PBXNativeTarget "ScarecrowiOS" */; buildPhases = ( A70000000000000000000005, A30000000000000000000003, A70000000000000000000006, ); buildRules = ( ); dependencies = ( ); name = ScarecrowiOS; packageProductDependencies = ( ); productName = ScarecrowiOS; productReference = A20000000000000000000006 /* ScarecrowiOS.app */; productType = "com.apple.product-type.application"; };
-		A50000000000000000000004 /* ScarecrowiOSTests */ = {isa = PBXNativeTarget; buildConfigurationList = A60000000000000000000004 /* Build configuration list for PBXNativeTarget "ScarecrowiOSTests" */; buildPhases = ( A70000000000000000000007, A30000000000000000000004, A70000000000000000000008, ); buildRules = ( ); dependencies = ( ); name = ScarecrowiOSTests; packageProductDependencies = ( ); productName = ScarecrowiOSTests; productReference = A20000000000000000000007 /* ScarecrowiOSTests.xctest */; productType = "com.apple.product-type.bundle.unit-test"; };
+		A50000000000000000000001 /* ScarecrowMac */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A60000000000000000000001 /* Build configuration list for PBXNativeTarget "ScarecrowMac" */;
+			buildPhases = (
+				A70000000000000000000001 /* Sources */,
+				A30000000000000000000001 /* Frameworks */,
+				A70000000000000000000002 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = ScarecrowMac;
+			packageProductDependencies = (
+			);
+			productName = ScarecrowMac;
+			productReference = A20000000000000000000000 /* ScarecrowMac.app */;
+			productType = "com.apple.product-type.application";
+		};
+		A50000000000000000000002 /* ScarecrowMacTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A60000000000000000000002 /* Build configuration list for PBXNativeTarget "ScarecrowMacTests" */;
+			buildPhases = (
+				A70000000000000000000003 /* Sources */,
+				A30000000000000000000002 /* Frameworks */,
+				A70000000000000000000004 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				A80000000000000000000001 /* PBXTargetDependency */,
+			);
+			name = ScarecrowMacTests;
+			packageProductDependencies = (
+			);
+			productName = ScarecrowMacTests;
+			productReference = A20000000000000000000005 /* ScarecrowMacTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		A50000000000000000000003 /* ScarecrowiOS */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A60000000000000000000003 /* Build configuration list for PBXNativeTarget "ScarecrowiOS" */;
+			buildPhases = (
+				A70000000000000000000005 /* Sources */,
+				A30000000000000000000003 /* Frameworks */,
+				A70000000000000000000006 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = ScarecrowiOS;
+			packageProductDependencies = (
+			);
+			productName = ScarecrowiOS;
+			productReference = A20000000000000000000006 /* ScarecrowiOS.app */;
+			productType = "com.apple.product-type.application";
+		};
+		A50000000000000000000004 /* ScarecrowiOSTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A60000000000000000000004 /* Build configuration list for PBXNativeTarget "ScarecrowiOSTests" */;
+			buildPhases = (
+				A70000000000000000000007 /* Sources */,
+				A30000000000000000000004 /* Frameworks */,
+				A70000000000000000000008 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = ScarecrowiOSTests;
+			packageProductDependencies = (
+			);
+			productName = ScarecrowiOSTests;
+			productReference = A20000000000000000000007 /* ScarecrowiOSTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
-		A90000000000000000000000 /* Project object */ = {isa = PBXProject; attributes = { LastUpgradeCheck = 2660; ORGANIZATIONNAME = "Zero Delta LLC"; TargetAttributes = { A50000000000000000000001 = { CreatedOnToolsVersion = 26.0; }; A50000000000000000000002 = { CreatedOnToolsVersion = 26.0; TestTargetID = A50000000000000000000001; }; A50000000000000000000003 = { CreatedOnToolsVersion = 26.0; }; A50000000000000000000004 = { CreatedOnToolsVersion = 26.0; }; }; }; buildConfigurationList = A60000000000000000000000 /* Build configuration list for PBXProject "ScarecrowMac" */; compatibilityVersion = "Xcode 16.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = ( en, Base, ); mainGroup = A40000000000000000000000; productRefGroup = A40000000000000000000003 /* Products */; projectDirPath = ""; projectRoot = ""; targets = ( A50000000000000000000001, A50000000000000000000002, A50000000000000000000003, A50000000000000000000004, ); };
+		A90000000000000000000000 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				LastUpgradeCheck = 2660;
+				ORGANIZATIONNAME = "Zero Delta LLC";
+				TargetAttributes = {
+					A50000000000000000000001 = {
+						CreatedOnToolsVersion = 26.0;
+					};
+					A50000000000000000000002 = {
+						CreatedOnToolsVersion = 26.0;
+						TestTargetID = A50000000000000000000001;
+					};
+					A50000000000000000000003 = {
+						CreatedOnToolsVersion = 26.0;
+					};
+					A50000000000000000000004 = {
+						CreatedOnToolsVersion = 26.0;
+					};
+				};
+			};
+			buildConfigurationList = A60000000000000000000000 /* Build configuration list for PBXProject "ScarecrowMac" */;
+			compatibilityVersion = "Xcode 16.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = A40000000000000000000000;
+			productRefGroup = A40000000000000000000003 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A50000000000000000000001 /* ScarecrowMac */,
+				A50000000000000000000002 /* ScarecrowMacTests */,
+				A50000000000000000000003 /* ScarecrowiOS */,
+				A50000000000000000000004 /* ScarecrowiOSTests */,
+			);
+		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
-		A70000000000000000000002 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = ( ); runOnlyForDeploymentPostprocessing = 0; };
-		A70000000000000000000004 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = ( ); runOnlyForDeploymentPostprocessing = 0; };
-		A70000000000000000000006 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = ( ); runOnlyForDeploymentPostprocessing = 0; };
-		A70000000000000000000008 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = ( ); runOnlyForDeploymentPostprocessing = 0; };
+		A70000000000000000000002 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A70000000000000000000004 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A70000000000000000000006 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A70000000000000000000008 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
-		A70000000000000000000001 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ( A10000000000000000000001, A10000000000000000000002, A10000000000000000000003, ); runOnlyForDeploymentPostprocessing = 0; };
-		A70000000000000000000003 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ( A10000000000000000000004, ); runOnlyForDeploymentPostprocessing = 0; };
-		A70000000000000000000005 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ( A10000000000000000000023, A10000000000000000000005, A10000000000000000000006, A10000000000000000000007, A1000000000000000000000A, A1000000000000000000000D, A1000000000000000000000F, A10000000000000000000012, A10000000000000000000015, A10000000000000000000018, A1000000000000000000001B, A1000000000000000000001E, A1000000000000000000001F, A10000000000000000000020, A10000000000000000000026, A10000000000000000000029, A1000000000000000000002C, A1000000000000000000002F, A10000000000000000000032, A10000000000000000000035, A10000000000000000000038, A1000000000000000000003A, A1000000000000000000003D, A10000000000000000000040, A10000000000000000000042, A10000000000000000000044, ); runOnlyForDeploymentPostprocessing = 0; };
-		A70000000000000000000007 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ( A10000000000000000000024, A10000000000000000000025, A10000000000000000000008, A10000000000000000000009, A1000000000000000000000B, A1000000000000000000000C, A1000000000000000000000E, A10000000000000000000010, A10000000000000000000011, A10000000000000000000013, A10000000000000000000014, A10000000000000000000016, A10000000000000000000017, A10000000000000000000019, A1000000000000000000001A, A1000000000000000000001C, A1000000000000000000001D, A10000000000000000000021, A10000000000000000000022, A10000000000000000000027, A10000000000000000000028, A1000000000000000000002A, A1000000000000000000002B, A1000000000000000000002D, A1000000000000000000002E, A10000000000000000000030, A10000000000000000000031, A10000000000000000000033, A10000000000000000000034, A10000000000000000000036, A10000000000000000000037, A10000000000000000000039, A1000000000000000000003B, A1000000000000000000003C, A1000000000000000000003E, A1000000000000000000003F, A10000000000000000000041, A10000000000000000000043, A10000000000000000000045, A10000000000000000000046, A10000000000000000000047,  A10000000000000000000048, A10000000000000000000049, A1000000000000000000004A, ); runOnlyForDeploymentPostprocessing = 0; };
+		A70000000000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000000000000000000001 /* SessionModel.swift in Sources */,
+				A10000000000000000000002 /* ScarecrowViews.swift in Sources */,
+				A10000000000000000000003 /* ScarecrowMacApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A70000000000000000000003 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000000000000000000004 /* SessionModelTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A70000000000000000000005 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000000000000000000023 /* SessionArchive.swift in Sources */,
+				A10000000000000000000005 /* SessionModel.swift in Sources */,
+				A10000000000000000000006 /* ScarecrowiOSApp.swift in Sources */,
+				A10000000000000000000007 /* CaptureViews.swift in Sources */,
+				A1000000000000000000000A /* FrameProducer.swift in Sources */,
+				A1000000000000000000000D /* WAVWriter.swift in Sources */,
+				A1000000000000000000000F /* SessionWriter.swift in Sources */,
+				A10000000000000000000012 /* PCMConverter.swift in Sources */,
+				A10000000000000000000015 /* SessionRecovery.swift in Sources */,
+				A10000000000000000000018 /* CaptureCoordinator.swift in Sources */,
+				A1000000000000000000001B /* CaptureSessionController.swift in Sources */,
+				A1000000000000000000001E /* AVAudioCaptureEngine.swift in Sources */,
+				A1000000000000000000001F /* CaptureViewModel.swift in Sources */,
+				A10000000000000000000020 /* DeviceIdentity.swift in Sources */,
+				A10000000000000000000026 /* SessionUploader.swift in Sources */,
+				A10000000000000000000029 /* UploadQueue.swift in Sources */,
+				A1000000000000000000002C /* StorageReserve.swift in Sources */,
+				A1000000000000000000002F /* StorageWatch.swift in Sources */,
+				A10000000000000000000032 /* SessionCatalog.swift in Sources */,
+				A10000000000000000000035 /* BacklogViewModel.swift in Sources */,
+				A10000000000000000000038 /* BacklogViews.swift in Sources */,
+				A1000000000000000000003A /* CloudKitClassification.swift in Sources */,
+				A1000000000000000000003D /* CloudKitChunkTransport.swift in Sources */,
+				A10000000000000000000040 /* CKDatabaseFacade.swift in Sources */,
+				A10000000000000000000042 /* CloudKitAvailability.swift in Sources */,
+				A10000000000000000000044 /* NetworkCost.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A70000000000000000000007 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000000000000000000024 /* SessionArchive.swift in Sources */,
+				A10000000000000000000025 /* SessionArchiveTests.swift in Sources */,
+				A10000000000000000000008 /* SessionModel.swift in Sources */,
+				A10000000000000000000009 /* PlumbingTests.swift in Sources */,
+				A1000000000000000000000B /* FrameProducer.swift in Sources */,
+				A1000000000000000000000C /* FrameProducerTests.swift in Sources */,
+				A1000000000000000000000E /* WAVWriter.swift in Sources */,
+				A10000000000000000000010 /* SessionWriter.swift in Sources */,
+				A10000000000000000000011 /* SessionWriterTests.swift in Sources */,
+				A10000000000000000000013 /* PCMConverter.swift in Sources */,
+				A10000000000000000000014 /* PCMConverterTests.swift in Sources */,
+				A10000000000000000000016 /* SessionRecovery.swift in Sources */,
+				A10000000000000000000017 /* SessionRecoveryTests.swift in Sources */,
+				A10000000000000000000019 /* CaptureCoordinator.swift in Sources */,
+				A1000000000000000000001A /* CaptureCoordinatorTests.swift in Sources */,
+				A1000000000000000000001C /* CaptureSessionController.swift in Sources */,
+				A1000000000000000000001D /* CaptureSessionControllerTests.swift in Sources */,
+				A10000000000000000000021 /* DeviceIdentity.swift in Sources */,
+				A10000000000000000000022 /* DeviceIdentityTests.swift in Sources */,
+				A10000000000000000000027 /* SessionUploader.swift in Sources */,
+				A10000000000000000000028 /* SessionUploaderTests.swift in Sources */,
+				A1000000000000000000002A /* UploadQueue.swift in Sources */,
+				A1000000000000000000002B /* UploadQueueTests.swift in Sources */,
+				A1000000000000000000002D /* StorageReserve.swift in Sources */,
+				A1000000000000000000002E /* StorageReserveTests.swift in Sources */,
+				A10000000000000000000030 /* StorageWatch.swift in Sources */,
+				A10000000000000000000031 /* StorageWatchTests.swift in Sources */,
+				A10000000000000000000033 /* SessionCatalogTests.swift in Sources */,
+				A10000000000000000000034 /* SessionCatalog.swift in Sources */,
+				A10000000000000000000036 /* BacklogViewModel.swift in Sources */,
+				A10000000000000000000037 /* BacklogViewModelTests.swift in Sources */,
+				A10000000000000000000039 /* BacklogViews.swift in Sources */,
+				A1000000000000000000003B /* CloudKitClassification.swift in Sources */,
+				A1000000000000000000003C /* CloudKitClassificationTests.swift in Sources */,
+				A1000000000000000000003E /* CloudKitChunkTransport.swift in Sources */,
+				A1000000000000000000003F /* CloudKitChunkTransportTests.swift in Sources */,
+				A10000000000000000000041 /* CKDatabaseFacade.swift in Sources */,
+				A10000000000000000000043 /* CloudKitAvailability.swift in Sources */,
+				A10000000000000000000045 /* NetworkCost.swift in Sources */,
+				A10000000000000000000046 /* CloudKitAvailabilityTests.swift in Sources */,
+				A10000000000000000000047 /* WAVWriterTests.swift in Sources */,
+				A10000000000000000000048 /* AVAudioCaptureEngineTests.swift in Sources */,
+				A10000000000000000000049 /* AVAudioCaptureEngine.swift in Sources */,
+				A1000000000000000000004A /* BacklogViewsTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
-		A80000000000000000000001 /* PBXTargetDependency */ = {isa = PBXTargetDependency; target = A50000000000000000000001 /* ScarecrowMac */; targetProxy = A80000000000000000000002 /* PBXContainerItemProxy */; };
+		A80000000000000000000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A50000000000000000000001 /* ScarecrowMac */;
+			targetProxy = A80000000000000000000002 /* PBXContainerItemProxy */;
+		};
 /* End PBXTargetDependency section */
 
-/* Begin PBXContainerItemProxy section */
-		A80000000000000000000002 /* PBXContainerItemProxy */ = {isa = PBXContainerItemProxy; containerPortal = A90000000000000000000000 /* Project object */; proxyType = 1; remoteGlobalIDString = A50000000000000000000001; remoteInfo = ScarecrowMac; };
-/* End PBXContainerItemProxy section */
-
 /* Begin XCBuildConfiguration section */
-		B00000000000000000000001 /* Debug project */ = {isa = XCBuildConfiguration; buildSettings = { ALWAYS_SEARCH_USER_PATHS = NO; CLANG_ENABLE_MODULES = YES; }; name = Debug; };
-		B00000000000000000000002 /* Release project */ = {isa = XCBuildConfiguration; buildSettings = { ALWAYS_SEARCH_USER_PATHS = NO; CLANG_ENABLE_MODULES = YES; }; name = Release; };
-		B00000000000000000000003 /* Debug app */ = {isa = XCBuildConfiguration; buildSettings = { ALWAYS_SEARCH_USER_PATHS = NO; CLANG_ENABLE_MODULES = YES; CODE_SIGNING_ALLOWED = NO; CURRENT_PROJECT_VERSION = 1; ENABLE_TESTABILITY = YES; GENERATE_INFOPLIST_FILE = YES; MACOSX_DEPLOYMENT_TARGET = 14.2; SDKROOT = macosx; PRODUCT_BUNDLE_IDENTIFIER = "com.zerodelta.scarecrow.mac"; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_EMIT_LOC_STRINGS = YES; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; SWIFT_VERSION = 5.0; }; name = Debug; };
-		B00000000000000000000004 /* Release app */ = {isa = XCBuildConfiguration; buildSettings = { ALWAYS_SEARCH_USER_PATHS = NO; CLANG_ENABLE_MODULES = YES; CODE_SIGNING_ALLOWED = NO; CURRENT_PROJECT_VERSION = 1; GENERATE_INFOPLIST_FILE = YES; MACOSX_DEPLOYMENT_TARGET = 14.2; SDKROOT = macosx; PRODUCT_BUNDLE_IDENTIFIER = "com.zerodelta.scarecrow.mac"; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_EMIT_LOC_STRINGS = YES; SWIFT_VERSION = 5.0; }; name = Release; };
-		B00000000000000000000005 /* Debug tests */ = {isa = XCBuildConfiguration; buildSettings = { BUNDLE_LOADER = "$(TEST_HOST)"; CLANG_ENABLE_MODULES = YES; CODE_SIGNING_ALLOWED = NO; CURRENT_PROJECT_VERSION = 1; GENERATE_INFOPLIST_FILE = YES; MACOSX_DEPLOYMENT_TARGET = 14.2; SDKROOT = macosx; PRODUCT_BUNDLE_IDENTIFIER = "com.zerodelta.scarecrow.mac.tests"; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_VERSION = 5.0; TEST_HOST = "$(BUILT_PRODUCTS_DIR)/ScarecrowMac.app/Contents/MacOS/ScarecrowMac"; }; name = Debug; };
-		B00000000000000000000006 /* Release tests */ = {isa = XCBuildConfiguration; buildSettings = { BUNDLE_LOADER = "$(TEST_HOST)"; CLANG_ENABLE_MODULES = YES; CODE_SIGNING_ALLOWED = NO; CURRENT_PROJECT_VERSION = 1; GENERATE_INFOPLIST_FILE = YES; MACOSX_DEPLOYMENT_TARGET = 14.2; SDKROOT = macosx; PRODUCT_BUNDLE_IDENTIFIER = "com.zerodelta.scarecrow.mac.tests"; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_VERSION = 5.0; TEST_HOST = "$(BUILT_PRODUCTS_DIR)/ScarecrowMac.app/Contents/MacOS/ScarecrowMac"; }; name = Release; };
-		B00000000000000000000007 /* Debug ios app */ = {isa = XCBuildConfiguration; buildSettings = { ALWAYS_SEARCH_USER_PATHS = NO; CLANG_ENABLE_MODULES = YES; CODE_SIGNING_ALLOWED = NO; CURRENT_PROJECT_VERSION = 1; GENERATE_INFOPLIST_FILE = YES; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SDKROOT = iphoneos; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; ENABLE_TESTABILITY = YES; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; INFOPLIST_KEY_NSMicrophoneUsageDescription = "Scarecrow records meeting audio on this device."; INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES; INFOPLIST_KEY_UIBackgroundModes = ( audio, ); INFOPLIST_KEY_UILaunchScreen_Generation = YES; INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"; PRODUCT_BUNDLE_IDENTIFIER = "com.zerodelta.scarecrow.ios"; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_EMIT_LOC_STRINGS = YES; }; name = Debug; };
-		B00000000000000000000008 /* Release ios app */ = {isa = XCBuildConfiguration; buildSettings = { ALWAYS_SEARCH_USER_PATHS = NO; CLANG_ENABLE_MODULES = YES; CODE_SIGNING_ALLOWED = NO; CURRENT_PROJECT_VERSION = 1; GENERATE_INFOPLIST_FILE = YES; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SDKROOT = iphoneos; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; INFOPLIST_KEY_NSMicrophoneUsageDescription = "Scarecrow records meeting audio on this device."; INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES; INFOPLIST_KEY_UIBackgroundModes = ( audio, ); INFOPLIST_KEY_UILaunchScreen_Generation = YES; INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"; PRODUCT_BUNDLE_IDENTIFIER = "com.zerodelta.scarecrow.ios"; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_EMIT_LOC_STRINGS = YES; }; name = Release; };
-		B00000000000000000000009 /* Debug ios tests */ = {isa = XCBuildConfiguration; buildSettings = { ALWAYS_SEARCH_USER_PATHS = NO; CLANG_ENABLE_MODULES = YES; CODE_SIGNING_ALLOWED = NO; CURRENT_PROJECT_VERSION = 1; GENERATE_INFOPLIST_FILE = YES; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SDKROOT = iphoneos; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; ENABLE_TESTABILITY = YES; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; PRODUCT_BUNDLE_IDENTIFIER = "com.zerodelta.scarecrow.ios.tests"; PRODUCT_NAME = "$(TARGET_NAME)"; }; name = Debug; };
-		B0000000000000000000000A /* Release ios tests */ = {isa = XCBuildConfiguration; buildSettings = { ALWAYS_SEARCH_USER_PATHS = NO; CLANG_ENABLE_MODULES = YES; CODE_SIGNING_ALLOWED = NO; CURRENT_PROJECT_VERSION = 1; GENERATE_INFOPLIST_FILE = YES; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SDKROOT = iphoneos; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; PRODUCT_BUNDLE_IDENTIFIER = "com.zerodelta.scarecrow.ios.tests"; PRODUCT_NAME = "$(TARGET_NAME)"; }; name = Release; };
+		B00000000000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+			};
+			name = Debug;
+		};
+		B00000000000000000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+			};
+			name = Release;
+		};
+		B00000000000000000000003 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGNING_ALLOWED = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_TESTABILITY = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.2;
+				PRODUCT_BUNDLE_IDENTIFIER = com.zerodelta.scarecrow.mac;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		B00000000000000000000004 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGNING_ALLOWED = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.2;
+				PRODUCT_BUNDLE_IDENTIFIER = com.zerodelta.scarecrow.mac;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		B00000000000000000000005 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGNING_ALLOWED = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.2;
+				PRODUCT_BUNDLE_IDENTIFIER = com.zerodelta.scarecrow.mac.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_VERSION = 5.0;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/ScarecrowMac.app/Contents/MacOS/ScarecrowMac";
+			};
+			name = Debug;
+		};
+		B00000000000000000000006 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGNING_ALLOWED = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.2;
+				PRODUCT_BUNDLE_IDENTIFIER = com.zerodelta.scarecrow.mac.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_VERSION = 5.0;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/ScarecrowMac.app/Contents/MacOS/ScarecrowMac";
+			};
+			name = Release;
+		};
+		B00000000000000000000007 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGN_ENTITLEMENTS = ScarecrowiOS/ScarecrowiOS.entitlements;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 4CJ49V6QHW;
+				ENABLE_TESTABILITY = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Scarecrow records meeting audio on this device.";
+				INFOPLIST_FILE = ScarecrowiOS/Info.plist;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIBackgroundModes = audio;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.zerodelta.scarecrow.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		B00000000000000000000008 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGN_ENTITLEMENTS = ScarecrowiOS/ScarecrowiOS.entitlements;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 4CJ49V6QHW;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Scarecrow records meeting audio on this device.";
+				INFOPLIST_FILE = ScarecrowiOS/Info.plist;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIBackgroundModes = audio;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.zerodelta.scarecrow.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		B00000000000000000000009 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGNING_ALLOWED = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_TESTABILITY = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.zerodelta.scarecrow.ios.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		B0000000000000000000000A /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGNING_ALLOWED = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.zerodelta.scarecrow.ios.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
-		A60000000000000000000000 /* Build configuration list for PBXProject "ScarecrowMac" */ = {isa = XCConfigurationList; buildConfigurations = ( B00000000000000000000001, B00000000000000000000002, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
-		A60000000000000000000001 /* Build configuration list for PBXNativeTarget "ScarecrowMac" */ = {isa = XCConfigurationList; buildConfigurations = ( B00000000000000000000003, B00000000000000000000004, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
-		A60000000000000000000002 /* Build configuration list for PBXNativeTarget "ScarecrowMacTests" */ = {isa = XCConfigurationList; buildConfigurations = ( B00000000000000000000005, B00000000000000000000006, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
-		A60000000000000000000003 /* Build configuration list for PBXNativeTarget "ScarecrowiOS" */ = {isa = XCConfigurationList; buildConfigurations = ( B00000000000000000000007, B00000000000000000000008, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
-		A60000000000000000000004 /* Build configuration list for PBXNativeTarget "ScarecrowiOSTests" */ = {isa = XCConfigurationList; buildConfigurations = ( B00000000000000000000009, B0000000000000000000000A, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		A60000000000000000000000 /* Build configuration list for PBXProject "ScarecrowMac" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B00000000000000000000001 /* Debug */,
+				B00000000000000000000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A60000000000000000000001 /* Build configuration list for PBXNativeTarget "ScarecrowMac" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B00000000000000000000003 /* Debug */,
+				B00000000000000000000004 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A60000000000000000000002 /* Build configuration list for PBXNativeTarget "ScarecrowMacTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B00000000000000000000005 /* Debug */,
+				B00000000000000000000006 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A60000000000000000000003 /* Build configuration list for PBXNativeTarget "ScarecrowiOS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B00000000000000000000007 /* Debug */,
+				B00000000000000000000008 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A60000000000000000000004 /* Build configuration list for PBXNativeTarget "ScarecrowiOSTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B00000000000000000000009 /* Debug */,
+				B0000000000000000000000A /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 /* End XCConfigurationList section */
 	};
 	rootObject = A90000000000000000000000 /* Project object */;
