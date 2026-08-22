@@ -1,0 +1,83 @@
+# Verification hazards
+
+> A result with the right *shape* is not a result.
+
+Six times in one night, this project produced a verdict from an instrument that
+was not looking at the thing being tested — and in four of those the verdict had
+the shape everyone expected, so it read as evidence.  This file exists because
+the pattern is not memorable on its own: each instance looks like a local slip,
+and only the tally makes it look like a class.
+
+The cost of catching one is under a minute — `grep` the mutated file, read the
+count the runner printed, check which branch emitted the message.  The expensive
+part is not the check.  It is remembering that the check is owed.
+
+## The class
+
+An instrument reports a verdict about something it never exercised.  Both
+directions are dangerous, and the *expected* direction is worse, because nobody
+audits a result that matches the hypothesis:
+
+| verdict | feels like | can actually mean |
+| --- | --- | --- |
+| green / passed | the code is right | nothing ran |
+| red / failed | the check works | a different thing failed |
+| mutant SURVIVED | a coverage gap | the mutant never applied |
+| no match found | the thing is absent | the pattern could not match it |
+
+## What has actually happened here
+
+1. **A test double stood in for the thing under test.** The live-bridge
+   backpressure test defined a local `class Busy(Exception)` with a comment
+   saying it mirrored `speech_stack.client.Busy`.  Both branches produced the
+   same error text, so the test passed identically whether or not the bridge
+   distinguished backpressure from failure.  Green in both worlds is not weak
+   coverage; it is zero coverage wearing a green tick.
+
+2. **A test selector matched less than it appeared to.** `-only-testing`
+   selects a *class*, not a file.  New tests added as a second class in the same
+   file were never executed, and two mutants came back SURVIVED off a run that
+   could not have killed them.
+
+3. **A mutation harness resolved the wrong root.** A gate script mutated in a
+   scratchpad copy reported `91 failed, 0 passed`, which looked like a kill.
+   `ROOT` derives from `BASH_SOURCE`, so the copy resolved `ROOT` to the scratch
+   directory; every Python file failed for that reason and the native failure
+   came from the unrelated `else` branch.  The mutation was never tested.
+
+4. **A mutant was inserted where it disabled nothing.**
+   `if False: self._disk_write_failed = True` was added *above* the real
+   assignment rather than replacing it.  The original line stayed live, the
+   mutant changed no behaviour, and SURVIVED was nearly read as "the new test
+   does not cover this".
+
+5. **A gate took a verdict from a process instead of from a run.** The suite set
+   the native unit to passed on `xcodebuild`'s exit status alone, which does not
+   distinguish "all tests passed" from "no tests ran" — while the comment
+   directly above it said, correctly, that a test target nothing runs has
+   already stopped working.  Fixed by requiring at least one executed case and
+   printing the count, so a silent drop from eleven cases to one is visible too.
+
+6. **A search concluded from an absence its pattern could not have found.** A
+   grep for `_close_failed\|def disk_write_failed\|…` was used to establish that
+   `recorder.py` lacked a surface that `sys_audio.py` also lacked.  The line
+   `self._disk_write_failed = True` sat directly beneath the match and matched
+   none of the alternatives, because only the `def` form was searched.  The
+   conclusion — "identical shape, same hole, two sites" — would have produced a
+   new API for both paths when the fix was a one-line copy from the sibling.
+
+## Before believing a verdict
+
+- **Confirm the instrument moved.** Read the mutated file, not the diff you
+  intended.  Check that the mutant is where you think and that it replaces
+  rather than shadows.
+- **Confirm the run covered the target.** Counts, not exit statuses.  A runner
+  that cannot say how many cases it executed cannot tell you it executed any.
+- **Confirm which branch produced the message.** A failure from an unrelated
+  path has the same colour as the one you were trying to cause.
+- **Never conclude from a search's silence** without checking that the pattern
+  could match the thing you claim is missing.  Search for the assignment as well
+  as the declaration, the call site as well as the signature.
+- **Prefer the artifact over the summary.** Reading a clause rather than a
+  description of it, call sites rather than a signature, and the log rather than
+  the tally, has caught more here than any amount of re-reasoning.
