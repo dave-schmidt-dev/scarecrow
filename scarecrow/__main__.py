@@ -570,9 +570,18 @@ def _migrate_legacy_debug_log(log_path: Path) -> None:
     Deliberately best-effort. A failure to relocate an old log must not stop
     scarecrow from starting -- and must not be silent either, so it goes to
     stderr rather than the logger, which is not configured yet at this point.
+
+    Copies and leaves the originals in place. Deleting them would be the only
+    way to actually finish the self-containment this move is for, but it is an
+    unprompted delete of the user's only record of past runs, on a path this
+    function infers rather than is told. So it says what it left behind and
+    where, which is the part that would otherwise be a silent decision: without
+    the notice the old tree just quietly stays scattered and nothing ever says
+    so.
     """
     if log_path.exists() or not LEGACY_LOG_PATH.exists():
         return
+    copied = 0
     try:
         for legacy in sorted(LEGACY_LOG_PATH.parent.glob("debug.log*")):
             # debug.log -> scarecrow.log, debug.log.1 -> scarecrow.log.1
@@ -581,11 +590,20 @@ def _migrate_legacy_debug_log(log_path: Path) -> None:
             if destination.exists():
                 continue
             shutil.copy2(legacy, destination)
+            copied += 1
             with contextlib.suppress(OSError):
                 os.chmod(destination, 0o600)
     except OSError as exc:  # pragma: no cover - depends on the real filesystem
         print(
             f"warning: could not migrate the legacy log at {LEGACY_LOG_PATH}: {exc}",
+            file=sys.stderr,
+        )
+        return
+    if copied:
+        print(
+            f"note: copied {copied} old log file(s) from {LEGACY_LOG_PATH.parent} "
+            f"into {log_path.parent}. The originals were left in place; remove "
+            f"that directory yourself when you no longer want the duplicate.",
             file=sys.stderr,
         )
 

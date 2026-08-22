@@ -865,9 +865,19 @@ def _legacy_tree(tmp_path: Path, monkeypatch) -> Path:
     """A stand-in ~/.cache/scarecrow with a rotated log set."""
     legacy_dir = tmp_path / "cache" / "scarecrow"
     legacy_dir.mkdir(parents=True)
-    (legacy_dir / "debug.log").write_text("current\n")
-    (legacy_dir / "debug.log.1").write_text("older\n")
-    (legacy_dir / "debug.log.2").write_text("oldest\n")
+    for name, body in (
+        ("debug.log", "current\n"),
+        ("debug.log.1", "older\n"),
+        ("debug.log.2", "oldest\n"),
+    ):
+        path = legacy_dir / name
+        path.write_text(body)
+        # 0o600 to match the real files, which main() already chmodded. Left at
+        # the umask default these would arrive as 0644 and the chmod under test
+        # would be doing the work in the test that `copy2` does in production
+        # -- passing for a reason that never happens on the real machine. The
+        # world-readable case is covered separately below.
+        os.chmod(path, 0o600)
     monkeypatch.setattr(scarecrow_main, "LEGACY_LOG_PATH", legacy_dir / "debug.log")
     return legacy_dir
 
@@ -952,3 +962,72 @@ def test_the_log_path_is_project_local_not_home_or_cwd(monkeypatch) -> None:
     assert (
         resolved.parent.parent == Path(scarecrow_main.__file__).resolve().parent.parent
     )
+
+
+def test_a_world_readable_legacy_log_is_tightened_on_arrival(
+    tmp_path, monkeypatch
+) -> None:
+    """`copy2` preserves mode, so a legacy log that predates the 0o600 chmod
+    would arrive still world-readable and stay that way.
+
+    This is the case the explicit chmod exists for; the fixture above uses
+    0o600 because that is what the real files are, which means without this
+    test the chmod could be deleted with nothing failing.
+    """
+    legacy_dir = _legacy_tree(tmp_path, monkeypatch)
+    os.chmod(legacy_dir / "debug.log", 0o644)
+    destination = tmp_path / ".logs" / "scarecrow.log"
+    destination.parent.mkdir(parents=True)
+
+    scarecrow_main._migrate_legacy_debug_log(destination)
+
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o600
+
+
+def test_the_migration_leaves_the_originals_and_says_so(tmp_path, monkeypatch, capsys):
+    """The copy is not a move, and the difference is stated rather than assumed.
+
+    Both halves matter. Deleting the legacy tree would be an unprompted delete
+    of the user's only record of past runs, so it must not happen; but a copy
+    that says nothing leaves the same files in two places with nothing ever
+    reporting it, which is the scattering the move existed to end.
+    """
+    legacy_dir = _legacy_tree(tmp_path, monkeypatch)
+    destination = tmp_path / ".logs" / "scarecrow.log"
+    destination.parent.mkdir(parents=True)
+
+    scarecrow_main._migrate_legacy_debug_log(destination)
+
+    assert (legacy_dir / "debug.log").exists(), "the migration must not delete"
+    err = capsys.readouterr().err
+    assert str(legacy_dir) in err
+    assert "left in place" in err
+
+
+def test_the_notice_counts_only_the_files_it_actually_copied(
+    tmp_path, monkeypatch, capsys
+):
+    """The count names files copied, not files found -- and gates the notice.
+
+    Two rotations are already at the destination and only the live log is
+    missing, so the loop runs three times and copies once. A count taken from
+    the glob rather than from the copies would say 3, and the user would go
+    looking for two files that were never written on this launch.
+
+    This shape also reaches the `if copied:` guard through the per-file
+    `continue`, which the `log_path.exists()` early return does not: a
+    quietness test written against that return would pass with the guard
+    deleted, asserting silence from a branch that was never going to speak.
+    """
+    _legacy_tree(tmp_path, monkeypatch)
+    destination = tmp_path / ".logs" / "scarecrow.log"
+    destination.parent.mkdir(parents=True)
+    for suffix in (".1", ".2"):
+        (destination.parent / f"scarecrow.log{suffix}").write_text("already here\n")
+
+    scarecrow_main._migrate_legacy_debug_log(destination)
+
+    # debug.log itself is still absent from the destination, so it does copy --
+    # guard against the scenario silently becoming a no-op at the loop level.
+    assert destination.exists()
+    assert "copied 1 old log file" in capsys.readouterr().err
