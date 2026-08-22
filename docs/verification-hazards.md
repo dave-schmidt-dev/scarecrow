@@ -3,11 +3,12 @@
 > A result with the right *shape* is not a result.
 
 Eight times in one night, this project produced a verdict from an instrument
-that was not looking at the thing being tested — and twice more came within a
-single commit of it.  In six of the eight the verdict had the shape everyone
-expected, so it read as evidence.  The near miss is kept in the list because it
-is the mirror of the class rather than a lesser member of it: a true verdict
-about the wrong line.
+that was not looking at the thing being tested — and three more times came
+within a single commit of it.  In six of the eight the verdict had the shape
+everyone expected, so it read as evidence.  The near misses are kept in the
+list rather than filed separately: the one that reached a commit and the ones
+caught just short of it differ only in when somebody looked, which is not a
+property of the mistake.
 
 The cost of catching one is under a minute — `grep` the mutated file, read the
 count the runner printed, check which branch emitted the message.  The expensive
@@ -113,6 +114,19 @@ audits a result that matches the hypothesis:
     instrument that agrees with reality for a structural reason nobody wrote
     down is not measuring; it is about to stop agreeing.
 
+11. **Two verifications either side of an unwatched branch read as covering
+    it.**  The gate's swift-testing refusal was checked twice and never once
+    where it mattered: `native_uses_swift_testing` was exercised against a
+    fixture and returned 1, and the neighbouring count-mismatch branch was
+    falsified end to end with a decoy file.  Neither ran the gate's `@Test`
+    branch itself — the one that sets `FAILED=1` and blocks a push.  It carried
+    a real defect: the pattern had no trailing boundary, so `@TestScoped` and
+    any future macro sharing the prefix would have hard-failed somebody else's
+    work over a name that only resembled the thing.  A helper proven correct
+    and a sibling branch proven to fire are not evidence about the branch
+    between them, and being the same commit, file and night as instance 7 is
+    what makes it worth writing down.
+
 ## A defensive change no mutant can kill is not safe, it is decoration
 
 Moving a `disarmStorageChecks()` call above a nil-writer guard looked strictly
@@ -125,6 +139,27 @@ from its absence has not made anything safer.  It has added a line that a future
 reader will treat as load-carrying and preserve through refactors, and it hides
 the assumption it was silently relying on.  Pin the assumption; delete the
 decoration.
+
+## This gate cannot be honestly probed from a partial copy
+
+Three of the entries above are the same environment biting three different
+people, so it belongs here as a procedure rather than as another instance.
+
+`scripts/run_test_suite.sh` derives `ROOT` from `BASH_SOURCE`.  A copy of the
+script alone — or of `scripts/` alone — resolves `ROOT` to wherever the copy
+sits, so every Python file fails for that reason and the native leg fails from
+an unrelated branch.  The result looks exactly like a kill and is not one.
+
+Probe it from a copy of the **whole repository**, and even then:
+
+- Establish the baseline *before* the mutation, in the same copy.  A partial
+  tree fails tests for its own reasons — `test_tcc_spike_harness` resolves
+  `repo_root()` differently under a symlinked `.venv`, and trimming
+  `TEST_FILES` breaks the manifest assertions that read it.
+- Compare **leg by leg**, never by exit status.  A red run whose native leg is
+  green says nothing about a native check.
+- Name each baseline failure before proceeding.  An unexplained one is
+  indistinguishable from the effect you are trying to cause.
 
 ## Before believing a verdict
 
