@@ -105,6 +105,60 @@ to survive it.  That is a real disadvantage of the option being chosen.  It is
 not outweighed so much as judged smaller than polling for every chunk's
 arrival.
 
+## T0.1 — The upload is a long-lived operation, and its absence is not evidence
+
+**[iOS]** Chunks are saved by a `CKOperation` configured long-lived.  Apple: "A
+long-lived operation is an operation that continues to run after the user closes
+the app."  Set it via `CKOperation.Configuration.isLongLived`; the bare
+`CKOperation.isLongLived` is deprecated as of iOS 11 and its replacement is the
+configuration property.
+
+This is a better shape than this document assumed earlier.  The upload is not an
+app racing its own suspension — the daemon finishes it alone.  Background
+execution is still needed for the work *around* the upload, because sealing,
+chunking and digesting are the app's own work; the question shrinks from "when
+does the phone get to upload" to "when does the phone get to seal".
+
+**The hazard is the bookkeeping, and it presents as a silence.**  There are two
+documented ways for a long-lived operation to be missing from
+`allLongLivedOperationIDs()`, and neither means what a reader wants it to mean.
+
+The first is that it was never persisted.  From
+`longLivedOperationWasPersistedBlock`, which fires "when the server begins to
+store callbacks for the long-lived operation":
+
+> If your app exits before CloudKit calls this property's value, the system
+> doesn't include the operation's ID in the results of calls to the
+> `allLongLivedOperationIDs()` method.
+
+The second is that it finished and aged out.  From the operation life cycle:
+
+> If the operation completed more than 24 hours previously, the daemon may stop
+> returning it in fetch requests.
+
+So an operation that never really started and an operation that succeeded two
+days ago are **the same observation**.  Absence is not evidence in either
+direction, and the phone must never derive an upload's fate from it:
+
+- Do not record "upload started" until `longLivedOperationWasPersistedBlock` has
+  fired.  Before that the only true statement is that an upload may or may not
+  exist.
+- Do not read absence as success.  T5's deletion permission comes from the Mac's
+  acknowledgment and from nothing else — least of all from a local operation
+  the daemon has simply stopped mentioning.
+- A phone that is off or offline for more than 24 hours can miss the completion
+  callback entirely.  That is expected, not an error, and it is precisely why
+  the acknowledgment has to be a positive record the Mac writes.
+
+**[iOS] Discretionary scheduling is visible, not silent.**  `CKOperation`'s
+default quality of service is `QualityOfService.default`, and Apple is explicit
+about what that means: "Operations with this service level are discretionary,
+and the system schedules them for an optimal time according to battery level and
+other factors.  On iPhone, discretionary activities pause when the device is in
+Low Power Mode."  An overnight transfer that never ran because the phone was in
+Low Power Mode is a user-actionable condition, so INV-6 applies: surface it,
+never retry into silence.
+
 ## T1 — What is transferred is a sealed archive, never a directory
 
 **[iOS]** After R5's preconditions hold — every WAV `fsync`ed and closed, exactly
@@ -245,16 +299,53 @@ are silent:
   corrupt".  Deleting the phone's copy on that reading would destroy a recording
   to reclaim disk space, which is T5's rule doing the opposite of its job.
 
-This is the same class as the ubiquity-container hazard T0 rules out — storage
-the operating system may reclaim under a reader that believes it owns the file.
-Choosing CloudKit narrows that window to one well-documented hop with an
-explicit instruction attached; it does not remove it.
+**The exposed window is `fileURL` → `open(2)`, not the duration of the copy.**
+This is agent-mac's finding and it sharpens the rule rather than restating it.
+If the reclaim is an ordinary `unlink(2)` — what a cache-eviction daemon
+does — POSIX already covers us: the inode survives until the last descriptor
+closes.  They demonstrated it on this APFS volume rather than reasoning about
+it, writing a 45 MiB chunk, opening it, unlinking it out from under the open
+descriptor, and reading it to completion with a matching SHA-256 while the path
+was absent throughout.
+
+So the requirement is not "copy quickly".  It is:
+
+> Open the `fileURL` immediately and copy through the descriptor.  Never put a
+> `fileURL` in a work queue, a retry list, or any structure that outlives the
+> fetch callback.
+
+A slow copy is safe; a queued URL is the bug.  Those read as the same
+instruction only if you assume the danger is elapsed time, which is exactly what
+"move the data as soon as you fetch it" invites you to assume.
+
+**Open question, deliberately not resolved by inference.**  If the reclaim is
+*dematerialization* rather than deletion, an open descriptor does not save you.
+Apple's wording is "deletes files", which is unlink language, and the CKAsset
+staging area is a local cache directory rather than a ubiquity container — but
+that is an argument, not a test, and none of `CKAsset`, `fileURL` or
+`init(fileURL:)` states the timing.  This needs a device test against real
+CloudKit once a signed build exists.  Recorded here as unknown rather than
+resolved the convenient way.
+
+**A third spelling of nothing-happened.**  `fileURL` is documented `nil` for
+every asset field of the `serverRecord` attached to a `serverRecordChanged`
+error.  With evicted-chunk and digest-mismatch already required to mean opposite
+things, that is a third null in the same code path, and it is neither of the
+other two.
 
 ## T5 — Copy, never move; and what may be deleted, when
 
 **[iOS]** The phone retains its own session until the Mac acknowledges by
 `session_id` and manifest digest.  An interrupted transfer is a retry; an
 interrupted move is a data-loss event.
+
+**The acknowledgment is the Mac's positive record, and no local signal
+substitutes for it.**  Naming this because a tempting substitute now exists: the
+upload operation's own completion.  Per T0.1 a long-lived operation vanishes
+from `allLongLivedOperationIDs()` both when it was never persisted and when it
+succeeded over 24 hours ago, so "CloudKit is no longer telling me about this
+upload" is compatible with the chunks never having left the phone.  Deleting on
+that reading destroys the only copy.
 
 **[iOS]** Absent that acknowledgment the phone keeps the session
 indefinitely — including under storage pressure.  A device that deletes
