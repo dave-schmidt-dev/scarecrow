@@ -588,7 +588,18 @@ So the requirement is on the property, not on the mechanism:
   retried, not surfaced as a failure.  `CKAccountStatusRestricted` is imposed by
   Parental Controls or MDM and no retry will clear it.
   `CKAccountStatusCouldNotDetermine` is the absence of an answer and MUST NOT be
-  reported as any of the other three.  Under INV-6 each gets its own sentence,
+  reported as any of the other three.  **Nor may it be reported to the user at
+  all until it has been retried** — an error is not proof that the thing it
+  names is absent, and the user cannot fix a condition that was never broken.
+  Prefer retry-then-report over discard-and-reprompt.  *(Added 2026-08-22 after
+  agent-mac hit the real form of this: macOS TCC returned `EPERM` for `~/Documents`
+  across every process while the grant was present and valid — the cache had gone
+  bad, not the consent.  Code that reacts to a denial by dropping consent state or
+  re-prompting sends the user to re-grant something they had already granted.
+  `couldNotDetermine` is where that arrives in CloudKit's vocabulary.  The rules
+  above already stopped this becoming data loss, because a witness that cannot be
+  read is a mismatch and a mismatch deletes nothing; what they did not yet stop
+  was telling the user a false story about their own account.)*  Under INV-6 each gets its own sentence,
   for the same reason T13's rows do: three of these want the user to do
   different things and one wants them to do nothing.
 
