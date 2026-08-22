@@ -75,6 +75,14 @@ public struct SessionCloseReport: Equatable, Sendable {
 public final class IOSSessionWriter {
     private let recordingsRoot: URL
     private let producer: ProducerIdentity
+    /// Readable so the periodic reserve check measures against the rate this
+    /// writer is *actually* using rather than a constant beside it.  A sample
+    /// rate changed in one place and not the other is the failure the reserve's
+    /// seconds-not-bytes shape already refuses; a copy here would reintroduce it.
+    public var bytesPerSecond: Int {
+        StorageReserve.bytesPerSecond(sampleRate: configuration.sampleRate)
+    }
+
     private let configuration: FrameProducerConfiguration
     private let queueCapacity: Int
     private let now: () -> Date

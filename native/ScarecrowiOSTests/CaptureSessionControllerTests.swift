@@ -51,11 +51,34 @@ final class CaptureSessionControllerTests: XCTestCase {
         }
     }
 
+    /// Stands in for the repeating timer.  Records that it was armed and lets a
+    /// test decide when a tick happens, so the periodic check is exercised at
+    /// wall-clock speed zero rather than by sleeping through a real interval.
+    private final class FakeScheduler {
+        private(set) var armedIntervals: [TimeInterval] = []
+        private(set) var cancelCount = 0
+        private var body: (() -> Void)?
+
+        var isArmed: Bool { body != nil }
+
+        func schedule(_ interval: TimeInterval, _ body: @escaping () -> Void) -> () -> Void {
+            armedIntervals.append(interval)
+            self.body = body
+            return { [weak self] in
+                self?.cancelCount += 1
+                self?.body = nil
+            }
+        }
+
+        func tick() { body?() }
+    }
+
     private func makeController(
         engine: FakeEngine,
         granted: Bool = true,
         notices: @escaping (CaptureNotice) -> Void = { _ in },
-        availableBytes: @escaping (URL) -> Int64? = { _ in .max }
+        availableBytes: @escaping (URL) -> Int64? = { _ in .max },
+        scheduler: FakeScheduler? = nil
     ) -> CaptureSessionController {
         CaptureSessionController(
             recordingsRoot: root,
@@ -64,8 +87,179 @@ final class CaptureSessionControllerTests: XCTestCase {
             requestPermission: { completion in completion(granted) },
             onStatus: notices,
             now: { Date(timeIntervalSince1970: 1_755_800_000) },
-            availableBytes: availableBytes
+            availableBytes: availableBytes,
+            scheduleStorageChecks: { interval, body in
+                guard let scheduler else { return {} }
+                return scheduler.schedule(interval, body)
+            }
         )
+    }
+
+    /// Free bytes that leave exactly `seconds` of recording after the transfer
+    /// headroom is taken out.  Expressed this way because the assertions are
+    /// about rungs, which are in seconds, and a byte count in the test would
+    /// silently stop meaning what it says the day the sample rate moves.
+    private func bytesLeaving(seconds: Int) -> Int64 {
+        Int64(seconds) * Int64(StorageReserve.bytesPerSecond(sampleRate: 16_000))
+            + Int64(StorageReserve.Floor().transferHeadroomBytes)
+    }
+
+    // MARK: - The periodic reserve check
+
+    func testTheReserveCheckIsArmedForTheLifeOfTheSessionAndNotBeyondIt() {
+        let engine = FakeEngine()
+        let scheduler = FakeScheduler()
+        let controller = makeController(engine: engine, scheduler: scheduler)
+
+        XCTAssertFalse(scheduler.isArmed, "armed before anything was recording")
+        controller.start()
+        XCTAssertTrue(scheduler.isArmed)
+        XCTAssertEqual(scheduler.armedIntervals, [60])
+
+        _ = controller.stop()
+        XCTAssertFalse(scheduler.isArmed, "still checking free space after the session closed")
+        XCTAssertEqual(scheduler.cancelCount, 1)
+    }
+
+    /// A tick that arrives while the last one is unwinding, after the session
+    /// closed, has nothing to say to somebody who is no longer recording.
+    func testATickAfterTheSessionClosedSaysNothing() {
+        let engine = FakeEngine()
+        let scheduler = FakeScheduler()
+        var surfaced: [CaptureNotice] = []
+        var free = bytesLeaving(seconds: 100_000)
+        let controller = makeController(
+            engine: engine, notices: { surfaced.append($0) },
+            availableBytes: { _ in free }, scheduler: scheduler
+        )
+
+        controller.start()
+        _ = controller.stop()
+        free = 0
+        surfaced.removeAll()
+        controller.checkStorage()
+
+        XCTAssertTrue(surfaced.isEmpty)
+    }
+
+    /// The whole point of the periodic check: a session that began with plenty
+    /// of room and ran until it did not.
+    func testAReserveThatFallsMidSessionIsAnnouncedWhenItCrossesARung() {
+        let engine = FakeEngine()
+        let scheduler = FakeScheduler()
+        var surfaced: [CaptureNotice] = []
+        var free = bytesLeaving(seconds: 100_000)
+        let controller = makeController(
+            engine: engine, notices: { surfaced.append($0) },
+            availableBytes: { _ in free }, scheduler: scheduler
+        )
+
+        controller.start()
+        XCTAssertEqual(surfaced.map(\.code), ["recording"], "a healthy start should say nothing about storage")
+
+        free = bytesLeaving(seconds: 1_500)
+        scheduler.tick()
+        XCTAssertEqual(surfaced.map(\.code), ["recording", "storage_low"])
+
+        // Same band, one tick later.  A warning repeated every minute is a
+        // warning people learn to read past.
+        free = bytesLeaving(seconds: 1_400)
+        scheduler.tick()
+        XCTAssertEqual(surfaced.map(\.code), ["recording", "storage_low"])
+
+        free = bytesLeaving(seconds: 800)
+        scheduler.tick()
+        XCTAssertEqual(surfaced.map(\.code), ["recording", "storage_low", "storage_low"])
+    }
+
+    /// A reserve past the line a *start* would have refused, mid-session.  It is
+    /// surfaced as a failure and the recording carries on: the audio already on
+    /// disk is exactly what stopping to protect the disk would abandon.
+    func testAReserveBelowTheRefusalLineMidSessionWarnsAndDoesNotStop() {
+        let engine = FakeEngine()
+        let scheduler = FakeScheduler()
+        var surfaced: [CaptureNotice] = []
+        var free = bytesLeaving(seconds: 100_000)
+        let controller = makeController(
+            engine: engine, notices: { surfaced.append($0) },
+            availableBytes: { _ in free }, scheduler: scheduler
+        )
+
+        controller.start()
+        free = bytesLeaving(seconds: 120)
+        scheduler.tick()
+
+        XCTAssertEqual(surfaced.last?.code, "storage_critical")
+        XCTAssertEqual(surfaced.last?.severity, .failure)
+        XCTAssertEqual(controller.state, .recording, "a timer stopped an always-on recorder")
+        XCTAssertEqual(engine.stopCount, 0)
+        XCTAssertNil(controller.sessionDirectory, "the session was closed by a storage warning")
+    }
+
+    /// The start-time reading and the first tick are the same question asked
+    /// twice.  Routing both through one watch is what stops the second one
+    /// repeating the first.
+    func testTheFirstTickDoesNotRepeatWhatTheStartAlreadySaid() {
+        let engine = FakeEngine()
+        let scheduler = FakeScheduler()
+        var surfaced: [CaptureNotice] = []
+        let free = bytesLeaving(seconds: 1_500)
+        let controller = makeController(
+            engine: engine, notices: { surfaced.append($0) },
+            availableBytes: { _ in free }, scheduler: scheduler
+        )
+
+        controller.start()
+        XCTAssertEqual(surfaced.map(\.code), ["recording", "storage_low"])
+        scheduler.tick()
+        XCTAssertEqual(surfaced.map(\.code), ["recording", "storage_low"])
+    }
+
+    /// The assumption the storage watch rests on, pinned so that changing it
+    /// breaks here rather than somewhere subtler.
+    ///
+    /// `.finished` is terminal, so a controller records one session and the
+    /// announcement ladder cannot leak into a second one — there is no second
+    /// one. Make the coordinator restartable and this fails, which is the point:
+    /// the watch would then need resetting at `.startSession` and nothing else
+    /// in the type would say so.
+    func testAControllerRecordsOneSessionSoTheLadderCannotOutliveIt() {
+        let engine = FakeEngine()
+        let scheduler = FakeScheduler()
+        var surfaced: [CaptureNotice] = []
+        let controller = makeController(
+            engine: engine, notices: { surfaced.append($0) },
+            availableBytes: { _ in self.bytesLeaving(seconds: 1_500) }, scheduler: scheduler
+        )
+
+        controller.start()
+        _ = controller.stop()
+        surfaced.removeAll()
+        controller.start()
+
+        XCTAssertTrue(surfaced.isEmpty, "a finished controller started a second session")
+        XCTAssertEqual(controller.state, .finished)
+        XCTAssertFalse(scheduler.isArmed, "a finished controller re-armed the reserve check")
+    }
+
+    /// A measurement that stops working mid-session is a condition, and one that
+    /// keeps failing is not a new one every minute.
+    func testAMeasurementThatBreaksMidSessionIsSaidOnceRatherThanEveryTick() {
+        let engine = FakeEngine()
+        let scheduler = FakeScheduler()
+        var surfaced: [CaptureNotice] = []
+        var free: Int64? = bytesLeaving(seconds: 100_000)
+        let controller = makeController(
+            engine: engine, notices: { surfaced.append($0) },
+            availableBytes: { _ in free }, scheduler: scheduler
+        )
+
+        controller.start()
+        free = nil
+        scheduler.tick()
+        scheduler.tick()
+
+        XCTAssertEqual(surfaced.map(\.code), ["recording", "storage_unmeasurable"])
     }
 
     // MARK: - T8: a full phone

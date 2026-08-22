@@ -226,6 +226,14 @@ empty phone. Distinguishing that from a genuinely new install would need a
 durable "this phone has recorded before" record outside the root, which does not
 exist and is not being added on speculation. It is written down here instead.
 
+The general shape, since it will happen again: **widening what a type can mean
+silently invalidates every consumer that encoded the old meaning as an
+assumption, and none of them appear in the diff.** `[]` meant listed-and-empty,
+then it meant that *or* nothing looked, and the caller that had encoded the first
+reading kept compiling. The compiler catches a new *case* nobody handled; it says
+nothing about an existing case that now means less than it did. The next state
+added to `RootStatus`, or to `TerminalRecord`, has the same exposure.
+
 ### A phone that has not been unlocked is not a damaged session
 
 One failed `read()`, two readings.  `transcript_read_failed` says *this session*
@@ -488,15 +496,58 @@ engine then fails, because "could not start recording" is the condition at that
 point and a note about free space would describe a recording that is not
 happening.
 
-### What this does not yet do
+### And a reserve that falls while the recording is running
 
-The start-time check is the wrong moment for the warning and it is here anyway.
-A session on this client is open-ended — nothing rotates it — so a phone that
-starts with fifty-nine minutes of room crosses every threshold below that with
-no check between. **The periodic check is the piece that makes "early enough to
-act on it" true, and it is not built.** `StorageReserve` is pure and the
-coordinator accepts `storageLow` in every state precisely so that consumer needs
-no new code here.
+A session on this client is open-ended — nothing rotates it — so the start-time
+check alone means a phone that begins with fifty-nine minutes of room crosses
+every threshold below that with no second look. T8 asks for a warning "early
+enough to act on it", and the only moment the start-time check is guaranteed to
+be *late* for is the one where the user was already recording. `StorageWatch`
+plus a timer on the session is the other half.
+
+**It cannot stop anything, and that is a decision rather than an omission.** A
+background timer able to end a recording is a way for an always-on recorder to
+switch itself off quietly, and the damage is found long after the audio is gone.
+Refusing stays at the start, where it costs nothing already captured. When the
+space genuinely runs out the writer fails on a write, loudly, at the moment it
+happens — which is better than a timer pre-empting it on an estimate.
+
+The hard part is not measuring, it is not repeating. Two rules:
+
+- **Rungs, not bands.** `StorageReserve`'s `.low` spans five minutes to an hour;
+  one notice at fifty-nine minutes and silence until five is barely better than
+  the start-time check. Announcements are pinned to a descending ladder —
+  60/30/15/5 minutes by default, the last rung sitting exactly on the refusal
+  line so the crossing into territory a *start* would have refused gets a notice
+  of its own instead of falling off the bottom.
+- **Re-arming needs a return to full health, not merely a rise above the rung
+  just crossed.** A reserve near a threshold does not sit still: recording pushes
+  it down while the uploader deleting a transferred chunk pushes it back up. Re-
+  arming on the near side would announce, un-announce and announce again for as
+  long as the two stayed in balance, which is precisely how a warning teaches
+  people to read past it. The hysteresis is a whole band wide rather than a tuned
+  epsilon, because a tuned epsilon is a number nobody can defend later.
+
+A reserve past the refusal line mid-session is `storageCritical`, not
+`storageLow`: different sentence, different severity, and neither is derivable
+from the number without putting a copy of the floor in the coordinator. It
+carries no `.stopSession`, and a test asserts that directly rather than trusting
+the arm to stay that way.
+
+The start-time reading goes through the same watch as every tick, so the first
+tick sixty seconds later does not repeat what the start just said. And the watch
+is deliberately *not* reset per session: `.finished` is terminal, so a controller
+records one session and the ladder cannot outlive it. Rather than leave an
+unreachable reset that reads like a safety net, a test pins the assumption — make
+the coordinator restartable and it fails, which is the only warning that would
+otherwise exist.
+
+The measurement uses the rate the *writer* is actually configured with, read off
+the writer, not a constant beside it. A sample rate changed in one place and not
+the other is the failure the seconds-not-bytes design already refuses; a copy
+here would have quietly reintroduced it.
+
+### What this does not yet do
 
 T8 also requires the app to give the user a way to see what is pending and clear
 it deliberately — "delete nothing" constrains the software, not the user. That
@@ -724,7 +775,7 @@ second of every session disappears.
 
 ## What is proven, and what is not
 
-Proven, headless, on the iPhone 17 simulator — 214 tests, two skipped:
+Proven, headless, on the iPhone 17 simulator — 241 tests, two skipped:
 
 - framing, timestamps, epochs, discontinuity classification, losslessness
 - WAV bytes, RIFF header, `.incomplete` lifecycle, transactional start, stop
@@ -752,6 +803,18 @@ Proven, headless, on the iPhone 17 simulator — 214 tests, two skipped:
   finds, so the list neither loses sessions nor grows forever
 - that a container the app cannot open at all is a reported condition rather
   than an empty result, and that it reaches the status line
+- the periodic reserve check: that it is armed for the life of a session and
+  cancelled with it, that a tick arriving after the session closed says nothing,
+  that each rung is announced once on the way down and a steep drop announces
+  where it landed rather than every rung it passed, that a rung crossed at
+  exactly its value is not yet past, that rising back over a rung does not
+  re-arm it and only a return above the whole ladder does, that a failed
+  measurement is announced once per reason and does not forget which rung was
+  already announced, that an empty ladder falls back to the default rather than
+  going silent, that the first tick does not repeat what the start-time reading
+  said, and that a controller records one session so the ladder cannot outlive it
+- that a reserve past the refusal line mid-session is a failure-severity notice
+  that closes nothing, in any state including interrupted
 - what a sweep's findings become on screen: that a second sweep merges rather
   than replacing, that a still-deferred session is listed once, and that an
   empty sweep says nothing rather than overwriting the status line with ""

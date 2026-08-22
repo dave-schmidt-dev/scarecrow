@@ -281,3 +281,51 @@ final class CaptureCoordinatorTests: XCTestCase {
         return nil
     }
 }
+
+/// The mid-session counterpart of `startRefused`: past the line a start would
+/// have refused, with a session already open and holding audio.
+final class StorageCriticalTests: XCTestCase {
+    func testACriticalReserveIsSurfacedAsAFailureAndChangesNothingElse() {
+        var coordinator = CaptureCoordinator()
+        _ = coordinator.handle(.startRequested)
+        _ = coordinator.handle(.permissionResolved(granted: true))
+        _ = coordinator.handle(.engineStarted)
+
+        let commands = coordinator.handle(.storageCritical(remainingSeconds: 120))
+
+        XCTAssertEqual(coordinator.state, .recording)
+        XCTAssertEqual(commands.count, 1, "a storage warning asked the recorder to do something")
+        guard case let .surface(notice) = commands[0] else { return XCTFail("expected a notice") }
+        XCTAssertEqual(notice.code, "storage_critical")
+        XCTAssertEqual(notice.severity, .failure)
+        XCTAssertTrue(notice.text.contains("about 2 minutes"))
+    }
+
+    /// It says the recording will stop, and does not stop it.  The two halves
+    /// are the same decision: the writer failing on a real write is the failure
+    /// discovered when it happens, rather than pre-empted by a timer's estimate.
+    func testACriticalReserveNeverClosesTheSession() {
+        var coordinator = CaptureCoordinator()
+        _ = coordinator.handle(.startRequested)
+        _ = coordinator.handle(.permissionResolved(granted: true))
+        _ = coordinator.handle(.engineStarted)
+
+        for command in coordinator.handle(.storageCritical(remainingSeconds: 30)) {
+            if case .stopSession = command { XCTFail("a storage warning closed an open session") }
+            if case .stopEngine = command { XCTFail("a storage warning stopped the engine") }
+        }
+        XCTAssertTrue(coordinator.isSessionOpen)
+    }
+
+    func testItIsAcceptedWhileInterruptedToo() {
+        var coordinator = CaptureCoordinator()
+        _ = coordinator.handle(.startRequested)
+        _ = coordinator.handle(.permissionResolved(granted: true))
+        _ = coordinator.handle(.engineStarted)
+        _ = coordinator.handle(.interruptionBegan)
+
+        let commands = coordinator.handle(.storageCritical(remainingSeconds: 60))
+        guard case let .surface(notice) = commands.first else { return XCTFail("expected a notice") }
+        XCTAssertEqual(notice.code, "storage_critical")
+    }
+}
