@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
-# The iOS leg's two host-specific questions.
+# The native legs' host-specific questions.
+#
+# The first two are genuinely iOS-only -- they are about simulators, which the
+# Mac leg does not have.  `native_unreadable_project` is not: it is called from
+# the shared leg loop and classifies the Mac leg's logs too.  The filename is
+# kept because renaming it would churn a file another agent is editing, so the
+# scope is written down here instead of implied by the name.
 #
 # Source, do not execute:  . scripts/native_ios.sh
 
