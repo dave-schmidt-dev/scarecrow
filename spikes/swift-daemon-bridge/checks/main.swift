@@ -84,10 +84,38 @@ check(
 //     all -- including nil from a resolver broken in some unrelated way -- so
 //     it would go green for reasons that have nothing to do with the
 //     environment. The equality has one way to pass.
+//
+//     ON STRENGTH, because this case's is machine-dependent and saying so is
+//     cheaper than pretending otherwise. Where the daemon is installed both
+//     sides parse a real plist and the case exercises the whole read. Where it
+//     is not, both sides are nil and the comparison is nil-vs-nil.
+//
+//     It still discriminates in that weak mode, and not by luck: case 10 pins
+//     the decoy read as NON-nil, so a resolver that consulted the environment
+//     would return the decoy from the left-hand side and fail this equality
+//     against a nil right-hand side. Cases 10 and 12 are what make 11 sound
+//     without an installed daemon -- they are not padding.
+//
+//     Not asserted as non-nil, which was the other option: that converts "no
+//     daemon on this machine" into a red check, and a check that fails for a
+//     reason that isn't real gets ignored, then deleted.
+//
+//     Making it machine-INdependent was tried and abandoned: pointing the
+//     default at a fixture would need $HOME honoured, and NSHomeDirectory()
+//     reads getpwuid, so `HOME=/tmp/x` leaves it answering /Users/dave.
+//     Measured, not assumed -- a fixture "home" that is silently the real home
+//     is the same false-green this file exists to avoid.
+let defaultRead = E.readLaunchdSockPath(at: E.defaultLaunchdPlistPath)
 check(
     "no-arg read ignores $LAUNCHD_PLIST",
-    E.readLaunchdSockPath() == E.readLaunchdSockPath(at: E.defaultLaunchdPlistPath),
+    E.readLaunchdSockPath() == defaultRead,
     "default=\(E.defaultLaunchdPlistPath)")
+if defaultRead == nil {
+    print(
+        "     note: no daemon installed here, so case 11 compared nil to nil. "
+            + "It still fails if the env is consulted (see case 10), but no "
+            + "plist was parsed on the default path.")
+}
 
 // 12. ...and case 11 is only meaningful if the decoy differs from the default,
 //     which on a machine with no daemon installed it does (nil vs the decoy).
