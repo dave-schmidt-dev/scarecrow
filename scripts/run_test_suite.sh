@@ -41,6 +41,7 @@ TEST_FILES=(
   tests/test_ingest.py
   tests/test_live_processing.py
   tests/test_app.py
+  tests/test_console_teardown.py
   tests/test_jsonl_schema.py
   tests/test_recorder.py
   tests/test_recorder_restart_stream.py

@@ -11,10 +11,14 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from scarecrow.runtime import configure_runtime_environment
 from scarecrow.segments import _count_segments, _max_ondisk_segment
 from scarecrow.session import resolve_audio_path, session_is_protected
+
+if TYPE_CHECKING:
+    from scarecrow.app import ScarecrowApp
 
 configure_runtime_environment()
 
@@ -486,6 +490,56 @@ examples:
 """
 
 
+def run_console_teardown(app: ScarecrowApp) -> None:
+    """Print the post-TUI shutdown output, running both cleanup phases.
+
+    Lifted out of ``main()``'s ``finally`` block so the order it implements is
+    reachable by a test. Metrics are collected *twice* on a normal quit, and
+    the second collect -- after both phases -- is the summary the user
+    actually reads: phase 2 compresses the WAV away and ``resolve_audio_path``
+    then prefers the FLAC, so the earlier collect names files that no longer
+    exist by print time. Reordering these steps, or dropping the re-collect,
+    changes what the user sees and nothing else would catch it.
+
+    The two phases are guarded separately on purpose. A phase 1 failure must
+    not skip phase 2, since phase 1 is the flush and phase 2 is what releases
+    the ``.active`` marker (INV-5); swallowing either into one ``try`` would
+    leave a session marked live after a crash in the other.
+
+    ``main()`` keeps the "Press Enter to close" wait -- only the branch lives
+    here, so a test never has to stand in for the terminal.
+    """
+    if getattr(app, "_discard_mode", False):
+        print("\n  Session discarded.", flush=True)
+        if app._shutdown_summary:
+            print(app._shutdown_summary, flush=True)
+        return
+    if getattr(app, "_skip_summary", False):
+        print("\n  Shutting down (quick quit)…", flush=True)
+    else:
+        print("\n  Shutting down…", flush=True)
+    try:
+        app.cleanup_after_exit()  # Phase 1: flush + finalize
+    except Exception:
+        logging.getLogger(__name__).exception("Phase 1 cleanup failed")
+    try:
+        app.post_exit_cleanup()  # Phase 2: compress + maybe summarize
+    except Exception:
+        logging.getLogger(__name__).exception("Phase 2 cleanup failed")
+        print(
+            "  ⚠ Post-processing failed (details in debug.log) — your "
+            "recording and transcript are safe.",
+            flush=True,
+        )
+    # Re-collect metrics after compression so FLAC sizes are shown
+    app._shutdown_summary = app._collect_shutdown_metrics()
+    if app._shutdown_summary:
+        print(app._shutdown_summary, flush=True)
+    if getattr(app, "_summary_path", None):
+        print(f"  Summary: {app._summary_path}", flush=True)
+    print("  Done.", flush=True)
+
+
 def main() -> None:
     # Help flag
     if len(sys.argv) > 1 and sys.argv[1] in ("--help", "-h"):
@@ -679,35 +733,7 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        if getattr(app, "_discard_mode", False):
-            print("\n  Session discarded.", flush=True)
-            if app._shutdown_summary:
-                print(app._shutdown_summary, flush=True)
-        else:
-            if getattr(app, "_skip_summary", False):
-                print("\n  Shutting down (quick quit)…", flush=True)
-            else:
-                print("\n  Shutting down…", flush=True)
-            try:
-                app.cleanup_after_exit()  # Phase 1: flush + finalize
-            except Exception:
-                logging.getLogger(__name__).exception("Phase 1 cleanup failed")
-            try:
-                app.post_exit_cleanup()  # Phase 2: compress + maybe summarize
-            except Exception:
-                logging.getLogger(__name__).exception("Phase 2 cleanup failed")
-                print(
-                    "  ⚠ Post-processing failed (details in debug.log) — your "
-                    "recording and transcript are safe.",
-                    flush=True,
-                )
-            # Re-collect metrics after compression so FLAC sizes are shown
-            app._shutdown_summary = app._collect_shutdown_metrics()
-            if app._shutdown_summary:
-                print(app._shutdown_summary, flush=True)
-            if getattr(app, "_summary_path", None):
-                print(f"  Summary: {app._summary_path}", flush=True)
-            print("  Done.", flush=True)
+        run_console_teardown(app)
         print(flush=True)
         print("  Press Enter to close (auto-close in 30s)…", flush=True)
         _wait_for_enter_or_timeout(30)
