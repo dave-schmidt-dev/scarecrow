@@ -167,23 +167,35 @@ accepted rather than mitigated: an overnight transfer that never ran because the
 phone was in Low Power Mode is *expected behaviour*, and because it is
 user-actionable INV-6 applies — surface it, never retry into silence.
 
-**[iOS] Cellular access is set explicitly, and the default posture is Wi-Fi
-only.**  `CKOperation.Configuration.allowsCellularAccess` governs whether these
-uploads may use the cellular network.  Apple does not document its default
-value, which is the entire reason this clause exists: a transport that moves
-hundreds of MiB per session must not leave "does this spend the user's cellular
-data" to an undocumented default, whichever way that default happens to fall.
-**Set it explicitly.**
+**[iOS] Cellular access is set explicitly, and the default permits it.**
+`CKOperation.Configuration.allowsCellularAccess` governs whether these uploads
+may use the cellular network.  Apple does not document its default value, and
+that is why this clause exists regardless of which posture we take: a transport
+moving hundreds of MiB per session must not leave "does this spend the user's
+cellular data" to a default nobody has written down.  **Set it explicitly**,
+even when the value you set matches whatever the default turns out to be.
 
-The default posture is `false` — Wi-Fi only — with a user-facing setting to
-allow cellular.  A session is hours of audio and T2 makes that many 45 MiB
-chunks, so an always-on recorder uploading over cellular is a metered bill the
-user did not choose, arriving from a background daemon they cannot see working.
-Wi-Fi-only is also the setting that makes T5 safe to reason about, since a
-transfer that waits for Wi-Fi is a transfer that is merely *slow*, and T5
-already guarantees nothing is deleted while it waits.  This is a default rather
-than a rule: a user who wants their phone to upload on cellular is entitled to
-say so, and the design should not require a code change to honour that.
+**Decided by David, 2026-08-21: cellular is allowed, with a user-facing toggle
+to restrict to Wi-Fi.**  A Wi-Fi-only default was proposed and rejected.  The
+reasoning is worth keeping, because the rejected option's argument was about
+cost and the chosen option's is about the recording actually arriving: a
+transfer that waits for Wi-Fi is a transfer that has not happened, and for a
+device that records continuously the backlog is what grows while it waits.  T5
+guarantees nothing is deleted meanwhile, so waiting is safe — but "safe" and
+"useful" are different properties, and a phone that only ever transfers on the
+user's home network defers every recording made anywhere else.
+
+Two obligations follow from the default being permissive rather than
+restrictive:
+
+- **The toggle is discoverable before the first large transfer, not after.**  A
+  setting that only reveals itself once the user goes looking for why their data
+  is gone is not a choice they were offered.
+- **Cellular volume is surfaced.**  The user can consent to cellular uploads
+  without having consented to any particular number of gigabytes, and per INV-6
+  a background process spending a metered resource reports what it spent.  This
+  is the same principle as the Low Power Mode stall above, in the other
+  direction: there, work silently not happening; here, work silently happening.
 
 ## T1 — What is transferred is a sealed archive, never a directory
 
