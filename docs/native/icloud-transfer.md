@@ -1,0 +1,206 @@
+# iPhone → Mac session transfer over iCloud
+
+> **Status: proposed.**  This is the transport half of contract R5, which
+> specifies *when* a session may transfer and says nothing about how it gets
+> there.  Clauses marked **[iOS]** constrain the sender, **[Mac]** the receiver.
+> Nothing here is implemented.
+>
+> **Decision, David, 2026-08-21:** transfer happens over iCloud.  An earlier
+> revision of this document specified local-network discovery with QR pairing;
+> that is withdrawn.  The parts of it that survive are the ones that were never
+> about the transport — staging, manifest verification, and copy-never-move.
+
+## The one-paragraph version
+
+A closed session is sealed on the phone, split into 45 MiB chunks with a digest
+per chunk, and uploaded to the user's own iCloud account.  The Mac downloads the
+chunks explicitly, verifies each one, reassembles them in a staging area outside
+the recordings root, verifies the whole-file digests *and* that the file set is
+complete, and only then promotes the session by rename.  The phone keeps its
+copy until the Mac acknowledges.  There is no pairing step, no discovery, and no
+key management: both devices are already signed into the same account, and that
+account **is** the trust relationship.
+
+## Why this shape, given R6
+
+R6 says no session directory is created inside a ubiquity container, and no sync
+service carries **an open session**.  Chunked archives of a *closed* session
+violate neither, so this design does not amend R6 — it stays inside it.
+
+What did overreach is `docs/icloud/sync-boundary.md` §"iCloud is not the
+iPhone↔Mac transport", which generalised R6's rule about *live* sessions into a
+blanket prohibition on the service.  That section is rewritten alongside this
+one.  The hazards it catalogued are real and every one of them is a property of
+**a live directory being synced**, not of iCloud carrying bytes:
+
+| hazard | why it does not apply here |
+| --- | --- |
+| S1 — the daemon relocates/evicts files under an owning writer | nothing owns a sealed chunk; the session is closed before the first byte uploads (R5) |
+| S2 — the reader cannot tell "still uploading" from "finished" from "evicted" | the receiver never infers from file presence; a chunk counts only when its digest matches |
+| S3 — the daemon mutates metadata under a process | chunks are opaque immutable blobs, and the session directory is reconstructed locally |
+| S4 — voice biometrics crossing the boundary | unchanged and unconditional: `known_speakers.json` and embeddings never transfer, in either direction |
+
+**The custody point, stated once.**  Recordings transit Apple's infrastructure,
+which is a change of custody for audio of people who did not consent to it.
+That is a decision for the user and it has been made.  Worth confirming
+separately whether Advanced Data Protection is enabled on the account, since it
+determines whether this data is end-to-end encrypted or merely encrypted in
+transit and at rest with Apple holding keys — this document does not assert
+which, because it was not verified.
+
+## T1 — What is transferred is a sealed archive, never a directory
+
+**[iOS]** After R5's preconditions hold — every WAV `fsync`ed and closed, exactly
+one terminal record, no `.active` marker, stable byte counts — the sender seals
+the session and does not touch it again.
+
+The unit of transfer is a **chunk stream plus a manifest**, not a directory
+tree.  This is the clause that keeps R6 satisfied: no session directory is ever
+created in a sync container on either device.  The phone's session directory
+stays where it was written, and the Mac's is constructed in staging (T4) from
+verified bytes.
+
+`*.incomplete` markers are part of the sealed content and are transferred like
+any other file.  An unclean session transfers **with its markers intact** and is
+ingested as incomplete, never repaired.
+
+## T2 — 45 MiB chunks, each independently verifiable
+
+**[iOS]** Files are concatenated in manifest order and split into chunks of
+exactly 45 MiB, except the last.  Each chunk carries its ordinal and a SHA-256
+of its own bytes.
+
+Chunking is what makes the transfer resumable and the failure granular.  A
+session is hours of audio; a single-object upload that fails at 90% restarts at
+zero, and over a phone's network that is not an edge case.  With chunks, a
+failure costs one chunk.
+
+It also closes the verification gap that per-file digests alone leave open: a
+per-file digest verifies every file that arrived and says nothing about one that
+never did, whereas a manifest that declares "seventeen chunks" makes a truncated
+transfer arithmetic rather than a judgement call.
+
+**[Mac]** A chunk whose digest does not match is discarded and re-fetched.  It is
+never partially accepted, and a mismatch is never repaired by re-requesting only
+the differing range: the chunk is the unit.
+
+## T3 — The manifest declares the file set, and the receiver enforces it
+
+**[iOS]** Uploaded before any chunk:
+
+```json
+{"v":1,"session_id":"2026-08-21_15-04-05","chunk_bytes":47185920,"chunk_count":17,
+ "chunks":[{"n":0,"sha256":"…"}, …],
+ "files":[{"name":"transcript.jsonl","offset":0,"bytes":8461,"sha256":"…"},
+          {"name":"audio.wav","offset":8461,"bytes":742194688,"sha256":"…"},
+          {"name":"audio.wav.incomplete","offset":742203149,"bytes":0,"sha256":"…"}]}
+```
+
+**[Mac]** The transfer is accepted only if every chunk arrived and verified,
+every file's whole-file digest matches after reassembly, and **no file exists in
+staging that the manifest did not list**.
+
+The whole-file digests are not redundant with the chunk digests.  Chunk digests
+prove each chunk's bytes are intact; the file digests prove the *reassembly* was
+correct — that offsets were applied and boundaries landed where the manifest
+said.  A range check's "this part is fine" and a whole-file check's "this is the
+file" are different claims, and letting one answer for the other is how the
+second silently becomes wrong.
+
+Digests are computed **after** durable close, over the same bytes R5 clause 4
+stabilised across two reads.  A digest taken before close describes bytes that
+may still change, which is a claim the sender is not entitled to make.
+
+`*.incomplete` markers are listed explicitly because they are the entries an
+implementation trying to be tidy will drop — and an ingester that drops them
+passes verification while destroying the only record that a WAV was truncated,
+which is what R5 exists to prevent and is worse than the truncation itself.
+
+## T4 — The receiver stages outside the recordings root
+
+**[Mac]** Chunks are reassembled into a staging directory that is **not** under
+the recordings root, and the session is promoted by `rename(2)` only after T3
+passes in full.
+
+R5 clause 3 means a transferred session arrives with **no** `.active` marker.  So
+a partially reassembled session directory sitting in the recordings root is
+unmarked, with a partial `transcript.jsonl` and possibly-truncated WAVs — which
+is bit-for-bit indistinguishable from an abandoned local session that nothing is
+protecting.  `scripts/cleanup.py` is then entitled to move it, and processing
+entitled to read a WAV that reassembly is still writing.  That is INV-1 with the
+transfer in the offending writer's seat, and it is the same hazard R6 describes
+with the sync daemon in that seat — which is why moving to iCloud does not
+retire this clause.
+
+It cannot be papered over by giving the staging copy an `.active` marker: the
+marker means a writer on some device owns this session, and inventing one would
+make the receiving Mac claim ownership of a session the phone still owns.
+
+**The staging area and the recordings root MUST be on the same filesystem.**
+`rename(2)` is atomic only within one filesystem; across a boundary it
+degenerates into a copy and the promotion step becomes exactly the partial-write
+window it exists to eliminate.  **[Mac]** The receiver checks this at startup and
+refuses to accept transfers if it does not hold.  Failing to receive is
+recoverable; silently degrading the one atomic step is not.
+
+**[Mac]** Staging is also not a ubiquity container.  Downloaded chunks are
+materialised into local storage the receiver owns, and a placeholder or
+dataless path is treated as **not yet readable**, never as evidence about the
+recording (sync-boundary S2).
+
+## T5 — Copy, never move; and what may be deleted, when
+
+**[iOS]** The phone retains its own session until the Mac acknowledges by
+`session_id` and manifest digest.  An interrupted transfer is a retry; an
+interrupted move is a data-loss event.
+
+**[iOS]** Absent that acknowledgment the phone keeps the session
+indefinitely — including under storage pressure.  A device that deletes
+unacknowledged recordings to free space has converted a full disk into permanent
+loss the user cannot detect afterward.  Surface the pressure; never resolve it
+by discarding.  Recordings live in Application Support rather than Caches or
+`tmp`, so the system does not reclaim them either.
+
+This clause is also what makes an interruptible background upload safe to
+attempt at all, and the dependency runs opposite to how it looks: a background
+task can be cancelled or interrupted at any point, and under a *move* that would
+cost the recording.  Under copy-retained-until-acknowledged it is a retry.
+Stated explicitly because it is the kind of rule someone later "optimises" into
+deleting on upload completion, silently converting every interruption into loss.
+
+**Uploaded chunks are deleted from iCloud after the acknowledgment**, by
+whichever side the implementation makes responsible — but only then, and never
+as a way to reclaim quota mid-transfer.
+
+## T6 — Identity, and what replaces pairing
+
+Both devices are signed into the same iCloud account.  That account is the trust
+relationship, so there is no pairing step, no QR, no key exchange, and no
+long-term secret for the app to store or rotate.  This is the single largest
+simplification the decision buys: the withdrawn design needed a commitment
+protocol, a Keychain policy, an unpairing story, and a camera-permission
+fallback, and all of it is now the platform's problem.
+
+`device_id` (session-contract R2) still identifies the *producer* inside the
+session, and is still not a hardware identifier.  It is not an authentication
+credential and never was.
+
+**[Mac]** A session whose `session_id` already exists in the recordings root is
+not overwritten and not merged.  Two devices can produce the same timestamp-based
+id, and a transfer arriving for an id that exists is a collision to surface, not
+a duplicate to resolve silently.
+
+## Open questions
+
+- **CloudKit private database versus a ubiquity container.**  Recommendation:
+  CloudKit, because download is an explicit operation with a completion and a
+  progress callback, whereas a ubiquity container makes the receiver infer
+  arrival from file presence — S2's exact hazard, and the one the staging rule
+  then has to defend against.  Not yet decided.
+- **Quota.**  A long session is hundreds of MiB and the user's iCloud storage is
+  finite and shared with everything else.  What happens when an upload cannot
+  start is unspecified; what must *not* happen is the phone deleting anything
+  (T5).
+- **Whether the Mac must be awake.**  Unattended overnight transfer depends on
+  the receiver running to acknowledge, and T5 means nothing is released until it
+  does.  Backlog behaviour across several sessions is unspecified.

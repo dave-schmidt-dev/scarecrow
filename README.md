@@ -508,14 +508,20 @@ Device-side details — framing, durability, the interruption/route-change polic
 launch recovery, and the list of what a simulator cannot prove — are in
 [`docs/ios/capture-client.md`](docs/ios/capture-client.md).
 
-How the two devices find and trust each other is
-[`docs/native/pairing-and-discovery.md`](docs/native/pairing-and-discovery.md)
-(**proposed, not implemented**): the Mac advertises one declared Bonjour service
-and the phone browses for it, trust is bootstrapped once through a QR code that
-authenticates an ephemeral key exchange rather than being the key itself, and
-the receiver stages every transfer outside the recordings root before promoting
-it by rename. iCloud is not the transport, and neither is a relay or a share
-sheet — see [`docs/icloud/sync-boundary.md`](docs/icloud/sync-boundary.md).
+How a session gets from the phone to the Mac is
+[`docs/native/icloud-transfer.md`](docs/native/icloud-transfer.md) (**proposed,
+not implemented**): a closed session is sealed, split into 45 MiB chunks with a
+digest per chunk, and carried over the user's own iCloud account. The Mac
+verifies each chunk, reassembles into a staging area **outside** the recordings
+root, checks the whole-file digests and that the file set is complete, and only
+then promotes by rename. There is no pairing step — both devices are signed into
+the same account, and that account is the trust relationship.
+
+The rules that bind whatever the transport is — closed-before-transfer, copy
+never move, `*.incomplete` markers travel intact — and what iCloud may and may
+not carry are in
+[`docs/icloud/sync-boundary.md`](docs/icloud/sync-boundary.md). Voice
+embeddings never cross the device boundary in either direction.
 
 Build and test it with:
 

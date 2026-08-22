@@ -517,6 +517,17 @@ Rules, each closing a specific failure:
   to sources using `session_start`, which is where the declaration lives.
 - **No `audio_closed`, no `clean_close`, no `elapsed`.**  The sweep does not
   know when the session ended, only when it was found.
+- **`last_phase: null` never means "no phase was recorded".**  It means the
+  sweep could not recover one, and the reason travels beside it in the optional
+  `last_phase_unavailable` — `marker_read_failed` or `marker_unparsable`
+  (agent-ios, `b28a450`).  The key is **present only when there is a reason**;
+  absent means the phase is there, never that the reason is missing, and it must
+  not later become a required key with a `"none"` value, which would reopen
+  exactly the ambiguity it closes.  A reader that treats `null` as "there was
+  nothing to know" is wrong in the direction that hides a failing device.  This
+  is the first of the day's collapsed-nil defects that *leaves* the device: the
+  record outlives the phone it came from, so an untrue account of why the sweep
+  knew nothing becomes the receiver's only evidence.
 - **`timestamp` is discovery time, not end-of-recording.**  This is the one
   field whose meaning differs from every other terminal record, and a reader
   that treats it as the session's end is wrong by however long the device was
@@ -561,7 +572,12 @@ does not:
 
 No session directory, on any device, is created inside an iCloud ubiquity
 container, and no synchronisation service is used as a live session's storage
-or as the transfer mechanism for an open session.  The full reasoning and the
+or as the transfer mechanism for an open session.  Note what this does **not** prohibit, since the
+distinction is now carrying weight: R6 is about a session *directory* and an
+*open* session.  A sealed, chunked archive of a **closed** session, carried by a
+sync service and reassembled into a staging area outside the recordings root, is
+outside this rule rather than an exception to it — see
+`docs/native/icloud-transfer.md`.  The full reasoning and the
 rules for the one sanctioned sync path are in `docs/icloud/sync-boundary.md`;
 the one-line version is that a synchronisation daemon relocates, evicts and
 dematerialises files under a writer that believes it owns them, which is INV-5

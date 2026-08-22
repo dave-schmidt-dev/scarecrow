@@ -239,22 +239,42 @@ the mode of the existing `Reports/` directory.  Remediation means an agent modif
 files in a synced vault outside this repo, which propagates to every device on
 the account before anyone reviews it; neither agent will do it unasked.
 
-## iCloud is not the iPhone↔Mac transport
+## iCloud carries the transfer, under conditions
 
-Stated explicitly because it is the obvious-looking shortcut and it is wrong.
+**Superseded 2026-08-21 (David's decision).**  This section previously read
+"iCloud is not the iPhone↔Mac transport" and ruled the service out entirely.
+That generalised R6 — which is about a session *directory* and an *open*
+session — into a blanket prohibition the invariant does not support.  Transfer
+now happens over iCloud; the design is `docs/native/icloud-transfer.md`.
 
-A shared container looks like a free transfer mechanism: the phone writes, the
-Mac reads, Apple handles the network.  What it actually gives you is S1 and S2
-at the same time — a session directory inside a container, mutated on `bird`'s
-schedule, read by a Mac that cannot tell "still uploading" from "finished" from
-"evicted" from "truncated".  Every one of those states presents as a file that
-is there but wrong.
+What was correct in the old section, and remains correct, is the hazard it
+described: **a shared container is not a free transfer mechanism.**  Writing a
+live session directory into a container and reading it from the other side gives
+you S1 and S2 simultaneously — a directory mutated on `bird`'s schedule, read by
+a Mac that cannot distinguish "still uploading" from "finished" from "evicted"
+from "truncated", every one of which presents as a file that is there but wrong.
 
-The session transfer rules live in `docs/native/session-contract.md` under
-**Remote producers**; the parts that this document constrains:
+The sanctioned design avoids that by never syncing a directory at all.  A closed
+session is sealed, split into fixed-size chunks with a digest each, and
+reassembled by the receiver from bytes it verified.  Each hazard is answered by
+construction rather than by care:
+
+- **S1** — nothing owns a sealed chunk.  The session is closed, `fsync`ed and
+  unmarked before the first byte uploads (contract R5).
+- **S2** — the receiver never infers arrival from file presence.  A chunk counts
+  when its digest matches and not before, and a placeholder or dataless path is
+  *not yet readable*, never evidence about the recording.
+- **S3** — chunks are opaque immutable blobs; metadata mutation under them
+  changes nothing that is read.
+- **S4** — **unchanged and unconditional.**  Voice embeddings and
+  `known_speakers.json` do not cross the boundary in either direction, and no
+  transport decision alters that.
+
+The constraints that bind regardless of transport, restated because they are the
+ones easiest to lose in a rewrite:
 
 - the producing device writes its session **outside** any ubiquity container;
-- transfer happens only after durable close, terminal metrics, `fsync`, and
+- transfer happens only after durable close, a terminal record, `fsync`, and
   removal of `.active` (contract R5);
 - transfer is a **copy**, and the sender keeps its copy until the receiver has
   verified — an interrupted move is a data-loss event, an interrupted copy is a
@@ -262,10 +282,15 @@ The session transfer rules live in `docs/native/session-contract.md` under
 - an unclean session transfers **with its `*.incomplete` markers intact** and is
   ingested as incomplete.  Never repaired.  Losing the fact that a file was
   truncated is worse than the truncation;
-- if a sync service is ever used to carry a *closed* session anyway, the
-  receiver MUST materialise every file explicitly and verify sizes before the
-  first read, and MUST treat a placeholder or `SF_DATALESS` path as
-  not-yet-readable rather than as evidence about the recording.
+- the receiver materialises every file explicitly and verifies before the first
+  read, and reassembles into a staging area **outside the recordings root**,
+  promoting by rename only after verification passes.
+
+**Custody.**  Recordings now transit Apple's infrastructure.  That is a change of
+custody for audio of people who did not consent to it, it was a decision for the
+user, and it has been made.  Whether the data is end-to-end encrypted depends on
+whether Advanced Data Protection is enabled on the account; this document does
+not assert which, because it was not verified.
 
 ## Checklist for anything that copies scarecrow data
 
