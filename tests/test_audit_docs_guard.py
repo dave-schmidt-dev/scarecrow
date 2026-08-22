@@ -349,3 +349,75 @@ def test_a_fresh_snapshot_does_not_cry_stale(repo: Path) -> None:
 
     assert "restored HISTORY.md" in result.stderr
     assert "predates" not in result.stderr
+
+
+def test_a_pathspec_checkout_restores_instead_of_saving_the_clobbered_file(
+    repo: Path,
+) -> None:
+    """The shape that destroyed the record in both places at once.
+
+    `git checkout <old> -- HISTORY.md` fires post-checkout with flag 0 and
+    prev == new == the commit we never left, so every prev-based test in the
+    guard reads "nothing happened" while the file on disk is the July blob.
+    Before 2026-08-22 the guard answered that by refreshing the snapshot from
+    it -- clobbering the one copy that still held the live record. Measured, not
+    modelled: `git_hook_fires.sh` recorded flag 0 for both pathspec forms.
+    """
+    _run(repo, "snapshot")
+    head = _head(repo)
+    _write_blob_to_worktree(repo, _old(repo), "HISTORY.md")
+
+    result = _run(repo, "post-checkout", head, head, "0")
+
+    assert (repo / "HISTORY.md").read_text() == LIVE_HISTORY
+    assert (_snap(repo) / "HISTORY.md").read_text() == LIVE_HISTORY
+    # Non-destructive even here: the stale blob is kept, not dropped.
+    kept = _snap(repo) / f"HISTORY.md.found-at-checkout.{STAMP}"
+    assert kept.read_text() == OLD_HISTORY
+    assert "restored HISTORY.md" in result.stderr
+
+
+def test_a_pathspec_checkout_of_another_path_leaves_the_audit_docs_alone(
+    repo: Path,
+) -> None:
+    """`git checkout <old> -- keep.txt` must be a no-op for the audit docs.
+
+    The guard is told which commit and which paths were named by neither
+    argument, so it has to decide from content alone -- and the failure mode of
+    getting that wrong is the quiet one: a live file newer than the snapshot,
+    silently replaced by the snapshot, or a snapshot silently refreshed from a
+    tree that a checkout has just been let loose on.
+    """
+    _run(repo, "snapshot")
+    head = _head(repo)
+    newer = LIVE_HISTORY + "\nwritten since the snapshot\n"
+    (repo / "HISTORY.md").write_text(newer)
+    _write_blob_to_worktree(repo, _old(repo), "keep.txt")
+
+    result = _run(repo, "post-checkout", head, head, "0")
+
+    assert (repo / "HISTORY.md").read_text() == newer
+    # And NOT refreshed: pre-commit keeps the snapshot fresh, so declining here
+    # costs nothing, while trusting a tree mid-checkout is what cost the record.
+    assert (_snap(repo) / "HISTORY.md").read_text() == LIVE_HISTORY
+    assert "restored" not in result.stderr
+
+
+def test_snapshot_refuses_a_file_that_is_a_commits_own_copy_of_it(
+    repo: Path,
+) -> None:
+    """Decline-to-refresh in post-checkout is not enough on its own.
+
+    Three agents share this checkout, so between a pathspec clobber the guard
+    could not restore (an unwritable .git, say) and the next `git commit`, there
+    is a seconds-wide window in which pre-commit would save the clobbered file
+    over the good snapshot. The tracked-at-HEAD refusal cannot see it: HEAD did
+    not move, so HEAD still does not track the path. Only content can.
+    """
+    _run(repo, "snapshot")
+    _write_blob_to_worktree(repo, _old(repo), "HISTORY.md")
+
+    result = _run(repo, "snapshot")
+
+    assert (_snap(repo) / "HISTORY.md").read_text() == LIVE_HISTORY
+    assert "history rather than live content" in result.stderr

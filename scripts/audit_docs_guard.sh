@@ -10,13 +10,38 @@
 # believes it created. That is exactly how both files were destroyed on
 # 2026-08-14.
 #
-# WHAT THIS COVERS, AND WHAT IT DOES NOT. post-checkout fires for `checkout`
-# and `switch`. It does not fire for `stash`, `clean`, `reset`, or `restore`.
-# ~/.claude/settings.json denies all six to agents, so this hook sees 2 of the
-# 6 verbs that deny list blocks; whether the other 4 would touch these paths
-# is UNVERIFIED -- the same deny rules block probing it, and guessing here
-# would put an unchecked claim back into the audit docs this exists to
-# protect. Do not upgrade that sentence without evidence.
+# WHAT THIS COVERS, AND WHAT IT DOES NOT. Measured 2026-08-22 against throwaway
+# repos shaped like this one -- audit doc tracked at an old commit, gitignored
+# at HEAD, live content in the worktree -- rather than reasoned about:
+#
+#   verb                          live file          post-checkout
+#   checkout <sha> -- <path>      CLOBBERED          fires (flag 0)
+#   restore --source <sha> <path> CLOBBERED          fires (flag 0)
+#   checkout --force <sha>        CLOBBERED          fires (flag 1)
+#   stash --all                   moved to stash     DOES NOT FIRE
+#   stash, stash -u               intact             does not fire
+#   clean -f, clean -fd           intact             does not fire
+#   restore ., restore -SW .      intact             does not fire
+#   checkout -- .                 intact             does not fire
+#
+# So every verb that overwrites the live file with an old blob does fire this
+# hook, INCLUDING `restore --source`, which an earlier version of this comment
+# assumed was out of reach. FIRING IS NOT COVERAGE, and reading the table as
+# "we are covered" is how the next hole gets missed: the two pathspec forms
+# fired all along, and until 2026-08-22 the handler answered them by copying
+# the freshly-clobbered file over the good snapshot -- losing the record in
+# both places at once, which is strictly worse than the hook not existing.
+# What the flag column is for is that the pathspec forms arrive with flag 0
+# and every prev-based test in this file is blind at flag 0; see
+# cmd_post_checkout.
+#
+# The one uncovered verb is `git stash --all`: it moves the file into the stash
+# without firing post-checkout. That is displacement, not destruction -- `git
+# stash pop` brings it back -- so the residual risk is a dropped or cleared
+# stash, not a checkout. `clean` with an x in its flags and the hard-reset verb
+# are blocked for agents by ~/.claude/hooks/block-destructive.sh (the clean
+# pattern matches case-insensitively, so the delete-only-ignored variant is
+# covered by the same rule); those two are still owed a human at a terminal.
 #
 # WHY RESTORE IS NOT ENOUGH ON ITS OWN. These files are gitignored, so they
 # are edited between commits by definition; a snapshot taken at pre-commit can
@@ -60,6 +85,31 @@ _tracked_at() {
     [ -n "$2" ] && git ls-tree --name-only "$2" -- "$1" 2> /dev/null | grep -q .
 }
 
+# Is the content of $2 byte-identical to some blob ever committed at path $1?
+#
+# `_tracked_at` answers "does that commit have this path". This answers the
+# harder question a PATHSPEC checkout forces. `git checkout <sha> -- <path>`
+# does not move HEAD, so prev and new are both today's commit and every test
+# that reads the commit graph comes back "nothing happened" -- while the file
+# on disk is a blob out of 2026-07. Content is the only witness left.
+#
+# Measured 2026-08-22 in this repo rather than assumed: the path-limited
+# `rev-list --objects` walk returns the same 111 blobs for HISTORY.md as
+# resolving `<commit>:<path>` at every commit reachable from `--all`, and takes
+# 18ms against 2.9s. History simplification drops no version of these paths.
+# The speed is the reason for the form -- this also runs on every pre-commit.
+#
+# `hash-object` without `--path` on purpose: these two paths carry no
+# gitattributes, so applying a clean filter that does not exist could only add
+# a way for the answer to disagree with the bytes actually on disk.
+_historical_blob_match() {
+    local name="$1" file="$2" want
+    want=$(git hash-object -- "$file" 2> /dev/null) || return 1
+    [ -n "$want" ] || return 1
+    git rev-list --objects --all -- "$name" 2> /dev/null \
+        | awk -v n="$name" -v w="$want" '$1 == w && $2 == n { hit = 1 } END { exit !hit }'
+}
+
 # Copy $1 to $2 via a temp in the same directory, then rename. Three agents
 # share this checkout: a half-written snapshot read by a concurrent restore is
 # a corrupted audit doc, and rename(2) is atomic where cp is not.
@@ -96,6 +146,18 @@ cmd_snapshot() {
         # it would overwrite the good snapshot with the damage.
         if _tracked_at "$name" "$head"; then
             echo "audit-docs-guard: $name is tracked at this commit; snapshot held" >&2
+            continue
+        fi
+        # The same refusal, one step wider. After a pathspec checkout HEAD has
+        # not moved, so the test above is false while the file on disk is still
+        # a months-old blob -- and this hook would then copy it over the good
+        # snapshot, which is precisely the loss the post-checkout arm exists to
+        # prevent. Refusing by content closes the window between a clobber and
+        # a restore that could not write.
+        if _historical_blob_match "$name" "$root/$name"; then
+            echo "audit-docs-guard: $name on disk is byte-identical to a commit's" >&2
+            echo "  own copy of it, so it is history rather than live content;" >&2
+            echo "  snapshot held" >&2
             continue
         fi
         _atomic_copy "$root/$name" "$snap/$name" \
@@ -138,7 +200,16 @@ _snapshot_age_note() {
 
 # post-checkout <prev-head> <new-head> <is-branch-checkout>
 #
-# Per file, exactly one of three states holds after git has updated the tree:
+# The third argument decides which question is even answerable. It is 1 for a
+# whole-tree checkout, where HEAD moved and prev != new describe the move, and
+# 0 for a pathspec checkout (`checkout <sha> -- <path>`, `restore --source
+# <sha> <path>`), where HEAD did not move and prev == new == the commit we are
+# still on. Every prev-based test below is blind in the second case, so it gets
+# its own arm rather than falling through to the "nothing happened, refresh"
+# one -- see the comment on that branch for what falling through cost.
+#
+# Per file, on a whole-tree checkout, exactly one of three states holds after
+# git has updated the tree:
 #
 #   tracked at the new HEAD -> we just moved INTO old history. The live file
 #       is shadowed by the committed copy. Do not touch the tree (restoring
@@ -151,7 +222,7 @@ _snapshot_age_note() {
 #   anything else -> an ordinary branch change with the live file intact.
 #       Refresh the snapshot.
 cmd_post_checkout() {
-    local prev="${1:-}" new="${2:-}"
+    local prev="${1:-}" new="${2:-}" branch_flag="${3:-1}"
     local root snap
     root=$(_root) || return 0
     snap=$(_snapdir)
@@ -166,14 +237,39 @@ cmd_post_checkout() {
             continue
         fi
         local clobbered=0
-        if [ ! -e "$live" ]; then
+        if [ "$branch_flag" = "0" ]; then
+            # A pathspec checkout. HEAD did not move, so `prev` is the commit
+            # we are still standing on and the blob-at-prev test below is
+            # structurally blind: it asks "did the file survive the move" of a
+            # move that never happened. Ask the content instead.
+            if _historical_blob_match "$name" "$live"; then
+                clobbered=1
+            elif [ ! -e "$live" ] && [ -f "$saved" ]; then
+                # A pathspec checkout cannot delete a path, so an absent file
+                # here was already gone. Restoring it is still right, but only
+                # when a snapshot proves it existed at the last commit --
+                # otherwise every such checkout in a repo that simply has no
+                # HISTORY.md would report a loss that did not happen.
+                clobbered=1
+            fi
+        elif [ ! -e "$live" ]; then
             clobbered=1
         elif [ -n "$prev" ] && _tracked_at "$name" "$prev" \
             && git cat-file -p "$prev:$name" 2> /dev/null | cmp -s - "$live"; then
             clobbered=1
         fi
         if [ "$clobbered" -eq 0 ]; then
-            [ -f "$live" ] && _atomic_copy "$live" "$saved" 2> /dev/null
+            # Refresh only after a whole-tree checkout. A file checkout is not
+            # a moment at which the working tree can be trusted -- overwriting
+            # named paths with old content is the verb's entire job, and this
+            # hook is told neither which paths were named nor which source
+            # commit they came from. Refreshing here is exactly how the guard
+            # destroyed the record it protects: the pathspec form fired the
+            # hook, no test above could see the clobber, and the stale blob was
+            # copied over the good snapshot, losing it in both places at once.
+            if [ "$branch_flag" != "0" ] && [ -f "$live" ]; then
+                _atomic_copy "$live" "$saved" 2> /dev/null
+            fi
             continue
         fi
         if [ ! -f "$saved" ]; then
