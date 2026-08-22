@@ -69,6 +69,16 @@ def _codes_in_sdk() -> dict[str, int]:
     # cases -- which would make this check quietly narrower than it reads.
     pairs = re.findall(r"^\s*CKError(\w+)\b.*?=\s*(\d+)\s*,?\s*$", body, re.MULTILINE)
     assert pairs, "no CKError codes parsed out of the SDK header"
+    # `name[0].lower()` lowercases the leading *character*; Swift's importer
+    # lowercases the leading *acronym*.  None of this SDK's 37 codes begins with
+    # one, so the two agree today -- but a future `CKErrorURLSessionFailed` would
+    # import as `urlSessionFailed` and be parsed here as `uRLSessionFailed`, and
+    # the test would report a code as missing that is in fact handled.
+    #
+    # Left as-is deliberately: that is a false alarm, not false coverage, and the
+    # failure mode of a check that cries wolf is somebody loosening the
+    # comparison.  This note is here so the next reader fixes the case
+    # conversion instead.
     return {name[0].lower() + name[1:]: int(raw) for name, raw in pairs}
 
 

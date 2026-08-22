@@ -50,6 +50,34 @@ public enum TransportRefusal: Error, Equatable, Sendable {
     case failed(String)
 }
 
+/// Why a refusal's own sentence has to survive `localizedDescription`.
+///
+/// `TransportRefusal` is a Swift enum conforming to `Error`, so without this it
+/// bridges to an `NSError` whose description is "The operation couldn't be
+/// completed. (Scarecrow.TransportRefusal error 3.)" -- and every `catch` that
+/// reaches for `localizedDescription` gets that instead of the string the case
+/// is carrying.  `UploadQueue.OrphanedUpload.lastReason` is documented as "the
+/// last thing iCloud said ... so a user asking why their storage has not come
+/// back gets the reason rather than a count", and it was getting the count.
+///
+/// Fixed here rather than at the one call site, because the call site is not
+/// the property that was wrong: a payload that only survives when somebody
+/// remembers to unwrap it is a payload that will stop surviving.
+extension TransportRefusal: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case .quotaExceeded:
+            return "iCloud storage is full."
+        case .notFound:
+            return "iCloud holds nothing under this session."
+        case let .unavailable(why):
+            return why
+        case let .failed(why):
+            return why
+        }
+    }
+}
+
 /// The record names both sides derive rather than discover.
 ///
 /// Server-generated ids would make a hand-off unreconcilable: after an app

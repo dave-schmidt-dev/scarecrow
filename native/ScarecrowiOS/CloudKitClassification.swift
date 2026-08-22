@@ -42,6 +42,14 @@ public enum CloudKitClassification {
     ///   `CKError` would push the `as?` -- and its else-branch -- back into the
     ///   adapter, which is the part with no tests.
     public static func disposition(of error: Error) -> CloudKitDisposition {
+        if error is CancellationError {
+            // Structured concurrency's cancellation is not a `CKError`, so
+            // without this it would fall through to the cast's else-branch and
+            // pick up `CancellationError`'s opaque description -- the same
+            // condition as `.operationCancelled` reaching a user in a worse
+            // sentence, one screen apart from where the good one is written.
+            return .retry("the operation was cancelled")
+        }
         guard let ck = error as? CKError else {
             // Includes URLErrors surfaced through CloudKit and anything a
             // future SDK throws that is not in this domain at all.
@@ -109,8 +117,14 @@ public enum CloudKitClassification {
             return .retry("not signed in to iCloud")
 
         case .accountTemporarilyUnavailable:
-            // Apple is explicit: do not delete cached data, retry when the
-            // account becomes available.
+            // `CKError.h`, verbatim: "You receive this error when the user's
+            // iCloud account is available, but isn't ready to support CloudKit
+            // operations.  Don't delete any cached data and don't enqueue any
+            // additional CloudKit operations."
+            //
+            // The second half is a caution this classification cannot enforce
+            // on its own -- deciding *not to enqueue* is the queue's call, and
+            // all a disposition can say is that waiting is right.
             return .retry("the iCloud account is not ready yet")
 
         case .changeTokenExpired:
@@ -148,8 +162,19 @@ public enum CloudKitClassification {
             return .permanent(reason(ck))
 
         case .invalidArguments, .incompatibleVersion, .constraintViolation,
-             .serverRejectedRequest, .referenceViolation, .limitExceeded:
+             .serverRejectedRequest, .referenceViolation:
             return .permanent(reason(ck))
+
+        case .limitExceeded:
+            // Permanent like the rest, but the cause is knowable and the knob
+            // is one somebody can actually turn: Apple's documented guideline
+            // is "2 MB per request (not counting asset sizes)", and `chunkBytes`
+            // is a parameter of this uploader.  The generic description would
+            // send a reader to the console; this sends them to the number.
+            return .permanent(
+                "a CloudKit request exceeded the server's size limit; "
+                    + "the fields on a record, not the asset, are what count against it"
+            )
 
         case .assetFileNotFound, .assetNotAvailable:
             // The staged chunk was gone by the time CloudKit read it.  Not
@@ -190,11 +215,10 @@ public enum CloudKitClassification {
         // A partial error whose items are themselves partial errors is not a
         // thing CloudKit documents, and a cycle here would hang an upload
         // rather than fail it.
-        guard depth < 4 else {
+        guard depth < maxPartialDepth else {
             return .retry("a CloudKit partial failure nested deeper than expected")
         }
-        let byItem = ck.userInfo[CKPartialErrorsByItemIDKey] as? [AnyHashable: Error]
-        let inner = (byItem?.values).map(Array.init) ?? []
+        let inner = perItem(ck)
         guard !inner.isEmpty else {
             // An envelope with nothing in it.  Not absence: we were told a
             // failure occurred and not told which.
@@ -286,16 +310,34 @@ public enum CloudKitClassification {
     /// app keeps walking into.
     public static func retryAfter(_ error: Error) -> TimeInterval? {
         guard let ck = error as? CKError else { return nil }
-        if let seconds = ck.userInfo[CKErrorRetryAfterKey] as? NSNumber {
-            return seconds.doubleValue
-        }
-        let byItem = ck.userInfo[CKPartialErrorsByItemIDKey] as? [AnyHashable: Error] ?? [:]
-        return byItem.values.compactMap { item -> TimeInterval? in
-            guard let inner = item as? CKError,
-                  let seconds = inner.userInfo[CKErrorRetryAfterKey] as? NSNumber
-            else { return nil }
-            return seconds.doubleValue
+        return flattened(ck).compactMap {
+            ($0.userInfo[CKErrorRetryAfterKey] as? NSNumber)?.doubleValue
         }.max()
+    }
+
+    // MARK: - Reading a partial failure's tree
+
+    /// One bound, read by both walkers.
+    ///
+    /// It used to be two: `unwrapPartial` defended to four levels and
+    /// `retryAfter` read exactly one, a screen apart, so a backoff riding on an
+    /// error nested two deep was silently dropped -- which is the harm
+    /// `retryAfter`'s own docstring names.  Two functions walking the same tree
+    /// to different depths is a disagreement waiting for an input that can tell
+    /// them apart.
+    private static let maxPartialDepth = 4
+
+    private static func perItem(_ ck: CKError) -> [Error] {
+        let byItem = ck.userInfo[CKPartialErrorsByItemIDKey] as? [AnyHashable: Error]
+        return (byItem?.values).map(Array.init) ?? []
+    }
+
+    /// Every CloudKit error in the tree, root first.
+    private static func flattened(_ ck: CKError, depth: Int = 0) -> [CKError] {
+        guard depth < maxPartialDepth else { return [ck] }
+        return [ck] + perItem(ck)
+            .compactMap { $0 as? CKError }
+            .flatMap { flattened($0, depth: depth + 1) }
     }
 
     private static func reason(_ ck: CKError) -> String {

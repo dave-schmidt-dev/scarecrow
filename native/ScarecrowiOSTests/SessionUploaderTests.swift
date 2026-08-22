@@ -80,7 +80,12 @@ final class SessionUploaderTests: XCTestCase {
             return acknowledgments[min(acknowledgmentCalls, acknowledgments.count - 1)]
         }
 
-        func deleteUploaded(sessionID: String) async throws { deleted.append(sessionID) }
+        var failDelete: Error?
+
+        func deleteUploaded(sessionID: String) async throws {
+            if let failDelete { throw failDelete }
+            deleted.append(sessionID)
+        }
     }
 
     @discardableResult
@@ -494,5 +499,79 @@ final class SessionUploaderTests: XCTestCase {
     private func manifestDigest(of session: URL) throws -> String {
         let manifest = try SessionArchive.seal(session: session, protectedDataAvailable: { true })
         return SessionArchive.hex(SHA256.hash(data: try manifest.jsonData()))
+    }
+
+    // MARK: - Releasing what iCloud is still holding
+
+    /// Reachable from a real transport for the first time.  Until
+    /// `TransportRefusal.notFound` existed, only the null uploader could
+    /// produce `.nothingToRelease`, so the outcome the queue branches on was a
+    /// case no CloudKit error could ever cause.
+    func test_a_release_that_finds_nothing_is_finished_and_drops_the_ledger() async throws {
+        let transport = FakeTransport()
+        transport.failDelete = TransportRefusal.notFound
+        let ledger = staging.appendingPathComponent("2026-08-21_15-04-05.upload.json")
+        try Data("{}".utf8).write(to: ledger)
+
+        let outcome = await makeUploader(transport).release(sessionID: "2026-08-21_15-04-05")
+
+        XCTAssertEqual(outcome, .nothingToRelease)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: ledger.path),
+            "nothing is up there, so there is nothing for the ledger to track"
+        )
+    }
+
+    /// The opposite direction, and the one that matters more: a release that
+    /// could not reach iCloud must keep the ledger, because it is the only
+    /// record that somebody's storage is still occupied.
+    func test_a_release_that_could_not_reach_icloud_keeps_the_ledger() async throws {
+        let transport = FakeTransport()
+        transport.failDelete = TransportRefusal.unavailable("the network is unavailable")
+        let ledger = staging.appendingPathComponent("2026-08-21_15-04-05.upload.json")
+        try Data("{}".utf8).write(to: ledger)
+
+        let outcome = await makeUploader(transport).release(sessionID: "2026-08-21_15-04-05")
+
+        XCTAssertEqual(outcome, .failed("the network is unavailable"))
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: ledger.path),
+            "the chunks may really be up there; forgetting them is the one outcome to avoid"
+        )
+    }
+
+    /// What the user reads when they ask why their storage has not come back.
+    ///
+    /// `TransportRefusal` is a Swift enum conforming to `Error`, so before it
+    /// conformed to `LocalizedError` this returned "The operation couldn't be
+    /// completed. (Scarecrow.TransportRefusal error 0.)" -- a sentence with no
+    /// information in it, landing in the field whose documented job is to carry
+    /// the reason rather than a count.
+    func test_a_refusals_own_sentence_survives_the_release_path() async {
+        let transport = FakeTransport()
+        transport.failDelete = TransportRefusal.quotaExceeded
+
+        let outcome = await makeUploader(transport).release(sessionID: "2026-08-21_15-04-05")
+
+        guard case let .failed(reason) = outcome else {
+            return XCTFail("expected a failure, got \(outcome)")
+        }
+        XCTAssertEqual(reason, "iCloud storage is full.")
+        XCTAssertFalse(
+            reason.contains("TransportRefusal"),
+            "the bridged NSError description reached the user: \(reason)"
+        )
+    }
+
+    func test_a_successful_release_reports_released_and_drops_the_ledger() async throws {
+        let transport = FakeTransport()
+        let ledger = staging.appendingPathComponent("2026-08-21_15-04-05.upload.json")
+        try Data("{}".utf8).write(to: ledger)
+
+        let outcome = await makeUploader(transport).release(sessionID: "2026-08-21_15-04-05")
+
+        XCTAssertEqual(outcome, .released)
+        XCTAssertEqual(transport.deleted, ["2026-08-21_15-04-05"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ledger.path))
     }
 }

@@ -214,8 +214,50 @@ final class CloudKitClassificationTests: XCTestCase {
         XCTAssertEqual(CloudKitClassification.retryAfter(partial([inner])), 17)
     }
 
+    /// The case that told the two walkers apart.
+    ///
+    /// `unwrapPartial` defended to four levels of nesting and `retryAfter` read
+    /// exactly one, a screen apart in the same file, so a backoff riding on an
+    /// error nested two deep was dropped -- the precise harm `retryAfter`'s own
+    /// docstring names. One level of nesting could not have caught it: both
+    /// implementations agree there.
+    func test_a_backoff_nested_two_deep_is_still_read() {
+        let inner = ckError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: NSNumber(value: 9)])
+        XCTAssertEqual(CloudKitClassification.retryAfter(partial([partial([inner])])), 9)
+    }
+
+    /// Two envelopes carrying different waits: the longer one is what the
+    /// server asked for on some item, and honouring the shorter would walk back
+    /// into the limit that produced it.
+    func test_the_longest_requested_backoff_wins() {
+        let brief = ckError(.zoneBusy, userInfo: [CKErrorRetryAfterKey: NSNumber(value: 2)])
+        let long = ckError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: NSNumber(value: 30)])
+        XCTAssertEqual(CloudKitClassification.retryAfter(partial([brief, long])), 30)
+    }
+
     func test_no_backoff_is_nil_rather_than_zero() {
         XCTAssertNil(CloudKitClassification.retryAfter(ckError(.networkFailure)))
+    }
+
+    /// Structured concurrency's cancellation is not a `CKError`, so it reached
+    /// the fallback arm and picked up `CancellationError`'s opaque description
+    /// -- the same condition as `.operationCancelled`, in a worse sentence,
+    /// from one screen away.
+    func test_a_cancelled_task_reads_the_same_as_a_cancelled_operation() {
+        XCTAssertEqual(
+            CloudKitClassification.disposition(of: CancellationError()),
+            CloudKitClassification.disposition(of: ckError(.operationCancelled))
+        )
+    }
+
+    /// A permanent failure whose message sends the reader to a number they can
+    /// change rather than to the console.
+    func test_a_request_over_the_size_limit_names_what_to_change() {
+        guard case let .permanent(why) = CloudKitClassification.disposition(of: ckError(.limitExceeded)) else {
+            return XCTFail("limitExceeded should be permanent")
+        }
+        XCTAssertTrue(why.contains("size limit"), "the reason should name the cause: \(why)")
+        XCTAssertFalse(why.contains("CKErrorDomain"), "the generic description leaked: \(why)")
     }
 
     // MARK: - Permanence
