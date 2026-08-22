@@ -535,6 +535,38 @@ audits a result that matches the hypothesis:
     the cursor-to-exhaustion and the mid-page throw, so this is one arm of one
     block in an otherwise closed path.
 
+28. **A gate whose verdict attaches to the working tree, read as attaching to the
+    commit.**  `run_test_suite.sh` tests the files on disk.  In a repository with
+    one author that is indistinguishable from testing `HEAD`, and the difference
+    never comes up.  Three of us share this checkout, and push12 made the gap
+    visible: two of my commits reached `origin/main` inside a *peer's* push,
+    admitted by a gate run they started, against a tree that was neither of ours
+    at the moment either of us committed.
+
+    So the sentence everybody says — "that commit passed the gate" — is not
+    established for any commit pushed here tonight, mine included.  What is
+    established is real and weaker: at some moment near the push, the whole tree
+    was green.  The instrument was looking at something; it was not looking at
+    the thing the sentence is about.
+
+    This is the list's own shape applied to the list's own tooling, which is
+    where it keeps ending up (see 26).  It differs from the others in having no
+    repair available: isolating the trees means worktrees, which David has ruled
+    out directly, and the alternative — gating the index rather than the tree —
+    would test a state nobody is running.  It is filed to stop the stronger claim
+    being reasoned from, not to propose a fix.  The honest version, and the one
+    the arrangement can actually support, is that the *tree* was green and the
+    tree is what ships.
+
+    Worth pairing with 23, since push12 was its inverse and the same check
+    settled both: there, a push that looked like a benign race was one I had
+    caused with an `--amend`; here, a push reporting `remote rejected` had in
+    fact landed everything, the compare-and-swap having failed against a value I
+    put there myself.  Exit codes were wrong in both directions.  `git log
+    --format=%P -1 <sha>` against the parent you committed on, plus
+    `git merge-base --is-ancestor`, answered both — and neither is answerable
+    from the push's own output.
+
 **14, 15 and 16 are one hazard seen three ways**, and the thread is worth naming
 because it is the part that predicts the next one.  In each, the instrument
 returned something *plausible* while not looking at the subject: the `elif`
