@@ -769,13 +769,41 @@ its condition instead of dropping it:
 
 An entry carrying `unreadable` has no `sha256`, contributes no bytes to the
 chunk stream, and declares `bytes` as 0.  The value is `io` (the read failed) or
-`absent` (the file the session names is not there).  **[Mac]** The receiver
-creates a zero-length `<name>.unreadable` marker where the file would have gone,
-does not create the file itself, and surfaces the session as damaged under
-INV-6.  The marker is part of the ingested session permanently; nothing repairs
-it, back-fills it, or tidies it away, for the same reason nothing repairs an
-`*.incomplete`.  An unrecognised `unreadable` value is a third state, handled
-exactly as T3 handles an unrecognised `terminal_record_type`.
+`absent` (the file the session names is not there).
+
+**[Mac] The receiver creates a zero-length `<name>.unreadable.<reason>` marker
+where the file would have gone**, does not create the file itself, and surfaces
+the session as damaged under INV-6.  The marker is part of the ingested session
+permanently; nothing repairs it, back-fills it, or tidies it away, for the same
+reason nothing repairs an `*.incomplete`.
+
+**The reason rides in the filename, and an earlier draft of this clause got that
+wrong.**  It specified a bare `<name>.unreadable` marker, which is this design's
+own recurring defect committed in the clause that names it: three paragraphs
+establish that `io` and `absent` are different conditions, permanent for
+different reasons and owed different explanations, and then the artifact that
+survives into the session has one bit and no room for the difference.  The
+manifest is a transport artifact and does not survive ingest, so the marker is
+the only carrier there is.  Found by agent-mac before it was built against.
+
+That also makes the third-state rule work without the receiver understanding it.
+An unrecognised reason from a newer sender ingests as
+`transcript.jsonl.unreadable.<whatever-was-sent>`: a Mac that has never heard of
+the value still records that the file was unreadable and preserves what it was
+told, which is exactly what T3 requires for an unrecognised
+`terminal_record_type` and is not achievable by a marker that has to be mapped
+onto a known case to be written at all.
+
+**The reason is sender-supplied data landing in a path, so it is constrained
+rather than trusted.**  A valid reason matches `[a-z0-9_]{1,32}`.  A value that
+does not — containing a separator, a traversal sequence, or nothing at all —
+ingests as `<name>.unreadable.invalid`, and `invalid` is reserved so it cannot
+also arrive legitimately.  Sanitising a malformed value into something that
+*looks* like a real reason would be worse than either accepting or rejecting it,
+because it manufactures a specific claim about a recording out of a sender bug.
+**[Mac]** A manifest listing any file whose name would collide with a marker the
+receiver generates is rejected, not merged; the receiver's markers and the
+sender's files occupy one namespace and only the receiver can see both.
 
 **A session whose every file is unreadable, or whose manifest cannot be written
 at all, is the one genuinely stuck case.**  It takes a distinct state: not

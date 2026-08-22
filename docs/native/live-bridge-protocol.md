@@ -169,9 +169,17 @@ version at all.
 
 ### Pre-handshake statuses are stamped `MIN_SUPPORTED_VERSION`
 
-A status emitted *before* a version is negotiated has no negotiated version to
-carry, and the ones that matter are exactly the statuses explaining why
-negotiation failed.  No stamp is readable by every possible peer: one too old
+The rule is about the **recipient**, not the clock: a status sent *to a peer
+that holds no negotiated version* is stamped at the floor.  "Before the
+handshake" is the same set only on a stdio pair, where there is exactly one peer
+and a second hello necessarily comes from the process that already agreed a
+version — so its `busy` reply is stamped at the session's version, not the
+floor.  Over a transport with more than one peer those come apart, and the
+recipient's state is the criterion that stays correct.  agent-mac raised this
+against the earlier wording.
+
+Such a status has no negotiated version to carry, and the ones that matter are
+exactly the statuses explaining why negotiation failed.  No stamp is readable by every possible peer: one too old
 cannot read a newer frame, and one too new may refuse an older one.  The choice
 is therefore which side to strand.
 
