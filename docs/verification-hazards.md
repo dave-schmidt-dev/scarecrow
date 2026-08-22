@@ -2,9 +2,9 @@
 
 > A result with the right *shape* is not a result.
 
-Eight times in one night, this project produced a verdict from an instrument
-that was not looking at the thing being tested — and three more times came
-within a single commit of it.  In six of the eight the verdict had the shape
+Nine times in one night, this project produced a verdict from an instrument
+that was not looking at the thing being tested — and four more times came
+within a single commit of it.  In six of the nine the verdict had the shape
 everyone expected, so it read as evidence.  The near misses are kept in the
 list rather than filed separately: the one that reached a commit and the ones
 caught just short of it differ only in when somebody looked, which is not a
@@ -110,7 +110,14 @@ audits a result that matches the hypothesis:
     under-reports, and an entire unrun class reads as complete.  Verified rather
     than conceded: two files, one duplicated name, `sort -u` → 1, occurrences →
     2.  `sort -u` is the right instrument for "how many distinct things exist"
-    and the wrong one for "does the run account for everything declared".  An
+    and the wrong one for "does the run account for everything declared".  The
+    *shipped* counter never had this flaw — it counts occurrences — so this was
+    an ad-hoc answer to a question about the gate, not a defect in the gate.
+    Worth stating because the two are easy to conflate on a later read.  The
+    shipped counter has a different residual of the same family: equal totals
+    are not the same cases, so one class running twice while another never runs
+    leaves both numbers intact.  That is why the comparison is now qualified by
+    `Class.method` rather than counted.  An
     instrument that agrees with reality for a structural reason nobody wrote
     down is not measuring; it is about to stop agreeing.  That is not a weaker
     version of a wrong measurement — it is how a correct one rots without
@@ -135,6 +142,19 @@ audits a result that matches the hypothesis:
     I actually verify this?"; here that instinct answers yes, twice, and
     stops.  Nothing had to be extracted for it to happen, which is the test
     for whether it is separable from 7 at all.
+
+12. **A fallback that succeeds silenced every check downstream of it.**  The iOS
+    app wired its upload queue with
+    `(try? RecordingsLocation.root()) ?? NSTemporaryDirectory()`.  Substituting a
+    path that *works* is worse than substituting one that fails: nothing throws,
+    the listing succeeds, the whole `RootStatus` machinery built to distinguish
+    "empty" from "could not be read" never fires, and the screen reports
+    "Nothing is waiting" about a container it never opened.  `root()` fails on a
+    full disk, which is precisely the state the backlog screen exists to get the
+    user out of.  A fallback is an instrument substitution: it answers the
+    question with a different subject and reports the answer as though the
+    subject had not changed.  Prefer an optional with no substitute, so the
+    absence stays visible to the checks written to see it.
 
 ## A defensive change no mutant can kill is not safe, it is decoration
 
