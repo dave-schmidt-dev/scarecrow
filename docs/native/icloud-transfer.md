@@ -871,6 +871,53 @@ resolutions are the user's: keep it, or delete it.  The software does neither on
 its own.  That is what holds T5 intact while stopping T8's storage rule from
 turning one dead session into a phone that has quietly stopped recording.
 
+## T11 — The record that says somebody's storage is still occupied
+
+Once T8 lets the user delete a session whose chunks are still in iCloud, one
+small local file is the only thing in the world that knows those chunks exist.
+The session directory is gone, so nothing can be resealed and no later drain
+rediscovers them; the Mac has not acknowledged, so nothing up there will tidy
+itself.  If that record stops being readable, the bytes stay in the user's
+storage permanently with nothing on the device aware of them — which is the
+exact outcome T8 traded away a refusal to obtain.
+
+**T11.1 — reading the orphan ledger has three outcomes, not two.**  Present,
+absent, and *could not be read*.  A reader MUST NOT map a decode failure onto
+absence.  Absence is terminal and licenses forgetting; unreadability licenses
+nothing and MUST surface under INV-6.  This is the same defect as
+`deferredUntilUnlock`, `not measured`, `unmeasurable` and
+`ReleaseOutcome.nothingToRelease`, one level further out: not a verdict spelled
+like silence, but a record that cannot be *read* spelled exactly like a record
+that never existed.  agent-ios found it while scoping the retry-pacing fix.
+
+**T11.2 — a persisted record MUST decode from every version of itself that a
+device may still hold.**  This is not a general tidiness rule; it is a direct
+consequence of T11.1, because the failure mode of getting it wrong is a decode
+error, and a decode error on this record is indistinguishable from having
+nothing to release.
+
+On Apple platforms the trap is specific and worth naming, because the code
+reads as though it is handled.  Swift's synthesized `Codable` does **not** use
+a property's default value when a key is missing.  Verified on this machine
+rather than recalled: a struct with `var drainsSinceAttempt: Int = 0` fails to
+decode a JSON object written before that field existed, with
+`DecodingError.keyNotFound`.  The default belongs to the memberwise
+initialiser, and the synthesized `init(from:)` never consults it.  So adding
+one field to a persisted record type retroactively destroys every record
+already written — and where the reader is `try?`-and-skip, destroys them
+*silently*, since the entry simply does not appear.
+
+A new field on a persisted record MUST therefore be Optional, or supplied by a
+hand-written `init(from:)`, or gated behind a version field the reader
+understands.  Whichever is chosen, the schema change is only complete when a
+test decodes a byte-for-byte record written by the *previous* version — a test
+that constructs the old record with today's encoder proves nothing, because
+today's encoder writes today's fields.
+
+**T11.3 — the same rule binds every durable record on the sending side**, the
+chunk ledgers included.  The orphan record is where the harm is clearest, not
+where the rule stops.
+
 ## Open questions
 
 - **Whether `F_FULLFSYNC`/`fsync` succeeds on a read-only descriptor on device
