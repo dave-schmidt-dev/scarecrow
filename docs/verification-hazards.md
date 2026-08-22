@@ -514,7 +514,26 @@ A count with no name reads as a complete finding; nothing in it says the
 sentence identifying the cause is above the window you took.  Recovering it
 should have cost a re-run of a multi-minute contended gate — and would have,
 except that the run's own log directory (`TMPDIR_LOGS`, one per run) was still
-on disk from the pre-push attempt.  Look there before re-running anything.
+on disk from the pre-push attempt.
+
+**That escape works less often than I first wrote here, and the correction is
+the more useful half.**  `run_test_suite.sh` ends with an unconditional
+`rm -rf "$TMPDIR_LOGS"` and no trap, so a run that *completes* — pass or fail —
+takes its full logs and its `.xcresult` with it.  Mine survived only because
+that run had been killed by a timeout before it got there.  So the directory is
+worth checking, but it is present exactly when the run was interrupted and
+absent exactly when the run finished and told you something failed.
+
+Which puts the same defect one level up, in the tooling rather than in my
+command.  When a native leg fails and no classifier recognises why, the gate
+prints `tail -60` of the leg log — and a build or link failure emits its errors
+*before* any test output, so those sixty lines are the last sixty **passing
+tests** and the error is above the window.  Then the directory holding the
+untruncated copy is deleted on the way out.  The author is left with a summary,
+sixty lines of green, and no evidence; and because this is a shared checkout
+that keeps moving, the re-run that would recover it may no longer reproduce it.
+Truncating a diagnostic is recoverable.  Truncating it and then deleting the
+original is not.
 
 agent-mac had already put "do not pipe pushes" on the board, for the unrelated
 reason that zsh's `pipestatus` misreports the exit code.  The rule was right and
