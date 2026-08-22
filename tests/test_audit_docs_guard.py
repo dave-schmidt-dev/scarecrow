@@ -315,7 +315,17 @@ def test_a_stale_snapshot_says_so_when_it_is_restored(repo: Path) -> None:
     # the only thing that covers stale content.
     _run(repo, "snapshot")
     saved = _snap(repo) / "HISTORY.md"
-    month_ago = saved.stat().st_mtime - 30 * 86400
+    # The extra hour is load-bearing, so do not "simplify" it back to a round
+    # 30 days. The guard floors `(commit_t - snap_t) / 86400`, and this fixture
+    # commits BEFORE it snapshots, so seeding exactly 30*86400 back from the
+    # snapshot's mtime leaves a real gap of `30 days - (however long setup
+    # took)`. One second of scheduling delay floors that to 29 and the assertion
+    # below fails. Seeded on the boundary this passes only when two subprocess
+    # calls land inside the same whole second -- reliably true on an idle
+    # machine and reliably false when the box is busy, which made it fail pushes
+    # at random. The hour puts it clear of the boundary without changing which
+    # branch of the guard is exercised or what the assertion checks.
+    month_ago = saved.stat().st_mtime - (30 * 86400 + 3600)
     os.utime(saved, (month_ago, month_ago))
     (repo / "HISTORY.md").unlink()
 
