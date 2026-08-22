@@ -469,6 +469,71 @@ def test_soft_drain_mic_low_floor_streak_submits_concatenated_audio() -> None:
     assert coordinator._batch_window_start == 10
 
 
+def test_the_low_floor_streak_submits_audio_the_abs_floor_gate_would_suppress() -> None:
+    """The two near-silence defences are not composed, and the streak wins.
+
+    `_mic_abs_floor_gate_helper` suppresses a buffer whose MEAN chunk energy
+    is below `VAD_MIC_ABS_ENERGY_FLOOR`. The low-floor streak admits a buffer
+    whose chunks clear `VAD_SILENCE_THRESHOLD * 0.15`. Those windows overlap,
+    and in the overlap the streak path calls `submit()` and returns BEFORE
+    control ever reaches the abs-floor gate -- so the quieter mechanism never
+    gets a vote on audio it exists to stop.
+
+    Measured on the shipped defaults before this was written: 0.0006 room tone
+    submits 128000 samples at rms 0.000601 on drain 4. This test pins the
+    disagreement rather than that specific figure.
+
+    Deliberately NOT a claim that the current behaviour is wrong -- the
+    accumulator preserves the quiet leading edge of real speech, which is why
+    it was built. It is here so that reordering `_soft_drain_mic` to fall
+    through to the gate shows up as a failing test rather than as a silent
+    change to which audio reaches STT.
+    """
+    cfg = Config(VAD_LOW_FLOOR_STREAK=2, VAD_MIC_ABS_ENERGY_FLOOR=0.002)
+    # Pinned explicitly, not inherited: if the shipped floor ever returns to
+    # 0.0 the gate is inert and this test would pass while proving nothing.
+    assert cfg.VAD_MIC_ABS_ENERGY_FLOOR > 0
+
+    # Above low_floor (0.003 * 0.15 = 0.00045) so the streak admits it, below
+    # the abs floor (0.002) so the gate would suppress it. That gap IS the
+    # finding; assert it holds rather than trusting the two literals.
+    energies = [0.001] * 10
+    mean_energy = sum(energies) / len(energies)
+    assert cfg.VAD_SILENCE_THRESHOLD * 0.15 < 0.001
+    assert mean_energy < cfg.VAD_MIC_ABS_ENERGY_FLOOR
+
+    transcriber = FakeTranscriber()
+    bindings, *_ = _bindings(transcriber=transcriber, cfg=cfg)
+    coordinator = BatchCoordinator(bindings)
+
+    audio1 = np.full(10, 0.001, dtype=np.float32)
+    audio2 = np.full(10, 0.001, dtype=np.float32)
+
+    # Half one: the gate really would reject this buffer. Without this the
+    # test below only shows a submit happened, which is consistent with the
+    # gate having passed it -- and then it would prove nothing at all.
+    assert coordinator._mic_abs_floor_gate_helper(audio1, energies) is None
+
+    # Half two: the streak submits it anyway.
+    mic = FakeRecorder(drain_to_silence_result=(audio1, energies))
+    coordinator.poll_drain(mic, None, elapsed=5)
+    assert coordinator._mic_future is None  # streak 1/2
+
+    mic.drain_to_silence_result = (audio2, energies)
+    coordinator.poll_drain(mic, None, elapsed=10)
+
+    assert coordinator._mic_future is not None
+    _wait(coordinator._mic_future)
+    assert len(transcriber.calls) == 1, (
+        "the low-floor streak no longer submits sub-abs-floor audio. If that "
+        "was deliberate -- composing the two gates -- update this test and "
+        "the HISTORY note it pins; do not just delete it."
+    )
+    assert np.array_equal(
+        transcriber.calls[0]["audio"], np.concatenate([audio1, audio2])
+    )
+
+
 def test_soft_drain_mic_primary_pass_mid_streak_prepends_pending_audio() -> None:
     """A primary-threshold-passing drain occurring mid-streak submits
     IMMEDIATELY, but must PREPEND (not discard) the in-progress low-floor

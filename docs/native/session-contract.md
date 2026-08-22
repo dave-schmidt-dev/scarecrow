@@ -50,6 +50,55 @@ first frame in an epoch declares `epoch` and `sequence: 0`.  Duplicate or
 regressing sequence numbers, a mismatched pair, non-positive sample counts,
 non-finite timestamps, or an unsupported format are rejected and surfaced.
 
+## What reaches transcription
+
+`stt_pcm` transcribes whatever it is handed.  It does not gate, and it
+hallucinates on near-silence — a 0.5 s buffer of digital silence returns
+`"Yeah."`.  **The gate is a client-side obligation, not a daemon guarantee**,
+and this section exists because that is the one part of the pipeline a native
+capture path can omit while every check in this document still passes.
+
+Normatively: **a native producer that submits audio for transcription MUST
+implement a voice-activity gate equivalent to `_soft_drain_mic`'s before
+calling `stt_pcm`.**  Submitting ungated buffers is a contract violation even
+though nothing here can currently detect it.
+
+The Python gate this must be equivalent to, measured against the shipped
+defaults (`VAD_SILENCE_THRESHOLD` 0.003, `VAD_MIN_SPEECH_RATIO` 0.15, low
+floor 0.00045, `VAD_LOW_FLOOR_STREAK` 4) rather than read off the source:
+
+| input | speech ratio | low ratio | outcome |
+| --- | --- | --- | --- |
+| pure digital silence | 0.00 | 0.00 | dropped outright |
+| dither 1e-5 | 0.00 | 0.00 | dropped outright |
+| room tone 0.0006 | 0.00 | 1.00 | accumulates; submits after a streak of 4 |
+| speech 0.05 | 1.00 | 1.00 | submits |
+
+Two properties are easy to reimplement wrongly, so they are stated rather than
+left to be inferred from the table:
+
+**The low-floor streak accumulates, it does not discard.**  A qualifying drain
+that has not yet completed a streak is buffered and submitted later, because
+the drain already removed those samples from the recorder.  Dropping them
+instead truncates the quiet leading edge of real speech — delaying is correct,
+discarding is a defect.
+
+**The absolute-energy floor does not compose with the streak, and must not be
+assumed to backstop it.**  `VAD_MIC_ABS_ENERGY_FLOOR` (0.002) suppresses a
+buffer whose mean chunk energy falls below it, but the streak path submits and
+returns before control reaches that check.  Measured: 0.0006 room tone submits
+128,000 samples at rms 0.000601 on the fourth drain — audio the floor would
+have rejected outright.  A reimplementation that runs the floor first will be
+quieter than the Python pipeline, not equivalent to it.  Pinned by
+`tests/test_batching.py::test_the_low_floor_streak_submits_audio_the_abs_floor_gate_would_suppress`.
+
+**No automated contract check.** Every other clause here is executable in
+`tests/test_native_contracts.py`; this one is not, because it constrains a
+Swift capture path that does not exist yet (`native/ScarecrowMac/` is
+unwritten).  Saying so is the point — an unchecked clause in a document whose
+other clauses are all checked would otherwise read as covered.  The check
+becomes writable with the first native submit path, and should land with it.
+
 ## JSONL events
 
 Every event has `type`, `schema_version: 1`, `timestamp`, and `elapsed` (whole
