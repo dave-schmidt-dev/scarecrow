@@ -281,6 +281,231 @@ final class BacklogViewModelTests: XCTestCase {
 
         XCTAssertTrue(backlog.orphaned.isEmpty)
     }
+
+    // MARK: - The relay
+
+    /// The wiring itself, not the folding.
+    ///
+    /// Both `onStatus` sinks were `{ _ in }` for as long as this screen has
+    /// existed, and every assertion about the snapshot passes just as well
+    /// against a relay nobody is listening to.  So this one goes the whole way:
+    /// register the real observer, emit through the real `record`, and wait for
+    /// it to arrive on a published property.
+    func testWhatTheTransferSideSaysActuallyReachesTheScreen() async {
+        let source = FakeSource()
+        let backlog = model(source)
+        let activity = TransferActivity()
+        backlog.observe(activity)
+
+        activity.record(UploadProgress.uploadingChunk(n: 2, of: 5, sessionID: "s"))
+
+        await eventually(backlog.transfer.line == "Sending part 3 of 5.") {
+            "the screen never heard it: \(String(describing: backlog.transfer.line))"
+        }
+    }
+
+    /// T11/T12's whole point is that the orphan record outlives the moment it
+    /// was written, so the screen is sent back to re-read rather than told.
+    func testADurableChangeSendsTheScreenBackToThePhone() async {
+        let source = FakeSource()
+        let backlog = model(source)
+        let activity = TransferActivity()
+
+        await backlog.refresh()
+        let before = source.catalogCalls
+        activity.record(BacklogNotice.orphanedInCloud(sessionID: "s"))
+        await backlog.absorb(activity)
+
+        XCTAssertEqual(source.catalogCalls, before + 1, "the new orphan was never read back")
+    }
+
+    /// Several changes while the screen was elsewhere cost one read, not one
+    /// each — which is the counter earning its place over a delivered event.
+    func testChangesThatPiledUpWhileTheScreenWasAwayCostOneReRead() async {
+        let source = FakeSource()
+        let backlog = model(source)
+        let activity = TransferActivity()
+
+        await backlog.refresh()
+        let before = source.catalogCalls
+        activity.record(BacklogNotice.orphanedInCloud(sessionID: "a"))
+        activity.record(BacklogNotice.orphanedInCloud(sessionID: "b"))
+        activity.record(BacklogNotice.setAside(sessionID: "c", failures: 3))
+        await backlog.absorb(activity)
+
+        XCTAssertEqual(source.catalogCalls, before + 1)
+    }
+
+    /// The other half of the same rule: progress is not a durable change, and a
+    /// screen that re-read the phone on every chunk would spend the whole
+    /// transfer listing directories.
+    func testProgressAloneDoesNotSendTheScreenBackToThePhone() async {
+        let source = FakeSource()
+        let backlog = model(source)
+        let activity = TransferActivity()
+
+        await backlog.refresh()
+        let before = source.catalogCalls
+        activity.record(UploadProgress.uploadingChunk(n: 0, of: 5, sessionID: "s"))
+        await backlog.absorb(activity)
+
+        XCTAssertEqual(source.catalogCalls, before)
+        XCTAssertNotNil(backlog.transfer.line, "and it still said what it was doing")
+    }
+
+    private func eventually(
+        _ condition: @autoclosure @MainActor () -> Bool,
+        file: StaticString = #filePath, line: UInt = #line,
+        _ failure: @MainActor () -> String
+    ) async {
+        for _ in 0..<200 {
+            if condition() { return }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTFail(failure(), file: file, line: line)
+    }
+}
+
+/// Folding a stream of status events into the few facts a screen shows.
+///
+/// Kept apart from the view model because these are decisions about meaning —
+/// what replaces what, what is worth waking the screen for — and they are wrong
+/// or right without a screen in the room.
+final class TransferActivityTests: XCTestCase {
+    /// T13.2 forbids substituting the total and forbids showing zero, so an
+    /// `Int?` cannot carry this: `nil` would have to mean both "we could not
+    /// price it" and "there is nothing to price", and those are opposite things
+    /// to put in front of somebody on a metered connection.
+    func testACostThatIsNotKnownIsNeitherSilenceNorZero() {
+        let quiet = TransferActivity()
+        let unknown = TransferActivity()
+        let free = TransferActivity()
+
+        unknown.record(UploadProgress.projectedRemainingBytes(nil, sessionID: "s"))
+        free.record(UploadProgress.projectedRemainingBytes(0, sessionID: "s"))
+
+        XCTAssertEqual(quiet.snapshot.quote, .nothingToQuote)
+        XCTAssertEqual(unknown.snapshot.quote, .notYetKnown)
+        XCTAssertEqual(free.snapshot.quote, .bytes(0))
+        XCTAssertNotEqual(unknown.snapshot.quote, quiet.snapshot.quote)
+        XCTAssertNotEqual(unknown.snapshot.quote, free.snapshot.quote)
+    }
+
+    /// INV-6's running total accrues underneath the transfer rather than on top
+    /// of it.  A phone that replaced "sending part 3 of 40" with a byte count
+    /// every time a chunk landed would show a number and never what it was for.
+    func testTheMeteredTotalDoesNotEraseWhatTheTransferIsDoing() {
+        let activity = TransferActivity()
+
+        activity.record(UploadProgress.uploadingChunk(n: 2, of: 40, sessionID: "s"))
+        activity.record(UploadProgress.cellularBytes(47_000_000))
+
+        XCTAssertEqual(activity.snapshot.line, "Sending part 3 of 40.")
+        XCTAssertEqual(activity.snapshot.meteredBytes, 47_000_000)
+    }
+
+    /// Nothing metered has been spent yet and nothing metered will be are the
+    /// same `0` and different facts, so the total starts absent.
+    func testNothingSpentYetIsNotTheSameAsSpentNothing() {
+        XCTAssertNil(TransferActivity().snapshot.meteredBytes)
+    }
+
+    func testAnOrphanArrivesAsANudgeToRereadRatherThanAsALine() {
+        let activity = TransferActivity()
+        activity.record(UploadProgress.uploadingChunk(n: 0, of: 2, sessionID: "s"))
+        let saying = activity.snapshot.line
+
+        activity.record(BacklogNotice.orphanedInCloud(sessionID: "s"))
+
+        XCTAssertEqual(activity.snapshot.catalogChanges, 1)
+        XCTAssertEqual(activity.snapshot.line, saying, "the nudge overwrote the progress line")
+    }
+
+    /// SwiftUI runs `.task {}` again every time a view comes back, so `observe`
+    /// is called more than once in the life of one screen.  Two observers would
+    /// mean two reads per change; a lost one would mean a screen that stops
+    /// updating and never says so.
+    func testRegisteringAgainReplacesTheObserverRatherThanJoiningIt() {
+        let activity = TransferActivity()
+        let calls = Counter()
+        activity.onChange { calls.bump() }
+        activity.onChange { calls.bump() }
+
+        activity.record(UploadProgress.uploadingManifest(sessionID: "s"))
+
+        XCTAssertEqual(calls.value, 1)
+    }
+
+    func testAnEventThatChangedNothingDoesNotWakeTheScreen() {
+        let activity = TransferActivity()
+        let calls = Counter()
+        activity.onChange { calls.bump() }
+
+        activity.record(UploadProgress.uploadingChunk(n: 1, of: 3, sessionID: "s"))
+        activity.record(UploadProgress.uploadingChunk(n: 1, of: 3, sessionID: "s"))
+
+        XCTAssertEqual(calls.value, 1)
+    }
+
+    /// An estimate of what is still to come, left up after the session is on
+    /// the Mac, is a number about nothing.
+    func testAnAcknowledgedSessionStopsQuotingWhatCannotStillBeSpent() {
+        let activity = TransferActivity()
+        activity.record(UploadProgress.projectedRemainingBytes(90_000_000, sessionID: "s"))
+        XCTAssertEqual(activity.snapshot.quote, .bytes(90_000_000))
+
+        activity.record(UploadProgress.acknowledged(sessionID: "s"))
+
+        XCTAssertEqual(activity.snapshot.quote, .nothingToQuote)
+    }
+
+    /// Six pauses, six things for the user to do about them — and one of them
+    /// is nothing.  Two sharing a sentence would send somebody to iCloud
+    /// settings about a locked phone.
+    func testNoTwoPausesShareASentence() {
+        let pauses: [UploadPause] = [
+            .quotaExceeded,
+            .residentCapReached(bytes: 5_000_000_000, cap: 4_000_000_000),
+            .transportUnavailable("The network cannot be reached."),
+            .notSignedIn,
+            .acknowledgmentMismatch(theirs: "a", ours: "b"),
+            .deviceLocked,
+        ]
+        let sentences = pauses.map(\.sentence)
+
+        XCTAssertEqual(Set(sentences).count, pauses.count, "two pauses read the same")
+        XCTAssertFalse(sentences.contains(where: \.isEmpty))
+    }
+
+    /// A pause is the transfer's current state, so it does replace the line —
+    /// unlike the byte total, which accrues under it.
+    func testAPauseSaysItselfRatherThanLeavingTheLastStepOnScreen() {
+        let activity = TransferActivity()
+        activity.record(UploadProgress.uploadingChunk(n: 0, of: 9, sessionID: "s"))
+
+        activity.record(UploadProgress.paused(.deviceLocked))
+
+        XCTAssertEqual(activity.snapshot.line, UploadPause.deviceLocked.sentence)
+    }
+}
+
+/// `onChange` hands out a `@Sendable` closure, so what it counts into has to be
+/// something more than a captured `var`.
+private final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    func bump() {
+        lock.lock()
+        count += 1
+        lock.unlock()
+    }
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
 }
 
 /// The phone whose container could not be opened at all.

@@ -15,6 +15,14 @@ struct ScarecrowiOSApp: App {
     /// session is waiting, which is the one that fills up.
     @StateObject private var backlog = BacklogViewModel(source: ScarecrowiOSApp.catalogSource())
 
+    /// Created here rather than by either end, because neither end can create
+    /// it: the queue and the uploader are built inside a stored-property
+    /// initialiser, before any view model exists, and the view model is built
+    /// from the queue.  One `static let` above both is the only point they can
+    /// share, and it has to be a `let` on the type so `catalogSource()` — a
+    /// static, called during initialisation — can reach it.
+    static let activity = TransferActivity()
+
     /// `nil` rather than a working stand-in when the container cannot be opened.
     ///
     /// Substituting a temporary directory would make the listing *succeed* and
@@ -31,7 +39,7 @@ struct ScarecrowiOSApp: App {
             uploader: uploader(staging: staging),
             recordingsRoot: root,
             staging: staging,
-            onStatus: { _ in }
+            onStatus: { activity.record($0) }
         )
     }
 
@@ -66,7 +74,7 @@ struct ScarecrowiOSApp: App {
             staging: staging,
             isExpensivePath: { NetworkCost.shared.isExpensive },
             protectedDataAvailable: { UIApplication.shared.isProtectedDataAvailable },
-            onStatus: { _ in }
+            onStatus: { activity.record($0) }
         )
     }
 
@@ -75,7 +83,11 @@ struct ScarecrowiOSApp: App {
             NavigationStack {
                 CaptureView(model: sessionModel, capture: capture, backlog: backlog)
             }
-            .task { capture.bind(to: sessionModel) }
+            .task {
+                capture.bind(to: sessionModel)
+                backlog.observe(ScarecrowiOSApp.activity)
+                await backlog.refresh()
+            }
         }
     }
 }

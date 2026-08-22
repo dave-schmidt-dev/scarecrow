@@ -292,6 +292,36 @@ public enum UploadPause: Equatable, Sendable {
     case deviceLocked
 }
 
+/// The words for a pause, kept beside the cases rather than at the screen.
+///
+/// Every one of these is a sentence a person reads and then decides something
+/// from, and the decisions differ: `quotaExceeded` sends them to iCloud
+/// settings, `deviceLocked` asks them to do nothing at all.  Written once
+/// because a second copy at a second surface is how two screens end up telling
+/// the same person to take two different actions about one fact.
+public extension UploadPause {
+    var sentence: String {
+        switch self {
+        case .quotaExceeded:
+            return "iCloud storage is full, so transfers are paused. "
+                + "The recordings are safe on this phone."
+        case let .residentCapReached(bytes, cap):
+            return "This phone is holding \(BacklogViewModel.describe(bytes: Int64(bytes))) "
+                + "of recordings, which is the limit of "
+                + "\(BacklogViewModel.describe(bytes: Int64(cap))). "
+                + "Transfers resume as sessions reach the Mac."
+        case let .transportUnavailable(why):
+            return why
+        case .notSignedIn:
+            return "This phone is not signed in to iCloud, so transfers are paused."
+        case .acknowledgmentMismatch:
+            return "The Mac confirmed a different copy of this session, so nothing was deleted."
+        case .deviceLocked:
+            return "Waiting for this phone to be unlocked before transferring."
+        }
+    }
+}
+
 /// What came of asking iCloud to let go of a session's chunks.
 ///
 /// Three cases and not a `Bool`, because the two failures need opposite

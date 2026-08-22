@@ -51,6 +51,166 @@ public struct NoTransportConfigured: SessionUploading {
     public func release(sessionID: String) async -> ReleaseOutcome { .nothingToRelease }
 }
 
+// MARK: - The relay
+
+/// T13.2's third state, spelled out.
+///
+/// `Int?` was the obvious type and it is the wrong one, because the surface has
+/// three cases and an optional carries two.  "Nothing is transferring" and "a
+/// transfer is running on a metered path and we could not work out what it will
+/// cost" are both `nil`, and they want opposite things on screen: silence, and
+/// a warning.  Collapsing them here would put the same bug at the last hop that
+/// `residentBytes`, `Recourse` and `RootStatus` each had to be widened to
+/// avoid.
+public enum MeteredQuote: Equatable, Sendable {
+    /// Not on a metered path, or nothing in flight.  Show nothing.
+    case nothingToQuote
+    /// On a metered path, and the ask that would have priced it did not answer.
+    /// T13.2 forbids substituting the total and forbids showing zero, so this
+    /// case exists to be shown as neither.
+    case notYetKnown
+    case bytes(Int)
+}
+
+/// Everything the transfer side has said, reduced to what a screen shows.
+public struct TransferSnapshot: Equatable, Sendable {
+    /// INV-1's line: what is happening right now, or nil when nothing is.
+    public var line: String?
+    public var quote: MeteredQuote = .nothingToQuote
+    /// INV-6.  Metered bytes actually spent so far, cumulative, nil before any
+    /// are.  Deliberately not `0` at rest: "spent nothing yet" and "not on a
+    /// metered path" are the same sentence to a reader and different facts.
+    public var meteredBytes: Int?
+    /// A counter rather than an event, because the fact it stands for lives on
+    /// disk.  An orphan record, a set-aside, a stuck session — each is already
+    /// durable before the notice fires, so what the screen needs is not the
+    /// notice but a nudge to go and re-read.  A counter coalesces: ten changes
+    /// while the screen was away cost one re-read, and none of them is lost.
+    public var catalogChanges: Int = 0
+
+    public init() {}
+}
+
+/// The one place a status callback from a background actor becomes something a
+/// `@MainActor` screen can read.
+///
+/// **Not an `AsyncStream`, and the reason is SwiftUI.** A stream is the
+/// idiomatic bridge, but `.task {}` cancels its body when the view disappears
+/// and runs it again when the view comes back — and an `AsyncStream` that has
+/// been iterated and cancelled does not hand out a second working iterator.
+/// The screen would come back silent, with nothing anywhere saying it had, which
+/// is the failure this codebase keeps finding in other shapes.  A snapshot the
+/// consumer re-reads has no iteration to lose and can be observed any number of
+/// times.
+///
+/// It also removes an ordering hazard for free: unstructured `Task`s hopping to
+/// the main actor have no guaranteed order between them, so two deliveries could
+/// land swapped and leave a stale line on screen.  Events are folded into the
+/// snapshot here, in the order the producer emitted them, under the lock — the
+/// consumer only ever reads the latest, so a swapped delivery reads the same
+/// answer twice instead of going backwards.
+public final class TransferActivity: @unchecked Sendable {
+    private let lock = NSLock()
+    private var state = TransferSnapshot()
+    private var observer: (@Sendable () -> Void)?
+
+    public init() {}
+
+    public var snapshot: TransferSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return state
+    }
+
+    /// A single slot, not a list.  Registering twice replaces rather than
+    /// accumulates, so a view that appears, disappears and appears again does
+    /// not end up with two observers or with none.
+    public func onChange(_ observer: (@Sendable () -> Void)?) {
+        lock.lock()
+        self.observer = observer
+        lock.unlock()
+    }
+
+    public func record(_ event: UploadProgress) { fold { $0.apply(event) } }
+
+    public func record(_ notice: BacklogNotice) { fold { $0.apply(notice) } }
+
+    private func fold(_ change: (inout TransferSnapshot) -> Void) {
+        lock.lock()
+        let before = state
+        change(&state)
+        let moved = state != before
+        let observer = self.observer
+        lock.unlock()
+        // Called outside the lock: the observer hops to the main actor, and a
+        // callout under a lock is how that becomes a deadlock the first time
+        // somebody makes the hop synchronous.
+        if moved { observer?() }
+    }
+}
+
+extension TransferSnapshot {
+    mutating func apply(_ event: UploadProgress) {
+        switch event {
+        case let .sealing(progress):
+            line = TransferSnapshot.describe(progress)
+        case .uploadingManifest:
+            line = "Sending the session details."
+        case let .uploadingChunk(n, total, _):
+            line = "Sending part \(n + 1) of \(total)."
+        case let .resumedWithoutReupload(chunk, _):
+            line = "Part \(chunk + 1) was already in iCloud."
+        case .resealed:
+            line = "Prepared this session again."
+        case .waitingForAcknowledgment:
+            line = "Waiting for the Mac to confirm it arrived."
+        case let .cellularBytes(total):
+            // Deliberately leaves `line` alone.  This is an accruing total, not
+            // a step, and letting it write the line would erase whatever the
+            // transfer is actually doing every time a chunk lands.
+            meteredBytes = total
+        case let .projectedRemainingBytes(bytes, _):
+            quote = bytes.map(MeteredQuote.bytes) ?? .notYetKnown
+        case let .paused(pause):
+            line = pause.sentence
+        case let .acknowledged(sessionID):
+            line = "\(sessionID) is on the Mac."
+            // Nothing further will be spent on this one, so the estimate stops
+            // being a disclosure and starts being a stale number.
+            quote = .nothingToQuote
+        }
+    }
+
+    mutating func apply(_ notice: BacklogNotice) {
+        switch notice {
+        case let .pending(sessions, _, _) where sessions > 0:
+            line = "\(sessions) waiting to transfer."
+        case .pending:
+            line = nil
+        case .setAside, .needsDecision, .retryingSetAside,
+             .orphanedInCloud, .releasedOrphan:
+            // Each of these has already been written to disk by the time it is
+            // announced, so the screen re-reads rather than being told.
+            catalogChanges += 1
+        case let .stopped(pause):
+            line = pause.sentence
+        case .cancelled:
+            line = nil
+        }
+    }
+
+    private static func describe(_ progress: ArchiveProgress) -> String {
+        switch progress {
+        case let .sealing(hashed, total) where total > 0:
+            return "Preparing to send (\(min(100, hashed * 100 / total))%)."
+        case .sealing:
+            return "Preparing to send."
+        case let .materialising(chunk, total):
+            return "Preparing part \(chunk + 1) of \(total)."
+        }
+    }
+}
+
 /// The backlog screen's state and its two actions.
 ///
 /// Every consequence shown here comes back from `delete` rather than being
@@ -69,6 +229,10 @@ public final class BacklogViewModel: ObservableObject {
     /// empty, which is what a clear phone looks like.
     @Published public private(set) var condition: String?
     @Published public private(set) var notice: String?
+    /// What the transfer side is doing, as of the last thing it said.
+    /// Empty at rest: a phone that is not transferring shows no line rather
+    /// than a line saying it is not transferring.
+    @Published public private(set) var transfer = TransferSnapshot()
     /// The session whose destructive consequence is on screen awaiting an
     /// answer, and the sentence to show with it.
     @Published public var confirming: PendingDeletion?
@@ -90,6 +254,7 @@ public final class BacklogViewModel: ObservableObject {
     /// needs this screen is the one it would lie to.
     private let source: (any SessionCatalogSource)?
     private let protectedDataReader: @MainActor () -> Bool
+    private var seenCatalogChanges = 0
 
     public init(
         source: (any SessionCatalogSource)?,
@@ -134,6 +299,35 @@ public final class BacklogViewModel: ObservableObject {
         case let .unreadable(reason):
             condition = "Could not check what is stored on this phone (\(reason))."
         }
+    }
+
+    /// Starts reading what the transfer side is saying.
+    ///
+    /// Safe to call more than once — SwiftUI runs `.task {}` again every time a
+    /// view comes back, and `onChange` holds one slot, so a second call replaces
+    /// the first instead of doubling or splitting the delivery.
+    ///
+    /// The hop is a fresh `Task` per change rather than a long-lived loop, so
+    /// there is nothing here to cancel and nothing that can be left cancelled.
+    /// Order between those tasks is not guaranteed and does not need to be:
+    /// each one re-reads the whole snapshot, so a pair that lands swapped reads
+    /// the same latest answer twice rather than stepping backwards.
+    public func observe(_ activity: TransferActivity) {
+        activity.onChange { [weak self] in
+            Task { @MainActor in await self?.absorb(activity) }
+        }
+    }
+
+    /// Re-reads the snapshot, and re-reads the phone if anything durable moved.
+    func absorb(_ activity: TransferActivity) async {
+        let snapshot = activity.snapshot
+        transfer = snapshot
+        // Compared rather than reset to zero, because several changes can arrive
+        // between two hops and the screen only needs to look once.  The counter
+        // is the queue's, so it also survives this view model being replaced.
+        guard snapshot.catalogChanges != seenCatalogChanges else { return }
+        seenCatalogChanges = snapshot.catalogChanges
+        await refresh()
     }
 
     /// Asks. The queue decides whether that is enough.
