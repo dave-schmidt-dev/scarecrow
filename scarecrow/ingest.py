@@ -296,77 +296,80 @@ def _size_of(wav: Path) -> tuple[str, str] | tuple[None, int]:
 
 
 def _measure(
-    session_dir: Path, sources: tuple[str, ...]
-) -> tuple[dict[str, int], tuple[str, ...], list[Finding]]:
+    session_dir: Path, sources: tuple[str, ...], *, defaulted: bool
+) -> tuple[dict[str, int], tuple[str, ...], tuple[str, ...], list[Finding]]:
     """Re-measure the contract-named audio files. The only path to a byte count.
 
+    Returns ``(measured, incomplete, observed, findings)``, where *observed* is
+    the source set actually found on disk.
+
     Both directions of R2's mismatch rule are checked here and neither side is
-    repaired: a source with no file, and a file with no source.
+    repaired: a declared source with no file, and a file with no declared
+    source. Both checks are skipped when *defaulted*, because a defaulted
+    source set is the reader's own presumption rather than the producer's
+    declaration — erroring when disk disagrees with it would be this reader
+    inferring that the session had far audio and then treating its own
+    inference as evidence of a fault, which is declared-never-inferred with the
+    reader in the writer's seat. A measurement is still taken either way; only
+    the *verdict* depends on whether anything was actually declared.
+
+    Unreadability is reported regardless. It is a problem on this machine and
+    says nothing about what the producer declared.
     """
     findings: list[Finding] = []
     measured: dict[str, int] = {}
     incomplete: list[str] = []
+    observed: list[str] = []
 
-    for source in sources:
-        filename = SOURCE_FILENAMES[source]
+    # Iterated in R2's own order, so `observed` comes back as a subset of
+    # ["near", "far"] in that order rather than in whatever order the
+    # declaration happened to list.
+    for source, filename in SOURCE_FILENAMES.items():
+        declared = source in sources
         wav = session_dir / filename
         problem, value = _size_of(wav)
+
+        if problem == _UNREADABLE:
+            findings.append(
+                Finding(
+                    SEVERITY_ERROR,
+                    "source_unreadable",
+                    f"{filename} is present but could not be measured: {value}",
+                )
+            )
+            continue
+
         if problem == _ABSENT:
+            if declared and not defaulted:
+                findings.append(
+                    Finding(
+                        SEVERITY_ERROR,
+                        "source_set_mismatch",
+                        f"source {source!r} is declared in session_start but "
+                        f"{filename} is not present",
+                    )
+                )
+            continue
+
+        # Present and measurable. Recorded before any verdict: the report says
+        # what is on disk, and suppressing the number for a file that is also
+        # a mismatch would make the finding harder to act on than it needs to
+        # be.
+        measured[filename] = value
+        observed.append(source)
+        if segment_wav_is_incomplete(wav):
+            incomplete.append(filename)
+        if not declared and not defaulted:
             findings.append(
                 Finding(
                     SEVERITY_ERROR,
                     "source_set_mismatch",
-                    f"source {source!r} is in the session's source set but "
-                    f"{filename} is not present",
+                    f"{filename} is present but {source!r} is not declared in "
+                    f"session_start",
                 )
             )
-            continue
-        if problem is not None:
-            findings.append(
-                Finding(
-                    SEVERITY_ERROR,
-                    "source_unreadable",
-                    f"{filename} is present but could not be measured: {value}",
-                )
-            )
-            continue
-        measured[filename] = value
-        if segment_wav_is_incomplete(wav):
-            incomplete.append(filename)
 
-    for source, filename in SOURCE_FILENAMES.items():
-        if source in sources:
-            continue
-        wav = session_dir / filename
-        problem, value = _size_of(wav)
-        if problem == _ABSENT:
-            continue
-        if problem is not None:
-            findings.append(
-                Finding(
-                    SEVERITY_ERROR,
-                    "source_unreadable",
-                    f"{filename} is present but could not be measured: {value}",
-                )
-            )
-        else:
-            # Undeclared presence is the mirror of undeclared absence and gets
-            # the same stable code. Measured anyway: the report says what is
-            # there, and suppressing the number would make the finding harder
-            # to act on than it needs to be.
-            measured[filename] = value
-            if segment_wav_is_incomplete(wav):
-                incomplete.append(filename)
-        findings.append(
-            Finding(
-                SEVERITY_ERROR,
-                "source_set_mismatch",
-                f"{filename} is present but {source!r} is not in the "
-                f"session's source set",
-            )
-        )
-
-    return measured, tuple(incomplete), findings
+    return measured, tuple(incomplete), tuple(observed), findings
 
 
 def inspect_session(session_dir: Path, recordings_dir: Path) -> IngestReport:
@@ -481,8 +484,16 @@ def inspect_session(session_dir: Path, recordings_dir: Path) -> IngestReport:
         sources = tuple(s for s in declared_sources if s in SOURCE_FILENAMES)
         defaulted = False
 
-    measured, incomplete, measure_findings = _measure(session_dir, sources)
+    measured, incomplete, observed, measure_findings = _measure(
+        session_dir, sources, defaulted=defaulted
+    )
     findings.extend(measure_findings)
+    if defaulted:
+        # R2: a legacy session's real source set is *observed*, not defaulted.
+        # The default decides what to go looking for; disk decides what the
+        # session actually had. `sources_defaulted` keeps the two provenances
+        # distinguishable on the report.
+        sources = observed
 
     marker = _marker_finding(session_dir, recordings_dir)
     if marker is not None:

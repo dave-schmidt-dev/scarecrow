@@ -200,6 +200,16 @@ def test_an_abandoned_session_is_as_ingestible_as_a_closed_one(tmp_path: Path) -
     )
     assert abandoned.eligible and closed.eligible
     assert abandoned.measured_bytes == closed.measured_bytes
+    # Equally *ingestible* is not equally *closed*. agent-ios found the
+    # converse of this in the iOS UI, where one disposition covered any
+    # terminal record and reported a truncated recording as "closed before the
+    # app stopped" — INV-6 failing through the reporting path rather than the
+    # recording one. The report keeps the raw type so a consumer cannot
+    # collapse them by accident; "abandoned" is the honest word for a session
+    # nothing closed, and it is never spelled the same as one that was.
+    assert abandoned.terminal_kind == "session_abandoned"
+    assert closed.terminal_kind == "session_metrics"
+    assert abandoned.terminal_kind != closed.terminal_kind
 
 
 def test_an_unknown_terminal_type_is_refused_rather_than_assumed_terminal(
@@ -830,3 +840,100 @@ def test_staging_outside_the_root_does_not_otherwise_change_the_verdict(
     assert staged.measured_bytes == promoted.measured_bytes
     assert staged.incomplete_files == promoted.incomplete_files
     assert _codes(staged.findings) == _codes(promoted.findings)
+
+
+# --------------------------------------------------------------------------
+# R2 as amended in 9132c03 — a defaulted source set is a presumption
+# --------------------------------------------------------------------------
+
+
+def test_a_legacy_no_sys_audio_session_is_ingested_rather_than_errored(
+    tmp_path: Path,
+) -> None:
+    """The 17-session case, and the reason the amendment exists.
+
+    A `--no-sys-audio` run leaves a legacy `session_start` and no
+    `audio_sys.wav`. Under the strict reading, R2's default supplied `far` and
+    the mismatch rule then failed the session — the reader inferring that the
+    session had far audio and treating its own inference as evidence of a
+    fault. Measured on this machine: all 175 local sessions with a transcript
+    are legacy and 17 have no far audio, so the strict reading turns ~10% of a
+    correct corpus into hard errors. Dies to a mutant that validates a
+    defaulted set the way it validates a declared one.
+    """
+    session_dir = _session(
+        tmp_path,
+        start=LEGACY_START,
+        terminal=METRICS,
+        audio={"audio.wav": b"\x00" * 4096},
+        name="2026-05-02_09-00-00",
+    )
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert report.eligible
+    assert "source_set_mismatch" not in _codes(report.findings)
+    # Observed, not defaulted: the default decided what to look for, disk
+    # decided what the session had.
+    assert report.sources == ("near",)
+    assert report.sources_defaulted is True
+    assert "legacy_producer_default" in _codes(report.warnings)
+
+
+def test_a_declared_session_is_still_validated_against_disk(tmp_path: Path) -> None:
+    """The amendment is not a softening — it scopes the rule to declarations.
+
+    Same directory shape as the test above, differing only in that
+    `session_start` says `["near","far"]` out loud. Dies to a mutant that
+    skips the mismatch check unconditionally rather than only when defaulted,
+    which is the over-correction this pair exists to catch.
+    """
+    session_dir = _session(
+        tmp_path,
+        start=dict(IOS_START, sources=["near", "far"]),
+        terminal=METRICS,
+        audio={"audio.wav": b"\x00" * 4096},
+    )
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert not report.eligible
+    assert "source_set_mismatch" in _codes(report.errors)
+
+
+def test_a_legacy_session_with_neither_file_observes_an_empty_source_set(
+    tmp_path: Path,
+) -> None:
+    """Honest rather than tidy: nothing on disk means nothing observed.
+
+    Reporting `("near","far")` here would be the report asserting a source set
+    no evidence supports, which is the same inference the amendment removes.
+    """
+    session_dir = _session(
+        tmp_path, start=LEGACY_START, terminal=METRICS, name="2026-05-02_09-00-00"
+    )
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert report.sources == ()
+    assert report.measured_bytes == {}
+    assert report.eligible
+
+
+def test_an_unreadable_file_is_reported_even_under_a_defaulted_set(
+    tmp_path: Path,
+) -> None:
+    """Unreadability is a problem on this machine and says nothing about what
+    the producer declared, so the presumption exemption does not reach it.
+    Dies to a mutant that skips every finding when `defaulted`."""
+    session_dir = _session(
+        tmp_path,
+        start=LEGACY_START,
+        terminal=METRICS,
+        audio={"audio.wav": b"\x00" * 4096},
+        name="2026-05-02_09-00-00",
+    )
+    (session_dir / "audio_sys.wav").mkdir()
+
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert not report.eligible
+    assert "source_unreadable" in _codes(report.errors)
+    assert "source_set_mismatch" not in _codes(report.errors)
