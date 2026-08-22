@@ -169,6 +169,20 @@ public enum UploadPause: Equatable, Sendable {
     case deviceLocked
 }
 
+/// What came of asking iCloud to let go of a session's chunks.
+///
+/// Three cases and not a `Bool`, because the two failures need opposite
+/// follow-up: nothing there is finished, and could-not-reach is a retry. A
+/// `Bool` would have made a permanently-unreleasable session retry forever with
+/// no terminal state, which is the shape of a queue that never drains.
+public enum ReleaseOutcome: Equatable, Sendable {
+    case released
+    /// iCloud holds nothing under this session id.  Terminal: whatever record
+    /// was tracking it can go.
+    case nothingToRelease
+    case failed(String)
+}
+
 public enum UploadProgress: Equatable, Sendable {
     case sealing(ArchiveProgress)
     case uploadingManifest(sessionID: String)
@@ -218,11 +232,10 @@ public protocol SessionUploading: Sendable {
     /// them, and they would sit in somebody's storage with no record on the
     /// phone that they are there.
     ///
-    /// Returns whether iCloud confirmed the release.  Deliberately not
-    /// defaulted in an extension: a conformer that has not thought about this
-    /// should fail to compile rather than inherit a `true` that means "we did
-    /// not check".
-    func release(sessionID: String) async -> Bool
+    /// Deliberately not defaulted in an extension: a conformer that has not
+    /// thought about this should fail to compile rather than inherit a
+    /// "released" that means "we did not check".
+    func release(sessionID: String) async -> ReleaseOutcome
 }
 
 public actor SessionUploader: SessionUploading {
@@ -468,16 +481,22 @@ public actor SessionUploader: SessionUploading {
     /// counting bytes that no longer exist against the resident cap, and one
     /// removed after a failed release would lose the only record that bytes are
     /// still up there.
-    public func release(sessionID: String) async -> Bool {
+    public func release(sessionID: String) async -> ReleaseOutcome {
         do {
             try await transport.deleteUploaded(sessionID: sessionID)
         } catch {
-            return false
+            // Not classified as `.nothingToRelease` on any error, however much
+            // one might look like a missing record.  Telling "already gone" from
+            // "could not reach iCloud" needs the CloudKit error domain, and the
+            // adapter that would supply it is not written; guessing here would
+            // drop an orphan entry for chunks that are still occupying somebody's
+            // storage, which is the one outcome the entry exists to prevent.
+            return .failed(error.localizedDescription)
         }
         try? FileManager.default.removeItem(
             at: SessionUploader.ledgerURL(sessionID: sessionID, in: staging)
         )
-        return true
+        return .released
     }
 
     private func countCellular(_ bytes: Int) {

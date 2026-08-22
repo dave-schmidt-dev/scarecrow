@@ -6,10 +6,12 @@ import SwiftUI
 public struct CaptureView: View {
     @ObservedObject private var model: SessionModel
     @ObservedObject private var capture: CaptureViewModel
+    @ObservedObject private var backlog: BacklogViewModel
 
-    public init(model: SessionModel, capture: CaptureViewModel) {
+    public init(model: SessionModel, capture: CaptureViewModel, backlog: BacklogViewModel) {
         self.model = model
         self.capture = capture
+        self.backlog = backlog
     }
 
     public var body: some View {
@@ -36,6 +38,17 @@ public struct CaptureView: View {
             if !capture.interruptedSessions.isEmpty {
                 InterruptedSessionList(sessions: capture.interruptedSessions)
             }
+
+            NavigationLink {
+                BacklogView(
+                    backlog: backlog,
+                    interrupted: Set(capture.interruptedSessions.map(\.sessionID))
+                )
+            } label: {
+                Label("Stored on this phone", systemImage: "externaldrive")
+                    .font(.footnote)
+            }
+            .accessibilityIdentifier(BacklogAccessibilityID.list + "-link")
 
             Spacer()
 

@@ -19,6 +19,11 @@ public enum BacklogNotice: Equatable, Sendable {
     /// the software does neither on its own.
     case needsDecision(sessionID: String, reason: String)
     case retryingSetAside(sessionID: String)
+    /// A session the user deleted whose chunks iCloud would not let go of yet.
+    /// Surfaced rather than swallowed: it is the user's storage, and T7 already
+    /// says the software reports quota rather than deciding about it.
+    case orphanedInCloud(sessionID: String)
+    case releasedOrphan(sessionID: String)
     /// The drain stopped for a reason that will apply equally to every later
     /// session, so continuing would only repeat it.
     case stopped(UploadPause)
@@ -34,6 +39,10 @@ public struct BacklogReport: Equatable, Sendable {
     public let stuck: Int
     public let oldest: String?
     public let oldestAgeDays: Int?
+    /// Sessions no longer on the phone that may still be occupying iCloud.
+    /// Not folded into any other count: nothing the user does to this phone
+    /// changes it, and it is resolved by a connection rather than by them.
+    public var orphaned: Int = 0
 }
 
 public struct DrainSummary: Equatable, Sendable {
@@ -44,6 +53,8 @@ public struct DrainSummary: Equatable, Sendable {
     public var skipped: [String] = []
     public var setAside: [String] = []
     public var stuck: [String] = []
+    /// Deleted sessions whose iCloud copies this drain finally got back.
+    public var releasedOrphans: [String] = []
     public var stopped: UploadPause?
 }
 
@@ -129,7 +140,8 @@ public actor UploadQueue {
             setAside: sessions.filter(\.setAside).count,
             stuck: loadState().stuckReasons.keys.filter(onDisk.contains).count,
             oldest: oldest,
-            oldestAgeDays: oldest.flatMap(ageInDays)
+            oldestAgeDays: oldest.flatMap(ageInDays),
+            orphaned: orphans().count
         )
     }
 
@@ -139,6 +151,7 @@ public actor UploadQueue {
     public func drain() async -> DrainSummary {
         var summary = DrainSummary()
         deletedSinceDrainStarted.removeAll()
+        summary.releasedOrphans = await releaseOrphans()
         var state = loadState()
         var failures = state.failures
         let sessions = queued()
@@ -264,25 +277,31 @@ public actor UploadQueue {
             break
         }
 
-        if case let .uploaded(resident) = entry.standing, resident > 0 {
-            // Released first, and the delete does not happen without it.  Once
-            // the local session is gone nothing can be sealed, so no later drain
-            // reaches the acknowledgment that would have tidied these chunks —
-            // they would sit in the user's iCloud with nothing on the phone
-            // recording that they are there. A refusal here is recoverable: the
-            // session is still on the phone and the button still works later.
-            guard await uploader.release(sessionID: sessionID) else {
-                return .failed(
-                    "Could not release this session's copies from iCloud, so nothing was "
-                        + "deleted. Try again when this phone has a connection."
-                )
+        // Asked for every session that might be occupying iCloud, and the
+        // delete proceeds whatever the answer.
+        //
+        // An earlier version refused when the release failed, on the grounds
+        // that once the local session is gone nothing can be sealed and no
+        // later drain reaches the acknowledgment that would have tidied the
+        // chunks. The reasoning about the chunks was right and the conclusion
+        // was wrong: what is lost is the *record of what to release*, not the
+        // ability to release it. So the record is kept and the session is not.
+        //
+        // Refusing also produced the dead end T8 exists to prevent. A full
+        // phone with no signal cannot start a session, because T8 forbids
+        // deleting to make room; the sessions occupying the most space are
+        // exactly the unacknowledged ones; and every delete would refuse. The
+        // user could neither record nor recover, and the one action that fixes
+        // it is the one being refused — reachable from an ordinary flight.
+        // "Delete nothing" constrains software acting unprompted. It never
+        // constrained the user.
+        if resident(of: entry) > 0 {
+            switch await uploader.release(sessionID: sessionID) {
+            case .released, .nothingToRelease:
+                break
+            case let .failed(reason):
+                recordOrphan(entry, reason: reason)
             }
-        } else if case .delivered = entry.standing {
-            // Best effort, and the delete proceeds either way. The Mac already
-            // has the recording, so failing to tidy iCloud costs storage rather
-            // than data — and blocking the one delete that loses nothing on a
-            // network condition would leave a full phone with no safe way out.
-            _ = await uploader.release(sessionID: sessionID)
         }
 
         let reclaimed = byteSize(of: entry.directory)
@@ -297,12 +316,103 @@ public actor UploadQueue {
         }
 
         deletedSinceDrainStarted.insert(sessionID)
+        if orphans()[sessionID] != nil { onStatus(.orphanedInCloud(sessionID: sessionID)) }
         var state = loadState()
         var failures = state.failures
         failures[sessionID] = nil
         state.stuckReasons[sessionID] = nil
         save(state, failures)
         return .deleted(sessionID: sessionID, reclaimedBytes: reclaimed)
+    }
+
+    /// Bytes this session may still be occupying in iCloud.  Read for the
+    /// delivered case too: `settle()` already tried to tidy and is documented as
+    /// not caring whether it worked, so a delivered session can have chunks up
+    /// there just as an unacknowledged one can.
+    private func resident(of entry: CatalogEntry) -> Int {
+        if case let .uploaded(bytes) = entry.standing { return bytes }
+        return ledgers()[entry.sessionID]?.residentBytes ?? 0
+    }
+
+    /// A session that is gone from the phone and may still be in the user's
+    /// iCloud.  Written before the directory is removed, into staging, which is
+    /// outside the recordings root by design and outlives any session.
+    public struct OrphanedUpload: Codable, Equatable, Sendable {
+        public var sessionID: String
+        public var manifestDigest: String
+        public var residentBytes: Int
+        public var attempts: Int
+        /// The last thing iCloud said.  Carried so a user asking why their
+        /// storage has not come back gets the reason rather than a count.
+        public var lastReason: String
+    }
+
+    private func orphanURL(_ sessionID: String) -> URL {
+        staging.appendingPathComponent("\(sessionID).orphan.json")
+    }
+
+    public func orphans() -> [String: OrphanedUpload] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: staging.path)) ?? []
+        var found: [String: OrphanedUpload] = [:]
+        for name in names where name.hasSuffix(".orphan.json") {
+            guard let data = try? Data(contentsOf: staging.appendingPathComponent(name)),
+                  let entry = try? JSONDecoder().decode(OrphanedUpload.self, from: data)
+            else { continue }
+            found[entry.sessionID] = entry
+        }
+        return found
+    }
+
+    private func recordOrphan(_ entry: CatalogEntry, reason: String) {
+        let ledger = ledgers()[entry.sessionID]
+        let record = OrphanedUpload(
+            sessionID: entry.sessionID,
+            manifestDigest: ledger?.manifestDigest ?? "",
+            residentBytes: ledger?.residentBytes ?? resident(of: entry),
+            attempts: (orphans()[entry.sessionID]?.attempts ?? 0) + 1,
+            lastReason: reason
+        )
+        try? FileManager.default.createDirectory(
+            at: staging, withIntermediateDirectories: true,
+            attributes: RecordingsLocation.directoryAttributes
+        )
+        guard let data = try? JSONEncoder().encode(record) else { return }
+        try? data.write(to: orphanURL(entry.sessionID), options: .atomic)
+        // The upload ledger goes: it is keyed to a session that no longer
+        // exists, and leaving it would put a deleted session's bytes into the
+        // resident-cap arithmetic under a record that reads like a live upload.
+        // The orphan entry carries the same bytes, saying what they are.
+        try? FileManager.default.removeItem(
+            at: staging.appendingPathComponent("\(entry.sessionID).upload.json")
+        )
+    }
+
+    /// Try again for the sessions whose chunks were left behind.
+    ///
+    /// Runs at the head of every drain, so the retry rides the same connection
+    /// the transfers do rather than needing a schedule of its own. A release
+    /// that reports nothing to release is terminal and the entry is dropped; a
+    /// failure keeps it, with the count and the reason updated, because the
+    /// alternative is forgetting that somebody's storage is still occupied.
+    @discardableResult
+    public func releaseOrphans() async -> [String] {
+        var cleared: [String] = []
+        for (id, record) in orphans() {
+            switch await uploader.release(sessionID: id) {
+            case .released, .nothingToRelease:
+                try? FileManager.default.removeItem(at: orphanURL(id))
+                cleared.append(id)
+                onStatus(.releasedOrphan(sessionID: id))
+            case let .failed(reason):
+                var updated = record
+                updated.attempts += 1
+                updated.lastReason = reason
+                if let data = try? JSONEncoder().encode(updated) {
+                    try? data.write(to: orphanURL(id), options: .atomic)
+                }
+            }
+        }
+        return cleared
     }
 
     private func byteSize(of directory: URL) -> Int64 {

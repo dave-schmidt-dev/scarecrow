@@ -291,10 +291,12 @@ final class UploadQueueTests: XCTestCase {
             return outcomes[id] ?? .uploaded(sessionID: id)
         }
 
-        func release(sessionID: String) async -> Bool {
+        func release(sessionID: String) async -> ReleaseOutcome {
             released.append(sessionID)
-            return !releaseFails.contains(sessionID)
+            if releaseFails.contains(sessionID) { return .failed("no connection") }
+            return releaseOutcome
         }
+        var releaseOutcome: ReleaseOutcome = .released
     }
 
     private func makeQueue(
@@ -494,10 +496,12 @@ final class BacklogDeletionTests: XCTestCase {
             return outcomes[id] ?? .uploaded(sessionID: id)
         }
 
-        func release(sessionID: String) async -> Bool {
+        func release(sessionID: String) async -> ReleaseOutcome {
             released.append(sessionID)
-            return !releaseFails.contains(sessionID)
+            if releaseFails.contains(sessionID) { return .failed("no connection") }
+            return releaseOutcome
         }
+        var releaseOutcome: ReleaseOutcome = .released
 
         func wasReleased(_ id: String) -> Bool { released.contains(id) }
     }
@@ -532,9 +536,13 @@ final class BacklogDeletionTests: XCTestCase {
             .write(to: staging.appendingPathComponent("\(id).upload.json"))
     }
 
-    private func makeQueue(_ uploader: Uploader) -> UploadQueue {
+    private func makeQueue(
+        _ uploader: Uploader,
+        status: (@Sendable (BacklogNotice) -> Void)? = nil
+    ) -> UploadQueue {
         UploadQueue(
-            uploader: uploader, recordingsRoot: root, staging: staging, onStatus: { _ in }
+            uploader: uploader, recordingsRoot: root, staging: staging,
+            onStatus: status ?? { _ in }
         )
     }
 
@@ -628,16 +636,22 @@ final class BacklogDeletionTests: XCTestCase {
         )
     }
 
-    /// The refusal is the recoverable direction: the session is still on the
-    /// phone and the button still works later.  Deleting anyway would leave
-    /// chunks in the user's storage that no drain can ever reach, because the
-    /// acknowledgment that tidies them needs a local session to seal.
-    func testAFailedReleaseLeavesTheSessionAloneRatherThanStrandingChunks() async throws {
+    /// A failed release keeps the *record*, not the session.
+    ///
+    /// This used to refuse the delete, which produced the dead end T8 exists to
+    /// prevent: a full phone with no signal cannot start a session, the sessions
+    /// occupying the most space are the unacknowledged ones, and every delete
+    /// would refuse — so the user could neither record nor recover, and the one
+    /// action that fixes it was the one being blocked.  What is actually lost
+    /// when the session goes is the record of what to release, so that is what
+    /// is kept.
+    func testAFailedReleaseRecordsAnOrphanAndDeletesAnyway() async throws {
         try makeSession("2026-08-18_09-00-00")
         try writeLedger("2026-08-18_09-00-00", chunks: [.confirmed], acknowledged: false)
         let uploader = Uploader()
         uploader.releaseFails = ["2026-08-18_09-00-00"]
-        let queue = makeQueue(uploader)
+        var notices: [BacklogNotice] = []
+        let queue = makeQueue(uploader, status: { notices.append($0) })
 
         let outcome = await queue.delete(
             sessionID: "2026-08-18_09-00-00",
@@ -645,14 +659,116 @@ final class BacklogDeletionTests: XCTestCase {
             confirmingLossOfOnlyCopy: true
         )
 
-        guard case .failed = outcome else {
-            return XCTFail("stranded the iCloud copies: \(outcome)")
+        guard case .deleted = outcome else {
+            return XCTFail("the user could not clear their own phone: \(outcome)")
         }
-        XCTAssertTrue(exists("2026-08-18_09-00-00"), "deleted the recording anyway")
+        XCTAssertFalse(exists("2026-08-18_09-00-00"))
+        let orphaned = await queue.orphans()
+        XCTAssertEqual(orphaned["2026-08-18_09-00-00"]?.residentBytes, 32)
+        XCTAssertEqual(orphaned["2026-08-18_09-00-00"]?.lastReason, "no connection")
+        XCTAssertTrue(
+            notices.contains(.orphanedInCloud(sessionID: "2026-08-18_09-00-00")),
+            "the user was not told their iCloud still holds the chunks"
+        )
     }
 
-    /// The opposite call for the safe case.  Blocking the one delete that loses
-    /// nothing on a network condition would leave a full phone with no way out.
+    /// The orphan's whole purpose: the next drain gets the storage back without
+    /// the user doing anything, riding the same connection the transfers do.
+    func testTheNextDrainReleasesWhatAnEarlierDeleteCouldNot() async throws {
+        try makeSession("2026-08-18_09-00-00")
+        try writeLedger("2026-08-18_09-00-00", chunks: [.confirmed], acknowledged: false)
+        let uploader = Uploader()
+        uploader.releaseFails = ["2026-08-18_09-00-00"]
+        let queue = makeQueue(uploader)
+        _ = await queue.delete(
+            sessionID: "2026-08-18_09-00-00",
+            protectedDataAvailable: true,
+            confirmingLossOfOnlyCopy: true
+        )
+        let before = await queue.orphans()
+        XCTAssertEqual(before.count, 1)
+
+        uploader.releaseFails = []
+        let summary = await queue.drain()
+
+        XCTAssertEqual(summary.releasedOrphans, ["2026-08-18_09-00-00"])
+        let after = await queue.orphans()
+        XCTAssertTrue(after.isEmpty, "the entry outlived the release it was waiting for")
+    }
+
+    /// Terminal, and the reason `release` is three cases rather than a `Bool`:
+    /// "nothing there" and "could not reach" need opposite follow-up, and a
+    /// `Bool` would have retried a permanently-unreleasable session forever.
+    func testAnOrphanIsDroppedWhenICloudHasNothingLeftToRelease() async throws {
+        try makeSession("2026-08-18_09-00-00")
+        try writeLedger("2026-08-18_09-00-00", chunks: [.confirmed], acknowledged: false)
+        let uploader = Uploader()
+        uploader.releaseFails = ["2026-08-18_09-00-00"]
+        let queue = makeQueue(uploader)
+        _ = await queue.delete(
+            sessionID: "2026-08-18_09-00-00",
+            protectedDataAvailable: true,
+            confirmingLossOfOnlyCopy: true
+        )
+
+        uploader.releaseFails = []
+        uploader.releaseOutcome = .nothingToRelease
+        _ = await queue.releaseOrphans()
+
+        let after = await queue.orphans()
+        XCTAssertTrue(after.isEmpty)
+    }
+
+    /// A failure that keeps failing keeps the record, with the count going up.
+    /// Forgetting it would forget that somebody's storage is still occupied.
+    func testAnOrphanThatStillCannotBeReleasedKeepsItsRecordAndCountsUp() async throws {
+        try makeSession("2026-08-18_09-00-00")
+        try writeLedger("2026-08-18_09-00-00", chunks: [.confirmed], acknowledged: false)
+        let uploader = Uploader()
+        uploader.releaseFails = ["2026-08-18_09-00-00"]
+        let queue = makeQueue(uploader)
+        _ = await queue.delete(
+            sessionID: "2026-08-18_09-00-00",
+            protectedDataAvailable: true,
+            confirmingLossOfOnlyCopy: true
+        )
+
+        _ = await queue.releaseOrphans()
+        _ = await queue.releaseOrphans()
+
+        let after = await queue.orphans()
+        XCTAssertEqual(after["2026-08-18_09-00-00"]?.attempts, 3, "the retries were not recorded")
+        let report = await queue.report()
+        XCTAssertEqual(report.orphaned, 1)
+        XCTAssertEqual(report.pending, 0, "an orphan was counted as something the user can act on")
+    }
+
+    /// The deleted session's ledger must not survive as a live upload record:
+    /// it would put a gone session's bytes into the resident-cap arithmetic.
+    func testAnOrphanedSessionsUploadLedgerDoesNotStayBehind() async throws {
+        try makeSession("2026-08-18_09-00-00")
+        try writeLedger("2026-08-18_09-00-00", chunks: [.confirmed], acknowledged: false)
+        let uploader = Uploader()
+        uploader.releaseFails = ["2026-08-18_09-00-00"]
+        let queue = makeQueue(uploader)
+
+        _ = await queue.delete(
+            sessionID: "2026-08-18_09-00-00",
+            protectedDataAvailable: true,
+            confirmingLossOfOnlyCopy: true
+        )
+
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: staging.appendingPathComponent("2026-08-18_09-00-00.upload.json").path
+            ),
+            "a deleted session is still counted as a live upload against the cap"
+        )
+        let orphaned = await queue.orphans()
+        XCTAssertEqual(orphaned["2026-08-18_09-00-00"]?.residentBytes, 32, "the bytes were forgotten")
+    }
+
+    /// The same rule for the delivered case, which is where it started.
     func testAFailedReleaseDoesNotBlockDeletingASessionTheMacAlreadyHas() async throws {
         try makeSession("2026-08-18_09-00-00")
         try writeLedger("2026-08-18_09-00-00", chunks: [.confirmed], acknowledged: true)
@@ -666,6 +782,16 @@ final class BacklogDeletionTests: XCTestCase {
 
         guard case .deleted = outcome else { return XCTFail("\(outcome)") }
         XCTAssertFalse(exists("2026-08-18_09-00-00"))
+        XCTAssertTrue(
+            uploader.wasReleased("2026-08-18_09-00-00"),
+            "a delivered session's chunks were never asked about — settle() is documented "
+                + "as not caring whether its own tidy-up worked, so they can still be up there"
+        )
+        let orphaned = await queue.orphans()
+        XCTAssertEqual(
+            orphaned["2026-08-18_09-00-00"]?.residentBytes, 32,
+            "the failed release left no record that iCloud may still hold the chunks"
+        )
     }
 
     // MARK: - Against a drain

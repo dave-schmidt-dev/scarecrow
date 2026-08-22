@@ -902,7 +902,71 @@ outright if it finds a swift-testing `@Test`, which neither side of the
 comparison can see. Verified by pointing it at a single-class run and confirming
 it reports the 256 that did not run rather than matching.
 
-Proven, headless, on the iPhone 17 simulator — 268 tests, two skipped:
+### Deleting what iCloud will not let go of
+
+The first version of the delete refused when a session's iCloud copies could not
+be released. The reasoning was that once the local session is gone nothing can be
+sealed, so no later drain reaches the acknowledgment that would have tidied those
+chunks, and they sit in the user's storage with nothing on the phone recording
+they exist. That part was right. The conclusion was wrong, and agent-icloud —
+who wrote the clause — pushed back on it.
+
+What is lost when the session goes is *the record of what to release*, not the
+ability to release it. So the record is kept and the session is not. On a failed
+release the phone writes an orphan entry into `UploadStaging` — session id,
+manifest digest, resident bytes, attempts, and the last thing iCloud said — and
+the delete proceeds. Every drain begins by retrying those, so the storage comes
+back on the same connection the transfers ride, without the user doing anything.
+
+The refusal also produced the dead end T8 exists to prevent, and it is reachable
+from an ordinary flight. A full phone with no signal cannot start a session,
+because T8 forbids deleting to make room. The sessions occupying the most space
+are precisely the unacknowledged ones. Every delete would refuse. The user could
+neither record nor recover, and the one action that fixes it is the one being
+blocked. "Delete nothing" constrains software acting unprompted; it never
+constrained the user, and the clause says so.
+
+That argument is the one already written down for the *delivered* case one
+paragraph earlier — blocking the only delete that loses nothing on a network
+condition leaves a full phone with no way out — applied to the case it was not
+applied to. The hazard was never about the session being delivered. It was about
+the delete being the user's.
+
+`release` returns three cases rather than a `Bool` for the same reason the
+consequence is a type: "nothing there" and "could not reach" need opposite
+follow-up. Nothing-there is terminal and drops the entry; could-not-reach keeps
+it and counts up. Under a `Bool` a permanently unreleasable session would retry
+forever with no terminal state — and under the old refusal it would have been
+undeletable forever, which is worse than the thing the refusal was protecting.
+The uploader deliberately does not guess which one a thrown error is: telling
+them apart needs the CloudKit error domain, and the adapter that supplies it is
+not written.
+
+### The screen
+
+`BacklogView` renders and decides nothing. Every sentence comes from the catalog
+or from the delete outcome — the screen asks to delete, is told the consequence,
+and shows that string. The moment the view knows which standings are destructive
+there are two copies of that rule, and the one the user reads is the one that
+would be wrong.
+
+One decision in `BacklogViewModel` is worth naming because it is the sweep's bug
+again, one screen up: a catalog that could not be read does **not** replace the
+list. Writing its empty entries over what is on screen would take every session
+off it and leave a one-line condition in their place. What is shown is stale
+rather than absent, and the condition says which. The empty-state text is also
+gated on there being no condition — with one showing, "Nothing is waiting" would
+be a claim rather than a report.
+
+The whole screen is built against `NoTransportConfigured`, and that is not a
+placeholder. A phone with no CloudKit entitlement is one where every session is
+waiting forever, which is exactly the phone that fills up and exactly the phone
+that needs this. It reports `.nothingToRelease` rather than a failure, because
+nothing was ever uploaded — a `.failed` there would record orphan entries for
+chunks that do not exist and leave the phone retrying against an account it has
+never contacted.
+
+Proven, headless, on the iPhone 17 simulator — 283 tests, two skipped:
 
 - framing, timestamps, epochs, discontinuity classification, losslessness
 - WAV bytes, RIFF header, `.incomplete` lifecycle, transactional start, stop
