@@ -159,10 +159,55 @@ Three orderings make it safe to interrupt:
   died-after-metrics case, in one check.
 - **If the record cannot be written, the marker stays.**  An unrecorded session
   keeps its protection, and the failure is surfaced rather than logged.
+- **If the transcript cannot be *read*, the marker also stays** — and how that
+  is reported depends on whether the phone could have served it.  See below.
 
 A crash mid-write can leave a transcript line with no terminator.  The record is
 separated from it rather than appended onto it: the fragment stays a visible
 fragment instead of silently merging with, and destroying, both records.
+
+### A phone that has not been unlocked is not a damaged session
+
+One failed `read()`, two readings.  `transcript_read_failed` says *this session*
+is damaged, holds it, and raises the alarm the UI reserves for something the user
+must act on.  Deferring says *this phone* cannot serve it yet, holds it just the
+same, and resolves on the next unlock with nobody doing anything.  Collapsing the
+two spends the signal that makes the true alarms worth reading.
+
+The predicate is consulted **only after a read has already failed, never as a
+precondition**, and that ordering is the whole of it.  Under
+`completeUntilFirstUserAuthentication` — the class pinned above —
+`isProtectedDataAvailable` is false on *every* ordinary lock while the files stay
+perfectly readable.  Asked first, the sweep would defer through most of a phone's
+life and launder genuine damage into an indefinite retry, which is the failure the
+distinction exists to prevent.  Asked second, it separates the two readings of
+one failure and nothing else changes.
+
+Three edges make the difference between a fix and a fix that is green and still
+broken:
+
+- **`eligibility` is where it mattered most, and it was silent.**  The refusal
+  there is not a report — it feeds `notEligible`, which the drain counts as
+  *skipped*, meaning looked at and passed over.  Before the first unlock after a
+  reboot — exactly when an always-on recorder relaunches in the background —
+  every session refused, the drain walked the whole backlog, and the report said
+  nothing was pending while nothing had been read.  The uploader intercepts the
+  locked case ahead of the generic refusal for that reason.
+- **A deferred session keeps its `.active` marker.**  Removing it makes the
+  session eligible, and `eligibility` would then accept a transcript nothing
+  could read.
+- **`noTranscript` takes the marker off**, which makes it the only branch in the
+  sweep whose wrong answer destroys something rather than merely failing to add
+  to it.  File existence is metadata and ought to survive a lock, but "ought to"
+  is not a thing to stake a session's protection on, so an existence check that
+  cannot be corroborated defers as well.  The cost is one launch for a directory
+  that was never a session; the alternative cost is the session.
+
+A deferral needs something that comes back for it, or it is resolved by the next
+cold launch — recovery by process lifetime rather than by a stated trigger.
+`protectedDataDidBecomeAvailableNotification` re-runs the sweep, and the result
+is **merged, not replaced**: a second sweep finds only what was deferred, because
+everything else lost its marker the first time and is no longer discoverable.
 
 The guard reads *the transcript*, not its last line, and that distinction has
 teeth.  "Is a terminal record present?" and "is the last line terminal?" agree
@@ -541,7 +586,7 @@ second of every session disappears.
 
 ## What is proven, and what is not
 
-Proven, headless, on the iPhone 17 simulator — 111 tests, two skipped:
+Proven, headless, on the iPhone 17 simulator — 170 tests, two skipped:
 
 - framing, timestamps, epochs, discontinuity classification, losslessness
 - WAV bytes, RIFF header, `.incomplete` lifecycle, transactional start, stop
@@ -550,7 +595,15 @@ Proven, headless, on the iPhone 17 simulator — 111 tests, two skipped:
 - the full capture policy, including every interruption and failure path
 - an end-to-end session through policy → framing → writer, asserted against the
   files that land on disk
-- launch recovery
+- launch recovery, including the deferral: that a locked phone is not reported
+  as a damaged transcript, that the same failure on an unlocked phone still is,
+  that a deferred session keeps its marker and gains no appended record, that a
+  directory with no transcript is not stripped while locked, that a second sweep
+  after unlock finishes what the first deferred, and that the deferral is not
+  surfaced as a warning and claims no phase
+- what a sweep's findings become on screen: that a second sweep merges rather
+  than replacing, that a still-deferred session is listed once, and that an
+  empty sweep says nothing rather than overwriting the status line with ""
 - sealing: eligibility, manifest offsets and digests, chunk boundaries
   interior to a file and file boundaries interior to a chunk, the exact
   multiple that must not gain an empty tail chunk, reassembly back to the
@@ -558,6 +611,14 @@ Proven, headless, on the iPhone 17 simulator — 111 tests, two skipped:
   subdirectory, a file edited after sealing and a file truncated after it
 - the staging root's posture, its separation from the recordings root, chunk
   file modes, and the pruning of a session's staging directory once empty
+- the upload coordinator and the backlog queue, including that a locked phone
+  stops the drain rather than skipping every session and reporting an empty
+  backlog
+- the seal's restart after a file that fails *mid-read*, reached through the
+  progress callback because every other unreadable-file test makes its file
+  unreadable before the seal begins and so never enters that path
+- that the sealer still refuses something: a guard against the day the seal
+  tests, which otherwise assert properties of manifests, stop discriminating
 - concurrent `enqueue` from eight threads against a deliberately tiny queue,
   asserting the conservation law (written + dropped == submitted) rather than
   a scheduling-dependent drop count — clean under Thread Sanitizer
@@ -583,6 +644,13 @@ Proven, headless, on the iPhone 17 simulator — 111 tests, two skipped:
 - the protection class of the staging root itself: the simulator reports no
   class, so that one assertion skips.  Its siblings — backup exclusion, and the
   root not sitting under the recordings root — run
+- the deferral against a *real* pre-first-unlock phone.  The tests drive the
+  predicate directly and make files unreadable with `chmod 000`, which produces
+  the same `EPERM` the platform does but does not prove the platform produces it
+  where we expect.  In particular, whether directory listing and `fileExists`
+  survive that window is assumed, not measured — the sweep defers rather than
+  strips on an uncorroborated existence check precisely because that assumption
+  is untested
 
 Per the repo's commit discipline, changes touching hardware behaviour are not
 complete until validated in a live session on a device.  Green simulator tests
