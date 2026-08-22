@@ -88,20 +88,40 @@ def _resolve_origin(session_start: dict) -> tuple[dict, list[str], list[str]]:
     return producer, list(sources), warnings
 
 
-def _validate_source_set(session_dir: Path, sources: list[str]) -> None:
-    """Every declared source has a WAV and every WAV was declared.
+def _validate_source_set(
+    session_dir: Path, sources: list[str], *, defaulted: bool = False
+) -> list[str]:
+    """Every *declared* source has a WAV and every WAV was declared.
+
+    Returns the effective source set.
 
     Absence-by-design and absence-by-failure are indistinguishable after the
     fact, so the contract makes the writer distinguish them beforehand.  Both
     directions of mismatch raise: a missing declared file is a failed capture,
     and an undeclared present file is a writer that lied about its sources.
+
+    `defaulted=True` marks a source set the *reader* supplied for a legacy
+    `session_start` that declared nothing, and it never raises.  R2's
+    declared-never-inferred rule binds the reader too: erroring because a
+    presumption disagrees with disk is the reader inferring that the session
+    had far audio and then treating its own inference as evidence of a fault.
+    A legacy session's source set is therefore **observed** — it is whatever is
+    on disk — and the caller keeps the `legacy_producer_default` warning to
+    mark the provenance (agent-mac's `sources_defaulted`).
+
+    Measured before this was written: of 175 local sessions with a transcript,
+    all 175 are legacy and 17 have no far audio in any form, so the strict
+    reading turns ~10% of a correct corpus into hard errors.
     """
-    declared = {SOURCE_FILES[name] for name in sources}
     present = {p.name for p in session_dir.iterdir() if p.suffix == ".wav"}
+    if defaulted:
+        return [name for name, filename in SOURCE_FILES.items() if filename in present]
+    declared = {SOURCE_FILES[name] for name in sources}
     if declared - present:
         raise ValueError(f"declared source with no WAV: {sorted(declared - present)}")
     if present - declared:
         raise ValueError(f"undeclared WAV present: {sorted(present - declared)}")
+    return list(sources)
 
 
 def _validate_remote_frame(message: dict) -> None:
@@ -204,8 +224,15 @@ def _sweep_once(session_dir: Path, record: dict) -> bool:
             # all: one torn append inside a multi-byte character fails the
             # decode for the entire file, and if that collapses to "no events"
             # the sweep gives a cleanly-closed session a second terminal
-            # record (agent-ios, `1c81bb8`). Parse per line, and never let a
-            # decode failure present as an empty result.
+            # record (agent-ios, `1c81bb8`).
+            #
+            # This model decodes as one blob and *holds*; the iOS
+            # implementation reads bytes and parses per line, so it recovers
+            # the readable events instead. Both satisfy the contract, which
+            # forbids a decode failure presenting as an empty result — it does
+            # not require recovery. Stated because the difference is invisible
+            # from the test, and a reader who assumes the Swift behaviour here
+            # would be assuming a per-line parse that is not in this file.
             return False
         events = [json.loads(line) for line in text.splitlines() if line.strip()]
         if not any(event.get("terminal") is True for event in events):
@@ -282,6 +309,44 @@ class RemoteProducerDeclarationTests(TestCase):
             (session_dir / "audio_sys.wav").write_bytes(b"")
             with self.assertRaises(ValueError):
                 _validate_source_set(session_dir, ["near"])
+
+    def test_a_defaulted_source_set_never_raises_and_is_observed(self) -> None:
+        # The 17-of-175 case. A legacy `session_start` declared nothing, so
+        # `["near","far"]` is the reader's own guess; raising when disk
+        # disagrees is the reader inferring the session had far audio and then
+        # treating its own inference as evidence of a fault. R2's
+        # declared-never-inferred rule binds the reader, not only the writer.
+        import tempfile
+
+        (event,) = _read_jsonl("legacy_session_start.jsonl")
+        _, sources, warnings = _resolve_origin(event)
+        self.assertEqual(sources, ["near", "far"])
+        self.assertEqual(warnings, ["legacy_producer_default"])
+        defaulted = "legacy_producer_default" in warnings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = Path(tmp)
+            (session_dir / "audio.wav").write_bytes(b"")
+            # Strict reading would raise here — a "declared" far source with no
+            # WAV — and that is exactly what is outlawed.
+            observed = _validate_source_set(session_dir, sources, defaulted=defaulted)
+            self.assertEqual(observed, ["near"])
+
+        # The provenance survives: a consumer can still tell a presumption from
+        # a declaration, which is the whole reason the default is surfaced.
+        self.assertTrue(defaulted)
+
+    def test_the_relaxation_does_not_reach_a_declared_source_set(self) -> None:
+        # Guard against the obvious over-correction. A producer that declared
+        # far and produced none is still a failed capture, and nothing about
+        # the legacy rule touches it.
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = Path(tmp)
+            (session_dir / "audio.wav").write_bytes(b"")
+            with self.assertRaises(ValueError):
+                _validate_source_set(session_dir, ["near", "far"], defaulted=False)
 
 
 class TerminalMetricsTests(TestCase):
