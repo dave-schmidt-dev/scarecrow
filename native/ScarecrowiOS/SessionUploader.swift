@@ -1,0 +1,449 @@
+import CryptoKit
+import Foundation
+
+/// The phone's half of T0–T7, with CloudKit behind a seam.
+///
+/// Everything here is decisions: what may be written down and when, what is
+/// safe to delete, what a silence means.  None of it is CloudKit, and that is
+/// deliberate — no CloudKit operation can be executed in a simulator, so a
+/// coordinator that talked to `CKDatabase` directly would be a coordinator
+/// whose logic is unprovable until it runs on a device against a real account.
+/// The adapter that does talk to CloudKit holds no branches, so there is
+/// nothing in it for a test to have caught.
+
+// MARK: - What a transport has to be able to answer
+
+/// Whether a record is there.  Three-valued because "the query failed" is not
+/// "the record is absent", and treating it as absence re-uploads 45 MiB in the
+/// good case and, in a design that deleted on absence, destroys a chunk in the
+/// bad one.
+public enum RecordLookup: Equatable, Sendable {
+    case present
+    case absent
+    case unavailable(String)
+}
+
+/// T5's acknowledgment, with the same split.  `notYet` is a fact about the Mac;
+/// `unavailable` is a fact about the network, and only the first one is
+/// evidence about the transfer.
+public enum AcknowledgmentLookup: Equatable, Sendable {
+    case acknowledged(manifestDigest: String)
+    case notYet
+    case unavailable(String)
+}
+
+public enum TransportRefusal: Error, Equatable, Sendable {
+    /// T7.  Not a transient — no backoff clears it, only the user can.
+    case quotaExceeded
+    case unavailable(String)
+    case failed(String)
+}
+
+/// The record names both sides derive rather than discover.
+///
+/// Server-generated ids would make a hand-off unreconcilable: after an app
+/// exit the phone has to ask "is chunk 7 already there", and it can only ask
+/// cheaply if it can name the record without having kept anything.  Derived
+/// names also make a blind re-upload an overwrite rather than a second copy
+/// billed against the user's quota (T7).
+public enum UploadNaming {
+    public static func manifestRecordName(sessionID: String) -> String { "manifest-\(sessionID)" }
+    public static func chunkRecordName(sessionID: String, n: Int) -> String { "chunk-\(sessionID)-\(n)" }
+}
+
+public protocol ChunkTransport: Sendable {
+    /// - Parameter onPersisted: called when CloudKit has begun storing callbacks
+    ///   for the operation, and never after it completes.  This is the *only*
+    ///   moment at which the phone may write down that an upload exists (T0.1);
+    ///   before it, the true statement is "an upload may or may not exist".
+    func saveManifest(
+        _ manifest: SessionManifest,
+        json: Data,
+        onPersisted: @Sendable (String) -> Void
+    ) async throws
+
+    func saveChunk(
+        _ n: Int,
+        at url: URL,
+        sessionID: String,
+        onPersisted: @Sendable (String) -> Void
+    ) async throws
+
+    func chunkExists(_ n: Int, sessionID: String) async -> RecordLookup
+    func acknowledgment(sessionID: String) async -> AcknowledgmentLookup
+
+    /// T5: only after the Mac's positive record, and never to reclaim quota
+    /// mid-transfer.
+    func deleteUploaded(sessionID: String) async throws
+}
+
+// MARK: - What the phone writes down
+
+/// Three-valued for the reason everything in this repo is three-valued: a
+/// hand-off whose completion the app never saw is neither "not started" nor
+/// "done", and the process not existing is how that state is represented.
+public enum RecordProgress: Equatable, Sendable, Codable {
+    case notStarted
+    case handedOff(operationID: String)
+    case confirmed
+}
+
+/// Persisted next to the staged chunks, not inside the session's staging
+/// directory — that directory is pruned the moment it holds no chunks, so it
+/// cannot be resume state.  The ledger is the only source.
+public struct UploadLedger: Equatable, Sendable, Codable {
+    public var sessionID: String
+    /// SHA-256 of the manifest JSON.  Identifies *which seal* this ledger is
+    /// about: a session resealed after its bytes changed is a different upload,
+    /// and reusing the old chunk states would confirm chunks that no longer
+    /// describe anything.
+    public var manifestDigest: String
+    public var chunkBytes: Int
+    public var totalBytes: Int
+    public var manifest: RecordProgress
+    public var chunks: [RecordProgress]
+    public var acknowledged: Bool
+
+    init(manifest: SessionManifest, digest: String) {
+        self.sessionID = manifest.sessionID
+        self.manifestDigest = digest
+        self.chunkBytes = manifest.chunkBytes
+        self.totalBytes = manifest.totalBytes
+        self.manifest = .notStarted
+        self.chunks = Array(repeating: .notStarted, count: manifest.chunkCount)
+        self.acknowledged = false
+    }
+
+    func size(ofChunk n: Int) -> Int {
+        let start = n * chunkBytes
+        return min(chunkBytes, max(0, totalBytes - start))
+    }
+
+    /// Bytes this session may be occupying in the user's iCloud right now.
+    ///
+    /// A handed-off chunk counts.  It may or may not have landed, and a cap
+    /// whose job is to protect somebody else's storage has to assume the
+    /// direction that spends it.
+    public var residentBytes: Int {
+        chunks.indices.reduce(0) { total, n in
+            chunks[n] == .notStarted ? total : total + size(ofChunk: n)
+        }
+    }
+}
+
+// MARK: - What the user is told
+
+public enum UploadPause: Equatable, Sendable {
+    /// T7.  The transfer is paused, the recording is safe on the phone, and
+    /// iCloud storage needs the user's attention.
+    case quotaExceeded
+    /// Holding sessions locally rather than pushing further into the pool that
+    /// also holds their backups and photos.  Local storage is ours to fill.
+    case residentCapReached(bytes: Int, cap: Int)
+    case transportUnavailable(String)
+    /// The Mac acknowledged a *different* seal of this session id.  Nothing is
+    /// deleted and nothing is presumed; a collision is surfaced, not resolved.
+    case acknowledgmentMismatch(theirs: String, ours: String)
+}
+
+public enum UploadProgress: Equatable, Sendable {
+    case sealing(ArchiveProgress)
+    case uploadingManifest(sessionID: String)
+    case uploadingChunk(n: Int, of: Int, sessionID: String)
+    case resumedWithoutReupload(chunk: Int, sessionID: String)
+    case resealed(sessionID: String)
+    case waitingForAcknowledgment(sessionID: String)
+    /// INV-6.  Consenting to cellular upload is not consenting to an unbounded
+    /// number of gigabytes, so the volume is reported as it accrues rather than
+    /// discovered on a bill.
+    case cellularBytes(Int)
+    case paused(UploadPause)
+    case acknowledged(sessionID: String)
+}
+
+public enum UploadOutcome: Equatable, Sendable {
+    case notEligible(ArchiveRefusal)
+    /// Every chunk is confirmed and the Mac has not spoken yet.  Not success:
+    /// T5 says nothing is released until the acknowledgment, and there is no
+    /// time-based fallback that turns this into success later.
+    case uploaded(sessionID: String)
+    case acknowledged(sessionID: String)
+    case paused(UploadPause)
+    case failed(String)
+    case cancelled
+}
+
+// MARK: - The coordinator
+
+public actor SessionUploader {
+    /// No number for this exists in T7, so this is an assumption, stated: two
+    /// gibibytes is a handful of sessions' worth of backlog — enough that a Mac
+    /// away for a weekend keeps flowing, small enough that a Mac gone for a
+    /// month cannot quietly consume an iCloud tier.  A parameter, like
+    /// `chunkBytes`, because the right number is a device-and-account question.
+    public static let defaultResidentByteCap = 2 * 1024 * 1024 * 1024
+
+    private let transport: ChunkTransport
+    private let staging: URL
+    private let residentByteCap: Int
+    private let isExpensivePath: @Sendable () -> Bool
+    private let onStatus: @Sendable (UploadProgress) -> Void
+    private var cellularBytesSent = 0
+
+    /// - Parameter isExpensivePath: no default.  A default of `false` would be
+    ///   a lie on a phone, and the property that decides whether a background
+    ///   daemon spends metered data is assigned at the construction site for
+    ///   the same reason `allowsCellularAccess` is.
+    public init(
+        transport: ChunkTransport,
+        staging: URL,
+        residentByteCap: Int = SessionUploader.defaultResidentByteCap,
+        isExpensivePath: @escaping @Sendable () -> Bool,
+        onStatus: @escaping @Sendable (UploadProgress) -> Void
+    ) {
+        self.transport = transport
+        self.staging = staging
+        self.residentByteCap = residentByteCap
+        self.isExpensivePath = isExpensivePath
+        self.onStatus = onStatus
+    }
+
+    /// Seals `session` if it is eligible and moves it as far along the transfer
+    /// as this run can take it.  Safe to call again on the same session: every
+    /// step is either resumed from the ledger or idempotent by record name.
+    public func upload(session: URL) async -> UploadOutcome {
+        switch SessionArchive.eligibility(of: session) {
+        case let .failure(refusal):
+            return .notEligible(refusal)
+        case .success:
+            break
+        }
+
+        let manifest: SessionManifest
+        let json: Data
+        do {
+            manifest = try SessionArchive.seal(
+                session: session,
+                onProgress: { [onStatus] in onStatus(.sealing($0)) },
+                isCancelled: { Task.isCancelled }
+            )
+            json = try manifest.jsonData()
+        } catch ArchiveRefusal.cancelled {
+            return .cancelled
+        } catch let refusal as ArchiveRefusal {
+            return .notEligible(refusal)
+        } catch {
+            return .failed("\(error)")
+        }
+
+        let digest = SessionArchive.hex(SHA256.hash(data: json))
+        var ledger = loadLedger(sessionID: manifest.sessionID, matching: digest)
+            ?? UploadLedger(manifest: manifest, digest: digest)
+
+        switch await transport.acknowledgment(sessionID: manifest.sessionID) {
+        case let .acknowledged(theirs) where theirs == digest:
+            return await settle(&ledger)
+        case let .acknowledged(theirs):
+            let pause = UploadPause.acknowledgmentMismatch(theirs: theirs, ours: digest)
+            onStatus(.paused(pause))
+            return .paused(pause)
+        case .notYet, .unavailable:
+            // An unreachable Mac is not a fact about the transfer.  Carry on:
+            // every save is an overwrite by derived name, so re-running costs
+            // bandwidth and never a duplicate.
+            break
+        }
+
+        if let pause = capExceeded(by: ledger) {
+            onStatus(.paused(pause))
+            return .paused(pause)
+        }
+
+        do {
+            try await sendManifest(manifest, json: json, ledger: &ledger)
+            for n in ledger.chunks.indices {
+                if Task.isCancelled { return .cancelled }
+                try await sendChunk(n, of: manifest, from: session, ledger: &ledger)
+            }
+        } catch TransportRefusal.quotaExceeded {
+            onStatus(.paused(.quotaExceeded))
+            return .paused(.quotaExceeded)
+        } catch let TransportRefusal.unavailable(reason) {
+            onStatus(.paused(.transportUnavailable(reason)))
+            return .paused(.transportUnavailable(reason))
+        } catch ArchiveRefusal.cancelled {
+            return .cancelled
+        } catch {
+            return .failed("\(error)")
+        }
+
+        onStatus(.waitingForAcknowledgment(sessionID: manifest.sessionID))
+        switch await transport.acknowledgment(sessionID: manifest.sessionID) {
+        case let .acknowledged(theirs) where theirs == digest:
+            return await settle(&ledger)
+        case let .acknowledged(theirs):
+            let pause = UploadPause.acknowledgmentMismatch(theirs: theirs, ours: digest)
+            onStatus(.paused(pause))
+            return .paused(pause)
+        case .notYet, .unavailable:
+            return .uploaded(sessionID: manifest.sessionID)
+        }
+    }
+
+    // MARK: - Steps
+
+    private func sendManifest(
+        _ manifest: SessionManifest,
+        json: Data,
+        ledger: inout UploadLedger
+    ) async throws {
+        guard ledger.manifest != .confirmed else { return }
+        onStatus(.uploadingManifest(sessionID: manifest.sessionID))
+        let sessionID = manifest.sessionID
+        let staging = staging
+        try await transport.saveManifest(manifest, json: json) { [ledger] operationID in
+            // Synchronously, inside the callback: the app may not exist by the
+            // time the await returns.
+            var written = ledger
+            written.manifest = .handedOff(operationID: operationID)
+            SessionUploader.write(written, sessionID: sessionID, in: staging)
+        }
+        ledger.manifest = .confirmed
+        save(ledger)
+    }
+
+    private func sendChunk(
+        _ n: Int,
+        of manifest: SessionManifest,
+        from session: URL,
+        ledger: inout UploadLedger
+    ) async throws {
+        switch ledger.chunks[n] {
+        case .confirmed:
+            return
+        case .handedOff:
+            // The cheap question the derived record name buys.  `absent` and
+            // `unavailable` both re-upload; only `present` skips, so a failed
+            // lookup costs bandwidth rather than a missing chunk.
+            if case .present = await transport.chunkExists(n, sessionID: manifest.sessionID) {
+                ledger.chunks[n] = .confirmed
+                save(ledger)
+                onStatus(.resumedWithoutReupload(chunk: n, sessionID: manifest.sessionID))
+                return
+            }
+        case .notStarted:
+            break
+        }
+
+        onStatus(.uploadingChunk(n: n, of: manifest.chunkCount, sessionID: manifest.sessionID))
+        let url = try SessionArchive.materialiseChunk(
+            n, of: manifest, from: session, into: staging,
+            isCancelled: { Task.isCancelled }
+        )
+        let sessionID = manifest.sessionID
+        let staging = staging
+        do {
+            try await transport.saveChunk(n, at: url, sessionID: sessionID) { [ledger] operationID in
+                var written = ledger
+                written.chunks[n] = .handedOff(operationID: operationID)
+                SessionUploader.write(written, sessionID: sessionID, in: staging)
+            }
+        } catch {
+            // The save failed, so nothing will read the file: discarding it is
+            // safe here and only here.  A hand-off that the app exits during
+            // leaves the chunk on disk, which is required — CloudKit reads the
+            // `fileURL` at a time it chooses, not at hand-off.
+            SessionArchive.discardChunk(n, of: manifest, in: staging)
+            throw error
+        }
+        ledger.chunks[n] = .confirmed
+        save(ledger)
+        SessionArchive.discardChunk(n, of: manifest, in: staging)
+        countCellular(ledger.size(ofChunk: n))
+    }
+
+    /// The acknowledgment arrived: iCloud's copies of the chunks may go.
+    ///
+    /// The *session* stays.  T5 releases the uploaded chunks, not the
+    /// recording, and nothing here deletes a local recording for any reason —
+    /// not after an acknowledgment, not under storage pressure, not to make
+    /// room in a quota.
+    private func settle(_ ledger: inout UploadLedger) async -> UploadOutcome {
+        ledger.acknowledged = true
+        save(ledger)
+        do {
+            try await transport.deleteUploaded(sessionID: ledger.sessionID)
+        } catch {
+            // The acknowledgment stands regardless: failing to tidy iCloud is
+            // not a reason to re-upload, and the ledger already says so.
+        }
+        onStatus(.acknowledged(sessionID: ledger.sessionID))
+        return .acknowledged(sessionID: ledger.sessionID)
+    }
+
+    private func countCellular(_ bytes: Int) {
+        guard isExpensivePath() else { return }
+        cellularBytesSent += bytes
+        onStatus(.cellularBytes(cellularBytesSent))
+    }
+
+    // MARK: - The cap
+
+    /// T7's transient bound.  Counts every *other* unacknowledged session's
+    /// resident bytes, plus what this one would add if it ran to completion —
+    /// the question is whether starting is safe, so the whole session is
+    /// weighed rather than the next chunk.
+    private func capExceeded(by ledger: UploadLedger) -> UploadPause? {
+        let others = otherLedgers(excluding: ledger.sessionID)
+            .filter { !$0.acknowledged }
+            .reduce(0) { $0 + $1.residentBytes }
+        let prospective = others + ledger.totalBytes
+        guard prospective > residentByteCap else { return nil }
+        return .residentCapReached(bytes: prospective, cap: residentByteCap)
+    }
+
+    // MARK: - Ledger IO
+
+    private static func ledgerURL(sessionID: String, in staging: URL) -> URL {
+        staging.appendingPathComponent("\(sessionID).upload.json")
+    }
+
+    private static func write(_ ledger: UploadLedger, sessionID: String, in staging: URL) {
+        guard let data = try? JSONEncoder().encode(ledger) else { return }
+        try? FileManager.default.createDirectory(
+            at: staging, withIntermediateDirectories: true,
+            attributes: RecordingsLocation.directoryAttributes
+        )
+        try? data.write(to: ledgerURL(sessionID: sessionID, in: staging), options: .atomic)
+    }
+
+    private func save(_ ledger: UploadLedger) {
+        SessionUploader.write(ledger, sessionID: ledger.sessionID, in: staging)
+    }
+
+    /// Returns the stored ledger only if it describes the seal in hand.  A
+    /// digest that has moved means the session's bytes changed, and the old
+    /// chunk states describe chunks that no longer exist.
+    private func loadLedger(sessionID: String, matching digest: String) -> UploadLedger? {
+        let url = SessionUploader.ledgerURL(sessionID: sessionID, in: staging)
+        guard let data = try? Data(contentsOf: url),
+              let ledger = try? JSONDecoder().decode(UploadLedger.self, from: data)
+        else { return nil }
+        guard ledger.manifestDigest == digest else {
+            onStatus(.resealed(sessionID: sessionID))
+            return nil
+        }
+        return ledger
+    }
+
+    private func otherLedgers(excluding sessionID: String) -> [UploadLedger] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: staging.path)) ?? []
+        return names.filter { $0.hasSuffix(".upload.json") }.compactMap { name in
+            guard let data = try? Data(contentsOf: staging.appendingPathComponent(name)),
+                  let ledger = try? JSONDecoder().decode(UploadLedger.self, from: data),
+                  ledger.sessionID != sessionID
+            else { return nil }
+            return ledger
+        }
+    }
+}
