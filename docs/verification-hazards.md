@@ -964,6 +964,51 @@ audits a result that matches the hypothesis:
     the only reason its output is evidence.  Same shape as the pbxproj mutation
     that reported success and changed nothing, and as 14 through 16.
 
+37. **An instrument can be blind in one region and correct everywhere else,
+    and the blind region is where you were about to write the assertion.**
+    `BacklogViews.swift` sat at 0/270, and the Mac side had already proved that
+    reflection over a constructed SwiftUI view value finds the string
+    `.accessibilityIdentifier` stores inside its modifier.  Porting it to the
+    backlog screen looked like transcription.
+
+    It nearly was.  Eight of the nine identifiers are found exactly as expected.
+    The ninth, `delete`, lives inside `.swipeActions`, which SwiftUI does not
+    materialise during reflection — so the walk returns a set without it from a
+    state holding a plainly deletable entry, at every depth cap tried (20, 40,
+    60, 120).  The intended assertion was that `delete` is *absent* for a
+    non-deletable row.  That assertion passes.  It would have passed against a
+    row that was deletable, against a screen with the condition deleted, and
+    against a `BacklogView` that had never rendered a swipe action in its life.
+
+    This is 14 through 16 again, but the new part is what makes it harder to
+    catch than any of them.  Those were instruments that saw *nothing* and gave
+    a uniform answer.  This one sees eight things correctly, and those eight
+    right answers are precisely what vouches for the ninth.  A wholly blind
+    instrument announces itself the first time you look at its output; a
+    partially blind one hands you a mostly-correct report and hides the gap in
+    the region you cannot check by reading it.
+
+    What separated them was cheap and had to come first: before writing a single
+    absence case, construct one state where every identifier *should* be present
+    and assert each is found.  Presence is falsifiable by the instrument's own
+    blindness — absence is not.  The general rule is that **an absence assertion
+    is only evidence once the same instrument has been shown capable of
+    observing the corresponding presence**, and the order matters, because
+    afterwards there is nothing in the output to tell the two apart.
+
+    The entry is filed rather than the case being quietly dropped, because the
+    tempting repair was to keep the assertion.  It is green, it reads correctly,
+    it would survive review, and it guards nothing.
+
+    Worth reading next to the Mac side's finding the same hour, which is the
+    same asymmetry approached from the other end: an early exit that stops at
+    the first match is sound for a presence claim and unsound for an absence
+    one, because stopping early cannot prove nothing is there.  That one is
+    about the walk being *cut short*; this one is about the walk being *unable
+    to enter*.  Both land on the same rule — with this instrument, presence is
+    the claim that can be trusted on its own, and every absence claim owes a
+    demonstration that the corresponding presence is observable.
+
 **14, 15 and 16 are one hazard seen three ways**, and the thread is worth naming
 because it is the part that predicts the next one.  In each, the instrument
 returned something *plausible* while not looking at the subject: the `elif`
