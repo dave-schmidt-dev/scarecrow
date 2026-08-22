@@ -200,16 +200,33 @@ public enum SessionRecovery {
     }
 
     /// The type of the transcript's terminal record, or nil if it has none.
+    ///
+    /// R5.1's guard is "append only if no terminal record is already present",
+    /// and reading only the final line answers a narrower question: whether the
+    /// *last* line is terminal.  The two differ whenever anything follows the
+    /// terminal record — a torn append, or any writer added later — and they
+    /// differ in the damaging direction, because the sweep would then append a
+    /// second terminal record to a session that closed cleanly, break R5
+    /// clause 2, and report a complete session as abandoned.  Nothing here
+    /// appends after `session_metrics` today; the guard is what "exactly one"
+    /// rests on, so it should not also rest on that staying true.  Scanned
+    /// backward because the terminal record is the last line in every case
+    /// that is not a defect.
     private static func terminalRecordType(in directory: URL) -> String? {
         let transcript = directory.appendingPathComponent("transcript.jsonl")
         guard let text = try? String(contentsOf: transcript, encoding: .utf8) else { return nil }
-        guard let last = text.split(separator: "\n").last,
-              let event = try? JSONSerialization.jsonObject(with: Data(last.utf8)) as? [String: Any],
-              event["terminal"] as? Bool == true,
-              let type = event["type"] as? String,
-              type == "session_metrics" || type == "session_abandoned"
-        else { return nil }
-        return type
+        for line in text.split(separator: "\n").reversed() {
+            // An unrecognised terminal type still counts as a terminal record
+            // present.  The sweep is not entitled to adjudicate a type it does
+            // not know, and adding a second one is the only move that makes an
+            // already-odd transcript worse.
+            guard let event = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  event["terminal"] as? Bool == true,
+                  let type = event["type"] as? String
+            else { continue }
+            return type
+        }
+        return nil
     }
 
     private static func iso8601(_ date: Date) -> String {

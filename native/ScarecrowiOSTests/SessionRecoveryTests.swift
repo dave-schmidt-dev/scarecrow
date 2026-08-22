@@ -168,6 +168,34 @@ final class SessionRecoveryTests: XCTestCase {
         )
     }
 
+    /// The guard R5.1 states is "no terminal record is already present", not
+    /// "the last line is terminal".  A torn append after a clean close makes
+    /// the two disagree, and reading only the last line disagrees the damaging
+    /// way: a second terminal record, and a completed session reported as
+    /// abandoned.
+    func testATornAppendAfterACleanCloseDoesNotProduceASecondTerminalRecord() throws {
+        let directory = try makeSession("2026-08-21_12-05-00")
+        let transcript = directory.appendingPathComponent("transcript.jsonl")
+        try #"""
+        {"type":"session_start","schema_version":1}
+        {"type":"session_metrics","schema_version":1,"terminal":true}
+        {"type":"transcript","tex
+        """#.write(to: transcript, atomically: true, encoding: .utf8)
+
+        let reclaimed = SessionRecovery.sweep(recordingsRoot: root)
+
+        XCTAssertEqual(reclaimed.first?.disposition, .alreadyTerminal)
+        XCTAssertTrue(try XCTUnwrap(reclaimed.first).hasTerminalMetrics)
+        let lines = try transcriptLines(in: directory)
+        XCTAssertEqual(lines.count, 3, "the sweep appended to a session that had already ended")
+        XCTAssertFalse(lines.contains { $0.contains("session_abandoned") })
+        // Already terminal, so the marker still goes: that is the
+        // died-between-metrics-and-marker case, and it is what the sweep is for.
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: directory.appendingPathComponent(".active").path)
+        )
+    }
+
     /// A start that never wrote a transcript is a failed start, not a session.
     /// Inventing one whose only event is terminal would produce a shape no
     /// reader should have to accept.
