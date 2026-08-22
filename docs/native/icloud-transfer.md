@@ -216,9 +216,14 @@ restrictive:
   and Network.framework's own doc comment in the SDK defines the second as an
   interface "in Low Data Mode".  Apple's support page settles that they are set
   separately — "You can turn on Low Data mode separately for cellular and
-  Wi-Fi", with per-network Wi-Fi steps — so *constrained but not expensive* is
-  reachable, and a predicate that ORs the two reports cellular spend for bytes
-  sent over Wi-Fi that cost nothing.
+  Wi-Fi", with per-network Wi-Fi steps.  **The MUST does not rest on how often
+  the two disagree, and deliberately so.**  Whether a Low Data Mode Wi-Fi path
+  actually reports expensive as false is a hardware observation nobody here has
+  made — it is in *Open questions* below, not asserted here, because this is the
+  one project where stating an unmeasured fact as a finding is the house defect.
+  The requirement stands on the collapse alone: two questions that can want
+  different answers must not share a predicate, and that is true even if the
+  system happened to move the two properties together on every device shipped.
 
   This is not covered by the usual "over-report rather than under-report"
   defence, and the distinction is worth being exact about, because that defence
@@ -241,6 +246,18 @@ restrictive:
   separated, and the one that feeds a user-facing cellular figure MUST be the
   narrow one.  Same defect family as the collapses recorded throughout this
   contract: one spelling for two conditions that want opposite answers.
+
+  **And the unknown path is ruled explicitly, because otherwise this clause
+  contradicts a defence that is correct.**  The monitor answers `expensive` by
+  default before it has reported, on the argument that an under-count is
+  invisible and an over-count can be questioned — sound reasoning, and it
+  collides head-on with the narrow predicate this clause requires.  The ruling
+  is that neither side wins by absorbing the other: bytes sent before the path
+  is known MUST NOT be silently added to the cellular total, and MUST NOT be
+  silently dropped from it.  The figure is not yet known, and says so — exactly
+  T13.2's discipline for a projection whose lookup failed, applied to a
+  measurement whose instrument has not reported.  Substituting a number in
+  either direction is the thing T13.2 already forbids one clause up.
 
 ## T1 — What is transferred is a sealed archive, never a directory
 
@@ -1195,6 +1212,16 @@ this list before provisioning the container.
   cannot see the second.
 
 ## Open questions
+
+- **Does a Low Data Mode Wi-Fi path report `nw_path_is_expensive` as false?**
+  The SDK's doc comment defines constrained as an interface "in Low Data Mode",
+  and Apple's support page states Low Data Mode is turned on separately for
+  cellular and Wi-Fi — but the header's wording for expensive is "considered
+  expensive to the user, such as, **but not limited to**, a cellular network",
+  which leaves the system room to report a data-sensitive interface as both.
+  Nothing above depends on the answer; the cellular-count MUST rests on the
+  collapse, not on the two properties disagreeing.  Settled by putting a phone
+  on a Low Data Mode Wi-Fi network and printing both.
 
 - **What `setAttributes([.modificationDate:])` does under
   `completeUntilFirstUserAuthentication` before first unlock.**  T12's pacing
