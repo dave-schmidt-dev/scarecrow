@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import unittest.mock
 from pathlib import Path
 
@@ -439,3 +441,64 @@ def test_a_start_time_of_zero_protects_rather_than_reaps(session_dir):
 # unadjusted value, and reading the private one on either side alone would
 # manufacture a mismatch on every ordinary session. Recorded so the next reader
 # knows the confirmer narrows this hazard rather than removing it.
+
+
+# --- The Migration Assistant residual: a marker NEWER than its PID's holder --
+
+
+def test_a_restored_marker_newer_than_its_pids_holder_reads_live(
+    recordings: Path, session_dir: Path
+):
+    """TASKS.md:104. The inherited-identity case the mtime rule cannot decide.
+
+    A restored Mac presents the old machine's `.device_id`, so its markers are
+    not foreign and fall through to the local PID check. Every other test here
+    ages the marker *below* its holder's start time, which is the
+    Migration-Assistant-during-setup shape: the target booted after the old Mac
+    wrote the marker, so every local process postdates it and the session is
+    correctly released.
+
+    Restoring onto a Mac that has been running for weeks inverts that. The
+    colliding PID is held by a process that started before the old machine's
+    last stamp, `create_time < mtime` holds, and the rule reports LIVE for a
+    process that provably did not write the marker -- this test spawns the
+    holder first and writes the marker afterwards, from the runner.
+
+    Pinned rather than fixed, and deliberately so. The cost is a directory
+    protected for as long as that holder runs -- disk, not a recording, which
+    is the direction the charter chooses. `owner_create_time` cannot close it
+    either: it is a confirmer, and a mismatch falls through to exactly this
+    rule by design.
+
+    Honest about its own weight: this kills no mutant the rest of the file
+    does not already kill. Both candidates were tried -- neutering the grace
+    comparison, and a `pid == os.getpid()` short-circuit -- and existing cases
+    caught each one. It earns its place as the only case built from a holder
+    that is a genuinely separate live process rather than the runner itself,
+    and as the executable form of a limitation that was otherwise recorded
+    only in prose, where nothing rechecks it when the rule changes.
+    """
+    holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        assert holder.pid != os.getpid(), "the holder must not be the marker's writer"
+        device_id = ensure_local_device_id(recordings)
+        marker = _marker(
+            session_dir,
+            pid=holder.pid,
+            owner_device={"kind": LOCAL_DEVICE_KIND, "id": device_id},
+        )
+
+        assert liveness(session_dir, recordings) != FOREIGN, (
+            "an inherited device id is indistinguishable from this machine's own"
+        )
+        assert liveness(session_dir, recordings) == LIVE
+
+        # Not vacuous: the verdict turns on the marker's mtime and nothing
+        # about the holder. Backdated below that same live PID's start time,
+        # the identical directory reads stale.
+        started = psutil.Process(holder.pid).create_time()
+        os.utime(marker, (started - 60, started - 60))
+        assert liveness(session_dir, recordings) == STALE
+    finally:
+        holder.terminate()
+        holder.wait(timeout=10)
