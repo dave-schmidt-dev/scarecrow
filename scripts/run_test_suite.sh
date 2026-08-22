@@ -213,6 +213,9 @@ done
 NATIVE_TARGET="native/ScarecrowMacTests"
 NATIVE_PASSED=0
 NATIVE_CASES=0
+NATIVE_DECLARED=0
+# shellcheck source=scripts/native_case_counts.sh
+. "$ROOT/scripts/native_case_counts.sh"
 
 if [ "$(uname -s)" = "Darwin" ] && command -v xcodebuild > /dev/null 2>&1; then
   native_log="$TMPDIR_LOGS/native-mac.log"
@@ -227,17 +230,37 @@ if [ "$(uname -s)" = "Darwin" ] && command -v xcodebuild > /dev/null 2>&1; then
     # Exit status cannot tell "every test passed" from "no test ran": a target
     # dropped from the scheme's test action, or a filter matching nothing, both
     # exit 0 over an empty run. Under -quiet there is no "Executed N tests"
-    # summary to parse, so the per-case lines are the only execution signal --
-    # require at least one, and print the count so a suite that quietly shrinks
-    # is visible rather than merely non-zero.
-    NATIVE_CASES=$(grep -cE '^Test case .+ passed' "$native_log" || true)
-    if [ "${NATIVE_CASES:-0}" -gt 0 ]; then
-      NATIVE_PASSED=1
-    else
+    # summary to parse, so the per-case lines are the only execution signal.
+    #
+    # Non-empty is not the same as complete, though, and a floor of one would
+    # still pass a suite that quietly went from eleven cases to one. A .swift
+    # file that exists on disk but was never added to the target's Compile
+    # Sources phase compiles nothing and runs nothing, and the only symptom is
+    # a smaller count. So compare against what the sources declare: the run has
+    # to account for every case, not merely for some.
+    NATIVE_CASES=$(native_ran_cases "$native_log")
+    NATIVE_DECLARED=$(native_declared_cases "$ROOT/$NATIVE_TARGET")
+    if [ "$(native_uses_swift_testing "$ROOT/$NATIVE_TARGET")" -ne 0 ]; then
+      echo "FAIL: $NATIVE_TARGET (uses swift-testing's @Test; this gate counts XCTest only)"
+      echo "  Both counters are blind to @Test, so they would agree while the new"
+      echo "  cases went unmeasured. Teach scripts/native_case_counts.sh to read"
+      echo "  swift-testing output before adding @Test cases here."
+      FAIL_FILES+=("$NATIVE_TARGET")
+      FAILED=1
+    elif [ "${NATIVE_CASES:-0}" -eq 0 ]; then
       echo "FAIL: $NATIVE_TARGET (xcodebuild exited 0 but ran no tests)"
       tail -60 "$native_log"
       FAIL_FILES+=("$NATIVE_TARGET")
       FAILED=1
+    elif [ "$NATIVE_CASES" -ne "$NATIVE_DECLARED" ]; then
+      echo "FAIL: $NATIVE_TARGET (declares $NATIVE_DECLARED cases, ran $NATIVE_CASES)"
+      echo "  A source file present on disk but absent from the target's Compile"
+      echo "  Sources build phase is the usual cause."
+      grep -E "^Test (case|suite) '" "$native_log" || true
+      FAIL_FILES+=("$NATIVE_TARGET")
+      FAILED=1
+    else
+      NATIVE_PASSED=1
     fi
   else
     echo "FAIL: $NATIVE_TARGET"
@@ -262,5 +285,5 @@ if [ "$FAILED" -ne 0 ]; then
   echo "${#FAIL_FILES[@]} failed, $TOTAL_PASSED passed (${#TEST_FILES[@]} files + $NATIVE_TARGET)"
   exit 1
 else
-  echo "$TOTAL_PASSED passed ($TOTAL_UNITS units: ${#TEST_FILES[@]} files + $NATIVE_TARGET, ${NATIVE_CASES:-0} cases)"
+  echo "$TOTAL_PASSED passed ($TOTAL_UNITS units: ${#TEST_FILES[@]} files + $NATIVE_TARGET, ${NATIVE_CASES:-0}/${NATIVE_DECLARED:-0} cases)"
 fi
