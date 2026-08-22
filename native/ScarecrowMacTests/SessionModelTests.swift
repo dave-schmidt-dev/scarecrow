@@ -796,43 +796,72 @@ final class SessionModelTests: XCTestCase {
     /// One walker for both questions asked of a control -- whether it is usable
     /// and what it does -- because they are the same search with different
     /// readings of the same node.
+    /// What a control's own modifier chain says about it, gathered on the way
+    /// down rather than searched for afterwards.
+    ///
+    /// `enabled` and `shortcut` both have to be carried, and for the same
+    /// reason: a modifier applied *outside* `.accessibilityIdentifier` is not in
+    /// the subtree the identifier hands back, so searching only that subtree
+    /// finds it exactly when it happens to have been written on the inside.
+    /// `shortcut` used to be searched for that way, and a mutant that moved
+    /// `.keyboardShortcut` one line below the identifier survived the suite.
+    private struct Control {
+        let content: Any
+        let enabled: Bool
+        let shortcut: KeyboardShortcut?
+    }
+
     private static func control(
-        _ identifier: String, in value: Any, enabled: Bool, depth: Int
-    ) -> (content: Any, enabled: Bool)? {
+        _ identifier: String, in value: Any, enabled: Bool,
+        shortcut: KeyboardShortcut?, depth: Int
+    ) -> Control? {
         guard depth <= depthCap else { return nil }
         let children = Array(Mirror(reflecting: value).children)
         let content = children.first { $0.label == "content" }?.value
         let modifier = children.first { $0.label == "modifier" }?.value
 
         if let content, let modifier {
-            let carried = applyingIsEnabled(modifier, to: enabled) ?? enabled
+            let carriedEnabled = applyingIsEnabled(modifier, to: enabled) ?? enabled
+            // The modifier chain runs outside-in, so the first shortcut seen on
+            // the way down is the outermost. Keep it; an inner one applied to
+            // the same control would be the same value in any code worth
+            // pinning, and preferring the outer one keeps this deterministic.
+            let carriedShortcut = shortcut ?? firstShortcut(modifier, depth: 0)
             if mentions(identifier, modifier, depth: 0) {
-                return (content, carried)
+                return Control(content: content, enabled: carriedEnabled, shortcut: carriedShortcut)
             }
-            if let hit = control(identifier, in: content, enabled: carried, depth: depth + 1) {
-                return hit
-            }
+            if let hit = control(
+                identifier, in: content, enabled: carriedEnabled,
+                shortcut: carriedShortcut, depth: depth + 1
+            ) { return hit }
         }
         if let view = value as? any View, let body = view.probeBody,
-            let hit = control(identifier, in: body, enabled: enabled, depth: depth + 1) {
-            return hit
-        }
+            let hit = control(
+                identifier, in: body, enabled: enabled, shortcut: shortcut, depth: depth + 1
+            ) { return hit }
         // Only skip the two labels that were actually followed above. A node can
         // carry a `content` child without a `modifier` one -- `VStack` reaches
         // its children through `_tree.content` -- and skipping `content`
         // unconditionally walked straight past every stacked control.
+        //
+        // Siblings reached here are *branches*, not ancestors, so neither
+        // `enabled` nor `shortcut` picks up anything from the chain above: a
+        // shortcut on Start must not be reported for Stop.
         let alreadyFollowed = content != nil && modifier != nil
         for child in children {
             if alreadyFollowed, child.label == "content" || child.label == "modifier" { continue }
-            if let hit = control(identifier, in: child.value, enabled: enabled, depth: depth + 1) {
-                return hit
-            }
+            if let hit = control(
+                identifier, in: child.value, enabled: enabled,
+                shortcut: shortcut, depth: depth + 1
+            ) { return hit }
         }
         return nil
     }
 
     private func usability(_ identifier: String, in view: Any) -> Usability {
-        guard let control = Self.control(identifier, in: view, enabled: true, depth: 0)
+        guard let control = Self.control(
+            identifier, in: view, enabled: true, shortcut: nil, depth: 0
+        )
         else { return .notFound }
         // `.disabled` may be written either side of `.accessibilityIdentifier`,
         // so the answer is every transform on the path combined. Order does not
@@ -853,7 +882,9 @@ final class SessionModelTests: XCTestCase {
     /// *press* on a disabled button, not a call to its closure. Usability is the
     /// separate question, asked separately above.
     private func action(_ identifier: String, in view: Any) -> (@MainActor () -> Void)? {
-        guard let control = Self.control(identifier, in: view, enabled: true, depth: 0)
+        guard let control = Self.control(
+            identifier, in: view, enabled: true, shortcut: nil, depth: 0
+        )
         else { return nil }
         return Self.firstAction(control.content, depth: 0)
     }
@@ -867,9 +898,11 @@ final class SessionModelTests: XCTestCase {
     /// shortcut as a plain stored `value`. So this one needs no closure trick --
     /// the walk just has to find it.
     private func shortcut(_ identifier: String, in view: Any) -> KeyboardShortcut? {
-        guard let control = Self.control(identifier, in: view, enabled: true, depth: 0)
+        guard let control = Self.control(
+            identifier, in: view, enabled: true, shortcut: nil, depth: 0
+        )
         else { return nil }
-        return Self.firstShortcut(control.content, depth: 0)
+        return control.shortcut ?? Self.firstShortcut(control.content, depth: 0)
     }
 
     private static func firstShortcut(_ value: Any, depth: Int) -> KeyboardShortcut? {
