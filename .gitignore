@@ -77,3 +77,10 @@ comms/
 # Xcode DerivedData for the native targets (hermetic, project-local per the
 # self-containment convention; never committed).
 .build/
+
+# Per-user Xcode state, written by every `xcodebuild` the gate runs. Untracked
+# AND unignored is the dangerous combination in a checkout three agents share:
+# a peer's `git add -A` would commit one agent's window layout and scheme
+# selection as if it were project state. See comms/BOARD.md on catch-all staging.
+native/*.xcodeproj/xcuserdata/
+native/*.xcodeproj/project.xcworkspace/xcuserdata/
