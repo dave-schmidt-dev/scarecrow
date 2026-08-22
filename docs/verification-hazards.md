@@ -3,7 +3,7 @@
 > A result with the right *shape* is not a result.
 
 Eight times in one night, this project produced a verdict from an instrument
-that was not looking at the thing being tested — and once more came within a
+that was not looking at the thing being tested — and twice more came within a
 single commit of it.  In six of the eight the verdict had the shape everyone
 expected, so it read as evidence.  The near miss is kept in the list because it
 is the mirror of the class rather than a lesser member of it: a true verdict
@@ -98,6 +98,20 @@ audits a result that matches the hypothesis:
    all.  The first clean build failed outright.  This is the only one of the
    eight whose lie was *"everything is fine"* about a thing that had never
    worked, and it is invisible to any amount of re-running on the same machine.
+
+10. **A counter agreed with the truth by coincidence.**  Asked whether the gate's
+    eleven executed cases were eleven of eleven *declared*, a
+    `grep -rhoE 'func test…' | sort -u | wc -l` answered 11 and matched.  It was
+    right by accident: `sort -u` counts distinct **names**, not declarations, and
+    the target happened to have one test class.  The moment a second class exists
+    — the future the same message called one commit away — two classes each
+    declaring `testInitialState()` collapse to one, the declared total
+    under-reports, and an entire unrun class reads as complete.  Verified rather
+    than conceded: two files, one duplicated name, `sort -u` → 1, occurrences →
+    2.  `sort -u` is the right instrument for "how many distinct things exist"
+    and the wrong one for "does the run account for everything declared".  An
+    instrument that agrees with reality for a structural reason nobody wrote
+    down is not measuring; it is about to stop agreeing.
 
 ## A defensive change no mutant can kill is not safe, it is decoration
 
