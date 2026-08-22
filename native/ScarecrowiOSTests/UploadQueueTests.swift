@@ -979,3 +979,171 @@ final class BacklogDeletionTests: XCTestCase {
         XCTAssertEqual(queued.first?.failures, 1)
     }
 }
+
+
+// MARK: - The record of what iCloud is still holding (T11)
+
+/// An orphan record is the only thing on the phone that knows a deleted
+/// session's chunks are occupying somebody's iCloud.  Everything here is about
+/// not losing it.
+final class OrphanRecordDurabilityTests: XCTestCase {
+    private var root: URL!
+    private var staging: URL!
+
+    override func setUpWithError() throws {
+        let unique = UUID().uuidString
+        root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("scarecrow-ios-orphan-\(unique)")
+        staging = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("scarecrow-ios-orphanstage-\(unique)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: root)
+        try? FileManager.default.removeItem(at: staging)
+    }
+
+    private final class Uploader: SessionUploading, @unchecked Sendable {
+        private(set) var released: [String] = []
+        var releaseOutcome: ReleaseOutcome = .released
+        func upload(session: URL) async -> UploadOutcome { .uploaded(sessionID: session.lastPathComponent) }
+        func release(sessionID: String) async -> ReleaseOutcome {
+            released.append(sessionID)
+            return releaseOutcome
+        }
+    }
+
+    private func makeQueue(_ uploader: Uploader) -> UploadQueue {
+        UploadQueue(uploader: uploader, recordingsRoot: root, staging: staging, onStatus: { _ in })
+    }
+
+    private func write(_ json: String, as name: String) throws {
+        try Data(json.utf8).write(to: staging.appendingPathComponent(name))
+    }
+
+    /// A record written by a build that did not have the fields this build has.
+    ///
+    /// The JSON is a literal on purpose and must stay one.  Producing the
+    /// fixture with today's `JSONEncoder` would write today's fields, so the
+    /// test would decode a record it had just made and prove nothing about the
+    /// version it claims to be about -- the tamper-that-did-not-apply hazard
+    /// wearing schema clothes.  These bytes are what an older phone actually
+    /// wrote, and they stay checked in even as the struct grows.
+    func testARecordFromAnEarlierBuildIsStillRead() async throws {
+        try write(
+            #"{"sessionID":"2026-08-18_09-00-00","residentBytes":94371840}"#,
+            as: "2026-08-18_09-00-00.orphan.json"
+        )
+
+        let found = await makeQueue(Uploader()).orphans()
+
+        XCTAssertEqual(found["2026-08-18_09-00-00"]?.residentBytes, 94_371_840)
+        XCTAssertEqual(
+            found["2026-08-18_09-00-00"]?.attempts, 0,
+            "a field the older build never wrote should default, not throw"
+        )
+    }
+
+    /// The one that used to be fatal: unreadable spelled the same as absent.
+    ///
+    /// `orphans()` decoded with `try?` and skipped what it could not parse, so a
+    /// corrupt record -- or any record written before a field was added -- did
+    /// not come back as "could not read this", it came back as no record at all.
+    /// `releaseOrphans` never saw it, and the chunks stayed in the user's iCloud
+    /// with nothing on the phone saying so.
+    func testARecordThisPhoneCannotParseIsNotForgotten() async throws {
+        try write("{ this is not json", as: "2026-08-18_09-00-00.orphan.json")
+
+        let found = await makeQueue(Uploader()).orphans()
+
+        XCTAssertNotNil(
+            found["2026-08-18_09-00-00"],
+            "an unreadable record was dropped, which is how an orphan is forgotten"
+        )
+        XCTAssertFalse(
+            found["2026-08-18_09-00-00"]?.lastReason.isEmpty ?? true,
+            "the user should be told the phone could not read its own record"
+        )
+    }
+
+    /// And it is not merely present in a dictionary: the release actually runs
+    /// for it, which is the only thing the record is for.
+    func testAnUnparseableRecordIsStillReleasedFromICloud() async throws {
+        try write("\u{0}\u{1}garbage", as: "2026-08-18_09-00-00.orphan.json")
+        let uploader = Uploader()
+
+        let cleared = await makeQueue(uploader).releaseOrphans()
+
+        XCTAssertEqual(uploader.released, ["2026-08-18_09-00-00"])
+        XCTAssertEqual(cleared, ["2026-08-18_09-00-00"])
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: staging.appendingPathComponent("2026-08-18_09-00-00.orphan.json").path
+            ),
+            "iCloud let go of it, so the record has nothing left to track"
+        )
+    }
+
+    /// The session id comes from the filename, so a record with nothing legible
+    /// in it still names the session it is about.
+    func testTheSessionIsNamedByTheFileEvenWhenTheContentsAreNot() async throws {
+        try write("", as: "2026-08-18_09-00-00.orphan.json")
+
+        let found = await makeQueue(Uploader()).orphans()
+
+        XCTAssertEqual(found["2026-08-18_09-00-00"]?.sessionID, "2026-08-18_09-00-00")
+    }
+
+    /// The half of `releaseOrphans` the success path never reaches.
+    ///
+    /// When iCloud lets go, the record is deleted and nothing is written, so a
+    /// test that only exercises the released arm goes green while the failure
+    /// arm quietly re-encodes the synthesized placeholder over the bytes it was
+    /// synthesized because it could not read -- turning "we do not know what
+    /// this is" into a record claiming an empty digest and zero resident bytes,
+    /// which is indistinguishable from a real orphan occupying nothing.
+    func testAFailedReleaseDoesNotOverwriteWhatItCouldNotRead() async throws {
+        let name = "2026-08-18_09-00-00.orphan.json"
+        let original = "{ truncated mid-writ"
+        try write(original, as: name)
+        let uploader = Uploader()
+        uploader.releaseOutcome = .failed("the network went away")
+
+        let cleared = await makeQueue(uploader).releaseOrphans()
+
+        XCTAssertEqual(cleared, [], "nothing was released")
+        XCTAssertEqual(
+            try String(contentsOf: staging.appendingPathComponent(name), encoding: .utf8),
+            original,
+            "the only copy of what iCloud is holding was replaced by a placeholder"
+        )
+    }
+
+    /// The other side of that guard, so it cannot silently stop updating every
+    /// record instead of only the unreadable ones.
+    func testAFailedReleaseStillCountsTheAttemptOnARecordItCouldRead() async throws {
+        let name = "2026-08-18_09-00-00.orphan.json"
+        try write(
+            #"""
+            {"sessionID":"2026-08-18_09-00-00","manifestDigest":"abc123",
+             "residentBytes":94371840,"attempts":1,"lastReason":"an earlier reason"}
+            """#,
+            as: name
+        )
+        let uploader = Uploader()
+        uploader.releaseOutcome = .failed("the network went away")
+        let queue = makeQueue(uploader)
+
+        _ = await queue.releaseOrphans()
+        let after = await queue.orphans()["2026-08-18_09-00-00"]
+
+        XCTAssertEqual(after?.attempts, 2)
+        XCTAssertEqual(after?.lastReason, "the network went away")
+        XCTAssertEqual(
+            after?.residentBytes, 94_371_840,
+            "updating the attempt count must not lose what the record was for"
+        )
+    }
+}

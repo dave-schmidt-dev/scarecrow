@@ -345,6 +345,66 @@ public actor UploadQueue {
         /// The last thing iCloud said.  Carried so a user asking why their
         /// storage has not come back gets the reason rather than a count.
         public var lastReason: String
+        /// True when this record was reconstructed from a filename because the
+        /// file's contents could not be read.
+        ///
+        /// Deliberately absent from `CodingKeys`, so it is never written and
+        /// never read back.  It is not a fact about the orphan; it is a fact
+        /// about *this process's* attempt to read the file, and a persisted
+        /// record asserting "I am unreadable" would be self-refuting -- it
+        /// would have had to be read to say so.  Keeping it in memory also
+        /// means it cannot participate in the schema problem the rest of this
+        /// struct exists to survive.
+        public var unreadable: Bool = false
+
+        /// Only the persisted fields.  `unreadable` is not one of them.
+        private enum CodingKeys: String, CodingKey {
+            case sessionID, manifestDigest, residentBytes, attempts, lastReason
+        }
+
+        init(
+            sessionID: String,
+            manifestDigest: String,
+            residentBytes: Int,
+            attempts: Int,
+            lastReason: String,
+            unreadable: Bool = false
+        ) {
+            self.sessionID = sessionID
+            self.manifestDigest = manifestDigest
+            self.residentBytes = residentBytes
+            self.attempts = attempts
+            self.lastReason = lastReason
+            self.unreadable = unreadable
+        }
+
+        /// Written by hand because the synthesized one would delete phones'
+        /// records the next time this struct gains a field.
+        ///
+        /// Swift's synthesized `init(from:)` throws `keyNotFound` on a missing
+        /// key even when the property has a default value -- verified against
+        /// this toolchain, not assumed, because the default *reads* like a
+        /// fallback and is not one.  Combined with the `try?` in `orphans()`,
+        /// which skips what it cannot decode, adding one field would silently
+        /// drop every orphan record already on a device: not "failed to read",
+        /// but absent from the dictionary, never retried, and the user's iCloud
+        /// left holding chunks with nothing on the phone recording that they
+        /// are there.  This struct's whole purpose is not to forget that.
+        ///
+        /// So every field but the session id is optional on the way in.  A
+        /// record from an older build decodes with the details it had; a record
+        /// from a newer build decodes with the fields this build understands.
+        public init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            sessionID = try values.decode(String.self, forKey: .sessionID)
+            manifestDigest = try values.decodeIfPresent(String.self, forKey: .manifestDigest) ?? ""
+            residentBytes = try values.decodeIfPresent(Int.self, forKey: .residentBytes) ?? 0
+            attempts = try values.decodeIfPresent(Int.self, forKey: .attempts) ?? 0
+            lastReason = try values.decodeIfPresent(String.self, forKey: .lastReason) ?? ""
+            // It decoded, so it was readable.  Stated rather than left to the
+            // property's default, because that is the whole claim.
+            unreadable = false
+        }
     }
 
     private func orphanURL(_ sessionID: String) -> URL {
@@ -355,10 +415,32 @@ public actor UploadQueue {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: staging.path)) ?? []
         var found: [String: OrphanedUpload] = [:]
         for name in names where name.hasSuffix(".orphan.json") {
-            guard let data = try? Data(contentsOf: staging.appendingPathComponent(name)),
-                  let entry = try? JSONDecoder().decode(OrphanedUpload.self, from: data)
-            else { continue }
-            found[entry.sessionID] = entry
+            let sessionID = String(name.dropLast(".orphan.json".count))
+            if let data = try? Data(contentsOf: staging.appendingPathComponent(name)),
+               let entry = try? JSONDecoder().decode(OrphanedUpload.self, from: data) {
+                found[entry.sessionID] = entry
+                continue
+            }
+            // The file existing is the fact; its contents are only the details.
+            //
+            // This used to `continue`, which spelled "this phone cannot read its
+            // own record" exactly like "there is no such record" -- and the
+            // consequence was not a missing detail but a forgotten orphan: gone
+            // from the dictionary, never passed to `releaseOrphans`, chunks left
+            // in the user's iCloud with nothing anywhere saying so.
+            //
+            // A record that cannot be parsed still names its session, because
+            // the session id is in the filename.  That is enough to keep asking
+            // iCloud to let the chunks go, which is the only thing the record is
+            // for.
+            found[sessionID] = OrphanedUpload(
+                sessionID: sessionID,
+                manifestDigest: "",
+                residentBytes: 0,
+                attempts: 0,
+                lastReason: "this phone could not read its own record of what iCloud is holding",
+                unreadable: true
+            )
         }
         return found
     }
@@ -404,6 +486,18 @@ public actor UploadQueue {
                 cleared.append(id)
                 onStatus(.releasedOrphan(sessionID: id))
             case let .failed(reason):
+                // A record we could not read is not rewritten.  `record` would
+                // be the placeholder `orphans()` synthesized, and encoding it
+                // would replace the one copy of what iCloud is holding with a
+                // manifest digest of "" and a resident count of 0 -- values
+                // indistinguishable from a real orphan that genuinely occupies
+                // nothing.  That is this file's own failure mode one step
+                // later: `orphans()` stopped forgetting, and this arm would
+                // launder the forgetting into a record that looks like a fact.
+                // The bytes stay as they are, in case a later build can read
+                // them; the filename is what keeps the retry reachable, and
+                // nothing here touches that.
+                guard !record.unreadable else { continue }
                 var updated = record
                 updated.attempts += 1
                 updated.lastReason = reason
