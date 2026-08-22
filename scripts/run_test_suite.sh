@@ -211,6 +211,7 @@ done
 #     against the same sources that pass in seconds from the default location.
 NATIVE_TARGET="native/ScarecrowMacTests"
 NATIVE_PASSED=0
+NATIVE_CASES=0
 
 if [ "$(uname -s)" = "Darwin" ] && command -v xcodebuild > /dev/null 2>&1; then
   native_log="$TMPDIR_LOGS/native-mac.log"
@@ -222,7 +223,21 @@ if [ "$(uname -s)" = "Darwin" ] && command -v xcodebuild > /dev/null 2>&1; then
       -scheme ScarecrowMac \
       -destination 'platform=macOS,arch=arm64' \
       -quiet > "$native_log" 2>&1; then
-    NATIVE_PASSED=1
+    # Exit status cannot tell "every test passed" from "no test ran": a target
+    # dropped from the scheme's test action, or a filter matching nothing, both
+    # exit 0 over an empty run. Under -quiet there is no "Executed N tests"
+    # summary to parse, so the per-case lines are the only execution signal --
+    # require at least one, and print the count so a suite that quietly shrinks
+    # is visible rather than merely non-zero.
+    NATIVE_CASES=$(grep -cE '^Test case .+ passed' "$native_log" || true)
+    if [ "${NATIVE_CASES:-0}" -gt 0 ]; then
+      NATIVE_PASSED=1
+    else
+      echo "FAIL: $NATIVE_TARGET (xcodebuild exited 0 but ran no tests)"
+      tail -60 "$native_log"
+      FAIL_FILES+=("$NATIVE_TARGET")
+      FAILED=1
+    fi
   else
     echo "FAIL: $NATIVE_TARGET"
     tail -60 "$native_log"
@@ -246,5 +261,5 @@ if [ "$FAILED" -ne 0 ]; then
   echo "${#FAIL_FILES[@]} failed, $TOTAL_PASSED passed (${#TEST_FILES[@]} files + $NATIVE_TARGET)"
   exit 1
 else
-  echo "$TOTAL_PASSED passed ($TOTAL_UNITS units: ${#TEST_FILES[@]} files + $NATIVE_TARGET)"
+  echo "$TOTAL_PASSED passed ($TOTAL_UNITS units: ${#TEST_FILES[@]} files + $NATIVE_TARGET, ${NATIVE_CASES:-0} cases)"
 fi
