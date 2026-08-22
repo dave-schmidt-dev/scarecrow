@@ -6,6 +6,10 @@ import Combine
 /// `CaseIterable` so the view tests can assert *every* phase renders and has its
 /// own label, and so a seventh phase fails those tests until someone gives it
 /// one, rather than quietly rendering as whatever the switch falls through to.
+/// The conformance is public whether or not that is wanted: Swift rejects
+/// `internal extension SessionPhase: CaseIterable {}` outright. Nothing is
+/// exported by it today — `ScarecrowCore` is a source folder compiled into the
+/// app targets, not a framework, so there is no module boundary to cross.
 public enum SessionPhase: Equatable, Sendable, CaseIterable {
     case ready
     case idle
