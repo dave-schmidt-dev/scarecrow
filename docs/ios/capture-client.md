@@ -386,6 +386,71 @@ being cleared — CloudKit documents no maximum asset size, and the reason to
 chunk is resumable, granularly attributable failure.  Nothing here may treat
 the number as a constraint, and nothing may compute a "we fit" check against it.
 
+### Sealing: two passes, and the contract picks the split
+
+`SessionArchive` implements the sender's half of T1–T3.  It is two passes, and
+that is not a performance choice — T3 requires the manifest to be uploaded
+before any chunk, and the manifest declares a SHA-256 for **every** chunk.  All
+of them must therefore exist before chunk 0 is sent, which rules out a fused
+hash-and-upload walk outright.
+
+- **Pass 1, `seal`.** Streams the virtual concatenation once, computing the
+  per-file digests and the per-chunk digests together, and materialises nothing.
+  Peak extra storage: zero.
+- **Pass 2, `materialiseChunk`.** Writes one chunk; the caller uploads it, then
+  discards it before asking for the next.  Peak extra storage: one chunk.
+
+The storage arithmetic is why the second pass is one-at-a-time rather than a
+batch.  Materialising a whole session's chunks up front doubles its footprint on
+a device where T5 forbids deleting a recording to reclaim space — the phone
+would run out of room with no permitted way to make any.
+
+A chunk is written to a `.partial` name and renamed only once whole, so a file
+under the staging name is always a complete chunk: a crash mid-write leaves
+something nothing will upload rather than a short chunk everything will.  Its
+digest is then re-read and checked against the manifest before the rename, which
+catches a storage fault on the device instead of after 45 MiB has crossed the
+network.
+
+Staging is **not** under the recordings root — the sweep and the cleanup path
+walk that directory and neither knows what a chunk is — and not under `Caches`,
+where the system may evict a file at any moment and the disappearance would be
+reported as a transfer failure rather than as the eviction it was.
+
+Files are ordered by name.  The order is the sender's free choice *because* T3
+gives every file an explicit `offset` and the receiver reassembles from those
+rather than re-deriving a sequence; sorting rather than taking directory order
+is what makes two seals of one session produce a byte-identical manifest, which
+is what makes "chunk 3 is already uploaded" mean anything after a resume.
+
+Hidden files are listed, not skipped.  T3 makes the manifest exhaustive on the
+receiving side, so anything quietly omitted here is a file that never transfers
+and that nothing reports.
+
+**Eligibility is its own predicate, and deliberately not the sweep's.**  The two
+share a reader — one piece of code knows how to find a `terminal: true` record
+in a transcript — and share no verdict, because the sweep's guard errs toward
+not *writing* and this one errs toward not *sending*.  An unrecognised terminal
+type is accepted: the type says how a session ended, not whether it did, and
+only the second question is this predicate's.  Refusing would strand a session
+written by a newer build on the phone permanently, in exchange for nothing,
+since the receiver reads the transcript itself and is the one that adjudicates
+what the session is.
+
+The two sweep outcomes that leave a session held — a failed abandonment record
+and an unreadable transcript — are excluded from transfer without being named
+anywhere in the predicate, and that coupling is worth stating because it is
+invisible: they are excluded *only* because the sweep deliberately leaves the
+`.active` marker standing for them.  If the sweep ever removed the marker in
+those cases, sealing would begin accepting sessions whose transcripts nothing
+could read.
+
+R5 clause 4's stability check reports "could not be performed" as its own
+outcome, separate from "failed".  The clause is two byte counts separated by a
+completed `fsync`, and without the sync in the middle two equal counts are two
+reads of one cached value.  A check that did not run must not be spelled the
+same way as a check that passed.
+
 **Where the session lives already satisfies the harder half of retention.**
 Recordings are in Application Support, not Caches or `tmp`, so the system does
 not reclaim them under storage pressure; keeping a session until the receiver
@@ -450,7 +515,7 @@ second of every session disappears.
 
 ## What is proven, and what is not
 
-Proven, headless, on the iPhone 17 simulator — 69 tests:
+Proven, headless, on the iPhone 17 simulator — 108 tests, one skipped:
 
 - framing, timestamps, epochs, discontinuity classification, losslessness
 - WAV bytes, RIFF header, `.incomplete` lifecycle, transactional start, stop
@@ -460,6 +525,11 @@ Proven, headless, on the iPhone 17 simulator — 69 tests:
 - an end-to-end session through policy → framing → writer, asserted against the
   files that land on disk
 - launch recovery
+- sealing: eligibility, manifest offsets and digests, chunk boundaries
+  interior to a file and file boundaries interior to a chunk, the exact
+  multiple that must not gain an empty tail chunk, reassembly back to the
+  declared per-file digests, and the refusals for a held session, a
+  subdirectory, a file edited after sealing and a file truncated after it
 - concurrent `enqueue` from eight threads against a deliberately tiny queue,
   asserting the conservation law (written + dropped == submitted) rather than
   a scheduling-dependent drop count — clean under Thread Sanitizer
@@ -474,6 +544,10 @@ Proven, headless, on the iPhone 17 simulator — 69 tests:
 - an actual `mediaServicesWereReset`
 - whether per-buffer work in the tap callback holds up on a real-time thread
 - power draw and thermals over a long meeting
+- any CloudKit operation at all, and whether a long-lived one survives the
+  app exits it is chosen for
+- background task scheduling: the simulator returns `unavailable` for it,
+  so nothing about unattended upload is testable here
 
 Per the repo's commit discipline, changes touching hardware behaviour are not
 complete until validated in a live session on a device.  Green simulator tests
