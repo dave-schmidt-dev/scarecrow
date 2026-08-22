@@ -429,6 +429,40 @@ audits a result that matches the hypothesis:
     agent-mac, and a guard that silently polices somebody else's tree is a
     different mistake.
 
+25. **An early return whose guard is broader than the verdict it returns.**
+    `WAVWriter.closeDurably` opened with `guard !isClosed else { return
+    .success(sampleCount) }`.  That is correct for the state it was written
+    about — closing an already-closed file is not an error — but `abandon()`
+    also set `isClosed`, and an abandoned file has an unpatched header declaring
+    zero bytes and its `.incomplete` marker still on disk.  So the one state in
+    the writer's lifecycle with no verdict of its own was answered with the
+    verdict belonging to the state next to it: *durably closed, N samples*, for
+    a file no reader should accept.
+
+    The general form is narrower and more checkable than "watch out for shared
+    flags": **a guard's predicate must be exactly as wide as the claim its
+    return value makes.**  `!isClosed` is a predicate about writability;
+    `.success(sampleCount)` is a claim about durability.  Wherever those two
+    diverge there is a state that will be answered by whichever neighbour
+    reached the flag first, and nothing about the code looks wrong — the guard
+    reads as a correct fast path, because for the state it was written about it
+    is one.
+
+    The repair is not a better verdict but a second flag, `isAbandoned`, whose
+    only purpose is to give that state an answer of its own.  Note what this has
+    in common with 21's repair, which was *not a better default but no default*:
+    in both, the fix is to stop one construct from covering two meanings, rather
+    than to pick the less wrong meaning.
+
+    This is 24's shape moved inward.  There, a sink spelled "the code ran" and
+    "the code did something" the same; here a flag spells "stop writing" and
+    "the bytes are safe" the same.  Both are a distinction that exists in the
+    world and not in the program, and in both the tests that looked most like
+    coverage were the ones satisfied by the collapsed version.  Found by
+    agent-ios in `2e963a9`, by asking what `closeDurably` returns after
+    `abandon` — a question with no good answer, which was the whole of the work.
+
+
 **14, 15 and 16 are one hazard seen three ways**, and the thread is worth naming
 because it is the part that predicts the next one.  In each, the instrument
 returned something *plausible* while not looking at the subject: the `elif`
