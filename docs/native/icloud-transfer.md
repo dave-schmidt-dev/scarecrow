@@ -211,6 +211,36 @@ restrictive:
   a background process spending a metered resource reports what it spent.  This
   is the same principle as the Low Power Mode stall above, in the other
   direction: there, work silently not happening; here, work silently happening.
+- **What the cellular count measures MUST be the path that charges, not the path
+  the user asked to conserve.**  iOS exposes these as two independent properties,
+  and Network.framework's own doc comment in the SDK defines the second as an
+  interface "in Low Data Mode".  Apple's support page settles that they are set
+  separately — "You can turn on Low Data mode separately for cellular and
+  Wi-Fi", with per-network Wi-Fi steps — so *constrained but not expensive* is
+  reachable, and a predicate that ORs the two reports cellular spend for bytes
+  sent over Wi-Fi that cost nothing.
+
+  This is not covered by the usual "over-report rather than under-report"
+  defence, and the distinction is worth being exact about, because that defence
+  is correct elsewhere in this system.  It applies when the path is *unknown* —
+  a monitor that has not reported yet should assume the expensive answer,
+  because an under-count is invisible and an over-count can be questioned.  Here
+  the path is known, known to be Wi-Fi, and known to cost nothing.  A number
+  labelled cellular that counts free bytes is not a cautious estimate, it is
+  wrong, and the user has no way to check it against anything.
+
+  CloudKit agrees about which distinction the transport actually makes:
+  `CKOperation.Configuration` exposes `allowsCellularAccess` and there is no
+  constrained equivalent anywhere in its headers.
+
+  **Deciding whether to disclose a projected cost and deciding what to count as
+  spent are different questions, and they want different predicates.**  Showing
+  someone in Low Data Mode the T13.2 quote is defensible — they have asked to be
+  careful with data, and a quote serves that.  Adding their Wi-Fi bytes to a
+  cellular total is not.  Where a single predicate serves both, the two MUST be
+  separated, and the one that feeds a user-facing cellular figure MUST be the
+  narrow one.  Same defect family as the collapses recorded throughout this
+  contract: one spelling for two conditions that want opposite answers.
 
 ## T1 — What is transferred is a sealed archive, never a directory
 
