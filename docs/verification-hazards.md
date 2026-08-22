@@ -841,6 +841,38 @@ audits a result that matches the hypothesis:
     available.  Same defect, two repairs, and proposing one patch for both is
     how a correct finding gets refused on craft grounds.
 
+    **Corrected after publication, and the correction is the same mistake this
+    entry is about.**  "Four failures nothing reads" is wrong about one of the
+    four.  `pcm_output_not_int16` is not unread, it is *unreachable*, in both
+    methods: `output` is built from `outputFormat`, `init?` always constructs
+    that as `.pcmFormatInt16`, and `int16ChannelData` is non-nil for exactly
+    that format.  The invariant is already pinned, by
+    `PCMConverterTests.testOutputFormatIsExactlyTheContractPCM:33`.  Unread and
+    unreachable want opposite remedies — the first wants an observer, the
+    second wants a note saying do not write one — so publishing the weaker
+    reading invites precisely the wasted test that agent-mac's `recoveryMessage`
+    note in `SessionModel` exists to prevent.  Both arms are now commented in
+    place, naming the guarding test.
+
+    That makes three entries in this file corrected the same way in one session:
+    31 claimed `ScarecrowMac` had an identical hole without reading the target,
+    35 explained `SessionModel`'s 15/98 without running the Mac leg, and 34
+    counted an unreachable branch as an unobserved one without following the
+    constructor.  The code was right in all three; the *entry* was wrong, and
+    always in the direction of the more alarming reading.  A catalogue of
+    verification hazards is not exempt from them, and its own failure mode is
+    specific: a mechanism stated confidently because it explains what was
+    already observed.  The rule this earns — **do not publish a mechanism in an
+    entry until the thing that would distinguish it has actually been run** —
+    costs one command at write time and has now cost three corrections.
+
+    What is deliberately *not* claimed here, because it was not measured:
+    whether `convert()`'s `.endOfStream` arm at line 60 is reachable.  Its input
+    block returns `.noDataNow` with no buffer rather than signalling end of
+    stream, but whether `AVAudioConverter` renders a starved input as
+    `.inputRanDry` or `.endOfStream` is toolchain behaviour the block does not
+    determine.  It would be a fifth path and the honest state of it is unknown.
+
 35. **A coverage percentage is a property of the pair, not of the subject.**
     Measured, not reasoned: `xcodebuild test -enableCodeCoverage YES` on the
     `ScarecrowiOSTests` scheme, then `xccov view --report --json`.  The report

@@ -65,6 +65,15 @@ public final class PCMConverter {
             throw SessionWriterError.writeFailed(code: "pcm_conversion_unknown", detail: "converter")
         }
 
+        // Unreachable, and deliberately kept rather than forced. `output` is
+        // built from `outputFormat`, which `init?` always constructs as
+        // `.pcmFormatInt16`, and `int16ChannelData` is non-nil for exactly that
+        // format. The invariant is pinned by
+        // `PCMConverterTests.testOutputFormatIsExactlyTheContractPCM`, so this
+        // arm becomes reachable only if that test is changed to allow another
+        // output format -- at which point it is doing real work again. Do not
+        // write a test for it in the meantime: it cannot fail, and a test that
+        // cannot fail is one more green line arguing this file is covered.
         guard let channel = output.int16ChannelData else {
             throw SessionWriterError.writeFailed(code: "pcm_output_not_int16", detail: "converter")
         }
@@ -87,6 +96,15 @@ public final class PCMConverter {
             inputStatus.pointee = .endOfStream
             return nil
         }
+        // The `int16ChannelData` half of this guard is unreachable for the same
+        // constructor invariant as the one in `convert()` above. The `status`
+        // half is not, and it is the reason this line is on the TASKS queue:
+        // a genuine conversion error and an empty tail leave by the same door,
+        // spelled `[]`, while `convert()` throws a code for the same condition.
+        // That asymmetry is not repairable here alone -- the only caller,
+        // `AVAudioCaptureEngine.stop()`, discards both outcomes in the same
+        // statement -- so the repair is recorded against the call site, and
+        // changing this line by itself would only move the silence.
         guard status != .error, let channel = output.int16ChannelData else { return [] }
         return Array(UnsafeBufferPointer(start: channel[0], count: Int(output.frameLength)))
     }
