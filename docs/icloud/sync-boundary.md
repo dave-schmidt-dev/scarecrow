@@ -263,7 +263,11 @@ construction rather than by care:
   unmarked before the first byte uploads (contract R5).
 - **S2** — the receiver never infers arrival from file presence.  A chunk counts
   when its digest matches and not before, and a placeholder or dataless path is
-  *not yet readable*, never evidence about the recording.
+  *not yet readable*, never evidence about the recording.  **This one rests on
+  the store being CloudKit** (transfer doc T0), where a download is an explicit
+  operation with a completion.  Under a ubiquity container it would be false —
+  the receiver would be back to `NSMetadataQuery`, placeholders and eviction,
+  which is this hazard rather than an answer to it.
 - **S3** — chunks are opaque immutable blobs; metadata mutation under them
   changes nothing that is read.
 - **S4** — **unchanged and unconditional.**  Voice embeddings and

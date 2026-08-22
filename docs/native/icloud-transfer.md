@@ -70,6 +70,23 @@ determines whether this data is end-to-end encrypted or merely encrypted in
 transit and at rest with Apple holding keys — this document does not assert
 which, because it was not verified.
 
+## T0 — CloudKit private database, not a ubiquity container
+
+**[iOS] [Mac]** Chunks are stored as `CKAsset`s in the user's **private CloudKit
+database**.  Not iCloud Drive, and not a ubiquity container.
+
+This is normative rather than a preference because S2's answer depends on it.
+With CloudKit, a download is an explicit operation with a completion and a
+progress callback: the receiver knows a chunk arrived because the operation
+said so.  With a ubiquity container the receiver is back to `NSMetadataQuery`,
+placeholders, eviction and `SF_DATALESS` — inferring arrival from file presence,
+which is precisely the hazard the sync-boundary document was written about.  The
+staging rule (T4) would then be defending against that hazard a second time,
+having already been introduced to defend against a different one.
+
+A container would also make T1 harder to honour: the natural way to use one is
+to put a directory in it.
+
 ## T1 — What is transferred is a sealed archive, never a directory
 
 **[iOS]** After R5's preconditions hold — every WAV `fsync`ed and closed, exactly
@@ -91,6 +108,13 @@ ingested as incomplete, never repaired.
 **[iOS]** Files are concatenated in manifest order and split into chunks of
 exactly 45 MiB, except the last.  Each chunk carries its ordinal and a SHA-256
 of its own bytes.
+
+**45 MiB is the size David specified, and it is not derived from a platform
+limit.**  Stated plainly because a number in a manifest looks derived: `CKAsset`
+is built for large files and imposes no such bound, so nothing here would break
+at 32 or 64.  The justification for chunking at all is resumability and granular
+failure, below, and that argument is indifferent to the exact figure.  If a real
+limit is ever found, this is the line to correct.
 
 Chunking is what makes the transfer resumable and the failure granular.  A
 session is hours of audio; a single-object upload that fails at 90% restarts at
@@ -214,11 +238,6 @@ a duplicate to resolve silently.
 
 ## Open questions
 
-- **CloudKit private database versus a ubiquity container.**  Recommendation:
-  CloudKit, because download is an explicit operation with a completion and a
-  progress callback, whereas a ubiquity container makes the receiver infer
-  arrival from file presence — S2's exact hazard, and the one the staging rule
-  then has to defend against.  Not yet decided.
 - **Quota.**  A long session is hundreds of MiB and the user's iCloud storage is
   finite and shared with everything else.  What happens when an upload cannot
   start is unspecified; what must *not* happen is the phone deleting anything
