@@ -230,7 +230,8 @@ audits a result that matches the hypothesis:
 19. **A readout that printed nothing where a number belonged, read past four
     times.**  Backgrounded `git push` invocations in this session ended
     `echo "EXIT=${PIPESTATUS[0]}"`, and every one of them printed a bare
-    `EXIT=` — the array is not populated in that context.  The verdict field
+    `EXIT=` — this shell is `zsh`, which defines no
+    uppercase `PIPESTATUS` at all.  The verdict field
     was *empty on every run* and I read the surrounding log text as the
     outcome instead.  It caused no wrong conclusion only because the remote was
     being checked independently with `ls-remote` and `branch -r --contains`;
@@ -239,6 +240,16 @@ audits a result that matches the hypothesis:
     and reading past one four times is instance 8 from the other side: not a
     verdict spelled like silence, but silence sitting in the place a verdict
     was promised.
+
+    Measured afterwards, because the obvious correction is worse than the bug.
+    zsh's array is `pipestatus`, it is 1-indexed, **and it is clobbered by any
+    intervening command**: `false | tail -1` read immediately gives `1 0`, and
+    the same pipeline with one trivial command in between gives `0`.  So the
+    careful-looking fix — use the right name — silently reports the intervening
+    command's status, and a plausible `0` is far harder to notice than a
+    conspicuous blank.  Capture it on the very next line, or take the exit
+    status of the command directly and stop piping something whose success you
+    intend to check.
 
 **14, 15 and 16 are one hazard seen three ways**, and the thread is worth naming
 because it is the part that predicts the next one.  In each, the instrument

@@ -929,6 +929,49 @@ today's encoder writes today's fields.
 chunk ledgers included.  The orphan record is where the harm is clearest, not
 where the rule stops.
 
+## T12 — Pacing a retry against a record you must not touch
+
+T11 leaves a record that may be unreadable and must still be retried, and
+finding #2 of the CloudKit review leaves a retry that must be slowed without
+ever being abandoned.  Those combine into a constraint that is easy to violate
+while appearing to satisfy both.
+
+**T12.1 — a permanent classification slows the retry; it never stops it.**  A
+release that fails permanently — a missing entitlement, a rejected request —
+cannot be retried into success, but the record MUST NOT be dropped, because the
+chunks may genuinely be in the user's storage and this record is the only thing
+that says so.  Permanence changes the *cadence* and the *surfacing*, not the
+persistence: retried rarely rather than every drain, and named under INV-6 with
+its reason rather than counted.
+
+**T12.2 — the retry clock MUST advance without rewriting the record.**  This is
+the clause's whole content, and the obvious implementation violates it.  A
+`lastAttemptAt` field re-encoded on each attempt paces correctly and destroys
+exactly the records T11 exists to protect: writing the record is the one action
+an unreadable record cannot survive, and it is the action a field-based clock
+requires on every tick.  The pacing state must live outside the record's
+contents.
+
+The file's own modification time satisfies this, and agent-ios measured the
+mechanism rather than assuming it: `FileManager.setAttributes([.modificationDate:],
+ofItemAtPath:)` advanced the clock by 3599s **without opening the file for
+reading**, leaving the bytes intact and still unparseable.  So a damaged record
+can be paced, kept, and left byte-for-byte intact for a later build that
+understands it.  Another mechanism is acceptable if it has that property; a
+mechanism is not acceptable merely because it paces correctly.
+
+**T12.3 — the counter inside the record is not the pacing state**, even though
+one is already there.  `attempts` resets whenever the record cannot be parsed,
+so pacing derived from it would retry the least recoverable entries at full
+cadence forever — the inverse of the intent, and reachable exactly when it does
+the most harm.  It remains useful for display; it is not a clock.
+
+*Unmeasured, and on the hardware list rather than assumed:* what
+`setAttributes` does under `completeUntilFirstUserAuthentication` before first
+unlock.  The expectation is that it fails like every other access and `try?`
+swallows it, leaving the record unpaced until unlock — the safe direction,
+since nothing retries before unlock either.  Recorded as an expectation.
+
 ## Open questions
 
 - **Whether `F_FULLFSYNC`/`fsync` succeeds on a read-only descriptor on device
