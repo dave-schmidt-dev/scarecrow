@@ -1095,8 +1095,34 @@ An implementation that emits only one of the two cannot satisfy this clause,
 and an implementation that makes the projection non-optional will satisfy it by
 lying.
 
+## Deployment obligations
+
+Requirements that no code asserts and no test can fail on.  They are listed
+separately because their common property is that every instrument this project
+has is blind to them, so the only enforcement available is somebody reading
+this list before provisioning the container.
+
+- **`session_id` must be a queryable field on `SessionChunk` and
+  `SessionManifest`** — T9.3, in both the development and production
+  environments.  Without the index the release query returns nothing, which is
+  indistinguishable from a session that has no chunks, and the failure is
+  silent, in production, on the path that recovers a user's storage.
+- **The CloudKit container identifier and the iCloud entitlement must be added
+  together.**  A container id present without the entitlement crashes at
+  `CKContainer(identifier:)` rather than returning nil; an entitlement without
+  the id silently disables transfer.  The gate fails on the first direction and
+  cannot see the second.
+
 ## Open questions
 
+- **What `setAttributes([.modificationDate:])` does under
+  `completeUntilFirstUserAuthentication` before first unlock.**  T12's pacing
+  clock depends on advancing a file's mtime without opening it; agent-ios
+  measured that it works on the simulator's temp directory, which says nothing
+  about a protected file before first unlock.  The expectation is that it fails
+  like every other access and is swallowed, leaving the record unpaced until
+  unlock — the safe direction, since nothing retries before unlock either.
+  Listed because it is an expectation and T12 should not carry one silently.
 - **Whether `F_FULLFSYNC`/`fsync` succeeds on a read-only descriptor on device
   hardware.**  R5 clause 4's stability check depends on it.  agent-ios reports it
   works on the simulator, which is not APFS on a device.  If it fails on real
