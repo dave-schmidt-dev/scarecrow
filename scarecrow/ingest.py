@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -68,6 +69,17 @@ SEVERITY_WARNING = "warning"
 #: transfer. Answering it through the flac-preferring resolver would report a
 #: session as complete on the strength of a file the contract never described.
 SOURCE_FILENAMES = {"near": "audio.wav", "far": "audio_sys.wav"}
+
+#: Suffix of the zero-length marker a receiver leaves where a file the *sender*
+#: could not read would have gone (``icloud-transfer.md`` §T10). The reason
+#: rides in the filename -- ``transcript.jsonl.unreadable.io`` -- because the
+#: manifest that carried it is a transport artifact and does not survive
+#: ingest, so the marker is the only carrier there is.
+UNREADABLE_MARKER_SUFFIX = ".unreadable"
+
+#: §T10's constraint on the reason, which is sender-supplied data landing in a
+#: path and so is bounded rather than trusted.
+_VALID_REASON = re.compile(r"^[a-z0-9_]{1,32}$")
 
 #: The two terminal record types of R5 clause 2. A reader that does not know
 #: ``session_abandoned`` sees a session with no terminal record and refuses it,
@@ -124,6 +136,13 @@ class IngestReport:
     #: (``audio.wav``), matching R5.1's convention rather than the marker's
     #: name on disk (``audio.wav.incomplete``).
     incomplete_files: tuple[str, ...] = ()
+    #: Filename → the §T10 reason the *sender* gave for not being able to read
+    #: it, from a ``<name>.unreadable.<reason>`` marker. Keyed by the file's own
+    #: name for the same reason :attr:`incomplete_files` is. A reason this build
+    #: does not recognise is carried verbatim rather than mapped: preserving
+    #: what a newer sender said is the whole point of the reason being in the
+    #: filename. Permanent — nothing back-fills or tidies these away.
+    unreadable_files: dict[str, str] = field(default_factory=dict)
     findings: tuple[Finding, ...] = ()
 
     @property
@@ -261,6 +280,90 @@ _ABSENT = "absent"
 _UNREADABLE = "unreadable"
 
 
+def _unreadable_marker(
+    session_dir: Path, filename: str
+) -> tuple[str | None, list[Finding]]:
+    """The §T10 reason recorded for *filename*, and anything odd about it.
+
+    Returns ``(reason, findings)``. A ``reason`` of ``None`` means no marker
+    was left, which is the ordinary case and not a finding.
+
+    An unrecognised reason is returned verbatim rather than mapped onto a known
+    one. That is the point of putting it in the filename: a Mac that has never
+    heard of the value still records that the file was unreadable and preserves
+    what it was told, which is what §T3 requires for an unrecognised
+    ``terminal_record_type`` and is not achievable by a marker whose value must
+    be understood before it can be written.
+
+    A malformed name is reported and *not* given a reason. §T10 reserves
+    ``invalid`` for a receiver writing one, and substituting it here would be
+    this reader manufacturing a specific claim about a recording out of a name
+    it could not parse -- the same objection §T10 raises against sanitising,
+    with the reader in the writer's seat. ``invalid`` is deliberately *not* a
+    constant in this module: nothing here assigns it, and a reserved value is
+    recognised the same way every other reason is -- carried verbatim. A
+    consumer that needs to branch on it can name it when it exists.
+    """
+    findings: list[Finding] = []
+    prefix = filename + UNREADABLE_MARKER_SUFFIX
+    # Sorted so a directory holding more than one marker reports them in a
+    # stable order rather than in readdir order, which varies by filesystem.
+    markers = sorted(
+        path for path in session_dir.glob(prefix + "*") if path.name.startswith(prefix)
+    )
+    if not markers:
+        return None, findings
+
+    if len(markers) > 1:
+        # A conforming receiver writes one marker per file. Two mean two
+        # different claims about the same recording, and picking either would
+        # be choosing which to believe on no evidence.
+        findings.append(
+            Finding(
+                SEVERITY_WARNING,
+                "unreadable_marker_ambiguous",
+                f"{filename} carries {len(markers)} unreadable markers "
+                f"({', '.join(m.name for m in markers)}); no single reason "
+                f"can be read from them",
+            )
+        )
+        return None, findings
+
+    marker = markers[0]
+    reason = marker.name[len(prefix) :]
+    if not reason.startswith(".") or not _VALID_REASON.match(reason[1:]):
+        findings.append(
+            Finding(
+                SEVERITY_WARNING,
+                "unreadable_marker_malformed",
+                f"{marker.name} is not a well-formed unreadable marker, so "
+                f"what it claims about {filename} cannot be read",
+            )
+        )
+        return None, findings
+
+    # §T10 specifies a zero-length marker. Content in one is a claim some
+    # writer went out of its way to record, and dropping it silently is the
+    # failure the marker exists to prevent, one level down.
+    try:
+        if marker.stat().st_size != 0:
+            findings.append(
+                Finding(
+                    SEVERITY_WARNING,
+                    "unreadable_marker_not_empty",
+                    f"{marker.name} should be zero-length but holds "
+                    f"{marker.stat().st_size} bytes, which this reader does "
+                    f"not interpret",
+                )
+            )
+    except OSError:
+        # The name carried the reason and the name is what was read. A marker
+        # that cannot be stat'd does not cost the reason it already gave up.
+        pass
+
+    return reason[1:], findings
+
+
 def _size_of(wav: Path) -> tuple[str, str] | tuple[None, int]:
     """Byte length of *wav*, as ``(problem, value)``.
 
@@ -295,13 +398,27 @@ def _size_of(wav: Path) -> tuple[str, str] | tuple[None, int]:
     return None, st.st_size
 
 
+@dataclass(frozen=True)
+class _Measurement:
+    """What one pass over the contract-named audio files found.
+
+    A named record rather than the tuple this used to return: the §T10 reasons
+    made it five positional values, and at five the call site stops documenting
+    itself.
+    """
+
+    measured: dict[str, int]
+    incomplete: tuple[str, ...]
+    #: The source set actually found on disk.
+    observed: tuple[str, ...]
+    unreadable: dict[str, str]
+    findings: list[Finding]
+
+
 def _measure(
     session_dir: Path, sources: tuple[str, ...], *, defaulted: bool
-) -> tuple[dict[str, int], tuple[str, ...], tuple[str, ...], list[Finding]]:
+) -> _Measurement:
     """Re-measure the contract-named audio files. The only path to a byte count.
-
-    Returns ``(measured, incomplete, observed, findings)``, where *observed* is
-    the source set actually found on disk.
 
     Both directions of R2's mismatch rule are checked here and neither side is
     repaired: a declared source with no file, and a file with no declared
@@ -320,6 +437,7 @@ def _measure(
     measured: dict[str, int] = {}
     incomplete: list[str] = []
     observed: list[str] = []
+    unreadable: dict[str, str] = {}
 
     # Iterated in R2's own order, so `observed` comes back as a subset of
     # ["near", "far"] in that order rather than in whatever order the
@@ -328,6 +446,10 @@ def _measure(
         declared = source in sources
         wav = session_dir / filename
         problem, value = _size_of(wav)
+        reason, marker_findings = _unreadable_marker(session_dir, filename)
+        findings.extend(marker_findings)
+        if reason is not None:
+            unreadable[filename] = reason
 
         if problem == _UNREADABLE:
             findings.append(
@@ -340,7 +462,26 @@ def _measure(
             continue
 
         if problem == _ABSENT:
-            if declared and not defaulted:
+            if reason is not None:
+                # §T10: a file the sender could not read is declared with its
+                # condition rather than dropped, and the session is ingested as
+                # damaged rather than refused -- refusing it over one damaged
+                # file would cost the user the hours of audio that are intact.
+                # So this is a warning, not the `source_set_mismatch` error the
+                # same absence would otherwise raise. Collapsing the two would
+                # report the sender telling us the truth as the sender
+                # breaking the contract, and only one of those is worth acting
+                # on.
+                findings.append(
+                    Finding(
+                        SEVERITY_WARNING,
+                        "unreadable_at_sender",
+                        f"{filename} was declared unreadable by the sender "
+                        f"({reason}); the marker is permanent and nothing "
+                        f"repairs it",
+                    )
+                )
+            elif declared and not defaulted:
                 findings.append(
                     Finding(
                         SEVERITY_ERROR,
@@ -350,6 +491,21 @@ def _measure(
                     )
                 )
             continue
+
+        if reason is not None:
+            # §T10 has the receiver create the marker *instead of* the file.
+            # Both present is two claims about one recording, and this reader
+            # can see that they conflict but not which is true. Reported, with
+            # both kept: the measurement below stands and the reason stays on
+            # the report.
+            findings.append(
+                Finding(
+                    SEVERITY_WARNING,
+                    "unreadable_marker_contradicted",
+                    f"{filename} is present and measurable, but a marker says "
+                    f"the sender could not read it ({reason})",
+                )
+            )
 
         # Present and measurable. Recorded before any verdict: the report says
         # what is on disk, and suppressing the number for a file that is also
@@ -369,7 +525,13 @@ def _measure(
                 )
             )
 
-    return measured, tuple(incomplete), tuple(observed), findings
+    return _Measurement(
+        measured=measured,
+        incomplete=tuple(incomplete),
+        observed=tuple(observed),
+        unreadable=unreadable,
+        findings=findings,
+    )
 
 
 def inspect_session(session_dir: Path, recordings_dir: Path) -> IngestReport:
@@ -400,20 +562,48 @@ def inspect_session(session_dir: Path, recordings_dir: Path) -> IngestReport:
 
     transcript = session_dir / "transcript.jsonl"
     if not transcript.is_file():
-        # R5.1: a swept directory with a marker but no transcript is a start
-        # that failed before it got that far. The sweep does not fabricate a
-        # transcript, because a transcript whose only event is terminal would
-        # dress a failed start as a session. Such a directory is never
-        # transferable and never becomes so.
-        findings.append(
-            Finding(
-                SEVERITY_ERROR,
-                "no_transcript",
-                "no transcript.jsonl: this is a start that failed before "
-                "recording began, and it never becomes ingestible",
+        reason, marker_findings = _unreadable_marker(session_dir, "transcript.jsonl")
+        findings.extend(marker_findings)
+        if reason is not None:
+            # A third cause, and the module already split the other two: an
+            # absent transcript is a start that failed and never becomes
+            # ingestible, one this machine cannot read may be readable after a
+            # remount. Neither is true here -- the session recorded, and the
+            # *sender* could not read the file back. Reporting it as
+            # `no_transcript` would blame the producer for a failed start that
+            # did not happen; reporting it as `transcript_unreadable` would
+            # blame this machine's storage for damage on another device, and
+            # send a caller to remount a disk that is fine.
+            findings.append(
+                Finding(
+                    SEVERITY_ERROR,
+                    "transcript_unreadable_at_sender",
+                    f"transcript.jsonl was declared unreadable by the sender "
+                    f"({reason}), so the session declares no sources and "
+                    f"cannot be ingested; the audio, if any, is still on disk",
+                )
             )
+        else:
+            # R5.1: a swept directory with a marker but no transcript is a start
+            # that failed before it got that far. The sweep does not fabricate a
+            # transcript, because a transcript whose only event is terminal would
+            # dress a failed start as a session. Such a directory is never
+            # transferable and never becomes so.
+            findings.append(
+                Finding(
+                    SEVERITY_ERROR,
+                    "no_transcript",
+                    "no transcript.jsonl: this is a start that failed before "
+                    "recording began, and it never becomes ingestible",
+                )
+            )
+        return IngestReport(
+            session_dir=session_dir,
+            unreadable_files=(
+                {"transcript.jsonl": reason} if reason is not None else {}
+            ),
+            findings=tuple(findings),
         )
-        return IngestReport(session_dir=session_dir, findings=tuple(findings))
 
     start, terminals, transcript_findings = _read_transcript(transcript)
     findings.extend(transcript_findings)
@@ -484,16 +674,14 @@ def inspect_session(session_dir: Path, recordings_dir: Path) -> IngestReport:
         sources = tuple(s for s in declared_sources if s in SOURCE_FILENAMES)
         defaulted = False
 
-    measured, incomplete, observed, measure_findings = _measure(
-        session_dir, sources, defaulted=defaulted
-    )
-    findings.extend(measure_findings)
+    measurement = _measure(session_dir, sources, defaulted=defaulted)
+    findings.extend(measurement.findings)
     if defaulted:
         # R2: a legacy session's real source set is *observed*, not defaulted.
         # The default decides what to go looking for; disk decides what the
         # session actually had. `sources_defaulted` keeps the two provenances
         # distinguishable on the report.
-        sources = observed
+        sources = measurement.observed
 
     marker = _marker_finding(session_dir, recordings_dir)
     if marker is not None:
@@ -508,8 +696,9 @@ def inspect_session(session_dir: Path, recordings_dir: Path) -> IngestReport:
         sources=sources,
         sources_defaulted=defaulted,
         terminal_kind=terminals[0] if terminals else None,
-        measured_bytes=measured,
-        incomplete_files=incomplete,
+        measured_bytes=measurement.measured,
+        incomplete_files=measurement.incomplete,
+        unreadable_files=measurement.unreadable,
         findings=tuple(findings),
     )
     log.info(

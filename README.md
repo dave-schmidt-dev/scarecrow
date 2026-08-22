@@ -548,6 +548,42 @@ headless. It proves framing, file durability, and every capture failure path;
 it proves nothing about real microphone capture, real interruptions, or
 background survival, which need a physical device.
 
+### Receiver-side ingestion
+
+`scarecrow/ingest.py` is the Mac half of `docs/native/session-contract.md`.
+`inspect_session()` says whether a transferred session directory may be ingested
+and what it actually contains. It repairs nothing: no file is opened for writing,
+no marker is unlinked, no missing source is synthesised. A derived record comes
+back in memory, and any sidecar belongs outside the directory it describes.
+
+Three properties it is built around:
+
+- **Presence, not liveness.** Eligibility turns on an `.active` marker *existing*,
+  because a sweep whose `fsync` failed leaves one standing on purpose. Liveness is
+  consulted only to word the finding, and a marker naming another device is
+  reported as not evaluable rather than as alive or dead.
+- **A terminal record is read for its existence, never its claims.** Exactly one
+  field is taken from it — its `type` — and every quantity comes from re-measuring
+  the files on disk.
+- **Findings, not exceptions.** Every failure becomes a `Finding` with a severity;
+  an `error` blocks ingestion and a `warning` is surfaced alongside a session that
+  still ingests.
+
+A file the *sender* could not read arrives as a zero-length
+`<name>.unreadable.<reason>` marker where the file would have gone
+(`docs/native/icloud-transfer.md` §T10). The session ingests as damaged rather
+than being refused, because refusing it over one damaged file would cost whatever
+audio is intact. The reason rides in the filename because the manifest that
+carried it does not survive ingest, so an unrecognised reason from a newer sender
+is recorded verbatim rather than mapped onto a value this build happens to know.
+A marker whose name does not match `[a-z0-9_]{1,32}` is reported and given no
+reason at all: substituting one would manufacture a specific claim about a
+recording out of a name that could not be parsed.
+
+```bash
+uv run python -m unittest tests.test_ingest
+```
+
 ### AEC echo-cancellation efficacy analysis
 
 The `SCARECROW_AEC_CAPTURE_CORPUS` flag plus `scripts/efficacy_hallucination_corpus.py` measure how often the speech model hallucinates filler tokens (`mm`/`mmhmm`/`mhm`) on post-AEC near-silence — the audio the live pipeline must avoid transcribing.

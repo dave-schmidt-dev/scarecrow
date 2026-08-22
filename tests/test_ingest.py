@@ -65,6 +65,8 @@ def _session(
     terminal: dict | list[dict] | None = None,
     audio: dict[str, bytes] | None = None,
     incomplete: tuple[str, ...] = (),
+    #: Marker filenames written verbatim, so a test can name a malformed one.
+    unreadable: tuple[str, ...] = (),
     marker: dict | None = None,
     name: str = "2026-08-21_15-04-05",
     extra_lines: tuple[str, ...] = (),
@@ -85,6 +87,8 @@ def _session(
         (session_dir / filename).write_bytes(payload)
     for filename in incomplete:
         (session_dir / f"{filename}.incomplete").write_text("")
+    for marker_name in unreadable:
+        (session_dir / marker_name).write_text("")
     if marker is not None:
         (session_dir / ".active").write_text(json.dumps(marker))
     return session_dir
@@ -937,3 +941,254 @@ def test_an_unreadable_file_is_reported_even_under_a_defaulted_set(
     assert not report.eligible
     assert "source_unreadable" in _codes(report.errors)
     assert "source_set_mismatch" not in _codes(report.errors)
+
+
+# --------------------------------------------------------------------------
+# T10 — a file the *sender* could not read
+# --------------------------------------------------------------------------
+
+
+def test_a_marked_file_is_the_senders_damage_not_a_contract_violation(
+    tmp_path: Path,
+) -> None:
+    """The distinction the marker exists to carry, in one report.
+
+    The same absence with and without a marker: `audio.wav` is declared and
+    missing either way, and only the marker says which condition produced it.
+    Without the split a sender reporting damage honestly is indistinguishable
+    from a sender breaking the contract, and only the second is worth acting
+    on. Written as a pair so neither half can pass by accident of the other.
+    """
+    marked = _session(
+        tmp_path,
+        start=IOS_START,
+        terminal=METRICS,
+        unreadable=("audio.wav.unreadable.io",),
+        name="marked",
+    )
+    bare = _session(
+        tmp_path,
+        start=IOS_START,
+        terminal=METRICS,
+        name="bare",
+    )
+
+    marked_report = inspect_session(marked, recordings_dir=tmp_path)
+    bare_report = inspect_session(bare, recordings_dir=tmp_path)
+
+    # T10: ingested as damaged, not refused. Refusing costs the user whatever
+    # audio *is* intact.
+    assert marked_report.eligible
+    assert _codes(marked_report.warnings) == ["unreadable_at_sender"]
+    assert "source_set_mismatch" not in _codes(marked_report.findings)
+    assert marked_report.unreadable_files == {"audio.wav": "io"}
+
+    assert not bare_report.eligible
+    assert "source_set_mismatch" in _codes(bare_report.errors)
+    assert bare_report.unreadable_files == {}
+
+
+def test_an_unrecognised_reason_is_carried_verbatim_not_mapped(
+    tmp_path: Path,
+) -> None:
+    """T3's third-state rule, which is why the reason is in the filename.
+
+    A reason this build has never heard of must survive ingest intact: the Mac
+    still records that the file was unreadable and preserves what it was told.
+    A reader that mapped an unknown value onto `io`, `absent` or `invalid`
+    would be manufacturing a specific claim about a recording out of a value it
+    did not understand — and a marker whose value had to be understood before
+    it could be recorded could not have a third state at all.
+    """
+    session_dir = _session(
+        tmp_path,
+        start=IOS_START,
+        terminal=METRICS,
+        unreadable=("audio.wav.unreadable.invented_by_a_newer_sender",),
+    )
+
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert report.unreadable_files == {"audio.wav": "invented_by_a_newer_sender"}
+    assert report.eligible
+    assert _codes(report.warnings) == ["unreadable_at_sender"]
+
+
+@pytest.mark.parametrize(
+    "marker_name",
+    [
+        "audio.wav.unreadable",  # no reason at all
+        "audio.wav.unreadable.UPPER",  # outside [a-z0-9_]
+        "audio.wav.unreadable.has-a-dash",
+        "audio.wav.unreadable." + "x" * 33,  # over 32
+        "audio.wav.unreadable..",
+    ],
+)
+def test_a_malformed_marker_is_reported_and_given_no_reason(
+    tmp_path: Path, marker_name: str
+) -> None:
+    """T10 forbids sanitising, and that binds the reader too.
+
+    `invalid` is reserved for a *receiver* writing a marker whose reason failed
+    validation. Substituting it here would turn a name this reader could not
+    parse into one that looks parsed, which is the same manufactured claim T10
+    rejects with the writer in the seat. So: reported, and no reason recorded.
+
+    The absence is then still an absence, so the ordinary
+    `source_set_mismatch` stands — an uninterpretable marker is not evidence
+    the sender declared anything.
+    """
+    session_dir = _session(
+        tmp_path,
+        start=IOS_START,
+        terminal=METRICS,
+        unreadable=(marker_name,),
+    )
+
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert "unreadable_marker_malformed" in _codes(report.warnings)
+    assert report.unreadable_files == {}
+    assert "source_set_mismatch" in _codes(report.errors)
+
+
+def test_two_markers_for_one_file_yield_no_reason_rather_than_a_guess(
+    tmp_path: Path,
+) -> None:
+    """Two claims about one recording, and no evidence which is true.
+
+    Picking the first, the last or the alphabetically-lowest would be choosing
+    a claim on the strength of nothing, and the chosen one would be reported
+    with exactly the confidence a single marker gets.
+    """
+    session_dir = _session(
+        tmp_path,
+        start=IOS_START,
+        terminal=METRICS,
+        unreadable=("audio.wav.unreadable.io", "audio.wav.unreadable.absent"),
+    )
+
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert "unreadable_marker_ambiguous" in _codes(report.warnings)
+    assert report.unreadable_files == {}
+
+
+def test_a_marker_beside_a_present_file_reports_the_conflict_and_keeps_both(
+    tmp_path: Path,
+) -> None:
+    """T10 has the receiver write the marker *instead of* the file.
+
+    Both present means two sources disagree and this reader can see the
+    conflict but not resolve it. Neither fact is dropped: the file is still
+    measured and the reason is still on the report, because discarding either
+    would make the report agree with a claim it has no grounds to prefer.
+    """
+    session_dir = _session(
+        tmp_path,
+        start=IOS_START,
+        terminal=METRICS,
+        audio={"audio.wav": b"\x00" * 4096},
+        unreadable=("audio.wav.unreadable.io",),
+    )
+
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert "unreadable_marker_contradicted" in _codes(report.warnings)
+    assert report.measured_bytes["audio.wav"] == 4096
+    assert report.unreadable_files == {"audio.wav": "io"}
+
+
+def test_a_marker_on_the_transcript_is_a_third_cause_not_either_old_one(
+    tmp_path: Path,
+) -> None:
+    """Three causes of "no readable transcript", needing three responses.
+
+    `no_transcript` means a start that failed and never becomes ingestible.
+    `transcript_unreadable` means this machine cannot read it right now and a
+    remount might fix it. Neither is true when the *sender* could not read it:
+    the session recorded, and the damage is on another device. A caller told
+    the wrong one either abandons a session that recorded fine or remounts a
+    disk that is healthy.
+    """
+    marked = _session(
+        tmp_path, unreadable=("transcript.jsonl.unreadable.io",), name="marked"
+    )
+    absent = _session(tmp_path, name="absent")
+
+    marked_report = inspect_session(marked, recordings_dir=tmp_path)
+    absent_report = inspect_session(absent, recordings_dir=tmp_path)
+
+    assert _codes(marked_report.errors) == ["transcript_unreadable_at_sender"]
+    assert marked_report.unreadable_files == {"transcript.jsonl": "io"}
+    assert _codes(absent_report.errors) == ["no_transcript"]
+    assert absent_report.unreadable_files == {}
+
+
+def test_a_marker_carrying_content_is_surfaced_rather_than_ignored(
+    tmp_path: Path,
+) -> None:
+    """T10 specifies zero-length; content is a claim someone chose to record.
+
+    This reader does not interpret it, which is precisely why it must say so.
+    Reading the reason and silently discarding bytes a writer went out of its
+    way to include is the same silent drop the marker exists to prevent, one
+    level down.
+    """
+    session_dir = _session(
+        tmp_path,
+        start=IOS_START,
+        terminal=METRICS,
+        unreadable=("audio.wav.unreadable.io",),
+    )
+    (session_dir / "audio.wav.unreadable.io").write_text("errno 5 at offset 8461")
+
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert "unreadable_marker_not_empty" in _codes(report.warnings)
+    # The reason still reads: the name carried it and the name was parsed.
+    assert report.unreadable_files == {"audio.wav": "io"}
+
+
+def test_a_marker_never_makes_the_reader_write_anything(tmp_path: Path) -> None:
+    """R7 again, over the new path.
+
+    The marker is permanent: nothing repairs it, back-fills the file it stands
+    for, or tidies it away. The general read-only test does not cover this
+    because its fixture has no marker, so the branch that could repair one is
+    never entered there.
+    """
+    session_dir = _session(
+        tmp_path,
+        start=IOS_START,
+        terminal=METRICS,
+        unreadable=("audio.wav.unreadable.io",),
+    )
+    before = _snapshot(session_dir)
+
+    inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert _snapshot(session_dir) == before
+
+
+def test_the_reserved_reason_is_carried_like_any_other(tmp_path: Path) -> None:
+    """`invalid` is what a receiver writes when the sender's value was junk.
+
+    It is a real answer — "the file was unreadable and what I was told about it
+    did not parse" — and dropping or special-casing it would erase a receiver
+    that reported its own parse failure honestly. Pinned because it is the one
+    reason a reader might be tempted to treat as an absence of information
+    rather than as information.
+    """
+    session_dir = _session(
+        tmp_path,
+        start=IOS_START,
+        terminal=METRICS,
+        unreadable=("audio.wav.unreadable.invalid",),
+    )
+
+    report = inspect_session(session_dir, recordings_dir=tmp_path)
+
+    assert report.unreadable_files == {"audio.wav": "invalid"}
+    assert _codes(report.warnings) == ["unreadable_at_sender"]
+    assert report.eligible
