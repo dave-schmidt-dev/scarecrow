@@ -688,10 +688,36 @@ of `pre-commit install` having replaced `.git/hooks/pre-commit` — which does
 not touch the `post-checkout` stage, so the snapshot silently freezes while
 restore keeps working and starts handing back month-old files.
 
-This covers `checkout` and `switch`. It does **not** cover `stash`, `clean`,
-`reset --hard` or `restore`, which do not fire `post-checkout`. For
-archaeology, prefer `git worktree add <path> <rev>` or `git show <rev>:<path>`
-— both leave the working tree alone.
+What it covers, measured 2026-08-22 against throwaway repos shaped like this
+one rather than reasoned about:
+
+| verb | live file | `post-checkout` |
+| --- | --- | --- |
+| `checkout <sha> -- <path>` | clobbered | fires, flag 0 |
+| `restore --source <sha> <path>` | clobbered | fires, flag 0 |
+| `checkout --force <sha>` | clobbered | fires, flag 1 |
+| `stash --all` | moved into the stash | does not fire |
+| `stash`, `stash -u`, `clean -f`, `clean -fd` | intact | does not fire |
+| `restore .`, `restore -SW .`, `checkout -- .` | intact | does not fire |
+
+So every verb that overwrites a live audit doc with an old blob does fire the
+hook — including `restore --source`, which an earlier version of this section
+said was out of reach. Firing is not the same as being handled: the two
+pathspec forms fired all along, and until `5b6d0a6` the handler answered them
+by copying the freshly clobbered file over the good snapshot, losing the record
+in both places at once. They arrive with the branch flag at `0` and `prev ==
+new`, because a file checkout does not move `HEAD`, so the guard now decides by
+content — the live file being byte-identical to some blob ever committed at its
+own path — and refreshes the snapshot only after a whole-tree checkout.
+
+`git stash --all` is the one verb that reaches these files without firing the
+hook. That is displacement rather than destruction (`git stash pop` returns
+them), but check `git stash show -p` for these paths before dropping a stash.
+`clean` with an `x` in its flags and `reset --hard` are blocked for agents by
+`~/.claude/hooks/block-destructive.sh` and are still owed a human at a terminal.
+
+For archaeology, prefer `git worktree add <path> <rev>` or `git show
+<rev>:<path>` — both leave the working tree alone.
 
 ## Troubleshooting
 
