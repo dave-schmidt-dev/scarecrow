@@ -29,10 +29,18 @@ extension UploadQueue: SessionCatalogSource {}
 /// needs this screen. Named for what it is so that nothing reads it as a
 /// transport that happened to fail.
 public struct NoTransportConfigured: SessionUploading {
-    public init() {}
+    /// Carried rather than fixed, because "not set up yet" and "set up but this
+    /// phone could not give itself a stable identity" are different facts and
+    /// the second one is not fixed by the user finishing setup.  A single
+    /// message would send them to the wrong screen.
+    private let reason: String
+
+    public init(reason: String = "iCloud transfer is not set up on this phone yet.") {
+        self.reason = reason
+    }
 
     public func upload(session: URL) async -> UploadOutcome {
-        .paused(.transportUnavailable("iCloud transfer is not set up on this phone yet."))
+        .paused(.transportUnavailable(reason))
     }
 
     /// `.nothingToRelease`, which is the literal truth: with no transport
