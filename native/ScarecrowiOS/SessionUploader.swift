@@ -208,6 +208,21 @@ public enum UploadOutcome: Equatable, Sendable {
 /// cannot create — a locked device, a session with nothing readable in it.
 public protocol SessionUploading: Sendable {
     func upload(session: URL) async -> UploadOutcome
+
+    /// Give back whatever this session is still occupying in the user's iCloud,
+    /// without touching the local recording.
+    ///
+    /// Needed because a user deleting a session that has uploaded but not been
+    /// acknowledged would otherwise strand its chunks: nothing local is left to
+    /// seal, so no later drain would ever reach the acknowledgment that tidies
+    /// them, and they would sit in somebody's storage with no record on the
+    /// phone that they are there.
+    ///
+    /// Returns whether iCloud confirmed the release.  Deliberately not
+    /// defaulted in an extension: a conformer that has not thought about this
+    /// should fail to compile rather than inherit a `true` that means "we did
+    /// not check".
+    func release(sessionID: String) async -> Bool
 }
 
 public actor SessionUploader: SessionUploading {
@@ -443,6 +458,26 @@ public actor SessionUploader: SessionUploading {
         }
         onStatus(.acknowledged(sessionID: ledger.sessionID))
         return .acknowledged(sessionID: ledger.sessionID)
+    }
+
+    /// T5's release, reachable without a local session.
+    ///
+    /// `deleteUploaded` is addressed by session id, so it needs nothing from
+    /// the recording — which is what makes it usable from a delete.  The ledger
+    /// is removed only on success: one that outlived its chunks would keep
+    /// counting bytes that no longer exist against the resident cap, and one
+    /// removed after a failed release would lose the only record that bytes are
+    /// still up there.
+    public func release(sessionID: String) async -> Bool {
+        do {
+            try await transport.deleteUploaded(sessionID: sessionID)
+        } catch {
+            return false
+        }
+        try? FileManager.default.removeItem(
+            at: SessionUploader.ledgerURL(sessionID: sessionID, in: staging)
+        )
+        return true
     }
 
     private func countCellular(_ bytes: Int) {

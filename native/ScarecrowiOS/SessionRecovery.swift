@@ -481,8 +481,8 @@ extension InterruptedSession {
 /// want opposite responses: an empty phone needs no words, and a root that
 /// could not be listed is the one condition under which every other reassurance
 /// this type produces is false.
-public struct SweepResult: Equatable {
-    public enum RootStatus: Equatable {
+public struct SweepResult: Equatable, Sendable {
+    public enum RootStatus: Equatable, Sendable {
         case listed
         /// The listing failed and the phone could not have served it.  Resolves
         /// on the next unlock with nobody doing anything, exactly as

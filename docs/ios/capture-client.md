@@ -809,7 +809,100 @@ had one running. It went back where it was, with the assumption pinned by a test
 instead — a defence against an unreachable case is indistinguishable from one
 that is doing something.
 
-Proven, headless, on the iPhone 17 simulator — 243 tests, two skipped:
+## Seeing the backlog, and clearing it
+
+T8 has two halves and only one of them was built. The phone warns "early enough
+to act on it"; acting on it needs somewhere to act, and a way to remove a
+session deliberately. "Delete nothing" constrains the software, not the person
+holding the phone.
+
+The classification was already there and was throwing away the two parts a user
+most needs. `UploadQueue.queued()` reads the failure counts, the stuck set and
+the staging ledgers to decide what to transfer next, then filters out the
+delivered sessions (uninteresting to a drain) and the stuck ones (so they cannot
+hold a slot). Those are exactly the safe delete and the T10 decision. So
+`SessionCatalog` reads nothing: it is handed what the queue already read and
+partitions it, because `acknowledgedSessionIDs()` is documented as "one record of
+a fact, not two that can disagree" and a catalog with its own ledger reader would
+have been the second one.
+
+Five standings, and the deletion consequence is a `switch` over them with no
+`default` — so a sixth does not compile until somebody has decided whether losing
+it is recoverable. A boolean `isSafeToDelete` would have had to pick a side for
+every state added later, and the side it would have picked is the destructive
+one.
+
+- `recording` — decided first, ahead of everything including `stuck`, so no later
+  branch has to remember to re-check. Refused outright.
+- `waiting` — the phone holds the only copy. Confirmed, with that sentence.
+- `uploaded` — every chunk is up and the Mac has not spoken. T5 says no elapsed
+  time turns that into success, so it is not `delivered`, and deleting it is
+  still destroying the only copy anyone has confirmed. A ledger that exists but
+  has sent nothing is `waiting`, not `uploaded`: reporting it as uploaded would
+  put a session the Mac has never seen a byte of behind the gentler confirmation.
+- `delivered` — the Mac acknowledged it. The only standing that costs nothing.
+- `needsDecision` — T10. Both resolutions are the user's.
+
+Deleting an uploaded-but-unacknowledged session releases its iCloud copies first
+and does not proceed if that fails. Once the local session is gone nothing can be
+sealed, so no later drain reaches the acknowledgment that would have tidied those
+chunks, and they would sit in the user's storage with nothing on the phone
+recording that they are there. The refusal is the recoverable direction: the
+session is still on the phone and the button still works later. For a delivered
+session the release is best effort and the delete proceeds either way — the Mac
+already has the recording, so failing to tidy iCloud costs storage rather than
+data, and blocking the one delete that loses nothing on a network condition would
+leave a full phone with no way out.
+
+Three defects fell out of building it, none of them in the new code:
+
+**A stuck count that outlived its rows.** `report()` read `stuck` from the state
+file without intersecting the directories on disk, so a stuck session removed by
+any means was counted forever — "1 needs your decision", with nowhere to make it.
+
+**A state file that resets itself on upgrade.** `loadState` swallows a decode
+failure into a fresh empty `QueueState`, and the synthesised decoder throws on a
+key it has not seen. So adding any field to that struct would silently discard
+every failure count and every stuck session on the first launch after the
+upgrade. The decoder is hand-written now and tolerates both directions. This is
+the widening hazard again with the on-disk file as the consumer that does not
+appear in the diff.
+
+**Actor isolation not covering what it looks like it covers.** `drain()` suspends
+at `await uploader.upload(...)`, so a `delete` message runs *inside* a drain. It
+could remove the directory a transfer was reading, and a delete of a session the
+drain had already recorded something about would be undone by the drain's final
+`save`, which writes back a snapshot of state taken before the delete happened.
+An in-flight session id refuses the first; stripping deleted ids on every write
+handles the second.
+
+And two more tests that passed for reasons unrelated to what they claimed —
+found by mutation, not by running them:
+
+- The drain-interleaving test deleted the session the drain had *not reached
+  yet*, which the loop's own `continue` skips before writing anything about it.
+  The strip was never involved. It has to be a session the drain has already
+  recorded.
+- The migration test asserted a legacy stuck id was absent from `queued()` — an
+  id with no directory behind it, which `queued()` could never have returned. It
+  held whether the migration ran or not.
+
+That is now four tests in this component that passed against the code they were
+written to check. The pattern is the same every time: the assertion's failure
+mode and its success mode are the same observation, and only mutating the code
+under it tells them apart.
+
+### The instrument that agreed for a reason nobody wrote down
+
+The declared-vs-ran check compared bare method names on both sides. It agreed —
+because no two test classes happened to declare the same method name. The day
+they do, a class that never ran reads as complete, since every one of its names
+is present from the class that did. It compares `Class.method` now, and refuses
+outright if it finds a swift-testing `@Test`, which neither side of the
+comparison can see. Verified by pointing it at a single-class run and confirming
+it reports the 256 that did not run rather than matching.
+
+Proven, headless, on the iPhone 17 simulator — 268 tests, two skipped:
 
 - framing, timestamps, epochs, discontinuity classification, losslessness
 - WAV bytes, RIFF header, `.incomplete` lifecycle, transactional start, stop

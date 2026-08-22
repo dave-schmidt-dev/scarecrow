@@ -272,10 +272,28 @@ final class UploadQueueTests: XCTestCase {
     /// An uploader whose outcome the test chooses.  The real one produces
     /// `.stuck` only against conditions a simulator cannot create, and the
     /// queue's handling of it is the part that matters here.
-    private struct ScriptedUploader: SessionUploading {
+    private final class ScriptedUploader: SessionUploading, @unchecked Sendable {
         let outcomes: [String: UploadOutcome]
+        /// Sessions whose iCloud copies refuse to go.  The queue's handling of
+        /// that is the difference between a delete that strands bytes in
+        /// somebody's storage and one that does not.
+        var releaseFails: Set<String> = []
+        private(set) var released: [String] = []
+        /// Run while an upload is suspended, so a test can land another actor
+        /// message in the middle of a drain.
+        var duringUpload: (@Sendable (String) async -> Void)?
+
+        init(outcomes: [String: UploadOutcome]) { self.outcomes = outcomes }
+
         func upload(session: URL) async -> UploadOutcome {
-            outcomes[session.lastPathComponent] ?? .uploaded(sessionID: session.lastPathComponent)
+            let id = session.lastPathComponent
+            await duringUpload?(id)
+            return outcomes[id] ?? .uploaded(sessionID: id)
+        }
+
+        func release(sessionID: String) async -> Bool {
+            released.append(sessionID)
+            return !releaseFails.contains(sessionID)
         }
     }
 
@@ -439,4 +457,399 @@ final class UploadQueueTests: XCTestCase {
         XCTAssertEqual(report.pending, 2, "the backlog is two sessions deep, not empty")
     }
 
+}
+
+// MARK: - The backlog screen, and clearing it (T8)
+
+/// T8's other half.  "Delete nothing" constrains the software; the person
+/// holding the phone has to be able to see what is waiting and remove it.
+final class BacklogDeletionTests: XCTestCase {
+    private var root: URL!
+    private var staging: URL!
+
+    override func setUpWithError() throws {
+        let unique = UUID().uuidString
+        root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("scarecrow-ios-del-\(unique)")
+        staging = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("scarecrow-ios-delstage-\(unique)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: root)
+        try? FileManager.default.removeItem(at: staging)
+    }
+
+    private final class Uploader: SessionUploading, @unchecked Sendable {
+        var releaseFails: Set<String> = []
+        private(set) var released: [String] = []
+        var duringUpload: (@Sendable (String) async -> Void)?
+        var outcomes: [String: UploadOutcome] = [:]
+
+        func upload(session: URL) async -> UploadOutcome {
+            let id = session.lastPathComponent
+            await duringUpload?(id)
+            return outcomes[id] ?? .uploaded(sessionID: id)
+        }
+
+        func release(sessionID: String) async -> Bool {
+            released.append(sessionID)
+            return !releaseFails.contains(sessionID)
+        }
+
+        func wasReleased(_ id: String) -> Bool { released.contains(id) }
+    }
+
+    @discardableResult
+    private func makeSession(_ name: String, marker: Bool = false) throws -> URL {
+        let directory = root.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data(repeating: 7, count: 64).write(to: directory.appendingPathComponent("audio.wav"))
+        try Data("{\"type\":\"session_metrics\",\"terminal\":true}".utf8)
+            .write(to: directory.appendingPathComponent("transcript.jsonl"))
+        if marker { try Data("{}".utf8).write(to: directory.appendingPathComponent(".active")) }
+        return directory
+    }
+
+    private func writeLedger(
+        _ id: String, chunks: [RecordProgress], acknowledged: Bool
+    ) throws {
+        let manifest = SessionManifest(
+            sessionID: id, chunkBytes: 32, chunkCount: chunks.count,
+            chunks: chunks.indices.map { ArchiveChunkEntry(n: $0, sha256: "d") },
+            files: [ArchiveFileEntry(
+                name: "audio.wav", offset: 0, bytes: 32 * chunks.count,
+                sha256: "d", unreadable: nil
+            )],
+            terminalRecordType: "session_metrics"
+        )
+        var ledger = UploadLedger(manifest: manifest, digest: "digest")
+        ledger.chunks = chunks
+        ledger.acknowledged = acknowledged
+        try JSONEncoder().encode(ledger)
+            .write(to: staging.appendingPathComponent("\(id).upload.json"))
+    }
+
+    private func makeQueue(_ uploader: Uploader) -> UploadQueue {
+        UploadQueue(
+            uploader: uploader, recordingsRoot: root, staging: staging, onStatus: { _ in }
+        )
+    }
+
+    private func exists(_ name: String) -> Bool {
+        FileManager.default.fileExists(atPath: root.appendingPathComponent(name).path)
+    }
+
+    // MARK: - Consequences are shown before they happen
+
+    func testDeletingAnUntransferredSessionAsksFirstAndChangesNothing() async throws {
+        try makeSession("2026-08-18_09-00-00")
+        let queue = makeQueue(Uploader())
+
+        let outcome = await queue.delete(
+            sessionID: "2026-08-18_09-00-00", protectedDataAvailable: true
+        )
+
+        guard case .needsConfirmation = outcome else {
+            return XCTFail("deleted the only copy without asking: \(outcome)")
+        }
+        XCTAssertTrue(exists("2026-08-18_09-00-00"), "the recording was removed anyway")
+    }
+
+    func testTheSameDeleteGoesThroughOnceTheConsequenceIsAccepted() async throws {
+        try makeSession("2026-08-18_09-00-00")
+        let queue = makeQueue(Uploader())
+
+        let outcome = await queue.delete(
+            sessionID: "2026-08-18_09-00-00",
+            protectedDataAvailable: true,
+            confirmingLossOfOnlyCopy: true
+        )
+
+        guard case let .deleted(id, bytes) = outcome else {
+            return XCTFail("confirmed delete did not happen: \(outcome)")
+        }
+        XCTAssertEqual(id, "2026-08-18_09-00-00")
+        XCTAssertGreaterThan(bytes, 0, "reported reclaiming nothing for a session with audio in it")
+        XCTAssertFalse(exists("2026-08-18_09-00-00"))
+    }
+
+    func testADeliveredSessionNeedsNoConfirmationBecauseTheMacHasIt() async throws {
+        try makeSession("2026-08-18_09-00-00")
+        try writeLedger("2026-08-18_09-00-00", chunks: [.confirmed], acknowledged: true)
+        let queue = makeQueue(Uploader())
+
+        let outcome = await queue.delete(
+            sessionID: "2026-08-18_09-00-00", protectedDataAvailable: true
+        )
+
+        guard case .deleted = outcome else {
+            return XCTFail("asked the user to confirm losing a copy the Mac already has: \(outcome)")
+        }
+        XCTAssertFalse(exists("2026-08-18_09-00-00"))
+    }
+
+    func testTheSessionBeingRecordedIsNotDeletableAtAll() async throws {
+        try makeSession("2026-08-18_09-00-00", marker: true)
+        let queue = makeQueue(Uploader())
+
+        let outcome = await queue.delete(
+            sessionID: "2026-08-18_09-00-00",
+            protectedDataAvailable: true,
+            confirmingLossOfOnlyCopy: true
+        )
+
+        guard case .refused = outcome else {
+            return XCTFail("deleted a session that was being written to: \(outcome)")
+        }
+        XCTAssertTrue(exists("2026-08-18_09-00-00"))
+    }
+
+    // MARK: - Nothing is stranded in somebody else's iCloud
+
+    func testDeletingAnUploadedSessionReleasesItsCopiesFirst() async throws {
+        try makeSession("2026-08-18_09-00-00")
+        try writeLedger("2026-08-18_09-00-00", chunks: [.confirmed], acknowledged: false)
+        let uploader = Uploader()
+        let queue = makeQueue(uploader)
+
+        let outcome = await queue.delete(
+            sessionID: "2026-08-18_09-00-00",
+            protectedDataAvailable: true,
+            confirmingLossOfOnlyCopy: true
+        )
+
+        guard case .deleted = outcome else { return XCTFail("\(outcome)") }
+        XCTAssertTrue(
+            uploader.wasReleased("2026-08-18_09-00-00"),
+            "the local copy went and the iCloud chunks stayed, with nothing left to seal them"
+        )
+    }
+
+    /// The refusal is the recoverable direction: the session is still on the
+    /// phone and the button still works later.  Deleting anyway would leave
+    /// chunks in the user's storage that no drain can ever reach, because the
+    /// acknowledgment that tidies them needs a local session to seal.
+    func testAFailedReleaseLeavesTheSessionAloneRatherThanStrandingChunks() async throws {
+        try makeSession("2026-08-18_09-00-00")
+        try writeLedger("2026-08-18_09-00-00", chunks: [.confirmed], acknowledged: false)
+        let uploader = Uploader()
+        uploader.releaseFails = ["2026-08-18_09-00-00"]
+        let queue = makeQueue(uploader)
+
+        let outcome = await queue.delete(
+            sessionID: "2026-08-18_09-00-00",
+            protectedDataAvailable: true,
+            confirmingLossOfOnlyCopy: true
+        )
+
+        guard case .failed = outcome else {
+            return XCTFail("stranded the iCloud copies: \(outcome)")
+        }
+        XCTAssertTrue(exists("2026-08-18_09-00-00"), "deleted the recording anyway")
+    }
+
+    /// The opposite call for the safe case.  Blocking the one delete that loses
+    /// nothing on a network condition would leave a full phone with no way out.
+    func testAFailedReleaseDoesNotBlockDeletingASessionTheMacAlreadyHas() async throws {
+        try makeSession("2026-08-18_09-00-00")
+        try writeLedger("2026-08-18_09-00-00", chunks: [.confirmed], acknowledged: true)
+        let uploader = Uploader()
+        uploader.releaseFails = ["2026-08-18_09-00-00"]
+        let queue = makeQueue(uploader)
+
+        let outcome = await queue.delete(
+            sessionID: "2026-08-18_09-00-00", protectedDataAvailable: true
+        )
+
+        guard case .deleted = outcome else { return XCTFail("\(outcome)") }
+        XCTAssertFalse(exists("2026-08-18_09-00-00"))
+    }
+
+    // MARK: - Against a drain
+
+    /// Actor isolation does not cover this.  `drain` awaits the uploader, and a
+    /// `delete` message runs at that suspension point — so without an explicit
+    /// in-flight id the user could delete the directory a transfer is reading.
+    func testASessionCannotBeDeletedWhileItIsTheOneTransferring() async throws {
+        try makeSession("2026-08-18_09-00-00")
+        let uploader = Uploader()
+        let queue = makeQueue(uploader)
+        let captured = Captured()
+        uploader.duringUpload = { [weak queue] id in
+            guard let queue else { return }
+            await captured.record(await queue.delete(
+                sessionID: id, protectedDataAvailable: true, confirmingLossOfOnlyCopy: true
+            ))
+        }
+
+        _ = await queue.drain()
+
+        let outcome = await captured.value
+        guard case .refused = outcome else {
+            return XCTFail("deleted a session out from under its own upload: \(String(describing: outcome))")
+        }
+        XCTAssertTrue(exists("2026-08-18_09-00-00"))
+    }
+
+    /// A delete that lands while a *different* session is uploading must survive
+    /// the drain's final write.  `drain` holds the queue state in locals across
+    /// every await, so without stripping the deleted ids that snapshot puts the
+    /// removed session's bookkeeping straight back.
+    ///
+    /// The order matters and the first version of this test got it wrong: it
+    /// deleted the session the drain had not reached yet, which the loop's own
+    /// `continue` skips before anything is written about it, so the strip was
+    /// never involved and the test passed against a build without it.  The
+    /// session has to be one the drain has *already recorded something about*.
+    ///
+    /// Asserted against the state file rather than `report()`, because `report`
+    /// now counts stuck sessions against the directories on disk — so it answers
+    /// zero whether the entry was stripped or merely orphaned, and the cost of
+    /// not stripping is a `queue.json` that accumulates bookkeeping for sessions
+    /// that will never exist again.
+    func testADeleteDuringADrainIsNotPutBackByTheDrainsOwnSave() async throws {
+        try makeSession("2026-08-18_09-00-00")
+        try makeSession("2026-08-19_09-00-00")
+        let uploader = Uploader()
+        uploader.outcomes = [
+            "2026-08-18_09-00-00": .stuck(sessionID: "2026-08-18_09-00-00", reason: "unreadable"),
+        ]
+        let queue = makeQueue(uploader)
+        let captured = Captured()
+        // Fires on the *second* session, by which time the first has already
+        // been written into the drain's local state as stuck.
+        uploader.duringUpload = { [weak queue] id in
+            guard let queue, id == "2026-08-19_09-00-00" else { return }
+            await captured.record(await queue.delete(
+                sessionID: "2026-08-18_09-00-00",
+                protectedDataAvailable: true,
+                confirmingLossOfOnlyCopy: true
+            ))
+        }
+
+        _ = await queue.drain()
+
+        let recorded = await captured.value
+        guard case .deleted = recorded else {
+            return XCTFail("\(String(describing: recorded))")
+        }
+        XCTAssertFalse(exists("2026-08-18_09-00-00"))
+        XCTAssertFalse(
+            stuckIDsInStateFile().contains("2026-08-18_09-00-00"),
+            "the drain's snapshot put a deleted session back into the state file"
+        )
+    }
+
+    private func stuckIDsInStateFile() -> Set<String> {
+        guard let data = try? Data(contentsOf: staging.appendingPathComponent("queue.json")),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let reasons = object["stuckReasons"] as? [String: String]
+        else { return [] }
+        return Set(reasons.keys)
+    }
+
+    private actor Captured {
+        var value: DeletionOutcome?
+        func record(_ outcome: DeletionOutcome) { value = outcome }
+    }
+
+    // MARK: - Counting what is there
+
+    /// The count used to come from the state file alone, so a stuck session
+    /// whose directory went away was reported forever: "1 needs your decision",
+    /// with no row anywhere to make it on.
+    func testAStuckSessionNoLongerOnDiskIsNotStillCounted() async throws {
+        try makeSession("2026-08-18_09-00-00")
+        let uploader = Uploader()
+        uploader.outcomes = [
+            "2026-08-18_09-00-00": .stuck(sessionID: "2026-08-18_09-00-00", reason: "unreadable"),
+        ]
+        let queue = makeQueue(uploader)
+        _ = await queue.drain()
+        let before = await queue.report().stuck
+        XCTAssertEqual(before, 1)
+
+        try FileManager.default.removeItem(at: root.appendingPathComponent("2026-08-18_09-00-00"))
+
+        let after = await queue.report().stuck
+        XCTAssertEqual(after, 0)
+    }
+
+    // MARK: - Could not look
+
+    /// A delete against a root that could not be listed must not report success.
+    /// The catalog is empty either way, and "removed, 0 bytes" for a session
+    /// that was never found would read as a phone that had just been cleared.
+    func testADeleteAgainstAnUnreadableRootRefusesRatherThanReportingSuccess() async throws {
+        try makeSession("2026-08-18_09-00-00")
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: root.path)
+        defer {
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o755], ofItemAtPath: root.path
+            )
+        }
+        let queue = makeQueue(Uploader())
+
+        let catalogued = await queue.catalog(protectedDataAvailable: true)
+        let outcome = await queue.delete(
+            sessionID: "2026-08-18_09-00-00",
+            protectedDataAvailable: true,
+            confirmingLossOfOnlyCopy: true
+        )
+
+        XCTAssertNotEqual(catalogued.root, .listed, "an unreadable root reported as listed")
+        guard case .refused = outcome else {
+            return XCTFail("reported a delete that could not have happened: \(outcome)")
+        }
+    }
+
+    // MARK: - The state file survives its own schema changing
+
+    /// `loadState` swallows a decode failure into a fresh empty state, so a
+    /// `QueueState` that throws on a key it has not seen would silently discard
+    /// every failure count and stuck session on the first launch after an
+    /// upgrade.  Both directions are pinned here.
+    /// The legacy stuck session has a directory on disk, and that is the whole
+    /// point.  The first version used an id with nothing behind it, so `queued()`
+    /// could never have returned it and the assertion held whether the migration
+    /// ran or not — a test that passed because nothing could have happened,
+    /// against code written to make sure something did.
+    func testQueueStateReadsAFileWrittenBeforeTheReasonsExisted() async throws {
+        try makeSession("2026-08-18_09-00-00")
+        try makeSession("2026-08-17_09-00-00")
+        try Data(#"{"failures":{"2026-08-18_09-00-00":2},"stuck":["2026-08-17_09-00-00"]}"#.utf8)
+            .write(to: staging.appendingPathComponent("queue.json"))
+        let queue = makeQueue(Uploader())
+
+        let queued = await queue.queued()
+
+        XCTAssertEqual(
+            queued.first(where: { $0.sessionID == "2026-08-18_09-00-00" })?.failures, 2,
+            "the failure counts were reset by a file the decoder did not recognise"
+        )
+        XCTAssertFalse(
+            queued.contains { $0.sessionID == "2026-08-17_09-00-00" },
+            "a session an older build recorded as stuck was put back in the queue to "
+                + "fail three more times and arrive in the same place"
+        )
+        let catalogued = await queue.catalog(protectedDataAvailable: true)
+        XCTAssertEqual(
+            catalogued.entries.first { $0.sessionID == "2026-08-17_09-00-00" }?.standing,
+            .needsDecision(reason: "an earlier version did not record the reason"),
+            "the migrated session lost the fact that it needs a decision"
+        )
+    }
+
+    func testQueueStateReadsAFileMissingTheKeysItDoesNotHaveYet() async throws {
+        try makeSession("2026-08-18_09-00-00")
+        try Data(#"{"failures":{"2026-08-18_09-00-00":1}}"#.utf8)
+            .write(to: staging.appendingPathComponent("queue.json"))
+
+        let queued = await makeQueue(Uploader()).queued()
+
+        XCTAssertEqual(queued.first?.failures, 1)
+    }
 }

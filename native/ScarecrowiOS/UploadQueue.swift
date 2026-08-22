@@ -59,6 +59,18 @@ public actor UploadQueue {
     private let setAsideAfter: Int
     private let now: @Sendable () -> Date
     private let onStatus: @Sendable (BacklogNotice) -> Void
+    private let isRecording: @Sendable (URL) -> Bool
+    /// The session `drain()` is suspended inside.  Actor isolation does not help
+    /// here: `drain` awaits the uploader, and a `delete` message is free to run
+    /// at that suspension point, so without this the user could delete the
+    /// directory a transfer is reading.
+    private var uploading: String?
+    /// Deleted since the current drain read its state.  `drain` holds `state`
+    /// and `failures` in locals across every await and writes them back at the
+    /// end, so a delete landing mid-drain would have its bookkeeping overwritten
+    /// by a snapshot taken before it happened — the deleted session's failure
+    /// count and stuck reason resurrected for a directory that is gone.
+    private var deletedSinceDrainStarted: Set<String> = []
 
     public init(
         uploader: any SessionUploading,
@@ -66,6 +78,9 @@ public actor UploadQueue {
         staging: URL,
         setAsideAfter: Int = UploadQueue.defaultSetAsideAfter,
         now: @escaping @Sendable () -> Date = Date.init,
+        isRecording: @escaping @Sendable (URL) -> Bool = { url in
+            FileManager.default.fileExists(atPath: url.appendingPathComponent(".active").path)
+        },
         onStatus: @escaping @Sendable (BacklogNotice) -> Void
     ) {
         self.uploader = uploader
@@ -73,6 +88,7 @@ public actor UploadQueue {
         self.staging = staging
         self.setAsideAfter = setAsideAfter
         self.now = now
+        self.isRecording = isRecording
         self.onStatus = onStatus
     }
 
@@ -87,7 +103,7 @@ public actor UploadQueue {
         let delivered = acknowledgedSessionIDs()
         let sessions = sessionDirectories()
             // T10: a session that cannot succeed must not hold a queue slot.
-            .filter { !state.stuck.contains($0.lastPathComponent) }
+            .filter { state.stuckReasons[$0.lastPathComponent] == nil }
             // A delivered session stays on the phone — T5 releases the iCloud
             // copies, not the recording — so without this it would sit in the
             // queue forever and be re-sealed, and re-hashed, on every drain.
@@ -103,10 +119,15 @@ public actor UploadQueue {
     public func report() -> BacklogReport {
         let sessions = queued()
         let oldest = sessions.first?.sessionID
+        // Counted against the directories that exist, not against the state
+        // file.  The stuck set is durable and the directory is not, so a stuck
+        // session removed by any means used to be counted forever — "1 needs
+        // your decision" with no row anywhere to make it on, permanently.
+        let onDisk = Set(sessionDirectories().map(\.lastPathComponent))
         return BacklogReport(
             pending: sessions.count,
             setAside: sessions.filter(\.setAside).count,
-            stuck: loadState().stuck.count,
+            stuck: loadState().stuckReasons.keys.filter(onDisk.contains).count,
             oldest: oldest,
             oldestAgeDays: oldest.flatMap(ageInDays)
         )
@@ -117,6 +138,7 @@ public actor UploadQueue {
     @discardableResult
     public func drain() async -> DrainSummary {
         var summary = DrainSummary()
+        deletedSinceDrainStarted.removeAll()
         var state = loadState()
         var failures = state.failures
         let sessions = queued()
@@ -127,9 +149,17 @@ public actor UploadQueue {
                 onStatus(.cancelled)
                 return summary
             }
+            // Deleted while this drain was suspended in an earlier session's
+            // upload.  Its directory is gone; asking the uploader would return
+            // `.notEligible` and count as a skip, which reads as "we looked and
+            // it was not ready" rather than "the user removed it".
+            if deletedSinceDrainStarted.contains(session.sessionID) { continue }
             if session.setAside { onStatus(.retryingSetAside(sessionID: session.sessionID)) }
 
-            switch await uploader.upload(session: session.url) {
+            uploading = session.sessionID
+            let outcome = await uploader.upload(session: session.url)
+            uploading = nil
+            switch outcome {
             case let .acknowledged(id):
                 failures[session.sessionID] = nil
                 summary.acknowledged.append(id)
@@ -148,7 +178,7 @@ public actor UploadQueue {
             case let .stuck(id, reason):
                 // Recorded, not retried, and the drain continues: one dead
                 // session must not become a phone that transfers nothing.
-                state.stuck.insert(id)
+                state.stuckReasons[id] = reason
                 failures[id] = nil
                 summary.stuck.append(id)
                 onStatus(.needsDecision(sessionID: id, reason: reason))
@@ -176,6 +206,139 @@ public actor UploadQueue {
         save(state, failures)
         announce(queued())
         return summary
+    }
+
+    // MARK: - What the user sees, and what they can remove
+
+    /// Every session on the phone with what it is doing, for the screen T8 asks
+    /// for: "warn early enough to act on it" needs somewhere to act.
+    ///
+    /// - Parameter protectedDataAvailable: read by the caller, on the main actor
+    ///   where `isProtectedDataAvailable` lives.  Not defaulted, because a
+    ///   default of `true` would turn a locked phone's unreadable root into a
+    ///   confident empty list.
+    public func catalog(protectedDataAvailable: Bool, interrupted: Set<String> = []) -> SessionCatalog {
+        let listing = listRoot(protectedDataAvailable: protectedDataAvailable)
+        let state = loadState()
+        return SessionCatalog.partition(
+            directories: listing.directories,
+            live: Set(listing.directories.filter(isRecording).map(\.lastPathComponent)),
+            stuck: state.stuckReasons,
+            failures: state.failures,
+            setAsideAfter: setAsideAfter,
+            ledgers: ledgers(),
+            interrupted: interrupted,
+            root: listing.root
+        )
+    }
+
+    /// Remove a session at the user's request.  T8's other half: "delete
+    /// nothing" constrains the software, not the person holding the phone.
+    ///
+    /// - Parameter confirmingLossOfOnlyCopy: the caller asserting it has shown
+    ///   the consequence and been told to go ahead.  A session whose bytes exist
+    ///   nowhere else is not deleted without it, and the default is the safe
+    ///   answer so a new call site cannot destroy a recording by omission.
+    public func delete(
+        sessionID: String,
+        protectedDataAvailable: Bool,
+        confirmingLossOfOnlyCopy: Bool = false
+    ) async -> DeletionOutcome {
+        if uploading == sessionID {
+            return .refused("This session is transferring right now. Try again in a moment.")
+        }
+        let catalogued = catalog(protectedDataAvailable: protectedDataAvailable)
+        guard let entry = catalogued.entries.first(where: { $0.sessionID == sessionID }) else {
+            // Distinguished from a successful delete on purpose.  Reporting
+            // "removed, 0 bytes" for a session that was never found would make a
+            // catalog read against an unreadable root — which lists nothing —
+            // look like it had cleared the phone.
+            return .refused("That session is not on this phone.")
+        }
+        switch entry.consequence {
+        case let .refused(why):
+            return .refused(why)
+        case let .losesTheOnlyCopy(why) where !confirmingLossOfOnlyCopy:
+            return .needsConfirmation(why)
+        case .losesTheOnlyCopy, .reclaimsSpaceOnly:
+            break
+        }
+
+        if case let .uploaded(resident) = entry.standing, resident > 0 {
+            // Released first, and the delete does not happen without it.  Once
+            // the local session is gone nothing can be sealed, so no later drain
+            // reaches the acknowledgment that would have tidied these chunks —
+            // they would sit in the user's iCloud with nothing on the phone
+            // recording that they are there. A refusal here is recoverable: the
+            // session is still on the phone and the button still works later.
+            guard await uploader.release(sessionID: sessionID) else {
+                return .failed(
+                    "Could not release this session's copies from iCloud, so nothing was "
+                        + "deleted. Try again when this phone has a connection."
+                )
+            }
+        } else if case .delivered = entry.standing {
+            // Best effort, and the delete proceeds either way. The Mac already
+            // has the recording, so failing to tidy iCloud costs storage rather
+            // than data — and blocking the one delete that loses nothing on a
+            // network condition would leave a full phone with no safe way out.
+            _ = await uploader.release(sessionID: sessionID)
+        }
+
+        let reclaimed = byteSize(of: entry.directory)
+        do {
+            try FileManager.default.removeItem(at: entry.directory)
+        } catch {
+            // Not `try?`.  Under `completeUntilFirstUserAuthentication` a delete
+            // before first unlock genuinely fails, and swallowing it would take
+            // the row off the screen while the bytes stayed on the disk — the
+            // exact opposite of what was tapped.
+            return .failed("Could not delete this session: \(error.localizedDescription)")
+        }
+
+        deletedSinceDrainStarted.insert(sessionID)
+        var state = loadState()
+        var failures = state.failures
+        failures[sessionID] = nil
+        state.stuckReasons[sessionID] = nil
+        save(state, failures)
+        return .deleted(sessionID: sessionID, reclaimedBytes: reclaimed)
+    }
+
+    private func byteSize(of directory: URL) -> Int64 {
+        let manager = FileManager.default
+        guard let walk = manager.enumerator(
+            at: directory,
+            includingPropertiesForKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey]
+        ) else { return 0 }
+        var total: Int64 = 0
+        for case let url as URL in walk {
+            let values = try? url.resourceValues(
+                forKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey]
+            )
+            // Allocated rather than logical size: what the user gets back is
+            // blocks, and a WAV's logical length understates a sparse-free file
+            // on APFS by whatever the tail block rounds up to.
+            total += Int64(values?.totalFileAllocatedSize ?? values?.fileAllocatedSize ?? 0)
+        }
+        return total
+    }
+
+    /// The listing, and whether it happened.  `sessionDirectories()` answers
+    /// `[]` to both "no sessions" and "could not read", which is fine for a
+    /// drain — nothing to do either way — and wrong for a screen that would
+    /// render the second as a cleared phone.
+    private func listRoot(
+        protectedDataAvailable: Bool
+    ) -> (directories: [URL], root: SweepResult.RootStatus) {
+        do {
+            _ = try FileManager.default.contentsOfDirectory(atPath: recordingsRoot.path)
+        } catch {
+            return ([], protectedDataAvailable
+                ? .unreadable(error.localizedDescription)
+                : .deferredUntilUnlock)
+        }
+        return (sessionDirectories(), .listed)
     }
 
     // MARK: - Failure bookkeeping
@@ -240,23 +403,74 @@ public actor UploadQueue {
     /// Sessions the Mac has acknowledged, read from their ledgers rather than
     /// from a list of its own: one record of a fact, not two that can disagree.
     public func acknowledgedSessionIDs() -> Set<String> {
+        Set(ledgers().values.filter(\.acknowledged).map(\.sessionID))
+    }
+
+    /// Every ledger in staging, by session id.  The catalog needs more than the
+    /// acknowledged flag — it has to tell a session that uploaded and is waiting
+    /// on the Mac from one that has never sent a byte — so the read that used to
+    /// answer only the first question now answers both, and there is still one
+    /// of it.
+    public func ledgers() -> [String: UploadLedger] {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: staging.path)) ?? []
-        var delivered: Set<String> = []
+        var found: [String: UploadLedger] = [:]
         for name in names where name.hasSuffix(".upload.json") {
             guard let data = try? Data(contentsOf: staging.appendingPathComponent(name)),
-                  let ledger = try? JSONDecoder().decode(UploadLedger.self, from: data),
-                  ledger.acknowledged
+                  let ledger = try? JSONDecoder().decode(UploadLedger.self, from: data)
             else { continue }
-            delivered.insert(ledger.sessionID)
+            found[ledger.sessionID] = ledger
         }
-        return delivered
+        return found
     }
 
     private var stateURL: URL { staging.appendingPathComponent("queue.json") }
 
     private struct QueueState: Codable {
         var failures: [String: Int] = [:]
-        var stuck: Set<String> = []
+        /// Session id to why it can never be sealed, not just the set of ids.
+        ///
+        /// The reason used to exist only in the transient `.needsDecision`
+        /// notice, so a relaunch could tell the user a session needed their
+        /// decision and not what the decision was about.  T10 puts the choice on
+        /// the user; a choice presented without its reason is not one.
+        var stuckReasons: [String: String] = [:]
+
+        init() {}
+
+        enum CodingKeys: String, CodingKey {
+            case failures, stuckReasons
+            /// The old shape.  Read, never written.
+            case stuck
+        }
+
+        /// Hand-written because the synthesised decoder throws on a missing key,
+        /// and `loadState` swallows a throw into a fresh empty state — so adding
+        /// any field to this struct would silently discard every failure count
+        /// and every stuck session on the first launch after the upgrade.  The
+        /// same hazard the docs name for widening a type, with the on-disk file
+        /// as the consumer that does not appear in the diff.
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            failures = try container.decodeIfPresent([String: Int].self, forKey: .failures) ?? [:]
+            stuckReasons = try container.decodeIfPresent(
+                [String: String].self, forKey: .stuckReasons
+            ) ?? [:]
+            guard let legacy = try container.decodeIfPresent(Set<String>.self, forKey: .stuck)
+            else { return }
+            // Migrated rather than dropped.  Forgetting that these are stuck
+            // would put them back in the queue to fail three more times each and
+            // arrive at the same place, having spent a backlog's worth of
+            // attempts to do it.
+            for id in legacy where stuckReasons[id] == nil {
+                stuckReasons[id] = "an earlier version did not record the reason"
+            }
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(failures, forKey: .failures)
+            try container.encode(stuckReasons, forKey: .stuckReasons)
+        }
     }
 
     private func loadState() -> QueueState {
@@ -269,6 +483,12 @@ public actor UploadQueue {
     private func save(_ state: QueueState, _ failures: [String: Int]) {
         var written = state
         written.failures = failures
+        // Applied on every write, including the drain's, so a snapshot taken
+        // before a delete cannot put the deleted session's bookkeeping back.
+        for id in deletedSinceDrainStarted {
+            written.failures[id] = nil
+            written.stuckReasons[id] = nil
+        }
         try? FileManager.default.createDirectory(
             at: staging, withIntermediateDirectories: true,
             attributes: RecordingsLocation.directoryAttributes
@@ -283,4 +503,15 @@ public struct QueuedSession: Equatable, Sendable {
     public let url: URL
     public let failures: Int
     public let setAside: Bool
+}
+
+public enum DeletionOutcome: Equatable, Sendable {
+    case deleted(sessionID: String, reclaimedBytes: Int64)
+    /// The consequence has not been shown yet.  Separate from `.refused`
+    /// because they need opposite responses: this one is answered by asking,
+    /// and a UI that folded them together would either nag about deletes that
+    /// can never happen or silently swallow the ones that can.
+    case needsConfirmation(String)
+    case refused(String)
+    case failed(String)
 }
