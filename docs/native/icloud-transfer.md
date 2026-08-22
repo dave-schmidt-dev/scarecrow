@@ -549,14 +549,69 @@ time, which is the behaviour Apple documents.  A pre-flight check would let the
 phone hold a session back rather than start an upload that cannot finish, and is
 worth looking for — but nothing here depends on one existing.
 
+## T8 — Backlog: the Mac is away, and the phone keeps recording
+
+The Mac being awake is not a precondition for anything, and the design's normal
+state is a **queue** rather than a transfer.  A phone recording continuously
+against a receiver that is asleep, travelling, or rebuilt accumulates sessions,
+and every rule below exists because the interesting failures happen at the point
+where that accumulation meets a limit.
+
+**[iOS] Oldest first, and a stuck session never blocks the queue.**  Oldest-first
+bounds the worst-case age of the backlog and keeps the archive contiguous.  On
+its own it also introduces head-of-line blocking: one session that repeatedly
+fails to upload would hold every later session behind it indefinitely, turning a
+single defect into total loss of transfer.  So a session that fails repeatedly is
+set aside, the queue proceeds, and the set-aside session is retried later and
+surfaced.  Set aside is not abandoned — nothing is deleted and no acknowledgment
+is presumed (T5).
+
+**[iOS] Resumption is per-chunk, not per-session.**  A backlog is exactly where
+restarting a multi-hundred-megabyte upload from zero is unaffordable.  This is
+what agent-ios's deterministic seal buys: two seals of one session produce a
+byte-identical manifest (T3), so "chunk 3 is already uploaded" survives an
+app restart, a network change, and a week of waiting.
+
+**[iOS] The phone stops recording before it deletes a recording.**  This is the
+hard case and it deserves a plain answer rather than an omission.  With the Mac
+gone, T5 forbidding deletion and T7 capping iCloud residency, local storage
+eventually fills.  At that point the phone **refuses to start a new session and
+says why**.  It does not overwrite the oldest, it does not drop the
+unacknowledged, and it does not quietly record into a space that cannot hold the
+result.
+
+Stated as a deliberate trade rather than a limitation: a full device costs the
+user *the ability to record*, and never a recording they already made.  The
+first is visible the moment it happens and recoverable by acting; the second is
+discovered later, if ever, and is not recoverable at all.  An always-on recorder
+whose Mac never returns will eventually stop recording, and that is the correct
+end state.
+
+**[iOS] "Delete nothing" is a rule about the system, not about the user.**  Every
+clause forbidding deletion constrains what the *software* may do unprompted.
+The user may delete their own recordings whenever they like, and the app must
+give them a way to — including a way to see what is pending and clear it
+deliberately.  Worth saying because the surrounding rules, read literally by an
+implementer, describe an app with no delete button and a phone the user cannot
+reclaim, which is not what any of them are for.
+
+**[iOS] The Mac's absence is a surfaced condition, not silence.**  The user is
+told what is pending and how old it is — "14 sessions waiting, oldest 12 days" —
+and is warned about storage **early enough to act on it**.  A warning at
+exhaustion is not a warning, it is a notification of something that has already
+happened; by then the only remaining options are the ones this design has spent
+every clause avoiding.  Under INV-6 the reportable condition is not just "the
+transfer failed" but "the transfer has not been happening", which is the harder
+one to notice because nothing goes wrong at any single moment.
+
+**[Mac] Reconciliation on return is derived, not remembered.**  A Mac that has
+been away does not need to have retained anything: per T5 the acknowledgment for
+a session already in the recordings root is re-derivable from disk, so a
+returning Mac reconciles a backlog by looking at what it has rather than by
+consulting a record of what it did.
+
 ## Open questions
 
-- **Whether the Mac must be awake.**  Unattended overnight transfer depends on
-  the receiver running to acknowledge, and T5 means nothing is released until it
-  does.  Backlog behaviour across several sessions is unspecified.  Sharper than
-  it first looked: a phone that is off or offline for more than 24 hours loses
-  the long-lived operation's completion callback entirely (T0.1), so the
-  acknowledgment cannot be a transient signal either side might miss.
 - **Whether `F_FULLFSYNC`/`fsync` succeeds on a read-only descriptor on device
   hardware.**  R5 clause 4's stability check depends on it.  agent-ios reports it
   works on the simulator, which is not APFS on a device.  If it fails on real
