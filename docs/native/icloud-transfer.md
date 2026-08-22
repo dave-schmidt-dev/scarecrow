@@ -150,14 +150,40 @@ direction, and the phone must never derive an upload's fate from it:
   callback entirely.  That is expected, not an error, and it is precisely why
   the acknowledgment has to be a positive record the Mac writes.
 
-**[iOS] Discretionary scheduling is visible, not silent.**  `CKOperation`'s
-default quality of service is `QualityOfService.default`, and Apple is explicit
-about what that means: "Operations with this service level are discretionary,
-and the system schedules them for an optimal time according to battery level and
-other factors.  On iPhone, discretionary activities pause when the device is in
-Low Power Mode."  An overnight transfer that never ran because the phone was in
-Low Power Mode is a user-actionable condition, so INV-6 applies: surface it,
-never retry into silence.
+**[iOS] Discretionary scheduling is chosen, and therefore visible rather than
+silent.**  `CKOperation`'s default quality of service is
+`QualityOfService.default`, and Apple is explicit about what that means:
+"Operations with this service level are discretionary, and the system schedules
+them for an optimal time according to battery level and other factors.  On
+iPhone, discretionary activities pause when the device is in Low Power Mode."
+
+`CKOperation.Configuration` exposes `qualityOfService`, so this is a posture we
+adopt and not one imposed on us — stated because a clause that describes a
+default as a constraint invites someone to work around it.  We keep it.  Bulk
+transfer of an already-closed archive with no deadline is precisely the workload
+discretionary scheduling exists for, and the alternative spends a recording
+device's battery to hurry bytes nobody is waiting on.  The consequence is
+accepted rather than mitigated: an overnight transfer that never ran because the
+phone was in Low Power Mode is *expected behaviour*, and because it is
+user-actionable INV-6 applies — surface it, never retry into silence.
+
+**[iOS] Cellular access is set explicitly, and the default posture is Wi-Fi
+only.**  `CKOperation.Configuration.allowsCellularAccess` governs whether these
+uploads may use the cellular network.  Apple does not document its default
+value, which is the entire reason this clause exists: a transport that moves
+hundreds of MiB per session must not leave "does this spend the user's cellular
+data" to an undocumented default, whichever way that default happens to fall.
+**Set it explicitly.**
+
+The default posture is `false` — Wi-Fi only — with a user-facing setting to
+allow cellular.  A session is hours of audio and T2 makes that many 45 MiB
+chunks, so an always-on recorder uploading over cellular is a metered bill the
+user did not choose, arriving from a background daemon they cannot see working.
+Wi-Fi-only is also the setting that makes T5 safe to reason about, since a
+transfer that waits for Wi-Fi is a transfer that is merely *slow*, and T5
+already guarantees nothing is deleted while it waits.  This is a default rather
+than a rule: a user who wants their phone to upload on cellular is entitled to
+say so, and the design should not require a code change to honour that.
 
 ## T1 — What is transferred is a sealed archive, never a directory
 
