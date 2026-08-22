@@ -135,6 +135,104 @@ final class SessionModelTests: XCTestCase {
         XCTAssertNil(model.status.progress)
     }
 
+    /// The other five guards, which were all deletable in silence. Measured one
+    /// mutant per guard against a copy of the project: removing any of
+    /// `startRecording`/`pauseRecording`/`resumeRecording`/`stopRecording`'s
+    /// `guard can*`, or `updateStatus`'s `guard phase != .degraded`, left every
+    /// other case in this file green.
+    ///
+    /// The `can*` properties are not untested -- but they are tested as
+    /// properties, and the reachability cases assert only that the *view* does
+    /// not offer the control. "The button is hidden" and "the model refuses the
+    /// call" are different claims, and the model is what a menu command, a
+    /// keyboard shortcut, or a daemon event reaches without passing through a
+    /// button at all.
+    ///
+    /// Each case is arranged so the call would change something visible if it
+    /// went through -- a distinctive status message where the phase alone would
+    /// not move -- so passing cannot mean the call was a no-op regardless.
+    func testARejectedTransitionChangesNothingObservable() {
+        struct Rejection {
+            let name: String
+            let arrange: () -> SessionModel
+            let isBlocked: (SessionModel) -> Bool
+            let act: (SessionModel) -> Void
+        }
+
+        // `startRecording` and `resumeRecording` both land on `.recording`, so
+        // the phase cannot witness them: without its guard each one silently
+        // rewrites the status of a session already running.
+        func recordingWithADistinctStatus() -> SessionModel {
+            let model = SessionModel()
+            model.startRecording()
+            model.updateStatus("Capturing the standup")
+            return model
+        }
+
+        let rejections = [
+            Rejection(
+                name: "startRecording() while already recording",
+                arrange: recordingWithADistinctStatus,
+                isBlocked: { !$0.canStart },
+                act: { $0.startRecording() }
+            ),
+            Rejection(
+                name: "pauseRecording() while idle",
+                arrange: {
+                    let model = SessionModel()
+                    model.markIdle()
+                    return model
+                },
+                isBlocked: { !$0.canPause },
+                act: { $0.pauseRecording() }
+            ),
+            Rejection(
+                name: "resumeRecording() while recording",
+                arrange: recordingWithADistinctStatus,
+                isBlocked: { !$0.canResume },
+                act: { $0.resumeRecording() }
+            ),
+            Rejection(
+                name: "stopRecording() before anything started",
+                arrange: { SessionModel() },
+                isBlocked: { !$0.canStop },
+                act: { $0.stopRecording() }
+            ),
+            Rejection(
+                name: "updateStatus() while degraded",
+                arrange: {
+                    let model = SessionModel()
+                    model.startRecording()
+                    model.markDegraded("Bridge unavailable")
+                    return model
+                },
+                isBlocked: { $0.phase == .degraded },
+                act: { $0.updateStatus("All good") }
+            ),
+        ]
+
+        for rejection in rejections {
+            let model = rejection.arrange()
+            XCTAssertTrue(
+                rejection.isBlocked(model),
+                "\(rejection.name): the arrangement is not actually blocked, so "
+                    + "this case would pass whatever the guard did"
+            )
+            let phase = model.phase
+            let status = model.status
+            let recoveryMessage = model.recoveryMessage
+
+            rejection.act(model)
+
+            XCTAssertEqual(model.phase, phase, "\(rejection.name) moved the phase")
+            XCTAssertEqual(model.status, status, "\(rejection.name) rewrote the status")
+            XCTAssertEqual(
+                model.recoveryMessage, recoveryMessage,
+                "\(rejection.name) touched the recovery message"
+            )
+        }
+    }
+
     func testAccessibilityIdentifiersCoverReachableControlsAndStatus() {
         let identifiers = [
             SessionAccessibilityID.start,
