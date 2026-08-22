@@ -6,6 +6,7 @@ import contextlib
 import logging
 import logging.handlers
 import os
+import shutil
 import signal
 import sys
 import time
@@ -540,6 +541,55 @@ def run_console_teardown(app: ScarecrowApp) -> None:
     print("  Done.", flush=True)
 
 
+LEGACY_LOG_PATH = Path.home() / ".cache" / "scarecrow" / "debug.log"
+
+
+def _resolve_log_path() -> Path:
+    """The project-local log file, per the self-containment convention.
+
+    Resolved from this package's own location rather than from ``Path.cwd()``:
+    scarecrow is launched from arbitrary directories and a cwd-relative path
+    would scatter a `.logs/` wherever the user happened to be standing, which
+    is the same class of mess as the `~/.cache` path this replaces.
+
+    Package-relative also keeps it patchable in one place -- tests point this
+    function at a tmp_path instead of monkeypatching ``Path.home``, which no
+    longer isolates anything now that the log is not under HOME.
+    """
+    return Path(__file__).resolve().parent.parent / ".logs" / "scarecrow.log"
+
+
+def _migrate_legacy_debug_log(log_path: Path) -> None:
+    """Move ``~/.cache/scarecrow/debug.log*`` to *log_path* once, then stop.
+
+    Copy rather than start fresh: the old log is the only record of past runs,
+    and several analysis scripts key on its contents. Guarded on the
+    destination not existing, so this is a one-time migration and not a cost
+    paid on every launch.
+
+    Deliberately best-effort. A failure to relocate an old log must not stop
+    scarecrow from starting -- and must not be silent either, so it goes to
+    stderr rather than the logger, which is not configured yet at this point.
+    """
+    if log_path.exists() or not LEGACY_LOG_PATH.exists():
+        return
+    try:
+        for legacy in sorted(LEGACY_LOG_PATH.parent.glob("debug.log*")):
+            # debug.log -> scarecrow.log, debug.log.1 -> scarecrow.log.1
+            suffix = legacy.name[len("debug.log") :]
+            destination = log_path.with_name(log_path.name + suffix)
+            if destination.exists():
+                continue
+            shutil.copy2(legacy, destination)
+            with contextlib.suppress(OSError):
+                os.chmod(destination, 0o600)
+    except OSError as exc:  # pragma: no cover - depends on the real filesystem
+        print(
+            f"warning: could not migrate the legacy log at {LEGACY_LOG_PATH}: {exc}",
+            file=sys.stderr,
+        )
+
+
 def main() -> None:
     # Help flag
     if len(sys.argv) > 1 and sys.argv[1] in ("--help", "-h"):
@@ -557,8 +607,9 @@ def main() -> None:
     if debug_mode:
         sys.argv.remove("--debug")
 
-    log_path = Path.home() / ".cache" / "scarecrow" / "debug.log"
+    log_path = _resolve_log_path()
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    _migrate_legacy_debug_log(log_path)
     file_handler = logging.handlers.RotatingFileHandler(
         str(log_path), maxBytes=1_048_576, backupCount=2
     )

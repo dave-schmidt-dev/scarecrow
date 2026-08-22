@@ -20,6 +20,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+import scarecrow.__main__ as scarecrow_main
+
+#: Captured at import, before the autouse fixture below replaces it. The
+#: test that checks where the log actually lands has to call the real
+#: implementation; through the patched name it would only ever confirm
+#: that the fixture works.
+_REAL_RESOLVE_LOG_PATH = scarecrow_main._resolve_log_path
+
 # ---------------------------------------------------------------------------
 # 1. Package importability
 # ---------------------------------------------------------------------------
@@ -695,9 +703,40 @@ def test_detect_sys_audio_no_sys_files(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _isolate_the_log_file(tmp_path, monkeypatch):
+    """Point the log at tmp_path for every test in this file.
+
+    Autouse rather than a patch inside `_run_main_isolated`, because nine
+    separate call sites in this file run `main()` and only one goes through
+    that helper. The log used to live under HOME, so patching `Path.home`
+    isolated it for free at all nine; it is now project-relative, and a
+    per-site patch would silently miss the sites it was not added to -- each
+    of which would append to the repo's own `.logs/scarecrow.log` on every
+    suite run, including the next test somebody adds here.
+
+    Also blocks the legacy-log migration, which would otherwise copy the real
+    ~/.cache/scarecrow logs into tmp_path on the first test that runs main().
+    """
+    monkeypatch.setattr(
+        scarecrow_main,
+        "_resolve_log_path",
+        lambda: tmp_path / ".logs" / "scarecrow.log",
+    )
+    monkeypatch.setattr(
+        scarecrow_main, "LEGACY_LOG_PATH", tmp_path / "absent" / "debug.log"
+    )
+
+
 def _run_main_isolated(tmp_path: Path, argv: list[str]) -> None:
-    """Run scarecrow.__main__.main() with argv, HOME, and recordings root all
-    pointed at *tmp_path* so it never touches the real user environment.
+    """Run scarecrow.__main__.main() with argv, HOME, recordings root and the
+    log path all pointed at *tmp_path* so it never touches the real user
+    environment.
+
+    The log path is patched explicitly. It used to live under HOME, so
+    patching ``Path.home`` isolated it for free; it is now project-relative,
+    and without this patch every run of this suite would append to the repo's
+    own ``.logs/scarecrow.log``.
 
     Everything downstream of the CLI/model layer is mocked; main() runs
     until ``app.run()`` raises ``KeyboardInterrupt`` (simulating Ctrl+C),
@@ -754,7 +793,7 @@ def test_main_uses_rotating_file_handler_with_expected_config(tmp_path: Path) ->
     handler = handlers[0]
     assert handler.maxBytes == 1_048_576
     assert handler.backupCount == 2
-    assert handler.baseFilename == str(tmp_path / ".cache" / "scarecrow" / "debug.log")
+    assert handler.baseFilename == str(tmp_path / ".logs" / "scarecrow.log")
 
 
 def test_main_chmods_debug_log_to_0o600(tmp_path: Path) -> None:
@@ -763,7 +802,7 @@ def test_main_chmods_debug_log_to_0o600(tmp_path: Path) -> None:
     content scrubbed at the individual call sites."""
     _run_main_isolated(tmp_path, ["scarecrow"])
 
-    log_path = tmp_path / ".cache" / "scarecrow" / "debug.log"
+    log_path = tmp_path / ".logs" / "scarecrow.log"
     assert log_path.exists()
     mode = stat.S_IMODE(log_path.stat().st_mode)
     assert mode == 0o600
@@ -820,3 +859,96 @@ def test_transcriber_prepare_with_real_daemon() -> None:
     # The warm ping must reach the real daemon and preload its resident model.
     t.preload_batch_model()
     t.shutdown()
+
+
+def _legacy_tree(tmp_path: Path, monkeypatch) -> Path:
+    """A stand-in ~/.cache/scarecrow with a rotated log set."""
+    legacy_dir = tmp_path / "cache" / "scarecrow"
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "debug.log").write_text("current\n")
+    (legacy_dir / "debug.log.1").write_text("older\n")
+    (legacy_dir / "debug.log.2").write_text("oldest\n")
+    monkeypatch.setattr(scarecrow_main, "LEGACY_LOG_PATH", legacy_dir / "debug.log")
+    return legacy_dir
+
+
+def test_the_legacy_log_is_migrated_with_its_rotations(tmp_path, monkeypatch) -> None:
+    """The old log is the only record of past runs and several analysis
+    scripts key on it, so the move copies rather than starting fresh -- and
+    carries the rotations, since `.1`/`.2` hold the bulk of the history."""
+    _legacy_tree(tmp_path, monkeypatch)
+    destination = tmp_path / ".logs" / "scarecrow.log"
+    destination.parent.mkdir(parents=True)
+
+    scarecrow_main._migrate_legacy_debug_log(destination)
+
+    assert destination.read_text() == "current\n"
+    assert destination.with_name("scarecrow.log.1").read_text() == "older\n"
+    assert destination.with_name("scarecrow.log.2").read_text() == "oldest\n"
+
+
+def test_migrated_logs_keep_the_0o600_restriction(tmp_path, monkeypatch) -> None:
+    """A log can hold stack traces and paths even with transcript content
+    scrubbed at the call sites, so relocating it must not widen its mode."""
+    _legacy_tree(tmp_path, monkeypatch)
+    destination = tmp_path / ".logs" / "scarecrow.log"
+    destination.parent.mkdir(parents=True)
+
+    scarecrow_main._migrate_legacy_debug_log(destination)
+
+    for name in ("scarecrow.log", "scarecrow.log.1", "scarecrow.log.2"):
+        mode = stat.S_IMODE((destination.parent / name).stat().st_mode)
+        assert mode == 0o600, name
+
+
+def test_the_migration_runs_once_and_never_overwrites_live_logs(
+    tmp_path, monkeypatch
+) -> None:
+    """Guarded on the destination not existing.
+
+    This is the case that would actually hurt: main() calls the migration on
+    every launch, so a version that re-copied would overwrite the running
+    log with a stale snapshot from ~/.cache on every single start, silently
+    destroying whatever had been written since the move.
+    """
+    _legacy_tree(tmp_path, monkeypatch)
+    destination = tmp_path / ".logs" / "scarecrow.log"
+    destination.parent.mkdir(parents=True)
+    destination.write_text("live log, written after the migration\n")
+
+    scarecrow_main._migrate_legacy_debug_log(destination)
+
+    assert destination.read_text() == "live log, written after the migration\n"
+    assert not destination.with_name("scarecrow.log.1").exists()
+
+
+def test_no_legacy_log_is_not_an_error(tmp_path, monkeypatch) -> None:
+    """A fresh install has nothing to migrate; that is normal, not a failure."""
+    monkeypatch.setattr(
+        scarecrow_main, "LEGACY_LOG_PATH", tmp_path / "absent" / "debug.log"
+    )
+    destination = tmp_path / ".logs" / "scarecrow.log"
+    destination.parent.mkdir(parents=True)
+
+    scarecrow_main._migrate_legacy_debug_log(destination)
+
+    assert not destination.exists()
+
+
+def test_the_log_path_is_project_local_not_home_or_cwd(monkeypatch) -> None:
+    """The whole point of the move: `.logs/` beside the package, per the
+    self-containment convention.
+
+    Asserted against a changed cwd, because a `Path.cwd()`-based
+    implementation passes a naive check run from the repo root and then
+    scatters a `.logs/` wherever the user happened to launch from.
+    """
+    resolved = _REAL_RESOLVE_LOG_PATH()
+    monkeypatch.chdir(Path(scarecrow_main.__file__).resolve().parent)
+
+    assert _REAL_RESOLVE_LOG_PATH() == resolved
+    assert resolved.parent.name == ".logs"
+    assert resolved.name == "scarecrow.log"
+    assert (
+        resolved.parent.parent == Path(scarecrow_main.__file__).resolve().parent.parent
+    )

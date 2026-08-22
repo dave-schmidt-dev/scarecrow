@@ -308,7 +308,7 @@ On launch, Scarecrow prints:
 - Where recordings and transcripts are saved
 - A recovery notice for any prior session whose phase-2 post-processing was interrupted, naming the stage it reached (see **Shutdown output** above)
 
-The `Loading Parakeet model…` label and the corresponding portion of the overall readiness timing describe Scarecrow's warm/readiness ping to the speech-stack daemon; Scarecrow does not load Parakeet in-process. The ping makes the first batch transcription ready without a cold-start delay. Local VAD, audio capture, and the TUI remain in Scarecrow; the daemon owns the resident Parakeet inference. Scarecrow-local summarizer and diarizer models run in offline mode (`HF_HUB_OFFLINE=1`) to avoid network stalls, while the daemon manages its Parakeet model separately. Debug logs are written to `~/.cache/scarecrow/debug.log`.
+The `Loading Parakeet model…` label and the corresponding portion of the overall readiness timing describe Scarecrow's warm/readiness ping to the speech-stack daemon; Scarecrow does not load Parakeet in-process. The ping makes the first batch transcription ready without a cold-start delay. Local VAD, audio capture, and the TUI remain in Scarecrow; the daemon owns the resident Parakeet inference. Scarecrow-local summarizer and diarizer models run in offline mode (`HF_HUB_OFFLINE=1`) to avoid network stalls, while the daemon manages its Parakeet model separately. Debug logs are written to the gitignored `.logs/scarecrow.log` (rotating, 1 MiB x 2 backups). Runs before 2026-08-22 logged to `~/.cache/scarecrow/debug.log`; the first launch after the move copies that history across, so nothing is lost.
 
 ### Architecture
 
@@ -352,7 +352,7 @@ recordings/
 
 While a session is recording, a `.active` liveness marker (owner PID + start time) sits in its directory; during phase-2 post-processing (compress → diarize → summarize → render) it is additionally stamped with the current stage via `Session.stamp_active_phase()`. `cleanup.py` and `report.py` skip any session whose `.active` PID is still alive (`os.kill(pid, 0)`), so an in-progress recording is never moved or rolled up out from under the running process. On a clean finalize the marker is removed; if phase 2 is interrupted (crash, `kill -9`, power loss) it is left behind with the stage it died in, and Scarecrow surfaces every stale-PID marker it finds at the next launch so a half-processed session isn't lost silently. Running `scarecrow reprocess` against that session clears the marker on success. It is gitignored (`*.active`).
 
-**Permissions:** session directories and the recordings root are created owner-only (`0o700`); the speaker library (`known_speakers.json`) and `~/.cache/scarecrow/debug.log` are created owner-only (`0o600`). Startup idempotently re-applies these modes to the recordings root and the speaker library if either already exists from before this hardening landed.
+**Permissions:** session directories and the recordings root are created owner-only (`0o700`); the speaker library (`known_speakers.json`) and `.logs/scarecrow.log` are created owner-only (`0o600`). Startup idempotently re-applies these modes to the recordings root and the speaker library if either already exists from before this hardening landed.
 
 On an unclean shutdown (crash, force-kill, disk full), three additional artifacts can appear next to a segment's audio files:
 - `<name>.wav.incomplete` — sits beside a WAV whose writer thread never flushed and durably closed it (INV-1). Its presence, not its content, marks the segment incomplete; downstream steps (compression, diarization, summarization) refuse to read a WAV under this marker.
@@ -619,7 +619,7 @@ The corpus-schema check refuses a degenerate corpus (zero clips, or a single lab
 
 ### Log-based diagnostic analyzers
 
-Two read-only scripts triage archived `~/.cache/scarecrow/debug.log*`/`transcript.jsonl` data without touching hardware, each with hermetic parser tests in the default gate:
+Two read-only scripts triage archived `.logs/scarecrow.log*`/`transcript.jsonl` data without touching hardware, each with hermetic parser tests in the default gate:
 
 - `scripts/analyze_aec_warmup.py [logs...] [--reason cold_start]` — pairs each `watchdog tag=aec event=start` with the earliest liveness evidence that follows (the watchdog's `alive_flip` or the finer-grained `STT mic source -> aec` line) to measure AEC warm-up duration, split out by reason (cold start, tier-1 restart, device switch, …).
 - `scripts/analyze_device_switch.py <session_dir> [--latest] [--window N]` — reads a session's `transcript.jsonl` `device_switch_gap` events and flags filler-only mic entries and mic/sys word-overlap near each switch; reports measurements, not verdicts.
@@ -665,7 +665,7 @@ If the mic fails to open, grant Terminal or iTerm2 microphone access:
 
 ### Debug logs
 
-Detailed error output is written to `~/.cache/scarecrow/debug.log`. Check this file if Scarecrow exits unexpectedly or transcription stops producing output.
+Detailed error output is written to `.logs/scarecrow.log`. Check this file if Scarecrow exits unexpectedly or transcription stops producing output.
 
 ## Architecture
 
@@ -713,7 +713,7 @@ scripts/
   vad_sweep.sh                     # multi-session VAD parameter sweep with WER as primary metric
   cleanup.py                       # bulk-discard brief sessions to .discarded/ (recoverable; skips live .active sessions)
   launch.sh                        # iTerm2 launcher shim (workaround for Python 3.12 .pth regression)
-  analyze_aec_warmup.py            # measure AEC warm-up duration from debug.log (diagnostic)
+  analyze_aec_warmup.py            # measure AEC warm-up duration from scarecrow.log (diagnostic)
   analyze_device_switch.py         # triage mic hallucination/overlap around a device switch (diagnostic)
   efficacy_hallucination_corpus.py # measure hallucination propensity on labeled near-silence clips
   corpus_replay.py                 # replay a captured .wav through the live VAD/ChunkBuffer pipeline
