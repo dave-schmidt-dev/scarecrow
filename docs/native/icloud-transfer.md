@@ -1039,6 +1039,62 @@ unlock.  The expectation is that it fails like every other access and `try?`
 swallows it, leaving the record unpaced until unlock — the safe direction,
 since nothing retries before unlock either.  Recorded as an expectation.
 
+## T13 — What the user must be able to see
+
+T11 and T12 both say a fact "MUST surface under INV-6" without specifying a
+surface, and both were written by me before checking one existed.  At the time
+of writing, `UploadQueue`'s and `SessionUploader`'s status channels were both
+bound to `{ _ in }` in the app, so every event they emit was discarded — the
+record survived, the event fired, and nothing listened.  This clause exists so
+the surface is specified rather than improvised.
+
+**T13.1 — the row for a session iCloud may still be holding.**  It MUST carry
+the session's identity, and it MUST say that data for it may still be in the
+user's iCloud although the session is no longer on the phone.  That is the
+fact; the rest is qualification.
+
+The resident amount MUST be shown **when it is known** and MUST be shown as
+*not known* when it is not.  It MUST NOT render as `0`.  T11's placeholder for
+an unreadable record carries `residentBytes: 0`, so a row that prints that
+number states as measured fact the one thing the record was unable to tell us —
+the same collapse T11.1 exists to prevent, arriving at the last step before the
+user.  `attempts` MUST NOT be shown as a count: how many times something failed
+is not a fact anyone can act on, and this project already rejected that shape
+elsewhere in the backlog.  The last reason is what belongs there.
+
+The row MUST NOT request an action the app will take by itself, and it MUST
+request one when only the user can act — signed out of iCloud, or storage full
+under T7.  A row that asks for help the user cannot give and a row that stays
+silent about help only they can give are the same defect from opposite sides.
+
+**T13.2 — the metered byte count, and it must be visible before the spend.**
+This was asked as a direct question and the answer changes what the uploader
+emits, so it is stated as a requirement on both.
+
+A **running** count of bytes sent on a metered path MUST be surfaced during the
+transfer.  That much is INV-1: this is the stall-prone network path the
+invariant is about, and a 45 MiB chunk is not a size to spend silently.
+
+A **projected remaining** count MUST also be surfaced before a transfer begins
+on a metered path.  After the fact is not a disclosure, it is a receipt for a
+decision the user was not offered.  Two constraints on that projection, both of
+which follow from clauses already here:
+
+- It is *remaining*, never total.  T0.1 and T2 make resume normal, so some
+  chunks may already be up there, and a total presented as what this transfer
+  will cost overstates it every time a resume succeeds.
+- It is **optional, with the absence stated**.  The remaining set is known only
+  after asking which chunks are already present, and that ask can fail — T9.3
+  exists because exactly that query is the fragile step.  When it has failed,
+  the surface says the cost is not yet known.  It MUST NOT substitute the total,
+  and it MUST NOT show zero.
+
+So `SessionUploader` emits both: a running count that always exists, and a
+projected remaining that is explicitly absent when it could not be computed.
+An implementation that emits only one of the two cannot satisfy this clause,
+and an implementation that makes the projection non-optional will satisfy it by
+lying.
+
 ## Open questions
 
 - **Whether `F_FULLFSYNC`/`fsync` succeeds on a read-only descriptor on device

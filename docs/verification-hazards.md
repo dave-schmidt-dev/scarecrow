@@ -2,7 +2,7 @@
 
 > A result with the right *shape* is not a result.
 
-Nineteen times in one night, this project produced a verdict from an instrument
+Twenty-one times in one night, this project produced a verdict from an instrument
 that was not looking at the thing being tested.  Most were believed; a few were
 caught within a commit of being acted on, and those are kept in the list rather
 than filed separately, because when somebody looked is not a property of the
@@ -275,6 +275,33 @@ audits a result that matches the hypothesis:
 
     Related but distinct from 12 (a check that could never fire): this check
     fired every time and was aimed at code nobody ran.
+
+21. **A return convention that is only true at one call site, carried to three
+    by the sentence describing it.**  `refusal(for:)` returns nil for
+    `serverRecordChanged` because a save that lost to an existing record still
+    got its bytes up there — at a *save*, nil is success.  Its doc comment said
+    "what to throw from a save **or a delete**", and that sentence sanctioned
+    copying the idiom to the delete, the query and the zone creation, where
+    there is no hidden success for nil to mean and it therefore means the error
+    was dropped.  The delete path returned as though it had worked, `release`
+    fell through to `.released`, and the orphan record was deleted with the
+    chunks still in the user's iCloud — T11.1 reintroduced from underneath by
+    the transport it sits on.  The query variant converted "we could not ask"
+    into "iCloud holds nothing".
+
+    Distinct from 20 rather than a restatement of it: nothing here was
+    untested or uncalled.  The convention was correct, the tests were real, and
+    the vector was *prose* — a doc comment that generalised a call-site-specific
+    meaning, after which every copy was faithful to the sentence and wrong about
+    the code.  Every existing test on those paths used `.networkUnavailable` or
+    `.quotaExceeded`, which classify non-nil and throw either way, so the
+    swallowing branch was never reached by anything.
+
+    The fix generalises better than the bug: a second, **non-optional** entry
+    point for callers that have no success an error could turn out to be.  Not a
+    corrected comment — a signature with no nil in it, so the swallowing branch
+    cannot be written by accident.  Where a doc comment is the only thing
+    keeping two callers apart, the type should be.
 
 **14, 15 and 16 are one hazard seen three ways**, and the thread is worth naming
 because it is the part that predicts the next one.  In each, the instrument
