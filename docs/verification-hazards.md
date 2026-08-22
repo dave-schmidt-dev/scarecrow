@@ -790,6 +790,57 @@ audits a result that matches the hypothesis:
     asking the next person not to make a mistake is the same instrument as a
     comment explaining an absence, which is what 31 was about.
 
+34. **An error nothing has ever read is not an error path.**  `PCMConverter`
+    raises four failures with deliberately distinct codes, and its docstring
+    says so: "throws with a stable code."  Nothing in the program or its tests
+    has ever looked at one.  Both production call sites use `try?`
+    (`AVAudioCaptureEngine:94`, `:105`), and `PCMConverterTests` contains no
+    `XCTAssertThrowsError`, no `catch` and no `do {` -- all fourteen of its
+    converter calls are happy-path.  Four sibling files in the same target do
+    use `XCTAssertThrowsError`, so this is an omission rather than the suite's
+    house style.  The suite is green, 437 of 437, and every one of those codes
+    is unreachable in the sense that matters: no observer.
+
+    The reason this belongs here rather than in a style guide is what the green
+    run is evidence *of*.  A happy-path test proves the error arm **compiles**.
+    It is routinely read as proving the error arm **works**, and it cannot
+    distinguish an error arm that is correct from one that no caller listens
+    to.  The instrument is not looking at the thing again — the thing being
+    whether a failure changes what the program does.
+
+    Worse, and this is the part I would have missed by stopping at the call
+    sites: one of the four conditions never becomes an error at all.
+    `convert()` and `drain()` face the identical two conditions and answer
+    oppositely.  `convert()` throws `pcm_conversion_failed` on `status ==
+    .error` and `pcm_output_not_int16` on a missing channel.  `drain()` writes
+    `guard status != .error, let channel = output.int16ChannelData else {
+    return [] }` — three conditions on one spelling, since a clean empty tail
+    is also `[]`.  One line above, `var conversionError: NSError?` is declared,
+    passed to `converter.convert(to:error:)`, and never read; the API fills it
+    in and the function drops it.  So a caller writing `try drain()` with
+    flawless handling still receives `[]` and still cannot tell a failed drain
+    from a finished one.  **A collapse below the call site cannot be repaired
+    at the call site**, and the only way to find that one is to read the
+    callee rather than its signature.
+
+    I had the arithmetic wrong first time and it is worth recording which way.
+    I wrote that both `try?` sites "erase all four codes."  They do not:
+    `convert()` can raise all four, `drain()` can raise only
+    `pcm_output_buffer_failed`, so the `try?` at `:94` swallows exactly one.
+    That is not a smaller finding, it is a different and larger one — the tail
+    path has two independent silencers stacked, `drain()`'s own `return []`
+    underneath a `try?` over the top, and I would have reported the weaker
+    version.  Counting which errors actually reach a given call is a separate
+    step from noticing the call discards them.
+
+    The remedy is not uniform, which is why "add error handling" is not the
+    finding.  `:105` runs on the real-time audio thread and genuinely cannot
+    log; the shape that fits is a lock-free counter incremented there and
+    surfaced from somewhere else, which is what INV-1 asks of it anyway.
+    `:94` is inside `stop()`, not on that thread, and an ordinary error path is
+    available.  Same defect, two repairs, and proposing one patch for both is
+    how a correct finding gets refused on craft grounds.
+
 **14, 15 and 16 are one hazard seen three ways**, and the thread is worth naming
 because it is the part that predicts the next one.  In each, the instrument
 returned something *plausible* while not looking at the subject: the `elif`
