@@ -1120,10 +1120,18 @@ audits a result that matches the hypothesis:
     dispatches `session_start_failed` (`:185`).  That code is not among the
     seventeen in `docs/native/session-contract.md:711-726`, and the contract
     says of exactly this case that a failure whose code is not on the list "is
-    one a receiver cannot classify."  So the real-world shape is: a phone that
-    cannot create its recordings directory — a locked device with
-    `.protectionKey` set, which is the ordinary case, not an exotic one —
-    refuses a recording with a code the receiving end has no meaning for.
+    one a receiver cannot classify."  **A first version of this entry said the
+    real-world shape was "a locked device with `.protectionKey` set, which is
+    the ordinary case."  That was wrong, and checking it was one grep.**
+    `RecordingsLocation.fileProtection` is
+    `.completeUntilFirstUserAuthentication` (`DeviceIdentity.swift:26`), not
+    `.complete`, so the container is readable from the first unlock after boot
+    onward and stays readable while locked.  The window is a cold boot before
+    any unlock — a background or scheduled launch after a reboot — which is
+    real but narrow, not ordinary.  The defect is unchanged; only the story
+    about who hits it was inflated, and it had already been repeated into a
+    commit message, HISTORY and a board post before anyone read the value it
+    rested on.  That is 38 again, in the entry about a different hazard.
 
     The part worth keeping is how it stayed hidden.  I had been working this
     file by uncovered line for two sessions, and had just written in a doc
@@ -1140,9 +1148,30 @@ audits a result that matches the hypothesis:
     reach.  The rule: **coverage answers "which of the code I wrote did not
     run", never "what did I not write."  For every step that can fail, find
     its failure mapping by reading the sequence — a missing one leaves no
-    trace in any instrument that counts lines.**  The corollary that caught
-    this one: enumerate the steps that sit *outside* the `do`, because they
-    are the ones no catch-all will relabel and no rollback will clean up.
+    trace in any instrument that counts lines.**  The corollary that caught this
+    one — enumerate the steps sitting *outside* the `do`, since no catch-all
+    relabels them and no rollback cleans up after them — is worth keeping and
+    was **stated too narrowly on first writing**, which is recorded here
+    because it was published to two peers before it was checked.
+
+    Applying it inward found a sibling one line down.  `writeActiveMarker`
+    (`:494-510`) is the first step *inside* the `do` and throws raw Foundation
+    errors from `JSONSerialization.data` and `data.write`.  The `do`'s catch
+    (`:209-211`) reads `throw error as? SessionWriterError ?? .startFailed(code:
+    "start_failed", ...)` — and `start_failed` is the exact string the contract
+    singles out at `:725` as *not* in the set.  So a step inside the `do`
+    leaks an unlisted code too, and the contract's seventeen have no name for
+    the `.active` marker failing to be written at all.  Being inside the `do`
+    buys a rollback, not a listed code.
+
+    The honest limit of what has been checked: `start()`'s failure codes are
+    dispatched as `.engineFailed(code:)` into `CaptureCoordinator`, which
+    renders them as `.degraded(code)` — a UI state.  A start that fails has no
+    transcript to carry an `error` event, so *how* one of these codes reaches
+    a receiver has not been traced end to end here, and no test pins it.  The
+    contract lists `session_dir_create_failed` and forbids `start_failed`, so
+    it plainly intends these to be contract-governed; that is the ground for
+    calling both of these defects.  Written down rather than assumed.
 
 **14, 15 and 16 are one hazard seen three ways**, and the thread is worth naming
 because it is the part that predicts the next one.  In each, the instrument
