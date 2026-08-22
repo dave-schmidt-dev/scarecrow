@@ -289,6 +289,12 @@ def test_install_writes_a_hook_that_delegates_to_this_script(repo: Path) -> None
     assert "audit_docs_guard.sh post-checkout" in body
     # Resolved at run time, so editing the script does not need a reinstall.
     assert "git rev-parse --show-toplevel" in body
+    # `"$@"` and not `"$1" "$2"`. The third argument is what separates a
+    # pathspec checkout from a whole-tree one, and a shim that drops it leaves
+    # every flag-0 branch in this script unreachable in production while the
+    # tests -- which pass the flag explicitly -- stay green. The substring
+    # above matches both shims, so it cannot tell them apart.
+    assert '"$@"' in body
 
 
 def test_install_refuses_to_overwrite_a_hook_it_did_not_write(repo: Path) -> None:
@@ -421,3 +427,27 @@ def test_snapshot_refuses_a_file_that_is_a_commits_own_copy_of_it(
 
     assert (_snap(repo) / "HISTORY.md").read_text() == LIVE_HISTORY
     assert "history rather than live content" in result.stderr
+
+
+def test_a_missing_branch_flag_is_treated_as_the_untrustworthy_case(
+    repo: Path,
+) -> None:
+    """The default has to fail towards "do not refresh", not towards refresh.
+
+    Git always passes three arguments, so nothing reaches this through the
+    installed hook -- which is exactly why it is worth pinning. The two
+    defaults fail in opposite directions: flag 0 restores and never refreshes,
+    flag 1 can save a tree it cannot vouch for over the snapshot. Guessing
+    "whole-tree" would put this file's own bug back through the one path that
+    otherwise has no test.
+    """
+    _run(repo, "snapshot")
+    head = _head(repo)
+    newer = LIVE_HISTORY + "\nwritten since the snapshot\n"
+    (repo / "HISTORY.md").write_text(newer)
+
+    result = _run(repo, "post-checkout", head, head)
+
+    assert (repo / "HISTORY.md").read_text() == newer
+    assert (_snap(repo) / "HISTORY.md").read_text() == LIVE_HISTORY
+    assert "restored" not in result.stderr

@@ -99,14 +99,25 @@ _tracked_at() {
 # 18ms against 2.9s. History simplification drops no version of these paths.
 # The speed is the reason for the form -- this also runs on every pre-commit.
 #
-# `hash-object` without `--path` on purpose: these two paths carry no
-# gitattributes, so applying a clean filter that does not exist could only add
-# a way for the answer to disagree with the bytes actually on disk.
+# `--reflog` widens the roots past refs, so a checkout sourced from a commit
+# that is reachable by SHA alone -- an abandoned branch tip, something only the
+# reflog still names -- is seen too. It adds nothing here (111 either way) and
+# costs 13ms; it is in because the whole point of this test is being the only
+# witness left, and a witness with a reachability blind spot is the shape of
+# bug this file keeps producing. The residual gap is a commit reachable by
+# neither a ref nor a reflog entry: there the clobber goes undetected, but the
+# refresh below is still suppressed, so the outcome is a stale live file and an
+# intact snapshot -- recoverable, which is the designed fallback.
+#
+# `hash-object` without `--path`: measured with `git check-attr -a --`, which
+# reports nothing for either path and there is no .gitattributes in the tree.
+# Applying a clean filter that does not exist could only add a way for the
+# answer to disagree with the bytes actually on disk.
 _historical_blob_match() {
     local name="$1" file="$2" want
     want=$(git hash-object -- "$file" 2> /dev/null) || return 1
     [ -n "$want" ] || return 1
-    git rev-list --objects --all -- "$name" 2> /dev/null \
+    git rev-list --objects --all --reflog -- "$name" 2> /dev/null \
         | awk -v n="$name" -v w="$want" '$1 == w && $2 == n { hit = 1 } END { exit !hit }'
 }
 
@@ -222,7 +233,14 @@ _snapshot_age_note() {
 #   anything else -> an ordinary branch change with the live file intact.
 #       Refresh the snapshot.
 cmd_post_checkout() {
-    local prev="${1:-}" new="${2:-}" branch_flag="${3:-1}"
+    # Defaulting to 0 rather than 1 on purpose. Git always passes three
+    # arguments, so this is unreachable through the installed hook -- but the
+    # two branches fail in opposite directions, and only one of them is safe to
+    # be wrong about. Flag 0 restores and never refreshes; flag 1 can refresh
+    # the snapshot from a tree it cannot vouch for. A default that guesses
+    # "whole-tree" would reintroduce this file's own bug through the one path
+    # nothing tests.
+    local prev="${1:-}" new="${2:-}" branch_flag="${3:-0}"
     local root snap
     root=$(_root) || return 0
     snap=$(_snapdir)
