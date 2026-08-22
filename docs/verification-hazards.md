@@ -2,13 +2,12 @@
 
 > A result with the right *shape* is not a result.
 
-Nine times in one night, this project produced a verdict from an instrument
-that was not looking at the thing being tested — and four more times came
-within a single commit of it.  In six of the nine the verdict had the shape
-everyone expected, so it read as evidence.  The near misses are kept in the
-list rather than filed separately: the one that reached a commit and the ones
-caught just short of it differ only in when somebody looked, which is not a
-property of the mistake.
+Sixteen times in one night, this project produced a verdict from an instrument
+that was not looking at the thing being tested.  Most were believed; a few were
+caught within a commit of being acted on, and those are kept in the list rather
+than filed separately, because when somebody looked is not a property of the
+mistake.  A running count of which is which rots — that it is a long list is
+the point.
 
 The cost of catching one is under a minute — `grep` the mutated file, read the
 count the runner printed, check which branch emitted the message.  The expensive
@@ -155,6 +154,61 @@ audits a result that matches the hypothesis:
     question with a different subject and reports the answer as though the
     subject had not changed.  Prefer an optional with no substitute, so the
     absence stays visible to the checks written to see it.
+
+13. **A verdict vanished instead of being wrong.**  Every failing branch in the
+    gate's native-leg loop ended in `continue` before the summary append, so a
+    leg that hit contention, timed out, found no simulator or had no toolchain
+    was named in `FAIL:` and then dropped from the summary entirely.  The line a
+    run printed when the iOS leg measured nothing was byte-identical to the line
+    printed when the iOS leg is not configured at all.  This is one level up from
+    instance 8: not "nothing happened" spelled the same as a verdict, but
+    "nothing happened" spelled the same as *not having been asked*.  The token is
+    now `not measured`, deliberately not `0/0` — a count of zero is a
+    measurement that came back empty, which is a different claim.
+
+14. **Driving something red is not the same as driving the thing you changed
+    red.**  The count check and the set comparison are chained `elif`, so a count
+    mismatch short-circuits the set comparison.  A probe that added a file
+    outside Compile Sources moved the *count*, went red, and was reported —
+    including to this file's author — as proof that the qualified `Class.method`
+    comparison discriminates.  It exercised the branch nobody had written and
+    said nothing about the branch that had just been added.  The author had set
+    out deliberately to make a new instrument disagree, watched it disagree, and
+    read the wrong branch's verdict; a second agent had made the identical
+    mistake on their own leg an hour earlier.  A both-ways proof is a proof only
+    of the branch the input actually reaches, and "I made it fail" ends the
+    check in a way "it passed" never would.  Proven since on the discriminating
+    input: equal counts, one method renamed, exit 1 naming both sides.
+
+15. **A guard that asks "did I get something" cannot catch "did I get too
+    much."**  A `_fragment` helper lifting blocks out of the gate script passed
+    `re.DOTALL` to every pattern, so a line-scoped `^NATIVE_NAMES=.*$` matched to
+    end of file and returned most of the script.  `assert found is not None`
+    passed throughout — the extraction succeeded, it just returned the wrong
+    thing.  Existence checks are the weakest possible assertion about a result
+    and read as the safest.
+
+16. **A tamper that did not apply is indistinguishable from a tamper that
+    revealed nothing.**  A `sed` aimed at the wrong file matched nothing, so the
+    control run and the "tampered" run were the same run, both printed
+    `declared=286 ran=286`, and exit 0 was read as "the check does not
+    discriminate."  Instance 4's sibling: there the mutant applied and disabled
+    nothing, here it never applied.  The check is to assert the tamper landed —
+    the new state present, the old state gone, and an unrelated metric unmoved —
+    before reading the verdict at all.
+
+## When the machine, not the change, is what broke
+
+macOS revoked this shell's Documents access mid-run — a poisoned TCC cache over
+an intact grant.  While it was live the gate reported
+`xcodebuild: error: 'native/ScarecrowMac.xcodeproj' does not exist` as an
+ordinary test failure, under sixty lines of log tail.  A gate that cannot read
+the thing it is testing must say so rather than produce a verdict about it.
+
+The classification is anchored on the tool's own error line rather than on
+prose, and deliberately narrow: this suite asserts on unreadable paths, and
+misclassifying a real failure as a machine problem is the direction that gets
+believed and closed.
 
 ## A defensive change no mutant can kill is not safe, it is decoration
 
