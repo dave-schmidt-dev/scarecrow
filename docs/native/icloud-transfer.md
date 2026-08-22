@@ -546,6 +546,65 @@ not overwritten and not merged.  Two devices can produce the same timestamp-base
 id, and a transfer arriving for an id that exists is a collision to surface, not
 a duplicate to resolve silently.
 
+**T6.1 — the shared account is an assumption, and it MUST be checked rather than
+assumed.**  Everything above rests on both devices being signed into the same
+iCloud account.  That is a *runtime* condition, not a build-time one: the user
+can sign out, switch accounts, or have access revoked by Mobile Device
+Management, at any moment, including between a chunk's upload and its release.
+
+The private database is per-account.  Chunks written under account A are not
+merely unavailable under account B — as far as every query this app makes is
+concerned, they **do not exist**.  So an account switch produces exactly the
+input T9.3.1 is written about: a successful, empty release query, with no error
+raised anywhere.  The difference is that here the emptiness is permanent and
+correct, and the local recording is the only remaining copy.  T9.3.1's refusal to
+delete on an unconfirmed empty answer is what makes this survivable; this clause
+exists so nobody later "optimises" that refusal away by reasoning about the
+account, because the account is precisely what they will get wrong.
+
+**The reason it will be got wrong is a collapse, and it is worth naming
+exactly.**  `CKContainer.accountStatus` reports *availability*, not *identity*.
+`CKAccountStatusAvailable` is returned both when the user is signed into the
+account that wrote the ledger and when they are signed into a completely
+different one.  `CKAccountChangedNotification` fires on the switch — but the
+header is explicit that the notification carries no payload and that you must go
+and ask: *"Use the accountStatus(completionHandler:) method to obtain the
+account's status."*  Ask that, and you get `Available` in both cases.  **The one
+question that matters has no answer in the API everyone will reach for.**
+
+So the requirement is on the property, not on the mechanism:
+
+- **[iOS] An account identity witness MUST be recorded alongside the upload
+  ledger**, and a release MUST NOT treat an empty query as authoritative unless
+  the witness matches the account in use now.  A witness that cannot be read is
+  a mismatch, not a match.
+- **[iOS] An account change MUST NOT delete anything.**  Not the ledger, not the
+  local recording, not the orphan record.  The chunks under the previous account
+  are unreachable and remain the user's problem to reclaim — a T11 orphan with a
+  sentence saying so, not a silent write-off.
+- **[iOS] The four non-available statuses MUST NOT collapse into one.**
+  `CKAccountStatusNoAccount` is the user's to fix and is worth telling them
+  about.  `CKAccountStatusTemporarilyUnavailable` is transient and MUST be
+  retried, not surfaced as a failure.  `CKAccountStatusRestricted` is imposed by
+  Parental Controls or MDM and no retry will clear it.
+  `CKAccountStatusCouldNotDetermine` is the absence of an answer and MUST NOT be
+  reported as any of the other three.  Under INV-6 each gets its own sentence,
+  for the same reason T13's rows do: three of these want the user to do
+  different things and one wants them to do nothing.
+
+**Mechanism, and its open question.**  `CKContainer.fetchUserRecordID` returns
+the record id identifying the current user *within this container*, and is the
+obvious witness to record.  The header states it returns nil when the user
+disables iCloud or the device has no account, and errors `notAuthenticated`
+under three named conditions — all of which the rule above already treats as
+mismatch.  What the header does **not** state is how stable that id is across
+sign-out and sign-back-in to the same account, and the whole value of the witness
+depends on it: an id that changes when the same user signs back in would refuse
+every legitimate release, which is safe but useless.  Listed as the sixth device
+question.  **Nothing in the three rules above depends on the answer** — they are
+written about the collapse, and the collapse is in `accountStatus`, which is
+documented.
+
 ## T7 — Quota is the user's, and this transport can exhaust it
 
 **The private database bills against the user's own iCloud storage, not ours.**
@@ -1355,6 +1414,13 @@ this list before provisioning the container.
   to modifications, and nothing in `CKQueryOperation.h` settles it.  **T9.3.1
   does not depend on the answer** — it rests on the documented index-lag warning
   — but the severity of the defect does.
+
+- **How stable `fetchUserRecordID` is across sign-out and sign-back-in to the
+  same account.**  T6.1's witness depends on it: an id that changes when the
+  same user returns would refuse every legitimate release — safe, and useless.
+  If it turns out to be unstable, the witness needs a different construction,
+  but T6.1's three rules stand either way since they rest on `accountStatus`
+  reporting availability rather than identity, which is documented.
 
 ## Answering the open questions in one device session
 
