@@ -12,7 +12,9 @@ See ``scarecrow/shutdown.py``'s module docstring for the app.py
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -21,6 +23,12 @@ from scarecrow import shutdown
 # ---------------------------------------------------------------------------
 # ShutdownContext construction helper
 # ---------------------------------------------------------------------------
+
+
+def _fmt_elapsed(secs: int) -> str:
+    """Stand-in for app.py's ``_format_elapsed`` — same HH:MM:SS contract,
+    without importing app.py (and Textual) into these unit tests."""
+    return f"{secs // 3600:02d}:{secs % 3600 // 60:02d}:{secs % 60:02d}"
 
 
 def _ctx_defaults(overrides: dict) -> dict:
@@ -35,9 +43,11 @@ def _ctx_defaults(overrides: dict) -> dict:
         batch_timer=None,
         elapsed=0,
         word_count=0,
+        current_segment=1,
         include_ui=False,
         show_error=lambda _msg: None,
         record_transcript=lambda *a, **kw: None,
+        format_elapsed=_fmt_elapsed,
     )
     base.update(overrides)
     return base
@@ -406,3 +416,199 @@ def test_cleanup_step_names_matches_pinned_ten_step_order() -> None:
         "session_finalize",
         "reset_state",
     )
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 (post-exit): run_post_exit ordering + write-backs
+#
+# These exercise shutdown.run_post_exit directly rather than through
+# ScarecrowApp. That matters for the marker ordering below: the app-level
+# INV-5 test asserts on the .active file itself, and cannot see an early
+# release, because _run_pipeline's first act is stamp_active_phase(), which
+# rewrites the marker whole and so RE-CREATES one that was just released
+# (session.py:766-775). Asserting on call order instead of on the file makes
+# the ordering observable.
+# ---------------------------------------------------------------------------
+
+
+def _pipeline_result(**overrides) -> SimpleNamespace:
+    base = dict(skipped=True, summary_path=None, diar_elapsed=0.0, summ_elapsed=0.0)
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+def _post_exit_session(tmp_path: Path, calls: list[str]) -> MagicMock:
+    session = MagicMock()
+    session.session_dir = tmp_path
+    session.finalize_rename.side_effect = lambda: calls.append("finalize_rename")
+    session.release_active_marker.side_effect = lambda: calls.append("release_marker")
+    return session
+
+
+def test_run_post_exit_renames_then_runs_the_pipeline_then_releases(
+    tmp_path: Path,
+) -> None:
+    """INV-5 ordering, pinned as call order: the pending ``/mn`` rename lands
+    first (writers are closed, and external tools must still see a live
+    marker across the move), the pipeline runs second, and the marker is
+    released only afterwards.
+
+    Fails if the rename is dropped, if it moves after the pipeline, or if the
+    release is hoisted ahead of the pipeline.
+    """
+    calls: list[str] = []
+    session = _post_exit_session(tmp_path, calls)
+
+    def fake_pipeline(*_args, **_kwargs):
+        calls.append("pipeline")
+        return _pipeline_result()
+
+    with patch("scarecrow.pipeline.run_post_session_pipeline", fake_pipeline):
+        shutdown.run_post_exit(
+            session,
+            n_segments=1,
+            sys_audio_enabled=False,
+            skip_summary=True,
+            obsidian_dir=None,
+            set_summary_path=lambda _p: None,
+        )
+
+    assert calls == ["finalize_rename", "pipeline", "release_marker"], (
+        f"post-exit must rename -> process -> release; got {calls}"
+    )
+
+
+def test_run_post_exit_releases_the_marker_when_the_rename_itself_raises(
+    tmp_path: Path,
+) -> None:
+    """The ``finally`` has to cover the rename too, not just the pipeline —
+    a session whose rename fails must not keep a stuck ``.active`` marker."""
+    calls: list[str] = []
+    session = _post_exit_session(tmp_path, calls)
+    session.finalize_rename.side_effect = OSError("rename failed")
+
+    with (
+        patch("scarecrow.pipeline.run_post_session_pipeline", lambda *a, **kw: None),
+        pytest.raises(OSError),
+    ):
+        shutdown.run_post_exit(
+            session,
+            n_segments=1,
+            sys_audio_enabled=False,
+            skip_summary=True,
+            obsidian_dir=None,
+            set_summary_path=lambda _p: None,
+        )
+
+    assert calls == ["release_marker"], (
+        f"the marker must be released even if finalize_rename raises; got {calls}"
+    )
+
+
+def test_a_skipped_pipeline_reports_no_summary_path(tmp_path: Path) -> None:
+    """``skipped`` (quick-quit) must return before any summary write-back."""
+    written: list[Path] = []
+    session = _post_exit_session(tmp_path, [])
+
+    with patch(
+        "scarecrow.pipeline.run_post_session_pipeline",
+        lambda *a, **kw: _pipeline_result(skipped=True, summary_path=tmp_path / "x.md"),
+    ):
+        shutdown.run_post_exit(
+            session,
+            n_segments=1,
+            sys_audio_enabled=False,
+            skip_summary=True,
+            obsidian_dir=None,
+            set_summary_path=written.append,
+        )
+
+    assert written == [], f"a skipped pipeline must write back nothing; got {written}"
+
+
+def test_both_summary_write_backs_reach_the_caller_in_order(tmp_path: Path) -> None:
+    """``set_summary_path`` replaces the old ``self._summary_path`` assignment,
+    and must still fire at BOTH points the inline version assigned: once from
+    ``_regenerate_summary`` mid-review, and once with the pipeline's final
+    path.
+
+    Dropping either one leaves the app pointing at a stale summary (or at
+    ``None``) after a review that rewrote the file, which is what the app
+    reports on exit.
+    """
+    regenerated = tmp_path / "regenerated.md"
+    final = tmp_path / "final.md"
+    written: list[Path] = []
+    session = _post_exit_session(tmp_path, [])
+
+    def fake_pipeline(_session_dir, *, review_fn, **_kwargs):
+        review_fn(tmp_path / "draft.md")  # pipeline reached the review stage
+        return _pipeline_result(skipped=False, summary_path=final)
+
+    def fake_review(_session_dir, _result, *, regenerate_fn, **_kwargs):
+        regenerate_fn(["a round of edits"])
+        return (final, False, False)
+
+    with (
+        patch("scarecrow.pipeline.run_post_session_pipeline", fake_pipeline),
+        patch("scarecrow.pipeline.run_summary_task_review", fake_review),
+        patch("scarecrow.summarizer.apply_targeted_edits", return_value=regenerated),
+    ):
+        shutdown.run_post_exit(
+            session,
+            n_segments=1,
+            sys_audio_enabled=False,
+            skip_summary=False,
+            obsidian_dir=None,
+            set_summary_path=written.append,
+        )
+
+    assert written == [regenerated, final], (
+        f"both write-backs must fire, regenerate first; got {written}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 (post-exit): collect_metrics
+# ---------------------------------------------------------------------------
+
+
+def test_collect_metrics_formats_duration_through_the_injected_helper() -> None:
+    """Duration comes from ``ctx.format_elapsed``, not from a local
+    reimplementation — the app injects the same helper its live clock uses."""
+    out = shutdown.collect_metrics(_ctx(elapsed=3661, word_count=42))
+
+    assert "  Duration:    01:01:01" in out
+    assert "  Words:       42" in out
+
+
+def test_dropped_system_audio_frames_are_surfaced_in_the_summary() -> None:
+    """INV-6: dropped frames are always surfaced, never silently swallowed.
+
+    This summary is the only place a user is told, so a mutant that skips the
+    branch loses the report entirely.
+    """
+    sys_capture = MagicMock(disk_write_failed=False, frames_dropped=7)
+    out = shutdown.collect_metrics(_ctx(sys_capture=sys_capture))
+
+    assert "7 frame(s) were dropped" in out, (
+        f"a dropped-frame count must appear in the shutdown summary; got:\n{out}"
+    )
+
+
+def test_a_writer_failure_outranks_the_dropped_frame_count() -> None:
+    """A disk write failure is the more serious report and replaces the
+    frame-count line rather than being listed alongside it."""
+    sys_capture = MagicMock(disk_write_failed=True, frames_dropped=7)
+    out = shutdown.collect_metrics(_ctx(sys_capture=sys_capture))
+
+    assert "writer reported a write failure" in out
+    assert "frame(s) were dropped" not in out
+
+
+def test_a_clean_capture_adds_no_warning_line() -> None:
+    """Guards the two tests above from passing vacuously."""
+    sys_capture = MagicMock(disk_write_failed=False, frames_dropped=0)
+    out = shutdown.collect_metrics(_ctx(sys_capture=sys_capture))
+
+    assert "⚠" not in out, f"a clean capture must not warn; got:\n{out}"

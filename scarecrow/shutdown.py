@@ -18,8 +18,26 @@ extraction in the decomposition (it is the data-loss/shutdown path), so
 nothing here changes ``cleanup_after_exit``'s own orchestration — lock,
 idempotency check, discard bookkeeping, the per-step ``try/except
 log.exception`` policy, and the step order all stay in
-``ScarecrowApp.cleanup_after_exit`` untouched. This module supplies only the
-step bodies.
+``ScarecrowApp.cleanup_after_exit`` untouched.
+
+Phase 7.4 added the *phase 2* (post-TUI-exit) half: ``collect_metrics``,
+``run_post_exit`` and its ``_run_pipeline`` body, ported from app.py's
+``_collect_shutdown_metrics`` / ``post_exit_cleanup`` /
+``_run_post_exit_pipeline``. These are not cleanup steps and are not driven
+by that orchestrator — they run after the app has exited, with the terminal
+free, which is why they report progress with plain ``print``.
+
+``cleanup_after_exit`` itself deliberately did NOT move with them. It is not
+a body but a policy holder: it takes ``_shutdown_lock``, decides
+``needs_cleanup`` from live app state, captures ``_completed_session``, and
+binds the ten ``self._cleanup_*`` methods — which reassign app slots
+(``_audio_recorder``, ``_sys_capture``, ``_session``) as their tails. Moving
+it would mean either handing this module a mutable app reference or having
+app.py build the step list and pass it back down, and neither is worth the
+risk on the data-loss path. Its two policies are pinned from the outside
+instead, by ``tests/test_app_shutdown.py`` (continue-on-step-failure, and
+the discard skip set + early ``ignore_results``), so they stay checked
+wherever that orchestrator eventually lives.
 
 Textual-free (pipeline.py-style free-function module, NOT a stateful
 class): ``BatchCoordinator``/``Transcriber``/``Session``/``AudioRecorder``/
@@ -31,8 +49,11 @@ an App, or a reactive. The writer lifecycle remains owned by
 Push-per-call DI: every function takes a single ``ShutdownContext`` —
 built FRESH per step by ``ScarecrowApp._shutdown_context`` so it always
 reflects live state — carrying the read inputs (recorders, session, batch
-coordinator, transcriber, timers, elapsed/word-count metrics) and the two
-UI callbacks (``show_error``, ``record_transcript``) the step logic needs.
+coordinator, transcriber, timers, elapsed/word-count/segment metrics) and
+the callbacks (``show_error``, ``record_transcript``, ``format_elapsed``)
+the step logic needs. ``format_elapsed`` is injected rather than imported
+because app.py owns that helper and also uses it for the live TUI clock;
+importing it here would invert the app.py -> shutdown.py dependency.
 ``ShutdownContext`` deliberately has NO field defaults: a missed field must
 fail construction loudly rather than silently defaulting (PM-5). Nothing
 here reassigns ``self.*``; the app-level thin delegators apply any
@@ -42,12 +63,23 @@ post-step reassignment tails themselves.
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING
 
+from scarecrow.session import (
+    PHASE_COMPRESS,
+    PHASE_DIARIZE,
+    PHASE_REVIEW,
+    PHASE_SUMMARIZE,
+    resolve_audio_path,
+)
+
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from textual.timer import Timer
 
     from scarecrow.aec_capture import EchoCancelledCapture
@@ -99,9 +131,11 @@ class ShutdownContext:
     batch_timer: Timer | None
     elapsed: int
     word_count: int
+    current_segment: int
     include_ui: bool
     show_error: Callable[[str], None]
     record_transcript: Callable[..., None]
+    format_elapsed: Callable[[int], str]
 
 
 def pause_timers(ctx: ShutdownContext) -> None:
@@ -249,3 +283,315 @@ def finalize_session(ctx: ShutdownContext) -> None:
         log.exception("Failed to finalize session")
         if ctx.include_ui:
             ctx.show_error(f"Could not finalize session: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 (post-exit): metrics, and the compress/diarize/summarize pipeline.
+#
+# These run AFTER the TUI has exited, so the terminal is free and progress is
+# reported with plain ``print``. They are not ``cleanup_after_exit`` steps —
+# that orchestrator, its lock and its discard bookkeeping stay in app.py (see
+# the module docstring).
+# ---------------------------------------------------------------------------
+
+
+def collect_metrics(ctx: ShutdownContext) -> str:
+    """Build the multi-line session summary printed after the TUI exits.
+
+    app.py origin: ``_collect_shutdown_metrics`` (3922-3968), verbatim apart
+    from reading its inputs off ``ctx`` instead of ``self``. Pure read — it
+    stats files and formats strings, and reassigns nothing.
+
+    ``format_elapsed`` arrives as a ``ctx`` callback rather than an import
+    because the same ``HH:MM:SS`` helper also backs the live TUI clock in
+    app.py, and this module stays Textual-free: importing it directly would
+    make shutdown.py depend on app.py, which already imports shutdown.
+
+    The ``except (OSError, TypeError)`` around the per-segment stat loop is
+    deliberately broad and silent: a missing or half-renamed audio file must
+    cost the summary a line, never abort the summary (and with it the
+    dropped-frame warnings below, which INV-6 requires be surfaced).
+    """
+    lines = [
+        f"  Duration:    {ctx.format_elapsed(ctx.elapsed)}",
+        f"  Words:       {ctx.word_count}",
+    ]
+
+    if ctx.session is not None:
+        session_dir = ctx.session.session_dir
+        lines.append(f"  Session:     {session_dir}")
+
+        n_seg = ctx.current_segment
+        if n_seg > 1:
+            lines.append(f"  Segments:    {n_seg}")
+
+        try:
+            for seg in range(1, n_seg + 1):
+                label = f" (seg {seg})" if n_seg > 1 else ""
+                # Show FLAC if it exists (post-compression), otherwise WAV
+                for tag, channel in [("Mic audio", "mic"), ("Sys audio", "sys")]:
+                    path = resolve_audio_path(session_dir, channel, seg)
+                    if path is not None and path.exists():
+                        sz = path.stat().st_size / (1024 * 1024)
+                        lines.append(f"  {tag}{label}:  {path.name} ({sz:.1f} MB)")
+        except (OSError, TypeError):
+            pass
+
+        transcript_path = ctx.session.transcript_path
+        if transcript_path.exists():
+            size_kb = transcript_path.stat().st_size / 1024
+            lines.append(f"  Transcript:  {transcript_path} ({size_kb:.1f} KB)")
+
+    if ctx.sys_capture is not None:
+        if ctx.sys_capture.disk_write_failed:
+            lines.append(
+                "  ⚠ System audio: writer reported a write failure — "
+                "check the .wav/.flac for this session."
+            )
+        elif ctx.sys_capture.frames_dropped > 0:
+            lines.append(
+                f"  ⚠ System audio: {ctx.sys_capture.frames_dropped} "
+                "frame(s) were dropped during recording."
+            )
+
+    return "\n".join(lines)
+
+
+def run_post_exit(
+    session: Session,
+    *,
+    n_segments: int,
+    sys_audio_enabled: bool,
+    skip_summary: bool,
+    obsidian_dir: Path | None,
+    set_summary_path: Callable[[Path], None],
+) -> None:
+    """Phase 2 cleanup: compression and summarization. Runs after TUI exit.
+
+    app.py origin: ``post_exit_cleanup`` (4044-4077). The caller supplies an
+    already-non-``None`` session — the ``_completed_session is None`` early
+    return stays in the app, since that slot is app state.
+
+    INV-5: this is the single point that releases the session's ``.active``
+    liveness marker (via ``session.release_active_marker()`` in the
+    ``finally``) — phase-1 ``finalize()`` deliberately leaves it in place so
+    ``scripts/cleanup.py`` / ``scripts/report.py`` keep treating the session
+    as live for the whole duration of this call, success or failure. The
+    ``finally`` and the body it guards moved together and stay in the same
+    function, so no exception path can return without releasing.
+
+    Also applies any pending ``/mn`` rename (``session.finalize_rename()``)
+    before the pipeline runs — writers are durably closed by now (phase-1
+    ``stop_recorder`` already ran), so the directory move is safe, and it
+    happens before ``release_active_marker()`` so external tools still see a
+    live ``.active`` marker for the whole move (INV-5). Doing this first
+    means compress/diarize/summarize/Obsidian all see the final, renamed
+    directory.
+    """
+    try:
+        session.finalize_rename()
+        _run_pipeline(
+            session,
+            n_segments=n_segments,
+            sys_audio_enabled=sys_audio_enabled,
+            skip_summary=skip_summary,
+            obsidian_dir=obsidian_dir,
+            set_summary_path=set_summary_path,
+        )
+    finally:
+        session.release_active_marker()
+
+
+def _run_pipeline(
+    session: Session,
+    *,
+    n_segments: int,
+    sys_audio_enabled: bool,
+    skip_summary: bool,
+    obsidian_dir: Path | None,
+    set_summary_path: Callable[[Path], None],
+) -> None:
+    """Body of ``run_post_exit`` — see that function for the marker contract
+    this relies on.
+
+    app.py origin: ``_run_post_exit_pipeline`` (4079-4260), verbatim apart
+    from reading config off parameters instead of ``self``. The one write it
+    performed (``self._summary_path``) is now the ``set_summary_path``
+    callback, called at exactly the two points the original assigned, so the
+    app-visible timing is unchanged: once inside ``_regenerate_summary``
+    during review, and once after the pipeline returns a summary path.
+    """
+    session_dir = session.session_dir
+    pipeline_t0 = time.monotonic()
+
+    def _print_progress(msg: str) -> None:
+        print(f"  {msg}", flush=True)
+
+    def _compress() -> None:
+        session.stamp_active_phase(PHASE_COMPRESS)
+        for seg in range(1, n_segments + 1):
+            label = f" (seg {seg})" if n_segments > 1 else ""
+            print(f"  Compressing audio{label}…", flush=True)
+            try:
+                mic_wav = session.audio_path_for_segment(seg)
+                result = session.compress_audio_segment(seg)
+                if result is None:
+                    # compress_audio_segment() renames an incomplete WAV
+                    # to .partial before returning None, so the original
+                    # mic_wav path no longer exists in that case — check
+                    # for .partial too, or the warning silently vanishes
+                    # (the Bug 1 failure mode: a cleanly-renamed session
+                    # loses its raw-audio warning because the wav named
+                    # here got moved out from under the .exists() check).
+                    mic_partial = mic_wav.with_name(mic_wav.name + ".partial")
+                    raw_name = (
+                        mic_partial.name if mic_partial.exists() else mic_wav.name
+                    )
+                    print(
+                        f"  ⚠ Audio compression failed{label} — raw recording "
+                        f"preserved as {raw_name}",
+                        flush=True,
+                    )
+            except Exception:
+                log.exception("Failed to compress audio segment %d", seg)
+
+            if sys_audio_enabled:
+                print(f"  Compressing system audio{label}…", flush=True)
+                try:
+                    sys_wav = session.audio_sys_path_for_segment(seg)
+                    sys_result = session.compress_sys_audio_segment(seg)
+                    if sys_result is None:
+                        sys_partial = sys_wav.with_name(sys_wav.name + ".partial")
+                        raw_name = (
+                            sys_partial.name if sys_partial.exists() else sys_wav.name
+                        )
+                        print(
+                            f"  ⚠ System-audio compression failed{label} — raw "
+                            f"recording preserved as {raw_name}",
+                            flush=True,
+                        )
+                except Exception:
+                    log.exception("Failed to compress sys audio segment %d", seg)
+
+    def _diarize() -> tuple[bool, list[dict], float]:
+        session.stamp_active_phase(PHASE_DIARIZE)
+        diar_t0 = time.monotonic()
+        diar_events: list[dict] = []
+        diar_ran = False
+        try:
+            from scarecrow.diarizer import (
+                diarize_session,
+            )
+            from scarecrow.diarizer import (
+                read_events as _diar_read_events,
+            )
+
+            transcript_path = session_dir / "transcript.jsonl"
+            if transcript_path.exists():
+                diar_events = _diar_read_events(transcript_path)
+                diar_ran = diarize_session(
+                    session_dir,
+                    n_segments,
+                    diar_events,
+                    sys_audio_enabled=sys_audio_enabled,
+                    progress_callback=_print_progress,
+                )
+        except Exception:
+            log.exception("Diarization failed; summarizing without speaker labels")
+            print(
+                "  ⚠ Diarization failed — summary will lack speaker labels "
+                "(details in debug.log).",
+                flush=True,
+            )
+        return diar_ran, diar_events, time.monotonic() - diar_t0
+
+    def _speaker_review(diar_events: list[dict]) -> None:
+        try:
+            from scarecrow.speaker_review import prompt_for_speaker_review
+
+            prompt_for_speaker_review(session_dir, n_segments, diar_events)
+        except Exception:
+            log.exception("Speaker review prompt failed; continuing")
+
+    def _summarize() -> Path | None:
+        session.stamp_active_phase(PHASE_SUMMARIZE)
+        try:
+            from scarecrow.summarizer import summarize_session_segments
+
+            return summarize_session_segments(
+                session_dir,
+                n_segments,
+                obsidian_dir=obsidian_dir,
+                progress_callback=_print_progress,
+            )
+        except Exception:
+            log.exception("Failed to generate summary")
+            print(
+                "  ⚠ Summary generation failed (details in debug.log) — "
+                "transcript and audio are intact.",
+                flush=True,
+            )
+            return None
+
+    def _regenerate_summary(rounds: list[str] | None = None) -> Path | None:
+        _print_progress("Applying targeted edits…")
+        from scarecrow.summarizer import apply_targeted_edits
+
+        regenerated = apply_targeted_edits(
+            session_dir,
+            rounds or [],
+            obsidian_dir=obsidian_dir,
+            progress_callback=_print_progress,
+        )
+        if regenerated:
+            set_summary_path(regenerated)
+        return regenerated
+
+    def _review(result: Path) -> Path | None:
+        session.stamp_active_phase(PHASE_REVIEW)
+        # Mirrors the old inline nested try/except: a failure here keeps
+        # the already-generated summary (log only — no terminal print,
+        # matching the pre-refactor "keeping generated summary" comment).
+        try:
+            from scarecrow.pipeline import run_summary_task_review
+
+            updated, _manual_edit, _tasks_rewritten = run_summary_task_review(
+                session_dir,
+                result,
+                regenerate_fn=_regenerate_summary,
+                obsidian_dir=obsidian_dir,
+                progress_callback=_print_progress,
+                should_continue_review=None,  # single pass — fork (a)
+            )
+            return updated
+        except Exception:
+            log.exception("Post-summary review failed; keeping generated summary")
+            return None
+
+    from scarecrow.pipeline import run_post_session_pipeline
+
+    post_result = run_post_session_pipeline(
+        session_dir,
+        progress_callback=_print_progress,
+        compress_fn=_compress,
+        skip_summary=skip_summary,
+        diarize_fn=_diarize,
+        speaker_review_hook=_speaker_review,
+        summarize_fn=_summarize,
+        review_fn=_review,
+    )
+
+    if post_result.skipped:
+        return
+
+    if post_result.summary_path:
+        log.info("Summary: %s", post_result.summary_path)
+        set_summary_path(post_result.summary_path)
+
+    pipeline_elapsed = time.monotonic() - pipeline_t0
+    _print_progress(
+        f"Post-processing complete — "
+        f"diarize: {post_result.diar_elapsed:.1f}s, "
+        f"summarize: {post_result.summ_elapsed:.1f}s, "
+        f"total: {pipeline_elapsed:.1f}s"
+    )
