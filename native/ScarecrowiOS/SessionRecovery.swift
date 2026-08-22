@@ -29,6 +29,18 @@ public enum SweepDisposition: Equatable, Sendable {
     case transcriptUnreadable(String)
 }
 
+/// The phase the previous owner had stamped — and the answer `String?` reports
+/// as an absence.  This app always writes a `phase` into the marker, so a
+/// missing one never means "none was recorded"; it means the marker could not
+/// be read or did not parse.  That distinction is the sweep's only diagnostic
+/// about *why*, it is the signal that would tell someone their storage is
+/// failing, and `session_abandoned` carries it to another machine permanently.
+public enum LastPhase: Equatable, Sendable {
+    case stamped(String)
+    /// The marker was present and did not yield a phase.  Carries which.
+    case unavailable(String)
+}
+
 /// Whether the transcript already ends terminally — and the third answer, which
 /// `String?` cannot carry.  "Could not read it" is not "has none", and
 /// collapsing the two makes the sweep append a second terminal record to a
@@ -45,7 +57,7 @@ public struct InterruptedSession: Equatable, Sendable {
     public let sessionID: String
     /// The phase the previous owner had stamped when it died — the closest thing
     /// to a cause of death this leaves behind.
-    public let lastPhase: String?
+    public let lastPhase: LastPhase
     /// True when at least one `*.incomplete` marker survives, i.e. a writer never
     /// proved its close.
     public let hasIncompleteFiles: Bool
@@ -101,9 +113,7 @@ public enum SessionRecovery {
             let marker = directory.appendingPathComponent(".active")
             guard manager.fileExists(atPath: marker.path) else { continue }
 
-            let phase = (try? Data(contentsOf: marker))
-                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-                .flatMap { $0?["phase"] as? String }
+            let phase = lastPhase(from: marker)
 
             let contents = (try? manager.contentsOfDirectory(atPath: directory.path)) ?? []
             let incomplete = contents
@@ -146,7 +156,7 @@ public enum SessionRecovery {
     private static func record(
         in directory: URL,
         terminal: TerminalRecord,
-        lastPhase: String?,
+        lastPhase: LastPhase,
         contents: [String],
         incompleteFiles: [String],
         at moment: Date
@@ -173,7 +183,16 @@ public enum SessionRecovery {
         // `clean_close`, and no sample counts: a sample count would be
         // arithmetic over a RIFF header that was never patched, which is exactly
         // the kind of claim this record exists to avoid making.
-        let event: [String: Any] = [
+        let phaseValue: Any
+        var unavailableReason: String?
+        switch lastPhase {
+        case let .stamped(phase): phaseValue = phase
+        case let .unavailable(reason):
+            phaseValue = NSNull()
+            unavailableReason = reason
+        }
+
+        var event: [String: Any] = [
             "type": "session_abandoned",
             "schema_version": 1,
             "session_id": directory.lastPathComponent,
@@ -181,11 +200,18 @@ public enum SessionRecovery {
             // have been off for a week in between.
             "timestamp": iso8601(moment),
             "terminal": true,
-            "last_phase": lastPhase ?? NSNull(),
+            // `last_phase` stays null when it is unavailable, so a reader that
+            // predates the distinction is unchanged and still conservative.  The
+            // reason arrives in its own key, present only when there is one:
+            // absent means "the phase is here", never "the reason is missing".
+            "last_phase": phaseValue,
             "observed_bytes": observed,
             "incomplete_files": incompleteFiles,
             "swept_by": "ios.launch.sweep",
         ]
+        if let unavailableReason {
+            event["last_phase_unavailable"] = unavailableReason
+        }
 
         guard let data = try? JSONSerialization.data(withJSONObject: event, options: [.sortedKeys, .withoutEscapingSlashes]),
               let handle = try? FileHandle(forUpdating: transcript)
@@ -212,6 +238,26 @@ public enum SessionRecovery {
             return .recordFailed("abandon_record_write_failed")
         }
         return .abandonmentRecorded
+    }
+
+    /// Reads the stamped phase, keeping "could not read it" out of "had none".
+    ///
+    /// No writer in this app can produce a marker without a `phase`, so this
+    /// branch is not reachable through one.  It is reachable through a
+    /// truncated or corrupt marker, a partially restored container, or a
+    /// version skew — and it is worth separating despite that, because unlike
+    /// most unreachable branches this one does not fail.  It records something
+    /// untrue, into a file that then travels to another machine and stays.
+    private static func lastPhase(from marker: URL) -> LastPhase {
+        guard let data = try? Data(contentsOf: marker) else {
+            return .unavailable("marker_read_failed")
+        }
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let phase = object["phase"] as? String
+        else {
+            return .unavailable("marker_unparsable")
+        }
+        return .stamped(phase)
     }
 
     private static func lastByte(of handle: FileHandle, endingAt end: UInt64) throws -> UInt8? {
@@ -279,7 +325,14 @@ public enum SessionRecovery {
 /// truncated recording is exactly the kind a test has to be able to reach.
 extension InterruptedSession {
     var summary: String {
-        let phase = lastPhase ?? "unknown"
+        let phase: String
+        switch lastPhase {
+        case let .stamped(stamped): phase = stamped
+        // Not "unknown", which reads as a phase nobody wrote down.  Something
+        // wrote one and it could not be recovered, and that is the part worth
+        // telling someone.
+        case .unavailable: phase = "unreadable marker"
+        }
         switch disposition {
         case .recordFailed:
             // INV-6: the one outcome the user has to act on, because the

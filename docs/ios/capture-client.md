@@ -215,6 +215,19 @@ The sentence lives on `InterruptedSession` rather than inside the view: a claim
 about a possibly truncated recording is one a test has to be able to reach, and
 a `private func` on a SwiftUI struct is not reachable from the test bundle.
 
+The same split applies to the phase the marker was carrying.  This app always
+stamps a `phase`, so a marker that yields none has not recorded an absence — it
+could not be read or did not parse, and those are the states that would tell
+someone their storage is failing.  `last_phase: null` said the first thing and
+meant the second, in a record that then travels to another machine and stays
+there.  The reason now arrives in its own key, `last_phase_unavailable`, present
+only when there is one, so a reader that predates the distinction still sees
+null and is still conservative.
+
+No writer here can produce that marker; it takes corruption, a partially
+restored container, or a version skew.  Worth separating anyway, because unlike
+most unreachable branches this one does not fail — it writes something untrue.
+
 A session with no `transcript.jsonl` at all is a failed start, not a session.  It
 gets no invented transcript — one whose only event is terminal is a shape no
 reader should have to accept — but it does lose its marker, because its owner is

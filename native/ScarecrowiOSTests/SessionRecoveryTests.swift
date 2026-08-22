@@ -77,7 +77,7 @@ final class SessionRecoveryTests: XCTestCase {
         let reclaimed = SessionRecovery.sweep(recordingsRoot: root)
 
         XCTAssertEqual(reclaimed.map(\.sessionID), ["2026-08-21_10-00-00"])
-        XCTAssertEqual(reclaimed.first?.lastPhase, "recording")
+        XCTAssertEqual(reclaimed.first?.lastPhase, .stamped("recording"))
         XCTAssertFalse(
             FileManager.default.fileExists(atPath: directory.appendingPathComponent(".active").path),
             "a session whose owner is gone must not keep reading as live"
@@ -360,4 +360,33 @@ final class SessionRecoveryTests: XCTestCase {
             "2026-08-21_17-00-00", "2026-08-21_16-00-00", "2026-08-21_15-00-00",
         ], "newest first, so the surface can lead with the session the user just lost")
     }
+
+    /// A marker that yields no phase is not a session that recorded none: this
+    /// app always stamps one.  The distinction has to survive into
+    /// `session_abandoned`, because that record is what another machine reads
+    /// and it is the only account of why the sweep knew nothing.
+    func testAnUnparsableMarkerIsNotReportedAsAnAbsentPhase() throws {
+        let directory = try makeSession("2026-08-21_12-20-00")
+        try Data("not json at all".utf8)
+            .write(to: directory.appendingPathComponent(".active"))
+
+        let reclaimed = SessionRecovery.sweep(recordingsRoot: root)
+
+        XCTAssertEqual(reclaimed.first?.lastPhase, .unavailable("marker_unparsable"))
+        XCTAssertEqual(reclaimed.first?.disposition, .abandonmentRecorded)
+        XCTAssertEqual(
+            reclaimed.first?.summary,
+            "Ended without closing; incomplete audio kept as-is. Last phase: unreadable marker."
+        )
+
+        let record = try XCTUnwrap(try transcriptLines(in: directory).last)
+        let event = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(record.utf8)) as? [String: Any]
+        )
+        // Null for a reader that predates the distinction — conservative, and
+        // unchanged. The reason in its own key for one that does not.
+        XCTAssertTrue(event["last_phase"] is NSNull)
+        XCTAssertEqual(event["last_phase_unavailable"] as? String, "marker_unparsable")
+    }
+
 }
