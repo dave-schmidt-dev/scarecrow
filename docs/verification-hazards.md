@@ -841,6 +841,46 @@ audits a result that matches the hypothesis:
     available.  Same defect, two repairs, and proposing one patch for both is
     how a correct finding gets refused on craft grounds.
 
+35. **A coverage percentage is a property of the pair, not of the subject.**
+    Measured, not reasoned: `xcodebuild test -enableCodeCoverage YES` on the
+    `ScarecrowiOSTests` scheme, then `xccov view --report --json`.  The report
+    holds exactly one target, `ScarecrowiOSTests.xctest`, with 43 files, and its
+    file set is exactly the target's Compile Sources phase — the 22 compiled-in
+    iOS subjects, the shared `SessionModel.swift`, and the 20 test files.  The
+    three allowlisted-out sources are absent, so this is a genuine second reading
+    of the same phase `native_subject_in_test_target.py` checks.
+
+    As an instrument it is *better* than the file-name heuristic it was meant to
+    replace, and the run costs 14.3s for 437 cases against a 600s alarm.  It
+    repaired both of the heuristic's misfires: `NetworkCost.swift` at 50%, whose
+    tests are a class co-located in `CloudKitAvailabilityTests.swift`, and
+    `BacklogViews.swift` at 0/270, which the heuristic had credited on an
+    incidental mention.  It agreed with a hand audit that `CKDatabaseFacade` is
+    the only genuinely untested compiled-in subject.
+
+    It still cannot be a gate, and the reason is the interesting part.  The
+    distribution is 0%, 0%, 15%, 50%, 50%, then eighteen files at 89-100%.  The
+    gap looks like a threshold waiting to be drawn, and it is not one, because
+    the three low readings are low for three unrelated structural reasons:
+    `AVAudioCaptureEngine` at 50% has its remainder behind `start()` and a real
+    microphone; `NetworkCost` at 50% is small; and `SessionModel` at 15/98 is a
+    `ScarecrowCore` file whose real tests run on the **Mac** leg, which this
+    report cannot see.  So its 15% is not a fact about how well `SessionModel` is
+    tested.  It is a fact about which bundle was measured.
+
+    Any floor that admits 15% admits a stub in a 160-line file; any floor that
+    excludes a stub fails a well-tested shared type for being shared.  The
+    surviving predicate is `coveredLines >= 1`, and that one is purchasable: a
+    single test that constructs `CKDatabaseFacade` and asserts nothing turns the
+    gate green while changing nothing about whether the type works.  A gate whose
+    passing state can be bought is worse than no gate, because it converts an
+    open question into a settled one.
+
+    The general form: **before gating on a number, ask what varies it besides the
+    thing you mean.**  Here it was bundle membership wearing a testing verdict's
+    costume — the same costume hazard 31 wore, one level up.  The measurement was
+    still worth paying for; it is the audit, not the gate.
+
 **14, 15 and 16 are one hazard seen three ways**, and the thread is worth naming
 because it is the part that predicts the next one.  In each, the instrument
 returned something *plausible* while not looking at the subject: the `elif`
