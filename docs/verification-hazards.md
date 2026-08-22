@@ -1154,15 +1154,43 @@ audits a result that matches the hypothesis:
     was **stated too narrowly on first writing**, which is recorded here
     because it was published to two peers before it was checked.
 
-    Applying it inward found a sibling one line down.  `writeActiveMarker`
-    (`:494-510`) is the first step *inside* the `do` and throws raw Foundation
-    errors from `JSONSerialization.data` and `data.write`.  The `do`'s catch
-    (`:209-211`) reads `throw error as? SessionWriterError ?? .startFailed(code:
+    Applying it inward found two more, not the one this entry first claimed.
+    Reading the whole sequence for its failure mappings — rather than reading
+    only the site the fix had just touched — gives a count that can be checked:
+    of the nine steps a start can fail on, seven map to a listed code and two
+    do not.  `writeActiveMarker` (`:494-510`), the first step inside the `do`,
+    throws raw Foundation errors from `JSONSerialization.data` and
+    `data.write`; and `FileHandle(forWritingTo:)` (`:186`) is a bare `try`
+    three lines below a `createFile` guard that maps explicitly to
+    `jsonl_create_failed`.  Both land in the `do`'s catch (`:209-211`), which
+    reads `throw error as? SessionWriterError ?? .startFailed(code:
     "start_failed", ...)` — and `start_failed` is the exact string the contract
-    singles out at `:725` as *not* in the set.  So a step inside the `do`
-    leaks an unlisted code too, and the contract's seventeen have no name for
-    the `.active` marker failing to be written at all.  Being inside the `do`
-    buys a rollback, not a listed code.
+    singles out at `:725` as *not* in the set.  Being inside the `do` buys a
+    rollback, not a listed code.
+
+    The gap is in the contract as much as in the code, which is what makes this
+    a coordination point rather than a patch.  The seventeen have no name for
+    the session `.active` marker failing to be written at all —
+    `wav_marker_create_failed` is the WAV's `.incomplete` marker, a different
+    file — and they carry `wav_open_failed` with no `jsonl_open_failed` beside
+    it, an asymmetry on the transcript side of a list that is otherwise
+    symmetric across the two writers.  So the question to settle with the
+    receiver's owner is not "add a code for the marker"; it is that the start
+    sequence has two unmapped steps and the listed set has a gap for each.
+
+    The count is the third correction inside this one entry, by the same error
+    each time.  "A sibling one line down", singular, was written from the first
+    site that reading inward happened to reach, and published to two peers
+    before the sequence had been read to the end; two greps settled it.  What
+    makes the enumeration worth trusting now is that the steps which *are*
+    mapped were read as well — `WAVWriter.init` to its three `wav_` codes,
+    `appendEvent` to `jsonl_not_open` and `jsonl_write_failed`,
+    `synchronizeTranscript` to `jsonl_fsync_failed`, the storage check to
+    `storageRefused`, `makeSessionDirectory` to `session_dir_create_failed`.
+    "Two" is the residue of checking every step, not of stopping at the first
+    one that looked wrong.  An entry whose own subject is *stopping too early*
+    got shipped three times by stopping too early, which is the most useful
+    thing in it.
 
     The honest limit of what has been checked: `start()`'s failure codes are
     dispatched as `.engineFailed(code:)` into `CaptureCoordinator`, which
