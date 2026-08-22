@@ -162,6 +162,31 @@ public struct UploadLedger: Equatable, Sendable, Codable {
     public var chunks: [RecordProgress]
     public var acknowledged: Bool
 
+    /// Hand-written for the same reason `OrphanedUpload`'s is: Swift's
+    /// synthesized `init(from:)` throws `keyNotFound` on a missing key even
+    /// when the property carries a default, so a build that adds a field
+    /// retroactively makes every ledger on the device undecodable.
+    ///
+    /// Which fields may default is not a matter of taste, and the split is the
+    /// point.  `manifest` and `acknowledged` default because their fallbacks
+    /// err toward doing the work again -- re-uploading a manifest costs a few
+    /// hundred bytes, and "not acknowledged" is what stops anything from being
+    /// deleted.  Nothing else may: `chunkBytes`, `totalBytes` and `chunks` are
+    /// what `residentBytes` is computed from, and a default of zero would not
+    /// fail, it would quietly report a session as occupying nothing and let the
+    /// resident cap spend past a user's iCloud.  A future field belongs in the
+    /// first group only if its absence is safe in that sense.
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        sessionID = try values.decode(String.self, forKey: .sessionID)
+        manifestDigest = try values.decode(String.self, forKey: .manifestDigest)
+        chunkBytes = try values.decode(Int.self, forKey: .chunkBytes)
+        totalBytes = try values.decode(Int.self, forKey: .totalBytes)
+        chunks = try values.decode([RecordProgress].self, forKey: .chunks)
+        manifest = try values.decodeIfPresent(RecordProgress.self, forKey: .manifest) ?? .notStarted
+        acknowledged = try values.decodeIfPresent(Bool.self, forKey: .acknowledged) ?? false
+    }
+
     init(manifest: SessionManifest, digest: String) {
         self.sessionID = manifest.sessionID
         self.manifestDigest = digest
@@ -599,6 +624,16 @@ public actor SessionUploader: SessionUploading {
         return ledger
     }
 
+    /// A ledger this build cannot decode is skipped, and the direction of that
+    /// error is worth naming: the cap under-counts, so the phone may start one
+    /// more session's upload than the cap intended.  It is not the direction
+    /// that loses a recording, and the alternative -- refusing to upload
+    /// anything while a single unreadable file sits in staging -- would turn one
+    /// corrupt byte into a phone that never transfers again.
+    ///
+    /// The tolerant decoder above is what makes this rare rather than routine;
+    /// before it, one added field would have put every ledger on the device
+    /// here at once, and the cap would have read zero.
     private func otherLedgers(excluding sessionID: String) -> [UploadLedger] {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: staging.path)) ?? []
         return names.filter { $0.hasSuffix(".upload.json") }.compactMap { name in

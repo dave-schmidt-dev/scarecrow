@@ -574,4 +574,77 @@ final class SessionUploaderTests: XCTestCase {
         XCTAssertEqual(transport.deleted, ["2026-08-21_15-04-05"])
         XCTAssertFalse(FileManager.default.fileExists(atPath: ledger.path))
     }
+
+    // MARK: - A ledger written by a build that is no longer this one (T11)
+
+    /// The bytes are a literal and must stay one.
+    ///
+    /// Encoding a fixture with today's `JSONEncoder` writes today's fields, so
+    /// the test would decode something it had just produced and prove nothing
+    /// about the version it names. These are what a build without `manifest`
+    /// and `acknowledged` wrote.
+    func test_a_ledger_from_an_earlier_build_still_decodes() throws {
+        let older = #"""
+        {"sessionID":"2026-08-18_09-00-00","manifestDigest":"abc123","chunkBytes":47185920,
+         "totalBytes":94371840,"chunks":[{"confirmed":{}},{"handedOff":{"operationID":"op-1"}}]}
+        """#
+
+        let ledger = try JSONDecoder().decode(UploadLedger.self, from: Data(older.utf8))
+
+        XCTAssertEqual(ledger.manifest, .notStarted, "a missing manifest state should re-upload, not throw")
+        XCTAssertFalse(ledger.acknowledged, "a missing acknowledgment must never read as acknowledged")
+        XCTAssertEqual(ledger.residentBytes, 94_371_840, "the arithmetic fields survived intact")
+    }
+
+    /// The other half of the split, one field at a time, and the whole fixture
+    /// first.
+    ///
+    /// `chunkBytes`, `totalBytes` and `chunks` are what `residentBytes` is
+    /// computed from. Defaulting them to zero would not fail — it would report
+    /// a session as occupying nothing and let the resident cap spend past a
+    /// user's iCloud, which is worse than refusing to decode.
+    ///
+    /// A single gutted fixture missing several keys proves less than it looks:
+    /// decoding stops at the first missing one, so the throw cannot say which
+    /// field refused, and a test asserting only "it threw" stays green if the
+    /// byte counts quietly become optional and some third key is doing all the
+    /// refusing.  Omitting exactly one key per case, and checking the thrown
+    /// `keyNotFound` names that key, pins each field individually.
+    func test_a_ledger_missing_any_arithmetic_field_is_refused_rather_than_defaulted() {
+        let required: [(String, String)] = [
+            ("sessionID", #""2026-08-18_09-00-00""#),
+            ("manifestDigest", #""abc123""#),
+            ("chunkBytes", "47185920"),
+            ("totalBytes", "94371840"),
+            ("chunks", #"[{"confirmed":{}}]"#),
+        ]
+        func json(omitting omitted: String?) -> Data {
+            let body = required.filter { $0.0 != omitted }
+                .map { #""\#($0.0)":\#($0.1)"# }
+                .joined(separator: ",")
+            return Data("{\(body)}".utf8)
+        }
+
+        // The control.  Without it, every case below could be throwing for a
+        // reason that has nothing to do with the field it removed.
+        XCTAssertNoThrow(
+            try JSONDecoder().decode(UploadLedger.self, from: json(omitting: nil)),
+            "the intact fixture must decode, or the omissions prove nothing"
+        )
+
+        for (omitted, _) in required {
+            XCTAssertThrowsError(
+                try JSONDecoder().decode(UploadLedger.self, from: json(omitting: omitted)),
+                "a ledger with no \(omitted) decoded anyway, defaulting what must not default"
+            ) { error in
+                guard case let DecodingError.keyNotFound(key, _) = error else {
+                    return XCTFail("omitting \(omitted): expected keyNotFound, got \(error)")
+                }
+                XCTAssertEqual(
+                    key.stringValue, omitted,
+                    "a different field refused first, so \(omitted) is untested here"
+                )
+            }
+        }
+    }
 }
