@@ -711,6 +711,10 @@ def test_a_torn_multibyte_character_costs_one_line_not_the_transcript(
     assert "malformed_transcript_lines" in _codes(report.warnings)
 
 
+@pytest.mark.skipif(
+    os.geteuid() == 0,
+    reason="root reads through mode 0o000, so the unreadable state cannot be staged",
+)
 def test_an_unreadable_transcript_is_not_reported_as_an_absent_one(
     tmp_path: Path,
 ) -> None:
@@ -746,3 +750,83 @@ def test_an_absent_transcript_keeps_its_own_permanent_code(tmp_path: Path) -> No
     )
 
     assert _codes(report.errors) == ["no_transcript"]
+
+
+# --------------------------------------------------------------------------
+# P7 — the receiver stages outside the recordings root
+# --------------------------------------------------------------------------
+
+
+def test_a_staged_directory_resolves_device_identity_from_the_root_not_its_parent(
+    tmp_path: Path,
+) -> None:
+    """P7 stages a transfer outside the recordings root and promotes by rename.
+
+    `active_marker_liveness()` defaults `recordings_dir` to
+    `session_dir.parent`, which is a proxy for the device that holds only
+    while a session sits in its home directory — and a staged one never does.
+    Inheriting that default would resolve this Mac's identity from the staging
+    area, find no `.device_id` there, and call its own marker foreign.
+
+    Here the marker names *this* Mac, so the honest reading is "the marker
+    names this device". Dies to a mutant that passes `session_dir.parent`
+    instead of the root: the wording flips to "not evaluable", which is the
+    identity bug in its visible form. `inspect_session` requires
+    `recordings_dir` for exactly this reason, so the mutant has to be written
+    deliberately rather than reached by omitting an argument.
+    """
+    recordings_root = tmp_path / "recordings"
+    recordings_root.mkdir()
+    (recordings_root / ".device_id").write_text("this-mac-0001")
+    staging = tmp_path / "staging"
+    staging.mkdir()
+
+    session_dir = _session(
+        staging,
+        start=IOS_START,
+        terminal=METRICS,
+        audio={"audio.wav": b"\x00" * 4096},
+        marker={
+            "pid": os.getpid(),
+            "session_id": "x",
+            "phase": "recording",
+            "owner_device": {"kind": "mac", "id": "this-mac-0001"},
+        },
+    )
+    report = inspect_session(session_dir, recordings_dir=recordings_root)
+
+    marker_finding = next(f for f in report.errors if f.code == "active_marker_present")
+    assert "names this device" in marker_finding.detail
+    assert "not evaluable" not in marker_finding.detail
+
+
+def test_staging_outside_the_root_does_not_otherwise_change_the_verdict(
+    tmp_path: Path,
+) -> None:
+    """A staged session and a promoted one are the same session.
+
+    Nothing in the report may depend on where the directory currently sits;
+    P7's promotion is a rename, and a rename must not be able to change what
+    inspection concluded.
+    """
+    recordings_root = tmp_path / "recordings"
+    recordings_root.mkdir()
+    staging = tmp_path / "staging"
+    staging.mkdir()
+
+    def build(parent: Path) -> Path:
+        return _session(
+            parent,
+            start=IOS_START,
+            terminal={"type": "session_abandoned", "swept_by": "ios.launch.sweep"},
+            audio={"audio.wav": b"\x00" * 4096},
+            incomplete=("audio.wav",),
+        )
+
+    staged = inspect_session(build(staging), recordings_dir=recordings_root)
+    promoted = inspect_session(build(recordings_root), recordings_dir=recordings_root)
+
+    assert staged.eligible == promoted.eligible
+    assert staged.measured_bytes == promoted.measured_bytes
+    assert staged.incomplete_files == promoted.incomplete_files
+    assert _codes(staged.findings) == _codes(promoted.findings)

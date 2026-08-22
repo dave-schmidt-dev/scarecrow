@@ -220,7 +220,7 @@ def _read_transcript(path: Path) -> tuple[dict | None, list[str], list[Finding]]
     return start, terminals, findings
 
 
-def _marker_finding(session_dir: Path, recordings_dir: Path | None) -> Finding | None:
+def _marker_finding(session_dir: Path, recordings_dir: Path) -> Finding | None:
     """The ``.active`` marker's bearing on eligibility, if it has one.
 
     R5 clause 3 requires that no marker remain, so *presence* is what decides
@@ -261,8 +261,15 @@ _ABSENT = "absent"
 _UNREADABLE = "unreadable"
 
 
-def _size_of(wav: Path) -> tuple[str | None, int | str]:
+def _size_of(wav: Path) -> tuple[str, str] | tuple[None, int]:
     """Byte length of *wav*, as ``(problem, value)``.
+
+    The two shapes are a union rather than ``tuple[str | None, int | str]`` so
+    that narrowing on ``problem is None`` narrows the value with it. The looser
+    signature needed an ``assert isinstance(value, int)`` at each call site to
+    say the same thing, and ``assert`` is stripped under ``python -O``, which
+    would let a diagnostic string flow into ``measured_bytes`` and surface as a
+    type error somewhere downstream instead of here.
 
     A single ``stat()`` rather than ``is_file()`` followed by ``stat()``. The
     two-step reads more naturally and is wrong here: a receiver inspects a
@@ -314,7 +321,7 @@ def _measure(
                 )
             )
             continue
-        if problem == _UNREADABLE:
+        if problem is not None:
             findings.append(
                 Finding(
                     SEVERITY_ERROR,
@@ -323,7 +330,6 @@ def _measure(
                 )
             )
             continue
-        assert isinstance(value, int)
         measured[filename] = value
         if segment_wav_is_incomplete(wav):
             incomplete.append(filename)
@@ -335,7 +341,7 @@ def _measure(
         problem, value = _size_of(wav)
         if problem == _ABSENT:
             continue
-        if problem == _UNREADABLE:
+        if problem is not None:
             findings.append(
                 Finding(
                     SEVERITY_ERROR,
@@ -348,7 +354,6 @@ def _measure(
             # the same stable code. Measured anyway: the report says what is
             # there, and suppressing the number would make the finding harder
             # to act on than it needs to be.
-            assert isinstance(value, int)
             measured[filename] = value
             if segment_wav_is_incomplete(wav):
                 incomplete.append(filename)
@@ -364,15 +369,25 @@ def _measure(
     return measured, tuple(incomplete), findings
 
 
-def inspect_session(
-    session_dir: Path, recordings_dir: Path | None = None
-) -> IngestReport:
+def inspect_session(session_dir: Path, recordings_dir: Path) -> IngestReport:
     """Inspect a transferred session directory. Reads only; never writes.
 
     Args:
-        session_dir: The transferred directory, as received.
+        session_dir: The transferred directory, as received. Under
+            ``docs/native/pairing-and-discovery.md`` §P7 this is routinely a
+            *staged* directory outside the recordings root, because the
+            receiver stages elsewhere and promotes by ``rename(2)``.
         recordings_dir: This Mac's recordings root, used only to resolve the
             local device id when evaluating an ``.active`` marker's ownership.
+            Required rather than defaulted: ``active_marker_liveness()`` falls
+            back to ``session_dir.parent``, which is a proxy for the device
+            that holds only while a session sits in its home directory — and
+            §P7 guarantees a staged one does not. Inheriting that default here
+            would resolve this Mac's identity from the staging area, find no
+            ``.device_id``, and report every marker as foreign. That is the
+            same identity bug ``session.py`` already carries a warning about,
+            and the argument exists so a caller states the device rather than
+            inferring it from where a directory happens to sit.
 
     Returns:
         An :class:`IngestReport`. ``report.eligible`` is False when any finding
