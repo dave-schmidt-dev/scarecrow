@@ -350,6 +350,82 @@ final class SessionArchiveTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     }
 
+    func testDiscardingTheLastChunkTakesTheSessionsDirectoryWithIt() throws {
+        // Three chunks, so "still holds something" and "holds nothing" are both
+        // exercised by one run.  A staging directory that outlives every upload
+        // leaks no bytes, but a phone carrying a hundred of them looks — to a
+        // sweep, to a support log, to the next author — like a hundred
+        // transfers still in flight.
+        let directory = try makeClosedSession(files: ["audio.wav": Data(repeating: 9, count: 40)])
+        let manifest = try SessionArchive.seal(session: directory, chunkBytes: 16)
+        // Not a fixed number: the fixture's transcript contributes bytes too,
+        // and the property under test only needs more than one chunk.
+        XCTAssertGreaterThan(manifest.chunkCount, 1)
+        for n in 0 ..< manifest.chunkCount {
+            try SessionArchive.materialiseChunk(n, of: manifest, from: directory, into: staging)
+        }
+        let sessionStaging = staging.appendingPathComponent(manifest.sessionID)
+
+        SessionArchive.discardChunk(0, of: manifest, in: staging)
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: sessionStaging.path),
+            "a directory that still holds chunks must not be pruned"
+        )
+        for n in 1 ..< manifest.chunkCount {
+            SessionArchive.discardChunk(n, of: manifest, in: staging)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sessionStaging.path))
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: staging.path),
+            "pruning a session must not take the staging root with it"
+        )
+    }
+
+    func testAStagedChunkCarriesNoExecuteBit() throws {
+        let directory = try makeClosedSession(files: ["audio.wav": Data(repeating: 10, count: 8)])
+        let manifest = try SessionArchive.seal(session: directory, chunkBytes: 16)
+        let url = try SessionArchive.materialiseChunk(0, of: manifest, from: directory, into: staging)
+
+        let mode = try XCTUnwrap(
+            FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber
+        )
+        XCTAssertEqual(mode.intValue, 0o600, "a chunk is data; the directory's 0o700 is not its mode")
+    }
+
+    // MARK: - The real staging root
+
+    func testTheStagingRootIsPinnedAndSitsOutsideTheRecordings() throws {
+        // The one decision in this file no other test reaches: they all pass
+        // their own temporary staging directory, so the real root's posture is
+        // asserted only here.  A staged chunk is verbatim recording bytes in a
+        // second location, and a second location with a weaker class undoes the
+        // class decision entirely.
+        //
+        // Not cleaned up afterwards: on a device this directory can hold chunks
+        // of a transfer in flight, and a test that deletes it would be a test
+        // that destroys evidence.  An empty directory is the cheaper outcome.
+        let stagingRoot = try SessionArchive.stagingRoot()
+        let recordings = try RecordingsLocation.root()
+
+        XCTAssertEqual(RecordingsLocation.fileProtection, .completeUntilFirstUserAuthentication)
+        XCTAssertFalse(
+            stagingRoot.path.hasPrefix(recordings.path + "/"),
+            "staging inside the recordings root would make chunks look like a session to a sweep"
+        )
+        XCTAssertEqual(
+            try stagingRoot.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup,
+            true,
+            "setResourceValues is called with try?, so only this assertion proves it took"
+        )
+
+        let stagingClass = try FileManager.default.attributesOfItem(atPath: stagingRoot.path)[.protectionKey]
+        try XCTSkipIf(
+            stagingClass == nil,
+            "this platform does not report a protection class; the assertion would pass vacuously"
+        )
+        XCTAssertEqual(stagingClass as? FileProtectionType, RecordingsLocation.fileProtection)
+    }
+
     // MARK: - Progress and cancellation
 
     func testSealingReportsProgressThatEndsAtTheTotal() throws {

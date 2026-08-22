@@ -455,7 +455,7 @@ extension SessionArchive {
         guard FileManager.default.createFile(
             atPath: partial.path,
             contents: nil,
-            attributes: RecordingsLocation.directoryAttributes
+            attributes: RecordingsLocation.fileAttributes
         ), let out = try? FileHandle(forWritingTo: partial) else {
             throw ArchiveRefusal.writeFailed("chunk.\(n)")
         }
@@ -517,5 +517,13 @@ extension SessionArchive {
         let directory = staging.appendingPathComponent(manifest.sessionID, isDirectory: true)
         try? FileManager.default.removeItem(at: directory.appendingPathComponent("chunk.\(n)"))
         try? FileManager.default.removeItem(at: directory.appendingPathComponent("chunk.\(n).partial"))
+        // And the session's staging directory once it holds nothing, so a phone
+        // that has uploaded a hundred sessions is not carrying a hundred empty
+        // directories that look like staged transfers to anything that lists
+        // them.  `materialiseChunk` recreates it on demand, so pruning early is
+        // free rather than a decision about whether the transfer is finished.
+        if (try? FileManager.default.contentsOfDirectory(atPath: directory.path))?.isEmpty == true {
+            try? FileManager.default.removeItem(at: directory)
+        }
     }
 }

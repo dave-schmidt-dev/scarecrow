@@ -30,6 +30,14 @@ enum RecordingsLocation {
         .protectionKey: fileProtection,
     ]
 
+    /// The same class, for a file rather than a directory.  `0o600` and not the
+    /// directory's `0o700`: an execute bit on a WAV or a chunk is meaningless,
+    /// and a permission nobody needs is one nobody notices is there.
+    static let fileAttributes: [FileAttributeKey: Any] = [
+        .posixPermissions: 0o600,
+        .protectionKey: fileProtection,
+    ]
+
     static func root() throws -> URL {
         let base = try FileManager.default.url(
             for: .applicationSupportDirectory,
