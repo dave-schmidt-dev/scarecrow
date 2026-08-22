@@ -8,6 +8,15 @@ import Foundation
 /// notifications as `CaptureEvent`s, and converts buffers. Every decision about
 /// what those events *mean* lives in `CaptureCoordinator`, which is testable.
 /// If logic accumulates here, it accumulates in the one place no test can reach.
+///
+/// That was more true than intended: until `AVAudioCaptureEngineTests`, this
+/// file was not compiled into the test target at all, so "cannot be honestly
+/// exercised" covered the whole file rather than the part that needs a
+/// microphone. Two decisions -- what an interruption notification means, and
+/// whether a route change is a discontinuity -- had settled here despite being
+/// functions of a dictionary and of two strings. They are now `static` and
+/// tested; `start`, `stop` and `deliver` are the part that genuinely needs a
+/// device, and they are what is left.
 public final class AVAudioCaptureEngine: NSObject, CaptureEngine {
     public var onSamples: (([Int16], UInt64) -> Void)?
     public var onEvent: ((CaptureEvent) -> Void)?
@@ -16,8 +25,14 @@ public final class AVAudioCaptureEngine: NSObject, CaptureEngine {
     private var converter: PCMConverter?
     private var currentInputUID: String?
     private var isTapped = false
+    private let notificationCenter: NotificationCenter
 
-    public override init() {
+    /// The centre is a parameter only so a test can post to one nothing else in
+    /// the process is listening to.  Production never passes it, and the one
+    /// test that does not pass it is the only one that can catch this default
+    /// being wrong.
+    public init(notificationCenter: NotificationCenter = .default) {
+        self.notificationCenter = notificationCenter
         super.init()
         observeSessionNotifications()
     }
@@ -95,7 +110,7 @@ public final class AVAudioCaptureEngine: NSObject, CaptureEngine {
     // MARK: - Notifications
 
     private func observeSessionNotifications() {
-        let center = NotificationCenter.default
+        let center = notificationCenter
         center.addObserver(
             self,
             selector: #selector(handleInterruption(_:)),
@@ -116,29 +131,75 @@ public final class AVAudioCaptureEngine: NSObject, CaptureEngine {
         )
     }
 
-    @objc private func handleInterruption(_ notification: Notification) {
-        guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+    /// What an interruption notification means, as a function of its `userInfo`.
+    ///
+    /// Lifted out of the handler because it is a decision, and this class's own
+    /// premise is that decisions do not live here — it is the one place no test
+    /// can reach, and a decision about a dictionary never needed a microphone.
+    ///
+    /// `nil` is "this notification says nothing we can act on", which is
+    /// deliberately not an event: inventing `.began` for an unreadable
+    /// notification would stop a capture that may be fine, and inventing
+    /// `.ended` would resume one that is not.
+    static func interruptionEvent(from userInfo: [AnyHashable: Any]?) -> CaptureEvent? {
+        guard let raw = userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
               let type = AVAudioSession.InterruptionType(rawValue: raw)
-        else { return }
+        else { return nil }
         switch type {
         case .began:
-            onEvent?(.interruptionBegan)
+            return .interruptionBegan
         case .ended:
-            let options = (notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt)
+            let options = (userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt)
                 .map(AVAudioSession.InterruptionOptions.init(rawValue:)) ?? []
             // The system tells us whether it is safe to take the input back. It
-            // is not a suggestion; resuming without it fails silently.
-            onEvent?(.interruptionEnded(shouldResume: options.contains(.shouldResume)))
+            // is not a suggestion; resuming without it fails silently, so absent
+            // options must read as "no" rather than as "probably".
+            return .interruptionEnded(shouldResume: options.contains(.shouldResume))
         @unknown default:
-            break
+            return nil
         }
+    }
+
+    /// Whether a route change is a break in capture continuity, which is the
+    /// only thing `.routeChanged` claims.
+    ///
+    /// `isCapturing` is the part that was missing.  `start()` sets the category
+    /// and activates the session, and both of those post a route change before
+    /// any tap exists; `stop()` deactivates and posts another after the tap is
+    /// gone.  The event those produce claims capture continuity broke, and when
+    /// nothing is being captured that claim is not false, it is meaningless --
+    /// so the honest answer is no event, not `inputChanged: false`.
+    ///
+    /// `CaptureCoordinator` happens to absorb these today: its `default` arm
+    /// returns no actions for a route change outside `.recording`, and the
+    /// controller releases its lock across `engine.start()`, so a notification
+    /// posted during `setActive(true)` reaches the coordinator before
+    /// `.engineStarted` moves it there.  That is a property of two types this
+    /// one does not own and of a delivery order nothing guarantees.  The reason
+    /// to answer correctly here is that this is where the question is asked.
+    static func routeChangeEvent(previousInputUID: String?,
+                                 currentInputUID: String?,
+                                 isCapturing: Bool) -> CaptureEvent? {
+        guard isCapturing else { return nil }
+        return .routeChanged(inputChanged: currentInputUID != previousInputUID)
+    }
+
+    @objc private func handleInterruption(_ notification: Notification) {
+        guard let event = Self.interruptionEvent(from: notification.userInfo) else { return }
+        onEvent?(event)
     }
 
     @objc private func handleRouteChange(_ notification: Notification) {
         let uid = AVAudioSession.sharedInstance().currentRoute.inputs.first?.uid
-        let inputChanged = uid != currentInputUID
+        let event = Self.routeChangeEvent(previousInputUID: currentInputUID,
+                                          currentInputUID: uid,
+                                          isCapturing: isTapped)
+        // Updated whether or not it is reported: the baseline has to track the
+        // real route even across the stretches we stay quiet about, or the first
+        // change after capture starts is measured against a stale one.
         currentInputUID = uid
-        onEvent?(.routeChanged(inputChanged: inputChanged))
+        guard let event else { return }
+        onEvent?(event)
     }
 
     @objc private func handleMediaServicesReset() {

@@ -226,10 +226,47 @@ def test_the_unit_total_counts_the_legs_rather_than_a_written_down_number() -> N
 
     The summary line is where a multi-leg gate quietly loses one: a literal
     `+ 2` keeps printing two legs' worth of units after one stops running.
+
+    Every term is a `${#array[@]}` for that reason, including the static
+    subject-in-target checks, which were briefly a written-down `+ 1` -- the
+    exact shape this refuses.
     """
     script = Path("scripts/run_test_suite.sh").read_text(encoding="utf-8")
     assert "${#NATIVE_LEGS[@]}" in script
-    assert "TOTAL_UNITS=$(( ${#TEST_FILES[@]} + ${#NATIVE_LEGS[@]} ))" in script
+    assert (
+        "TOTAL_UNITS=$(( ${#TEST_FILES[@]} + ${#NATIVE_LEGS[@]}"
+        " + ${#SUBJECT_TARGET_CHECKS[@]} ))" in script
+    )
+    # Every addend derives from a list; a bare integer among them is the defect.
+    total = script.split("TOTAL_UNITS=$((", 1)[1].split("))", 1)[0]
+    addends = [term.strip() for term in total.split("+")]
+    assert addends, (
+        "the expression did not parse; that is this test failing, not the gate passing"
+    )
+    for term in addends:
+        assert term.startswith("${#") and term.endswith("[@]}"), (
+            f"TOTAL_UNITS addend {term!r} is not the length of a list, so it "
+            "keeps printing that unit's credit after the unit stops running"
+        )
+
+
+def test_a_subject_missing_from_a_test_target_fails_the_gate() -> None:
+    """Every other counter in this gate counts *tests*.
+
+    A production type absent from the test target can be named by no test file,
+    so no test file declares a case about it, so declared and ran agree at a
+    smaller number that reads as correct. Two iOS sources sat outside
+    `ScarecrowiOSTests` on exactly that silence.
+    """
+    script = Path("scripts/run_test_suite.sh").read_text(encoding="utf-8")
+    assert "native_subject_in_test_target.py" in script
+    # Outside the native leg loop on purpose: gating a static fact on a dynamic
+    # run means any other reason the leg failed also hides this one.
+    _, _, after_legs = script.partition("NATIVE_LEGS=(")
+    after_legs = after_legs.split('rm -rf "$TMPDIR_LOGS"', 1)[0]
+    assert "native_subject_in_test_target.py" in after_legs
+    loop_body = after_legs.split("SUBJECT_TARGET_CHECKS=(", 1)[1].split("done", 1)[0]
+    assert "xcodebuild" not in loop_body
 
 
 def test_the_gate_requires_the_run_to_account_for_every_declared_case() -> None:

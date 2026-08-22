@@ -388,11 +388,41 @@ else
   done
 fi
 
+# Deliberately outside the leg loop and not gated on xcodebuild.  Every counter
+# above counts *tests*, and none of them can see a subject that was never
+# compiled into the test target: no test file can name the type, so none
+# declares a case about it, so declared and ran agree at a smaller number that
+# looks like the right one.  Running this inside the chain would make a static
+# fact conditional on a dynamic run, and the leg failing for any other reason
+# would hide it.
+# A list for the same reason `NATIVE_LEGS` is one: the unit total has to be the
+# length of what actually runs.  A written-down `+ 1` keeps printing a unit's
+# worth of credit after the check stops being invoked, which is the shape
+# `test_the_unit_total_counts_the_legs_rather_than_a_written_down_number`
+# exists to refuse.  Fields: sources-dir|pbxproj|sources-phase-id.
+SUBJECT_TARGET_CHECKS=(
+  "native/ScarecrowiOS|native/ScarecrowMac.xcodeproj/project.pbxproj|A70000000000000000000007"
+)
+STATIC_PASSED=0
+for check in "${SUBJECT_TARGET_CHECKS[@]}"; do
+  IFS='|' read -r check_dir check_proj check_phase <<< "$check" || true
+  if python3 "$ROOT/scripts/native_subject_in_test_target.py" \
+      "$ROOT/$check_dir" "$ROOT/$check_proj" "$check_phase"; then
+    STATIC_PASSED=$((STATIC_PASSED + 1))
+  else
+    echo "FAIL $check_dir: a source is not compiled into its test target."
+    FAIL_FILES+=("$check_dir")
+    FAILED=1
+  fi
+done
+
 rm -rf "$TMPDIR_LOGS"
 
 echo ""
-TOTAL_PASSED=$((PASSED + NATIVE_PASSED))
-TOTAL_UNITS=$(( ${#TEST_FILES[@]} + ${#NATIVE_LEGS[@]} ))
+TOTAL_PASSED=$((PASSED + NATIVE_PASSED + STATIC_PASSED))
+# In the denominator, not reported beside it: a check whose result is outside
+# the totals is one the summary line reads as clean.
+TOTAL_UNITS=$(( ${#TEST_FILES[@]} + ${#NATIVE_LEGS[@]} + ${#SUBJECT_TARGET_CHECKS[@]} ))
 NATIVE_NAMES=$(printf ', %s' "${NATIVE_SUMMARY[@]:-none run}")
 if [ "$FAILED" -ne 0 ]; then
   echo "${#FAIL_FILES[@]} failed, $TOTAL_PASSED passed of $TOTAL_UNITS units${NATIVE_NAMES}"
