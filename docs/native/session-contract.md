@@ -667,6 +667,22 @@ that session's clustering unit and is never treated as the same identity as an
 ordinal from a Mac session.  Voice embeddings never cross the boundary in
 either direction (see `docs/icloud/sync-boundary.md`).
 
+**R7.1 — a placeholder for something unreadable is never written back.**  R7
+makes the session *directory* immutable, so this cannot arise there.  It can
+arise on the record path, which R7 does not cover: the Mac reads
+phone-written CloudKit records and writes acknowledgments (T9).  Where a
+reader substitutes a default for a field it could not parse — `""`, `0`, an
+empty collection — nothing downstream may re-encode that substitute into the
+stored record.  Doing so replaces "unknown" with a value that reads as a
+legitimate zero, and the record then looks correct to every later reader.
+
+agent-ios hit exactly this in `releaseOrphans`, where an unparseable record
+was re-encoded from a synthesised placeholder.  The rule is stated here
+rather than left to that fix because the Mac's ack path has the same
+read-then-write shape and no such defect yet.  A reader that cannot parse a
+record must fail, skip, or preserve the original bytes — never round-trip its
+own stand-in.
+
 ### R8 — Diagnostics vocabulary for a remote producer
 
 **Gaps are `warning` events, not a new event type.**  The v1 event list is
