@@ -278,10 +278,20 @@ let context = CommandLine.arguments.count > 1
 // Resolution is itself a reported stage: under the .app identity it exercises
 // a bundle read, and a stage that fails here must be distinguishable from a
 // daemon that is merely down.
+// LAUNCHD_PLIST is read HERE, not inside the resolver. The resolver ships; a
+// hidden env default in it would resolve one way under a terminal and another
+// under Finder, which is the asymmetry this spike exists to catch rather than
+// commit. Pointing the probe elsewhere is the probe operator's choice, so it
+// is made explicitly, at the call.
+let probePlistOverride = ProcessInfo.processInfo.environment["LAUNCHD_PLIST"]
+
 var resolved = ""
 guard stage("resolve_endpoint", {
-    resolved = try SpeechStackEndpoint.resolve()
-    return "\(resolved) via \(SpeechStackEndpoint.provenance())"
+    // Resolved ONCE: `resolve()` plus a separate `provenance()` would read the
+    // plist twice and could describe a different path than the one dialed.
+    let resolution = try SpeechStackEndpoint.resolveFully(plistPath: probePlistOverride)
+    resolved = resolution.path
+    return "\(resolved) via \(resolution.summary)"
 }) else {
     emitReport(context: context)
 }
@@ -331,9 +341,7 @@ stage("stat_socket") {
 // itself: permanently true, and unable to fail. The baseline moved, so the
 // comparison moves with it, to the stamp.
 // ---------------------------------------------------------------------------
-let launchdPlist = ProcessInfo.processInfo.environment["LAUNCHD_PLIST"]
-    ?? (NSHomeDirectory() as NSString)
-        .appendingPathComponent("Library/LaunchAgents/local.speechd.plist")
+let launchdPlist = probePlistOverride ?? SpeechStackEndpoint.defaultLaunchdPlistPath
 
 stage("read_launchd_plist") {
     let data = try Data(contentsOf: URL(fileURLWithPath: launchdPlist))

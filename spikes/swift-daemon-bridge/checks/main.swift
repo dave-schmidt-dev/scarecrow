@@ -60,5 +60,44 @@ let long = "/" + String(repeating: "x", count: 110)
 do { _ = try E.choose(override: nil, runtime: long, stamp: "/short"); check("sun_path enforced on winner", false) }
 catch { check("sun_path enforced on winner", "\(error)".contains("104 B sun_path ceiling")) }
 
+// ---------------------------------------------------------------------------
+// Cases 1-9 all enter at `choose`, which takes the runtime path as a plain
+// argument. That made the plist READ itself unobservable here: an earlier
+// draft of `readLaunchdSockPath` defaulted to $LAUNCHD_PLIST, walking into the
+// exact terminal-vs-Finder asymmetry this spike exists to catch, and every one
+// of the nine cases above passed the whole time. These four cover the read.
+
+let decoy = ProcessInfo.processInfo.environment["DECOY_PLIST"] ?? ""
+
+// 10. the fixture is actually readable -- without this the next case passes
+//     for the boring reason that nothing parsed at all.
+check(
+    "decoy plist parses",
+    E.readLaunchdSockPath(at: decoy) == "/tmp/decoy-from-the-environment.sock",
+    E.readLaunchdSockPath(at: decoy) ?? "nil")
+
+// 11. THE POINT. run_checks.sh exports LAUNCHD_PLIST=<decoy>; the no-argument
+//     read must still read the default location.
+//
+//     Asserted as an equality against the explicit default read, not as
+//     `!= decoyValue`. An inequality here is satisfied by any difference at
+//     all -- including nil from a resolver broken in some unrelated way -- so
+//     it would go green for reasons that have nothing to do with the
+//     environment. The equality has one way to pass.
+check(
+    "no-arg read ignores $LAUNCHD_PLIST",
+    E.readLaunchdSockPath() == E.readLaunchdSockPath(at: E.defaultLaunchdPlistPath),
+    "default=\(E.defaultLaunchdPlistPath)")
+
+// 12. ...and case 11 is only meaningful if the decoy differs from the default,
+//     which on a machine with no daemon installed it does (nil vs the decoy).
+check(
+    "decoy is distinguishable from the default",
+    E.readLaunchdSockPath(at: decoy) != E.readLaunchdSockPath(at: E.defaultLaunchdPlistPath))
+
+// 13. a missing plist is nil, never a throw: the runtime read is additive to
+//     the stamp, so it must not invent a failure the app did not have before.
+check("missing plist reads as nil", E.readLaunchdSockPath(at: "/nonexistent/x.plist") == nil)
+
 print(fails == 0 ? "\nALL PASS" : "\n\(fails) FAILED")
 exit(fails == 0 ? 0 : 1)

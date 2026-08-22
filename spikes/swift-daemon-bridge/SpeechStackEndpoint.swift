@@ -155,6 +155,22 @@ enum SpeechStackEndpoint {
         return Resolution(path: path, source: source, divergence: divergence)
     }
 
+    /// Where the launchd plist lives. Deliberately NOT influenced by the
+    /// environment.
+    ///
+    /// An earlier draft of this defaulted to `getenv("LAUNCHD_PLIST")`, which
+    /// walks straight into the trap this file's own header warns about:
+    /// LaunchServices does not pass the shell environment to a Finder-launched
+    /// `.app`, so an env knob works from a terminal and silently vanishes in
+    /// the shipping form -- the endpoint would resolve one way under `swift
+    /// run` and another way when double-clicked, with nothing reporting the
+    /// difference. A probe that wants to point somewhere else passes `at:`
+    /// explicitly; that is the caller's choice to make, not a hidden default
+    /// of the resolver that ships.
+    static var defaultLaunchdPlistPath: String {
+        (NSHomeDirectory() as NSString).appendingPathComponent(launchdPlistRelative)
+    }
+
     /// Read `Sockets.Listener.SockPathName` out of the launchd plist.
     ///
     /// Returns nil on every failure rather than throwing. A runtime read is an
@@ -162,11 +178,7 @@ enum SpeechStackEndpoint {
     /// that did not exist before it was added -- an uninstalled daemon or an
     /// unreadable plist has to leave the app exactly as capable as it was.
     static func readLaunchdSockPath(at path: String? = nil) -> String? {
-        let plistPath =
-            path
-            ?? ProcessInfo.processInfo.environment["LAUNCHD_PLIST"]
-            ?? (NSHomeDirectory() as NSString)
-                .appendingPathComponent(launchdPlistRelative)
+        let plistPath = path ?? defaultLaunchdPlistPath
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: plistPath)),
             let obj = try? PropertyListSerialization.propertyList(
                 from: data, options: [], format: nil),
@@ -179,23 +191,34 @@ enum SpeechStackEndpoint {
     }
 
     /// Gather the three candidates and decide. See `choose` for the rationale.
-    static func resolveFully() throws -> Resolution {
+    ///
+    /// `plistPath` exists for probes and tests. Production passes nothing.
+    static func resolveFully(plistPath: String? = nil) throws -> Resolution {
         try choose(
             override: UserDefaults.standard.string(forKey: defaultsKey),
-            runtime: readLaunchdSockPath(),
+            runtime: readLaunchdSockPath(at: plistPath),
             stamp: Bundle.main.object(forInfoDictionaryKey: infoPlistKey) as? String
         )
     }
 
     /// Resolve the daemon socket path, or throw with an actionable message.
+    ///
+    /// Callers that also want to report provenance should use `resolveFully`
+    /// and read `summary` off the one `Resolution`. There is deliberately no
+    /// no-argument `provenance()` companion to this: it would have to resolve
+    /// a second time, and two reads of a file that can change between them can
+    /// disagree -- printing a provenance line describing a path other than the
+    /// one actually dialed. Rare, and precisely the sort of thing nobody would
+    /// think to doubt when reading the log afterwards.
     static func resolve() throws -> String {
         try resolveFully().path
     }
+}
 
-    /// Human-readable note on where the resolved value came from.
-    static func provenance() -> String {
-        guard let resolution = try? resolveFully() else { return "unconfigured" }
-        guard let divergence = resolution.divergence else { return resolution.source }
-        return "\(resolution.source) -- DIVERGENCE: \(divergence)"
+extension SpeechStackEndpoint.Resolution {
+    /// Human-readable note on where the value came from, and what disagreed.
+    var summary: String {
+        guard let divergence else { return source }
+        return "\(source) -- DIVERGENCE: \(divergence)"
     }
 }
