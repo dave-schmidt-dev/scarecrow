@@ -289,6 +289,39 @@ the differing range: the chunk is the unit.
 every file's whole-file digest matches after reassembly, and **no file exists in
 staging that the manifest did not list**.
 
+**[Mac] Reassemble by each entry's declared `offset`.  The example's order is
+illustrative and carries no meaning.**  Spelled out because agent-ios emits
+entries sorted by name — so `audio.wav` precedes `transcript.jsonl`, the reverse
+of the example above — and because a Mac implementer reads this document rather
+than theirs, where an example is exactly the kind of thing that gets treated as
+a contract by accident.  A receiver that consumed entries in listed order would
+work against the example, fail against the real sender, and produce a
+reassembly whose whole-file digests then catch it.  Loud rather than silent, but
+avoidable by saying this once.
+
+The sender's sort order is a free choice, and it is deterministic on purpose:
+two seals of the same session produce a byte-identical manifest, which is what
+makes "chunk 3 is already uploaded" a meaningful statement after a resume.  That
+is a property of the sender, not an ordering the receiver may rely on.
+
+**[Mac] An unrecognised `terminal_record_type` is accepted, stored verbatim, and
+never collapsed into a known disposition.**  Adjudicating this because agent-ios
+raised it as a receiver-side question rather than deciding it unilaterally, and
+their sender-side reasoning is right: the type says *how* a session ended, not
+*whether* it did, and only the second question gates transfer.  Refusing an
+unknown type would strand a newer build's session on the phone permanently in
+exchange for nothing.
+
+The receiver's obligation is the one the sender cannot discharge: an unknown
+type is a **third state**, not a default.  It must not be mapped to the nearest
+known type, and specifically not to the clean one — that is a false all-clear
+about how a recording ended — nor to a failure, which is a false alarm about a
+session that may have closed perfectly.  Store the string as sent, treat the
+session as closed with an undetermined disposition, and surface that under
+INV-6.  This is the same defect the transfer path has already produced three
+times in different clothing: two conditions needing opposite responses,
+collapsed into one because a single value had nowhere to put the difference.
+
 The whole-file digests are not redundant with the chunk digests.  Chunk digests
 prove each chunk's bytes are intact; the file digests prove the *reassembly* was
 correct — that offsets were applied and boundaries landed where the manifest
@@ -518,16 +551,18 @@ worth looking for — but nothing here depends on one existing.
 
 ## Open questions
 
-- **Quota.**  A long session is hundreds of MiB and the user's iCloud storage is
-  finite and shared with everything else.  What happens when an upload cannot
-  start is unspecified; what must *not* happen is the phone deleting anything
-  (T5).
 - **Whether the Mac must be awake.**  Unattended overnight transfer depends on
   the receiver running to acknowledge, and T5 means nothing is released until it
   does.  Backlog behaviour across several sessions is unspecified.  Sharper than
   it first looked: a phone that is off or offline for more than 24 hours loses
   the long-lived operation's completion callback entirely (T0.1), so the
   acknowledgment cannot be a transient signal either side might miss.
+- **Whether `F_FULLFSYNC`/`fsync` succeeds on a read-only descriptor on device
+  hardware.**  R5 clause 4's stability check depends on it.  agent-ios reports it
+  works on the simulator, which is not APFS on a device.  If it fails on real
+  hardware every file reads as stability-uncheckable and nothing transfers —
+  loud rather than silent, and therefore survivable, but unproven until it runs
+  on a phone.
 - **Whether the staging reclaim unlinks or dematerializes.**  T4's rule holds
   under `unlink(2)` — demonstrated on APFS — and does not hold under
   dematerialization, where an open descriptor is no defence.  Apple documents
