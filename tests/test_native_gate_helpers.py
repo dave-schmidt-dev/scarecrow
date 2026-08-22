@@ -258,6 +258,66 @@ def test_an_ordinary_test_failure_is_not_blamed_on_the_machine(tmp_path: Path) -
     assert _classify(log) == "0"
 
 
+def _unreadable(log: Path) -> str:
+    return subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'. "{SCRIPTS}/native_ios.sh"; native_unreadable_project "{log}"',
+        ],
+        capture_output=True,
+        text=True,
+        cwd=ROOT,
+    ).stdout.strip()
+
+
+def test_a_project_xcodebuild_cannot_read_is_not_blamed_on_the_change(
+    tmp_path: Path,
+) -> None:
+    """The line a real run produced when macOS revoked Documents access."""
+    log = tmp_path / "gone.log"
+    log.write_text(
+        "xcodebuild: error: 'native/ScarecrowMac.xcodeproj' does not exist.\n"
+    )
+
+    assert _unreadable(log) == "1"
+
+
+def test_a_test_that_prints_a_permission_error_is_still_a_test_failure(
+    tmp_path: Path,
+) -> None:
+    """The direction that would do real damage.
+
+    Scarecrow's own suite asserts on unreadable paths, so "Operation not
+    permitted" appears in the log of a genuinely failing test.  Matching the
+    words alone would answer "this is about the machine, not your change" to
+    somebody whose change is exactly the problem -- and unlike a missed
+    classification, that one is believed.
+    """
+    log = tmp_path / "fail.log"
+    log.write_text(
+        "SessionArchiveTests.swift:88: error: -[SessionArchiveTests testStaging] : "
+        'XCTAssertNil failed: "Operation not permitted" -- '
+        "the archive root does not exist\n** TEST FAILED **\n"
+    )
+
+    assert _unreadable(log) == "0"
+    assert _classify(log) == "0"
+
+
+def test_a_simulator_failure_is_not_reported_as_an_unreadable_project(
+    tmp_path: Path,
+) -> None:
+    """The two classifiers are asked in order, so they must not both answer."""
+    log = tmp_path / "boot.log"
+    log.write_text(
+        "2026-08-22 xcodebuild[1]: Unable to boot device in current state: Booted\n"
+    )
+
+    assert _unreadable(log) == "0"
+    assert _classify(log) == "1"
+
+
 def test_the_simulator_destination_is_resolved_rather_than_written_down() -> None:
     """A literal device name is a push-blocker for everyone the day Xcode drops
     it. Resolution may legitimately find nothing on a machine with no iOS

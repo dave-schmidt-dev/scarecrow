@@ -85,9 +85,15 @@ def test_missing_xcodebuild_fails_the_gate_rather_than_skipping_it() -> None:
     script = Path("scripts/run_test_suite.sh").read_text(encoding="utf-8")
     stage = script[script.index("--- Native (Swift) tests ---") :]
     assert "xcodebuild unavailable" in stage
-    # The else-branch marks the run failed; it does not fall through quietly.
+    # Only the WIRING is asserted textually, because only the wiring is
+    # textual; the effects it wires up are executed in the test below.
+    #
+    # This previously read `assert "FAILED=1" in tail` and broke when that line
+    # was folded into `native_leg_unmeasured` -- a refactor that preserved the
+    # behaviour exactly. It pinned a spelling that happened to sit nearby
+    # rather than anything the branch does.
     tail = stage[stage.index("xcodebuild unavailable") :]
-    assert "FAILED=1" in tail
+    assert 'native_leg_unmeasured "$leg_dir"' in tail
 
 
 # --- the native leg's case counters -------------------------------------
@@ -242,3 +248,77 @@ def test_the_gate_requires_the_run_to_account_for_every_declared_case() -> None:
     # Equal totals are not the same cases: one class running twice while another
     # never runs at all leaves both counts intact.
     assert "native_declared_vs_ran.py" in script
+
+
+def _run_native_leg_unmeasured(leg: str) -> dict[str, str]:
+    """Execute the gate's real ``native_leg_unmeasured`` body in a subshell.
+
+    The gate cannot be run from a test, so its branches are otherwise pinned by
+    string-matching the script -- which proves the text exists, not that it does
+    anything, and which is exactly what rotted in the test above. This lifts the
+    function body out of the script and runs it against initialised copies of
+    the three globals it touches, so a change that keeps the spelling while
+    dropping an effect is observable rather than merely unlikely.
+
+    Two ways the extraction itself could lie, both guarded, because a probe that
+    silently measures the wrong text is worse than no probe:
+
+    * Getting nothing -- a rename makes ``index`` raise, so it fails loudly.
+    * Getting too much -- ``index`` returns the FIRST ``\n}\n``, but a guard
+      that only asked "did I find a fragment" would pass just as happily on one
+      that ran to the end of the file. The bounds below are asserted, not
+      assumed.
+    """
+    script = Path("scripts/run_test_suite.sh").read_text(encoding="utf-8")
+    start = script.index("native_leg_unmeasured() {")
+    end = script.index("\n}\n", start) + len("\n}\n")
+    body = script[start:end]
+    # Bounds only -- deliberately NOT a check for any effect the tests below
+    # assert. A guard that looked for `FAILED=1` would fire first when that
+    # line was deleted and report "extracted the wrong block", which is a
+    # false diagnosis: the extraction was fine and the behaviour was gone.
+    # Structural checks here, behavioural ones there, and no overlap.
+    assert body.startswith("native_leg_unmeasured() {")
+    assert body.rstrip().endswith("}")
+    # A shell function closes on a column-0 brace, so an over-long fragment
+    # means the terminator moved, not that the function grew this much.
+    assert len(body.splitlines()) <= 8, f"extracted too much:\n{body}"
+
+    probe = (
+        "FAILED=0; FAIL_FILES=(); NATIVE_SUMMARY=()\n"
+        f"{body}\n"
+        f'native_leg_unmeasured "{leg}"\n'
+        'printf "FAILED=%s\\n" "$FAILED"\n'
+        'printf "FAIL_FILES=%s\\n" "${FAIL_FILES[*]}"\n'
+        'printf "SUMMARY=%s\\n" "${NATIVE_SUMMARY[*]}"\n'
+    )
+    out = subprocess.run(
+        ["bash", "-c", probe], capture_output=True, text=True, check=True
+    ).stdout
+    return dict(line.split("=", 1) for line in out.strip().splitlines())
+
+
+def test_an_unmeasured_leg_fails_the_run_and_still_names_itself() -> None:
+    """A leg that measured nothing must not vanish from the summary line.
+
+    Every failing branch in the native loop ``continue``s, so none of them reach
+    the ``NATIVE_SUMMARY+=`` at the bottom of the iteration. A leg that hit
+    contention, timed out, or found no simulator was named in ``FAIL:`` and then
+    absent from the summary -- and a summary naming one leg is spelled
+    identically to a gate with only one leg configured. The ``FAIL:`` line says
+    otherwise, but the summary is the line that gets read.
+
+    All three effects are asserted together. The helper sets them in one body,
+    so a partial edit that keeps the summary append while dropping ``FAILED=1``
+    would leave the run green while still printing the warning.
+    """
+    seen = _run_native_leg_unmeasured("native/ScarecrowiOSTests")
+
+    assert seen["FAILED"] == "1", "an unmeasured leg must fail the run"
+    assert seen["FAIL_FILES"] == "native/ScarecrowiOSTests"
+    assert "ScarecrowiOSTests" in seen["SUMMARY"], "the leg must name itself"
+    assert "not measured" in seen["SUMMARY"]
+    # "0/0" would be a result. This is the absence of one, and it has to read
+    # differently or it sails past a reader the same way the omission did.
+    assert "0/0" not in seen["SUMMARY"]
+

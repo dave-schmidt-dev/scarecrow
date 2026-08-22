@@ -308,7 +308,11 @@ if [ "$(uname -s)" = "Darwin" ] && command -v xcodebuild > /dev/null 2>&1; then
             "still running after ${leg_alarm}s; nothing was measured."
           ;;
         *)
-          if [ "$(native_ios_infrastructure_failure "$leg_log")" -ne 0 ]; then
+          if [ "$(native_unreadable_project "$leg_log")" -ne 0 ]; then
+            native_leg_failed "$leg_dir" \
+              "the Xcode project could not be read; nothing was measured." \
+              "This is about this machine, not about this change."
+          elif [ "$(native_ios_infrastructure_failure "$leg_log")" -ne 0 ]; then
             native_leg_failed "$leg_dir" \
               "the simulator could not be started; nothing was measured." \
               "This is about this machine, not about this change."

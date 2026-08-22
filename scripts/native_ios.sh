@@ -52,3 +52,28 @@ native_ios_infrastructure_failure() {
     echo 0
   fi
 }
+
+# 1 if log $1 shows xcodebuild could not read the project itself.
+#
+# A separate question from the simulator one, and a separate message, because
+# "the simulator could not be started" is the wrong sentence to print at
+# somebody whose project file was unreadable.
+#
+# Anchored on xcodebuild's own `error:` line rather than on the words alone: a
+# test asserting a permission failure prints "Operation not permitted" in its
+# own output, and misclassifying a real test failure as a machine problem is
+# the worse of the two directions -- it tells the author their change is not
+# the cause, which is the one thing this classifier must never say wrongly.
+#
+# Seen for real: macOS revoked this shell's Documents access mid-run, and the
+# leg reported `'native/ScarecrowMac.xcodeproj' does not exist` as an ordinary
+# test failure under sixty lines of log tail, on a change that touched no
+# native code and a project that was sitting there the whole time.
+native_unreadable_project() {
+  if grep -qE '^[[:space:]]*xcodebuild: error: .*(does not exist|Operation not permitted|Permission denied|cannot be opened|Could not open)' \
+      "$1" 2> /dev/null; then
+    echo 1
+  else
+    echo 0
+  fi
+}
