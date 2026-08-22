@@ -47,6 +47,31 @@ final class StorageReserveTests: XCTestCase {
         )
     }
 
+    /// The warning line gets the same treatment as the refusal line, and for a
+    /// less obvious reason: nothing downstream *acts* on `.low`, so an off-by-one
+    /// here changes only which sentence a user reads and would never surface as
+    /// a failure anywhere else.  A boundary nothing else can catch is a boundary
+    /// that has to be asserted here.
+    func testTheWarningLineIsDrawnAtItsFloorAndNotOneSecondEitherSide() {
+        XCTAssertEqual(
+            StorageReserve.verdict(
+                availableBytes: bytesLeaving(seconds: floor.warnBelowSeconds),
+                bytesPerSecond: perSecond,
+                floor: floor
+            ),
+            .sufficient(remainingSeconds: floor.warnBelowSeconds),
+            "an hour of room warned that storage is running low"
+        )
+        XCTAssertEqual(
+            StorageReserve.verdict(
+                availableBytes: bytesLeaving(seconds: floor.warnBelowSeconds) - 1,
+                bytesPerSecond: perSecond,
+                floor: floor
+            ),
+            .low(remainingSeconds: floor.warnBelowSeconds - 1)
+        )
+    }
+
     /// The one that catches a reserve computed from the WAV bitrate alone.
     ///
     /// `materialiseChunk` writes a chunk beside the session and the uploader

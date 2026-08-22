@@ -664,7 +664,7 @@ second of every session disappears.
 
 ## What is proven, and what is not
 
-Proven, headless, on the iPhone 17 simulator — 198 tests, two skipped:
+Proven, headless, on the iPhone 17 simulator — 199 tests, two skipped:
 
 - framing, timestamps, epochs, discontinuity classification, losslessness
 - WAV bytes, RIFF header, `.incomplete` lifecycle, transactional start, stop
@@ -704,6 +704,11 @@ Proven, headless, on the iPhone 17 simulator — 198 tests, two skipped:
   `degraded` (which accepts no further start), that the microphone is never
   opened, and that the refusal names both the remaining time and the action that
   clears it
+- both floors at their exact boundary and one second either side.  The warning
+  line needs this more than the refusal line does: nothing downstream *acts* on
+  a low reserve, so an off-by-one there changes only which sentence a user reads
+  and would surface as a failure nowhere else.  A mutation run found exactly
+  that gap before this test existed
 - that every band of the shipped floor is reachable, which is what stops a
   future edit from making the recorder refuse always or never while every other
   assertion here still passes
