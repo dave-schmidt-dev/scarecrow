@@ -9,6 +9,7 @@ programs for that reason, and this file is the part that observes them.
 from __future__ import annotations
 
 import importlib.util
+import re
 import subprocess
 import sys
 import time
@@ -271,3 +272,102 @@ def test_the_simulator_destination_is_resolved_rather_than_written_down() -> Non
     if resolved:
         assert resolved.startswith("platform=iOS Simulator,id=")
         assert len(resolved.split("id=")[1]) >= 36
+
+
+# --- the summary line -------------------------------------------------------
+#
+# This file's docstring says the gate script cannot run itself from a test, and
+# that is still true of the whole script.  Individual blocks of it can be lifted
+# out and run, though, and that is worth more than asserting a string appears:
+# the defect these two tests pin was a control-flow one, and it was invisible in
+# the text of any single line.
+
+
+def _fragment(pattern: str, *, across_lines: bool = False) -> str:
+    """Lift a block out of the real gate script, or say which one is missing.
+
+    Pasting the lines into the test would prove a copy behaves, which is the
+    thing this file exists to stop doing.
+
+    `across_lines` is opt-in rather than always on.  With `DOTALL` set for every
+    pattern, a single-line one ending in `.*$` matches to the end of the file
+    and lifts most of the script -- and because it still *matches*, the "is it
+    there" assertion below passes and the wrong block runs.  A search that can
+    silently return too much is the same hazard as a fallback that succeeds.
+    """
+    text = (SCRIPTS / "run_test_suite.sh").read_text()
+    flags = re.MULTILINE | (re.DOTALL if across_lines else 0)
+    found = re.search(pattern, text, flags)
+    assert found is not None, f"the gate script no longer contains {pattern!r}"
+    return found.group(0)
+
+
+def _names_of(legs: list[tuple[str, str | None]]) -> str:
+    """The gate's own summary construction, run over a given set of legs.
+
+    `None` is a leg that produced no measurement -- contention, a timeout, no
+    simulator, no toolchain.
+    """
+    body = [
+        f'native_leg_unmeasured "native/{name}"'
+        if measured is None
+        else f'NATIVE_SUMMARY+=("{name} {measured}")'
+        for name, measured in legs
+    ]
+    script = "\n".join(
+        [
+            "set -u",
+            "NATIVE_SUMMARY=()",
+            "FAIL_FILES=()",
+            "FAILED=0",
+            _fragment(r"^native_leg_unmeasured\(\) \{.*?^\}$", across_lines=True),
+            *body,
+            _fragment(r"^NATIVE_NAMES=.*$"),
+            'echo "$NATIVE_NAMES"',
+        ]
+    )
+    done = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    return done.stdout.strip()
+
+
+def test_a_leg_that_measured_nothing_still_names_itself_in_the_summary() -> None:
+    both = _names_of([("ScarecrowMacTests", "11/11"), ("ScarecrowiOSTests", None)])
+    assert "ScarecrowiOSTests not measured" in both
+
+    # The wording is not the point.  The point is that this line cannot be read
+    # as the line a gate prints when the iOS leg is not configured at all --
+    # which is what it said before, because every failing branch `continue`d
+    # past the append and the leg simply vanished from the summary.
+    assert both != _names_of([("ScarecrowMacTests", "11/11")])
+
+    # And not "0/0".  A count of zero is a measurement that came back empty;
+    # this is the absence of a measurement, and the two have different fixes.
+    assert "0/0" not in both
+
+
+def test_a_run_that_measured_nothing_at_all_still_names_both_legs() -> None:
+    """The no-toolchain branch, where the summary array used to stay empty."""
+    names = _names_of([("ScarecrowMacTests", None), ("ScarecrowiOSTests", None)])
+    assert "ScarecrowMacTests not measured" in names
+    assert "ScarecrowiOSTests not measured" in names
+
+
+def test_no_leg_leaves_the_loop_without_naming_itself() -> None:
+    """The shape that caused it: a `continue` that skips the summary append.
+
+    Checked structurally because the failing branches need a real simulator
+    failure, a real timeout or a real contending run to reach, and a test that
+    can only be driven by those would not be run.
+    """
+    lines = (SCRIPTS / "run_test_suite.sh").read_text().splitlines()
+    continues = [i for i, line in enumerate(lines) if line.strip() == "continue"]
+    assert len(continues) >= 2, "the native loop's failing branches have gone"
+    for i in continues:
+        before = next(
+            lines[j].strip() for j in range(i - 1, -1, -1) if lines[j].strip()
+        )
+        assert before == 'native_leg_unmeasured "$leg_dir"', (
+            f"line {i + 1}: a branch leaves the leg loop without naming the leg, "
+            f"so the summary omits it. The line before it is {before!r}"
+        )

@@ -244,6 +244,23 @@ native_leg_failed() {
   done
 }
 
+# A leg that produced no measurement still names itself in the summary.
+#
+# The failing paths below all `continue`, so they used to skip the
+# `NATIVE_SUMMARY+=` at the bottom of the loop entirely -- and a leg missing
+# from the summary line is spelled exactly like a leg that was never
+# configured.  The `FAIL:` above it says otherwise, but the summary is the
+# line that gets read, and it would have said "ScarecrowMacTests 11/11" on a
+# run where the iOS leg measured nothing at all.
+#
+# "not measured" and not "0/0": a count of zero is a result, and this is the
+# absence of one.
+native_leg_unmeasured() {
+  NATIVE_SUMMARY+=("$(basename "$1") not measured")
+  FAIL_FILES+=("$1")
+  FAILED=1
+}
+
 if [ "$(uname -s)" = "Darwin" ] && command -v xcodebuild > /dev/null 2>&1; then
   for leg in "${NATIVE_LEGS[@]}"; do
     IFS='|' read -r leg_dir leg_scheme leg_dest leg_alarm leg_qualified <<< "$leg" || true
@@ -263,8 +280,7 @@ if [ "$(uname -s)" = "Darwin" ] && command -v xcodebuild > /dev/null 2>&1; then
         native_leg_failed "$leg_dir" \
           "no available iOS simulator on this machine." \
           "Install an iOS runtime: Xcode > Settings > Components."
-        FAIL_FILES+=("$leg_dir")
-        FAILED=1
+        native_leg_unmeasured "$leg_dir"
         continue
       fi
     fi
@@ -302,8 +318,7 @@ if [ "$(uname -s)" = "Darwin" ] && command -v xcodebuild > /dev/null 2>&1; then
           tail -60 "$leg_log"
           ;;
       esac
-      FAIL_FILES+=("$leg_dir")
-      FAILED=1
+      native_leg_unmeasured "$leg_dir"
       continue
     fi
 
@@ -361,8 +376,7 @@ else
   for leg in "${NATIVE_LEGS[@]}"; do
     IFS='|' read -r leg_dir _ _ _ _ <<< "$leg" || true
     native_leg_failed "$leg_dir" "xcodebuild unavailable."
-    FAIL_FILES+=("$leg_dir")
-    FAILED=1
+    native_leg_unmeasured "$leg_dir"
   done
 fi
 
