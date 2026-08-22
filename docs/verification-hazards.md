@@ -331,6 +331,17 @@ audits a result that matches the hypothesis:
     beside it were investigated rather than adjusted to agree with the new
     behaviour — the green one was never going to ask for attention.
 
+    **And this entry's own remedy has a limit, found the same night.** A later
+    projection change was reviewed by two people, both of whom read it as
+    correct — and it *was* correct.  The defect was that one of its two arms had
+    no test: every case exercised the fallible lookup branch and none the
+    already-confirmed one, so mutating that arm to quote a resumed session's
+    entire weight left the suite green.  Reading cannot see that, because there
+    is nothing wrong to see; asserting the subject was reached does not help
+    either, since the subject *was* reached, down the other arm.  Only mutation
+    finds it.  The two tools are not substitutes, and this file should not be
+    read as recommending inspection over execution.
+
 **14, 15 and 16 are one hazard seen three ways**, and the thread is worth naming
 because it is the part that predicts the next one.  In each, the instrument
 returned something *plausible* while not looking at the subject: the `elif`

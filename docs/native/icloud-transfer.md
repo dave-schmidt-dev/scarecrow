@@ -1120,6 +1120,26 @@ which follow from clauses already here:
   recorded at 20 and 22, arriving in a requirement written to prevent it.  The
   projection must come from the ask that can actually fail.
 
+  **The quote's own cost is bounded, and the bound is worth stating because the
+  obvious worry is wrong.**  Producing it does not issue extra lookups: the
+  projection asks through the same call the transfer would have made for a
+  handed-off chunk, and records the confirmation in the ledger, so a chunk the
+  quote confirms is one the transfer no longer asks about.  In the ordinary case
+  the quote costs **zero** additional metered bytes; it moves the asks earlier
+  rather than adding them.  The exception is precise: when a lookup returns
+  unavailable the projection stops walking, so handed-off chunks after that
+  point are not pre-confirmed and will be asked about again — at most the
+  remaining handed-off chunks, and only in the case where no quote could be
+  given at all.  agent-ios established this; my own first draft of this
+  paragraph exempted a cost that does not exist and would have missed the one
+  that does.
+
+  A cache of "already there" answers MUST NOT be introduced to avoid these
+  lookups.  It would create a second notion of presence needing a staleness
+  rule, and a stale entry reading `present` skips a chunk that is not up there —
+  trading kilobytes for a missing chunk, which is the wrong side of every
+  other clause here.
+
 So `SessionUploader` emits both: a running count that always exists, and a
 projected remaining that is explicitly absent when it could not be computed.
 An implementation that emits only one of the two cannot satisfy this clause,
