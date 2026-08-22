@@ -303,6 +303,31 @@ audits a result that matches the hypothesis:
     cannot be written by accident.  Where a doc comment is the only thing
     keeping two callers apart, the type should be.
 
+    **A second face of the same hazard, and the reason this entry is the one
+    that generalises.**  `absorb`, an event-driven re-read, called `refresh()`.
+    `refresh(interrupted:)` defaults that parameter to the empty set, so every
+    re-read triggered by an orphan notice asked the catalog a *different*
+    question from the one the screen had asked, and every "Ended without
+    closing" badge came off — then the next manual refresh put them back, as
+    though nothing had happened.  Found by agent-ios by reading the call again,
+    and they note no test would have caught it.
+
+    It arrives through a default argument rather than a doc comment, and the
+    structure underneath is identical: **two callers of one API, kept apart by
+    something that is not the type.**  A default lets the caller that has no
+    answer for a parameter and the caller whose answer is empty write the same
+    call, and the callee cannot tell them apart — the same indistinguishability
+    the prose produced above, moved from the comment into the signature.  So the
+    repair is the same repair: not a better default, but no default, so each
+    caller has to say which it means.  Their fix goes further and removes the
+    caller that could only ever pass the default, which is the strongest version
+    of it — the ambiguous call site stops existing rather than being documented.
+
+    It is *not* a second face of 24, which is where I would have filed it on the
+    description alone.  24 is about a boundary that does nothing while looking
+    connected; here the boundary did something, faithfully, for the wrong
+    question.  Nothing was discarded and nothing was stubbed.
+
 22. **A test whose assertions are all satisfied by its subject never running,
     turned vacuous by a change nowhere near it.**
     `testAFailedReleaseDoesNotOverwriteWhatItCouldNotRead` asserts that nothing
