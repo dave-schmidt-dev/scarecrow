@@ -466,6 +466,56 @@ not overwritten and not merged.  Two devices can produce the same timestamp-base
 id, and a transfer arriving for an id that exists is a collision to surface, not
 a duplicate to resolve silently.
 
+## T7 — Quota is the user's, and this transport can exhaust it
+
+**The private database bills against the user's own iCloud storage, not ours.**
+Apple's `quotaExceeded` is "an error that occurs when saving a record exceeds
+the user's storage quota", and for the private database specifically: "The user
+doesn't have enough iCloud storage.  Prompt the user to go to iCloud settings to
+manage their storage."
+
+That makes the hazard two-directional, and the second direction is the one worth
+designing against.  The obvious risk is that a transfer fails because the
+account is full.  The real risk is that **this transport fills the account**,
+because the pool it draws on is the same one holding the user's device backup,
+their photo library and their documents.  A background daemon quietly consuming
+that, on behalf of an always-on recorder producing hundreds of MiB per session,
+can stop an iPhone backing up.  The recorder would then have broken a service
+the user depends on far more than they depend on us, without ever appearing to
+fail.
+
+**[iOS] [Mac] The in-flight footprint is bounded, not merely eventually
+reclaimed.**  T5 already deletes chunks from iCloud after acknowledgment, which
+bounds the steady state.  What that does *not* bound is the transient: a Mac
+that has been offline for a week, with each session's chunks accumulating
+against the user's quota while nothing acknowledges them.  So the phone caps how
+many bytes it will keep resident in iCloud at once and holds the rest locally
+until earlier sessions clear.  Local storage is ours to fill; the user's iCloud
+is not.
+
+**[iOS] `quotaExceeded` is surfaced, never retried into silence and never
+resolved by deleting.**  It is not a transient condition and no backoff will
+clear it — it requires the user to act, and Apple's own guidance is to tell them
+so.  Under INV-6 it is reported with what it actually means: the transfer is
+paused, the recording is safe on the phone, and iCloud storage needs attention.
+
+The two rules this must not be allowed to erode:
+
+- **The phone deletes nothing to make room.**  Not the session being
+  transferred, not older unacknowledged sessions.  T5 already says this under
+  local storage pressure; quota pressure is the same rule with a different
+  resource, and it is the more tempting one to break because deleting an
+  uploaded chunk *looks* like reclaiming something already delivered.
+- **A full account is a paused transfer, not a failed one.**  Nothing is
+  abandoned, no acknowledgment is presumed, and the backlog resumes when space
+  exists.
+
+**Not established here:** whether CloudKit exposes remaining quota before a save
+is attempted.  This clause is written around discovering exhaustion at save
+time, which is the behaviour Apple documents.  A pre-flight check would let the
+phone hold a session back rather than start an upload that cannot finish, and is
+worth looking for — but nothing here depends on one existing.
+
 ## Open questions
 
 - **Quota.**  A long session is hundreds of MiB and the user's iCloud storage is
