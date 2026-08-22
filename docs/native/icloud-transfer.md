@@ -391,4 +391,21 @@ a duplicate to resolve silently.
   (T5).
 - **Whether the Mac must be awake.**  Unattended overnight transfer depends on
   the receiver running to acknowledge, and T5 means nothing is released until it
-  does.  Backlog behaviour across several sessions is unspecified.
+  does.  Backlog behaviour across several sessions is unspecified.  Sharper than
+  it first looked: a phone that is off or offline for more than 24 hours loses
+  the long-lived operation's completion callback entirely (T0.1), so the
+  acknowledgment cannot be a transient signal either side might miss.
+- **Whether the staging reclaim unlinks or dematerializes.**  T4's rule holds
+  under `unlink(2)` — demonstrated on APFS — and does not hold under
+  dematerialization, where an open descriptor is no defence.  Apple documents
+  neither the timing nor the mechanism.  Needs a device test against real
+  CloudKit; until then T4 is correct-if-unlink and unknown otherwise.
+- **Whether CloudKit carries an approval gate.**  The withdrawn local-network
+  design died partly on `com.apple.developer.networking.multicast` needing
+  Apple's approval, so the question is worth asking of the replacement before it
+  freezes rather than after.  CloudKit needs the iCloud capability and a
+  container identifier; whether anything beyond that requires review has not
+  been checked and is not asserted here.  This does not discriminate between
+  CloudKit and a container — both are iCloud capabilities — so it cannot move
+  T0.  It is the class of finding that invalidates a transport rather than
+  adjusting it.
