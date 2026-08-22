@@ -119,6 +119,30 @@ public enum SessionRecovery {
     ///   read failure on a locked phone look like damage, which is the one
     ///   thing this parameter exists to prevent.
     @discardableResult
+    /// The same sweep, for a caller that has to *obtain* the root first.
+    ///
+    /// This overload exists because the call site had a bare `return` in it: a
+    /// root that could not be created ended the sweep and said nothing, in a
+    /// codepath whose entire purpose is to not say nothing.  The equivalent
+    /// failure at `start()` marks the session degraded; this one, three lines
+    /// away, was silent — and it is silent about a strictly larger set, since a
+    /// container the app cannot open holds every session it ever recorded.
+    public static func sweep(
+        resolveRoot: () throws -> URL,
+        protectedDataAvailable: () -> Bool,
+        now: () -> Date = Date.init
+    ) -> SweepResult {
+        guard let root = try? resolveRoot() else {
+            // `.unreadable` and not a new case.  For the user the two are the
+            // same sentence — this phone could not be checked and nothing was
+            // changed — and a status the reader must distinguish from a
+            // neighbouring one to act differently on is a status that earns its
+            // separate case only when somebody acts differently.  Nobody does.
+            return SweepResult(sessions: [], root: .unreadable("root_unavailable"))
+        }
+        return sweep(recordingsRoot: root, protectedDataAvailable: protectedDataAvailable, now: now)
+    }
+
     public static func sweep(
         recordingsRoot: URL,
         protectedDataAvailable: () -> Bool,
@@ -504,7 +528,15 @@ enum SweepPresentation {
         // no longer discoverable. Replacing would erase the earlier findings
         // the moment the phone unlocked. Dropping the carried deferrals first
         // keeps a session that has since resolved from appearing twice.
-        let carried = existing.filter { $0.disposition != .deferredUntilUnlock }
+        // ...and only when the sweep actually listed the root, which is the one
+        // case where "everything still deferred was re-found" is true.  A sweep
+        // that could not list found nothing, so dropping the carried deferrals
+        // against it would take every deferred session off the screen and leave
+        // a one-line root condition in their place — the silent drop this whole
+        // type exists to prevent, reintroduced by the field added to prevent it.
+        let carried = root == .listed
+            ? existing.filter { $0.disposition != .deferredUntilUnlock }
+            : existing
         let merged = (carried + reclaimed).sorted { $0.sessionID > $1.sessionID }
         let found = describe(merged)
 

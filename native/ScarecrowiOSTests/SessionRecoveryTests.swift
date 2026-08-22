@@ -13,6 +13,10 @@ final class SessionRecoveryTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
+        // Several tests here chmod the root to 0 to make a listing fail. The
+        // restore is deferred inside each, but a failure that skips the defer
+        // would otherwise leak a temp directory nothing can remove.
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: root.path)
         try? FileManager.default.removeItem(at: root)
     }
 
@@ -708,6 +712,57 @@ final class SessionRecoveryTests: XCTestCase {
         XCTAssertEqual(result.sessions.count, 1)
     }
 
+    /// The convergence bug the `RootStatus` field very nearly introduced by
+    /// itself.  `merge` drops carried deferrals on the assumption that the new
+    /// sweep re-found everything still deferred — true when `[]` meant "listed
+    /// and empty", false the moment a sweep can fail to list at all.  Without
+    /// this, the unlock notification firing while the root is unreadable takes
+    /// every deferred session off the screen and puts a one-line root condition
+    /// in its place.
+    func testAFailedListingDoesNotDropTheDeferralsAnEarlierSweepIsStillHolding() {
+        let result = SweepPresentation.merge(
+            existing: [found("2026-08-20_09-00-00", .deferredUntilUnlock)],
+            reclaimed: [],
+            root: .unreadable("root_list_failed")
+        )
+
+        XCTAssertEqual(
+            result.sessions.map(\.sessionID),
+            ["2026-08-20_09-00-00"],
+            "a deferred session vanished from the screen because the sweep that should have re-found it could not look"
+        )
+        XCTAssertEqual(
+            result.status,
+            "1 earlier session cannot be read until this phone is unlocked. Nothing was changed."
+                + " Could not check this phone for other earlier sessions. Nothing was changed."
+        )
+    }
+
+    func testALockedRootAlsoKeepsTheDeferralsRatherThanForgettingThem() {
+        let result = SweepPresentation.merge(
+            existing: [found("2026-08-20_09-00-00", .deferredUntilUnlock)],
+            reclaimed: [],
+            root: .deferredUntilUnlock
+        )
+
+        XCTAssertEqual(result.sessions.count, 1)
+        XCTAssertEqual(result.severity, .neutral)
+    }
+
+    /// The other half: when the root *did* list, a carried deferral that the new
+    /// sweep did not re-find has genuinely resolved and must not be kept, or the
+    /// list grows forever and never converges.
+    func testAListedRootStillDropsADeferralThatHasSinceResolved() {
+        let result = SweepPresentation.merge(
+            existing: [found("2026-08-20_09-00-00", .deferredUntilUnlock)],
+            reclaimed: [],
+            root: .listed
+        )
+
+        XCTAssertTrue(result.sessions.isEmpty, "a resolved deferral stayed on screen forever")
+        XCTAssertNil(result.status)
+    }
+
     /// A neutral root condition must not downgrade a warning about sessions
     /// that genuinely need attention.
     func testANeutralRootConditionDoesNotSoftenAWarningAboutRealSessions() {
@@ -727,4 +782,51 @@ final class SessionRecoveryTests: XCTestCase {
         XCTAssertTrue(result.sessions.isEmpty)
     }
 
+}
+
+/// The overload that exists because the call site used to answer "the app
+/// cannot open its own container" with a bare `return`.
+final class SweepRootResolutionTests: XCTestCase {
+    private struct Unopenable: Error {}
+
+    func testARootThatCannotBeOpenedIsAConditionAndNotAnEmptyPhone() {
+        let result = SessionRecovery.sweep(
+            resolveRoot: { throw Unopenable() },
+            protectedDataAvailable: { true }
+        )
+
+        XCTAssertEqual(result.root, .unreadable("root_unavailable"))
+        XCTAssertTrue(result.sessions.isEmpty)
+    }
+
+    func testTheConditionReachesTheUserRatherThanStoppingAtTheResult() {
+        let result = SweepPresentation.merge(
+            existing: [],
+            reclaimed: [],
+            root: SessionRecovery.sweep(
+                resolveRoot: { throw Unopenable() },
+                protectedDataAvailable: { true }
+            ).root
+        )
+
+        XCTAssertEqual(
+            result.status,
+            "Could not check this phone for other earlier sessions. Nothing was changed."
+        )
+        XCTAssertEqual(result.severity, .warning)
+    }
+
+    func testAResolvableRootStillSweepsIt() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sweep-resolve-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let result = SessionRecovery.sweep(
+            resolveRoot: { root },
+            protectedDataAvailable: { true }
+        )
+
+        XCTAssertEqual(result.root, .listed)
+    }
 }

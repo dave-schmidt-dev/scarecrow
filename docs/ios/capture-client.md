@@ -193,6 +193,39 @@ an earlier sweep carried in, and those are real; replacing them with the listing
 failure would trade one silence for another. A neutral root condition never
 downgrades a warning about sessions that genuinely need attention.
 
+Adding that status broke a rule one layer up, in code that did not change.
+`merge` drops the deferrals an earlier sweep carried in, on the assumption that
+the sweep it is merging re-found everything still deferred. That was true while
+`[]` could only mean *listed and empty*. The moment a sweep could fail to look
+at all it was false, and the unlock notification arriving against an unreadable
+root took every deferred session off the screen and left a one-line root
+condition where they had been — the silent drop this type exists to prevent,
+reintroduced by the field added to prevent it. Carried deferrals are now dropped
+only when the root actually listed. The two halves are both tested: a failed
+listing keeps them, a successful one still drops the ones it did not re-find, or
+the list never converges.
+
+The same shape, once more, at the call site. `sweepPreviousSessions` obtained the
+root with `try? RecordingsLocation.root()` and answered a failure with a bare
+`return` — no sessions, no condition, nothing on screen. The equivalent failure
+three lines away in `start()` marks the session degraded. This one was silent
+about a strictly larger set, since a container the app cannot open holds every
+session the phone ever recorded. The root is now resolved *inside* the sweep, by
+an overload that returns `.unreadable("root_unavailable")`, and the call site has
+no early return left in it.
+
+Worth being exact about what the missing-root arm is for, because it is not what
+it looks like: `RecordingsLocation.root()` creates the directory, and every
+production caller obtains the root through it immediately before sweeping. So on
+a device the root exists by construction and that arm is unreachable. It earns
+its place against an injected root in tests and against the narrow race where the
+directory goes away between the two calls. The corollary is the part that
+matters: a phone whose recordings root was *deleted* — cleared app data, a
+partial restore — has it recreated before anything looks, and reports an ordinary
+empty phone. Distinguishing that from a genuinely new install would need a
+durable "this phone has recorded before" record outside the root, which does not
+exist and is not being added on speculation. It is written down here instead.
+
 ### A phone that has not been unlocked is not a damaged session
 
 One failed `read()`, two readings.  `transcript_read_failed` says *this session*
@@ -691,7 +724,7 @@ second of every session disappears.
 
 ## What is proven, and what is not
 
-Proven, headless, on the iPhone 17 simulator — 208 tests, two skipped:
+Proven, headless, on the iPhone 17 simulator — 214 tests, two skipped:
 
 - framing, timestamps, epochs, discontinuity classification, losslessness
 - WAV bytes, RIFF header, `.incomplete` lifecycle, transactional start, stop
@@ -714,6 +747,11 @@ Proven, headless, on the iPhone 17 simulator — 208 tests, two skipped:
 - that a listing failure composes with the findings an earlier sweep carried in
   rather than replacing them, and that a neutral root condition does not
   downgrade a warning about sessions that genuinely need attention
+- that a sweep which could not look does not drop the deferrals an earlier one
+  carried in, while a sweep that did look still drops the ones it no longer
+  finds, so the list neither loses sessions nor grows forever
+- that a container the app cannot open at all is a reported condition rather
+  than an empty result, and that it reaches the status line
 - what a sweep's findings become on screen: that a second sweep merges rather
   than replacing, that a still-deferred session is listed once, and that an
   empty sweep says nothing rather than overwriting the status line with ""

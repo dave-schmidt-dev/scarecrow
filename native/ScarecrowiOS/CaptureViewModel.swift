@@ -130,9 +130,12 @@ public final class CaptureViewModel: ObservableObject {
         // and the unlock notification is what covers it.
         let protectedDataAvailable = UIApplication.shared.isProtectedDataAvailable
         work.async { [weak self] in
-            guard let root = try? RecordingsLocation.root() else { return }
+            // Note the root is *resolved inside* the sweep rather than before
+            // it.  Failing to open the container is a condition about every
+            // session on the phone, and this codepath used to answer it with a
+            // bare `return`.
             let swept = SessionRecovery.sweep(
-                recordingsRoot: root,
+                resolveRoot: { try RecordingsLocation.root() },
                 protectedDataAvailable: { protectedDataAvailable }
             )
             Task { @MainActor in self?.publish(swept) }
