@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 from textual.worker import WorkerCancelled
 
+from scarecrow import shutdown
 from scarecrow.app import AppState, ScarecrowApp
 from tests.helpers import (
     _app,
@@ -1473,3 +1474,149 @@ def test_a_normal_quit_defers_ignore_results_to_flush_audio(tmp_path: Path) -> N
         "session_finalize",
         "reset_state",
     ], f"got {order}"
+
+
+def test_the_summary_reprinted_after_cleanup_still_reports_session_and_drops(
+    tmp_path: Path,
+) -> None:
+    """The post-cleanup re-collect must not degrade to Duration + Words.
+
+    ``__main__.py`` collects the summary twice on a normal quit: once in
+    ``action_quit`` while the session is live, then again at line 705 —
+    after ``cleanup_after_exit`` and ``post_exit_cleanup`` — specifically
+    "so FLAC sizes are shown". The second collect overwrites the first, so
+    it is the one the user actually reads.
+
+    But phase 1 nulls both inputs the interesting lines come from:
+    ``_cleanup_session_finalize`` clears ``_session`` and
+    ``_cleanup_clear_recorder`` clears ``_sys_capture``. This pins that the
+    re-collect still names the session and still surfaces dropped frames
+    (INV-6), which is exactly what the live path is for.
+    """
+    app = _shutdown_app(tmp_path)
+    sys_capture = _mock_sys_capture()
+    sys_capture.frames_dropped = 7
+    app._sys_capture = sys_capture
+    app._elapsed = 65
+    app._word_count = 12
+
+    app.cleanup_after_exit()
+
+    # Both cleared by phase 1 — this is the state __main__.py:705 collects in.
+    assert app._session is None
+    assert app._sys_capture is None
+
+    summary = app._collect_shutdown_metrics()
+
+    assert "Duration:" in summary
+    assert "Session:" in summary, (
+        f"post-cleanup summary lost the session line; got:\n{summary}"
+    )
+    assert "7 frame(s) were dropped" in summary, (
+        f"post-cleanup summary dropped the INV-6 warning; got:\n{summary}"
+    )
+
+
+def test_the_reprinted_summary_names_the_flac_that_replaced_the_wav(
+    tmp_path: Path,
+) -> None:
+    """The reprint must describe disk as it stands after phase 2.
+
+    This is the whole reason ``__main__.py`` re-collects instead of just
+    printing what ``action_quit`` captured: phase 2 compresses the WAV away
+    and ``resolve_audio_path`` prefers the FLAC, so the pre-cleanup summary
+    names a file that no longer exists. Pins that the reprint follows the
+    compression, rather than being deleted back to the stale first collect.
+    """
+    app = _shutdown_app(tmp_path)
+    session_dir = app._session.session_dir
+    (session_dir / "audio.wav").write_bytes(b"RIFF-not-really")
+
+    app.cleanup_after_exit()
+
+    def _fake_compress(self, n: int) -> Path:
+        flac = self.session_dir / "audio.flac"
+        flac.write_bytes(b"fLaC" + b"\x00" * 4096)
+        (self.session_dir / "audio.wav").unlink()
+        return flac
+
+    with (
+        patch("scarecrow.session.Session.compress_audio_segment", _fake_compress),
+        patch("scarecrow.diarizer.diarize_session", return_value=False),
+        patch("scarecrow.summarizer.summarize_session_segments", return_value=None),
+    ):
+        app.post_exit_cleanup()
+
+    summary = app._collect_shutdown_metrics()
+
+    assert "audio.flac" in summary, (
+        f"reprint did not follow the compression; got:\n{summary}"
+    )
+    assert "audio.wav" not in summary
+    # And it names the directory as it stands now, not a pre-rename path.
+    assert str(app._completed_session.session_dir) in summary
+
+
+@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.app.Session")
+async def test_a_new_session_does_not_inherit_the_prior_dropped_frame_count(
+    mock_session_cls, mock_recorder_cls
+) -> None:
+    """The INV-6 snapshot is scoped to the session that produced it.
+
+    ``_cleanup_clear_recorder`` leaves the counters behind on purpose so the
+    post-phase-2 reprint can still use them, and the app returns to IDLE
+    between sessions rather than exiting. Without a reset at session start,
+    a later capture-less session would report the previous session's dropped
+    frames as its own.
+    """
+    mock_recorder = _mock_recorder()
+    mock_recorder.start.side_effect = RuntimeError("mic unavailable")
+    mock_recorder_cls.return_value = mock_recorder
+    mock_session_cls.return_value = MagicMock()
+
+    app = ScarecrowApp(transcriber=_mock_transcriber())
+    app._preflight_check = lambda: False  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        app._preflight_check = lambda: True  # type: ignore[method-assign]
+        # A prior session tore down a capture that had dropped frames.
+        app._sys_capture_stats = shutdown.CaptureHealth(
+            frames_dropped=7, disk_write_failed=False
+        )
+
+        app._start_recording()
+        await pilot.pause()
+
+        summary = app._collect_shutdown_metrics()
+
+    assert "frame(s) were dropped" not in summary, (
+        f"a new session inherited the prior session's counters; got:\n{summary}"
+    )
+
+
+def test_a_live_capture_outranks_the_snapshot_left_by_an_earlier_teardown(
+    tmp_path: Path,
+) -> None:
+    """The snapshot is a fallback, never an override.
+
+    ``action_quit`` collects the summary while the capture is still live, so
+    the live counters are the truthful ones there. The snapshot exists only
+    to cover the reprint after ``_cleanup_clear_recorder`` has dropped the
+    object; if it ever won over a live capture, a quit would report counts
+    from a capture that is no longer the one recording.
+    """
+    app = _shutdown_app(tmp_path)
+    sys_capture = _mock_sys_capture()
+    sys_capture.frames_dropped = 3
+    app._sys_capture = sys_capture
+    app._sys_capture_stats = shutdown.CaptureHealth(
+        frames_dropped=7, disk_write_failed=False
+    )
+
+    summary = app._collect_shutdown_metrics()
+
+    assert "3 frame(s) were dropped" in summary, (
+        f"the live capture's count was not the one reported; got:\n{summary}"
+    )
+    assert "7 frame(s)" not in summary

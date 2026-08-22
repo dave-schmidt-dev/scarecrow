@@ -38,6 +38,7 @@ def _ctx_defaults(overrides: dict) -> dict:
         session=None,
         audio_recorder=None,
         sys_capture=None,
+        capture_health=None,
         stt_mic_source=None,
         tick_timer=None,
         batch_timer=None,
@@ -588,8 +589,8 @@ def test_dropped_system_audio_frames_are_surfaced_in_the_summary() -> None:
     This summary is the only place a user is told, so a mutant that skips the
     branch loses the report entirely.
     """
-    sys_capture = MagicMock(disk_write_failed=False, frames_dropped=7)
-    out = shutdown.collect_metrics(_ctx(sys_capture=sys_capture))
+    health = shutdown.CaptureHealth(frames_dropped=7, disk_write_failed=False)
+    out = shutdown.collect_metrics(_ctx(capture_health=health))
 
     assert "7 frame(s) were dropped" in out, (
         f"a dropped-frame count must appear in the shutdown summary; got:\n{out}"
@@ -599,8 +600,8 @@ def test_dropped_system_audio_frames_are_surfaced_in_the_summary() -> None:
 def test_a_writer_failure_outranks_the_dropped_frame_count() -> None:
     """A disk write failure is the more serious report and replaces the
     frame-count line rather than being listed alongside it."""
-    sys_capture = MagicMock(disk_write_failed=True, frames_dropped=7)
-    out = shutdown.collect_metrics(_ctx(sys_capture=sys_capture))
+    health = shutdown.CaptureHealth(frames_dropped=7, disk_write_failed=True)
+    out = shutdown.collect_metrics(_ctx(capture_health=health))
 
     assert "writer reported a write failure" in out
     assert "frame(s) were dropped" not in out
@@ -608,7 +609,7 @@ def test_a_writer_failure_outranks_the_dropped_frame_count() -> None:
 
 def test_a_clean_capture_adds_no_warning_line() -> None:
     """Guards the two tests above from passing vacuously."""
-    sys_capture = MagicMock(disk_write_failed=False, frames_dropped=0)
-    out = shutdown.collect_metrics(_ctx(sys_capture=sys_capture))
+    health = shutdown.CaptureHealth(frames_dropped=0, disk_write_failed=False)
+    out = shutdown.collect_metrics(_ctx(capture_health=health))
 
     assert "⚠" not in out, f"a clean capture must not warn; got:\n{out}"

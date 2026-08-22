@@ -9,6 +9,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime
 from enum import Enum, auto
 from pathlib import Path
@@ -511,6 +512,9 @@ class ScarecrowApp(App[None]):
         self._pending_raw_flush: bool = False
         self._sys_audio_enabled = sys_audio
         self._sys_capture: SystemAudioCapture | None = None
+        # INV-6 counters, kept alive past _cleanup_clear_recorder so the
+        # post-phase-2 summary reprint can still surface dropped frames.
+        self._sys_capture_stats: shutdown.CaptureHealth | None = None
         self._transcriber: Transcriber | None = transcriber
         self._status_message: str = ""
         self._status_is_error = False
@@ -2464,6 +2468,9 @@ class ScarecrowApp(App[None]):
 
         self._bind_callbacks()
         self._batch.set_ignore_results(False)
+        # A prior session's dropped-frame count must never be attributed to
+        # this one; the app returns to IDLE between sessions rather than exiting.
+        self._sys_capture_stats = None
         # Clear a prior session's bound method before constructing this
         # session's writer; the holder itself remains app-owned and stable.
         self._far_sink_holder.target = None
@@ -3917,11 +3924,34 @@ class ScarecrowApp(App[None]):
     def _collect_shutdown_metrics(self) -> str:
         """Build the session summary printed after the TUI exits.
 
-        Thin delegator to ``shutdown.collect_metrics``. Called from the
-        discard path and from ``__main__.py``'s teardown, not from
+        Delegates to ``shutdown.collect_metrics``. Called from the discard
+        path and from ``__main__.py``'s teardown, not from
         ``cleanup_after_exit``'s step list.
+
+        ``__main__.py`` collects twice on a normal quit and the second
+        collect — after phases 1 and 2, "so FLAC sizes are shown" — is the
+        one the user reads. By then phase 1 has nulled both ``_session``
+        (``_cleanup_session_finalize``) and ``_sys_capture``
+        (``_cleanup_clear_recorder``), which used to reduce that reprint to
+        Duration + Words and silently drop INV-6's dropped-frame warning.
+        The fallbacks below are what keep the reprint whole; they must stay
+        scoped to metrics, since handing the cleanup steps a live-looking
+        session after finalize would make them write to a closed one.
         """
-        return shutdown.collect_metrics(self._shutdown_context(include_ui=False))
+        ctx = self._shutdown_context(include_ui=False)
+        return shutdown.collect_metrics(
+            replace(
+                ctx,
+                session=(
+                    self._completed_session if ctx.session is None else ctx.session
+                ),
+                capture_health=(
+                    self._sys_capture_stats
+                    if ctx.capture_health is None
+                    else ctx.capture_health
+                ),
+            )
+        )
 
     def _deferred_quit(self) -> None:
         if hasattr(self, "_discard_confirm_timer"):
@@ -4041,6 +4071,7 @@ class ScarecrowApp(App[None]):
             session=self._session,
             audio_recorder=self._audio_recorder,
             sys_capture=self._sys_capture,
+            capture_health=self._sys_capture,
             stt_mic_source=self._stt_mic_source(),
             tick_timer=getattr(self, "_tick_timer", None),
             batch_timer=getattr(self, "_batch_timer", None),
@@ -4074,6 +4105,7 @@ class ScarecrowApp(App[None]):
                 self._aec_capture.stop()
             self._aec_capture = None
         self._audio_recorder = None
+        self._sys_capture_stats = shutdown.CaptureHealth.of(self._sys_capture)
         self._sys_capture = None
 
     def _cleanup_shutdown_executor(self) -> None:

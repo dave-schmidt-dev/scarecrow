@@ -109,6 +109,33 @@ CLEANUP_STEP_NAMES: tuple[str, ...] = (
 )
 
 
+@dataclass(frozen=True, slots=True)
+class CaptureHealth:
+    """The two INV-6 counters, detached from the capture object.
+
+    ``_cleanup_clear_recorder`` drops the live ``SystemAudioCapture`` during
+    phase 1, but the shutdown summary is collected *again* afterwards (see
+    ``__main__.py``, after phase 2, "so FLAC sizes are shown") and INV-6
+    requires that reprint still surface dropped frames. A real
+    ``SystemAudioCapture`` conforms to this shape structurally, so the live
+    object is used as-is while it exists and only the teardown path has to
+    snapshot.
+    """
+
+    frames_dropped: int
+    disk_write_failed: bool
+
+    @classmethod
+    def of(cls, capture: CaptureHealth | None) -> CaptureHealth | None:
+        """Snapshot ``capture``'s counters, or ``None`` if there is none."""
+        if capture is None:
+            return None
+        return cls(
+            frames_dropped=capture.frames_dropped,
+            disk_write_failed=capture.disk_write_failed,
+        )
+
+
 @dataclass(slots=True)
 class ShutdownContext:
     """Read inputs + callbacks a single shutdown step needs.
@@ -126,6 +153,7 @@ class ShutdownContext:
     session: Session | None
     audio_recorder: AudioRecorder | None
     sys_capture: SystemAudioCapture | None
+    capture_health: CaptureHealth | None
     stt_mic_source: AudioRecorder | EchoCancelledCapture | None
     tick_timer: Timer | None
     batch_timer: Timer | None
@@ -342,15 +370,15 @@ def collect_metrics(ctx: ShutdownContext) -> str:
             size_kb = transcript_path.stat().st_size / 1024
             lines.append(f"  Transcript:  {transcript_path} ({size_kb:.1f} KB)")
 
-    if ctx.sys_capture is not None:
-        if ctx.sys_capture.disk_write_failed:
+    if ctx.capture_health is not None:
+        if ctx.capture_health.disk_write_failed:
             lines.append(
                 "  ⚠ System audio: writer reported a write failure — "
                 "check the .wav/.flac for this session."
             )
-        elif ctx.sys_capture.frames_dropped > 0:
+        elif ctx.capture_health.frames_dropped > 0:
             lines.append(
-                f"  ⚠ System audio: {ctx.sys_capture.frames_dropped} "
+                f"  ⚠ System audio: {ctx.capture_health.frames_dropped} "
                 "frame(s) were dropped during recording."
             )
 
