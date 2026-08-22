@@ -106,12 +106,21 @@ private struct InterruptedSessionList: View {
     }
 
     private func describe(_ session: InterruptedSession) -> String {
-        if session.hasTerminalMetrics && !session.hasIncompleteFiles {
+        let phase = session.lastPhase ?? "unknown"
+        switch session.disposition {
+        case .recordFailed:
+            // INV-6: the one outcome the user has to act on, because the
+            // session stays protected until it can be written down.
+            return "Could not be written down — still held. Last phase: \(phase)."
+        case .noTranscript:
+            return "Never started recording. Nothing was captured."
+        case .alreadyTerminal:
             return "Complete — closed before the app stopped."
+        case .abandonmentRecorded:
+            if session.hasIncompleteFiles {
+                return "Ended without closing; incomplete audio kept as-is. Last phase: \(phase)."
+            }
+            return "Ended without closing; recorded as abandoned. Last phase: \(phase)."
         }
-        if session.hasIncompleteFiles {
-            return "Incomplete audio, kept as-is. Last phase: \(session.lastPhase ?? "unknown")."
-        }
-        return "No terminal record. Last phase: \(session.lastPhase ?? "unknown")."
     }
 }

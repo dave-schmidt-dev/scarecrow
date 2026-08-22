@@ -132,10 +132,42 @@ that no longer exists — a fact about the platform, not a liveness heuristic, s
 no PID check is involved and the recycled-PID collision behind the contract's
 "not evaluable" rule cannot arise here.
 
-The sweep removes the marker and reports what it found.  That removal is its
-entire mutation: it appends no terminal event, clears no `.incomplete`,
-re-headers no WAV.  An interrupted session transfers as incomplete and is never
-repaired.
+**The sweep records; it never repairs.**  It removes the marker, and appends one
+honest account of what it found.  It clears no `.incomplete`, re-headers no WAV,
+and rewrites no audio.  An interrupted session transfers as incomplete and is
+never repaired.
+
+The terminal record exists because a session may only transfer once it ends
+terminally, and a process killed mid-recording never appends anything — without
+it, exactly the sessions the sweep exists to rescue would be stranded on the
+phone permanently.  It is a distinct `session_abandoned` event rather than a
+softened `session_metrics`, because `clean_close: false` would still assert that
+a close *happened*, and nothing here closed.  It carries only what can be
+observed by looking — `last_phase`, `observed_bytes` per file, `incomplete_files`
+— and makes no durability claim: no `audio_closed`, no `clean_close`, no sample
+counts, which would be arithmetic over a RIFF header that was never patched.  Its
+`timestamp` is *discovery* time, not the end of the recording; the phone may have
+been off for a week in between.
+
+Three orderings make it safe to interrupt:
+
+- **Append, fsync, then remove the marker.**  Reversed, a crash in between leaves
+  a session that is neither protected nor closed, which is the one state a
+  receiver cannot tell apart from a truncated transfer.
+- **Append only if there is no terminal record already.**  That is both the
+  idempotence guard for a sweep that crashed after writing, and the
+  died-after-metrics case, in one check.
+- **If the record cannot be written, the marker stays.**  An unrecorded session
+  keeps its protection, and the failure is surfaced rather than logged.
+
+A crash mid-write can leave a transcript line with no terminator.  The record is
+separated from it rather than appended onto it: the fragment stays a visible
+fragment instead of silently merging with, and destroying, both records.
+
+A session with no `transcript.jsonl` at all is a failed start, not a session.  It
+gets no invented transcript — one whose only event is terminal is a shape no
+reader should have to accept — but it does lose its marker, because its owner is
+just as dead.
 
 This matters more on a phone than the word "recovery" suggests.  The system can
 kill a background recorder with no notice and no chance to run a stop sequence,
@@ -158,8 +190,10 @@ one.  A volatile id is the worst outcome available: it matches nothing on a late
 read, so under INV-5's protect-when-unsure bias the session becomes *not
 evaluable* forever — protected in perpetuity, never offered for recovery, and
 invisible to reporting and cleanup at once.  Not uncleanable: invisible.  So the
-mint is confirmed with `synchronize()`, the unconfirmed value is taken back out,
-and both fields are left out entirely.  Omission degrades to the legacy shape and
+mint is checked with `synchronize()` — the only signal the API offers, and
+weaker than it sounds, since `cfprefsd` flushes asynchronously and the call
+may report on the request rather than on bytes landing — the unconfirmed value
+is taken back out, and both fields are left out entirely.  Omission degrades to the legacy shape and
 is evaluated locally, which is the truthful reading for a session that is local.
 
 Known gap: `UserDefaults` is protected until first unlock, so an app launched

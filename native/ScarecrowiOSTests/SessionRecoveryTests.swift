@@ -21,7 +21,9 @@ final class SessionRecoveryTests: XCTestCase {
         _ name: String,
         phase: String? = "recording",
         incomplete: Bool = true,
-        terminal: Bool = false
+        terminal: Bool = false,
+        transcript: Bool = true,
+        audioBytes: Int? = nil
     ) throws -> URL {
         let directory = root.appendingPathComponent(name)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -38,6 +40,11 @@ final class SessionRecoveryTests: XCTestCase {
         if incomplete {
             try Data().write(to: directory.appendingPathComponent("audio.wav.incomplete"))
         }
+        if let audioBytes {
+            try Data(repeating: 0, count: audioBytes)
+                .write(to: directory.appendingPathComponent("audio.wav"))
+        }
+        guard transcript else { return directory }
         var lines = ["{\"type\":\"session_start\",\"schema_version\":1}"]
         if terminal {
             lines.append("{\"type\":\"session_metrics\",\"schema_version\":1,\"terminal\":true}")
@@ -48,6 +55,17 @@ final class SessionRecoveryTests: XCTestCase {
             encoding: .utf8
         )
         return directory
+    }
+
+    private func transcriptLines(in directory: URL) throws -> [String] {
+        try String(contentsOf: directory.appendingPathComponent("transcript.jsonl"), encoding: .utf8)
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .map(String.init)
+    }
+
+    private func terminalRecord(in directory: URL) throws -> [String: Any] {
+        let last = try XCTUnwrap(transcriptLines(in: directory).last)
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(last.utf8)) as? [String: Any])
     }
 
     func testAMarkerFromAPreviousRunIsReclaimedRegardlessOfItsDeviceID() throws {
@@ -66,21 +84,126 @@ final class SessionRecoveryTests: XCTestCase {
         )
     }
 
-    func testTheSweepRepairsNothing() throws {
-        let directory = try makeSession("2026-08-21_11-00-00")
-        let transcriptBefore = try String(contentsOf: directory.appendingPathComponent("transcript.jsonl"), encoding: .utf8)
+    func testTheSweepRecordsWhatItFoundAndRepairsNothing() throws {
+        let directory = try makeSession("2026-08-21_11-00-00", audioBytes: 1_024)
 
         let reclaimed = SessionRecovery.sweep(recordingsRoot: root)
 
         XCTAssertEqual(reclaimed.first?.hasIncompleteFiles, true)
+        XCTAssertEqual(reclaimed.first?.disposition, .abandonmentRecorded)
         XCTAssertTrue(
             FileManager.default.fileExists(atPath: directory.appendingPathComponent("audio.wav.incomplete").path),
             "an incomplete file stays incomplete; losing that fact is worse than the truncation"
         )
         XCTAssertEqual(
-            try String(contentsOf: directory.appendingPathComponent("transcript.jsonl"), encoding: .utf8),
-            transcriptBefore,
-            "the sweep never appends a terminal event it cannot honestly claim"
+            try Data(contentsOf: directory.appendingPathComponent("audio.wav")).count,
+            1_024,
+            "the audio is evidence: no re-headering, no truncation, no rewrite"
+        )
+
+        // The one thing it does write says only what it saw.
+        let record = try terminalRecord(in: directory)
+        XCTAssertEqual(record["type"] as? String, "session_abandoned")
+        XCTAssertEqual(record["terminal"] as? Bool, true)
+        XCTAssertEqual(record["last_phase"] as? String, "recording")
+        XCTAssertEqual(record["swept_by"] as? String, "ios.launch.sweep")
+        XCTAssertEqual(record["observed_bytes"] as? [String: Int], ["audio.wav": 1_024])
+        XCTAssertEqual(record["incomplete_files"] as? [String], ["audio.wav"])
+        // A softened `session_metrics` would still assert that a close happened.
+        // Nothing here closed, so the record makes no durability claim at all.
+        XCTAssertNil(record["clean_close"])
+        XCTAssertNil(record["audio_closed"])
+        XCTAssertNil(record["near_samples"])
+        XCTAssertNil(record["elapsed"])
+    }
+
+    /// Without this the sessions the sweep exists to rescue are stranded: R5
+    /// only lets a session transfer once it ends terminally, and a process
+    /// killed mid-recording never appends anything.
+    func testAnAbandonedSessionBecomesEligibleToTransfer() throws {
+        let directory = try makeSession("2026-08-21_11-30-00")
+
+        SessionRecovery.sweep(recordingsRoot: root)
+
+        let lines = try transcriptLines(in: directory)
+        XCTAssertEqual(lines.count, 2, "session_start, then exactly one terminal record")
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: directory.appendingPathComponent(".active").path)
+        )
+    }
+
+    /// The crash-after-append case: the record landed, the marker removal did
+    /// not. A second sweep must not write a second terminal record.
+    func testASweepThatAlreadyRecordedDoesNotRecordTwice() throws {
+        let directory = try makeSession("2026-08-21_11-45-00")
+        SessionRecovery.sweep(recordingsRoot: root)
+        // Put the marker back: this is exactly the state a crash between the
+        // append and the removal leaves behind.
+        try Data("{\"phase\":\"recording\"}".utf8)
+            .write(to: directory.appendingPathComponent(".active"))
+
+        let second = SessionRecovery.sweep(recordingsRoot: root)
+
+        XCTAssertEqual(second.first?.disposition, .alreadyTerminal)
+        XCTAssertEqual(try transcriptLines(in: directory).count, 2)
+    }
+
+    /// A crash mid-write leaves a line with no terminator. Appending onto it
+    /// would merge the record into the fragment and destroy both.
+    func testATruncatedFinalLineIsNotMergedIntoTheRecord() throws {
+        let directory = try makeSession("2026-08-21_11-50-00")
+        let transcript = directory.appendingPathComponent("transcript.jsonl")
+        try #"{"type":"session_start"}\#n{"type":"transcript","tex"#
+            .write(to: transcript, atomically: true, encoding: .utf8)
+
+        SessionRecovery.sweep(recordingsRoot: root)
+
+        let lines = try transcriptLines(in: directory)
+        XCTAssertEqual(lines.count, 3)
+        // The fragment stays a fragment — visible damage beats invisible damage.
+        XCTAssertEqual(lines[1], #"{"type":"transcript","tex"#)
+        XCTAssertEqual(
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data(lines[2].utf8)) as? [String: Any])["type"] as? String,
+            "session_abandoned"
+        )
+    }
+
+    /// A start that never wrote a transcript is a failed start, not a session.
+    /// Inventing one whose only event is terminal would produce a shape no
+    /// reader should have to accept.
+    func testAFailedStartIsNotGivenATranscriptToMakeItLookLikeASession() throws {
+        let directory = try makeSession("2026-08-21_11-55-00", transcript: false)
+
+        let reclaimed = SessionRecovery.sweep(recordingsRoot: root)
+
+        XCTAssertEqual(reclaimed.first?.disposition, .noTranscript)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: directory.appendingPathComponent("transcript.jsonl").path)
+        )
+        // The marker still goes: its owner is dead either way, and leaving it
+        // protects a directory nobody will ever come back to.
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: directory.appendingPathComponent(".active").path)
+        )
+    }
+
+    /// If the record cannot be written, the marker stays. A session that is
+    /// both unprotected and has no terminal record is the one state a receiver
+    /// cannot tell apart from a truncated transfer.
+    func testAFailedRecordLeavesTheMarkerStanding() throws {
+        let directory = try makeSession("2026-08-21_11-58-00")
+        let transcript = directory.appendingPathComponent("transcript.jsonl")
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: transcript.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: transcript.path)
+        }
+
+        let reclaimed = SessionRecovery.sweep(recordingsRoot: root)
+
+        XCTAssertEqual(reclaimed.first?.disposition, .recordFailed("abandon_record_open_failed"))
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: directory.appendingPathComponent(".active").path),
+            "an unrecorded session keeps its protection"
         )
     }
 
@@ -93,6 +216,8 @@ final class SessionRecoveryTests: XCTestCase {
 
         XCTAssertEqual(reclaimed.first?.hasTerminalMetrics, true)
         XCTAssertEqual(reclaimed.first?.hasIncompleteFiles, false)
+        // Removing the marker is what *completes* this one. Nothing to add.
+        XCTAssertEqual(reclaimed.first?.disposition, .alreadyTerminal)
     }
 
     func testSessionsWithoutAMarkerAreLeftAlone() throws {

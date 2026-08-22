@@ -1,5 +1,23 @@
 import Foundation
 
+/// What the sweep did about the session's missing terminal record.
+public enum SweepDisposition: Equatable, Sendable {
+    /// The sweep appended a `session_abandoned` record.  The session now ends
+    /// terminally and is eligible to transfer.
+    case abandonmentRecorded
+    /// The transcript already ended terminally — the process died after finishing
+    /// the session but before clearing the marker.  Nothing to add.
+    case alreadyTerminal
+    /// There is no `transcript.jsonl`.  A start that never got that far is a
+    /// failed start, not a session, and inventing a transcript whose only event
+    /// is terminal would produce a shape no reader should have to accept.
+    case noTranscript
+    /// The record could not be written.  The marker is left standing, because a
+    /// session that is both unprotected and has no terminal record is the one
+    /// state nobody downstream can tell apart from a truncated transfer.
+    case recordFailed(String)
+}
+
 /// A session directory found holding an `.active` marker at launch.
 public struct InterruptedSession: Equatable, Sendable {
     public let directory: URL
@@ -13,6 +31,8 @@ public struct InterruptedSession: Equatable, Sendable {
     /// True when the transcript ends in a terminal `session_metrics`, meaning the
     /// process died after finishing the session but before clearing the marker.
     public let hasTerminalMetrics: Bool
+    /// What the sweep wrote, or why it did not.
+    public let disposition: SweepDisposition
 }
 
 /// Launch-time reclamation of sessions a previous run left marked live.
@@ -25,16 +45,26 @@ public struct InterruptedSession: Equatable, Sendable {
 /// heuristic about liveness, so no `kill(pid, 0)` is needed and the recycled-PID
 /// collision that makes a foreign marker not-evaluable cannot arise here.
 ///
-/// The sweep is deliberately minimal: it removes the marker and reports what it
-/// found. It does not append a terminal event, clear an `*.incomplete` marker,
+/// The sweep **records; it never repairs.** It removes the marker and appends an
+/// honest account of what it found. It does not clear an `*.incomplete` marker,
 /// re-header a WAV, or otherwise tidy the session, because an interrupted
 /// session is evidence and "losing the fact that a file was truncated is worse
 /// than the truncation."
+///
+/// The terminal record exists because of a gap the contract had: a session may
+/// only transfer once it ends terminally, and a process killed mid-recording
+/// never appends anything. Without this the sessions the sweep exists to rescue
+/// would be stranded on the phone permanently. It is deliberately a *distinct*
+/// event type rather than a softened `session_metrics`: `clean_close: false`
+/// would still assert that a close happened, and nothing here closed. A reader
+/// that does not know the type sees a session with no terminal record, which is
+/// conservative and true — the same retain-but-do-not-interpret rule that makes
+/// an invented type wrong for a warning makes it safe for a terminal record.
 public enum SessionRecovery {
     /// Removes stale `.active` markers under `recordingsRoot` and returns what
     /// was reclaimed, newest first, so the caller can surface it.
     @discardableResult
-    public static func sweep(recordingsRoot: URL) -> [InterruptedSession] {
+    public static func sweep(recordingsRoot: URL, now: () -> Date = Date.init) -> [InterruptedSession] {
         let manager = FileManager.default
         guard let entries = try? manager.contentsOfDirectory(
             at: recordingsRoot,
@@ -58,31 +88,133 @@ public enum SessionRecovery {
                 .flatMap { $0?["phase"] as? String }
 
             let contents = (try? manager.contentsOfDirectory(atPath: directory.path)) ?? []
-            let incomplete = contents.contains { $0.hasSuffix(".\(WAVWriter.incompleteSuffix)") }
+            let incomplete = contents
+                .filter { $0.hasSuffix(".\(WAVWriter.incompleteSuffix)") }
+                .map { String($0.dropLast(WAVWriter.incompleteSuffix.count + 1)) }
+                .sorted()
+            let terminal = terminalRecordType(in: directory)
+
+            let disposition = record(
+                in: directory,
+                terminal: terminal,
+                lastPhase: phase,
+                contents: contents,
+                incompleteFiles: incomplete,
+                at: now()
+            )
 
             reclaimed.append(
                 InterruptedSession(
                     directory: directory,
                     sessionID: directory.lastPathComponent,
                     lastPhase: phase,
-                    hasIncompleteFiles: incomplete,
-                    hasTerminalMetrics: transcriptEndsTerminally(in: directory)
+                    hasIncompleteFiles: !incomplete.isEmpty,
+                    hasTerminalMetrics: terminal == "session_metrics",
+                    disposition: disposition
                 )
             )
-            // Removing the marker is the whole mutation. Without it the session
-            // stays "live" forever and INV-5 protects a directory whose owner
-            // died, which reads to the user as cleanup being broken.
+
+            // The marker goes last, and only once the session ends terminally.
+            // Reversed, a crash in between leaves a session that is neither
+            // protected nor closed — strictly the worst of the two states, and
+            // the one a receiver cannot tell from a truncated transfer.
+            if case .recordFailed = disposition { continue }
             try? manager.removeItem(at: marker)
         }
         return reclaimed
     }
 
-    private static func transcriptEndsTerminally(in directory: URL) -> Bool {
+    /// Appends the terminal record, unless the session already has one.
+    private static func record(
+        in directory: URL,
+        terminal: String?,
+        lastPhase: String?,
+        contents: [String],
+        incompleteFiles: [String],
+        at moment: Date
+    ) -> SweepDisposition {
+        // Idempotence, and the died-between-metrics-and-marker case in one
+        // check: a sweep that ran, wrote, and crashed before removing the marker
+        // must not write a second terminal record when it runs again.
+        if terminal != nil { return .alreadyTerminal }
         let transcript = directory.appendingPathComponent("transcript.jsonl")
-        guard let text = try? String(contentsOf: transcript, encoding: .utf8) else { return false }
+        guard FileManager.default.fileExists(atPath: transcript.path) else { return .noTranscript }
+
+        var observed: [String: Int] = [:]
+        for name in contents where name.hasSuffix(".wav") {
+            let path = directory.appendingPathComponent(name).path
+            let attributes = try? FileManager.default.attributesOfItem(atPath: path)
+            observed[name] = (attributes?[.size] as? NSNumber)?.intValue ?? 0
+        }
+
+        // Only what was observed by looking. No `audio_closed`, no
+        // `clean_close`, and no sample counts: a sample count would be
+        // arithmetic over a RIFF header that was never patched, which is exactly
+        // the kind of claim this record exists to avoid making.
+        let event: [String: Any] = [
+            "type": "session_abandoned",
+            "schema_version": 1,
+            "session_id": directory.lastPathComponent,
+            // Discovery time, *not* the end of the recording — the phone may
+            // have been off for a week in between.
+            "timestamp": iso8601(moment),
+            "terminal": true,
+            "last_phase": lastPhase ?? NSNull(),
+            "observed_bytes": observed,
+            "incomplete_files": incompleteFiles,
+            "swept_by": "ios.launch.sweep",
+        ]
+
+        guard let data = try? JSONSerialization.data(withJSONObject: event, options: [.sortedKeys, .withoutEscapingSlashes]),
+              let handle = try? FileHandle(forUpdating: transcript)
+        else {
+            return .recordFailed("abandon_record_open_failed")
+        }
+        defer { try? handle.close() }
+        do {
+            let end = try handle.seekToEnd()
+            // A crash mid-append leaves a line with no terminator. Appending
+            // straight onto it would merge our record into the fragment and
+            // destroy both. A separator keeps the fragment a fragment — visible
+            // damage beats invisible damage.
+            if end > 0, try lastByte(of: handle, endingAt: end) != 0x0A {
+                try handle.write(contentsOf: Data([0x0A]))
+            }
+            try handle.write(contentsOf: data)
+            try handle.write(contentsOf: Data([0x0A]))
+            try handle.synchronize()
+            if fcntl(handle.fileDescriptor, F_FULLFSYNC) == -1 && fsync(handle.fileDescriptor) == -1 {
+                return .recordFailed("abandon_record_fsync_failed")
+            }
+        } catch {
+            return .recordFailed("abandon_record_write_failed")
+        }
+        return .abandonmentRecorded
+    }
+
+    private static func lastByte(of handle: FileHandle, endingAt end: UInt64) throws -> UInt8? {
+        try handle.seek(toOffset: end - 1)
+        let byte = try handle.read(upToCount: 1)?.first
+        try handle.seekToEnd()
+        return byte
+    }
+
+    /// The type of the transcript's terminal record, or nil if it has none.
+    private static func terminalRecordType(in directory: URL) -> String? {
+        let transcript = directory.appendingPathComponent("transcript.jsonl")
+        guard let text = try? String(contentsOf: transcript, encoding: .utf8) else { return nil }
         guard let last = text.split(separator: "\n").last,
-              let event = try? JSONSerialization.jsonObject(with: Data(last.utf8)) as? [String: Any]
-        else { return false }
-        return event["type"] as? String == "session_metrics" && event["terminal"] as? Bool == true
+              let event = try? JSONSerialization.jsonObject(with: Data(last.utf8)) as? [String: Any],
+              event["terminal"] as? Bool == true,
+              let type = event["type"] as? String,
+              type == "session_metrics" || type == "session_abandoned"
+        else { return nil }
+        return type
+    }
+
+    private static func iso8601(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.string(from: date)
     }
 }

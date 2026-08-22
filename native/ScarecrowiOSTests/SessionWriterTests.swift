@@ -316,21 +316,29 @@ final class SessionWriterTests: XCTestCase {
     /// thread while the serial writer queue drains behind it, so the counters it
     /// touches are shared state — and a lost increment there does not crash, it
     /// quietly reports fewer drops than happened, which is INV-6 failing in the
-    /// one direction nobody notices.  A deliberately tiny queue forces the drop
-    /// branch to be taken under contention.
+    /// one direction nobody notices.
     ///
-    /// The assertion is the conservation law rather than a specific drop count:
-    /// how many are dropped depends on scheduling, but *written + dropped ==
-    /// submitted* must hold for every interleaving.
+    /// The drop branch is forced *deterministically* rather than hoped for: a
+    /// single production carrying more frames than the whole queue can hold is
+    /// appended under one lock hold, so no interleaving of drains can make room
+    /// for the remainder.  Every call drops at least `framesPerCall - capacity`,
+    /// whatever the scheduler does — an assertion that only sometimes exercises
+    /// the path it was written for is the same defect one layer up.
+    ///
+    /// What is asserted is the conservation law, not a drop count: how many are
+    /// dropped depends on scheduling, but *written + dropped == submitted* must
+    /// hold for every interleaving.
     func testConcurrentEnqueueConservesEveryFrameAsEitherWrittenOrCounted() throws {
-        let writer = makeWriter(capacity: 32)
-        let directory = try writer.start()
+        let capacity = 4
         let threads = 8
-        let framesPerThread = 40
+        let callsPerThread = 10
+        let framesPerCall = 8
+        let writer = makeWriter(capacity: capacity)
+        let directory = try writer.start()
 
         DispatchQueue.concurrentPerform(iterations: threads) { _ in
-            for _ in 0..<framesPerThread {
-                writer.enqueue(self.frames(1))
+            for _ in 0..<callsPerThread {
+                writer.enqueue(self.frames(framesPerCall))
             }
         }
         _ = writer.stop()
@@ -338,7 +346,13 @@ final class SessionWriterTests: XCTestCase {
         let metrics = try XCTUnwrap(events(in: directory).last)
         let written = try XCTUnwrap(metrics["near_samples"] as? Int) / 320
         let dropped = try XCTUnwrap(metrics["dropped_frames"] as? Int)
-        XCTAssertEqual(written + dropped, threads * framesPerThread)
+        let submitted = threads * callsPerThread * framesPerCall
+        XCTAssertEqual(written + dropped, submitted)
+        XCTAssertGreaterThanOrEqual(
+            dropped,
+            threads * callsPerThread * (framesPerCall - capacity),
+            "the drop branch must actually run, or this test proves nothing about it"
+        )
         // Dropping under back-pressure is lossy but clean; the file contains
         // exactly what the metrics say it contains.  Only an *undelivered*
         // frame — one still queued when the file closed — makes the close
