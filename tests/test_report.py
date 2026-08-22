@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
+import stat
 import sys
 from datetime import date, datetime
 from pathlib import Path
+from unittest.mock import patch
+
+import pytest
 
 # Bootstrap sys.path so we can import the script module
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -638,3 +644,84 @@ def test_save_report_write_failure_returns_false(tmp_path: Path, capsys) -> None
 
     assert save_report("hello", output_path, None) is False
     assert "could not write report" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# save_report — Obsidian sync permissions
+# ---------------------------------------------------------------------------
+
+
+def test_report_synced_to_obsidian_is_restricted_regardless_of_source_mode(
+    tmp_path: Path,
+) -> None:
+    """The vault copy is 0600 even though copy2 would carry the source's 0644.
+
+    This is the second vault egress, not a duplicate of the summary one: a
+    report aggregates every session in a period, so it carries strictly more
+    than any single summary. Measured 2026-08-21, 18 reports were sitting at
+    0644 in the vault.
+    """
+    output_path = tmp_path / "local" / "report_2026-W34.md"
+    vault = tmp_path / "vault"
+    vault.mkdir()
+
+    assert save_report("# Week 34\n", output_path, vault) is True
+
+    os.chmod(output_path, 0o644)  # the source copy2 would otherwise preserve
+    assert save_report("# Week 34\n", output_path, vault) is True
+
+    dest = vault / "Reports" / "report_2026-W34.md"
+    assert dest.exists()
+    assert stat.S_IMODE(dest.stat().st_mode) == 0o600
+
+
+def test_a_reports_dir_the_sync_creates_is_not_world_traversable(
+    tmp_path: Path,
+) -> None:
+    """A freshly created Reports/ is 0700. An existing one is left alone.
+
+    mode= only applies when mkdir actually creates the directory, and that is
+    deliberate — retroactively tightening a directory in the user's vault is a
+    different decision from getting new writes right. The second half of this
+    test pins that restraint, so nobody "fixes" it into a silent chmod of
+    whatever the user already had.
+    """
+    vault = tmp_path / "vault"
+    vault.mkdir()
+
+    save_report("x\n", tmp_path / "report_a.md", vault)
+    assert stat.S_IMODE((vault / "Reports").stat().st_mode) == 0o700
+
+    os.chmod(vault / "Reports", 0o755)
+    save_report("y\n", tmp_path / "report_b.md", vault)
+    assert stat.S_IMODE((vault / "Reports").stat().st_mode) == 0o755, (
+        "an existing Reports/ must not be silently retightened"
+    )
+
+
+def test_a_failed_report_copy_still_reports_success_for_the_local_write(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A vault sync failure never fails the local write it follows.
+
+    save_report returns True for "the report was written". The Obsidian copy
+    is a courtesy on top; making a vault problem look like a lost report would
+    send someone rerunning a report that is already on disk.
+    """
+    output_path = tmp_path / "report_2026-W34.md"
+    vault = tmp_path / "vault"
+    vault.mkdir()
+
+    with (
+        patch("report.shutil.copy2", side_effect=OSError("read-only")),
+        patch("report.os.chmod") as mock_chmod,
+        caplog.at_level(logging.INFO, logger="report"),
+    ):
+        assert save_report("# Week 34\n", output_path, vault) is True
+
+    assert output_path.exists(), "the local report must still be written"
+    assert not any(call.args[1:] == (0o600,) for call in mock_chmod.call_args_list), (
+        "no chmod on a destination the copy never created"
+    )
+    messages = [r.getMessage() for r in caplog.records]
+    assert not any("Report synced" in m for m in messages), messages

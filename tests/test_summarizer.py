@@ -2151,7 +2151,13 @@ def test_a_failed_copy_skips_the_chmod_and_is_not_logged_as_success(
     ):
         _sync_to_obsidian(summary_path, "2026-08-21_meeting", vault)
 
-    mock_chmod.assert_not_called()
+    # Discriminates on mode for the same reason the test above does: copy2
+    # chmods the destination itself, so a bare assert_not_called() only holds
+    # because copy2 is also patched here. Tie it to OUR call instead, and the
+    # test keeps meaning something if the mocks are ever reordered.
+    assert not any(call.args[1:] == (0o600,) for call in mock_chmod.call_args_list), (
+        "no chmod on a destination the copy never created"
+    )
     messages = [r.getMessage() for r in caplog.records]
     assert any("Failed to sync" in m for m in messages), messages
     assert not any("Summary synced" in m for m in messages), messages
