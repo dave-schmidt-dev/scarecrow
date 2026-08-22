@@ -123,14 +123,34 @@ public enum SessionRecovery {
         recordingsRoot: URL,
         protectedDataAvailable: () -> Bool,
         now: () -> Date = Date.init
-    ) -> [InterruptedSession] {
+    ) -> SweepResult {
         let manager = FileManager.default
         guard let entries = try? manager.contentsOfDirectory(
             at: recordingsRoot,
             includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles]
         ) else {
-            return []
+            // Not an empty list.  A phone with nothing to recover and a root
+            // that nothing could read produce the same sessions, and a caller
+            // that cannot tell them apart reports "nothing pending" for a phone
+            // whose entire backlog is invisible — the silent half of exactly the
+            // defect the fourth `TerminalRecord` case exists to prevent, one
+            // level up, where it applies to every session at once.
+            // The predicate first among the three, because a phone that could
+            // not have served the listing could not corroborate the existence
+            // check below it either — the same reason the `noTranscript` branch
+            // defers rather than stripping a marker.
+            guard protectedDataAvailable() else {
+                return SweepResult(sessions: [], root: .deferredUntilUnlock)
+            }
+            // A root that was never created is not a root that could not be
+            // read.  An app that has never recorded has nothing to sweep, and
+            // reporting that as a condition would put a notice on every first
+            // launch — which is how a real one stops being read.
+            guard manager.fileExists(atPath: recordingsRoot.path) else {
+                return SweepResult(sessions: [], root: .listed)
+            }
+            return SweepResult(sessions: [], root: .unreadable("root_list_failed"))
         }
 
         var reclaimed: [InterruptedSession] = []
@@ -185,7 +205,7 @@ public enum SessionRecovery {
             if case .deferredUntilUnlock = disposition { continue }
             try? manager.removeItem(at: marker)
         }
-        return reclaimed
+        return SweepResult(sessions: reclaimed, root: .listed)
     }
 
     /// Appends the terminal record, unless the session already has one.
@@ -431,6 +451,32 @@ extension InterruptedSession {
 }
 
 
+/// A sweep's findings, and whether the sweep could see anything at all.
+///
+/// The second field exists because `[]` answered both questions and the two
+/// want opposite responses: an empty phone needs no words, and a root that
+/// could not be listed is the one condition under which every other reassurance
+/// this type produces is false.
+public struct SweepResult: Equatable {
+    public enum RootStatus: Equatable {
+        case listed
+        /// The listing failed and the phone could not have served it.  Resolves
+        /// on the next unlock with nobody doing anything, exactly as
+        /// `deferredUntilUnlock` does one level down.
+        case deferredUntilUnlock
+        /// The listing failed on a phone that could have served it.
+        case unreadable(String)
+    }
+
+    public let sessions: [InterruptedSession]
+    public let root: RootStatus
+
+    public init(sessions: [InterruptedSession], root: RootStatus) {
+        self.sessions = sessions
+        self.root = root
+    }
+}
+
 /// What the UI does with a sweep's findings.
 ///
 /// Pure, and deliberately not a method on the view model. The two decisions in
@@ -450,7 +496,8 @@ enum SweepPresentation {
 
     static func merge(
         existing: [InterruptedSession],
-        reclaimed: [InterruptedSession]
+        reclaimed: [InterruptedSession],
+        root: SweepResult.RootStatus = .listed
     ) -> Result {
         // A sweep that runs again after unlock finds *only* what was deferred,
         // because everything else had its marker removed the first time and is
@@ -459,7 +506,42 @@ enum SweepPresentation {
         // keeps a session that has since resolved from appearing twice.
         let carried = existing.filter { $0.disposition != .deferredUntilUnlock }
         let merged = (carried + reclaimed).sorted { $0.sessionID > $1.sessionID }
-        guard !merged.isEmpty else { return Result(sessions: merged, status: nil, severity: .neutral) }
+        let found = describe(merged)
+
+        // Composed with whatever the sessions themselves say, rather than
+        // replacing it.  A root that could not be listed still leaves the
+        // findings an earlier sweep carried in, and those are real; dropping
+        // them to report the listing failure would trade one silence for
+        // another.  The order puts the sessions first because they are the part
+        // the user can act on.
+        let rootCondition: (text: String, severity: StatusSeverity)? = switch root {
+        case .listed:
+            nil
+        case .deferredUntilUnlock:
+            ("This phone has not been unlocked, so it could not be checked for others. Nothing was changed.", .neutral)
+        case .unreadable:
+            ("Could not check this phone for other earlier sessions. Nothing was changed.", .warning)
+        }
+
+        guard let rootCondition else {
+            return Result(sessions: merged, status: found?.text, severity: found?.severity ?? .neutral)
+        }
+        guard let found else {
+            // The arm that was missing entirely before this existed: no
+            // sessions *and* nothing could look for them, which used to render
+            // as an untouched status line — the same output as a clean phone.
+            return Result(sessions: merged, status: rootCondition.text, severity: rootCondition.severity)
+        }
+        return Result(
+            sessions: merged,
+            status: found.text + " " + rootCondition.text,
+            severity: found.severity == .warning ? .warning : rootCondition.severity
+        )
+    }
+
+    /// What the sessions themselves say, or nothing when there are none.
+    private static func describe(_ merged: [InterruptedSession]) -> (text: String, severity: StatusSeverity)? {
+        guard !merged.isEmpty else { return nil }
 
         let deferred = merged.filter { $0.disposition == .deferredUntilUnlock }.count
         // Nothing here is wrong, so nothing here is a warning. The status line
@@ -467,11 +549,10 @@ enum SweepPresentation {
         // on, and spending it on a phone that has simply not been unlocked
         // teaches people to read past it.
         if deferred == merged.count {
-            return Result(
-                sessions: merged,
-                status: "\(merged.count) earlier session\(merged.count == 1 ? "" : "s") "
+            return (
+                "\(merged.count) earlier session\(merged.count == 1 ? "" : "s") "
                     + "cannot be read until this phone is unlocked. Nothing was changed.",
-                severity: .neutral
+                .neutral
             )
         }
         let closed = merged.count - deferred
@@ -480,6 +561,6 @@ enum SweepPresentation {
         if deferred > 0 {
             text += " \(deferred) more cannot be read until this phone is unlocked."
         }
-        return Result(sessions: merged, status: text, severity: .warning)
+        return (text, .warning)
     }
 }

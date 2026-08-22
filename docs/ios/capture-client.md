@@ -166,6 +166,33 @@ A crash mid-write can leave a transcript line with no terminator.  The record is
 separated from it rather than appended onto it: the fragment stays a visible
 fragment instead of silently merging with, and destroying, both records.
 
+### A root nothing could list is not a phone with nothing to recover
+
+`sweep` returned `[]` for both, and every caller downstream read it as the
+first. That is the same collapse as the transcript read one level up, where it
+applies to every session at once: a phone whose entire backlog is invisible
+reported "nothing pending", silently, which is the direction that is never
+discovered.
+
+It now returns a `SweepResult` carrying a `RootStatus` beside the sessions.
+Three answers, and the order they are asked in is the whole of it:
+
+1. **The protected-data predicate first**, once the listing has already failed.
+   A phone that could not have served the listing could not corroborate the
+   existence check below it either — the same reason `noTranscript` defers
+   rather than stripping a marker.
+2. **Then whether the root exists at all.** An app that has never recorded has
+   no root, and `contentsOfDirectory` against a path that is not there fails
+   exactly as an unreadable one does. Reporting that as a condition would put a
+   notice on every first launch, which is how a real notice stops being read.
+3. **Otherwise the root is there and could not be read**, which is a condition.
+
+On screen the root status is *composed* with whatever the sessions themselves
+say rather than substituted for it. A failed listing still leaves the findings
+an earlier sweep carried in, and those are real; replacing them with the listing
+failure would trade one silence for another. A neutral root condition never
+downgrades a warning about sessions that genuinely need attention.
+
 ### A phone that has not been unlocked is not a damaged session
 
 One failed `read()`, two readings.  `transcript_read_failed` says *this session*
@@ -664,7 +691,7 @@ second of every session disappears.
 
 ## What is proven, and what is not
 
-Proven, headless, on the iPhone 17 simulator — 199 tests, two skipped:
+Proven, headless, on the iPhone 17 simulator — 208 tests, two skipped:
 
 - framing, timestamps, epochs, discontinuity classification, losslessness
 - WAV bytes, RIFF header, `.incomplete` lifecycle, transactional start, stop
@@ -679,6 +706,14 @@ Proven, headless, on the iPhone 17 simulator — 199 tests, two skipped:
   directory with no transcript is not stripped while locked, that a second sweep
   after unlock finishes what the first deferred, and that the deferral is not
   surfaced as a warning and claims no phase
+- that a root nothing could list is not a phone with nothing to recover: an
+  unreadable root is reported as a condition, the same failure on a locked phone
+  defers, a root that was never created (every first launch) is an ordinary
+  empty phone and says nothing, and a missing root on a locked phone defers
+  rather than claiming the app is new
+- that a listing failure composes with the findings an earlier sweep carried in
+  rather than replacing them, and that a neutral root condition does not
+  downgrade a warning about sessions that genuinely need attention
 - what a sweep's findings become on screen: that a second sweep merges rather
   than replacing, that a still-deferred session is listed once, and that an
   empty sweep says nothing rather than overwriting the status line with ""

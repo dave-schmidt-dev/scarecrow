@@ -131,16 +131,20 @@ public final class CaptureViewModel: ObservableObject {
         let protectedDataAvailable = UIApplication.shared.isProtectedDataAvailable
         work.async { [weak self] in
             guard let root = try? RecordingsLocation.root() else { return }
-            let reclaimed = SessionRecovery.sweep(
+            let swept = SessionRecovery.sweep(
                 recordingsRoot: root,
                 protectedDataAvailable: { protectedDataAvailable }
             )
-            Task { @MainActor in self?.publish(reclaimed) }
+            Task { @MainActor in self?.publish(swept) }
         }
     }
 
-    private func publish(_ reclaimed: [InterruptedSession]) {
-        let result = SweepPresentation.merge(existing: interruptedSessions, reclaimed: reclaimed)
+    private func publish(_ swept: SweepResult) {
+        let result = SweepPresentation.merge(
+            existing: interruptedSessions,
+            reclaimed: swept.sessions,
+            root: swept.root
+        )
         interruptedSessions = result.sessions
         guard let status = result.status else { return }
         model?.updateStatus(status, severity: result.severity)
