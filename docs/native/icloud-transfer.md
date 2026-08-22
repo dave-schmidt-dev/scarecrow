@@ -1144,6 +1144,14 @@ A **running** count of bytes sent on a metered path MUST be surfaced during the
 transfer.  That much is INV-1: this is the stall-prone network path the
 invariant is about, and a 45 MiB chunk is not a size to spend silently.
 
+Read that with the cellular-predicate clause in T0, which it constrains rather
+than contradicts: this requires a count of bytes sent *on a metered path*, and
+when the path is not yet known neither is whether they were.  "MUST be surfaced"
+is not "MUST always be a number" — it is the same three-way disposition as the
+projection below, and the not-yet-known case is the one T0 rules.  The
+requirement is that the user is never left to infer the figure from silence, not
+that a figure is manufactured to fill the space.
+
 A **projected remaining** count MUST also be surfaced before a transfer begins
 on a metered path.  After the fact is not a disclosure, it is a receipt for a
 decision the user was not offered.  Two constraints on that projection, both of
