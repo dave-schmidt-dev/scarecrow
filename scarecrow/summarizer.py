@@ -48,9 +48,28 @@ def _sync_to_obsidian(
     dest = vault / f"{session_name}.md"
     try:
         shutil.copy2(summary_path, dest)
-        log.info("Summary synced to Obsidian: %s", dest)
     except OSError:
         log.warning("Failed to sync summary to Obsidian", exc_info=True)
+        return
+    # copy2 preserves the SOURCE mode, and the source is only as restricted as
+    # the umask happened to make it — inside the session dir that never
+    # mattered, because Session.__init__ chmods the directory to 0700 and the
+    # directory does the protecting. The vault is the one place a summary
+    # leaves that container, and it is not ours: OBSIDIAN_VAULT_DIR points
+    # wherever the user says (the default is an iCloud tree; nothing stops it
+    # being a shared or synced folder with laxer parents). Restrict the copy
+    # explicitly rather than inheriting whatever the destination tolerates.
+    try:
+        os.chmod(dest, 0o600)
+    except OSError:
+        # Same degradation as the session dir. The summary IS synced by this
+        # point, so a refused chmod must not escape into the summarization
+        # pipeline and cost a completed run — and the warning names the
+        # permissions rather than the sync, which succeeded.
+        log.warning(
+            "Could not restrict permissions on synced summary %s", dest, exc_info=True
+        )
+    log.info("Summary synced to Obsidian: %s", dest)
 
 
 def _render_html_report(
