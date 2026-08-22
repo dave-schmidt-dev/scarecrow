@@ -1345,3 +1345,55 @@ this list before provisioning the container.
   dematerialization, where an open descriptor is no defence.  Apple documents
   neither the timing nor the mechanism.  Needs a device test against real
   CloudKit; until then T4 is correct-if-unlink and unknown otherwise.
+- **What `queryResultBlock` reports when a matched record fails to retrieve.**
+  `CKDatabaseFacade.runPage` discards `recordMatchedBlock`'s error arm, so a
+  record that matched the predicate but could not be read never reaches the
+  page.  Whether that leaves the page short while the operation still succeeds,
+  or whether CloudKit completes the query with `CKErrorPartialFailure`, decides
+  whether that is silent data loss or a lost diagnostic.  `CKError.h` glosses
+  that code as "an operation completes with partial failures" without scoping it
+  to modifications, and nothing in `CKQueryOperation.h` settles it.  **T9.3.1
+  does not depend on the answer** — it rests on the documented index-lag warning
+  — but the severity of the defect does.
+
+## Answering the open questions in one device session
+
+All five need a phone, and each is cheap once one is in hand; what is expensive
+is discovering them one at a time across five separate sessions.  They are
+listed here in the order that requires the least reconfiguration, so a single
+sitting closes the set.
+
+Prerequisites, both of which are listed under Deployment obligations and neither
+of which is a code change: the iCloud entitlement with its container id, and
+`session_id` marked queryable on `SessionChunk` and `SessionManifest` in **both**
+the development and production environments.  Questions 4 and 5 cannot run at all
+without them, and question 5 will produce a confidently wrong answer if the index
+is missing, since the empty result it would return is the very thing under test.
+
+1. **Low Data Mode Wi-Fi.**  Settings → Wi-Fi → the network → Low Data Mode on.
+   Print `nw_path_is_expensive` and `nw_path_is_constrained` for the same path
+   together.  The pair matters, not either alone: the question is whether a
+   data-sensitive Wi-Fi path can report expensive *true*, which would mean the
+   cellular count is counting Wi-Fi.
+2. **`F_FULLFSYNC` on a read-only descriptor.**  Open a session file `O_RDONLY`
+   on real APFS, call it, record errno.  Simulator agreement is not evidence
+   here — that is the whole reason it is on the list.
+3. **`setAttributes([.modificationDate:])` before first unlock.**  Needs a
+   reboot and no unlock, so do it last among the local three, or it costs a
+   reboot to get back.  Write a file with
+   `completeUntilFirstUserAuthentication`, reboot, and try to advance its mtime
+   from a background launch without unlocking.
+4. **Staging reclaim: unlink or dematerialize.**  Hold an open descriptor on a
+   staged chunk, let CloudKit reclaim it, then read through the held descriptor.
+   Bytes back means `unlink(2)` and T4 holds; a read error means
+   dematerialization and T4 does not.
+5. **`queryResultBlock` on a per-record failure.**  The hardest to provoke
+   deliberately and the one worth the most.  The cheap version is not to provoke
+   it but to *instrument* it: add the error arm to `runPage` temporarily, log
+   whenever it fires alongside what the completion block reported, and run a
+   normal backlog release against a real container.  If the pair never appears,
+   that is not an answer — record it as not observed rather than as absence.
+
+The first four are yes/no and can be recorded in one line each.  Only the fifth
+may end the session still open, and it should be written down as still open
+rather than resolved toward the convenient branch.
