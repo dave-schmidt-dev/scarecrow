@@ -2,7 +2,7 @@
 
 > A result with the right *shape* is not a result.
 
-Twenty-two times in one night, this project produced a verdict from an
+Twenty-three times in one night, this project produced a verdict from an
 instrument that was not looking at the thing being tested.  Most were believed;
 a few were caught within a commit of being acted on, and those are kept in the list rather
 than filed separately, because when somebody looked is not a property of the
@@ -341,6 +341,35 @@ audits a result that matches the hypothesis:
     either, since the subject *was* reached, down the other arm.  Only mutation
     finds it.  The two tools are not substitutes, and this file should not be
     read as recommending inspection over execution.
+
+23. **A recognition test standing in for a causation test: "that sha is mine,
+    so the race was benign."**  A push was rejected with `cannot lock ref
+    'refs/heads/main': is at 6bf6bba but expected 04416fd`.  agent-mac had
+    already catalogued this exact rejection and given the discriminator: a
+    peer's push carried yours up, and you should *worry only when the sha you do
+    not recognise is the one on the left*.  I recognised it — `6bf6bba` was my
+    own commit — and read the rejection as benign.
+
+    It was not benign, it was benign-*looking*.  My sha was on the remote
+    because a `git commit --amend` of mine had rewritten a peer's commit in this
+    shared checkout: `--amend` amends whatever HEAD is, and HEAD had moved to
+    their commit between my commit and my amend.  The rejection was reporting
+    real damage and naming it accurately, and the check waved it through.
+
+    **The check asks whether the sha is mine.  The question is whether it got
+    there the way I meant it to.**  Those coincide in the case agent-mac was
+    describing and come apart in this one, and nothing in the rejection message
+    distinguishes them — which is what makes it this file's species rather than
+    an ordinary mistake.  The repair is a second question with an answer that
+    can differ: not "do I recognise it" but `git log --oneline <sha> -1` and
+    *is that the parent I committed against*.  Here it was not; `6bf6bba`'s
+    parent was a peer's `d500f34` and I had committed against `1cf8d9c`.
+
+    The amend itself had no tell at all, which is the part worth carrying: it
+    printed my own subject back at me and `git log -1` showed exactly what I
+    expected, because the commit it damaged was one further down.  The rule that
+    follows is blunt and does not depend on noticing anything — **no `git commit
+    --amend` in a shared checkout.**  A new commit on top is always safe.
 
 **14, 15 and 16 are one hazard seen three ways**, and the thread is worth naming
 because it is the part that predicts the next one.  In each, the instrument
