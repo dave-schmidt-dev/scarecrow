@@ -296,4 +296,55 @@ final class SessionModelTests: XCTestCase {
         XCTAssertEqual(labels.count, Set(labels).count, "two phases share a label")
     }
 
+
+    private func renderedPixels(_ view: some View) -> Data? {
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 1
+        guard let image = renderer.cgImage, let pixels = image.dataProvider?.data
+        else { return nil }
+        return pixels as Data
+    }
+
+    /// The mutant the pairwise-distinctness test above cannot see: a badge that
+    /// keeps `phase.displayName` but hard-codes the symbol. Every phase still
+    /// renders differently, because the labels already differ, so distinctness
+    /// stays satisfied while the symbol is frozen. Isolating the symbol by
+    /// pixels needs two phases that share a label, and none do.
+    ///
+    /// So this compares the badge against a replica of its own body built from
+    /// the phase's real symbol. The comparison is an *equality*, which is what
+    /// makes it safe: a replica whose modifiers had drifted from the badge's
+    /// would fail loudly here rather than quietly satisfying an inequality for
+    /// the wrong reason. That failure mode -- an assertion passing because the
+    /// two sides differ in some way other than the one under test -- is the
+    /// thing this test is shaped to avoid.
+    ///
+    /// Cost of that shape: the replica duplicates `StatusBadge`'s modifier
+    /// chain, so a styling change breaks this test. That is deliberate. It
+    /// breaks visibly and is a two-line fix; the alternative is no coverage of
+    /// the symbol at all until a UI test target lands under M8.
+    func testTheBadgeDrawsThePhasesOwnSymbolAndNotAFrozenOne() {
+        for phase in SessionPhase.allCases {
+            guard let badge = renderedPixels(StatusBadge(model: model(in: phase)))
+            else {
+                XCTFail("the badge did not render for \(phase)")
+                continue
+            }
+            let replica = renderedPixels(
+                Label(phase.displayName, systemImage: phase.systemImage)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(.quaternary, in: Capsule())
+                    .accessibilityIdentifier(SessionAccessibilityID.phase)
+            )
+            XCTAssertEqual(
+                badge,
+                replica,
+                "the badge for \(phase) does not draw \(phase.systemImage); "
+                    + "either it ignores the phase's symbol, or StatusBadge's "
+                    + "modifiers changed and this replica needs the same edit"
+            )
+        }
+    }
+
 }
