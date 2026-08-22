@@ -334,4 +334,59 @@ final class CloudKitClassificationTests: XCTestCase {
         .accountTemporarilyUnavailable,
     ]
 
+    // MARK: - The nil belongs to saves and does not travel
+
+    /// The two refusal surfaces, compared over every code the SDK has.
+    ///
+    /// This is written as a difference rather than as a table of expectations
+    /// because the difference is the entire reason the second function exists,
+    /// and a table would still pass if `refusal(forOperationThatSavesNothing:)`
+    /// were quietly reduced to a wrapper around the optional one.
+    func test_the_two_refusal_surfaces_differ_on_exactly_one_code() {
+        var disagreed: [CKError.Code] = []
+
+        for code in Self.everyKnownCode {
+            let error = ckError(code)
+            let save = CloudKitClassification.refusal(for: error)
+            let other = CloudKitClassification.refusal(forOperationThatSavesNothing: error)
+
+            guard let save else {
+                // The nil case. For a save this is success; for anything else
+                // it is an error about to be dropped, which is why the second
+                // surface is not optional and has to say something here.
+                disagreed.append(code)
+                XCTAssertEqual(
+                    other, .unavailable("iCloud reported a record change we did not expect"),
+                    """
+                    \(code) is success for a save and unknown for a delete. Anything but a \
+                    retryable refusal here either drops the orphan record or gives up on it.
+                    """
+                )
+                continue
+            }
+            XCTAssertEqual(
+                other, save,
+                "\(code) is not about saving, so the two surfaces must not disagree on it"
+            )
+        }
+
+        XCTAssertEqual(
+            disagreed, [.serverRecordChanged],
+            """
+            If this list grew, a new code now classifies as .alreadyPresent and every \
+            non-save caller needs re-reading. If it emptied, the nil branch this pair \
+            was built to separate is gone and one of the two functions is now dead.
+            """
+        )
+    }
+
+    /// The absence case has to survive the split intact: `.notFound` is the one
+    /// refusal `SessionUploader.release` treats as licence to drop the ledger,
+    /// so a delete that genuinely found nothing must still say so.
+    func test_a_delete_that_found_nothing_still_reads_as_finished() {
+        XCTAssertEqual(
+            CloudKitClassification.refusal(forOperationThatSavesNothing: ckError(.unknownItem)),
+            .notFound
+        )
+    }
 }

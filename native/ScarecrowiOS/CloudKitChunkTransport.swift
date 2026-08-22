@@ -274,7 +274,14 @@ public struct CloudKitChunkTransport: ChunkTransport {
             do {
                 doomed += try await database.query(operation).map(\.recordID)
             } catch {
-                if let refusal = CloudKitClassification.refusal(for: error) { throw refusal }
+                // A query we could not run leaves `doomed` short, and a short
+                // `doomed` is not "fewer records to delete" -- it is a delete
+                // that silently skips them, reported to the caller as a
+                // release that worked.  If both types fail it is worse: the
+                // empty-check below turns "we could not ask" into the positive
+                // finding that iCloud holds nothing, which is precisely what
+                // `release` treats as licence to drop the ledger.
+                throw CloudKitClassification.refusal(forOperationThatSavesNothing: error)
             }
         }
 
@@ -286,7 +293,7 @@ public struct CloudKitChunkTransport: ChunkTransport {
         do {
             try await database.modify(operation)
         } catch {
-            if let refusal = CloudKitClassification.refusal(for: error) { throw refusal }
+            throw CloudKitClassification.refusal(forOperationThatSavesNothing: error)
         }
     }
 
@@ -300,7 +307,10 @@ public struct CloudKitChunkTransport: ChunkTransport {
         do {
             try await database.ensureZone(zoneID)
         } catch {
-            if let refusal = CloudKitClassification.refusal(for: error) { throw refusal }
+            // No zone means every save after this one lands nowhere, so a
+            // swallowed failure here would be a whole session's upload
+            // reporting success into a container that has no zone to hold it.
+            throw CloudKitClassification.refusal(forOperationThatSavesNothing: error)
         }
     }
 

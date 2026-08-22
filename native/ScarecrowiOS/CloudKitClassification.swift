@@ -258,18 +258,51 @@ public enum CloudKitClassification {
         return .absent
     }
 
-    // MARK: - The four surfaces
+    // MARK: - The five surfaces
 
-    /// What to throw from a save or a delete, or `nil` when the error is not
-    /// one -- the server already holding the record is the outcome the save
+    /// What to throw from **a save**, or `nil` when the error is not a refusal
+    /// at all -- the server already holding the record is the outcome the save
     /// wanted.
     ///
     /// Returning an optional rather than a thrown-or-not decision keeps the
     /// adapter's only branch a nil-check.  A `Bool` plus a separate refusal
     /// would let the two disagree.
+    ///
+    /// - Important: the nil is a *save-specific* verdict and does not travel.
+    ///   An earlier version of this comment said "a save or a delete", and on
+    ///   the strength of that sentence the nil-check was copied to a delete, a
+    ///   query and a zone creation -- where `nil` means the error was dropped
+    ///   and the operation reported success it never had.  For those, use
+    ///   ``refusal(forOperationThatSavesNothing:)``, which cannot return nil.
     public static func refusal(for error: Error) -> TransportRefusal? {
         switch disposition(of: error) {
         case .alreadyPresent: return nil
+        case .absent: return .notFound
+        case .quotaExceeded: return .quotaExceeded
+        case let .retry(why): return .unavailable(why)
+        case let .permanent(why): return .failed(why)
+        }
+    }
+
+    /// What to throw from an operation that saves no record -- a delete, a
+    /// query, a zone creation.
+    ///
+    /// Non-optional, and that is the whole design.  These callers have no
+    /// success that an error can turn out to be, so there is no nil for them
+    /// to interpret and no way to write the swallowing branch by accident.
+    ///
+    /// `.alreadyPresent` is the case that forces this to be a separate
+    /// function.  It arrives as `serverRecordChanged`, which in a save means
+    /// "your bytes are up there already" and is therefore success; in a delete
+    /// it means our request lost a version race and we **do not know** whether
+    /// the records went.  So it becomes `.unavailable`: retryable, and it
+    /// leaves the orphan record standing.  Guessing "gone" would delete the one
+    /// note that chunks still occupy the user's iCloud, which is what T11 and
+    /// T12 exist to keep alive.
+    public static func refusal(forOperationThatSavesNothing error: Error) -> TransportRefusal {
+        switch disposition(of: error) {
+        case .alreadyPresent:
+            return .unavailable("iCloud reported a record change we did not expect")
         case .absent: return .notFound
         case .quotaExceeded: return .quotaExceeded
         case let .retry(why): return .unavailable(why)

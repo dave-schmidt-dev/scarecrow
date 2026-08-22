@@ -536,6 +536,116 @@ final class CloudKitChunkTransportTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - The nil that only a save may read
+
+    // `CloudKitClassification.refusal(for:)` returns nil for `serverRecordChanged`
+    // because a save that lost to an existing record still got its bytes up
+    // there.  Nothing below is a save.  Here the same nil means the error was
+    // dropped and the operation returned as though it had worked -- and each of
+    // these three then reads, one layer up, as a session iCloud no longer holds.
+    //
+    // Every pre-existing test on these paths used `.networkUnavailable` or
+    // `.quotaExceeded`, which classify non-nil and throw either way, so all of
+    // them passed over this.
+
+    func test_a_delete_that_lost_a_version_race_is_not_a_release_that_worked() async throws {
+        let database = FakeDatabase()
+        database.queryResults = [
+            "SessionChunk": [
+                CKRecord(recordType: "SessionChunk", recordID: zoned("chunk-s-abcdef0123456789-0"))
+            ],
+        ]
+        database.modifyError = ckError(.serverRecordChanged)
+
+        do {
+            try await makeTransport(database).deleteUploaded(sessionID: "s")
+            XCTFail(
+                """
+                deleteUploaded returned normally, so release() falls through to .released, \
+                removes the ledger, and releaseOrphans deletes the orphan file -- while the \
+                chunks are still in the user's iCloud with nothing on the phone recording it.
+                """
+            )
+        } catch let refusal as TransportRefusal {
+            guard case .unavailable = refusal else {
+                return XCTFail("a delete of unknown outcome must stay retryable, got: \(refusal)")
+            }
+        }
+    }
+
+    func test_a_partly_failed_delete_is_not_a_release_that_worked() async throws {
+        // The realistic shape: one operation, several ids, a partial error whose
+        // substantive items are all `serverRecordChanged`.  That resolves to
+        // `.alreadyPresent` under the severity order in `unwrapPartial`, so it
+        // reaches the caller by the same route as the single-error case above.
+        let database = FakeDatabase()
+        database.queryResults = [
+            "SessionChunk": [
+                CKRecord(recordType: "SessionChunk", recordID: zoned("chunk-s-abcdef0123456789-0")),
+                CKRecord(recordType: "SessionChunk", recordID: zoned("chunk-s-abcdef0123456789-1")),
+            ],
+        ]
+        database.modifyError = NSError(
+            domain: CKError.errorDomain,
+            code: CKError.Code.partialFailure.rawValue,
+            userInfo: [CKPartialErrorsByItemIDKey: [
+                zoned("chunk-s-abcdef0123456789-0"): ckError(.serverRecordChanged),
+                zoned("chunk-s-abcdef0123456789-1"): ckError(.serverRecordChanged),
+            ]]
+        )
+
+        do {
+            try await makeTransport(database).deleteUploaded(sessionID: "s")
+            XCTFail("a partial delete failure was reported to the caller as a completed release")
+        } catch let refusal as TransportRefusal {
+            guard case .unavailable = refusal else {
+                return XCTFail("expected a retryable refusal, got: \(refusal)")
+            }
+        }
+    }
+
+    func test_a_query_that_lost_a_version_race_is_not_an_empty_iCloud() async throws {
+        // Worse than the delete case: a swallowed query leaves `doomed` empty,
+        // and the empty-check turns "we could not ask" into the positive finding
+        // `.notFound` -- which `release` catches specifically to drop the ledger.
+        let database = FakeDatabase()
+        database.queryError = ckError(.serverRecordChanged)
+
+        do {
+            try await makeTransport(database).deleteUploaded(sessionID: "s")
+            XCTFail("expected a refusal")
+        } catch let refusal as TransportRefusal {
+            XCTAssertNotEqual(
+                refusal, .notFound,
+                "a query we could not run reported that iCloud holds nothing"
+            )
+            guard case .unavailable = refusal else {
+                return XCTFail("expected a retryable refusal, got: \(refusal)")
+            }
+        }
+    }
+
+    func test_a_zone_creation_that_lost_a_version_race_still_stops_the_save() async throws {
+        let database = FakeDatabase()
+        database.zoneError = ckError(.serverRecordChanged)
+        let url = try stagedChunk()
+
+        do {
+            try await makeTransport(database).saveChunk(
+                7, at: url, sessionID: "s", manifestDigest: "abcdef0123456789ff"
+            ) { _ in }
+            XCTFail("the zone failure was swallowed and the save proceeded")
+        } catch let refusal as TransportRefusal {
+            guard case .unavailable = refusal else {
+                return XCTFail("expected a retryable refusal, got: \(refusal)")
+            }
+        }
+        XCTAssertEqual(
+            database.modifies.count, 0,
+            "a record was sent to a zone whose creation we never confirmed"
+        )
+    }
 }
 
 /// A `@Sendable` closure cannot capture a local `var`, and an `inout` counter
