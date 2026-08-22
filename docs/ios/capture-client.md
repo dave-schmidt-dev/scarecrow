@@ -238,7 +238,7 @@ kill a background recorder with no notice and no chance to run a stop sequence,
 so for a meaningful share of real sessions the launch sweep **is** the close
 path, not a corner case.  Its results are surfaced in the UI rather than logged.
 
-## Data protection — an open decision, not a default
+## Data protection — Until First Unlock, pinned
 
 **No protection class is declared anywhere in this target.**  Every file the
 capture client creates — the WAV, `transcript.jsonl`, the `.active` marker —
@@ -266,16 +266,36 @@ Under B, a phase stamp taken while locked lands in a file the sweep cannot read
 afterwards.  Anyone evaluating B needs to change how the marker is written
 before they evaluate anything else.
 
+The sweep's behaviour under a stricter class is recorded below because it is
+what makes the choice above safe to revisit rather than one-way.
+
 The failure is survivable rather than destructive, and only since the sweep
 started distinguishing "could not read it" from "has no terminal record": an
 unreadable transcript now holds the session and surfaces it, where before it
 would have appended a terminal record to a session nothing had looked at.  A
 protection class is still not something to switch on and find out.
 
-Choosing one is a security-posture decision with an entitlement attached and a
-real cost to the user — for a recorder, more protection means more ways for a
-recording in progress to stop — so it is left to the project owner rather than
-settled here.
+**Decided: Until First Unlock**, pinned in `RecordingsLocation.fileProtection`
+and applied to the recordings root and to every session directory, so the
+transcript, the WAVs, and the `.active` marker inherit it.  This is already what
+iOS gives an app that declares nothing, so pinning it changes no behaviour — it
+is written down because the default belongs to the platform and this one is a
+decision.
+
+Pinned in code rather than through `com.apple.developer.default-data-protection`
+because this target is unsigned and simulator-only; an entitlements file would
+break the build without changing the outcome.  If the target is ever signed for
+a device, the entitlement is the better home and the code should follow it
+rather than compete with it.
+
+What was accepted in exchange, stated plainly so it is not rediscovered as a
+surprise: a phone that is powered on and has been unlocked at least once since
+booting has readable recordings to anyone who can run code on it.  Complete
+Protection would close that and would also stop recording at every screen lock
+and remove unattended upload, which is not a trade a recorder survives.  If that
+balance ever changes, the honest alternative is Complete Protection *and*
+dropping unattended transfer, not Complete Protection with a transfer that
+silently never fires.
 
 (Class C's behaviour before the first unlock after boot is stated here from the
 class's definition — it behaves as Complete Protection except that the key
