@@ -155,7 +155,11 @@ def ensure_local_device_id(recordings_dir: Path) -> str | None:
 
 
 def _live_unless_pid_was_recycled(
-    pid: int, marker_path: Path, *, missing_means: str = LIVENESS_STALE
+    pid: int,
+    marker_path: Path,
+    *,
+    missing_means: str = LIVENESS_STALE,
+    owner_create_time: float | None = None,
 ) -> str:
     """LIVE unless the PID's current holder started after the marker was written.
 
@@ -185,6 +189,19 @@ def _live_unless_pid_was_recycled(
     costs a recording. (A kernel advisory lock held for the session's life is the
     canonical answer to "is the owner alive" and is immune to clocks entirely,
     but it cannot be applied retroactively to the markers already on disk.)
+
+    ``owner_create_time`` is the marker's record of *which* process wrote it.
+    It is a confirmer, never an accuser: a match is proof of the original
+    owner and short-circuits to live, while a mismatch only falls through to
+    the file-time rule. That asymmetry is not caution for its own sake --
+    psutil's ``create_time()`` is documented as affected by clock changes,
+    and on macOS ``adjust_proc_create_time()`` shifts it by the difference
+    between the boot time captured at *that process's* import and the
+    current one. A writer that has been running since before a clock step
+    therefore stores an adjusted value which a freshly started reader
+    recomputes raw, and the app starts a second session without exiting, so
+    that is reachable. Treating such a mismatch as proof of recycling would
+    release a live session's directory.
     """
     try:
         marker_mtime = marker_path.stat().st_mtime
@@ -210,6 +227,13 @@ def _live_unless_pid_was_recycled(
         return LIVENESS_LIVE  # matches the PermissionError rule below
     except Exception:
         return LIVENESS_LIVE  # unmapped failure → protect
+    if owner_create_time is not None and owner_create_time == started:
+        # Same PID *and* same start instant: the original owner, not a
+        # reissue. Compared exactly because both sides come from the same
+        # public accessor and json round-trips a float losslessly; the two
+        # values this must tell apart differ by a whole second at minimum.
+        return LIVENESS_LIVE
+    # Falling through on mismatch is deliberate; see the docstring.
     if started > marker_mtime + PID_START_GRACE_SECONDS:
         return LIVENESS_STALE
     return LIVENESS_LIVE
@@ -277,6 +301,11 @@ def active_marker_liveness(
             # is on the device id alone — two Macs share a ``kind``.
             return LIVENESS_FOREIGN
 
+    stored_start = data.get("owner_create_time")
+    if isinstance(stored_start, bool) or not isinstance(stored_start, (int, float)):
+        # bool is an int subclass, and a legacy marker has no field at all.
+        stored_start = None
+
     try:
         pid = int(data["pid"])
     except (KeyError, TypeError, ValueError):
@@ -293,11 +322,16 @@ def active_marker_liveness(
         # live unconditionally is what stranded those sessions. But keep the
         # proof of existence: absence from psutil cannot outrank it.
         return _live_unless_pid_was_recycled(
-            pid, session_dir / ".active", missing_means=LIVENESS_LIVE
+            pid,
+            session_dir / ".active",
+            missing_means=LIVENESS_LIVE,
+            owner_create_time=stored_start,
         )
     except OSError:
         return LIVENESS_STALE
-    return _live_unless_pid_was_recycled(pid, session_dir / ".active")
+    return _live_unless_pid_was_recycled(
+        pid, session_dir / ".active", owner_create_time=stored_start
+    )
 
 
 def session_is_live(session_dir: Path, recordings_dir: Path | None = None) -> bool:
@@ -490,6 +524,13 @@ class Session:
         device_id = ensure_local_device_id(self._session_dir.parent)
         if device_id is not None:
             marker["owner_device"] = {"kind": LOCAL_DEVICE_KIND, "id": device_id}
+        # Pins *which* process holds this PID, not merely that some process
+        # does: a reissued PID matches the number but never the start
+        # instant. Omitted rather than written null on failure, the same
+        # rule ``owner_device`` follows -- a field no reader can trust is
+        # worse than a field that is not there.
+        with contextlib.suppress(Exception):
+            marker["owner_create_time"] = psutil.Process(os.getpid()).create_time()
         with contextlib.suppress(OSError):
             self.active_marker_path.write_text(json.dumps(marker), encoding="utf-8")
 

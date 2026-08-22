@@ -305,3 +305,126 @@ def test_a_reissued_pid_owned_by_another_user_is_still_caught(
 # threshold that is itself a heuristic for clock jitter, and a test that fixed
 # one would be pinning float rounding rather than a decision anyone made. It
 # is recorded here rather than left as an unexplained gap in the mutant set.
+
+
+# --- owner_create_time: the marker's record of *which* process wrote it -----
+#
+# The mtime rule above infers identity from file times, which a clock step can
+# falsify. Recording the owner's start time makes the common case an identity
+# check instead of an inference. It only ever *confirms*: a match short-circuits
+# to live, a mismatch falls through to the mtime rule rather than condemning
+# the session, because psutil adjusts create_time across clock steps and a
+# long-lived writer can store an adjusted value a fresh reader recomputes raw.
+
+
+def _my_start() -> float:
+    return psutil.Process(os.getpid()).create_time()
+
+
+def test_a_backward_clock_step_past_the_grace_window_no_longer_reaps(session_dir):
+    # The residual the mtime rule alone leaves: a clock stepped back further
+    # than PID_START_GRACE_SECONDS, then a stamp_active_phase rewrite, backdates
+    # the marker below the start time of the process still writing it.
+    marker = _marker(session_dir, owner_create_time=_my_start())
+    _age_marker(marker, 3600.0)
+
+    assert liveness(session_dir) == LIVE
+
+    # And the test is not vacuous: the same directory without the field is
+    # exactly the case the mtime rule gets wrong.
+    _marker(session_dir)
+    _age_marker(session_dir / ".active", 3600.0)
+    assert liveness(session_dir) == STALE
+
+
+def test_a_mismatched_owner_create_time_does_not_by_itself_condemn(session_dir):
+    # A writer that had been running since before a clock step stores an
+    # adjusted value; a reader started after it recomputes the raw one. The
+    # session is alive and its mtime says so, so the disagreement must not win.
+    _marker(session_dir, owner_create_time=_my_start() - 500.0)
+
+    assert liveness(session_dir) == LIVE
+
+
+def test_a_disagreeing_field_still_lets_a_real_recycle_be_caught(session_dir):
+    # The confirmer must not become a blanket protection: with the field
+    # disagreeing *and* the marker predating the holder, the mtime rule stands.
+    marker = _marker(session_dir, owner_create_time=_my_start() - 500.0)
+    _age_marker(marker, 3600.0)
+
+    assert liveness(session_dir) == STALE
+
+
+@pytest.mark.parametrize("junk", ["not-a-float", True, None, {"t": 1.0}])
+def test_a_field_that_is_not_a_number_is_ignored_not_trusted(session_dir, junk):
+    # `True` is in here on purpose: bool subclasses int, so an isinstance check
+    # written without excluding it would compare True == create_time and, worse,
+    # a `1` would be treated as a real timestamp.
+    marker = _marker(session_dir, owner_create_time=junk)
+    _age_marker(marker, 3600.0)
+
+    assert liveness(session_dir) == STALE
+
+
+def test_a_new_session_records_the_start_time_of_the_process_that_wrote_it(tmp_path):
+    from scarecrow.session import Session
+
+    sess = Session(base_dir=tmp_path)
+
+    data = json.loads((sess.session_dir / ".active").read_text(encoding="utf-8"))
+    assert data["owner_create_time"] == _my_start()
+
+
+def test_a_real_sessions_own_marker_survives_a_backdated_mtime(tmp_path):
+    # End to end: the payoff is that a live session this process owns stays
+    # protected even when its file times have been made to lie about it.
+    from scarecrow.session import Session
+
+    sess = Session(base_dir=tmp_path)
+    _age_marker(sess.session_dir / ".active", 3600.0)
+
+    assert session_is_protected(sess.session_dir)
+
+
+def test_the_phase_stamp_does_not_drop_the_owners_start_time(tmp_path):
+    # stamp_active_phase rewrites the marker from a re-read dict; if it ever
+    # rebuilt it from scratch instead, every phase-2 session would silently
+    # fall back to the mtime rule at the moment it is most likely to be moved.
+    from scarecrow.session import Session
+
+    sess = Session(base_dir=tmp_path)
+    before = json.loads((sess.session_dir / ".active").read_text(encoding="utf-8"))
+
+    sess.stamp_active_phase(session.PHASE_COMPRESS)
+
+    after = json.loads((sess.session_dir / ".active").read_text(encoding="utf-8"))
+    assert after["owner_create_time"] == before["owner_create_time"]
+
+
+def test_a_start_time_of_zero_protects_rather_than_reaps(session_dir):
+    # psutil reports 0.0 for a process whose start time it cannot read. Zero
+    # can never exceed a positive mtime, so the comparison below resolves to
+    # live on its own -- the protect direction, which is the right one for a
+    # reading this uncertain.
+    marker = _marker(session_dir, owner_create_time=False)
+    _age_marker(marker, 3600.0)
+
+    class _ZeroStart:
+        def __init__(self, pid: int) -> None:
+            pass
+
+        def create_time(self) -> float:
+            return 0.0
+
+    with unittest.mock.patch.object(session.psutil, "Process", _ZeroStart):
+        assert liveness(session_dir) == LIVE
+
+
+# Not pinned, knowingly: dropping `isinstance(stored_start, bool)` from the
+# numeric check survives this file, and provably so rather than for want of a
+# test. A bool only matters if it compares equal to a real start time, which
+# needs `started` to be 0.0 or 1.0 -- and either value is below any positive
+# marker mtime, so the rule above already returns live before the field is
+# consulted. The guard stays because `owner_create_time` is declared
+# `float | None` and passing a bool there is a type lie, not because a verdict
+# depends on it.
