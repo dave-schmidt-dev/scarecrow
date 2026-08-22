@@ -2,12 +2,12 @@
 
 > A result with the right *shape* is not a result.
 
-Seven times in one night, this project produced — or came within one commit of
-producing — a verdict from an instrument that was not looking at the thing being
-tested — and in four of those the verdict had
-the shape everyone expected, so it read as evidence.  This file exists because
-the pattern is not memorable on its own: each instance looks like a local slip,
-and only the tally makes it look like a class.
+Eight times in one night, this project produced a verdict from an instrument
+that was not looking at the thing being tested — and once more came within a
+single commit of it.  In six of the eight the verdict had the shape everyone
+expected, so it read as evidence.  The near miss is kept in the list because it
+is the mirror of the class rather than a lesser member of it: a true verdict
+about the wrong line.
 
 The cost of catching one is under a minute — `grep` the mutated file, read the
 count the runner printed, check which branch emitted the message.  The expensive
@@ -81,7 +81,7 @@ audits a result that matches the hypothesis:
    Extraction converts a coverage gap into a smaller, better-hidden one: the
    part that got easy to test is not the part that was risky.
 
-7. **"Nothing happened" spelled the same as the verdict.**  A regression test
+8. **"Nothing happened" spelled the same as the verdict.**  A regression test
    asserted that no storage notice surfaced after a mid-session close, and
    passed against the *unfixed* code: it closed the session during `start()`
    rather than during the timer tick, so the tick bailed at an earlier guard and
@@ -91,7 +91,7 @@ audits a result that matches the hypothesis:
    the only thing that separated them — which is the argument for mutation
    testing every negative assertion, not just the interesting ones.
 
-8. **A stale build artifact satisfied a reference the sources cannot.** A new
+9. **A stale build artifact satisfied a reference the sources cannot.** A new
    iOS test file used `@testable import ScarecrowiOS` and passed, because warm
    DerivedData still held a module from an earlier configuration; the iOS test
    target compiles the app sources directly and no other test file imports at
