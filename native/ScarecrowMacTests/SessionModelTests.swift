@@ -233,6 +233,66 @@ final class SessionModelTests: XCTestCase {
         }
     }
 
+    /// `updateStatus` rebuilds the whole `SessionStatus`, and it carries the
+    /// old `progress` across by hand. Dropping that argument compiles, reads
+    /// like a simplification, and erases the post-processing bar the moment any
+    /// routine notice arrives -- the iOS client's route changes and
+    /// interruptions are exactly such notices, and they arrive while a session
+    /// is finalizing. `SessionView` renders on `status.progress != nil`, so the
+    /// bar does not shrink, it vanishes.
+    func testARoutineStatusUpdateKeepsThePostProcessingProgress() {
+        let model = SessionModel()
+        model.beginPostProcessing()
+        model.updatePostProcessing(progress: 0.4)
+
+        model.updateStatus("Microphone changed")
+
+        XCTAssertEqual(model.status.progress, 0.4, "the bar must survive a routine notice")
+        XCTAssertEqual(model.status.message, "Microphone changed")
+        XCTAssertEqual(model.phase, .postprocessing)
+    }
+
+    /// And it must carry the caller's severity rather than flattening every
+    /// notice to neutral. A route change the user should see is the reason this
+    /// method takes a severity at all; hard-coding `.neutral` keeps every
+    /// existing case green because the default is already `.neutral`.
+    func testAStatusUpdateCarriesTheSeverityItWasGiven() {
+        let model = SessionModel()
+        model.startRecording()
+
+        model.updateStatus("Switched to the built-in microphone", severity: .warning)
+
+        XCTAssertEqual(model.status.severity, .warning)
+        XCTAssertEqual(model.phase, .recording, "a notice is not a phase change")
+    }
+
+    /// Pausing is the one state where the app looks alive and is not recording,
+    /// so it announces itself as a warning. Nothing observed that: the severity
+    /// could be flattened to `.neutral` and every other case stayed green,
+    /// leaving a paused session looking like an ordinary running one.
+    func testPausingAnnouncesItselfAsAWarningRatherThanANeutralNotice() {
+        let model = SessionModel()
+        model.startRecording()
+        XCTAssertEqual(model.status.severity, .success)
+
+        model.pauseRecording()
+
+        XCTAssertEqual(model.status.severity, .warning)
+    }
+
+    // Knowingly not pinned, and not a gap: `startRecording`'s
+    // `recoveryMessage = nil`. Removing it leaves every case green, but no test
+    // can reach it either, because the state it defends against is unreachable
+    // through the public API. `recoveryMessage` is set only by `markDegraded`,
+    // which moves the phase to `.degraded`; `canStart` is false there; and both
+    // doors out -- `recover()` and `finishPostProcessing()` -- clear the message
+    // on the way, while `markIdle()` is guarded out of `.degraded` entirely. So
+    // `recoveryMessage != nil && canStart` has no construction. The line stays
+    // as a belt on a transition that would otherwise depend on every future
+    // caller preserving that argument; it is recorded here so the next mutation
+    // sweep does not read it as an untested branch and invent a test that has to
+    // reach into the model to set up a state the model cannot enter.
+
     func testAccessibilityIdentifiersCoverReachableControlsAndStatus() {
         let identifiers = [
             SessionAccessibilityID.start,
