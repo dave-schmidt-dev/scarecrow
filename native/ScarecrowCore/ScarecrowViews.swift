@@ -53,6 +53,14 @@ private struct SessionControls: View {
     var body: some View {
         HStack(spacing: 10) {
             Button("Start") { model.startRecording() }
+                // Command-Return, NOT Return: `keyboardShortcut(_:modifiers:)`
+                // defaults `modifiers` to `.command`, so this line reads as
+                // "Return" and behaves as Command-Return. Kept on purpose
+                // (David, 2026-08-22) -- a modifier is deliberate friction on a
+                // control that starts recording. Bare Return would be
+                // `.defaultAction`, which also renders Start as the window's
+                // default button. `testTheOnlyKeyboardShortcutIsCommandReturnOnStart`
+                // pins this, so changing it means changing that test too.
                 .keyboardShortcut(.return)
                 .disabled(!model.canStart)
                 .accessibilityIdentifier(SessionAccessibilityID.start)
