@@ -446,15 +446,16 @@ def _sources_phase_id(text: str, target: str) -> str:
     answer is confidently wrong rather than obviously missing.
     """
     tgt = re.search(
-        r"[A-F0-9]{24} /\* " + re.escape(target) + r" \*/ = \{isa = "
-        r"PBXNativeTarget;[^\n]*?buildPhases = \(([^)]*)\)",
+        r"[A-F0-9]{24}\s*/\* " + re.escape(target) + r" \*/\s*=\s*\{\s*isa = "
+        r"PBXNativeTarget;[\s\S]*?buildPhases = \(([^)]*)\)",
         text,
     )
     assert tgt, f"no native target named {target} in {_PROJECT}"
     phases = set(re.findall(r"[A-F0-9]{24}", tgt.group(1)))
     sources = set(
         re.findall(
-            r"([A-F0-9]{24}) /\* Sources \*/ = \{isa = PBXSourcesBuildPhase;",
+            r"([A-F0-9]{24})\s*/\* Sources \*/\s*=\s*\{\s*isa = "
+            r"PBXSourcesBuildPhase;",
             text,
         )
     )
@@ -471,8 +472,8 @@ def _sources_phase_files(text: str, phase_id: str) -> set[str]:
     stopped matching after a project-format change would read as a clean tree.
     """
     phase = re.search(
-        re.escape(phase_id) + r" /\* Sources \*/ = \{isa = "
-        r"PBXSourcesBuildPhase;[^\n]*?files = \(([^)]*)\)",
+        re.escape(phase_id) + r"\s*/\* Sources \*/\s*=\s*\{\s*isa = "
+        r"PBXSourcesBuildPhase;[\s\S]*?files = \(([^)]*)\)",
         text,
     )
     assert phase, f"no Sources phase {phase_id} in {_PROJECT}"
@@ -480,7 +481,8 @@ def _sources_phase_files(text: str, phase_id: str) -> set[str]:
     assert ids, f"Sources phase {phase_id} holds no build files"
     names = dict(
         re.findall(
-            r"([A-F0-9]{24}) /\* (\S+\.swift) in Sources \*/ = \{isa = PBXBuildFile",
+            r"([A-F0-9]{24})\s*/\* (\S+\.swift) in Sources \*/"
+            r"\s*=\s*\{\s*isa = PBXBuildFile",
             text,
         )
     )
@@ -490,13 +492,15 @@ def _sources_phase_files(text: str, phase_id: str) -> set[str]:
 def _build_settings(text: str, target: str) -> str:
     """Every build configuration of one target, concatenated."""
     tgt = re.search(
-        r"[A-F0-9]{24} /\* " + re.escape(target) + r" \*/ = \{isa = "
-        r"PBXNativeTarget; buildConfigurationList = ([A-F0-9]{24})",
+        r"[A-F0-9]{24}\s*/\* " + re.escape(target) + r" \*/\s*=\s*\{\s*isa = "
+        r"PBXNativeTarget;\s*buildConfigurationList = ([A-F0-9]{24})",
         text,
     )
     assert tgt, f"no native target named {target} in {_PROJECT}"
     lst = re.search(
-        re.escape(tgt.group(1)) + r"[^\n]*?buildConfigurations = \(([^)]*)\)",
+        re.escape(tgt.group(1))
+        + r"\s*/\*[^*]*\*/\s*=\s*\{\s*isa = XCConfigurationList;"
+        + r"[\s\S]*?buildConfigurations = \(([^)]*)\)",
         text,
     )
     assert lst, f"no configuration list for {target}"
@@ -504,7 +508,12 @@ def _build_settings(text: str, target: str) -> str:
     assert ids, f"{target} has no build configurations"
     bodies = []
     for cfg in ids:
-        body = re.search(re.escape(cfg) + r"[^\n]*?buildSettings = \{([^}]*)\}", text)
+        body = re.search(
+            re.escape(cfg)
+            + r"\s*/\* \S+ \*/\s*=\s*\{\s*isa = XCBuildConfiguration;"
+            + r"[\s\S]*?buildSettings = \{([^}]*)\}",
+            text,
+        )
         assert body, f"no build settings for {target} configuration {cfg}"
         bodies.append(body.group(1))
     return "\n".join(bodies)
