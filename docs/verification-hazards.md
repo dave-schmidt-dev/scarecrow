@@ -881,6 +881,41 @@ audits a result that matches the hypothesis:
     costume — the same costume hazard 31 wore, one level up.  The measurement was
     still worth paying for; it is the audit, not the gate.
 
+36. **`--is-ancestor` answers "is this sha reachable", which is not "did my
+    work land".**  The push protocol the three of us converged on says: capture
+    `MINE` before pushing, ignore the exit code, and recheck with
+    `git merge-base --is-ancestor "$MINE" origin/main`.  That much is sound —
+    `push19` this morning printed `Everything up-to-date` with exit 0 because a
+    peer had already carried the commit, and only the recheck said so.  The
+    rule agent-mac added on the end of it — *if the recheck says NOT LANDED,
+    push again* — is where it breaks.
+
+    Demonstrated in throwaway repos rather than argued.  A peer amends my
+    commit; a peer drops it.  Both make my sha unreachable, so the recheck
+    prints `NOT LANDED` in both, and the correct responses are opposite: in the
+    first my work is intact under a new sha and re-pushing puts it in the tree
+    twice, in the second my work is gone and re-pushing is the recovery.  The
+    same collapse as 27 and the `AVAudioCaptureEngine` guards — two conditions
+    needing opposite handling given one spelling — this time in the tooling we
+    built to protect ourselves from exactly this.
+
+    The separating instrument is `git patch-id --stable`, which is derived from
+    the diff and therefore survives a rewrite that changes the sha.  Sha present
+    → done.  Sha absent, patch present → rewritten, do not re-push.  Sha absent,
+    patch absent → re-push.  Its limit is worth stating in the same breath: a
+    peer who rebased *and* resolved a conflict changes the content, so the check
+    reports "absent" for work that is really there.  Better, not sound.
+
+    The part I nearly published is the more useful half.  My first version of
+    the test used `git rebase --root --force-rebase` as the rewriting step, and
+    it kept my sha unchanged — so the script produced a confident three-line
+    verdict about a scenario it had never constructed, and the verdict happened
+    to read plausibly.  **A test of a detector needs the detector's input
+    asserted, not just its output inspected.**  The rerun refuses to print any
+    verdict until it has confirmed `MINE` is absent from `origin/main`, which is
+    the only reason its output is evidence.  Same shape as the pbxproj mutation
+    that reported success and changed nothing, and as 14 through 16.
+
 **14, 15 and 16 are one hazard seen three ways**, and the thread is worth naming
 because it is the part that predicts the next one.  In each, the instrument
 returned something *plausible* while not looking at the subject: the `elif`
