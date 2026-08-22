@@ -72,6 +72,29 @@ public enum MeteredQuote: Equatable, Sendable {
     case bytes(Int)
 }
 
+public extension MeteredQuote {
+    /// The disclosure, or nil when there is nothing to disclose.
+    ///
+    /// Here rather than in the view so the view has one branch — `if let` — and
+    /// therefore no way to drop the third case.  A view written as
+    /// `if case let .bytes(n) = quote` would compile, read fine, and silently
+    /// reintroduce at the last hop the exact two-state collapse this enum was
+    /// widened to avoid.  `.notYetKnown` returning a sentence instead of nil is
+    /// the whole difference between `MeteredQuote` and `Int?`.
+    var sentence: String? {
+        switch self {
+        case .nothingToQuote:
+            return nil
+        case .notYetKnown:
+            return "This transfer is on mobile data, and how much is left to send "
+                + "could not be worked out yet."
+        case let .bytes(remaining):
+            return "About \(BacklogViewModel.describe(bytes: Int64(remaining))) "
+                + "left to send over mobile data."
+        }
+    }
+}
+
 /// Everything the transfer side has said, reduced to what a screen shows.
 public struct TransferSnapshot: Equatable, Sendable {
     /// INV-1's line: what is happening right now, or nil when nothing is.
@@ -89,6 +112,15 @@ public struct TransferSnapshot: Equatable, Sendable {
     public var catalogChanges: Int = 0
 
     public init() {}
+}
+
+public extension TransferSnapshot {
+    /// INV-6's running total, or nil.  Never "0 bytes used", which reads as a
+    /// measurement of a metered transfer rather than the absence of one.
+    var spentLine: String? {
+        guard let meteredBytes else { return nil }
+        return "\(BacklogViewModel.describe(bytes: Int64(meteredBytes))) used on mobile data."
+    }
 }
 
 /// The one place a status callback from a background actor becomes something a

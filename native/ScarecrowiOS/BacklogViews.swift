@@ -6,6 +6,10 @@ public enum BacklogAccessibilityID {
     public static let notice = "backlog-notice"
     public static let delete = "backlog-delete-button"
     public static let empty = "backlog-empty"
+    public static let transfer = "backlog-transfer"
+    public static let quote = "backlog-quote"
+    public static let spent = "backlog-spent"
+    public static let orphans = "backlog-orphans"
 }
 
 /// What is on the phone, and how to get rid of it.
@@ -26,6 +30,7 @@ public struct BacklogView: View {
 
     public var body: some View {
         List {
+            transferSection
             if let condition = backlog.condition {
                 Label(condition, systemImage: "exclamationmark.triangle")
                     .font(.footnote)
@@ -49,6 +54,7 @@ public struct BacklogView: View {
             ForEach(backlog.entries, id: \.sessionID) { entry in
                 row(entry)
             }
+            orphanSection
         }
         .accessibilityIdentifier(BacklogAccessibilityID.list)
         .navigationTitle("Stored on this phone")
@@ -70,6 +76,66 @@ public struct BacklogView: View {
         } message: { pending in
             // The queue's sentence, verbatim.
             Text(pending.consequence)
+        }
+    }
+
+    /// What the transfer is doing, what it will cost, and what it has cost.
+    ///
+    /// Three separate `if let`s and not one composed line: each is absent for
+    /// its own reason, and a single string built from whichever happened to be
+    /// present would make "not on mobile data" and "on mobile data, cost
+    /// unknown" arrive at the reader as the same short sentence.
+    @ViewBuilder private var transferSection: some View {
+        if backlog.transfer.line != nil || backlog.transfer.quote.sentence != nil
+            || backlog.transfer.spentLine != nil {
+            Section {
+                if let line = backlog.transfer.line {
+                    Text(line)
+                        .font(.footnote)
+                        .accessibilityIdentifier(BacklogAccessibilityID.transfer)
+                }
+                if let quote = backlog.transfer.quote.sentence {
+                    // T13.2. Drawn from `sentence` rather than from the payload,
+                    // so the case that carries no number still puts a line here.
+                    Label(quote, systemImage: "antenna.radiowaves.left.and.right")
+                        .font(.caption)
+                        .foregroundStyle(.yellow)
+                        .accessibilityIdentifier(BacklogAccessibilityID.quote)
+                }
+                if let spent = backlog.transfer.spentLine {
+                    Text(spent)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier(BacklogAccessibilityID.spent)
+                }
+            }
+        }
+    }
+
+    /// T13.1.  Sessions that are gone from this phone and whose chunks iCloud
+    /// may still be holding.
+    ///
+    /// Its own section, never merged into the list above, because nothing here
+    /// is a session on this device: none of it can be played, deleted or
+    /// retried by hand, so a swipe-to-delete beside one would be a gesture that
+    /// does nothing to the storage the row is about.
+    @ViewBuilder private var orphanSection: some View {
+        if let first = backlog.orphaned.first {
+            Section(first.headline) {
+                ForEach(backlog.orphaned) { orphan in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(orphan.sessionID)
+                            .font(.subheadline.monospaced())
+                        Text(orphan.amountLine)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(orphan.summaryLine)
+                            .font(.caption)
+                            .foregroundStyle(orphan.asksTheUser ? .yellow : .secondary)
+                    }
+                }
+            }
+            .accessibilityIdentifier(BacklogAccessibilityID.orphans)
         }
     }
 

@@ -477,6 +477,44 @@ final class TransferActivityTests: XCTestCase {
         XCTAssertFalse(sentences.contains(where: \.isEmpty))
     }
 
+    // MARK: - The last hop
+
+    /// The view draws `sentence` through a single `if let`, so this is the
+    /// property that decides whether the third case survives to the screen.
+    /// Returning nil here would put the two-state collapse back at the surface
+    /// after the model had been widened to prevent it.
+    func testACostThatCouldNotBeWorkedOutStillPutsALineOnScreen() {
+        XCTAssertNil(MeteredQuote.nothingToQuote.sentence, "silence should draw nothing")
+        XCTAssertNotNil(MeteredQuote.notYetKnown.sentence, "the unknown cost drew nothing at all")
+        XCTAssertNotEqual(MeteredQuote.notYetKnown.sentence, MeteredQuote.bytes(0).sentence)
+    }
+
+    /// T13.2 forbids substituting the total when the ask fails, so the sentence
+    /// for the unknown case must not contain a figure the user could act on.
+    func testTheUnknownCostQuotesNoNumber() throws {
+        // Unwrapped rather than defaulted.  `?? ""` would make this test pass
+        // for the one reason it is here to catch: a `.notYetKnown` that stopped
+        // producing a sentence has no digits in it either.
+        let sentence = try XCTUnwrap(MeteredQuote.notYetKnown.sentence)
+
+        XCTAssertFalse(
+            sentence.contains(where: \.isNumber),
+            "a cost we could not work out was shown as a number anyway: \(sentence)"
+        )
+    }
+
+    /// "Nothing has been spent on mobile data" and "this is not a mobile
+    /// transfer" are one sentence to a reader, so the absent case draws nothing
+    /// rather than a zero.
+    func testNothingSpentOnMobileDataDrawsNoLine() {
+        var snapshot = TransferSnapshot()
+        XCTAssertNil(snapshot.spentLine)
+
+        snapshot.meteredBytes = 12_000_000
+
+        XCTAssertNotNil(snapshot.spentLine)
+    }
+
     /// A pause is the transfer's current state, so it does replace the line —
     /// unlike the byte total, which accrues under it.
     func testAPauseSaysItselfRatherThanLeavingTheLastStepOnScreen() {
