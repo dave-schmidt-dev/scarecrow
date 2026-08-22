@@ -68,4 +68,27 @@ final class NetworkCostTests: XCTestCase {
         cost.update(isExpensive: true)
         XCTAssertTrue(cost.isExpensive)
     }
+
+    /// `start()` documents itself as idempotent, and the second call leaves
+    /// through an early return that has to put the lock back on its way out.
+    ///
+    /// Dropping that unlock does not fail here and does not crash: `start()`
+    /// returns perfectly happily, and it is the *next* reader that blocks
+    /// forever -- in production, the uploader asking mid-transfer. So the
+    /// assertion is that a read still completes, and it is made from another
+    /// queue on purpose. Asked on this thread it would take the whole suite
+    /// down with it rather than failing, and a hang is not a verdict.
+    func test_starting_twice_leaves_the_lock_released() {
+        let cost = NetworkCost()
+        let queue = DispatchQueue(label: "scarecrow.netcost.test")
+        cost.start(queue: queue)
+        cost.start(queue: queue)
+
+        let read = expectation(description: "a reader got an answer back")
+        DispatchQueue.global().async {
+            _ = cost.isExpensive
+            read.fulfill()
+        }
+        wait(for: [read], timeout: 2)
+    }
 }
