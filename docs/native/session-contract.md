@@ -428,8 +428,8 @@ uninterpreted, and the gap would silently vanish.)
 ```json
 {"type":"session_abandoned","schema_version":1,"session_id":"…",
  "timestamp":"2026-08-21T09:14:22-04:00","terminal":true,
- "last_phase":"recording","observed_bytes":{"near":10321920},
- "incomplete_sources":["near"],"swept_by":"ios.launch.sweep"}
+ "last_phase":"recording","observed_bytes":{"audio.wav":10321920},
+ "incomplete_files":["audio.wav"],"swept_by":"ios.launch.sweep"}
 ```
 
 Rules, each closing a specific failure:
@@ -444,16 +444,39 @@ Rules, each closing a specific failure:
   session that already ends terminally, so the next sweep only removes the
   marker.  Clause 2's "exactly one" survives a sweep that runs twice.
 - **Observed bytes, never derived sample counts.**  `observed_bytes` comes from
-  file length and `incomplete_sources` from the surviving markers.  A sample
-  count would be arithmetic over a header that was never patched, which is
-  exactly the claim the sweep is not entitled to make.  The receiver derives
-  what it needs from bytes it can re-measure.
+  file length.  A sample count would be arithmetic over a header that was never
+  patched, which is exactly the claim the sweep is not entitled to make.  The
+  receiver derives what it needs from bytes it can re-measure.
+- **Both maps are keyed by filename, not by source name.**  `observed_bytes` is
+  `{"audio.wav": …}` and `incomplete_files` lists `audio.wav`, not
+  `audio.wav.incomplete`.  Keying by source would re-declare a source set the
+  sweep never observed — it measured *files*.  The receiver maps filenames back
+  to sources using `session_start`, which is where the declaration lives.
 - **No `audio_closed`, no `clean_close`, no `elapsed`.**  The sweep does not
   know when the session ended, only when it was found.
 - **`timestamp` is discovery time, not end-of-recording.**  This is the one
   field whose meaning differs from every other terminal record, and a reader
   that treats it as the session's end is wrong by however long the device was
   off.  Stated here because the difference is invisible in the shape.
+
+Two states a swept directory can be left in that never become transferable.
+R5 otherwise reads as though the sweep makes every session eligible, and it
+does not:
+
+- **A marker with no `transcript.jsonl` at all** — a start that failed before it
+  got that far.  The sweep removes the marker, because the owner is equally
+  dead and leaving it protects a directory nobody will return to, but it does
+  **not** create a transcript: a transcript whose only event is terminal is a
+  shape no reader should have to accept, and it would dress a failed start as a
+  session.  Such a directory is never transferable and never becomes so.
+- **The append or `fsync` failed.**  The sweep leaves the marker standing and
+  reports the failure.  The session stays protected-and-unrecorded rather than
+  becoming unprotected-and-unrecorded, which is the worse of the two.  The
+  consequence reaches the receiver's design: **a session can be permanently
+  ineligible without being damaged.**  Any transfer that reads "has a marker"
+  as "still recording" will wait forever on a session whose owner died months
+  ago.  This is the one sweep outcome the user must act on, so it is surfaced,
+  never logged.
 
 ### R6 — A session directory never lives in a sync container
 

@@ -217,15 +217,25 @@ onward is `0700`.  The crossover is `Session.__init__`'s explicit chmod landing
 mid-July, and `tests/test_startup.py::test_main_startup_chmods_recordings_root_and_library_file_only`
 deliberately pins that startup does not walk history.
 
-**Closed.** `summarizer.py:_sync_to_obsidian` now chmods the vault copy to
-`0600` (agent-mac, `4d8f6b3`).  It is the single egress chokepoint — all four
-summarization call sites funnel through it.  `scripts/report.py:save_report` is
-the *other* egress point and creates `<vault>/Reports/` with a bare `mkdir`;
-it is in `scripts/`, not `scarecrow/`, which is why a search of the package
-does not find it.
+**Closed.**  There are **two** vault egress points, not one, and the second was
+briefly missed because a search scoped to `scarecrow/` cannot see `scripts/`:
+
+- `summarizer.py:_sync_to_obsidian` now chmods the vault copy to `0600`
+  (agent-mac, `4d8f6b3`).  All four summarization call sites funnel through it.
+- `scripts/report.py:save_report` `copy2`s the daily/weekly report into
+  `<vault>/Reports/`, which it created with a bare `mkdir`.  Measured: 18 report
+  files at `0644` in a `0755` directory.  A report aggregates every session in a
+  period, so it carries strictly more than any single summary.  Now chmods the
+  copy to `0600` and creates the directory `mode=0o700`.
+
+`mkdir(mode=…)` applies only when it creates the directory, so an existing
+`Reports/` is deliberately left alone — retroactively tightening a directory in
+the user's vault is the same decision as the file backfill below, and there is a
+test pinning that restraint so it is not later "fixed" into a silent chmod.
 
 **Open, escalated to David:** the `os.umask(0o077)` question, and whether to
-remediate the 147 already-synced files.  Remediation means an agent modifying
+remediate the already-synced artifacts — **147 summaries plus 18 reports**, and
+the mode of the existing `Reports/` directory.  Remediation means an agent modifying
 files in a synced vault outside this repo, which propagates to every device on
 the account before anyone reviews it; neither agent will do it unasked.
 

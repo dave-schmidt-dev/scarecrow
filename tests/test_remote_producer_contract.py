@@ -755,8 +755,8 @@ class TransferPreconditionTests(TestCase):
             "timestamp": "2026-08-21T09:14:22-04:00",
             "terminal": True,
             "last_phase": "recording",
-            "observed_bytes": {"near": 10321920},
-            "incomplete_sources": ["near"],
+            "observed_bytes": {"audio.wav": 10321920},
+            "incomplete_files": ["audio.wav"],
             "swept_by": "ios.launch.sweep",
         }
         event.update(overrides)
@@ -788,7 +788,12 @@ class TransferPreconditionTests(TestCase):
         for forbidden in ("audio_closed", "clean_close", "elapsed", "near_samples"):
             self.assertNotIn(forbidden, event)
         self.assertEqual(event["swept_by"], "ios.launch.sweep")
-        self.assertIn("near", event["observed_bytes"])
+        # Keyed by filename, not source name: the sweep measured files, and
+        # keying by source would re-declare a source set it never observed.
+        # The receiver maps names back to sources via `session_start`.
+        self.assertIn("audio.wav", event["observed_bytes"])
+        self.assertEqual(event["incomplete_files"], ["audio.wav"])
+        self.assertNotIn("audio.wav.incomplete", event["incomplete_files"])
 
     def test_a_reader_that_does_not_know_the_type_refuses_rather_than_guesses(
         self,
@@ -805,6 +810,32 @@ class TransferPreconditionTests(TestCase):
             if line.strip()
         ]
         self.assertFalse(events[-1].get("type") == "session_metrics")
+
+    def test_a_marker_with_no_transcript_never_becomes_transferable(self) -> None:
+        # A start that failed before it wrote a transcript. The sweep removes
+        # the marker — the owner is equally dead — but creates no transcript: a
+        # transcript whose only event is terminal would dress a failed start as
+        # a session. R5 otherwise reads as though sweeping makes every session
+        # eligible.
+        (self.session_dir / "transcript.jsonl").unlink()
+        self.assertFalse((self.session_dir / ".active").exists())
+        with self.assertRaises(OSError):
+            _is_transferable(self.session_dir)
+
+    def test_a_protected_session_may_be_permanently_ineligible_yet_undamaged(
+        self,
+    ) -> None:
+        # If the sweep's append or fsync fails it leaves the marker standing:
+        # protected-and-unrecorded beats unprotected-and-unrecorded. The
+        # consequence lands on the receiver — a transfer that reads "has a
+        # marker" as "still recording" waits forever on a session whose owner
+        # died months ago.
+        self._write_transcript(terminal=False)
+        _write_marker(self.session_dir, {"pid": DEAD_PID, "session_id": SESSION_ID})
+        self.assertFalse(_is_transferable(self.session_dir))
+        self.assertTrue((self.session_dir / ".active").exists())
+        # Undamaged: the audio and the partial transcript are both still there.
+        self.assertTrue((self.session_dir / "transcript.jsonl").exists())
 
     def test_a_session_that_already_ends_terminally_is_not_re_swept(self) -> None:
         # Idempotence, and the died-between-metrics-and-marker case share one
