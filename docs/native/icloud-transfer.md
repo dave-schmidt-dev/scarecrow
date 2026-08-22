@@ -1254,6 +1254,34 @@ this clause costs one comparison; if it returns empty, this clause is the only
 thing between a deployment oversight and permanent silent orphaning.  Do not
 resolve the uncertainty by choosing the convenient branch.
 
+**That hedge is now the weaker of the two arguments, and the clause no longer
+rests on it.**  The index question is still unsettled, but Apple documents a
+separate cause of a wrong-and-empty query result that raises no error at all.
+`CKQueryOperation.h` carries this warning on both `recordMatchedBlock` and its
+deprecated predecessor (iPhoneOS26.5 SDK):
+
+> Query indexes update asynchronously so they aren't always current.  If you
+> query for records that you recently changed and don't allow enough time for
+> those changes to process, the query's results may be incorrect.  The results
+> may not contain the correct records, and the records may be out of order.
+
+Read against this release path that is not a caveat, it is the ordinary case.
+The release query runs against records the *same device* wrote minutes or
+seconds earlier, and it runs precisely when the user has asked to reclaim the
+space — so "recently changed" and "queried immediately" are the normal
+conditions here, not an edge.  A query that returns nothing therefore has at
+least three causes that are indistinguishable at the call site: the session
+genuinely has no chunks, the index has not caught up with an upload that
+completed, and the field was never queryable.  One of those authorises deleting
+the local record.  The other two are the orphaning this clause exists to
+prevent.  **The empty answer does not identify which one it is**, and no error
+is raised in any of them, so the caller cannot tell by looking.
+
+A second cause, in this codebase specifically, is filed against
+`CKDatabaseFacade.runPage`: a per-record failure is dropped, so a page can come
+back short — or empty — while the operation reports success.  T9.3.1 covers the
+outcome; the defect is agent-ios's to fix and is reported to them.
+
 Concretely: where the ledger is legible and records confirmed chunks, an empty
 query **contradicts** it, and a contradiction MUST be surfaced rather than
 resolved toward deletion — the local record is the more trustworthy of the two,
