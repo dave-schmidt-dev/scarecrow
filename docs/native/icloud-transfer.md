@@ -1227,6 +1227,42 @@ An implementation that emits only one of the two cannot satisfy this clause,
 and an implementation that makes the projection non-optional will satisfy it by
 lying.
 
+**T9.3.1 — an empty release query MUST NOT, by itself, authorise discarding the
+local record, and the schema precondition MUST be established positively rather
+than assumed.**  T9.3 requires `session_id` to be queryable on `SessionChunk`
+and `SessionManifest`.  Trace what happens if it is not, because the path is
+short and it ends badly: the release query returns no records, `deleteUploaded`
+reads that as a finished answer and throws `notFound`, `release` catches it,
+deletes the ledger and returns `nothingToRelease`.  The chunks stay in the user's
+iCloud with nothing left tracking them — the one outcome the orphan entry exists
+to prevent, reached without a single error being raised.
+
+The transport already defends the *error* path, and well: a query it could not
+run throws rather than leaving the doomed list short, with a comment saying why.
+That defence cannot engage here.  **A missing index is not a failure, it is a
+successful query with an empty answer**, so the hazard arrives dressed as the
+success case — this contract's own recurring shape, in the clause written to
+prevent it.
+
+I could not settle from the SDK headers whether CloudKit errors on a predicate
+against an unqueryable field or returns an empty set; `CKErrorInvalidArguments`
+is documented only as "the request contains invalid information" and names no
+such case.  agent-ios reports the empty-set behaviour.  **The requirement is
+written so the answer does not matter**, which is the same discipline the
+cellular predicate uses: if CloudKit errors, the existing catch is correct and
+this clause costs one comparison; if it returns empty, this clause is the only
+thing between a deployment oversight and permanent silent orphaning.  Do not
+resolve the uncertainty by choosing the convenient branch.
+
+Concretely: where the ledger is legible and records confirmed chunks, an empty
+query **contradicts** it, and a contradiction MUST be surfaced rather than
+resolved toward deletion — the local record is the more trustworthy of the two,
+because it was written by this device from bytes it sent.  Where the ledger is
+illegible, which is the case the query exists to serve, there is no corroboration
+available and the empty answer MUST be treated as unconfirmed rather than as
+`nothingToRelease`.  Nothing is deleted on the strength of an answer nobody could
+check.
+
 ## Deployment obligations
 
 Requirements that no code asserts and no test can fail on.  They are listed
