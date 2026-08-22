@@ -109,3 +109,10 @@ ubiquity container.  A synchronisation daemon relocates, evicts and
 dematerialises files under a writer that believes it owns them, which is INV-5
 with the operating system as the offending tool and no defensive coding
 position available.
+
+Note the scope: that is a rule about live session *directories*, not a rule
+against iCloud.  A sealed, verifiable archive of a session that is already
+closed is neither a directory nor open, and iCloud is the transport for exactly
+that — `docs/native/icloud-transfer.md`, decided 2026-08-21.  Recorded here
+because the clause above was read as the broader prohibition for most of a day,
+by way of a summary of it rather than the clause itself.
