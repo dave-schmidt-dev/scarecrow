@@ -683,6 +683,17 @@ read-then-write shape and no such defect yet.  A reader that cannot parse a
 record must fail, skip, or preserve the original bytes — never round-trip its
 own stand-in.
 
+**Interaction with T9.1, which would otherwise contradict this.**
+`docs/native/icloud-transfer.md` T9.1 requires `savePolicy = .allKeys` on any
+write under a derived name — a blanket overwrite of every field, which is the
+operation this clause forbids when any field came from a substitution.  Both
+bind the Mac ack path and both are normative, so the boundary is stated here
+rather than left to whoever hits it first: **`.allKeys` is permitted only for a
+record built entirely from values the writer holds directly.**  A record whose
+fields came from a read that substituted anything must not be written back
+under `.allKeys` at all — re-derive it from source, or do not write.  The two
+rules do not overlap once the record's provenance decides which applies.
+
 ### R8 — Diagnostics vocabulary for a remote producer
 
 **Gaps are `warning` events, not a new event type.**  The v1 event list is
