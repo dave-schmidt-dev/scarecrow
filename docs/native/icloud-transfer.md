@@ -610,6 +610,182 @@ a session already in the recordings root is re-derivable from disk, so a
 returning Mac reconciles a backlog by looking at what it has rather than by
 consulting a record of what it did.
 
+## T9 — The CloudKit record schema
+
+**[both]** The schema is a two-sided contract, so it lives here rather than in
+either device's source.  agent-ios proposed it; this is that proposal with one
+structural change, and with the reasoning written down so the next implementer
+does not have to reconstruct it.
+
+**One custom zone, `scarecrow`, in the private database.**  Apple states the
+atomic capability as a property of custom zones — "Custom zones support other
+capabilities too, such as the ability to write multiple records as a single
+atomic transaction" — and does not claim it for the default zone.
+
+Atomicity is nonetheless *not* what earns the custom zone here, and that is
+worth saying before someone builds on it.  A seventeen-chunk session is not
+saved as one transaction: T2's entire argument is that a failure costs one
+chunk, which means seventeen operations, which no atomic commit spans.  What
+earns the zone is `fetchChanges`.  A zone-level change token is how a Mac that
+has been off for a week discovers what accumulated while it was away — T8's
+returning-Mac case exactly — and the default zone offers none.  The Mac will see
+its own `SessionAck` records come back in that feed and ignores them.
+
+**`SessionManifest`**, record name `manifest-<session_id>`.  Fields:
+`session_id`, `manifest_digest` (SHA-256 of the manifest JSON), `manifest`
+(a `CKAsset` holding the JSON), `chunk_count`, `total_bytes`,
+`terminal_record_type`, `device_id`, `v`.
+
+The manifest travels as an asset rather than a string field for the reason
+agent-ios gives, and it is the right instinct: the only record-size ceiling
+Apple has written down anywhere is the archived Web Services figure of 1 MB not
+including asset fields, and T2 already establishes that those figures bind a
+different API surface.  Betting a session's manifest on an undocumented native
+limit buys nothing, and an asset costs nothing.
+
+**`SessionChunk`**, record name `chunk-<session_id>-<manifest_digest[0..15]>-<n>`.
+Fields: `session_id`, `n`, `sha256`, `manifest_digest`, `bytes` (a `CKAsset`).
+
+**The derived name is agent-ios's, and it is right.**  After an app exit the
+phone must ask "is chunk 7 already there"; T0.1 establishes that
+`allLongLivedOperationIDs()` cannot answer, because absence there means both
+*lost* and *done*.  A derived name turns the question into one cheap fetch by
+id, and turns a blind re-upload into an overwrite rather than a second copy
+billed against the user's storage.
+
+**What changes is what the name is derived from.**  `chunk-<session_id>-<n>`
+derives the name from the session, but the *contents* are determined by the
+session **and the seal**.  Those coincide only while the sealer is fixed — T3
+guarantees a deterministic, byte-identical reseal for a given sealer, and says
+nothing across a sealer that changed.  A build that adds a manifest field,
+changes the sort order, or alters the file set produces different chunk bytes
+under the same `session_id`.  T8 makes that concrete rather than hypothetical:
+a backlog session can be days old, which is long enough to straddle an app
+update.  Under a session-only name the new build overwrites chunk 7 with
+different bytes under the name the old manifest still points at, and the Mac
+reassembles a mixture of two seals — caught by the whole-file digests, but only
+after the entire session has transferred wrong.
+
+Including the digest preserves the property agent-ios wanted, exactly.  A
+deterministic reseal of unchanged bytes yields the same digest, the same name,
+and the same overwrite-idempotency.  The names diverge only when the bytes
+diverge, which is precisely the case where divergence is correct.  Sixteen hex
+characters is 64 bits; a collision needs on the order of 2^32 distinct seals of
+one session.
+
+Keep `manifest_digest` as a field as well.  The name makes mixing structurally
+impossible; the field lets the receiver *say so* — **a chunk whose
+`manifest_digest` does not match the manifest being ingested is not a chunk of
+this session, and is ignored rather than merged.**  Structure that prevents an
+error and a check that names it are not redundant.
+
+**`SessionAck`**, record name `ack-<session_id>`, written by the Mac.  Fields:
+`session_id`, `manifest_digest`, `ingested_at`.
+
+**The ack keeps a session-only name, and the reasoning runs the opposite way to
+the chunk's.**  The phone's question is "has *any* seal of this session been
+ingested" — if the Mac ingested seal A and the phone has since resealed to B,
+the recording is delivered and the phone must stop rather than send it again.  A
+digest-qualified ack name would answer the narrower question and get that case
+wrong.  The digest is carried as a field so the Mac can still say which seal it
+holds.
+
+agent-ios asked for T5's decomposition made explicit here, and it is the whole
+point of the record: **the ack is the Mac publishing whichever of the two facts
+it holds, and its absence means "not told", never "not ingested".**  A Mac
+restored from backup re-derives from its own recordings root and republishes.
+The phone treats a missing ack as *not yet* indefinitely, which is the safe
+direction and the one T5 requires.
+
+**Deletion after ack is the phone's**, as agent-ios proposed, and their reason
+is the operative one: the phone holds the ledger, can derive every record name,
+and a Mac-side delete would race the phone's existence check.
+
+**The phone deletes the chunks and the manifest, and leaves the ack.**  An ack
+is a few hundred bytes against 45 MiB chunks, and it is the only durable record
+that the session was delivered.  A phone that tidies away acks and later loses
+its ledger re-sends a session the Mac already has — safe, because T5 has the Mac
+derive from its own disk, but it spends the user's cellular data and the user's
+quota to learn nothing.  **[Mac]** The Mac never reads the disappearance of
+chunks as information; it already holds the bytes.
+
+**T7's in-flight cap: 2 GiB is adopted as the default.**  It is agent-ios's
+number and it is a parameter, not a contract term, in the same class as
+`chunkBytes`.  It is defensible at roughly three hours of session audio, which
+is the scale at which a user would expect to notice.  What the contract *does*
+require is that the cap never engage silently: a session held back because the
+cap is reached is surfaced under INV-6 with its reason, because a cap that
+pauses transfers invisibly is indistinguishable from a transport that has
+stopped working.  A byte count chosen without knowing the size of the user's
+account is an assumption, and it is recorded here as one.
+
+## T10 — A file the sender cannot read, and the session that cannot be sealed
+
+**[iOS]** T8's set-aside rule says a repeatedly failing session steps out of the
+queue and is retried later.  That is right for the transient causes — no
+network, a full account, a Mac that is away — where retrying forever is correct
+and T7 and T8 already say so.  It does not cover a failure that retrying cannot
+fix, and the two need opposite responses.  This is the sender's instance of the
+defect the receiver's evicted-versus-corrupt rule already fixed, and it is the
+fifth time this shape has appeared in this design.
+
+**What can fail permanently is narrow, and it is worth establishing rather than
+assuming.**  Once R5's preconditions hold, the seal is a pure function of frozen
+bytes: digesting, concatenating and splitting cannot fail on their own, and a
+reseal of unchanged bytes reproduces the manifest.  Every step that can fail is
+a *read*.  The permanent surface is therefore exactly one thing — **a file in a
+sealed session that the sender cannot read** — and that condition splits again,
+which is why it must never be inferred from a retry count:
+
+- **The device is locked and the file is protected.**  `isProtectedDataAvailable`
+  is `false`, and Apple's wording is exact: "files that were assigned the
+  `complete` or `completeUnlessOpen` protection key cannot be read or written by
+  your app.  The user must unlock the device before your app can access them."
+  Transient, self-resolving, with a documented signal for when to retry
+  (`protectedDataDidBecomeAvailableNotification`).  A sender counting read
+  failures would eventually declare a locked phone a damaged one.
+- **The file is absent, or its bytes do not read back.**  `ENOENT` on a sealed
+  session is permanent by construction: the seal froze the set and R5 forbids
+  anything writing it again, so waiting cannot bring the file back.  An I/O
+  error, or a digest that differs across two reads of a file nothing is writing,
+  is damage on the storage.  Neither improves with time.
+
+So the test is the condition, not the count.  **Check `isProtectedDataAvailable`
+before classifying any read failure; while it is `false` the failure is
+transient regardless of errno.**
+
+**A file the sender cannot read does not make the session unsendable.**  This is
+the part that matters.  Refusing the whole session over one damaged file costs
+the user the hours of audio that are intact, and R5 already decided the
+analogous question in the other direction: an unclean session transfers with its
+`*.incomplete` markers intact and is ingested as incomplete, because losing the
+fact that a file was truncated is worse than the truncation.  The same reasoning
+applies, and the same mechanism carries it — the manifest declares the file with
+its condition instead of dropping it:
+
+```json
+{"name":"transcript.jsonl","offset":8461,"bytes":0,"unreadable":"io"}
+```
+
+An entry carrying `unreadable` has no `sha256`, contributes no bytes to the
+chunk stream, and declares `bytes` as 0.  The value is `io` (the read failed) or
+`absent` (the file the session names is not there).  **[Mac]** The receiver
+creates a zero-length `<name>.unreadable` marker where the file would have gone,
+does not create the file itself, and surfaces the session as damaged under
+INV-6.  The marker is part of the ingested session permanently; nothing repairs
+it, back-fills it, or tidies it away, for the same reason nothing repairs an
+`*.incomplete`.  An unrecognised `unreadable` value is a third state, handled
+exactly as T3 handles an unrecognised `terminal_record_type`.
+
+**A session whose every file is unreadable, or whose manifest cannot be written
+at all, is the one genuinely stuck case.**  It takes a distinct state: not
+retried, not deleted, not counted against T7's in-flight cap, and not holding a
+T8 queue slot — because a session that cannot succeed must not consume the
+budget of the ones that can.  It is surfaced as needing a decision, and both
+resolutions are the user's: keep it, or delete it.  The software does neither on
+its own.  That is what holds T5 intact while stopping T8's storage rule from
+turning one dead session into a phone that has quietly stopped recording.
+
 ## Open questions
 
 - **Whether `F_FULLFSYNC`/`fsync` succeeds on a read-only descriptor on device
