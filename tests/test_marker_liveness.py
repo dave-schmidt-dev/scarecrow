@@ -428,3 +428,14 @@ def test_a_start_time_of_zero_protects_rather_than_reaps(session_dir):
 # consulted. The guard stays because `owner_create_time` is declared
 # `float | None` and passing a bool there is a type lie, not because a verdict
 # depends on it.
+
+# Also not closed, and not closeable here: a session *started after* a backward
+# clock step, in a launch that predates it. `adjust_proc_create_time` adds
+# `abs(diff)` in both of its branches, so that writer stores raw + step while a
+# reader started after the step recomputes raw. They disagree, the fall-through
+# above sends the question to the mtime rule, and the marker was written on the
+# stepped-back clock — so a step larger than the grace window still reads a live
+# session as stale. The field cannot fix this: no public psutil API exposes the
+# unadjusted value, and reading the private one on either side alone would
+# manufacture a mismatch on every ordinary session. Recorded so the next reader
+# knows the confirmer narrows this hazard rather than removing it.

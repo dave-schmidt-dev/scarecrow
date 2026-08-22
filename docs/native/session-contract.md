@@ -333,9 +333,13 @@ The marker gains an owner device:
  "owner_device": {"kind": "ios", "id": "<same opaque id as producer.device_id>"}}
 ```
 
-`session_is_live()` (`scarecrow/session.py`) is the canonical INV-5
-implementation and answers with a bare `os.kill(pid, 0)`.  That call has **no
-notion of which machine the PID came from**.  A PID is an identity only within
+`active_marker_liveness()` (`scarecrow/session.py`) is the canonical INV-5
+implementation; `session_is_live()` now answers the narrower question on top of
+it.  When this rule was written it answered with a bare `os.kill(pid, 0)`, and
+that is the baseline the argument below reasons from.  The local half has since
+been strengthened (see the note after R4.1) — but not in a way that rescues a
+foreign PID, because every strengthening still consults *this* kernel's process
+table.  That call has **no notion of which machine the PID came from**.  A PID is an identity only within
 one running kernel; carried across a device boundary it is just an integer that
 collides.  Evaluating a foreign PID locally fails in *both* directions, and
 both are real:
@@ -361,6 +365,13 @@ nor stale but *not evaluable*, and a not-evaluable marker:
 
 A marker with no `owner_device` is legacy and is evaluated as local, matching
 today's behaviour exactly.
+
+Mac-written markers additionally carry `owner_create_time`, the start time of
+the process that wrote them.  It is Mac-local and needs nothing from a producer:
+the field only ever *confirms* local ownership (a match short-circuits to live),
+and a marker without it — every marker an iPhone writes — behaves exactly as it
+did before the field existed.  It is listed here so a reader of this contract
+does not mistake an unfamiliar key for a producer obligation.
 
 #### R4.1 — Resolving the evaluating host's own id
 
