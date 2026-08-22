@@ -105,7 +105,12 @@ public struct MenuBarStatusView: View {
             Text(model.status.message)
                 .accessibilityIdentifier(SessionAccessibilityID.menuStatus)
             Divider()
-            Button(model.canStart ? "Start recording" : "Recording") {
+            // The label is what the button *is*, not what it does, once it is
+            // disabled -- but `canStart` is false in four phases, not one, so
+            // the old `: "Recording"` told a paused, degraded or post-processing
+            // session that it was recording. The menu bar is often the only
+            // surface up, so that was the whole of what the user was told.
+            Button(model.canStart ? "Start recording" : model.phase.displayName) {
                 model.startRecording()
             }
             .disabled(!model.canStart)

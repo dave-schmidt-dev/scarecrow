@@ -280,18 +280,144 @@ final class SessionModelTests: XCTestCase {
         XCTAssertEqual(model.status.severity, .warning)
     }
 
-    // Knowingly not pinned, and not a gap: `startRecording`'s
-    // `recoveryMessage = nil`. Removing it leaves every case green, but no test
-    // can reach it either, because the state it defends against is unreachable
-    // through the public API. `recoveryMessage` is set only by `markDegraded`,
-    // which moves the phase to `.degraded`; `canStart` is false there; and both
-    // doors out -- `recover()` and `finishPostProcessing()` -- clear the message
-    // on the way, while `markIdle()` is guarded out of `.degraded` entirely. So
-    // `recoveryMessage != nil && canStart` has no construction. The line stays
-    // as a belt on a transition that would otherwise depend on every future
-    // caller preserving that argument; it is recorded here so the next mutation
-    // sweep does not read it as an untested branch and invent a test that has to
-    // reach into the model to set up a state the model cannot enter.
+    // Knowingly not pinned by a mutant-killing case, and not a gap:
+    // `startRecording`'s `recoveryMessage = nil`. Removing it leaves every case
+    // green, but no test can reach it either, because the state it defends
+    // against -- `recoveryMessage != nil && canStart` -- has no construction
+    // through the public API. The line stays as a belt on a transition that
+    // would otherwise depend on every future caller preserving that argument.
+    //
+    // That used to be the whole entry, argued in prose right here, which is the
+    // weakest form the claim can take: a comment asserting a state is
+    // unreachable is checked by exactly nobody the day someone adds a
+    // transition, and it would keep asserting it while being wrong. The sweep
+    // below is the same argument as a computation.
+
+    /// Walks every state the public API can reach and asserts that none of them
+    /// offers Start while a recovery message is still showing.
+    ///
+    /// This is the executable form of the note above. It is a breadth-first
+    /// search over *abstract* states -- the pair (phase, is a recovery message
+    /// present) -- where each state is reached by replaying a path of public
+    /// calls against a fresh model.
+    ///
+    /// The abstraction is exact rather than merely convenient, and that is what
+    /// makes the walk a proof and not a sample: every guard in `SessionModel`
+    /// tests `phase` and nothing else, and every write to `recoveryMessage` is
+    /// either an unconditional nil or an unconditional message. So a successor's
+    /// pair is a function of its predecessor's pair and the call alone. Nothing
+    /// carried in `status` can change which pair comes next, so collapsing
+    /// `status` away discards no reachable state -- the search space really is
+    /// the 6x2 grid it walks, and running it to a fixpoint really does see
+    /// everything.
+    ///
+    /// Replaying from a fresh model instead of caching one model per state is
+    /// what makes the dedup sound: two paths agreeing on the pair are
+    /// interchangeable for every question asked here, and re-running the shorter
+    /// one is free at this size.
+    func testNoReachableStateOffersAStartWhileCarryingARecoveryMessage() {
+        struct Call {
+            let name: String
+            let apply: (SessionModel) -> Void
+        }
+        // Hand-maintained, and this is the sweep's one soft edge: a public
+        // mutator added to `SessionModel` and not added here is invisible to the
+        // walk, which would then report a smaller reachable set with nothing to
+        // signal it had missed a door. Swift offers no reflection over the
+        // methods of a non-`@objc` final class, so there is nothing to derive
+        // this list from. Add the call here in the edit that adds it to the
+        // model.
+        let calls: [Call] = [
+            Call(name: "markIdle()") { $0.markIdle() },
+            Call(name: "startRecording()") { $0.startRecording() },
+            Call(name: "pauseRecording()") { $0.pauseRecording() },
+            Call(name: "resumeRecording()") { $0.resumeRecording() },
+            Call(name: "stopRecording()") { $0.stopRecording() },
+            Call(name: "updateStatus(_:)") { $0.updateStatus("a routine notice") },
+            Call(name: "markDegraded(_:)") { $0.markDegraded("the capture device vanished") },
+            Call(name: "recover()") { $0.recover() },
+            Call(name: "beginPostProcessing()") { $0.beginPostProcessing() },
+            Call(name: "updatePostProcessing(progress:)") { $0.updatePostProcessing(progress: 0.5) },
+            Call(name: "finishPostProcessing()") { $0.finishPostProcessing() },
+        ]
+
+        func replay(_ path: [Int]) -> SessionModel {
+            let model = SessionModel()
+            for step in path { calls[step].apply(model) }
+            return model
+        }
+        func describe(_ path: [Int]) -> String {
+            path.isEmpty
+                ? "a fresh SessionModel"
+                : path.map { calls[$0].name }.joined(separator: " -> ")
+        }
+
+        // `SessionPhase` is Equatable but not Hashable, and widening a model's
+        // conformances to suit a test is the wrong direction; its index into
+        // `allCases` is a faithful stand-in that costs the model nothing.
+        struct State: Hashable {
+            let phase: Int
+            let carrying: Bool
+        }
+        func state(of model: SessionModel) -> State {
+            State(
+                phase: SessionPhase.allCases.firstIndex(of: model.phase) ?? -1,
+                carrying: model.recoveryMessage != nil
+            )
+        }
+
+        var shortestPath: [State: [Int]] = [state(of: SessionModel()): []]
+        var frontier: [[Int]] = [[]]
+        while !frontier.isEmpty {
+            let path = frontier.removeFirst()
+            for step in calls.indices {
+                let next = path + [step]
+                let reached = state(of: replay(next))
+                if shortestPath[reached] == nil {
+                    shortestPath[reached] = next
+                    frontier.append(next)
+                }
+            }
+        }
+
+        for (reached, path) in shortestPath where reached.carrying {
+            let model = replay(path)
+            XCTAssertFalse(
+                model.canStart,
+                "\(describe(path)) ends in \(model.phase) still showing a recovery "
+                    + "message while offering Start. startRecording() clears "
+                    + "recoveryMessage, so taking that door would erase the failure "
+                    + "without the user ever acknowledging it -- either close the "
+                    + "door, or make the clearing deliberate and pin it with a case."
+            )
+        }
+
+        let reachedPhases = Set(shortestPath.keys.map(\.phase))
+        let unreached = SessionPhase.allCases.enumerated()
+            .filter { !reachedPhases.contains($0.offset) }
+            .map { "\($0.element)" }
+        XCTAssertEqual(
+            unreached,
+            [],
+            "no sequence of public calls enters \(unreached). Either the phase is "
+                + "dead and should go, or the call that opens it is missing from "
+                + "this sweep's list -- in which case every other verdict here is "
+                + "drawn from a smaller state space than the model actually has."
+        )
+
+        let carryingPhases = Set(
+            shortestPath.keys.filter(\.carrying).map { "\(SessionPhase.allCases[$0.phase])" }
+        )
+        XCTAssertEqual(
+            carryingPhases,
+            ["degraded", "postprocessing"],
+            "a recovery message now survives into \(carryingPhases), and the note "
+                + "above this test describes a narrower model than the one that "
+                + "exists. This is a tripwire on that prose, not a rule about which "
+                + "phases may carry a message: if the new one is intended, say so "
+                + "there and widen this set."
+        )
+    }
 
     func testAccessibilityIdentifiersCoverReachableControlsAndStatus() {
         let identifiers = [
@@ -577,6 +703,30 @@ final class SessionModelTests: XCTestCase {
             \(reachabilityCases().count) have a reachability case. A new \
             identifier needs one, or nothing ever checks it is attached.
             """)
+    }
+
+    /// The menu bar extra is the only surface up when the window is closed, so
+    /// its record button is frequently the whole of what a user is told about
+    /// the session. Its label is *derived*, and a derived label can lie in
+    /// states nobody thought about when the expression was written.
+    ///
+    /// Asserted as an absence rather than by matching each expected label,
+    /// because the failure being guarded is specifically a claim of "Recording"
+    /// made by a session that is not recording. Pinning the exact string for
+    /// each phase would fail on any reword and pass on a reword that kept the
+    /// lie.
+    func testTheMenuBarNeverClaimsToBeRecordingWhenItIsNot() {
+        for phase in SessionPhase.allCases where phase != .recording {
+            let strings = reachableStrings(MenuBarStatusView(model: model(in: phase)))
+            XCTAssertFalse(
+                strings.contains("Recording"),
+                "the menu bar renders the bare word \"Recording\" in \(phase). "
+                    + "The record button labels itself from `canStart`, which is "
+                    + "false in every phase that is not .ready or .idle -- so "
+                    + "paused, degraded and post-processing sessions all inherit "
+                    + "the recording label. Derive the label from the phase."
+            )
+        }
     }
 
     private func model(in phase: SessionPhase) -> SessionModel {
