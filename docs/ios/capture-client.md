@@ -334,8 +334,9 @@ iCloud and none of it is being built.  What survives below survives because it
 was never about the transport.)
 
 **The upload does not need the app to be running, and that is the good news.**
-A `CKOperation` with `isLongLived` set is "an operation that continues to run
-after the user closes the app".  So the unattended case is not `BGProcessingTask`
+A `CKOperation` whose `Configuration.isLongLived` is set is "an operation that
+continues to run after the user closes the app" (the property directly on
+`CKOperation` is the deprecated spelling of the same thing).  So the unattended case is not `BGProcessingTask`
 scheduling an app that then races its own suspension; it is a save the CloudKit
 daemon finishes on its own.  `BGProcessingTaskRequest` remains useful for the
 work *around* the upload — sealing, chunking, digesting — and its terms are
@@ -364,6 +365,20 @@ time according to battery level and other factors. On iPhone, discretionary
 activities pause when the device is in Low Power Mode."  An overnight upload
 that never runs because the phone was in Low Power Mode is a condition the user
 can act on and INV-6 says to surface, not a failure to retry into silence.
+
+**Cellular is allowed, and `allowsCellularAccess` is still assigned
+explicitly.**  David's call: the toggle restricts an upload to Wi-Fi rather than
+opting into cellular, so the default is permissive.  The property is set at the
+construction site anyway — Apple documents no default for it, and an
+undocumented default deciding whether a background daemon spends metered data is
+a defect whichever way it currently points.  Two clauses follow from the
+permissive default rather than decorating it: the Wi-Fi-only toggle has to be
+reachable *before* the first large transfer, since a setting found while
+investigating where the data went was never offered as a choice; and the volume
+sent over cellular is surfaced, because consenting to cellular upload is not
+consenting to an unbounded number of gigabytes.  That is the mirror of the Low
+Power Mode stall above — there, work silently not happening; here, work silently
+happening — and INV-6 covers both.
 
 **The data-protection class binds the daemon, not just the app.**  A `CKAsset`
 holds a `fileURL`, and CloudKit reads that file when the save executes — which,
@@ -451,6 +466,17 @@ completed `fsync`, and without the sync in the middle two equal counts are two
 reads of one cached value.  A check that did not run must not be spelled the
 same way as a check that passed.
 
+The staging root carries the recordings' own protection class and backup
+exclusion, applied to an already-existing directory too, for the same reason
+`RecordingsLocation` does it: a staged chunk is verbatim recording bytes in a
+second location, and a second location with a weaker class undoes the class
+decision without changing it anywhere it is written down.  Chunk files are
+`0o600` rather than the directory's `0o700` — an execute bit on a data file is a
+permission nobody needs and therefore nobody notices.  A session's staging
+directory is removed once it holds no chunks: an empty directory leaks nothing,
+but a phone carrying a hundred of them reads — to a sweep, to a support log, to
+the next author — as a hundred transfers still in flight.
+
 **Where the session lives already satisfies the harder half of retention.**
 Recordings are in Application Support, not Caches or `tmp`, so the system does
 not reclaim them under storage pressure; keeping a session until the receiver
@@ -515,7 +541,7 @@ second of every session disappears.
 
 ## What is proven, and what is not
 
-Proven, headless, on the iPhone 17 simulator — 108 tests, one skipped:
+Proven, headless, on the iPhone 17 simulator — 111 tests, two skipped:
 
 - framing, timestamps, epochs, discontinuity classification, losslessness
 - WAV bytes, RIFF header, `.incomplete` lifecycle, transactional start, stop
@@ -530,6 +556,8 @@ Proven, headless, on the iPhone 17 simulator — 108 tests, one skipped:
   multiple that must not gain an empty tail chunk, reassembly back to the
   declared per-file digests, and the refusals for a held session, a
   subdirectory, a file edited after sealing and a file truncated after it
+- the staging root's posture, its separation from the recordings root, chunk
+  file modes, and the pruning of a session's staging directory once empty
 - concurrent `enqueue` from eight threads against a deliberately tiny queue,
   asserting the conservation law (written + dropped == submitted) rather than
   a scheduling-dependent drop count — clean under Thread Sanitizer
@@ -548,6 +576,13 @@ Proven, headless, on the iPhone 17 simulator — 108 tests, one skipped:
   app exits it is chosen for
 - background task scheduling: the simulator returns `unavailable` for it,
   so nothing about unattended upload is testable here
+- R5 clause 4's `F_FULLFSYNC`/`fsync` on a read-only descriptor: it succeeds
+  here, and a simulator's file system is not APFS on a device.  If it fails
+  there, every file is `stabilityUncheckable` and nothing transfers — a loud
+  failure rather than a silent one, but still unproven
+- the protection class of the staging root itself: the simulator reports no
+  class, so that one assertion skips.  Its siblings — backup exclusion, and the
+  root not sitting under the recordings root — run
 
 Per the repo's commit discipline, changes touching hardware behaviour are not
 complete until validated in a live session on a device.  Green simulator tests
