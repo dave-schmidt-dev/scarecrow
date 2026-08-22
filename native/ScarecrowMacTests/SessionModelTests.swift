@@ -2,6 +2,16 @@ import SwiftUI
 import XCTest
 @testable import ScarecrowMac
 
+extension View {
+    /// This view's body, or nil if it has none to give.
+    ///
+    /// SwiftUI's primitives (`Text`, `Button`, `Image`) declare `Body == Never`
+    /// and trap with "body was called on a primitive View" if it is accessed.
+    /// The guard is a type comparison rather than a cast because the trap is a
+    /// fatalError, not a throw -- there is nothing to catch.
+    fileprivate var probeBody: Any? { Body.self == Never.self ? nil : body }
+}
+
 @MainActor
 final class SessionModelTests: XCTestCase {
     func testInitialReadinessAndIdleTransition() {
@@ -163,6 +173,200 @@ final class SessionModelTests: XCTestCase {
     /// Builds a model in `phase`, and fails rather than returning the wrong one.
     /// A helper that silently produced the wrong state would make every
     /// assertion below a statement about something else.
+    // MARK: - Accessibility identifier attachment
+    //
+    // `testAccessibilityIdentifiersCoverReachableControlsAndStatus` (above)
+    // asserts the constants are unique and correctly prefixed. That is worth
+    // keeping and is NOT what these test: it passes unchanged if
+    // `ScarecrowViews.swift` attaches none of them, because it only ever looks
+    // at the constants, never at a view.
+    //
+    // These walk the constructed view value instead. `.accessibilityIdentifier`
+    // wraps its view in `ModifiedContent<_, AccessibilityAttachmentModifier>`
+    // and stores the string inside the modifier, so reflection finds it -- and
+    // stops finding it the moment the modifier is deleted. That is attachment
+    // observed rather than assumed, without a UI test target.
+    //
+    // Deliberately not a source grep over ScarecrowViews.swift. A grep proves a
+    // line of text exists; it goes green for an identifier attached to a view
+    // that was never placed in the hierarchy, or one commented out on the line
+    // below. The walk starts at the top-level view a person actually sees, so
+    // what it reports is reachability.
+
+    /// Every string reachable from `view`, following nested view bodies.
+    ///
+    /// The body recursion is what makes this reach the controls at all:
+    /// `SessionControls` is `private`, so `@testable` cannot construct it and
+    /// there is no way to assert on it directly. Descending through
+    /// `SessionView`'s body reaches it anyway, and asserts the stronger
+    /// property in passing -- not "this private view carries an identifier" but
+    /// "this identifier is reachable from the window".
+    private func reachableStrings(_ view: some View) -> Set<String> {
+        var found = Set<String>()
+        Self.walk(view, depth: 0, into: &found)
+        return found
+    }
+
+    private static func walk(_ value: Any, depth: Int, into found: inout Set<String>) {
+        // Generous, because the cost of being wrong is asymmetric: an
+        // identifier sits ~5 levels under its own ModifiedContent, and nesting
+        // one view inside another adds several more, so a tight cap truncates
+        // and reads as "not attached". An earlier draft capped at 14 and
+        // reported exactly that for a view that was fine.
+        //
+        // Not asserted on, which was tried and reverted: the cap is reached on
+        // every ordinary run, because the walk also descends into Combine
+        // publishers and layout internals that go deeper than any view
+        // structure and can hold no identifier. Failing when it is reached
+        // turned all four of these red at once. It bounds recursion; it is not
+        // an error condition, and the missing-identifier message below carries
+        // the warning instead.
+        guard depth <= 60 else { return }
+        if let string = value as? String {
+            found.insert(string)
+            return
+        }
+        // Primitives (Text, Button, ...) declare `Body == Never` and trap at
+        // runtime if `body` is touched, so the type check has to happen before
+        // the access, not inside a `try?`.
+        if let view = value as? any View, let body = view.probeBody {
+            walk(body, depth: depth + 1, into: &found)
+        }
+        for child in Mirror(reflecting: value).children {
+            walk(child.value, depth: depth + 1, into: &found)
+        }
+    }
+
+    /// Just the accessibility identifiers among them.
+    private func identifiers(_ view: some View) -> Set<String> {
+        reachableStrings(view).filter {
+            $0.hasPrefix("session-") || $0.hasPrefix("menu-") || $0.hasPrefix("settings-")
+        }
+    }
+
+    /// Where each identifier should appear, and where it must not.
+    ///
+    /// `absentIn` is the half that gives this teeth. Without it a view that
+    /// attached every control unconditionally -- offering Pause during
+    /// playback, Recover when nothing is broken -- would satisfy every
+    /// present-case here.
+    private struct Reachability {
+        let identifier: String
+        let presentIn: () -> Set<String>
+        let absentIn: (() -> Set<String>)?
+    }
+
+    private func reachabilityCases() -> [Reachability] {
+        func session(_ phase: SessionPhase) -> () -> Set<String> {
+            { self.identifiers(SessionView(model: self.model(in: phase))) }
+        }
+        func menu(_ phase: SessionPhase) -> () -> Set<String> {
+            { self.identifiers(MenuBarStatusView(model: self.model(in: phase))) }
+        }
+        return [
+            // Always offered; `.disabled()` governs whether they are usable,
+            // which is a separate property from being present and labelled.
+            .init(identifier: SessionAccessibilityID.start,
+                  presentIn: session(.ready), absentIn: nil),
+            .init(identifier: SessionAccessibilityID.stop,
+                  presentIn: session(.recording), absentIn: nil),
+            .init(identifier: SessionAccessibilityID.phase,
+                  presentIn: session(.ready), absentIn: nil),
+            .init(identifier: SessionAccessibilityID.status,
+                  presentIn: session(.ready), absentIn: nil),
+            .init(identifier: SessionAccessibilityID.menuStatus,
+                  presentIn: menu(.ready), absentIn: nil),
+            .init(identifier: SessionAccessibilityID.menuRecord,
+                  presentIn: menu(.ready), absentIn: nil),
+            .init(identifier: SessionAccessibilityID.menuStop,
+                  presentIn: menu(.recording), absentIn: nil),
+            .init(identifier: SessionAccessibilityID.recordingsDirectory,
+                  presentIn: { self.identifiers(SettingsView(model: self.model(in: .ready))) },
+                  absentIn: nil),
+
+            // Offered only in the state that can act on them.
+            .init(identifier: SessionAccessibilityID.pause,
+                  presentIn: session(.recording), absentIn: session(.paused)),
+            .init(identifier: SessionAccessibilityID.resume,
+                  presentIn: session(.paused), absentIn: session(.recording)),
+            .init(identifier: SessionAccessibilityID.recover,
+                  presentIn: session(.degraded), absentIn: session(.recording)),
+            .init(identifier: SessionAccessibilityID.menuPause,
+                  presentIn: menu(.recording), absentIn: menu(.paused)),
+            .init(identifier: SessionAccessibilityID.menuResume,
+                  presentIn: menu(.paused), absentIn: menu(.recording)),
+            // `stopRecording()` is the only transition that sets a progress
+            // value, and `markDegraded` the only one that sets a recovery
+            // message -- so these two ride on phase without being phase.
+            .init(identifier: SessionAccessibilityID.progress,
+                  presentIn: session(.postprocessing), absentIn: session(.recording)),
+            .init(identifier: SessionAccessibilityID.recoveryMessage,
+                  presentIn: session(.degraded), absentIn: session(.recording))
+        ]
+    }
+
+    func testEveryIdentifierIsAttachedInTheStateThatOffersIt() {
+        for reachability in reachabilityCases() {
+            XCTAssertTrue(
+                reachability.presentIn().contains(reachability.identifier),
+                """
+                \(reachability.identifier) is declared but not reachable in the \
+                state that offers it. Either the .accessibilityIdentifier is \
+                gone from ScarecrowViews.swift, or the control it labels is no \
+                longer in the hierarchy. If the modifier is plainly still \
+                there, suspect the walk's depth cap before suspecting SwiftUI: \
+                deeper nesting pushes an identifier past 60 levels and this \
+                reads exactly the same as absence.
+                """)
+        }
+    }
+
+    func testConditionalControlsAreNotOfferedInStatesThatCannotActOnThem() {
+        for reachability in reachabilityCases() {
+            guard let absentIn = reachability.absentIn else { continue }
+            XCTAssertFalse(
+                absentIn().contains(reachability.identifier),
+                """
+                \(reachability.identifier) is reachable in a state that cannot \
+                act on it -- the control is attached unconditionally where it \
+                should be behind a model check.
+                """)
+        }
+    }
+
+    func testEveryDeclaredIdentifierHasAReachabilityCase() {
+        // Source-read on purpose, and only for this one property. Attachment is
+        // tested above by walking a real view; completeness cannot be, because
+        // a caseless enum's static lets are not enumerable at runtime, so a
+        // constant added without a case here would simply never be looked for
+        // and every test above would stay green. The declaration site is the
+        // only thing that knows the full set.
+        let views = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()          // ScarecrowMacTests
+            .deletingLastPathComponent()          // native
+            .appendingPathComponent("ScarecrowCore/SessionModel.swift")
+        guard let source = try? String(contentsOf: views, encoding: .utf8) else {
+            return XCTFail("could not read SessionModel.swift at \(views.path)")
+        }
+        guard let enumBody = source
+            .components(separatedBy: "public enum SessionAccessibilityID {").last?
+            .components(separatedBy: "\n}").first
+        else { return XCTFail("SessionAccessibilityID is no longer a simple enum block") }
+
+        let declared = enumBody
+            .components(separatedBy: .newlines)
+            .filter { $0.contains("public static let") }
+            .count
+        XCTAssertGreaterThan(declared, 0, "parsed the enum but found no constants")
+        XCTAssertEqual(
+            declared, reachabilityCases().count,
+            """
+            SessionAccessibilityID declares \(declared) identifiers but only \
+            \(reachabilityCases().count) have a reachability case. A new \
+            identifier needs one, or nothing ever checks it is attached.
+            """)
+    }
+
     private func model(in phase: SessionPhase) -> SessionModel {
         let model = SessionModel()
         switch phase {
