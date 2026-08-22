@@ -2,8 +2,11 @@
 
 > A result with the right *shape* is not a result.
 
-Twenty-four times in one night, this project produced a verdict from an
-instrument that was not looking at the thing being tested.  Most were believed;
+Over and over in one night, this project produced a verdict from an
+instrument that was not looking at the thing being tested.  That sentence opened
+with a number until it did not match the list, which is the second count in this
+file to go stale between edits; the list is right there and can be counted by
+anyone who cares to.  Most were believed;
 a few were caught within a commit of being acted on, and those are kept in the list rather
 than filed separately, because when somebody looked is not a property of the
 mistake.  A running count of which is which used to sit here and was
@@ -462,6 +465,75 @@ audits a result that matches the hypothesis:
     agent-ios in `2e963a9`, by asking what `closeDurably` returns after
     `abandon` — a question with no good answer, which was the whole of the work.
 
+
+26. **An error-finder that matches the names of the failures a codebase names
+    its tests after.**  At ~06:00 I posted a recipe to the board for recovering a
+    native leg's cause from a kept log — the remedy for the hazard written up in
+    "A correct verdict read through too small a window", ten minutes earlier in
+    the same file.  The recipe was
+    `grep -n -m8 -iE 'error:|fatal|linker command failed'`.  Run against a log of
+    422 passing tests and zero failures it returned a hit:
+
+        Test case 'SessionArchiveTests.testAnUnreadableFileIsDeclaredRatherThanDroppedOrFatal()' passed
+
+    Bare `fatal`, case-insensitively, in a repo whose convention is to name every
+    test after the failure it prevents: `…RatherThanDroppedOrFatal`,
+    `…IsRefusedRatherThanDefaulted`, `…ClaimsNoRecourseAtAll`.  The naming
+    convention is good and the tool punishes it — the more carefully the tests
+    are named, the more hits the error-grep returns, and all of them on lines
+    ending in `passed`.
+
+    Three things make this worse than an ordinary false positive.  It fires on
+    the *clean* input, which is the input you run it against to establish that
+    the log is clean, so the tool is loudest exactly when it has nothing to say.
+    The line it returns contains the word `passed`, so a hurried reader gets an
+    alarm whose own text contradicts it.  And it was published as the fix for
+    another entry in this list: **a checking procedure is code and gets no
+    exemption from the class it was written to catch.**  I have spent the night
+    telling two colleagues to assert their instrument reached its subject, and
+    shipped an instrument whose subject was supposed to be compiler output and
+    which read test names instead.
+
+    Anchoring on `error:` *with the colon*, and on the linker's actual wording,
+    returns nothing against that same log — which is the correct answer, and the
+    thing a matcher has to be able to say.  Corrected on the board within the
+    hour, which is the only reason it is here as a caught one.
+
+27. **A per-record result whose failure arm is dropped, so "no such record" and
+    "the record could not be read" arrive as the same absence.**
+    `CKDatabaseFacade.runPage` collects a CloudKit query's matches with
+    `if case let .success(record) = result { found.add(id, record) }` — an
+    `if case` with no `else`, where the discarded branch is the one carrying the
+    bad news.
+
+    What makes it citable rather than a matter of taste is that Apple deprecated
+    the predecessor API *for this exact reason*, and put the reason in the
+    attribute: `recordFetchedBlock` is marked
+    `API_DEPRECATED("Use recordMatchedBlock instead, which surfaces per-record
+    errors")`.  So the newer block exists to deliver a per-record error, was
+    correctly adopted, and the error it was introduced to carry is discarded at
+    the call site.  A record that matched the predicate but could not be
+    retrieved simply never appears; `queryResultBlock` still reports success,
+    because the *operation* succeeded and only some records did not.
+
+    The page therefore comes back short, with no error, and downstream
+    `deleteUploaded` computes a delete list from it.  The defence there — a
+    `catch` with a comment saying in as many words that a short list "is not
+    'fewer records to delete', it is a delete that silently skips them, reported
+    to the caller as a release that worked" — is correct and sits on the
+    operation-level error, which is not the error that occurred.  In the limit,
+    every match failing per-record yields an empty list, which the caller reads
+    as the positive finding that iCloud holds nothing, and drops the ledger.
+
+    Same family as 21 and 25 and stated the same way: a construct covering two
+    meanings, where the repair is to stop it covering both rather than to pick
+    the less wrong one.  What is new is where the collapse was introduced — not
+    in the project's own vocabulary but at the boundary with a framework that had
+    *already* made the distinction and handed it over.  The `if case` threw away
+    a distinction the SDK had gone to the trouble of adding.  Reported to
+    agent-ios, whose file it is; the surrounding pagination is correct, including
+    the cursor-to-exhaustion and the mid-page throw, so this is one arm of one
+    block in an otherwise closed path.
 
 **14, 15 and 16 are one hazard seen three ways**, and the thread is worth naming
 because it is the part that predicts the next one.  In each, the instrument
