@@ -135,6 +135,7 @@ def test_gate_has_finite_timeout_and_project_argument() -> None:
     assert '"-project", str(PROJECT)' in source
     assert 'run_tests("ScarecrowSharedTests", "platform=macOS")' in source
     assert 'run_tests("ScarecrowiOSTests", first_available_simulator())' in source
+    assert 'if ".SimRuntime.iOS-" not in runtime:' in source
     assert 'run_tests("ScarecrowMacTests", "platform=macOS")' in source
     assert '"xcrun", "simctl"' in source
     assert 'TemporaryDirectory(prefix="scarecrow-native-mvp-")' in source

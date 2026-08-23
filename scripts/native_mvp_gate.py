@@ -82,6 +82,8 @@ def first_available_simulator() -> str:
         raise SystemExit(result.returncode)
     devices = json.loads(result.stdout).get("devices", {})
     for runtime in sorted(devices, reverse=True):
+        if ".SimRuntime.iOS-" not in runtime:
+            continue
         for device in devices[runtime]:
             if device.get("isAvailable") and device.get("udid"):
                 progress(f"using iOS Simulator {device.get('name', device['udid'])}")

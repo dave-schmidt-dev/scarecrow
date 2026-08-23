@@ -1,0 +1,163 @@
+import CryptoKit
+import Foundation
+@testable import ScarecrowShared
+import XCTest
+import ScarecrowiOS
+
+@MainActor
+final class ScarecrowiOSTests: XCTestCase {
+    final class Account: ScarecrowiOSAccountProviding {
+        var state: ScarecrowiOSAccountState
+        init(_ state: ScarecrowiOSAccountState) { self.state = state }
+        func accountState() async -> ScarecrowiOSAccountState { state }
+    }
+
+    final class Microphone: ScarecrowiOSMicrophoneProviding {
+        var state: ScarecrowiOSMicrophoneState
+        init(_ state: ScarecrowiOSMicrophoneState) { self.state = state }
+        func currentState() -> ScarecrowiOSMicrophoneState { state }
+        func requestAccess() async -> ScarecrowiOSMicrophoneState { state }
+    }
+
+    final class Recorder: ScarecrowiOSAudioRecording {
+        private(set) var isRecording = false
+        private let url: URL
+        private(set) var stopCount = 0
+
+        init(url: URL) { self.url = url }
+
+        func start() throws {
+            isRecording = true
+        }
+
+        func stop() {
+            guard isRecording else { return }
+            isRecording = false
+            stopCount += 1
+            try? Data([82, 73, 70, 70, 1, 2, 3, 4]).write(to: url, options: .atomic)
+        }
+    }
+
+    final class RecorderFactory: ScarecrowiOSAudioRecorderProviding {
+        private(set) var lastRecorder: Recorder?
+        func makeRecorder(at url: URL) throws -> any ScarecrowiOSAudioRecording {
+            let recorder = Recorder(url: url)
+            lastRecorder = recorder
+            return recorder
+        }
+    }
+
+    final class Uploader: @unchecked Sendable, ScarecrowiOSUploadProviding {
+        enum Behavior: Equatable {
+            case succeed
+            case failOnce
+        }
+
+        var behavior: Behavior
+        private(set) var calls: [(sessionID: String, byteCount: Int64, digest: String, recorderWasClosed: Bool)] = []
+        private(set) var progressPhases: [ScarecrowProgress.Phase] = []
+
+        init(_ behavior: Behavior) { self.behavior = behavior }
+
+        func upload(
+            sessionID: String,
+            createdAt: Date,
+            audioURL: URL,
+            manifestURL: URL,
+            byteCount: Int64,
+            audioSHA256: String,
+            onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
+        ) async throws -> ScarecrowUploadResult {
+            let data = try Data(contentsOf: audioURL)
+            let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            calls.append((sessionID, byteCount, audioSHA256, true))
+            let phases: [ScarecrowProgress.Phase] = [.validating, .stagingManifest, .savingChunk, .savingManifest, .complete]
+            for phase in phases {
+                progressPhases.append(phase)
+                onProgress(.init(phase: phase, message: phase.rawValue, fraction: 0.5))
+            }
+            if behavior == .failOnce {
+                behavior = .succeed
+                throw ScarecrowCloudError.transport("offline")
+            }
+            XCTAssertEqual(Int64(data.count), byteCount)
+            XCTAssertEqual(actual, audioSHA256)
+            return .init(
+                sessionID: sessionID,
+                manifestDigest: actual,
+                chunkRecordName: "chunk-(sessionID)-(actual.prefix(16))-0",
+                manifestRecordName: "manifest-(sessionID)")
+        }
+    }
+
+    private func makeModel(
+        accountState: ScarecrowiOSAccountState = .available,
+        microphoneState: ScarecrowiOSMicrophoneState = .authorized,
+        uploader: Uploader,
+        factory: RecorderFactory = RecorderFactory(),
+        directory: URL? = nil
+    ) -> (ScarecrowiOSViewModel, RecorderFactory, URL) {
+        let directory = directory ?? FileManager.default.temporaryDirectory
+            .appendingPathComponent("scarecrow-ios-tests-(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let model = ScarecrowiOSViewModel(
+            account: Account(accountState),
+            microphone: Microphone(microphoneState),
+            recorderFactory: factory,
+            uploader: uploader,
+            fileDirectory: directory,
+            sessionIDProvider: { "stable-session" },
+            dateProvider: { Date(timeIntervalSince1970: 100) })
+        return (model, factory, directory)
+    }
+
+    func testUnavailableAccountBlocksRecordingWithActionableError() async {
+        let uploader = Uploader(.succeed)
+        let (model, _, directory) = makeModel(accountState: .unavailable, uploader: uploader)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await model.refreshPreflight()
+        model.startRecording()
+        XCTAssertEqual(model.captureState, .failure(message: "Sign in to iCloud before recording."))
+        XCTAssertFalse(model.isReadyToRecord)
+    }
+
+    func testDeniedMicrophoneBlocksRecording() async {
+        let uploader = Uploader(.succeed)
+        let (model, _, directory) = makeModel(microphoneState: .denied, uploader: uploader)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await model.refreshPreflight()
+        model.startRecording()
+        XCTAssertEqual(model.captureState, .failure(message: "Microphone access is required. Use Allow Microphone, then try again."))
+    }
+
+    func testHardStopClosesBeforeHashAndUpload() async {
+        let uploader = Uploader(.succeed)
+        let (model, factory, directory) = makeModel(uploader: uploader)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await model.refreshPreflight()
+        model.startRecording()
+        XCTAssertEqual(model.captureState, .recording)
+        await model.hardStopNowForTesting()
+        XCTAssertEqual(factory.lastRecorder?.stopCount, 1)
+        XCTAssertFalse(factory.lastRecorder?.isRecording ?? true)
+        XCTAssertEqual(model.captureState, .success(sessionID: "stable-session"))
+        XCTAssertEqual(uploader.calls.count, 1)
+        XCTAssertEqual(uploader.calls.first?.sessionID, "stable-session")
+    }
+
+    func testRetryUsesStableSessionIDAndSurfacesProgress() async {
+        let uploader = Uploader(.failOnce)
+        let (model, _, directory) = makeModel(uploader: uploader)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await model.refreshPreflight()
+        model.startRecording()
+        await model.stopRecordingAndUpload()
+        XCTAssertTrue(model.canRetry)
+        XCTAssertEqual(model.progress?.phase, .complete)
+        await model.retryUpload()
+        XCTAssertEqual(model.captureState, .success(sessionID: "stable-session"))
+        XCTAssertEqual(uploader.calls.map(\.sessionID), ["stable-session", "stable-session"])
+        let expected: [ScarecrowProgress.Phase] = [.validating, .stagingManifest, .savingChunk, .savingManifest, .complete]
+        XCTAssertEqual(uploader.progressPhases, expected + expected)
+    }
+}
