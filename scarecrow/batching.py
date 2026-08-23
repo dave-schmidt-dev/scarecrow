@@ -836,10 +836,12 @@ class BatchCoordinator:
         false positives at 95% speech retention), while PEAK leaks ~2% of
         bleed through at the same granularity.
 
-        At the shipped default (``VAD_MIC_ABS_ENERGY_FLOOR`` = 0.0) this is
-        a true no-op: a MEAN of non-negative RMS values is always >= 0.0,
-        so ``mean_energy < 0.0`` can never be true — see the field's own
-        docstring in config.py (A1.2).
+        At the shipped default (``VAD_MIC_ABS_ENERGY_FLOOR`` = 0.002) this
+        is an active gate: buffers whose MEAN energy is below 0.002 are
+        suppressed as near-silence (A2.6). ``0.0`` is the disable override
+        — a MEAN of non-negative RMS values is always >= 0.0, so
+        ``mean_energy < 0.0`` can never be true. See the field's own
+        docstring in config.py.
 
         Returns *audio* unchanged if it should be submitted, or ``None``
         if it should be suppressed — callers must treat a ``None`` return

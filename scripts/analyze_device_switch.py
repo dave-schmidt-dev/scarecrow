@@ -17,7 +17,8 @@ Answers the questions TASKS.md leaves open, from one recorded session:
 
 Reads ``transcript.jsonl`` alone — ``device_switch_gap`` events already bracket
 each transition (``phase=start``/``phase=end`` sharing a ``gap_id``), so no
-debug.log correlation is needed.
+``.logs/scarecrow.log`` correlation is needed (legacy runs used
+``~/.cache/scarecrow/debug.log``).
 
 Deliberately reports measurements, not verdicts: it prints every mic/sys pair's
 overlap score near a switch and lets the reader judge. A baked-in threshold

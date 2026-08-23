@@ -237,7 +237,8 @@ class SystemAudioCapture:
 
     @property
     def disk_write_failed(self) -> bool:
-        """True if a sys-audio disk write failed or the writer hung on stop()."""
+        """True if a sys-audio disk write or SoundFile close failed, or the
+        writer hung on stop()."""
         return self._disk_write_failed
 
     @property
@@ -618,7 +619,9 @@ class SystemAudioCapture:
             self._writer_crashed = True
             log.exception("Writer thread crashed")
         finally:
-            # Writer is the SOLE owner of the SoundFile handle (INV-2)
+            # Writer is the SOLE owner of the SoundFile handle (INV-2).
+            # A close exception is a disk-write/capture failure (INV-6), not
+            # a clean completion — surface it the same way as a write error.
             closed_ok = True
             if self._sound_file is not None:
                 try:
@@ -626,6 +629,7 @@ class SystemAudioCapture:
                 except Exception:
                     closed_ok = False
                     self._close_failed = True
+                    self._disk_write_failed = True
                     log.exception("Failed to close sound file")
                 self._sound_file = None
             if closed_ok and not self._writer_crashed:

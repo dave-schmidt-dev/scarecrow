@@ -193,10 +193,12 @@ class Config:
     # Absolute per-buffer aggregate-energy floor for the mic gate (Cluster 2
     # Task A1.2). Wired into gating logic by A1.3 (batching.py's
     # ``BatchCoordinator._mic_abs_floor_gate_helper``, mic-side mirror of
-    # the sys ``_sys_gate_helper`` from B1.3). Default 0.0 is a true no-op:
-    # drained-buffer RMS energy is always >= 0, so a floor of 0.0 can never
-    # reject a buffer regardless of which per-buffer aggregate statistic
-    # the gate compares against it -- the default ships inert.
+    # the sys ``_sys_gate_helper`` from B1.3). The shipped default ``0.002``
+    # is an *active* gate (A1.4/A1.5 measurement, A2.6 activation): buffers
+    # whose MEAN chunk energy is below this floor are suppressed as
+    # near-silence. ``0.0`` is the disable override — drained-buffer RMS is
+    # always >= 0, so a floor of 0.0 never rejects a buffer. Do not describe
+    # 0.002 as inert; that was the pre-activation default.
     # A0.5a's energy-separability diagnostic (fixed-window, length-matched
     # control, see scripts/fixtures/aec-corpus/A0.5a-energy-separability-
     # verdict.md) found per-buffer MEAN energy separates continuous AEC

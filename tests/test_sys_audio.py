@@ -410,3 +410,21 @@ def test_aggregate_rate_is_explicit_and_preserved(output_path: Path, mock_sf) ->
     assert mock_sf[0].SoundFile.call_args.kwargs["samplerate"] == 44100
     assert capture.buffer_seconds == pytest.approx(441 / 44100)
     assert mock_file.close.call_count == 1
+
+
+def test_sys_soundfile_close_exception_is_disk_write_failure(
+    output_path: Path, mock_sf
+) -> None:
+    """A SoundFile.close() exception is a visible capture failure, not a
+    clean completion (INV-1 / INV-6)."""
+    _, mock_file = mock_sf
+    mock_file.close.side_effect = OSError("flush failed")
+    capture = _make_capture(output_path)
+    capture.start()
+    capture.ingest_frames(np.zeros(1024, dtype=np.float32))
+    capture.stop()
+
+    assert capture.disk_write_failed is True
+    assert capture.is_durably_closed is False
+    marker = output_path.with_name(output_path.name + ".incomplete")
+    assert marker.exists(), "Marker must persist after a failed close"

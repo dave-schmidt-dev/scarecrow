@@ -91,9 +91,10 @@ def test_main_finally_uses_app_cleanup_hook(tmp_path: Path) -> None:
     with (
         # main() now chmods the recordings root/library + debug.log (Task
         # 5.2) — isolate to tmp_path so this doesn't touch the real
-        # ~/recordings or ~/.cache/scarecrow on the machine running tests.
+        # ~/recordings or <repo>/.logs on the machine running tests.
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
+        patch("scarecrow.__main__._project_root", return_value=tmp_path),
         patch("scarecrow.audio_tap.create_mic_tap_aggregate", return_value=None),
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
@@ -139,6 +140,7 @@ def test_main_registers_sigterm_handler_that_triggers_cleanup(tmp_path: Path) ->
     with (
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
+        patch("scarecrow.__main__._project_root", return_value=tmp_path),
         patch("scarecrow.audio_tap.create_mic_tap_aggregate", return_value=None),
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
@@ -197,6 +199,7 @@ def test_main_builds_mic_tap_aggregate_before_scarecrow_app(tmp_path: Path) -> N
     with (
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
+        patch("scarecrow.__main__._project_root", return_value=tmp_path),
         patch(
             "scarecrow.audio_tap.create_mic_tap_aggregate",
             side_effect=_fake_create_mic_tap,
@@ -240,6 +243,7 @@ def test_main_warns_when_sys_audio_creation_fails(
         patch("sys.argv", ["scarecrow"]),
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
+        patch("scarecrow.__main__._project_root", return_value=tmp_path),
         patch("scarecrow.audio_tap.create_mic_tap_aggregate", return_value=None),
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
@@ -270,6 +274,7 @@ def test_main_no_sys_audio_still_prebuilds_aec_aggregate_without_sys_warning(
         patch("sys.argv", ["scarecrow", "--no-sys-audio"]),
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
+        patch("scarecrow.__main__._project_root", return_value=tmp_path),
         patch("scarecrow.audio_tap.create_mic_tap_aggregate") as mock_create_tap,
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
@@ -305,6 +310,7 @@ def test_main_warns_when_mic_tap_creation_fails(
         patch("sys.argv", ["scarecrow"]),
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
+        patch("scarecrow.__main__._project_root", return_value=tmp_path),
         patch("scarecrow.audio_tap.create_mic_tap_aggregate", return_value=None),
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
@@ -330,6 +336,7 @@ def test_main_calls_preload_batch_model(tmp_path: Path) -> None:
     with (
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
+        patch("scarecrow.__main__._project_root", return_value=tmp_path),
         patch("scarecrow.audio_tap.create_mic_tap_aggregate", return_value=None),
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
@@ -446,6 +453,7 @@ def test_main_handles_preload_batch_model_failure(tmp_path: Path) -> None:
     with (
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
+        patch("scarecrow.__main__._project_root", return_value=tmp_path),
         patch("scarecrow.audio_tap.create_mic_tap_aggregate", return_value=None),
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.__main__._wait_for_enter_or_timeout"),
@@ -717,6 +725,7 @@ def _run_main_isolated(tmp_path: Path, argv: list[str]) -> None:
         patch("sys.argv", argv),
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
+        patch("scarecrow.__main__._project_root", return_value=tmp_path),
         patch("scarecrow.audio_tap.create_mic_tap_aggregate", return_value=None),
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
@@ -754,7 +763,7 @@ def test_main_uses_rotating_file_handler_with_expected_config(tmp_path: Path) ->
     handler = handlers[0]
     assert handler.maxBytes == 1_048_576
     assert handler.backupCount == 2
-    assert handler.baseFilename == str(tmp_path / ".cache" / "scarecrow" / "debug.log")
+    assert handler.baseFilename == str(tmp_path / ".logs" / "scarecrow.log")
 
 
 def test_main_chmods_debug_log_to_0o600(tmp_path: Path) -> None:
@@ -763,10 +772,58 @@ def test_main_chmods_debug_log_to_0o600(tmp_path: Path) -> None:
     content scrubbed at the individual call sites."""
     _run_main_isolated(tmp_path, ["scarecrow"])
 
-    log_path = tmp_path / ".cache" / "scarecrow" / "debug.log"
+    log_path = tmp_path / ".logs" / "scarecrow.log"
     assert log_path.exists()
     mode = stat.S_IMODE(log_path.stat().st_mode)
     assert mode == 0o600
+
+
+def test_main_copies_legacy_debug_log_without_deleting_or_renaming_source(
+    tmp_path: Path,
+    capsys,
+) -> None:
+    """First migration copies ~/.cache/scarecrow/debug.log into .logs/ and
+    leaves the legacy file in place (neither deleted nor renamed)."""
+    legacy = tmp_path / ".cache" / "scarecrow" / "debug.log"
+    legacy.parent.mkdir(parents=True)
+    payload = "legacy-debug-log-unique-line\n"
+    legacy.write_text(payload, encoding="utf-8")
+    rotation = legacy.with_name("debug.log.1")
+    rotation.write_text("older\n", encoding="utf-8")
+
+    _run_main_isolated(tmp_path, ["scarecrow"])
+
+    copied = tmp_path / ".logs" / "scarecrow.log"
+    assert copied.exists()
+    assert payload in copied.read_text(encoding="utf-8")
+    assert copied.with_name("scarecrow.log.1").read_text(encoding="utf-8") == "older\n"
+    assert legacy.exists(), "legacy source must be retained"
+    assert rotation.exists(), "legacy rotation must be retained"
+    assert legacy.read_text(encoding="utf-8") == payload
+    assert {p.name for p in legacy.parent.iterdir()} == {"debug.log", "debug.log.1"}
+    notice = capsys.readouterr().err
+    assert "copied 2 old log file" in notice
+    assert "left in place" in notice
+
+
+def test_main_does_not_overwrite_existing_project_log_from_legacy(
+    tmp_path: Path,
+) -> None:
+    """If .logs/scarecrow.log already exists, a leftover cache log is not copied
+    over it."""
+    project_log = tmp_path / ".logs" / "scarecrow.log"
+    project_log.parent.mkdir(parents=True)
+    project_log.write_text("already-project-local\n", encoding="utf-8")
+    legacy = tmp_path / ".cache" / "scarecrow" / "debug.log"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text("should-not-replace\n", encoding="utf-8")
+
+    _run_main_isolated(tmp_path, ["scarecrow"])
+
+    contents = project_log.read_text(encoding="utf-8")
+    assert "already-project-local" in contents
+    assert "should-not-replace" not in contents
+    assert legacy.read_text(encoding="utf-8") == "should-not-replace\n"
 
 
 def test_main_startup_chmods_recordings_root_and_library_file_only(

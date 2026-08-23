@@ -24,6 +24,8 @@ dependencies = [
     # Resident speech daemon client — scarecrow's batch STT is daemon-only (M1
     # cutover; see HISTORY.md). The editable source pin below is required (S-INV-3).
     "speech-stack",
+    # .active marker liveness (PID + process start time; INV-5).
+    "psutil>=7.2.2",
 ]
 
 [project.scripts]
@@ -113,7 +115,6 @@ speech-stack = { path = "/Users/dave/Documents/Projects/speech-stack", editable 
 [dependency-groups]
 dev = [
     "pre-commit>=4.5.1",
-    "psutil>=7.2.2",
     "pytest>=9.0.2",
     "pytest-asyncio>=1.3.0",
     "pytest-textual-snapshot>=1.0.0,<2.0.0",

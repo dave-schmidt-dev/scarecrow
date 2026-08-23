@@ -125,6 +125,7 @@ Defaults live in `scarecrow/config.py`. Each of the following can also be overri
 | `LOCAL_MODELS_DIR` | Root directory for locally-stored models, used to locate the standard-dir GGUF above | `~/models` |
 | `SCARECROW_SUMMARIZER_MLX_MODEL_ID` | MLX summarizer model ID (used when `SCARECROW_SUMMARIZER_BACKEND=mlx`) | `mlx-community/gemma-4-26b-a4b-it-4bit` |
 | `SCARECROW_TWO_COLUMN_BUCKET_SECONDS` | Two-column transcript view bucket width, in seconds | `5` |
+| `SCARECROW_VAD_MIC_ABS_ENERGY_FLOOR` | Absolute per-buffer mean-energy floor for the mic VAD gate. Buffers whose mean chunk energy is below this value are suppressed as near-silence. The shipped default `0.002` is an **active** gate (A1.4/A1.5/A2.6); it is not an inert default. Set to `0.0` to disable | `0.002` |
 
 Invalid values (bad integers, an unrecognized `SUMMARIZER_BACKEND`, an unparseable `PDF_REPORT_ENABLED`) raise a `ValueError` at startup rather than silently falling back.
 
@@ -308,13 +309,13 @@ On launch, Scarecrow prints:
 - Where recordings and transcripts are saved
 - A recovery notice for any prior session whose phase-2 post-processing was interrupted, naming the stage it reached (see **Shutdown output** above)
 
-The `Loading Parakeet model…` label and the corresponding portion of the overall readiness timing describe Scarecrow's warm/readiness ping to the speech-stack daemon; Scarecrow does not load Parakeet in-process. The ping makes the first batch transcription ready without a cold-start delay. Local VAD, audio capture, and the TUI remain in Scarecrow; the daemon owns the resident Parakeet inference. Scarecrow-local summarizer and diarizer models run in offline mode (`HF_HUB_OFFLINE=1`) to avoid network stalls, while the daemon manages its Parakeet model separately. Debug logs are written to `~/.cache/scarecrow/debug.log`.
+The `Loading Parakeet model…` label and the corresponding portion of the overall readiness timing describe Scarecrow's warm/readiness ping to the speech-stack daemon; Scarecrow does not load Parakeet in-process. The ping makes the first batch transcription ready without a cold-start delay. Local VAD, audio capture, and the TUI remain in Scarecrow; the daemon owns the resident Parakeet inference. Scarecrow-local summarizer and diarizer models run in offline mode (`HF_HUB_OFFLINE=1`) to avoid network stalls, while the daemon manages its Parakeet model separately. Debug logs are written to the project-local `.logs/scarecrow.log`. On first migration, if that file is absent and legacy `~/.cache/scarecrow/debug.log*` files exist, Scarecrow copies the full rotation into `.logs/`, leaves every source unchanged, and prints where the duplicates remain.
 
 ### Architecture
 
 Scarecrow uses the resident speech-stack daemon as its sole transcription engine. A 16kHz audio stream is buffered locally and sent to the daemon using VAD-based chunking — audio drains at natural speech pauses (1250ms+ silence), with a 30-second hard cap for continuous mic speech (shortened to 12 seconds while system audio is active). When system audio is on, the mic is echo-cancelled at the signal level (WebRTC AEC3) before transcription, so speaker playback doesn't bleed into the mic column (see **Echo cancellation** below). Polling runs every 150ms. Audio capture and the TUI run in Scarecrow; Parakeet inference runs in the daemon.
 
-**Hallucination prevention:** Before sending audio to the speech daemon, the local VAD checks the speech-frame ratio of drained audio — if fewer than 15% of chunks contain speech energy (`VAD_MIN_SPEECH_RATIO`), the buffer is silently dropped. After the daemon returns a transcription, a post-inference filter catches repeated-word hallucinations (e.g., "the the the the").
+**Hallucination prevention:** Before sending audio to the speech daemon, the local VAD checks the speech-frame ratio of drained audio — if fewer than 15% of chunks contain speech energy (`VAD_MIN_SPEECH_RATIO`), the buffer is silently dropped. An absolute mean-energy floor (`VAD_MIC_ABS_ENERGY_FLOOR`, shipped default `0.002`) is an active gate on top of that ratio check: near-silence mic buffers below the floor are suppressed. After the daemon returns a transcription, a post-inference filter catches repeated-word hallucinations (e.g., "the the the the").
 
 Inline notes are typed in the notes pane and submitted with Enter. The tag is determined by an optional prefix at the start of the text: `/task` or `/t` for `[TASK]`, or no prefix for `[NOTE]`. Each note is written to the transcript pane and the transcript file with a wall-clock timestamp and tag prefix. Notes work in any app state (recording, paused, or idle).
 
@@ -350,9 +351,9 @@ recordings/
     task_review.json     # reviewed task list metadata (if reviewed)
 ```
 
-While a session is recording, a `.active` liveness marker (owner PID + start time) sits in its directory; during phase-2 post-processing (compress → diarize → summarize → render) it is additionally stamped with the current stage via `Session.stamp_active_phase()`. `cleanup.py` and `report.py` skip any session whose `.active` PID is still alive (`os.kill(pid, 0)`), so an in-progress recording is never moved or rolled up out from under the running process. On a clean finalize the marker is removed; if phase 2 is interrupted (crash, `kill -9`, power loss) it is left behind with the stage it died in, and Scarecrow surfaces every stale-PID marker it finds at the next launch so a half-processed session isn't lost silently. Running `scarecrow reprocess` against that session clears the marker on success. It is gitignored (`*.active`).
+While a session is recording, a `.active` liveness marker (owner PID + the owner's process start time) sits in its directory; during phase-2 post-processing (compress → diarize → summarize → render) it is additionally stamped with the current stage via `Session.stamp_active_phase()`. `cleanup.py` and `report.py` skip any session whose `.active` marker still names the original live process (PID plus matching process start time, so a reused PID cannot protect a crashed session). Unreadable markers fail safe toward protection. On a clean finalize the marker is removed; if phase 2 is interrupted (crash, `kill -9`, power loss) it is left behind with the stage it died in, and Scarecrow surfaces every stale-PID marker it finds at the next launch so a half-processed session isn't lost silently. Running `scarecrow reprocess` against that session clears the marker on success. It is gitignored (`*.active`).
 
-**Permissions:** session directories and the recordings root are created owner-only (`0o700`); the speaker library (`known_speakers.json`) and `~/.cache/scarecrow/debug.log` are created owner-only (`0o600`). Startup idempotently re-applies these modes to the recordings root and the speaker library if either already exists from before this hardening landed.
+**Permissions:** session directories and the recordings root are created owner-only (`0o700`); the speaker library (`known_speakers.json`) and `.logs/scarecrow.log` are created owner-only (`0o600`). New destination Obsidian `Reports/` directories are owner-only (`0o700`), and copied report/summary files are owner-only (`0o600`). Existing vault directory modes are left alone. Startup idempotently re-applies these modes to the recordings root and the speaker library if either already exists from before this hardening landed.
 
 On an unclean shutdown (crash, force-kill, disk full), three additional artifacts can appear next to a segment's audio files:
 - `<name>.wav.incomplete` — sits beside a WAV whose writer thread never flushed and durably closed it (INV-1). Its presence, not its content, marks the segment incomplete; downstream steps (compression, diarization, summarization) refuse to read a WAV under this marker.
@@ -446,7 +447,7 @@ The corpus-schema check refuses a degenerate corpus (zero clips, or a single lab
 
 ### Log-based diagnostic analyzers
 
-Two read-only scripts triage archived `~/.cache/scarecrow/debug.log*`/`transcript.jsonl` data without touching hardware, each with hermetic parser tests in the default gate:
+Two read-only scripts triage archived `.logs/scarecrow.log*`/`transcript.jsonl` data without touching hardware, each with hermetic parser tests in the default gate:
 
 - `scripts/analyze_aec_warmup.py [logs...] [--reason cold_start]` — pairs each `watchdog tag=aec event=start` with the earliest liveness evidence that follows (the watchdog's `alive_flip` or the finer-grained `STT mic source -> aec` line) to measure AEC warm-up duration, split out by reason (cold start, tier-1 restart, device switch, …).
 - `scripts/analyze_device_switch.py <session_dir> [--latest] [--window N]` — reads a session's `transcript.jsonl` `device_switch_gap` events and flags filler-only mic entries and mic/sys word-overlap near each switch; reports measurements, not verdicts.
@@ -492,7 +493,7 @@ If the mic fails to open, grant Terminal or iTerm2 microphone access:
 
 ### Debug logs
 
-Detailed error output is written to `~/.cache/scarecrow/debug.log`. Check this file if Scarecrow exits unexpectedly or transcription stops producing output.
+Detailed error output is written to `.logs/scarecrow.log`. Check this file if Scarecrow exits unexpectedly or transcription stops producing output. On first migration from the legacy `~/.cache/scarecrow/debug.log*` location, the full rotation is copied into `.logs/` and every source is left in place.
 
 ## Architecture
 

@@ -11,6 +11,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import psutil
+
 if TYPE_CHECKING:
     from scarecrow.config import Config
 
@@ -43,12 +45,24 @@ _PHASE_LABELS = {
 }
 
 
+PID_START_GRACE_SECONDS = 5.0
+
+
+def _this_process_create_time() -> float | None:
+    """Owner process start time, or None if it cannot be read."""
+    try:
+        return psutil.Process().create_time()
+    except (psutil.Error, OSError):
+        return None
+
+
 def read_active_marker(session_dir: Path) -> dict | None:
     """Parsed ``.active`` marker for *session_dir*, or None.
 
     None covers "no marker" and "unreadable/malformed marker" alike — both
     mean the same thing to every caller: there is no trustworthy liveness
-    claim here.
+    claim here. ``session_is_live`` treats an *existing but unreadable*
+    marker as live (fail-safe) without going through this helper.
     """
     try:
         raw = (session_dir / ".active").read_text(encoding="utf-8")
@@ -62,19 +76,47 @@ def read_active_marker(session_dir: Path) -> dict | None:
 
 
 def session_is_live(session_dir: Path) -> bool:
-    """True if the session's `.active` marker names a PID that is still running.
+    """True if the session's `.active` marker names a still-running owner.
 
-    A missing, malformed, or dead-PID marker returns False (the session is
-    finalized or crashed — safe to clean up). Only a live owner PID protects it.
+    Liveness is the original process, not merely a live PID: the marker
+    records the owner's process start time (``create_time``) so a reused
+    PID cannot protect a crashed session. A live session stays live across
+    wall-clock steps because that start time is a process identity, not
+    the session's ISO ``start`` stamp.
 
-    This is the canonical implementation for INV-5; ``scripts/report.py`` and
-    ``scripts/cleanup.py`` re-export it rather than defining their own, so the
-    in-app interrupted-session scan and the external tools can never disagree
-    about what "live" means.
+    Fail-safe: an existing marker that cannot be read (permissions, I/O)
+    is treated as live so cleanup/report cannot reclaim a session we
+    cannot positively prove is dead. A missing marker is not live. A
+    readable but malformed marker (truncated JSON, bad UTF-8, missing or
+    non-positive PID) keeps the historical "not live" answer so recovery
+    can still surface a damaged leftover.
+
+    This is the canonical implementation for INV-5; ``scripts/report.py``
+    and ``scripts/cleanup.py`` re-export it rather than defining their
+    own, so the in-app interrupted-session scan and the external tools
+    can never disagree about what "live" means.
     """
-    data = read_active_marker(session_dir)
-    if data is None:
+    marker_path = session_dir / ".active"
+    try:
+        if not marker_path.exists():
+            return False
+    except OSError:
+        return True
+
+    try:
+        raw = marker_path.read_text(encoding="utf-8")
+    except OSError:
+        return True  # exists but unreadable → protect
+    except ValueError:
+        return False  # malformed UTF-8
+
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
         return False
+    if not isinstance(data, dict):
+        return False
+
     try:
         pid = int(data["pid"])
     except (KeyError, TypeError, ValueError):
@@ -89,7 +131,30 @@ def session_is_live(session_dir: Path) -> bool:
         return True  # exists, owned by another user → live
     except OSError:
         return False
-    return True
+
+    try:
+        current_ct = psutil.Process(pid).create_time()
+    except psutil.NoSuchProcess:
+        return False
+    except (psutil.Error, OSError):
+        return True  # cannot disprove identity → protect
+
+    stored_raw = data.get("create_time")
+    if not isinstance(stored_raw, bool) and isinstance(stored_raw, (int, float)):
+        stored_ct = float(stored_raw)
+        if current_ct == stored_ct:
+            return True
+
+    # A stored start time is a confirmer, not an accuser. psutil's macOS
+    # create_time can shift across a wall-clock correction, so a mismatch
+    # falls back to the file-time rule used for legacy markers. A process that
+    # started after the marker was written cannot be the writer; otherwise the
+    # safe answer is to keep protecting the session.
+    try:
+        marker_mtime = marker_path.stat().st_mtime
+    except OSError:
+        return True
+    return current_ct <= marker_mtime + PID_START_GRACE_SECONDS
 
 
 def find_interrupted_sessions(recordings_dir: Path) -> list[tuple[Path, str | None]]:
@@ -243,10 +308,15 @@ class Session:
             }
         )
         with contextlib.suppress(OSError):
+            marker = {
+                "pid": os.getpid(),
+                "start": now.isoformat(timespec="seconds"),
+            }
+            create_time = _this_process_create_time()
+            if create_time is not None:
+                marker["create_time"] = create_time
             self.active_marker_path.write_text(
-                json.dumps(
-                    {"pid": os.getpid(), "start": now.isoformat(timespec="seconds")}
-                ),
+                json.dumps(marker),
                 encoding="utf-8",
             )
 
@@ -592,11 +662,15 @@ class Session:
         diagnostics, and a failure to stamp must not take down the pipeline
         stage it was about to describe.
 
-        Rewrites the whole marker rather than patching it, preserving ``pid``
-        and ``start`` so ``session_is_live()`` — and therefore INV-5's
-        protection of this directory — keeps working across the rewrite.
+        Rewrites the whole marker rather than patching it, preserving ``pid``,
+        ``start``, and ``create_time`` so ``session_is_live()`` — and therefore
+        INV-5's protection of this directory — keeps working across the rewrite.
         """
         data = read_active_marker(self.active_marker_path.parent) or {}
+        if "create_time" not in data:
+            create_time = _this_process_create_time()
+            if create_time is not None:
+                data["create_time"] = create_time
         data.update(
             {
                 "pid": data.get("pid", os.getpid()),

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import sys
 from datetime import date, datetime
 from pathlib import Path
@@ -638,3 +640,33 @@ def test_save_report_write_failure_returns_false(tmp_path: Path, capsys) -> None
 
     assert save_report("hello", output_path, None) is False
     assert "could not write report" in capsys.readouterr().err
+
+
+def test_save_report_obsidian_copy_is_owner_only(tmp_path: Path) -> None:
+    """A new Reports directory and its vault copy are owner-only."""
+    output_path = tmp_path / "session-storage" / "report_2026-W34.md"
+    output_path.parent.mkdir()
+    os.chmod(output_path.parent, 0o700)
+    vault = tmp_path / "vault"
+    vault.mkdir()
+
+    assert save_report("# weekly\n", output_path, vault) is True
+
+    reports_dir = vault / "Reports"
+    dest = reports_dir / output_path.name
+    assert dest.exists()
+    assert dest.read_text(encoding="utf-8") == "# weekly\n"
+    assert stat.S_IMODE(output_path.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(reports_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(dest.stat().st_mode) == 0o600
+
+
+def test_save_report_leaves_existing_reports_directory_mode(tmp_path: Path) -> None:
+    """Existing user-controlled vault directory modes are not retightened."""
+    vault = tmp_path / "vault"
+    reports_dir = vault / "Reports"
+    reports_dir.mkdir(parents=True)
+    os.chmod(reports_dir, 0o755)
+    assert save_report("x\n", tmp_path / "report.md", vault) is True
+    assert stat.S_IMODE(reports_dir.stat().st_mode) == 0o755
+    assert stat.S_IMODE((reports_dir / "report.md").stat().st_mode) == 0o600

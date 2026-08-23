@@ -1352,7 +1352,7 @@ class ScarecrowApp(App[None]):
                 self._audio_recorder._last_warning = None
                 self._warn_transcript(warning)
 
-            if self._audio_recorder._disk_write_failed and not self._disk_warn_shown:
+            if self._audio_recorder.disk_write_failed and not self._disk_warn_shown:
                 self._disk_warn_shown = True
                 self._warn_transcript("Audio file write failed \u2014 disk may be full")
 
@@ -4162,7 +4162,7 @@ class ScarecrowApp(App[None]):
                 log.exception("Diarization failed; summarizing without speaker labels")
                 print(
                     "  ⚠ Diarization failed — summary will lack speaker labels "
-                    "(details in debug.log).",
+                    "(details in .logs/scarecrow.log).",
                     flush=True,
                 )
             return diar_ran, diar_events, time.monotonic() - diar_t0
@@ -4189,7 +4189,7 @@ class ScarecrowApp(App[None]):
             except Exception:
                 log.exception("Failed to generate summary")
                 print(
-                    "  ⚠ Summary generation failed (details in debug.log) — "
+                    "  ⚠ Summary generation failed (details in .logs/scarecrow.log) — "
                     "transcript and audio are intact.",
                     flush=True,
                 )

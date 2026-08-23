@@ -261,9 +261,13 @@ def test_pdf_render_timeout_seconds_non_finite_raises_value_error(
 
 
 def test_vad_mic_abs_energy_floor_default_is_activated_value() -> None:
-    """Shipped default (Cluster 2 A2.6 activation, 2026-08-01): 0.002,
-    validated via A1.4/A1.5 measurement + owner manual test."""
+    """Shipped default (Cluster 2 A2.6 activation, 2026-08-01): 0.002 is an
+    active gate, not an inert default. Validated via A1.4/A1.5 measurement
+    + owner manual test. ``0.0`` disables the gate as an explicit override.
+    """
     assert Config().VAD_MIC_ABS_ENERGY_FLOOR == 0.002
+    assert Config().VAD_MIC_ABS_ENERGY_FLOOR != 0.0
+    assert Config(VAD_MIC_ABS_ENERGY_FLOOR=0.0).VAD_MIC_ABS_ENERGY_FLOOR == 0.0
 
 
 def test_vad_mic_abs_energy_floor_env_override(

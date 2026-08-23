@@ -34,11 +34,11 @@ gate_test: tests/test_recorder.py::test_failed_start_releases_resources
 threshold: 3
 rationale: Prevents fd/thread leaks on a failed device open, and prevents a broad `except` from wiping already-completed segments' sidecars (RC3 + RC5).
 
-### INV-5 — No tool or script moves, renames, or deletes a session directory while it has a live `.active` marker (a running owner PID).
+### INV-5 — No tool or script moves, renames, or deletes a session directory while it has a live `.active` marker (the original owner process, identified by PID plus recorded process start time). An existing marker that cannot be read is treated as live (fail-safe).
 area: ["scripts/cleanup.py", "scripts/report.py", "scarecrow/session.py"]
 gate_test: tests/test_cleanup.py::test_live_session_never_discarded
 threshold: 3
-rationale: Prevents cleanup from moving an in-progress recording out from under the running process, corrupting/losing the rest of the session (2026-07-01 critical, cleanup.py:111).
+rationale: Prevents cleanup from moving an in-progress recording out from under the running process, corrupting/losing the rest of the session (2026-07-01 critical, cleanup.py:111). PID-only checks are not enough: a reused PID must not protect a crashed session, and a wall-clock step must not make a still-running owner look reclaimable. Unreadable markers fail safe toward protection rather than cleanup.
 
 ### INV-6 — Dropped audio frames, transcript/recording write failures, and dead capture streams are always surfaced to the user, never silently swallowed.
 area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/session.py", "scarecrow/audio_tap.py", "scarecrow/app.py", "scarecrow/transcriber.py", "scarecrow/batching.py", "scarecrow/devices.py", "scarecrow/shutdown.py", "scarecrow/aec_capture.py"]

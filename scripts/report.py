@@ -16,6 +16,7 @@ import argparse
 import contextlib
 import json
 import logging
+import os
 import re
 import shutil
 import sys
@@ -598,13 +599,20 @@ def save_report(content: str, output_path: Path, obsidian_dir: Path | None) -> b
     if obsidian_dir is None or not obsidian_dir.is_dir():
         return True
     reports_dir = obsidian_dir / "Reports"
-    reports_dir.mkdir(parents=True, exist_ok=True)
+    reports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     dest = reports_dir / output_path.name
     try:
         shutil.copy2(output_path, dest)
-        log.info("Report synced to Obsidian: %s", dest)
     except OSError:
         log.warning("Failed to sync report to Obsidian", exc_info=True)
+        return True
+    try:
+        os.chmod(dest, 0o600)
+    except OSError:
+        log.warning(
+            "Could not restrict permissions on synced report %s", dest, exc_info=True
+        )
+    log.info("Report synced to Obsidian: %s", dest)
     return True
 
 

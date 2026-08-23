@@ -48,9 +48,16 @@ def _sync_to_obsidian(
     dest = vault / f"{session_name}.md"
     try:
         shutil.copy2(summary_path, dest)
-        log.info("Summary synced to Obsidian: %s", dest)
     except OSError:
         log.warning("Failed to sync summary to Obsidian", exc_info=True)
+        return
+    try:
+        os.chmod(dest, 0o600)
+    except OSError:
+        log.warning(
+            "Could not restrict permissions on synced summary %s", dest, exc_info=True
+        )
+    log.info("Summary synced to Obsidian: %s", dest)
 
 
 def _render_html_report(

@@ -41,6 +41,7 @@ TEST_FILES=(
   tests/test_repo_policy.py
   tests/test_restart_phase_hook.py
   tests/test_session.py
+  tests/test_marker_liveness.py
   tests/test_setup.py
   tests/test_startup.py
   tests/test_suite_runner.py

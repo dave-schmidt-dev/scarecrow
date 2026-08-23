@@ -478,6 +478,11 @@ class AudioRecorder:
         return self._output_path
 
     @property
+    def disk_write_failed(self) -> bool:
+        """True if a mic write/close failed or the writer hung on stop()."""
+        return self._disk_write_failed
+
+    @property
     def is_durably_closed(self) -> bool:
         """True iff the writer thread flushed and closed the WAV cleanly.
 

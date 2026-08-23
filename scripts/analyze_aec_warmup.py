@@ -50,8 +50,8 @@ to 150 ms instead. Each observation records which anchor produced it; do not
 pool them without looking.
 
 Usage:
-    python scripts/analyze_aec_warmup.py              # ~/.cache/scarecrow/debug.log*
-    python scripts/analyze_aec_warmup.py path/to/debug.log …
+    python scripts/analyze_aec_warmup.py              # .logs/scarecrow.log*
+    python scripts/analyze_aec_warmup.py path/to/scarecrow.log …
     python scripts/analyze_aec_warmup.py --reason cold_start
 """
 
@@ -66,7 +66,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-DEFAULT_LOG_GLOB = str(Path.home() / ".cache" / "scarecrow" / "debug.log*")
+DEFAULT_LOG_GLOB = str(
+    Path(__file__).resolve().parent.parent / ".logs" / "scarecrow.log*"
+)
+LEGACY_LOG_GLOB = str(Path.home() / ".cache" / "scarecrow" / "debug.log*")
 
 _START_RE = re.compile(
     r"^(?P<stamp>\S+ \S+) .*watchdog tag=aec event=start "
@@ -252,7 +255,10 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    paths = [Path(p) for p in (args.logs or sorted(glob.glob(DEFAULT_LOG_GLOB)))]
+    default_paths = sorted(glob.glob(DEFAULT_LOG_GLOB)) or sorted(
+        glob.glob(LEGACY_LOG_GLOB)
+    )
+    paths = [Path(p) for p in (args.logs or default_paths)]
     paths = [p for p in paths if p.is_file()]
     if not paths:
         print("No debug.log files found.", file=sys.stderr)

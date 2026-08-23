@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import stat
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -2036,3 +2037,46 @@ def test_summarize_session_segments_html_carries_data_speaker(
     assert 'data-speaker="Bob"' in html_content, (
         'Seg2 transcript line missing data-speaker="Bob"'
     )
+
+
+def test_sync_to_obsidian_leaves_session_storage_and_dest_owner_only(
+    tmp_path: Path,
+) -> None:
+    """Obsidian copies must not loosen protected session storage, and the
+    destination file must be owner-only (0o600)."""
+    from scarecrow.summarizer import _sync_to_obsidian
+
+    session_dir = tmp_path / "2026-08-23_10-00-00"
+    session_dir.mkdir()
+    os.chmod(session_dir, 0o700)
+    summary_path = session_dir / "summary.md"
+    summary_path.write_text("# Session\n", encoding="utf-8")
+    os.chmod(summary_path, 0o600)
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+
+    _sync_to_obsidian(summary_path, session_dir.name, vault)
+
+    dest = vault / f"{session_dir.name}.md"
+    assert dest.exists()
+    assert dest.read_text(encoding="utf-8") == "# Session\n"
+    assert stat.S_IMODE(summary_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(session_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(dest.stat().st_mode) == 0o600
+
+
+def test_sync_to_obsidian_does_not_rechmod_session_storage(tmp_path: Path) -> None:
+    """Only the egress copy is tightened; source ownership stays unchanged."""
+    from scarecrow.summarizer import _sync_to_obsidian
+
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    source = session_dir / "summary.md"
+    source.write_text("x\n", encoding="utf-8")
+    os.chmod(source, 0o644)
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    _sync_to_obsidian(source, "session", vault)
+    assert stat.S_IMODE(source.stat().st_mode) == 0o644
+    assert stat.S_IMODE((vault / "session.md").stat().st_mode) == 0o600

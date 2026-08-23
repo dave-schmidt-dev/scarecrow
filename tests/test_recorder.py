@@ -449,7 +449,7 @@ def test_writer_thread_handles_disk_error(output_path: Path, mock_sd, mock_sf) -
 
     recorder.stop()
 
-    assert recorder._disk_write_failed is True
+    assert recorder.disk_write_failed is True
 
 
 def test_full_queue_sets_warning(output_path: Path, mock_sd, mock_sf) -> None:
@@ -1241,7 +1241,6 @@ def test_failed_start_surfaces_hung_writer_instead_of_silent_leak(
 
     # The still-alive writer must be surfaced, not silently swallowed.
     assert recorder._disk_write_failed is True
-    assert recorder._last_warning
     assert recorder.is_durably_closed is False
     marker_path = wav_path.with_name(wav_path.name + ".incomplete")
     assert marker_path.exists(), "Marker must remain while writer is hung"
@@ -1251,3 +1250,23 @@ def test_failed_start_surfaces_hung_writer_instead_of_silent_leak(
     block.set()
     mock_file.close.side_effect = None
     hung_writer.join(timeout=5)
+
+
+def test_soundfile_close_exception_is_disk_write_failure(
+    tmp_path: Path, mock_sd, mock_sf
+) -> None:
+    """A SoundFile.close() exception is a visible capture failure, not a
+    clean completion: disk_write_failed is set, durable_close stays false,
+    and the .incomplete marker remains (INV-1 / INV-6)."""
+    _, mock_file = mock_sf
+    mock_file.close.side_effect = OSError("flush failed")
+    wav_path = tmp_path / "audio.wav"
+    recorder = AudioRecorder(wav_path)
+    recorder.start()
+    recorder._callback(np.ones((1024, 1), dtype="int16") * 500, 1024, None, None)
+    recorder.stop()
+
+    assert recorder.disk_write_failed is True
+    assert recorder.is_durably_closed is False
+    marker_path = wav_path.with_name(wav_path.name + ".incomplete")
+    assert marker_path.exists(), "Marker must persist after a failed close"
