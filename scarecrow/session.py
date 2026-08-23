@@ -7,12 +7,9 @@ import json
 import logging
 import os
 import re
-import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
-
-import psutil
 
 if TYPE_CHECKING:
     from scarecrow.config import Config
@@ -64,300 +61,35 @@ def read_active_marker(session_dir: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-#: ``owner_device.kind`` for a session recorded by this Mac.
-LOCAL_DEVICE_KIND = "mac"
+def session_is_live(session_dir: Path) -> bool:
+    """True if the session's `.active` marker names a PID that is still running.
 
-#: Owner-only file in the recordings root holding this device's opaque id.
-#: Deliberately a dotfile: ``scripts/report.py``'s ``find_sessions()`` only
-#: considers directories matching ``YYYY-MM-DD_``, so it is invisible there.
-DEVICE_ID_FILENAME = ".device_id"
+    A missing, malformed, or dead-PID marker returns False (the session is
+    finalized or crashed — safe to clean up). Only a live owner PID protects it.
 
-#: ``active_marker_liveness()`` results.
-LIVENESS_LIVE = "live"
-LIVENESS_STALE = "stale"
-LIVENESS_FOREIGN = "foreign"
-
-# How far a marker's mtime may sit *before* its owner's start time and still be
-# read as live. Guards one direction only: a clock stepped backward mid-session,
-# followed by a ``stamp_active_phase`` rewrite, backdates the marker below the
-# create_time of the process that is still writing it. Without this window that
-# live session reads stale and ``scripts/cleanup.py`` moves it. Kept small —
-# a genuine cross-boot PID reuse is separated by a reboot, not by clock jitter.
-PID_START_GRACE_SECONDS = 5.0
-
-
-def read_local_device_id(recordings_dir: Path) -> str | None:
-    """This device's opaque id, or None if it has never been written.
-
-    Pure read. It never creates the file — a liveness check that wrote to the
-    directory it is inspecting would make every ``report.py``/``cleanup.py``
-    run mutate the recordings root.
-    """
-    try:
-        value = (
-            (recordings_dir / DEVICE_ID_FILENAME).read_text(encoding="utf-8").strip()
-        )
-    except OSError:
-        return None
-    return value or None
-
-
-def ensure_local_device_id(recordings_dir: Path) -> str | None:
-    """This device's opaque id, creating it on first use, or None.
-
-    A random UUID4 written ``0600``, scoped to this recordings root. It is
-    deliberately *not* a hardware serial, IOPlatformUUID, or account
-    identifier: its only job is to answer "did this machine write that
-    marker?", and an identifier that also identifies the human is a
-    biometric-adjacent liability for no extra capability.
-
-    Returns None when the id could not be persisted (read-only mount, full
-    disk, wrong owner). **Never invent one in that case.** An id that exists
-    only in this process's memory gets stamped into ``.active`` and then fails
-    to match on every subsequent read, so :func:`active_marker_liveness`
-    answers ``LIVENESS_FOREIGN`` forever: the session is protected in
-    perpetuity, never offered for recovery by ``find_interrupted_sessions``,
-    and invisible to both ``report.py`` and ``cleanup.py``. A transient disk
-    condition would silently turn every session recorded during it into an
-    unreachable directory. Returning None degrades instead to the legacy
-    marker shape, which is evaluated locally — correct here, because the
-    session *is* local.
-
-    Called by the session writer, never by a read path.
-    """
-    existing = read_local_device_id(recordings_dir)
-    if existing is not None:
-        return existing
-    device_id = str(uuid.uuid4())
-    path = recordings_dir / DEVICE_ID_FILENAME
-    try:
-        # Exclusive create so two processes starting at once cannot each
-        # believe they minted the id; the loser re-reads the winner's.
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        # Lost the race, or a previous attempt left an empty file behind.
-        return read_local_device_id(recordings_dir)
-    except OSError:
-        log.warning("Could not create %s; marker will omit owner_device", path)
-        return None
-    try:
-        os.write(fd, device_id.encode("utf-8"))
-    except OSError:
-        os.close(fd)
-        # Remove the empty file so a later run can retry rather than reading
-        # it back as an id-less device forever.
-        with contextlib.suppress(OSError):
-            path.unlink()
-        log.warning("Could not write %s; marker will omit owner_device", path)
-        return None
-    os.close(fd)
-    return device_id
-
-
-def _live_unless_pid_was_recycled(
-    pid: int,
-    marker_path: Path,
-    *,
-    missing_means: str = LIVENESS_STALE,
-    owner_create_time: float | None = None,
-) -> str:
-    """LIVE unless the PID's current holder started after the marker was written.
-
-    ``os.kill(pid, 0)`` answers "is some process wearing this number?", which
-    is not the question INV-5 asks. PIDs are reissued, so after the owner dies
-    without releasing its marker, any later process that inherits the number
-    makes the session read live for as long as that process runs — and nothing
-    recovers it, because every path that could (the interrupted-session scan,
-    ``scripts/cleanup.py``, ``reprocess``) is gated on exactly this predicate.
-
-    A process cannot have written a file that predates it. The owner starts,
-    then writes, so ``create_time < mtime`` holds for every genuinely live
-    session; ``stamp_active_phase`` rewrites the marker in place and only ever
-    moves mtime forward within the owner's own life. A holder whose start time
-    is *after* the marker's last write is therefore a different process.
-
-    Both values are absolute epoch seconds, which is why this compares them
-    rather than the marker's ``start`` field: that is written by a naive
-    ``datetime.now()``, and across a DST fall-back the local wall clock is not
-    monotonic — the hour that repeats would read a live session as stale in
-    exactly the direction that costs a recording.
-
-    Every unreadable case resolves to LIVE, and ``missing_means`` lets the
-    caller that already proved the PID occupied say so too. The bias is the
-    charter's: a
-    directory wrongly protected costs disk, a directory wrongly released
-    costs a recording. (A kernel advisory lock held for the session's life is the
-    canonical answer to "is the owner alive" and is immune to clocks entirely,
-    but it cannot be applied retroactively to the markers already on disk.)
-
-    ``owner_create_time`` is the marker's record of *which* process wrote it.
-    It is a confirmer, never an accuser: a match is proof of the original
-    owner and short-circuits to live, while a mismatch only falls through to
-    the file-time rule. That asymmetry is not caution for its own sake --
-    psutil's ``create_time()`` is documented as affected by clock changes,
-    and on macOS ``adjust_proc_create_time()`` shifts it by the difference
-    between the boot time captured at *that process's* import and the
-    current one. A writer that has been running since before a clock step
-    therefore stores an adjusted value which a freshly started reader
-    recomputes raw, and the app starts a second session without exiting, so
-    that is reachable. Treating such a mismatch as proof of recycling would
-    release a live session's directory.
-    """
-    try:
-        marker_mtime = marker_path.stat().st_mtime
-    except OSError:
-        return LIVENESS_LIVE  # no mtime is not evidence of death
-    try:
-        started = psutil.Process(pid).create_time()
-    except psutil.ZombieProcess:
-        # BEFORE NoSuchProcess, which it subclasses -- ordered the other way
-        # this branch is unreachable and every zombie reads stale. A zombie
-        # has not released its PID, so nothing else can be wearing it, and
-        # os.kill(pid, 0) succeeds on one today; stale here would be a
-        # behaviour change smuggled in as a fix.
-        return LIVENESS_LIVE
-    except psutil.NoSuchProcess:
-        # os.kill() saw it and psutil did not, so ordinarily it exited between
-        # the two calls and is genuinely gone. ``missing_means`` exists for the
-        # one caller where that inference is invalid: a PermissionError from
-        # os.kill is positive proof the PID is occupied, and psutil failing to
-        # find it afterwards is weaker evidence than the proof we already hold.
-        return missing_means
-    except psutil.AccessDenied:
-        return LIVENESS_LIVE  # matches the PermissionError rule below
-    except Exception:
-        return LIVENESS_LIVE  # unmapped failure → protect
-    if owner_create_time is not None and owner_create_time == started:
-        # Same PID *and* same start instant: the original owner, not a
-        # reissue. Compared exactly because both sides come from the same
-        # public accessor and json round-trips a float losslessly; the two
-        # values this must tell apart differ by a whole second at minimum.
-        return LIVENESS_LIVE
-    # Falling through on mismatch is deliberate; see the docstring.
-    if started > marker_mtime + PID_START_GRACE_SECONDS:
-        return LIVENESS_STALE
-    return LIVENESS_LIVE
-
-
-def active_marker_liveness(
-    session_dir: Path, recordings_dir: Path | None = None
-) -> str:
-    """Tri-state reading of the session's ``.active`` marker.
-
-    Returns one of:
-
-    ``LIVENESS_LIVE``
-        The marker names a PID on *this* device that is still running.
-    ``LIVENESS_STALE``
-        No marker, an unparseable one, or a dead local PID. The session is
-        finalized or crashed, and cleanup may act on it.
-    ``LIVENESS_FOREIGN``
-        The marker names another device. **Not evaluable, therefore
-        protected.**
-
-    The foreign case exists because a PID is an identity only within one
-    running kernel. Carried across a device boundary it is just an integer
-    that collides, and evaluating it locally fails in both directions:
-
-    * *reads dead* — INV-5's guard disappears and cleanup moves a directory
-      whose real owner is a phone that is still recording into it;
-    * *reads alive* — PIDs are dense and recycled, so a collision with a live
-      local process is ordinary. Cleanup then refuses in perpetuity to touch a
-      session owned by a device that has been switched off for a week, and the
-      symptom presents as a bug in cleanup rather than as a marker that was
-      never evaluable.
-
-    A marker carrying no ``owner_device`` is legacy and is evaluated locally,
-    exactly as before this rule existed. A marker that *does* name a device
-    while this machine has no ``.device_id`` yet is foreign — that is the fresh
-    Mac ingesting a transferred iPhone session before it has ever recorded one
-    of its own, which is the single most likely real instance of the collision.
-
-    ``recordings_dir`` is where this device's ``.device_id`` lives, defaulting
-    to ``session_dir.parent``. That default holds only while the session sits
-    in its home directory, which is true for every scan that walks the
-    recordings root — and false for ``scarecrow reprocess <dir>`` pointed at a
-    session that was copied or moved. Pass the configured root explicitly
-    there: the identity being resolved belongs to the *device*, and the
-    session's parent is only ever a proxy for it.
-
-    This function, not the booleans below, is the canonical INV-5 primitive.
-    ``scripts/report.py`` and ``scripts/cleanup.py`` re-export from here rather
-    than defining their own, so the in-app scan and the external tools can
-    never disagree.
+    This is the canonical implementation for INV-5; ``scripts/report.py`` and
+    ``scripts/cleanup.py`` re-export it rather than defining their own, so the
+    in-app interrupted-session scan and the external tools can never disagree
+    about what "live" means.
     """
     data = read_active_marker(session_dir)
     if data is None:
-        return LIVENESS_STALE
-
-    owner_device = data.get("owner_device")
-    if isinstance(owner_device, dict):
-        declared_id = owner_device.get("id")
-        root = recordings_dir if recordings_dir is not None else session_dir.parent
-        local_id = read_local_device_id(root)
-        if not isinstance(declared_id, str) or declared_id != local_id:
-            # Includes local_id is None: absent local identity cannot confirm
-            # ownership, and the safe direction is to protect. Note the check
-            # is on the device id alone — two Macs share a ``kind``.
-            return LIVENESS_FOREIGN
-
-    stored_start = data.get("owner_create_time")
-    if isinstance(stored_start, bool) or not isinstance(stored_start, (int, float)):
-        # bool is an int subclass, and a legacy marker has no field at all.
-        stored_start = None
-
+        return False
     try:
         pid = int(data["pid"])
     except (KeyError, TypeError, ValueError):
-        return LIVENESS_STALE
+        return False
     if pid <= 0:
-        return LIVENESS_STALE
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
-        return LIVENESS_STALE  # dead PID → stale marker → cleanable
+        return False  # dead PID → stale marker → cleanable
     except PermissionError:
-        # Exists, owned by another user. Still ask whether it is *the owner* —
-        # a reissued PID picked up by a root daemon lands here, and returning
-        # live unconditionally is what stranded those sessions. But keep the
-        # proof of existence: absence from psutil cannot outrank it.
-        return _live_unless_pid_was_recycled(
-            pid,
-            session_dir / ".active",
-            missing_means=LIVENESS_LIVE,
-            owner_create_time=stored_start,
-        )
+        return True  # exists, owned by another user → live
     except OSError:
-        return LIVENESS_STALE
-    return _live_unless_pid_was_recycled(
-        pid, session_dir / ".active", owner_create_time=stored_start
-    )
-
-
-def session_is_live(session_dir: Path, recordings_dir: Path | None = None) -> bool:
-    """True if this session is being recorded **by this device, right now**.
-
-    Strictly a liveness question. A session owned by another device answers
-    False here however recently it was recording, because this machine cannot
-    know — use :func:`session_is_protected` for the "may I touch this
-    directory?" question, which is what INV-5 actually governs.
-    """
-    return active_marker_liveness(session_dir, recordings_dir) == LIVENESS_LIVE
-
-
-def session_is_protected(session_dir: Path, recordings_dir: Path | None = None) -> bool:
-    """True if nothing may move, rename, delete, or finalize this session.
-
-    This is the INV-5 predicate. It is broader than :func:`session_is_live`:
-    it also covers the not-evaluable case, where the marker names a device
-    whose PIDs mean nothing here.
-
-    The bias toward protection is not new — ``PermissionError`` from
-    ``os.kill`` has always been read as live rather than as "unknown, assume
-    dead". A directory wrongly protected costs disk; a directory wrongly
-    released costs a recording.
-    """
-    return active_marker_liveness(session_dir, recordings_dir) != LIVENESS_STALE
+        return False
+    return True
 
 
 def find_interrupted_sessions(recordings_dir: Path) -> list[tuple[Path, str | None]]:
@@ -396,9 +128,7 @@ def find_interrupted_sessions(recordings_dir: Path) -> list[tuple[Path, str | No
         # signal regardless of whether its contents survived. A truncated
         # marker (interrupted mid-write) would otherwise read as "no marker"
         # and hide the very session most likely to be damaged.
-        if not (session_dir / ".active").exists() or session_is_protected(session_dir):
-            # Protected, not merely live: a marker owned by another device is
-            # not this machine's session to recover.
+        if not (session_dir / ".active").exists() or session_is_live(session_dir):
             continue
         data = read_active_marker(session_dir) or {}
         phase = data.get("phase")
@@ -512,27 +242,13 @@ class Session:
                 "session_dir": str(self._session_dir),
             }
         )
-        marker: dict[str, object] = {
-            "pid": os.getpid(),
-            "start": now.isoformat(timespec="seconds"),
-        }
-        # Names the device, so a PID from a transferred session is never
-        # evaluated against this kernel's process table (INV-5, remote-producer
-        # rule R4). Omitted entirely when the id could not be persisted: a
-        # legacy-shaped marker is evaluated locally, which is right for a local
-        # session, whereas an id no reader can reproduce protects it forever.
-        device_id = ensure_local_device_id(self._session_dir.parent)
-        if device_id is not None:
-            marker["owner_device"] = {"kind": LOCAL_DEVICE_KIND, "id": device_id}
-        # Pins *which* process holds this PID, not merely that some process
-        # does: a reissued PID matches the number but never the start
-        # instant. Omitted rather than written null on failure, the same
-        # rule ``owner_device`` follows -- a field no reader can trust is
-        # worse than a field that is not there.
-        with contextlib.suppress(Exception):
-            marker["owner_create_time"] = psutil.Process(os.getpid()).create_time()
         with contextlib.suppress(OSError):
-            self.active_marker_path.write_text(json.dumps(marker), encoding="utf-8")
+            self.active_marker_path.write_text(
+                json.dumps(
+                    {"pid": os.getpid(), "start": now.isoformat(timespec="seconds")}
+                ),
+                encoding="utf-8",
+            )
 
     @property
     def session_dir(self) -> Path:
@@ -877,9 +593,8 @@ class Session:
         stage it was about to describe.
 
         Rewrites the whole marker rather than patching it, preserving ``pid``
-        and ``start`` (and ``owner_device``) so ``session_is_protected()``
-        — and therefore INV-5's protection of this directory — keeps working
-        across the rewrite.
+        and ``start`` so ``session_is_live()`` — and therefore INV-5's
+        protection of this directory — keeps working across the rewrite.
         """
         data = read_active_marker(self.active_marker_path.parent) or {}
         data.update(

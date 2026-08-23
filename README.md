@@ -308,7 +308,7 @@ On launch, Scarecrow prints:
 - Where recordings and transcripts are saved
 - A recovery notice for any prior session whose phase-2 post-processing was interrupted, naming the stage it reached (see **Shutdown output** above)
 
-The `Loading Parakeet model…` label and the corresponding portion of the overall readiness timing describe Scarecrow's warm/readiness ping to the speech-stack daemon; Scarecrow does not load Parakeet in-process. The ping makes the first batch transcription ready without a cold-start delay. Local VAD, audio capture, and the TUI remain in Scarecrow; the daemon owns the resident Parakeet inference. Scarecrow-local summarizer and diarizer models run in offline mode (`HF_HUB_OFFLINE=1`) to avoid network stalls, while the daemon manages its Parakeet model separately. Debug logs are written to the gitignored `.logs/scarecrow.log` (rotating, 1 MiB x 2 backups). Runs before 2026-08-22 logged to `~/.cache/scarecrow/debug.log`; the first launch after the move copies that history across, so nothing is lost. It is a copy, not a move: the originals stay in `~/.cache/scarecrow/` and that launch prints a one-line note saying so. Deleting them is yours to do -- Scarecrow will not remove the only record of past runs on its own.
+The `Loading Parakeet model…` label and the corresponding portion of the overall readiness timing describe Scarecrow's warm/readiness ping to the speech-stack daemon; Scarecrow does not load Parakeet in-process. The ping makes the first batch transcription ready without a cold-start delay. Local VAD, audio capture, and the TUI remain in Scarecrow; the daemon owns the resident Parakeet inference. Scarecrow-local summarizer and diarizer models run in offline mode (`HF_HUB_OFFLINE=1`) to avoid network stalls, while the daemon manages its Parakeet model separately. Debug logs are written to `~/.cache/scarecrow/debug.log`.
 
 ### Architecture
 
@@ -352,7 +352,7 @@ recordings/
 
 While a session is recording, a `.active` liveness marker (owner PID + start time) sits in its directory; during phase-2 post-processing (compress → diarize → summarize → render) it is additionally stamped with the current stage via `Session.stamp_active_phase()`. `cleanup.py` and `report.py` skip any session whose `.active` PID is still alive (`os.kill(pid, 0)`), so an in-progress recording is never moved or rolled up out from under the running process. On a clean finalize the marker is removed; if phase 2 is interrupted (crash, `kill -9`, power loss) it is left behind with the stage it died in, and Scarecrow surfaces every stale-PID marker it finds at the next launch so a half-processed session isn't lost silently. Running `scarecrow reprocess` against that session clears the marker on success. It is gitignored (`*.active`).
 
-**Permissions:** session directories and the recordings root are created owner-only (`0o700`); the speaker library (`known_speakers.json`) and `.logs/scarecrow.log` are created owner-only (`0o600`). Startup idempotently re-applies these modes to the recordings root and the speaker library if either already exists from before this hardening landed.
+**Permissions:** session directories and the recordings root are created owner-only (`0o700`); the speaker library (`known_speakers.json`) and `~/.cache/scarecrow/debug.log` are created owner-only (`0o600`). Startup idempotently re-applies these modes to the recordings root and the speaker library if either already exists from before this hardening landed.
 
 On an unclean shutdown (crash, force-kill, disk full), three additional artifacts can appear next to a segment's audio files:
 - `<name>.wav.incomplete` — sits beside a WAV whose writer thread never flushed and durably closed it (INV-1). Its presence, not its content, marks the segment incomplete; downstream steps (compression, diarization, summarization) refuse to read a WAV under this marker.
@@ -432,179 +432,6 @@ Some MLX-backed dependencies can abort the interpreter during Metal device initi
 
 Separately, opt-in hardware-touching diagnostics live under `scripts/repro_*.py` (e.g. `repro_portaudio_reinit_kills_streams.py`, `repro_25_raw_mic_dies_on_aec_tier2_reinit.py`) — human-run, never asserting/failing, and not part of the pytest gate.
 
-### Native live bridge (M5)
-
-`scarecrow/native_bridge.py` implements the Python side of the live bridge: the
-child process the native macOS app launches and speaks to over inherited
-stdin/stdout pipes. It serves protocol versions 1 and 2, chosen once at the
-handshake; every message it then reads or writes is stamped and checked against
-*that* version rather than against the newest one the build knows, so a v1
-client keeps working after the maximum moves. `scarecrow/native_protocol.py` holds the
-envelope — 4-byte big-endian length prefix, UTF-8 JSON body, base64 PCM
-payloads — kept separate because the protocol reserves the right to change the
-payload encoding without changing envelope semantics.
-
-Both modules are hardware-free and enforce it in their own tests: importing or
-constructing either one cannot open a device, create a Process Tap, or write a
-session file. The bridge owns processing state and its two pipe endpoints and
-nothing else; the native process owns capture, the WAV/JSONL files, and
-`.active`.
-
-Two behaviours are worth knowing before reading the code:
-
-- **The enqueue path never waits.** `LiveBridge.handle_message` (reader side)
-  and `LiveBridge.process_next` (worker side) are separate synchronous calls
-  and share only a lock-protected queue, so a slow or dead consumer produces a
-  counted, surfaced drop rather than back-pressure on the native audio
-  callback.
-- **A run of dropped frames is reported once, not once per frame.** The run is
-  closed by the first frame actually accepted, or by a heartbeat, flush, or
-  stop if the producer goes quiet — so a drop storm cannot amplify itself into
-  a status storm, and no loss goes unreported.
-- **Speech-daemon backpressure is not a failure, and from v2 it does not read
-  like one.** A `speech_stack.client.Busy` means "skip this tick, take the
-  next"; anything else from the transcriber is a fault. v2 gives backpressure
-  its own `speech_busy` status carrying a cumulative `skipped_ticks`, so a
-  receiver can show a rate instead of an error. v1 has no such status and a v1
-  reader rejects unknown ones, so under a negotiated v1 the bridge keeps
-  reporting the skip as a recoverable `internal` error — a documented
-  limitation of that version, and the reason for the bump.
-
-Run the focused gates with:
-
-```bash
-uv run python -m unittest tests.test_native_protocol tests.test_native_bridge
-```
-
-Both files are in `scripts/run_test_suite.sh`, which remains the mandated gate.
-Live transcription is not wired to the bridge yet: `LiveBridge` takes
-`frame_transform` and `transcribe` seams that M8 supplies. What ships here is
-the protocol, lifecycle, bounded delivery, and discontinuity recovery.
-
-### Native macOS shell (M6)
-
-The shell-only native macOS target lives in [`native/ScarecrowMac.xcodeproj`](native/ScarecrowMac.xcodeproj).
-It provides a shared SwiftUI state model, a session `Window`, a `MenuBarExtra`, and
-`Settings` with explicit ready, idle, recording, paused, degraded, and post-processing
-states. Status text, errors, and post-processing progress are observable in both the
-window and menu-bar surfaces. It intentionally contains no capture, TCC prompts,
-Process Tap, bridge, session writer, post-processing worker, iOS target, signing, or
-publication code; those are later milestones.
-
-With Xcode installed, build and run the app target and its model tests with:
-
-```bash
-xcodebuild -project native/ScarecrowMac.xcodeproj -scheme ScarecrowMac -sdk macosx -configuration Debug build CODE_SIGNING_ALLOWED=NO
-xcodebuild -project native/ScarecrowMac.xcodeproj -scheme ScarecrowMac -sdk macosx -configuration Debug test CODE_SIGNING_ALLOWED=NO
-```
-
-The target is pinned to macOS 14.2 and uses only system SwiftUI/Foundation/
-Combine. These commands validate the native shell separately from the Python
-suite; no hardware or permissions are required.
-
-### iOS capture client
-
-The iPhone target lives in the same project as the Mac shell
-([`native/ScarecrowMac.xcodeproj`](native/ScarecrowMac.xcodeproj), scheme
-`ScarecrowiOS`). Under the version 1 remote-producer rules in
-[`docs/native/session-contract.md`](docs/native/session-contract.md), the phone is
-its **own producer**: it records a complete, conforming session directory on
-device and becomes eligible to transfer only after a durable close. It carries no
-transcription stack and no system-audio source, and it does not attach to the
-live bridge — a bridge frame requires paired near/far payloads, and iOS has no
-far channel, so an iOS frame is unrepresentable in v1 rather than merely
-unsupported. Live streaming is specified as protocol v2 and is not built.
-
-Device-side details — framing, durability, the interruption/route-change policy,
-launch recovery, and the list of what a simulator cannot prove — are in
-[`docs/ios/capture-client.md`](docs/ios/capture-client.md).
-
-How a session gets from the phone to the Mac is
-[`docs/native/icloud-transfer.md`](docs/native/icloud-transfer.md) (**proposed,
-not implemented**): a closed session is sealed, split into 45 MiB chunks with a
-digest per chunk, and carried over the user's own iCloud account. The Mac
-verifies each chunk, reassembles into a staging area **outside** the recordings
-root, checks the whole-file digests and that the file set is complete, and only
-then promotes by rename. There is no pairing step — both devices are signed into
-the same account, and that account is the trust relationship.
-
-The rules that bind whatever the transport is — closed-before-transfer, copy
-never move, `*.incomplete` markers travel intact — and what iCloud may and may
-not carry are in
-[`docs/icloud/sync-boundary.md`](docs/icloud/sync-boundary.md). Voice
-embeddings never cross the device boundary in either direction.
-
-Build and test it with:
-
-```bash
-xcodebuild -project native/ScarecrowMac.xcodeproj -scheme ScarecrowiOS \
-  -sdk iphonesimulator -destination 'platform=iOS Simulator,name=iPhone 17' build
-xcodebuild -project native/ScarecrowMac.xcodeproj -scheme ScarecrowiOSTests \
-  -sdk iphonesimulator -destination 'platform=iOS Simulator,name=iPhone 17' test
-```
-
-The test bundle is unhosted (no app launch) and touches no microphone, so it runs
-headless. It proves framing, file durability, and every capture failure path;
-it proves nothing about real microphone capture, real interruptions, or
-background survival, which need a physical device.
-
-### Receiver-side ingestion
-
-`scarecrow/ingest.py` is the Mac half of `docs/native/session-contract.md`.
-`inspect_session()` says whether a transferred session directory may be ingested
-and what it actually contains. It repairs nothing: no file is opened for writing,
-no marker is unlinked, no missing source is synthesised. A derived record comes
-back in memory, and any sidecar belongs outside the directory it describes.
-
-Three properties it is built around:
-
-- **Presence, not liveness.** Eligibility turns on an `.active` marker *existing*,
-  because a sweep whose `fsync` failed leaves one standing on purpose. Liveness is
-  consulted only to word the finding, and a marker naming another device is
-  reported as not evaluable rather than as alive or dead.
-- **A terminal record is read for its existence, never its claims.** Exactly one
-  field is taken from it — its `type` — and every quantity comes from re-measuring
-  the files on disk.
-- **Findings, not exceptions.** Every failure becomes a `Finding` with a severity;
-  an `error` blocks ingestion and a `warning` is surfaced alongside a session that
-  still ingests.
-
-A file the *sender* could not read arrives as a zero-length
-`<name>.unreadable.<reason>` marker where the file would have gone
-(`docs/native/icloud-transfer.md` §T10). The session ingests as damaged rather
-than being refused, because refusing it over one damaged file would cost whatever
-audio is intact. The reason rides in the filename because the manifest that
-carried it does not survive ingest, so an unrecognised reason from a newer sender
-is recorded verbatim rather than mapped onto a value this build happens to know.
-A marker whose name does not match `[a-z0-9_]{1,32}` is reported and given no
-reason at all: substituting one would manufacture a specific claim about a
-recording out of a name that could not be parsed.
-
-`scarecrow inspect <session-dir>` is the reader's one consumer. It takes a
-directory named on the command line rather than one handed over by a transfer,
-which is the documented input: §P7 puts a transferred session in a staging area
-outside the recordings root, so "some directory, stated" is the ordinary case.
-The device is resolved from configuration and never from the inspected path —
-inferring it from a staged directory would find no `.device_id` there and report
-every `.active` marker as foreign.
-
-Exit status is a tri-state, so it is usable from a script:
-
-| status | meaning |
-| ------ | ------- |
-| `0` | the session can be ingested |
-| `1` | it was inspected and something blocks ingestion |
-| `2` | it could not be inspected (not a directory, or bad usage) |
-
-`1` and `2` are kept apart deliberately. A path that does not exist would reach
-`no_transcript` — "a start that failed before recording began" — which is true of
-an empty session directory and false of a typo. Reporting a mistyped path that
-way would assert a failed recording the user never named.
-
-```bash
-uv run python -m unittest tests.test_ingest
-```
-
 ### AEC echo-cancellation efficacy analysis
 
 The `SCARECROW_AEC_CAPTURE_CORPUS` flag plus `scripts/efficacy_hallucination_corpus.py` measure how often the speech model hallucinates filler tokens (`mm`/`mmhmm`/`mhm`) on post-AEC near-silence — the audio the live pipeline must avoid transcribing.
@@ -619,7 +446,7 @@ The corpus-schema check refuses a degenerate corpus (zero clips, or a single lab
 
 ### Log-based diagnostic analyzers
 
-Two read-only scripts triage archived `.logs/scarecrow.log*`/`transcript.jsonl` data without touching hardware, each with hermetic parser tests in the default gate:
+Two read-only scripts triage archived `~/.cache/scarecrow/debug.log*`/`transcript.jsonl` data without touching hardware, each with hermetic parser tests in the default gate:
 
 - `scripts/analyze_aec_warmup.py [logs...] [--reason cold_start]` — pairs each `watchdog tag=aec event=start` with the earliest liveness evidence that follows (the watchdog's `alive_flip` or the finer-grained `STT mic source -> aec` line) to measure AEC warm-up duration, split out by reason (cold start, tier-1 restart, device switch, …).
 - `scripts/analyze_device_switch.py <session_dir> [--latest] [--window N]` — reads a session's `transcript.jsonl` `device_switch_gap` events and flags filler-only mic entries and mic/sys word-overlap near each switch; reports measurements, not verdicts.
@@ -634,90 +461,19 @@ Changes that affect **observable behavior** — audio quality, TUI rendering, ha
 
 ### Git hooks
 
-**Do not run `pre-commit install`.** `.git/hooks/pre-commit` and
-`.git/hooks/pre-push` are hand-written, and that command overwrites both. Each
-file carries a header explaining why: pre-commit's runner wraps every hook in
-`staged_files_only`, which on a tree with unstaged changes writes them to a
-patch and then runs `git -c submodule.recurse=0 checkout -- .`, reverting the
-whole working tree for the duration of the run. Three agents share this
-checkout, so that revert made the tree lie to whoever read it mid-run. The
-behaviour is derived rather than configurable, so there is no flag that turns
-it off — calling the linters directly is the fix. Overwriting the hook would
-also drop the audit-doc snapshot below, which fails silently: the restore path
-keeps working and starts serving stale content.
-
-`.pre-commit-config.yaml` is still the record of *what* runs; the hand-written
-hooks call the same tools with the same arguments in the same order.
-
-Set up a fresh clone with:
+Install the repo hooks after syncing the environment:
 
 ```bash
-scripts/audit_docs_guard.sh install    # writes .git/hooks/post-checkout
+uv run pre-commit install --hook-type pre-commit --hook-type pre-push
 ```
 
-and copy `pre-commit`/`pre-push` from another clone, or re-create them from
-their headers. The hooks enforce these repo rules:
+The hooks enforce these repo rules:
 
 - fail the commit if `README.md` or `HISTORY.md` is missing
 - fail the commit if staged code changes do not include an update to `HISTORY.md`
 - fail the commit if `HISTORY.md` contains a squashed `### [BUG-]` entry without a regression test reference
 - run `ruff` and `vulture` on pre-commit
 - run the full test suite on pre-push
-- snapshot `HISTORY.md`/`TASKS.md` on pre-commit, and restore them on post-checkout
-
-### Why the audit docs need a hook
-
-`HISTORY.md` and `TASKS.md` are gitignored, but commits before `00ead68`
-(2026-07-07) still **track** those paths. Git protects untracked files from
-being clobbered by a checkout; it does not protect ignored ones. So checking
-out a pre-July commit overwrites the live files with their months-old
-committed contents, and returning to `main` deletes them outright — which is
-how both were destroyed on 2026-08-14.
-
-`scripts/audit_docs_guard.sh` snapshots them into `.git/audit-docs-snapshot/`
-at each commit and restores them after a checkout that lost them. Restore
-never discards: whatever it finds on disk is copied to a timestamped sidecar
-first and both paths are printed, because the snapshot is only as fresh as the
-last commit. Treat a restore as an invitation to diff, not as a completed
-recovery.
-
-A restore also checks its own freshness: the snapshot is written by
-`pre-commit`, so it should never be much older than the commit you are
-standing on. If it is, the restore message says so. That gap is the signature
-of `pre-commit install` having replaced `.git/hooks/pre-commit` — which does
-not touch the `post-checkout` stage, so the snapshot silently freezes while
-restore keeps working and starts handing back month-old files.
-
-What it covers, measured 2026-08-22 against throwaway repos shaped like this
-one rather than reasoned about:
-
-| verb | live file | `post-checkout` |
-| --- | --- | --- |
-| `checkout <sha> -- <path>` | clobbered | fires, flag 0 |
-| `restore --source <sha> <path>` | clobbered | fires, flag 0 |
-| `checkout --force <sha>` | clobbered | fires, flag 1 |
-| `stash --all` | moved into the stash | does not fire |
-| `stash`, `stash -u`, `clean -f`, `clean -fd` | intact | does not fire |
-| `restore .`, `restore -SW .`, `checkout -- .` | intact | does not fire |
-
-So every verb that overwrites a live audit doc with an old blob does fire the
-hook — including `restore --source`, which an earlier version of this section
-said was out of reach. Firing is not the same as being handled: the two
-pathspec forms fired all along, and until `5b6d0a6` the handler answered them
-by copying the freshly clobbered file over the good snapshot, losing the record
-in both places at once. They arrive with the branch flag at `0` and `prev ==
-new`, because a file checkout does not move `HEAD`, so the guard now decides by
-content — the live file being byte-identical to some blob ever committed at its
-own path — and refreshes the snapshot only after a whole-tree checkout.
-
-`git stash --all` is the one verb that reaches these files without firing the
-hook. That is displacement rather than destruction (`git stash pop` returns
-them), but check `git stash show -p` for these paths before dropping a stash.
-`clean` with an `x` in its flags and `reset --hard` are blocked for agents by
-`~/.claude/hooks/block-destructive.sh` and are still owed a human at a terminal.
-
-For archaeology, prefer `git worktree add <path> <rev>` or `git show
-<rev>:<path>` — both leave the working tree alone.
 
 ## Troubleshooting
 
@@ -736,7 +492,7 @@ If the mic fails to open, grant Terminal or iTerm2 microphone access:
 
 ### Debug logs
 
-Detailed error output is written to `.logs/scarecrow.log`. Check this file if Scarecrow exits unexpectedly or transcription stops producing output.
+Detailed error output is written to `~/.cache/scarecrow/debug.log`. Check this file if Scarecrow exits unexpectedly or transcription stops producing output.
 
 ## Architecture
 
@@ -784,7 +540,7 @@ scripts/
   vad_sweep.sh                     # multi-session VAD parameter sweep with WER as primary metric
   cleanup.py                       # bulk-discard brief sessions to .discarded/ (recoverable; skips live .active sessions)
   launch.sh                        # iTerm2 launcher shim (workaround for Python 3.12 .pth regression)
-  analyze_aec_warmup.py            # measure AEC warm-up duration from scarecrow.log (diagnostic)
+  analyze_aec_warmup.py            # measure AEC warm-up duration from debug.log (diagnostic)
   analyze_device_switch.py         # triage mic hallucination/overlap around a device switch (diagnostic)
   efficacy_hallucination_corpus.py # measure hallucination propensity on labeled near-silence clips
   corpus_replay.py                 # replay a captured .wav through the live VAD/ChunkBuffer pipeline

@@ -45,8 +45,6 @@ from typing import TYPE_CHECKING, ClassVar
 
 import numpy as np
 
-from scarecrow.live_processing import vad_decision
-
 if TYPE_CHECKING:
     from scarecrow.config import Config
     from scarecrow.recorder import AudioRecorder
@@ -482,13 +480,10 @@ class BatchCoordinator:
         # quiet utterance, not just delay it.
         cfg = self._bindings.cfg
         if chunk_energies:
-            primary_decision = vad_decision(
-                chunk_energies,
-                silence_threshold=cfg.VAD_SILENCE_THRESHOLD,
-                min_speech_ratio=cfg.VAD_MIN_SPEECH_RATIO,
-            )
-            speech_ratio = primary_decision.speech_ratio
-            if not primary_decision.accepted:
+            energy_floor = cfg.VAD_SILENCE_THRESHOLD * 0.5
+            speech_chunks = sum(1 for e in chunk_energies if e >= energy_floor)
+            speech_ratio = speech_chunks / len(chunk_energies)
+            if speech_ratio < cfg.VAD_MIN_SPEECH_RATIO:
                 low_floor = cfg.VAD_SILENCE_THRESHOLD * 0.15
                 low_speech_ratio = cfg.VAD_MIN_SPEECH_RATIO * 2
                 low_chunks = sum(1 for e in chunk_energies if e >= low_floor)
@@ -732,15 +727,11 @@ class BatchCoordinator:
             return
 
         if chunk_energies:
-            decision = vad_decision(
-                chunk_energies,
-                silence_threshold=cfg.SYS_VAD_SILENCE_THRESHOLD,
-                min_speech_ratio=cfg.SYS_VAD_MIN_SPEECH_RATIO,
-            )
-            speech_ratio = decision.speech_ratio
-            if not decision.accepted:
+            energy_floor = cfg.SYS_VAD_SILENCE_THRESHOLD * 0.5
+            speech_chunks = sum(1 for e in chunk_energies if e >= energy_floor)
+            speech_ratio = speech_chunks / len(chunk_energies)
+            if speech_ratio < cfg.SYS_VAD_MIN_SPEECH_RATIO:
                 max_e = max(chunk_energies) if chunk_energies else 0.0
-                energy_floor = cfg.SYS_VAD_SILENCE_THRESHOLD * 0.5
                 log.debug(
                     "Skipping low-speech sys buffer (%.0f%% < %.0f%%, "
                     "%d chunks, max_rms=%.6f, floor=%.6f)",
@@ -796,13 +787,10 @@ class BatchCoordinator:
         if not chunk_energies:
             return audio
         cfg = self._bindings.cfg
-        decision = vad_decision(
-            chunk_energies,
-            silence_threshold=cfg.SYS_VAD_SILENCE_THRESHOLD,
-            min_speech_ratio=cfg.SYS_VAD_MIN_SPEECH_RATIO,
-        )
-        speech_ratio = decision.speech_ratio
-        if not decision.accepted:
+        energy_floor = cfg.SYS_VAD_SILENCE_THRESHOLD * 0.5
+        speech_chunks = sum(1 for e in chunk_energies if e >= energy_floor)
+        speech_ratio = speech_chunks / len(chunk_energies)
+        if speech_ratio < cfg.SYS_VAD_MIN_SPEECH_RATIO:
             self._sys_suppressed_count += 1
             log.debug(
                 "Suppressing near-silence sys force-flush buffer "
@@ -848,13 +836,10 @@ class BatchCoordinator:
         false positives at 95% speech retention), while PEAK leaks ~2% of
         bleed through at the same granularity.
 
-        This gate is ACTIVE at the shipped default. A1.3 landed it inert at
-        ``VAD_MIC_ABS_ENERGY_FLOOR`` = 0.0, and A2.6 (``0f0e55f``) raised the
-        default to 0.002 when the candidate VAD defaults shipped; this
-        paragraph claimed the no-op for both, which made a live gate read as
-        dead code. 0.0 is still the value that disables it — a MEAN of
-        non-negative RMS values is always >= 0.0, so ``mean_energy < 0.0``
-        can never be true — see the field's own docstring in config.py.
+        At the shipped default (``VAD_MIC_ABS_ENERGY_FLOOR`` = 0.0) this is
+        a true no-op: a MEAN of non-negative RMS values is always >= 0.0,
+        so ``mean_energy < 0.0`` can never be true — see the field's own
+        docstring in config.py (A1.2).
 
         Returns *audio* unchanged if it should be submitted, or ``None``
         if it should be suppressed — callers must treat a ``None`` return

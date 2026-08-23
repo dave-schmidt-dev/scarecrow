@@ -6,20 +6,15 @@ import contextlib
 import logging
 import logging.handlers
 import os
-import shutil
 import signal
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 from scarecrow.runtime import configure_runtime_environment
 from scarecrow.segments import _count_segments, _max_ondisk_segment
-from scarecrow.session import resolve_audio_path, session_is_protected
-
-if TYPE_CHECKING:
-    from scarecrow.app import ScarecrowApp
+from scarecrow.session import resolve_audio_path, session_is_live
 
 configure_runtime_environment()
 
@@ -310,24 +305,15 @@ def _cmd_reprocess(args: list[str]) -> None:
         # nothing stops `scarecrow reprocess <dir>` being pointed at a session
         # the TUI is recording RIGHT NOW (transcript.jsonl exists from the
         # first segment, so the early-exit above won't catch it). The marker
-        # is the only thing making session_is_protected() true, and
+        # is the only thing making session_is_live() true, and
         # scripts/cleanup.py gates shutil.move() on exactly that — so
         # unlinking a *live* marker would leave a running recorder's directory
         # eligible to be moved out from under it. A live session has nothing
         # to recover anyway; leave its marker alone.
-        #
-        # The recordings root is passed explicitly because this is the one
-        # call site where ``session_dir.parent`` is not it: reprocess takes an
-        # arbitrary path, and a session copied out of the recordings root has
-        # a parent with no ``.device_id``. Defaulting there would read this
-        # Mac's own marker as another device's, protect it, and reinstate
-        # exactly the forever-repeating warning this block exists to end.
-        from scarecrow import config as _cfg
-
-        if session_is_protected(session_dir, _cfg.DEFAULT_RECORDINGS_DIR):
+        if session_is_live(session_dir):
             print(
-                f"  {session_dir.name} is still being recorded or owned by "
-                f"another device — leaving its active marker in place",
+                f"  {session_dir.name} is still being recorded — leaving its "
+                f"active marker in place",
                 file=sys.stderr,
             )
         else:
@@ -345,93 +331,7 @@ def _cmd_speakers(args: list[str]) -> None:
     sys.exit(cli_speakers(args))
 
 
-def _cmd_inspect(args: list[str]) -> None:
-    """Report what receiver-side inspection finds in a transferred session.
-
-    Read-only, and the only consumer of ``inspect_session()`` that does not
-    presuppose a transfer path. It takes a directory a human names on argv,
-    which is the input the reader already documents: R7/§P7 put a transferred
-    session in a *staging* area outside the recordings root, so "some
-    directory, stated" is the shape, not a special case.
-
-    Exit status is a tri-state so this is usable from a script: 0 ingestible,
-    1 something blocks it, 2 the command could not look.
-    """
-    from scarecrow import config
-    from scarecrow.ingest import SEVERITY_ERROR, inspect_session
-
-    paths = [a for a in args if not a.startswith("-")]
-    if len(paths) != 1 or len(paths) != len(args):
-        print("Usage: scarecrow inspect <session-dir>", file=sys.stderr)
-        sys.exit(2)
-
-    session_dir = Path(paths[0]).expanduser()
-    if not session_dir.is_dir():
-        # Checked here and not left to the reader. `inspect_session` answers a
-        # missing directory with `no_transcript`, which is correct for the
-        # library -- it reports in findings and never raises -- but that
-        # finding's text says the recording failed before it began. Printed
-        # for a mistyped path it would tell the user a recording they never
-        # named had failed: the reader manufacturing a claim about a session
-        # out of an input it could not resolve. Two different questions, and
-        # only this one can distinguish them.
-        print(f"  Not a directory: {session_dir}", file=sys.stderr)
-        sys.exit(2)
-
-    # From config, never from `session_dir.parent`. The parameter is required
-    # precisely so a caller states the device instead of inferring it from
-    # where a directory sits, and a staged session does not sit in its home
-    # directory -- inferring here would resolve this Mac's identity from the
-    # staging area and report every `.active` marker as foreign.
-    report = inspect_session(
-        session_dir.resolve(), recordings_dir=config.DEFAULT_RECORDINGS_DIR
-    )
-
-    print()
-    print(f"  Directory:  {report.session_dir}")
-    if report.session_id:
-        print(f"  Session:    {report.session_id}")
-    if report.producer_kind or report.device_id:
-        producer = report.producer_kind or "unknown"
-        if report.device_id:
-            producer = f"{producer} ({report.device_id})"
-        print(f"  Producer:   {producer}")
-    if report.started_at:
-        print(f"  Started:    {report.started_at}")
-    if report.sources:
-        how = "defaulted" if report.sources_defaulted else "declared"
-        print(f"  Sources:    {', '.join(report.sources)}  ({how})")
-    if report.terminal_kind:
-        print(f"  Terminal:   {report.terminal_kind}")
-
-    if report.measured_bytes:
-        print("  Audio:")
-        for name, size in sorted(report.measured_bytes.items()):
-            flag = "  (incomplete)" if name in report.incomplete_files else ""
-            print(f"    {name}  {size:,} bytes{flag}")
-
-    if report.unreadable_files:
-        # Printed separately from the findings because it is the *sender's*
-        # damage, and a reader scanning findings alone would not learn which
-        # file the reason belongs to.
-        print("  Unreadable at sender:")
-        for name, reason in sorted(report.unreadable_files.items()):
-            print(f"    {name}  ({reason})")
-
-    if report.findings:
-        print("  Findings:")
-        for f in report.findings:
-            label = "ERROR  " if f.severity == SEVERITY_ERROR else "WARNING"
-            print(f"    {label}  {f.code}: {f.detail}")
-
-    print()
-    print(f"  Verdict:    {'ingestible' if report.eligible else 'NOT ingestible'}")
-    print()
-    sys.exit(0 if report.eligible else 1)
-
-
 _SUBCOMMANDS = {
-    "inspect": _cmd_inspect,
     "reprocess": _cmd_reprocess,
     "speakers": _cmd_speakers,
 }
@@ -465,7 +365,6 @@ usage: scarecrow [subcommand] [options]
 Live captions TUI — launch with no arguments to start recording.
 
 subcommands:
-  inspect <session-dir>        Report what a transferred session contains
   reprocess <dir> | --latest   Re-run diarization and/or summarization
   speakers precompute ...       Precompute diarization + embeddings sidecars
 
@@ -484,128 +383,8 @@ reprocess options:
 examples:
   scarecrow                    Launch TUI with mic + system audio
   scarecrow reprocess --latest Re-diarize + re-summarize latest session
-  scarecrow inspect ~/staged/2026-08-21_15-04-05
-                               Inspect a transferred session (0 ok, 1 blocked,
-                               2 could not look)
   scarecrow --help             Show this help
 """
-
-
-def run_console_teardown(app: ScarecrowApp) -> None:
-    """Print the post-TUI shutdown output, running both cleanup phases.
-
-    Lifted out of ``main()``'s ``finally`` block so the order it implements is
-    reachable by a test. Metrics are collected *twice* on a normal quit, and
-    the second collect -- after both phases -- is the summary the user
-    actually reads: phase 2 compresses the WAV away and ``resolve_audio_path``
-    then prefers the FLAC, so the earlier collect names files that no longer
-    exist by print time. Reordering these steps, or dropping the re-collect,
-    changes what the user sees and nothing else would catch it.
-
-    The two phases are guarded separately on purpose. A phase 1 failure must
-    not skip phase 2, since phase 1 is the flush and phase 2 is what releases
-    the ``.active`` marker (INV-5); swallowing either into one ``try`` would
-    leave a session marked live after a crash in the other.
-
-    ``main()`` keeps the "Press Enter to close" wait -- only the branch lives
-    here, so a test never has to stand in for the terminal.
-    """
-    if getattr(app, "_discard_mode", False):
-        print("\n  Session discarded.", flush=True)
-        if app._shutdown_summary:
-            print(app._shutdown_summary, flush=True)
-        return
-    if getattr(app, "_skip_summary", False):
-        print("\n  Shutting down (quick quit)…", flush=True)
-    else:
-        print("\n  Shutting down…", flush=True)
-    try:
-        app.cleanup_after_exit()  # Phase 1: flush + finalize
-    except Exception:
-        logging.getLogger(__name__).exception("Phase 1 cleanup failed")
-    try:
-        app.post_exit_cleanup()  # Phase 2: compress + maybe summarize
-    except Exception:
-        logging.getLogger(__name__).exception("Phase 2 cleanup failed")
-        print(
-            "  ⚠ Post-processing failed (details in debug.log) — your "
-            "recording and transcript are safe.",
-            flush=True,
-        )
-    # Re-collect metrics after compression so FLAC sizes are shown
-    app._shutdown_summary = app._collect_shutdown_metrics()
-    if app._shutdown_summary:
-        print(app._shutdown_summary, flush=True)
-    if getattr(app, "_summary_path", None):
-        print(f"  Summary: {app._summary_path}", flush=True)
-    print("  Done.", flush=True)
-
-
-LEGACY_LOG_PATH = Path.home() / ".cache" / "scarecrow" / "debug.log"
-
-
-def _resolve_log_path() -> Path:
-    """The project-local log file, per the self-containment convention.
-
-    Resolved from this package's own location rather than from ``Path.cwd()``:
-    scarecrow is launched from arbitrary directories and a cwd-relative path
-    would scatter a `.logs/` wherever the user happened to be standing, which
-    is the same class of mess as the `~/.cache` path this replaces.
-
-    Package-relative also keeps it patchable in one place -- tests point this
-    function at a tmp_path instead of monkeypatching ``Path.home``, which no
-    longer isolates anything now that the log is not under HOME.
-    """
-    return Path(__file__).resolve().parent.parent / ".logs" / "scarecrow.log"
-
-
-def _migrate_legacy_debug_log(log_path: Path) -> None:
-    """Copy ``~/.cache/scarecrow/debug.log*`` to *log_path* once, then stop.
-
-    Copy rather than start fresh: the old log is the only record of past runs,
-    and several analysis scripts key on its contents. Guarded on the
-    destination not existing, so this is a one-time migration and not a cost
-    paid on every launch.
-
-    Deliberately best-effort. A failure to relocate an old log must not stop
-    scarecrow from starting -- and must not be silent either, so it goes to
-    stderr rather than the logger, which is not configured yet at this point.
-
-    Copies and leaves the originals in place. Deleting them would be the only
-    way to actually finish the self-containment this move is for, but it is an
-    unprompted delete of the user's only record of past runs, on a path this
-    function infers rather than is told. So it says what it left behind and
-    where, which is the part that would otherwise be a silent decision: without
-    the notice the old tree just quietly stays scattered and nothing ever says
-    so.
-    """
-    if log_path.exists() or not LEGACY_LOG_PATH.exists():
-        return
-    copied = 0
-    try:
-        for legacy in sorted(LEGACY_LOG_PATH.parent.glob("debug.log*")):
-            # debug.log -> scarecrow.log, debug.log.1 -> scarecrow.log.1
-            suffix = legacy.name[len("debug.log") :]
-            destination = log_path.with_name(log_path.name + suffix)
-            if destination.exists():
-                continue
-            shutil.copy2(legacy, destination)
-            copied += 1
-            with contextlib.suppress(OSError):
-                os.chmod(destination, 0o600)
-    except OSError as exc:  # pragma: no cover - depends on the real filesystem
-        print(
-            f"warning: could not migrate the legacy log at {LEGACY_LOG_PATH}: {exc}",
-            file=sys.stderr,
-        )
-        return
-    if copied:
-        print(
-            f"note: copied {copied} old log file(s) from {LEGACY_LOG_PATH.parent} "
-            f"into {log_path.parent}. The originals were left in place; remove "
-            f"that directory yourself when you no longer want the duplicate.",
-            file=sys.stderr,
-        )
 
 
 def main() -> None:
@@ -625,9 +404,8 @@ def main() -> None:
     if debug_mode:
         sys.argv.remove("--debug")
 
-    log_path = _resolve_log_path()
+    log_path = Path.home() / ".cache" / "scarecrow" / "debug.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    _migrate_legacy_debug_log(log_path)
     file_handler = logging.handlers.RotatingFileHandler(
         str(log_path), maxBytes=1_048_576, backupCount=2
     )
@@ -802,7 +580,35 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        run_console_teardown(app)
+        if getattr(app, "_discard_mode", False):
+            print("\n  Session discarded.", flush=True)
+            if app._shutdown_summary:
+                print(app._shutdown_summary, flush=True)
+        else:
+            if getattr(app, "_skip_summary", False):
+                print("\n  Shutting down (quick quit)…", flush=True)
+            else:
+                print("\n  Shutting down…", flush=True)
+            try:
+                app.cleanup_after_exit()  # Phase 1: flush + finalize
+            except Exception:
+                logging.getLogger(__name__).exception("Phase 1 cleanup failed")
+            try:
+                app.post_exit_cleanup()  # Phase 2: compress + maybe summarize
+            except Exception:
+                logging.getLogger(__name__).exception("Phase 2 cleanup failed")
+                print(
+                    "  ⚠ Post-processing failed (details in debug.log) — your "
+                    "recording and transcript are safe.",
+                    flush=True,
+                )
+            # Re-collect metrics after compression so FLAC sizes are shown
+            app._shutdown_summary = app._collect_shutdown_metrics()
+            if app._shutdown_summary:
+                print(app._shutdown_summary, flush=True)
+            if getattr(app, "_summary_path", None):
+                print(f"  Summary: {app._summary_path}", flush=True)
+            print("  Done.", flush=True)
         print(flush=True)
         print("  Press Enter to close (auto-close in 30s)…", flush=True)
         _wait_for_enter_or_timeout(30)

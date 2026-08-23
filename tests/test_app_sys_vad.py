@@ -72,22 +72,8 @@ async def test_sys_vad_submits_batch_when_audio_ready(
         await pilot.press("enter")
         await pilot.pause(delay=0.3)
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        # Clear any batch futures from prior VAD polls.  Clearing the shared
-        # set is NOT enough, and that omission is what made this test flaky:
-        # submission is gated by the PER-SOURCE slot, and
-        # `_reap_source_future("sys")` returns False -- silently, submitting
-        # nothing -- while `_sys_future` holds a future that is not yet done.
-        # The 150ms VAD poll fires twice during the 0.3s pause above and
-        # leaves a real one there, so this test passed only when that worker
-        # happened to finish first; under parallel load it often had not,
-        # and the assertion below saw an empty set.  Every other test in the
-        # suite that needs a free slot already frees it this way (e.g.
-        # test_app_echo_ordering.py:287-288) -- this was the lone outlier.
+        # Clear any batch futures from prior VAD polls
         app._batch._batch_futures.clear()
-        app._batch._sys_future = None
-        # Precondition, so a future failure here is self-diagnosing rather
-        # than looking like the same race all over again.
-        assert app._sys_capture is not None, "sys capture never came up"
         app._batch._soft_drain_sys(app._sys_capture, app._elapsed)
         assert len(app._batch._batch_futures) > 0
 

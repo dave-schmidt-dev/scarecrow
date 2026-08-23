@@ -9,7 +9,6 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import replace
 from datetime import datetime
 from enum import Enum, auto
 from pathlib import Path
@@ -36,9 +35,14 @@ from scarecrow.batching import BatchCoordinator, BatchCoordinatorBindings
 from scarecrow.config import Config
 from scarecrow.recorder import AudioRecorder
 from scarecrow.session import (
+    PHASE_COMPRESS,
+    PHASE_DIARIZE,
+    PHASE_REVIEW,
+    PHASE_SUMMARIZE,
     Session,
     describe_interruption,
     find_interrupted_sessions,
+    resolve_audio_path,
 )
 from scarecrow.transcriber import TranscriberBindings
 from scarecrow.two_column_view import TwoColumnView
@@ -512,9 +516,6 @@ class ScarecrowApp(App[None]):
         self._pending_raw_flush: bool = False
         self._sys_audio_enabled = sys_audio
         self._sys_capture: SystemAudioCapture | None = None
-        # INV-6 counters, kept alive past _cleanup_clear_recorder so the
-        # post-phase-2 summary reprint can still surface dropped frames.
-        self._sys_capture_stats: shutdown.CaptureHealth | None = None
         self._transcriber: Transcriber | None = transcriber
         self._status_message: str = ""
         self._status_is_error = False
@@ -1351,7 +1352,7 @@ class ScarecrowApp(App[None]):
                 self._audio_recorder._last_warning = None
                 self._warn_transcript(warning)
 
-            if self._audio_recorder.disk_write_failed and not self._disk_warn_shown:
+            if self._audio_recorder._disk_write_failed and not self._disk_warn_shown:
                 self._disk_warn_shown = True
                 self._warn_transcript("Audio file write failed \u2014 disk may be full")
 
@@ -2468,9 +2469,6 @@ class ScarecrowApp(App[None]):
 
         self._bind_callbacks()
         self._batch.set_ignore_results(False)
-        # A prior session's dropped-frame count must never be attributed to
-        # this one; the app returns to IDLE between sessions rather than exiting.
-        self._sys_capture_stats = None
         # Clear a prior session's bound method before constructing this
         # session's writer; the holder itself remains app-owned and stable.
         self._far_sink_holder.target = None
@@ -3922,36 +3920,51 @@ class ScarecrowApp(App[None]):
         )
 
     def _collect_shutdown_metrics(self) -> str:
-        """Build the session summary printed after the TUI exits.
+        duration = _format_elapsed(self._elapsed)
 
-        Delegates to ``shutdown.collect_metrics``. Called from the discard
-        path and from ``__main__.py``'s teardown, not from
-        ``cleanup_after_exit``'s step list.
+        lines = [
+            f"  Duration:    {duration}",
+            f"  Words:       {self._word_count}",
+        ]
 
-        ``__main__.py`` collects twice on a normal quit and the second
-        collect — after phases 1 and 2, "so FLAC sizes are shown" — is the
-        one the user reads. By then phase 1 has nulled both ``_session``
-        (``_cleanup_session_finalize``) and ``_sys_capture``
-        (``_cleanup_clear_recorder``), which used to reduce that reprint to
-        Duration + Words and silently drop INV-6's dropped-frame warning.
-        The fallbacks below are what keep the reprint whole; they must stay
-        scoped to metrics, since handing the cleanup steps a live-looking
-        session after finalize would make them write to a closed one.
-        """
-        ctx = self._shutdown_context(include_ui=False)
-        return shutdown.collect_metrics(
-            replace(
-                ctx,
-                session=(
-                    self._completed_session if ctx.session is None else ctx.session
-                ),
-                capture_health=(
-                    self._sys_capture_stats
-                    if ctx.capture_health is None
-                    else ctx.capture_health
-                ),
-            )
-        )
+        if self._session is not None:
+            session_dir = self._session.session_dir
+            lines.append(f"  Session:     {session_dir}")
+
+            n_seg = self._current_segment
+            if n_seg > 1:
+                lines.append(f"  Segments:    {n_seg}")
+
+            try:
+                for seg in range(1, n_seg + 1):
+                    label = f" (seg {seg})" if n_seg > 1 else ""
+                    # Show FLAC if it exists (post-compression), otherwise WAV
+                    for tag, channel in [("Mic audio", "mic"), ("Sys audio", "sys")]:
+                        path = resolve_audio_path(session_dir, channel, seg)
+                        if path is not None and path.exists():
+                            sz = path.stat().st_size / (1024 * 1024)
+                            lines.append(f"  {tag}{label}:  {path.name} ({sz:.1f} MB)")
+            except (OSError, TypeError):
+                pass
+
+            transcript_path = self._session.transcript_path
+            if transcript_path.exists():
+                size_kb = transcript_path.stat().st_size / 1024
+                lines.append(f"  Transcript:  {transcript_path} ({size_kb:.1f} KB)")
+
+        if self._sys_capture is not None:
+            if self._sys_capture.disk_write_failed:
+                lines.append(
+                    "  ⚠ System audio: writer reported a write failure — "
+                    "check the .wav/.flac for this session."
+                )
+            elif self._sys_capture.frames_dropped > 0:
+                lines.append(
+                    f"  ⚠ System audio: {self._sys_capture.frames_dropped} "
+                    "frame(s) were dropped during recording."
+                )
+
+        return "\n".join(lines)
 
     def _deferred_quit(self) -> None:
         if hasattr(self, "_discard_confirm_timer"):
@@ -4031,29 +4044,218 @@ class ScarecrowApp(App[None]):
     def post_exit_cleanup(self) -> None:
         """Phase 2 cleanup: compression and summarization. Runs after TUI exit.
 
-        Thin delegator to ``shutdown.run_post_exit``, which owns the INV-5
-        ``.active`` marker contract, the ``/mn`` rename ordering, and the
-        compress -> diarize -> speaker review -> summarize -> review
-        sequence. Only two things stay here, because both are app state: the
-        ``_completed_session`` lookup (nothing to do if phase 1 never
-        captured a session) and the ``_summary_path`` write, which is passed
-        down as a callback so it still lands at exactly the points the
-        inline version assigned it.
+        Delegates the shared compress -> diarize -> speaker review ->
+        summarize -> review sequence to
+        ``scarecrow.pipeline.run_post_session_pipeline``. The live-only
+        pieces (audio compression, and the post-diarization
+        ``prompt_for_speaker_review`` prompt) are passed as hooks — see
+        ``scarecrow/pipeline.py``'s module docstring for the full fork
+        rationale (this is fork (b): reprocess never runs speaker review).
+
+        INV-5: this is the single point that releases the session's
+        ``.active`` liveness marker (via ``session.release_active_marker()``
+        in the ``finally``) — phase-1 ``finalize()`` deliberately leaves it
+        in place so ``scripts/cleanup.py`` / ``scripts/report.py`` keep
+        treating the session as live for the whole duration of this method,
+        success or failure.
+
+        Also applies any pending ``/mn`` rename (``session.finalize_rename()``)
+        before the pipeline runs — writers are durably closed by now (phase-1
+        ``_cleanup_stop_recorder`` already ran), so the directory move is
+        safe, and it happens before ``release_active_marker()`` so external
+        tools still see a live ``.active`` marker for the whole move (INV-5).
+        Doing this first means compress/diarize/summarize/Obsidian all see
+        the final, renamed directory.
         """
         session = self._completed_session
         if session is None:
             return
+        try:
+            session.finalize_rename()
+            self._run_post_exit_pipeline(session)
+        finally:
+            session.release_active_marker()
 
-        def _set_summary_path(path: Path) -> None:
-            self._summary_path = path
+    def _run_post_exit_pipeline(self, session: Session) -> None:
+        """Body of ``post_exit_cleanup`` — see that method for the marker
+        contract this relies on.
+        """
+        session_dir = session.session_dir
+        n_segments = self._current_segment
+        pipeline_t0 = time.monotonic()
 
-        shutdown.run_post_exit(
-            session,
-            n_segments=self._current_segment,
-            sys_audio_enabled=self._sys_audio_enabled,
+        def _print_progress(msg: str) -> None:
+            print(f"  {msg}", flush=True)
+
+        def _compress() -> None:
+            session.stamp_active_phase(PHASE_COMPRESS)
+            for seg in range(1, n_segments + 1):
+                label = f" (seg {seg})" if n_segments > 1 else ""
+                print(f"  Compressing audio{label}…", flush=True)
+                try:
+                    mic_wav = session.audio_path_for_segment(seg)
+                    result = session.compress_audio_segment(seg)
+                    if result is None:
+                        # compress_audio_segment() renames an incomplete WAV
+                        # to .partial before returning None, so the original
+                        # mic_wav path no longer exists in that case — check
+                        # for .partial too, or the warning silently vanishes
+                        # (the Bug 1 failure mode: a cleanly-renamed session
+                        # loses its raw-audio warning because the wav named
+                        # here got moved out from under the .exists() check).
+                        mic_partial = mic_wav.with_name(mic_wav.name + ".partial")
+                        raw_name = (
+                            mic_partial.name if mic_partial.exists() else mic_wav.name
+                        )
+                        print(
+                            f"  ⚠ Audio compression failed{label} — raw recording "
+                            f"preserved as {raw_name}",
+                            flush=True,
+                        )
+                except Exception:
+                    log.exception("Failed to compress audio segment %d", seg)
+
+                if self._sys_audio_enabled:
+                    print(f"  Compressing system audio{label}…", flush=True)
+                    try:
+                        sys_wav = session.audio_sys_path_for_segment(seg)
+                        sys_result = session.compress_sys_audio_segment(seg)
+                        if sys_result is None:
+                            sys_partial = sys_wav.with_name(sys_wav.name + ".partial")
+                            raw_name = (
+                                sys_partial.name
+                                if sys_partial.exists()
+                                else sys_wav.name
+                            )
+                            print(
+                                f"  ⚠ System-audio compression failed{label} — raw "
+                                f"recording preserved as {raw_name}",
+                                flush=True,
+                            )
+                    except Exception:
+                        log.exception("Failed to compress sys audio segment %d", seg)
+
+        def _diarize() -> tuple[bool, list[dict], float]:
+            session.stamp_active_phase(PHASE_DIARIZE)
+            diar_t0 = time.monotonic()
+            diar_events: list[dict] = []
+            diar_ran = False
+            try:
+                from scarecrow.diarizer import (
+                    diarize_session,
+                )
+                from scarecrow.diarizer import (
+                    read_events as _diar_read_events,
+                )
+
+                transcript_path = session_dir / "transcript.jsonl"
+                if transcript_path.exists():
+                    diar_events = _diar_read_events(transcript_path)
+                    diar_ran = diarize_session(
+                        session_dir,
+                        n_segments,
+                        diar_events,
+                        sys_audio_enabled=self._sys_audio_enabled,
+                        progress_callback=_print_progress,
+                    )
+            except Exception:
+                log.exception("Diarization failed; summarizing without speaker labels")
+                print(
+                    "  ⚠ Diarization failed — summary will lack speaker labels "
+                    "(details in debug.log).",
+                    flush=True,
+                )
+            return diar_ran, diar_events, time.monotonic() - diar_t0
+
+        def _speaker_review(diar_events: list[dict]) -> None:
+            try:
+                from scarecrow.speaker_review import prompt_for_speaker_review
+
+                prompt_for_speaker_review(session_dir, n_segments, diar_events)
+            except Exception:
+                log.exception("Speaker review prompt failed; continuing")
+
+        def _summarize() -> Path | None:
+            session.stamp_active_phase(PHASE_SUMMARIZE)
+            try:
+                from scarecrow.summarizer import summarize_session_segments
+
+                return summarize_session_segments(
+                    session_dir,
+                    n_segments,
+                    obsidian_dir=self._cfg.OBSIDIAN_VAULT_DIR,
+                    progress_callback=_print_progress,
+                )
+            except Exception:
+                log.exception("Failed to generate summary")
+                print(
+                    "  ⚠ Summary generation failed (details in debug.log) — "
+                    "transcript and audio are intact.",
+                    flush=True,
+                )
+                return None
+
+        def _regenerate_summary(rounds: list[str] | None = None) -> Path | None:
+            _print_progress("Applying targeted edits…")
+            from scarecrow.summarizer import apply_targeted_edits
+
+            regenerated = apply_targeted_edits(
+                session_dir,
+                rounds or [],
+                obsidian_dir=self._cfg.OBSIDIAN_VAULT_DIR,
+                progress_callback=_print_progress,
+            )
+            if regenerated:
+                self._summary_path = regenerated
+            return regenerated
+
+        def _review(result: Path) -> Path | None:
+            session.stamp_active_phase(PHASE_REVIEW)
+            # Mirrors the old inline nested try/except: a failure here keeps
+            # the already-generated summary (log only — no terminal print,
+            # matching the pre-refactor "keeping generated summary" comment).
+            try:
+                from scarecrow.pipeline import run_summary_task_review
+
+                updated, _manual_edit, _tasks_rewritten = run_summary_task_review(
+                    session_dir,
+                    result,
+                    regenerate_fn=_regenerate_summary,
+                    obsidian_dir=self._cfg.OBSIDIAN_VAULT_DIR,
+                    progress_callback=_print_progress,
+                    should_continue_review=None,  # single pass — fork (a)
+                )
+                return updated
+            except Exception:
+                log.exception("Post-summary review failed; keeping generated summary")
+                return None
+
+        from scarecrow.pipeline import run_post_session_pipeline
+
+        post_result = run_post_session_pipeline(
+            session_dir,
+            progress_callback=_print_progress,
+            compress_fn=_compress,
             skip_summary=self._skip_summary,
-            obsidian_dir=self._cfg.OBSIDIAN_VAULT_DIR,
-            set_summary_path=_set_summary_path,
+            diarize_fn=_diarize,
+            speaker_review_hook=_speaker_review,
+            summarize_fn=_summarize,
+            review_fn=_review,
+        )
+
+        if post_result.skipped:
+            return
+
+        if post_result.summary_path:
+            log.info("Summary: %s", post_result.summary_path)
+            self._summary_path = post_result.summary_path
+
+        pipeline_elapsed = time.monotonic() - pipeline_t0
+        _print_progress(
+            f"Post-processing complete — "
+            f"diarize: {post_result.diar_elapsed:.1f}s, "
+            f"summarize: {post_result.summ_elapsed:.1f}s, "
+            f"total: {pipeline_elapsed:.1f}s"
         )
 
     def _shutdown_context(self, include_ui: bool) -> shutdown.ShutdownContext:
@@ -4071,17 +4273,14 @@ class ScarecrowApp(App[None]):
             session=self._session,
             audio_recorder=self._audio_recorder,
             sys_capture=self._sys_capture,
-            capture_health=self._sys_capture,
             stt_mic_source=self._stt_mic_source(),
             tick_timer=getattr(self, "_tick_timer", None),
             batch_timer=getattr(self, "_batch_timer", None),
             elapsed=self._elapsed,
             word_count=self._word_count,
-            current_segment=self._current_segment,
             include_ui=include_ui,
             show_error=self._show_error,
             record_transcript=self._record_transcript,
-            format_elapsed=_format_elapsed,
         )
 
     def _cleanup_pause_timers(self) -> None:
@@ -4105,7 +4304,6 @@ class ScarecrowApp(App[None]):
                 self._aec_capture.stop()
             self._aec_capture = None
         self._audio_recorder = None
-        self._sys_capture_stats = shutdown.CaptureHealth.of(self._sys_capture)
         self._sys_capture = None
 
     def _cleanup_shutdown_executor(self) -> None:

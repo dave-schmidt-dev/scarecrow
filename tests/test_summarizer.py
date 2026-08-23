@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import stat
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -29,7 +28,6 @@ from scarecrow.summarizer import (
     _permanent_context_block,
     _permanent_context_path,
     _strip_reasoning,
-    _sync_to_obsidian,
     _targeted_edit_prompt,
     _write_error_summary,
     apply_targeted_edits,
@@ -2038,126 +2036,3 @@ def test_summarize_session_segments_html_carries_data_speaker(
     assert 'data-speaker="Bob"' in html_content, (
         'Seg2 transcript line missing data-speaker="Bob"'
     )
-
-
-# ---------------------------------------------------------------------------
-# Obsidian sync permissions
-# ---------------------------------------------------------------------------
-
-
-def _make_summary(tmp_path: Path, *, mode: int = 0o644) -> tuple[Path, Path]:
-    """Return (summary_path, vault) with the summary at an explicit *mode*."""
-    session_dir = tmp_path / "2026-08-21_meeting"
-    session_dir.mkdir()
-    summary_path = session_dir / "summary.md"
-    summary_path.write_text("## Summary\nAlice discussed the contract.\n")
-    os.chmod(summary_path, mode)
-    vault = tmp_path / "vault"
-    vault.mkdir()
-    return summary_path, vault
-
-
-def test_obsidian_sync_restricts_the_copy_regardless_of_the_source_mode(
-    tmp_path: Path,
-) -> None:
-    """The synced summary is 0600 even though copy2 would carry 0644 across.
-
-    The source is deliberately created 0644 — the mode a default umask gives
-    it — so this cannot pass by accident on a machine with a strict umask.
-    Inside the session dir that mode is harmless (Session.__init__ chmods the
-    directory 0700), but the vault has no such guarantee: OBSIDIAN_VAULT_DIR
-    is user-configurable and may point at a shared or synced tree.
-    """
-    summary_path, vault = _make_summary(tmp_path, mode=0o644)
-    assert stat.S_IMODE(summary_path.stat().st_mode) == 0o644
-
-    _sync_to_obsidian(summary_path, "2026-08-21_meeting", vault)
-
-    dest = vault / "2026-08-21_meeting.md"
-    assert dest.exists(), "summary must still be synced"
-    assert stat.S_IMODE(dest.stat().st_mode) == 0o600
-
-
-def test_obsidian_resync_tightens_an_already_lax_vault_copy(tmp_path: Path) -> None:
-    """Re-syncing over an existing 0644 vault file leaves it 0600.
-
-    Re-sync is the common path, not the rare one — apply_targeted_edits and
-    render_html_and_pdf_from_disk both call back through here. A fix that only
-    covered first writes would leave every previously synced summary at its
-    old mode forever.
-    """
-    summary_path, vault = _make_summary(tmp_path, mode=0o644)
-    dest = vault / "2026-08-21_meeting.md"
-    dest.write_text("stale\n")
-    os.chmod(dest, 0o644)
-
-    _sync_to_obsidian(summary_path, "2026-08-21_meeting", vault)
-
-    assert stat.S_IMODE(dest.stat().st_mode) == 0o600
-    assert "Alice" in dest.read_text()
-
-
-def test_a_chmod_that_cannot_apply_is_not_reported_as_a_failed_sync(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A chmod the destination refuses still leaves the summary synced.
-
-    The summary is already on disk when the chmod runs, so the warning has to
-    name the permissions — logging "Failed to sync" would send someone hunting
-    a sync bug that isn't there. Without the guard the OSError would escape
-    into the summarization pipeline and cost a completed run.
-
-    The patch is deliberately narrow. shutil.copy2 calls copystat, which
-    chmods the destination to the SOURCE mode; a blanket os.chmod patch fails
-    the copy instead and exercises the failed-copy branch below rather than
-    this one. Only the 0o600 call is ours.
-    """
-    summary_path, vault = _make_summary(tmp_path)
-    real_chmod = os.chmod
-
-    def _only_ours_fails(path: object, mode: int, *args: object, **kw: object) -> None:
-        if mode == 0o600:
-            raise OSError("destination refuses chmod")
-        real_chmod(path, mode, *args, **kw)  # type: ignore[arg-type]
-
-    with (
-        patch("scarecrow.summarizer.os.chmod", side_effect=_only_ours_fails),
-        caplog.at_level(logging.WARNING, logger="scarecrow.summarizer"),
-    ):
-        _sync_to_obsidian(summary_path, "2026-08-21_meeting", vault)
-
-    dest = vault / "2026-08-21_meeting.md"
-    assert dest.exists(), "a chmod failure must not cost the user the sync"
-    messages = [r.getMessage() for r in caplog.records]
-    assert any("Could not restrict permissions" in m for m in messages), messages
-    assert not any("Failed to sync" in m for m in messages), messages
-
-
-def test_a_failed_copy_skips_the_chmod_and_is_not_logged_as_success(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A copy that raises returns early — no chmod on a file that isn't there.
-
-    Guards the restructure the chmod required: the success log moved out of
-    the try block, so nothing but an explicit early return keeps a failed copy
-    from reporting "Summary synced".
-    """
-    summary_path, vault = _make_summary(tmp_path)
-
-    with (
-        patch("scarecrow.summarizer.shutil.copy2", side_effect=OSError("read-only")),
-        patch("scarecrow.summarizer.os.chmod") as mock_chmod,
-        caplog.at_level(logging.INFO, logger="scarecrow.summarizer"),
-    ):
-        _sync_to_obsidian(summary_path, "2026-08-21_meeting", vault)
-
-    # Discriminates on mode for the same reason the test above does: copy2
-    # chmods the destination itself, so a bare assert_not_called() only holds
-    # because copy2 is also patched here. Tie it to OUR call instead, and the
-    # test keeps meaning something if the mocks are ever reordered.
-    assert not any(call.args[1:] == (0o600,) for call in mock_chmod.call_args_list), (
-        "no chmod on a destination the copy never created"
-    )
-    messages = [r.getMessage() for r in caplog.records]
-    assert any("Failed to sync" in m for m in messages), messages
-    assert not any("Summary synced" in m for m in messages), messages

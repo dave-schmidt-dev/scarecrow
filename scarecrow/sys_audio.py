@@ -626,11 +626,6 @@ class SystemAudioCapture:
                 except Exception:
                     closed_ok = False
                     self._close_failed = True
-                    # close() flushes, so a close that raises is a write that
-                    # did not land -- surface it as one (INV-6). recorder.py
-                    # sets both flags in the identical block; this side did
-                    # not, so a close failure reported as a clean capture.
-                    self._disk_write_failed = True
                     log.exception("Failed to close sound file")
                 self._sound_file = None
             if closed_ok and not self._writer_crashed:

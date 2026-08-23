@@ -16,7 +16,6 @@ import argparse
 import contextlib
 import json
 import logging
-import os
 import re
 import shutil
 import sys
@@ -75,7 +74,7 @@ def _week_label(start: date, end: date) -> str:
 # second copy here would mean the TUI and cleanup could disagree about whether a
 # directory is safe to touch. Re-exported so importers of this module (and
 # scripts/cleanup.py) keep their existing entry point.
-from scarecrow.session import session_is_protected  # noqa: E402
+from scarecrow.session import session_is_live  # noqa: E402
 
 
 def find_sessions(recordings_dir: Path, start: date, end: date) -> list[Path]:
@@ -94,9 +93,7 @@ def find_sessions(recordings_dir: Path, start: date, end: date) -> list[Path]:
         except ValueError:
             continue
         if start <= sess_date <= end:
-            # INV-5: never surface an in-progress session, and never one
-            # owned by another device whose PIDs mean nothing here.
-            if session_is_protected(d):
+            if session_is_live(d):  # INV-5: never surface an in-progress session
                 continue
             dirs.append(d)
     return dirs
@@ -601,29 +598,13 @@ def save_report(content: str, output_path: Path, obsidian_dir: Path | None) -> b
     if obsidian_dir is None or not obsidian_dir.is_dir():
         return True
     reports_dir = obsidian_dir / "Reports"
-    # mode= applies only when mkdir actually creates the directory, and umask
-    # can only clear bits, never add them. An existing Reports/ keeps whatever
-    # mode it has: retroactively tightening a directory in the user's vault is
-    # a separate decision from getting new writes right, and it is not this
-    # function's to make.
-    reports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    reports_dir.mkdir(parents=True, exist_ok=True)
     dest = reports_dir / output_path.name
     try:
         shutil.copy2(output_path, dest)
+        log.info("Report synced to Obsidian: %s", dest)
     except OSError:
         log.warning("Failed to sync report to Obsidian", exc_info=True)
-        return True
-    # Same reasoning as summarizer._sync_to_obsidian: copy2 preserves the
-    # source mode, and the vault is a destination scarecrow does not control.
-    # A report aggregates many sessions, so it carries strictly more than any
-    # single summary does.
-    try:
-        os.chmod(dest, 0o600)
-    except OSError:
-        log.warning(
-            "Could not restrict permissions on synced report %s", dest, exc_info=True
-        )
-    log.info("Report synced to Obsidian: %s", dest)
     return True
 
 
