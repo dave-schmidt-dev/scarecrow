@@ -1,0 +1,120 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		A00000000000000000000001 /* Shared in iOS Frameworks */ = {isa = PBXBuildFile; fileRef = A00000000000000000000010 /* ScarecrowShared.framework */; };
+		A00000000000000000000002 /* Shared in Mac Frameworks */ = {isa = PBXBuildFile; fileRef = A00000000000000000000010 /* ScarecrowShared.framework */; };
+		A00000000000000000000003 /* Shared in Test Frameworks */ = {isa = PBXBuildFile; fileRef = A00000000000000000000010 /* ScarecrowShared.framework */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		A00000000000000000000024 /* iOS Shared proxy */ = {isa = PBXContainerItemProxy; containerPortal = A00000000000000000000030 /* Project object */; proxyType = 1; remoteGlobalIDString = A00000000000000000000060; remoteInfo = ScarecrowShared; };
+		A00000000000000000000025 /* Mac Shared proxy */ = {isa = PBXContainerItemProxy; containerPortal = A00000000000000000000030 /* Project object */; proxyType = 1; remoteGlobalIDString = A00000000000000000000060; remoteInfo = ScarecrowShared; };
+		A00000000000000000000026 /* Tests Shared proxy */ = {isa = PBXContainerItemProxy; containerPortal = A00000000000000000000030 /* Project object */; proxyType = 1; remoteGlobalIDString = A00000000000000000000060; remoteInfo = ScarecrowShared; };
+		A0000000000000000000002A /* iOS Tests App proxy */ = {isa = PBXContainerItemProxy; containerPortal = A00000000000000000000030 /* Project object */; proxyType = 1; remoteGlobalIDString = A00000000000000000000061; remoteInfo = ScarecrowiOS; };
+		A0000000000000000000002B /* Mac Tests App proxy */ = {isa = PBXContainerItemProxy; containerPortal = A00000000000000000000030 /* Project object */; proxyType = 1; remoteGlobalIDString = A00000000000000000000062; remoteInfo = ScarecrowMac; };
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		A00000000000000000000010 /* ScarecrowShared.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = ScarecrowShared.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		A00000000000000000000011 /* ScarecrowiOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ScarecrowiOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A00000000000000000000012 /* ScarecrowMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ScarecrowMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A00000000000000000000013 /* ScarecrowSharedTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ScarecrowSharedTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		A00000000000000000000014 /* ScarecrowiOSTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ScarecrowiOSTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		A00000000000000000000015 /* ScarecrowMacTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ScarecrowMacTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		A00000000000000000000020 /* ScarecrowShared */ = {isa = PBXFileSystemSynchronizedRootGroup; path = ScarecrowShared; sourceTree = "<group>"; };
+		A00000000000000000000021 /* ScarecrowSharedTests */ = {isa = PBXFileSystemSynchronizedRootGroup; path = ScarecrowSharedTests; sourceTree = "<group>"; };
+		A00000000000000000000022 /* ScarecrowiOS */ = {isa = PBXFileSystemSynchronizedRootGroup; path = ScarecrowiOS; sourceTree = "<group>"; };
+		A00000000000000000000023 /* ScarecrowMac */ = {isa = PBXFileSystemSynchronizedRootGroup; path = ScarecrowMac; sourceTree = "<group>"; };
+		A00000000000000000000027 /* ScarecrowiOSTests */ = {isa = PBXFileSystemSynchronizedRootGroup; path = ScarecrowiOSTests; sourceTree = "<group>"; };
+		A00000000000000000000028 /* ScarecrowMacTests */ = {isa = PBXFileSystemSynchronizedRootGroup; path = ScarecrowMacTests; sourceTree = "<group>"; };
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		A00000000000000000000040 /* Shared Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000041 /* iOS Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000001,); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000042 /* Mac Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000002,); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000043 /* Test Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000003,); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000044 /* iOS Test Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000045 /* Mac Test Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		A00000000000000000000050 = {isa = PBXGroup; children = (A00000000000000000000020, A00000000000000000000021, A00000000000000000000022, A00000000000000000000027, A00000000000000000000023, A00000000000000000000028, A00000000000000000000051,); sourceTree = "<group>"; };
+		A00000000000000000000051 /* Products */ = {isa = PBXGroup; children = (A00000000000000000000010, A00000000000000000000011, A00000000000000000000012, A00000000000000000000013, A00000000000000000000014, A00000000000000000000015,); name = Products; sourceTree = "<group>"; };
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		A00000000000000000000060 /* ScarecrowShared */ = {isa = PBXNativeTarget; buildConfigurationList = A000000000000000000000A0; buildPhases = (A00000000000000000000070, A00000000000000000000040, A00000000000000000000074,); buildRules = (); dependencies = (); fileSystemSynchronizedGroups = (A00000000000000000000020,); name = ScarecrowShared; productName = ScarecrowShared; productReference = A00000000000000000000010; productType = "com.apple.product-type.framework"; };
+		A00000000000000000000061 /* ScarecrowiOS */ = {isa = PBXNativeTarget; buildConfigurationList = A000000000000000000000A1; buildPhases = (A00000000000000000000071, A00000000000000000000041, A00000000000000000000075,); buildRules = (); dependencies = (A00000000000000000000080,); fileSystemSynchronizedGroups = (A00000000000000000000022,); name = ScarecrowiOS; productName = ScarecrowiOS; productReference = A00000000000000000000011; productType = "com.apple.product-type.application"; };
+		A00000000000000000000062 /* ScarecrowMac */ = {isa = PBXNativeTarget; buildConfigurationList = A000000000000000000000A2; buildPhases = (A00000000000000000000072, A00000000000000000000042, A00000000000000000000076,); buildRules = (); dependencies = (A00000000000000000000081,); fileSystemSynchronizedGroups = (A00000000000000000000023,); name = ScarecrowMac; productName = ScarecrowMac; productReference = A00000000000000000000012; productType = "com.apple.product-type.application"; };
+		A00000000000000000000063 /* ScarecrowSharedTests */ = {isa = PBXNativeTarget; buildConfigurationList = A000000000000000000000A3; buildPhases = (A00000000000000000000073, A00000000000000000000043, A00000000000000000000077,); buildRules = (); dependencies = (A00000000000000000000082,); fileSystemSynchronizedGroups = (A00000000000000000000021,); name = ScarecrowSharedTests; productName = ScarecrowSharedTests; productReference = A00000000000000000000013; productType = "com.apple.product-type.bundle.unit-test"; };
+		A00000000000000000000064 /* ScarecrowiOSTests */ = {isa = PBXNativeTarget; buildConfigurationList = A000000000000000000000A4; buildPhases = (A00000000000000000000078, A00000000000000000000044, A0000000000000000000007A,); buildRules = (); dependencies = (A00000000000000000000083,); fileSystemSynchronizedGroups = (A00000000000000000000027,); name = ScarecrowiOSTests; productName = ScarecrowiOSTests; productReference = A00000000000000000000014; productType = "com.apple.product-type.bundle.unit-test"; };
+		A00000000000000000000065 /* ScarecrowMacTests */ = {isa = PBXNativeTarget; buildConfigurationList = A000000000000000000000A5; buildPhases = (A00000000000000000000079, A00000000000000000000045, A0000000000000000000007B,); buildRules = (); dependencies = (A00000000000000000000084,); fileSystemSynchronizedGroups = (A00000000000000000000028,); name = ScarecrowMacTests; productName = ScarecrowMacTests; productReference = A00000000000000000000015; productType = "com.apple.product-type.bundle.unit-test"; };
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A00000000000000000000030 /* Project object */ = {isa = PBXProject; attributes = {BuildIndependentTargetsInParallel = 1; LastUpgradeCheck = 2660; TargetAttributes = {A00000000000000000000060 = {CreatedOnToolsVersion = 26.6;}; A00000000000000000000061 = {CreatedOnToolsVersion = 26.6;}; A00000000000000000000062 = {CreatedOnToolsVersion = 26.6;}; A00000000000000000000063 = {CreatedOnToolsVersion = 26.6; TestTargetID = A00000000000000000000060;}; A00000000000000000000064 = {CreatedOnToolsVersion = 26.6; TestTargetID = A00000000000000000000061;}; A00000000000000000000065 = {CreatedOnToolsVersion = 26.6; TestTargetID = A00000000000000000000062;};};}; buildConfigurationList = A00000000000000000000090; compatibilityVersion = "Xcode 16.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base,); mainGroup = A00000000000000000000050; minimizationVersion = 1; preferredProjectObjectVersion = 77; productRefGroup = A00000000000000000000051; projectDirPath = ""; projectRoot = ""; targets = (A00000000000000000000060, A00000000000000000000061, A00000000000000000000062, A00000000000000000000063, A00000000000000000000064, A00000000000000000000065,); };
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		A00000000000000000000074 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000075 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000076 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000077 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		A0000000000000000000007A = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		A0000000000000000000007B = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A00000000000000000000070 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000071 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000072 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000073 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000078 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000079 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		A00000000000000000000080 = {isa = PBXTargetDependency; target = A00000000000000000000060; targetProxy = A00000000000000000000024; };
+		A00000000000000000000081 = {isa = PBXTargetDependency; target = A00000000000000000000060; targetProxy = A00000000000000000000025; };
+		A00000000000000000000082 = {isa = PBXTargetDependency; target = A00000000000000000000060; targetProxy = A00000000000000000000026; };
+		A00000000000000000000083 = {isa = PBXTargetDependency; target = A00000000000000000000061; targetProxy = A0000000000000000000002A; };
+		A00000000000000000000084 = {isa = PBXTargetDependency; target = A00000000000000000000062; targetProxy = A0000000000000000000002B; };
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		A00000000000000000000091 /* Project Debug */ = {isa = XCBuildConfiguration; buildSettings = {ALWAYS_SEARCH_USER_PATHS = NO; CODE_SIGNING_ALLOWED = NO; CODE_SIGNING_REQUIRED = NO;}; name = Debug; };
+		A00000000000000000000092 /* Project Release */ = {isa = XCBuildConfiguration; buildSettings = {ALWAYS_SEARCH_USER_PATHS = NO; CODE_SIGNING_ALLOWED = NO; CODE_SIGNING_REQUIRED = NO;}; name = Release; };
+		A00000000000000000000093 /* Shared Debug */ = {isa = XCBuildConfiguration; buildSettings = {CLANG_ENABLE_MODULES = YES; CODE_SIGNING_ALLOWED = NO; CODE_SIGNING_REQUIRED = NO; DEFINES_MODULE = YES; ENABLE_TESTABILITY = YES; GENERATE_INFOPLIST_FILE = YES; IPHONEOS_DEPLOYMENT_TARGET = 17.0; MACOSX_DEPLOYMENT_TARGET = 14.2; ONLY_ACTIVE_ARCH = YES; PRODUCT_BUNDLE_IDENTIFIER = com.zerodelta.scarecrow.shared; PRODUCT_MODULE_NAME = ScarecrowShared; PRODUCT_NAME = ScarecrowShared; SDKROOT = auto; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator macosx"; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; SWIFT_VERSION = 6.0;}; name = Debug; };
+		A00000000000000000000094 /* Shared Release */ = {isa = XCBuildConfiguration; buildSettings = {CLANG_ENABLE_MODULES = YES; CODE_SIGNING_ALLOWED = NO; CODE_SIGNING_REQUIRED = NO; DEFINES_MODULE = YES; GENERATE_INFOPLIST_FILE = YES; IPHONEOS_DEPLOYMENT_TARGET = 17.0; MACOSX_DEPLOYMENT_TARGET = 14.2; PRODUCT_BUNDLE_IDENTIFIER = com.zerodelta.scarecrow.shared; PRODUCT_MODULE_NAME = ScarecrowShared; PRODUCT_NAME = ScarecrowShared; SDKROOT = auto; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator macosx"; SWIFT_VERSION = 6.0;}; name = Release; };
+		A00000000000000000000095 /* iOS Debug */ = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGNING_ALLOWED = NO; CODE_SIGNING_REQUIRED = NO; GENERATE_INFOPLIST_FILE = YES; IPHONEOS_DEPLOYMENT_TARGET = 17.0; LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks"; PRODUCT_BUNDLE_IDENTIFIER = com.zerodelta.scarecrow.ios; PRODUCT_MODULE_NAME = ScarecrowiOS; PRODUCT_NAME = "$(TARGET_NAME)"; SDKROOT = iphoneos; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; SWIFT_VERSION = 6.0; TARGETED_DEVICE_FAMILY = "1,2";}; name = Debug; };
+		A00000000000000000000096 /* iOS Release */ = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGNING_ALLOWED = NO; CODE_SIGNING_REQUIRED = NO; GENERATE_INFOPLIST_FILE = YES; IPHONEOS_DEPLOYMENT_TARGET = 17.0; LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks"; PRODUCT_BUNDLE_IDENTIFIER = com.zerodelta.scarecrow.ios; PRODUCT_MODULE_NAME = ScarecrowiOS; PRODUCT_NAME = "$(TARGET_NAME)"; SDKROOT = iphoneos; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; SWIFT_VERSION = 6.0; TARGETED_DEVICE_FAMILY = "1,2";}; name = Release; };
+		A00000000000000000000097 /* Mac Debug */ = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGNING_ALLOWED = NO; CODE_SIGNING_REQUIRED = NO; GENERATE_INFOPLIST_FILE = YES; LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks"; MACOSX_DEPLOYMENT_TARGET = 14.2; PRODUCT_BUNDLE_IDENTIFIER = com.zerodelta.scarecrow.mac; PRODUCT_MODULE_NAME = ScarecrowMac; PRODUCT_NAME = "$(TARGET_NAME)"; SDKROOT = macosx; SUPPORTED_PLATFORMS = macosx; SWIFT_VERSION = 6.0;}; name = Debug; };
+		A00000000000000000000098 /* Mac Release */ = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGNING_ALLOWED = NO; CODE_SIGNING_REQUIRED = NO; GENERATE_INFOPLIST_FILE = YES; LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks"; MACOSX_DEPLOYMENT_TARGET = 14.2; PRODUCT_BUNDLE_IDENTIFIER = com.zerodelta.scarecrow.mac; PRODUCT_MODULE_NAME = ScarecrowMac; PRODUCT_NAME = "$(TARGET_NAME)"; SDKROOT = macosx; SUPPORTED_PLATFORMS = macosx; SWIFT_VERSION = 6.0;}; name = Release; };
+		A00000000000000000000099 /* Tests Debug */ = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGNING_ALLOWED = NO; CODE_SIGNING_REQUIRED = NO; ENABLE_TESTABILITY = YES; GENERATE_INFOPLIST_FILE = YES; LD_RUNPATH_SEARCH_PATHS = "$(inherited) @loader_path/../Frameworks @executable_path/../Frameworks"; MACOSX_DEPLOYMENT_TARGET = 14.2; ONLY_ACTIVE_ARCH = YES; PRODUCT_BUNDLE_IDENTIFIER = com.zerodelta.scarecrow.shared.tests; PRODUCT_MODULE_NAME = ScarecrowSharedTests; PRODUCT_NAME = "$(TARGET_NAME)"; SDKROOT = macosx; SUPPORTED_PLATFORMS = macosx; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; SWIFT_VERSION = 6.0; TEST_HOST = "";}; name = Debug; };
+		A0000000000000000000009A /* Tests Release */ = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGNING_ALLOWED = NO; CODE_SIGNING_REQUIRED = NO; GENERATE_INFOPLIST_FILE = YES; LD_RUNPATH_SEARCH_PATHS = "$(inherited) @loader_path/../Frameworks @executable_path/../Frameworks"; MACOSX_DEPLOYMENT_TARGET = 14.2; PRODUCT_BUNDLE_IDENTIFIER = com.zerodelta.scarecrow.shared.tests; PRODUCT_MODULE_NAME = ScarecrowSharedTests; PRODUCT_NAME = "$(TARGET_NAME)"; SDKROOT = macosx; SUPPORTED_PLATFORMS = macosx; SWIFT_VERSION = 6.0; TEST_HOST = "";}; name = Release; };
+		A0000000000000000000009B /* iOS Tests Debug */ = {isa = XCBuildConfiguration; buildSettings = {BUNDLE_LOADER = "$(TEST_HOST)"; CODE_SIGNING_ALLOWED = NO; CODE_SIGNING_REQUIRED = NO; ENABLE_TESTABILITY = YES; GENERATE_INFOPLIST_FILE = YES; IPHONEOS_DEPLOYMENT_TARGET = 17.0; LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks"; ONLY_ACTIVE_ARCH = YES; PRODUCT_BUNDLE_IDENTIFIER = com.zerodelta.scarecrow.ios.tests; PRODUCT_MODULE_NAME = ScarecrowiOSTests; PRODUCT_NAME = "$(TARGET_NAME)"; SDKROOT = iphoneos; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; SWIFT_VERSION = 6.0; TARGETED_DEVICE_FAMILY = "1,2"; TEST_HOST = "$(BUILT_PRODUCTS_DIR)/ScarecrowiOS.app/ScarecrowiOS";}; name = Debug; };
+		A0000000000000000000009C /* iOS Tests Release */ = {isa = XCBuildConfiguration; buildSettings = {BUNDLE_LOADER = "$(TEST_HOST)"; CODE_SIGNING_ALLOWED = NO; CODE_SIGNING_REQUIRED = NO; GENERATE_INFOPLIST_FILE = YES; IPHONEOS_DEPLOYMENT_TARGET = 17.0; LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks"; PRODUCT_BUNDLE_IDENTIFIER = com.zerodelta.scarecrow.ios.tests; PRODUCT_MODULE_NAME = ScarecrowiOSTests; PRODUCT_NAME = "$(TARGET_NAME)"; SDKROOT = iphoneos; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; SWIFT_VERSION = 6.0; TARGETED_DEVICE_FAMILY = "1,2"; TEST_HOST = "$(BUILT_PRODUCTS_DIR)/ScarecrowiOS.app/ScarecrowiOS";}; name = Release; };
+		A0000000000000000000009D /* Mac Tests Debug */ = {isa = XCBuildConfiguration; buildSettings = {BUNDLE_LOADER = "$(TEST_HOST)"; CODE_SIGNING_ALLOWED = NO; CODE_SIGNING_REQUIRED = NO; ENABLE_TESTABILITY = YES; GENERATE_INFOPLIST_FILE = YES; LD_RUNPATH_SEARCH_PATHS = "$(inherited) @loader_path/../Frameworks @executable_path/../Frameworks"; MACOSX_DEPLOYMENT_TARGET = 14.2; ONLY_ACTIVE_ARCH = YES; PRODUCT_BUNDLE_IDENTIFIER = com.zerodelta.scarecrow.mac.tests; PRODUCT_MODULE_NAME = ScarecrowMacTests; PRODUCT_NAME = "$(TARGET_NAME)"; SDKROOT = macosx; SUPPORTED_PLATFORMS = macosx; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; SWIFT_VERSION = 6.0; TEST_HOST = "$(BUILT_PRODUCTS_DIR)/ScarecrowMac.app/Contents/MacOS/ScarecrowMac";}; name = Debug; };
+		A0000000000000000000009E /* Mac Tests Release */ = {isa = XCBuildConfiguration; buildSettings = {BUNDLE_LOADER = "$(TEST_HOST)"; CODE_SIGNING_ALLOWED = NO; CODE_SIGNING_REQUIRED = NO; GENERATE_INFOPLIST_FILE = YES; LD_RUNPATH_SEARCH_PATHS = "$(inherited) @loader_path/../Frameworks @executable_path/../Frameworks"; MACOSX_DEPLOYMENT_TARGET = 14.2; PRODUCT_BUNDLE_IDENTIFIER = com.zerodelta.scarecrow.mac.tests; PRODUCT_MODULE_NAME = ScarecrowMacTests; PRODUCT_NAME = "$(TARGET_NAME)"; SDKROOT = macosx; SUPPORTED_PLATFORMS = macosx; SWIFT_VERSION = 6.0; TEST_HOST = "$(BUILT_PRODUCTS_DIR)/ScarecrowMac.app/Contents/MacOS/ScarecrowMac";}; name = Release; };
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		A00000000000000000000090 = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000091, A00000000000000000000092,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		A000000000000000000000A0 = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000093, A00000000000000000000094,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		A000000000000000000000A1 = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000095, A00000000000000000000096,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		A000000000000000000000A2 = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000097, A00000000000000000000098,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		A000000000000000000000A3 = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000099, A0000000000000000000009A,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		A000000000000000000000A4 = {isa = XCConfigurationList; buildConfigurations = (A0000000000000000000009B, A0000000000000000000009C,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		A000000000000000000000A5 = {isa = XCConfigurationList; buildConfigurations = (A0000000000000000000009D, A0000000000000000000009E,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+/* End XCConfigurationList section */
+	};
+	rootObject = A00000000000000000000030 /* Project object */;
+}

@@ -433,6 +433,26 @@ Some MLX-backed dependencies can abort the interpreter during Metal device initi
 
 Separately, opt-in hardware-touching diagnostics live under `scripts/repro_*.py` (e.g. `repro_portaudio_reinit_kills_streams.py`, `repro_25_raw_mic_dies_on_aec_tier2_reinit.py`) — human-run, never asserting/failing, and not part of the pytest gate.
 
+### Native Swift MVP foundation
+
+The unsigned native foundation lives under `native/ScarecrowMVP.xcodeproj`.
+It freezes the exact Development CloudKit `SessionManifest`/`SessionChunk`
+fields, deterministic record names, canonical manifest asset, and a
+protocol-backed one-chunk upload seam. The project predeclares synchronized
+Shared, iOS, Mac, and matching test folders so app lanes do not edit the project
+file. The shared contract performs no Apple-side writes.
+
+Use the bounded native gate for the shared foundation:
+
+```bash
+python3 scripts/native_mvp_gate.py shared
+python3 tests/test_native_mvp_contract.py
+```
+
+Every native `xcodebuild` invocation must include
+`-project native/ScarecrowMVP.xcodeproj`. Signing, entitlements, Production,
+TestFlight, and physical-device acceptance remain separate owner gates.
+
 ### AEC echo-cancellation efficacy analysis
 
 The `SCARECROW_AEC_CAPTURE_CORPUS` flag plus `scripts/efficacy_hallucination_corpus.py` measure how often the speech model hallucinates filler tokens (`mm`/`mmhmm`/`mhm`) on post-AEC near-silence — the audio the live pipeline must avoid transcribing.

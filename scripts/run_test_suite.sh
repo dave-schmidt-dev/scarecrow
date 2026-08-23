@@ -34,6 +34,7 @@ run_pytest() {
 
 # --- Run all test files in parallel ---
 TEST_FILES=(
+  tests/test_native_mvp_contract.py
   tests/test_app.py
   tests/test_jsonl_schema.py
   tests/test_recorder.py

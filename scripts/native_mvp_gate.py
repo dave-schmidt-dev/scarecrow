@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Unsigned, finite native MVP contract gate.
+
+The gate intentionally checks project structure and the shared contract before
+invoking Xcode. Progress is written to stderr so callers can show it live.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+PROJECT = ROOT / "native" / "ScarecrowMVP.xcodeproj"
+MODES = {"shared", "ios", "mac", "all"}
+
+
+def progress(message: str) -> None:
+    print(f"[native-gate] {message}", file=sys.stderr, flush=True)
+
+
+def run(command: list[str], timeout: float = 120.0) -> None:
+    progress("running " + " ".join(command))
+    try:
+        result = subprocess.run(command, cwd=ROOT, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as exc:
+        message = f"native gate timeout after {timeout:g}s: {command[0]}"
+        raise SystemExit(message) from exc
+    if result.returncode:
+        raise SystemExit(result.returncode)
+
+
+def has_swift_sources(*directories: str) -> bool:
+    return all(
+        any((ROOT / "native" / directory).glob("*.swift")) for directory in directories
+    )
+
+
+def run_tests(scheme: str, destination: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="scarecrow-native-mvp-") as derived_data:
+        run(
+            [
+                "xcodebuild",
+                "test",
+                "-project",
+                str(PROJECT),
+                "-scheme",
+                scheme,
+                "-destination",
+                destination,
+                "-configuration",
+                "Debug",
+                "-derivedDataPath",
+                derived_data,
+                "-parallel-testing-enabled",
+                "NO",
+                "CODE_SIGNING_ALLOWED=NO",
+                "CODE_SIGNING_REQUIRED=NO",
+            ],
+            timeout=120,
+        )
+
+
+def first_available_simulator() -> str:
+    progress("discovering an available iOS Simulator")
+    try:
+        result = subprocess.run(
+            ["xcrun", "simctl", "list", "devices", "available", "--json"],
+            cwd=ROOT,
+            timeout=30,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SystemExit("native gate timeout after 30s: xcrun simctl") from exc
+    if result.returncode:
+        raise SystemExit(result.returncode)
+    devices = json.loads(result.stdout).get("devices", {})
+    for runtime in sorted(devices, reverse=True):
+        for device in devices[runtime]:
+            if device.get("isAvailable") and device.get("udid"):
+                progress(f"using iOS Simulator {device.get('name', device['udid'])}")
+                return f"platform=iOS Simulator,id={device['udid']}"
+    raise SystemExit("no available iOS Simulator")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("mode", choices=sorted(MODES))
+    args = parser.parse_args()
+    progress(f"mode={args.mode}; finite timeout=120s")
+    if not PROJECT.exists():
+        raise SystemExit("missing native/ScarecrowMVP.xcodeproj")
+    run(["xcodebuild", "-list", "-project", str(PROJECT)], timeout=120)
+    if args.mode in {"shared", "all"}:
+        run_tests("ScarecrowSharedTests", "platform=macOS")
+    if args.mode in {"ios", "all"}:
+        if has_swift_sources("ScarecrowiOS", "ScarecrowiOSTests"):
+            run_tests("ScarecrowiOSTests", first_available_simulator())
+        else:
+            progress("iOS target is predeclared; app lane source is not present yet")
+    if args.mode in {"mac", "all"}:
+        if has_swift_sources("ScarecrowMac", "ScarecrowMacTests"):
+            run_tests("ScarecrowMacTests", "platform=macOS")
+        else:
+            progress("Mac target is predeclared; app lane source is not present yet")
+    if args.mode == "all":
+        progress("shared, iOS, Mac, and all mode progress contracts emitted")
+    progress("pass")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
