@@ -28,6 +28,20 @@ SHARED_TEST_SCHEME = (
 )
 IOS_TEST_SCHEME = SHARED_TEST_SCHEME.with_name("ScarecrowiOSTests.xcscheme")
 MAC_TEST_SCHEME = SHARED_TEST_SCHEME.with_name("ScarecrowMacTests.xcscheme")
+IOS_SPEECH_ENGINE = ROOT / "native" / "ScarecrowiOS" / "ScarecrowSpeechEngine.swift"
+IOS_SPEECH_ENGINE_TESTS = ROOT / "native" / "ScarecrowiOSTests" / "ScarecrowSpeechEngineTests.swift"
+
+
+def configuration_settings(project: str, identifier: str) -> str:
+    """Return exactly one PBX build-configuration settings block by identifier."""
+    match = re.search(
+        rf"^\s*{identifier} /\* .*? \*/ = \{{isa = XCBuildConfiguration; "
+        r"buildSettings = \{(.*?)\}; name = (?:Debug|Release); \};$",
+        project,
+        re.MULTILINE,
+    )
+    assert match, f"Missing or malformed build configuration {identifier}"
+    return match.group(1)
 
 
 def test_shared_contract_symbols() -> None:
@@ -320,8 +334,16 @@ def test_project_is_signing_neutral_and_uses_synchronized_groups() -> None:
         "com.zerodelta.scarecrow.mac.tests",
     ):
         assert f"PRODUCT_BUNDLE_IDENTIFIER = {bundle_id};" in project
-    assert "IPHONEOS_DEPLOYMENT_TARGET = 17.0" in project
-    assert "MACOSX_DEPLOYMENT_TARGET = 14.2" in project
+    # Parse identifiers, so another target's matching substring cannot satisfy
+    # the deployment-floor contract.
+    for identifier in ("A00000000000000000000093", "A00000000000000000000094"):
+        settings = configuration_settings(project, identifier)
+        assert "IPHONEOS_DEPLOYMENT_TARGET = 17.0" in settings
+        assert "MACOSX_DEPLOYMENT_TARGET = 14.2" in settings
+    for identifier in ("A00000000000000000000095", "A00000000000000000000096", "A0000000000000000000009B", "A0000000000000000000009C"):
+        settings = configuration_settings(project, identifier)
+        assert "IPHONEOS_DEPLOYMENT_TARGET = 26.0" in settings
+        assert "MACOSX_DEPLOYMENT_TARGET" not in settings
     assert "CODE_SIGNING_ALLOWED = NO" in project
     assert "CODE_SIGNING_REQUIRED = NO" in project
 
@@ -329,6 +351,33 @@ def test_project_is_signing_neutral_and_uses_synchronized_groups() -> None:
     shared_code = SHARED.read_text() + DOMAIN.read_text() + DESIGN.read_text()
     assert "@available(iOS 26" not in shared_code
     assert "@available(macOS 26" not in shared_code
+
+
+def test_ios_26_speech_engine_contract_isolated_from_shared_floor() -> None:
+    source = IOS_SPEECH_ENGINE.read_text()
+    tests = IOS_SPEECH_ENGINE_TESTS.read_text()
+
+    assert "import Speech" in source
+    assert "SpeechAnalyzer" in source
+    assert ".timeIndexedProgressiveTranscription" in source
+    assert "AssetInventory.assetInstallationRequest" in source
+    assert "installTap(onBus: 0" in source
+    assert "ScarecrowPCMBufferHandoff" in source
+    assert "workerQueue" in source
+    assert "AVAudioConverter" in source
+    assert "closeDurably" in source
+    assert "appendingPathExtension(\"incomplete\")" in source
+    assert "recoverIncompleteCapture" in source
+    assert "interruptionNotification" in source
+    assert "routeChangeNotification" in source
+    assert "replaceVolatile" in source
+    for test_name in (
+        "testBoundedHandoffCopiesPCMForWorkerFanOutAndDoesNotAllocatePastCapacity",
+        "testVolatileTranscriptIsReplacedByFinalTimeIndexedResult",
+        "testFinalizeAndDiscardRecoveryRespectIncompleteMarker",
+        "testSpeechStatesCoverAuthorizationInstallPauseInterruptionAndRouteRecovery",
+    ):
+        assert test_name in tests
 
 
 def test_gate_has_finite_timeout_and_project_argument() -> None:
@@ -372,5 +421,6 @@ if __name__ == "__main__":
     test_custom_zone_pagination_cursor_and_acks()
     test_inv10_invariants_and_documentation()
     test_project_is_signing_neutral_and_uses_synchronized_groups()
+    test_ios_26_speech_engine_contract_isolated_from_shared_floor()
     test_gate_has_finite_timeout_and_project_argument()
     print("native MVP contract checks passed")

@@ -455,6 +455,12 @@ python3 scripts/native_mvp_gate.py shared
 python3 tests/test_native_mvp_contract.py
 ```
 
+### iOS foreground capture and transcription
+
+The iOS app targets iOS 26 (the shared framework remains at iOS 17). Its foreground microphone engine keeps exactly one `AVAudioEngine` input tap. The render callback only copies PCM into a preallocated bounded handoff; a dedicated worker converts it to 16 kHz mono Int16, writes and durably closes the WAV, holds the level peak, and fans out frames to the on-device `SpeechAnalyzer`/`SpeechTranscriber` stream. Model-download progress and progressive time-indexed transcript replacements are surfaced by the engine.
+
+Each capture creates a sibling `.wav.incomplete` marker before audio starts. The marker remains through interruption, route change, suspension, or crash, and is cleared only after the worker flushes, patches, synchronizes, and closes the WAV. Recovery offers explicit resume, finalize, or discard; no reader may consume an artifact while its marker exists.
+
 Every native `xcodebuild` invocation must include
 `-project native/ScarecrowMVP.xcodeproj`. Signing, entitlements, Production,
 TestFlight, and physical-device acceptance remain separate owner gates.

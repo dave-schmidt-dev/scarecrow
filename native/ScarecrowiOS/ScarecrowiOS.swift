@@ -345,34 +345,17 @@ public final class LiveScarecrowiOSMicrophoneProvider: ScarecrowiOSMicrophonePro
 
 @MainActor
 public final class LiveScarecrowiOSAudioRecorder: ScarecrowiOSAudioRecording {
-    private let recorder: AVAudioRecorder
+    private let speechEngine: ScarecrowSpeechEngine
 
     public init(url: URL) throws {
-        let settings: [String: Any] = [
-            AVFormatIDKey: Int(kAudioFormatLinearPCM),
-            AVSampleRateKey: 16_000,
-            AVNumberOfChannelsKey: 1,
-            AVLinearPCMBitDepthKey: 16,
-            AVLinearPCMIsBigEndianKey: false,
-            AVLinearPCMIsFloatKey: false,
-            AVLinearPCMIsNonInterleaved: false
-        ]
-        recorder = try AVAudioRecorder(url: url, settings: settings)
-        recorder.prepareToRecord()
+        speechEngine = ScarecrowSpeechEngine(url: url)
     }
 
-    public var isRecording: Bool { recorder.isRecording }
+    public var isRecording: Bool { speechEngine.isRecording }
 
-    public func start() throws {
-        guard recorder.record() else {
-            throw ScarecrowCloudError.transport("AVAudioRecorder refused to start")
-        }
-    }
+    public func start() throws { try speechEngine.start() }
 
-    public func stop() {
-        recorder.stop()
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-    }
+    public func stop() { speechEngine.stop() }
 }
 
 @MainActor
@@ -380,9 +363,6 @@ public final class LiveScarecrowiOSAudioRecorderProvider: ScarecrowiOSAudioRecor
     public init() {}
 
     public func makeRecorder(at url: URL) throws -> any ScarecrowiOSAudioRecording {
-        let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.record, mode: .measurement, options: [])
-        try session.setActive(true)
         return try LiveScarecrowiOSAudioRecorder(url: url)
     }
 }
