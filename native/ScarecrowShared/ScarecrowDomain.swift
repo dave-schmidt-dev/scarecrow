@@ -4,7 +4,6 @@ import Foundation
 public enum ScarecrowAudioFormat: String, Codable, CaseIterable, Sendable {
     case wavLPCM16000MonoInt16 = "wav-lpcm-16000-mono-int16-le"
 }
-
 public enum ScarecrowEventKind: String, Codable, CaseIterable, Sendable {
     case note = "note"
     case context = "context"
@@ -251,5 +250,119 @@ public struct PhoneImportReceipt: Codable, Equatable, Sendable {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return try decoder.decode(PhoneImportReceipt.self, from: data)
+    }
+
+    public func validate(
+        expectedSessionID: String,
+        expectedManifestDigest: String,
+        expectedAudioSHA256: String,
+        expectedAudioByteCount: Int64,
+        expectedEventsSHA256: String? = nil,
+        expectedEventsByteCount: Int64? = nil
+    ) throws {
+        guard sessionID == expectedSessionID else {
+            throw ScarecrowCloudError.receiptMismatch(expected: expectedSessionID, actual: sessionID)
+        }
+        guard manifestDigest == expectedManifestDigest else {
+            throw ScarecrowCloudError.receiptMismatch(expected: expectedManifestDigest, actual: manifestDigest)
+        }
+        guard audioSHA256 == expectedAudioSHA256 else {
+            throw ScarecrowCloudError.receiptMismatch(expected: expectedAudioSHA256, actual: audioSHA256)
+        }
+        guard audioByteCount == expectedAudioByteCount else {
+            throw ScarecrowCloudError.receiptMismatch(expected: "\(expectedAudioByteCount) bytes", actual: "\(audioByteCount) bytes")
+        }
+        if let expectedEventsSHA256 {
+            guard eventsSHA256 == expectedEventsSHA256 else {
+                throw ScarecrowCloudError.receiptMismatch(expected: expectedEventsSHA256, actual: eventsSHA256 ?? "nil")
+            }
+        }
+        if let expectedEventsByteCount {
+            guard eventsByteCount == expectedEventsByteCount else {
+                throw ScarecrowCloudError.receiptMismatch(expected: "\(expectedEventsByteCount) bytes", actual: "\(eventsByteCount.map { "\($0) bytes" } ?? "nil")")
+            }
+        }
+        guard status == "imported" else {
+            throw ScarecrowCloudError.invalidRecord("Receipt status is '\(status)', expected 'imported'")
+        }
+    }
+}
+
+public enum ScarecrowOutboxPackageState: String, Codable, CaseIterable, Sendable {
+    case queued = "queued"
+    case staging = "staging"
+    case publishing = "publishing"
+    case published = "published"
+    case acknowledged = "acknowledged"
+    case failed = "failed"
+}
+
+public struct ScarecrowOutboxRecord: Codable, Equatable, Sendable, Identifiable {
+    public let id: String
+    public let sessionID: String
+    public let createdAt: Date
+    public let audioFileName: String
+    public let audioByteCount: Int64
+    public let audioSHA256: String
+    public let eventsFileName: String?
+    public let eventsByteCount: Int64?
+    public let eventsSHA256: String?
+    public var manifestDigest: String?
+    public var state: ScarecrowOutboxPackageState
+    public var lastError: String?
+    public var retryCount: Int
+    public var updatedAt: Date
+    public var isMarkedIncomplete: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case sessionID = "session_id"
+        case createdAt = "created_at"
+        case audioFileName = "audio_file_name"
+        case audioByteCount = "audio_byte_count"
+        case audioSHA256 = "audio_sha256"
+        case eventsFileName = "events_file_name"
+        case eventsByteCount = "events_byte_count"
+        case eventsSHA256 = "events_sha256"
+        case manifestDigest = "manifest_digest"
+        case state
+        case lastError = "last_error"
+        case retryCount = "retry_count"
+        case updatedAt = "updated_at"
+        case isMarkedIncomplete = "is_marked_incomplete"
+    }
+
+    public init(
+        id: String? = nil,
+        sessionID: String,
+        createdAt: Date,
+        audioFileName: String = "audio.wav",
+        audioByteCount: Int64,
+        audioSHA256: String,
+        eventsFileName: String? = nil,
+        eventsByteCount: Int64? = nil,
+        eventsSHA256: String? = nil,
+        manifestDigest: String? = nil,
+        state: ScarecrowOutboxPackageState = .queued,
+        lastError: String? = nil,
+        retryCount: Int = 0,
+        updatedAt: Date = Date(),
+        isMarkedIncomplete: Bool = false
+    ) {
+        self.id = id ?? sessionID
+        self.sessionID = sessionID
+        self.createdAt = createdAt
+        self.audioFileName = audioFileName
+        self.audioByteCount = audioByteCount
+        self.audioSHA256 = audioSHA256
+        self.eventsFileName = eventsFileName
+        self.eventsByteCount = eventsByteCount
+        self.eventsSHA256 = eventsSHA256
+        self.manifestDigest = manifestDigest
+        self.state = state
+        self.lastError = lastError
+        self.retryCount = retryCount
+        self.updatedAt = updatedAt
+        self.isMarkedIncomplete = isMarkedIncomplete
     }
 }

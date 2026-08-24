@@ -11,7 +11,7 @@ public struct ScarecrowSpeechTranscript: Equatable, Sendable, Identifiable {
     public let endSeconds: Double
     public let isFinal: Bool
 
-    init(text: String, startSeconds: Double, endSeconds: Double, isFinal: Bool) {
+    public init(text: String, startSeconds: Double, endSeconds: Double, isFinal: Bool) {
         self.id = "\(Int((startSeconds * 1_000).rounded()))-\(Int((endSeconds * 1_000).rounded()))"
         self.text = text
         self.startSeconds = startSeconds

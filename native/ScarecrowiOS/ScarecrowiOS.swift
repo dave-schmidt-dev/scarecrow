@@ -45,12 +45,23 @@ public protocol ScarecrowiOSAudioRecording: AnyObject {
 }
 
 @MainActor
+public protocol ScarecrowiOSLiveAudioRecording: ScarecrowiOSAudioRecording {
+    var onTranscripts: (@Sendable ([ScarecrowSpeechTranscript]) -> Void)? { get set }
+    var onPeak: (@Sendable (Double) -> Void)? { get set }
+    func pause()
+    func resume() throws
+}
+
+@MainActor
 public protocol ScarecrowiOSAudioRecorderProviding {
     func makeRecorder(at url: URL) throws -> any ScarecrowiOSAudioRecording
 }
 
 @MainActor
 public protocol ScarecrowiOSUploadProviding: AnyObject, Sendable {
+    @MainActor
+    func prepare() async throws
+
     @MainActor
     func upload(
         sessionID: String,
@@ -59,8 +70,14 @@ public protocol ScarecrowiOSUploadProviding: AnyObject, Sendable {
         manifestURL: URL,
         byteCount: Int64,
         audioSHA256: String,
+        eventsAsset: ScarecrowEventsAsset?,
         onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
     ) async throws -> ScarecrowUploadResult
+}
+
+public extension ScarecrowiOSUploadProviding {
+    @MainActor
+    func prepare() async throws {}
 }
 
 @MainActor
@@ -74,6 +91,14 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     @Published public private(set) var elapsedSeconds: TimeInterval = 0
     @Published public private(set) var errorMessage: String?
     @Published public private(set) var canRetry = false
+    @Published public private(set) var liveTranscripts: [ScarecrowSpeechTranscript] = []
+    @Published public private(set) var audioLevelMeter: Double = 0.0
+    @Published public private(set) var isRecordingPaused = false
+    @Published public var annotationNotes: String = ""
+    @Published public var annotationContext: String = ""
+    @Published public var annotationTasks: String = ""
+    @Published public var annotationSpeakerHints: String = ""
+    @Published public var recordingName: String = ""
 
     private let account: any ScarecrowiOSAccountProviding
     private let microphone: any ScarecrowiOSMicrophoneProviding
@@ -96,6 +121,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         let manifestURL: URL
         let byteCount: Int64
         let audioSHA256: String
+        let eventsAsset: ScarecrowEventsAsset
     }
 
     public init(
@@ -124,6 +150,14 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         accountState = .checking
         accountState = await account.accountState()
         microphoneState = microphone.currentState()
+        if accountState == .available {
+            do {
+                try await uploader.prepare()
+            } catch {
+                showFailure("Pending uploads could not be restored: \(error.localizedDescription)", retry: true)
+                return
+            }
+        }
         if captureState == .failure(message: errorMessage ?? "") {
             captureState = .idle
         }
@@ -161,11 +195,58 @@ public final class ScarecrowiOSViewModel: ObservableObject {
             elapsedSeconds = 0
             errorMessage = nil
             canRetry = false
+            isRecordingPaused = false
+            liveTranscripts = []
+            annotationNotes = ""
+            annotationContext = ""
+            annotationTasks = ""
+            annotationSpeakerHints = ""
+            recordingName = ""
             captureState = .recording
             scheduleElapsedTicker()
             scheduleHardStop()
+            if let castRecorder = newRecorder as? any ScarecrowiOSLiveAudioRecording {
+                observeSpeechEngine(castRecorder)
+            }
         } catch {
             showFailure("Could not start recording: \(error.localizedDescription)", retry: false)
+        }
+    }
+
+    public func pauseRecording() {
+        guard captureState == .recording,
+              !isRecordingPaused,
+              let recorder = recorder as? any ScarecrowiOSLiveAudioRecording else { return }
+        recorder.pause()
+        isRecordingPaused = true
+        hardStopTask?.cancel()
+        elapsedTickerTask?.cancel()
+    }
+
+    public func resumeRecording() {
+        guard captureState == .recording,
+              isRecordingPaused,
+              let recorder = recorder as? any ScarecrowiOSLiveAudioRecording else { return }
+        do {
+            try recorder.resume()
+            isRecordingPaused = false
+            scheduleElapsedTicker()
+            scheduleHardStop()
+        } catch {
+            showFailure("Could not resume recording: \(error.localizedDescription)", retry: false)
+        }
+    }
+
+    private func observeSpeechEngine(_ recorder: any ScarecrowiOSLiveAudioRecording) {
+        recorder.onTranscripts = { [weak self] transcripts in
+            DispatchQueue.main.async {
+                self?.liveTranscripts = transcripts
+            }
+        }
+        recorder.onPeak = { [weak self] peak in
+            DispatchQueue.main.async {
+                self?.audioLevelMeter = peak
+            }
         }
     }
 
@@ -183,7 +264,9 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         recorder.stop()
         self.recorder = nil
         recordingStartedAt = nil
-        elapsedSeconds = min(dateProvider().timeIntervalSince(startedAt), Self.maximumRecordingSeconds)
+        isRecordingPaused = false
+        let stoppedAt = dateProvider()
+        elapsedSeconds = min(stoppedAt.timeIntervalSince(startedAt), Self.maximumRecordingSeconds)
 
         do {
             let audioData = try Data(contentsOf: recordingURL, options: .mappedIfSafe)
@@ -199,7 +282,8 @@ public final class ScarecrowiOSViewModel: ObservableObject {
                 audioURL: recordingURL,
                 manifestURL: recordingURL.deletingPathExtension().appendingPathExtension("json"),
                 byteCount: byteCount,
-                audioSHA256: digest)
+                audioSHA256: digest,
+                eventsAsset: makeEventsAsset(startedAt: startedAt, stoppedAt: stoppedAt))
             pendingUpload = pending
             await upload(pending)
         } catch {
@@ -279,6 +363,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
                 manifestURL: pending.manifestURL,
                 byteCount: pending.byteCount,
                 audioSHA256: pending.audioSHA256,
+                eventsAsset: pending.eventsAsset,
                 onProgress: { update in
                     progressStream.continuation.yield(update)
                 })
@@ -292,6 +377,34 @@ public final class ScarecrowiOSViewModel: ObservableObject {
             await progressConsumer.value
             showFailure("Upload failed: \(error.localizedDescription)", retry: true)
         }
+    }
+
+    private func makeEventsAsset(startedAt: Date, stoppedAt: Date) -> ScarecrowEventsAsset {
+        var events: [ScarecrowSessionEvent] = [
+            .lifecycle(event: "recording_started", timestamp: startedAt),
+        ]
+        let name = recordingName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty {
+            events.append(.context(text: name, key: "recording_name", timestamp: stoppedAt))
+        }
+        let notes = annotationNotes.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !notes.isEmpty { events.append(.note(text: notes, timestamp: stoppedAt)) }
+        let context = annotationContext.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !context.isEmpty { events.append(.context(text: context, timestamp: stoppedAt)) }
+        for task in nonemptyLines(annotationTasks) {
+            events.append(.task(text: task, timestamp: stoppedAt))
+        }
+        for (index, name) in nonemptyLines(annotationSpeakerHints).enumerated() {
+            events.append(.speakerHint(label: "SPEAKER_\(String(format: "%02d", index))", name: name, timestamp: stoppedAt))
+        }
+        events.append(.lifecycle(event: "recording_stopped", timestamp: stoppedAt))
+        return ScarecrowEventsAsset(events: events)
+    }
+
+    private func nonemptyLines(_ value: String) -> [String] {
+        value.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
     }
 
     private func showFailure(_ message: String, retry: Bool) {
@@ -344,8 +457,18 @@ public final class LiveScarecrowiOSMicrophoneProvider: ScarecrowiOSMicrophonePro
 }
 
 @MainActor
-public final class LiveScarecrowiOSAudioRecorder: ScarecrowiOSAudioRecording {
+public final class LiveScarecrowiOSAudioRecorder: ScarecrowiOSLiveAudioRecording {
     private let speechEngine: ScarecrowSpeechEngine
+
+    public var onTranscripts: (@Sendable ([ScarecrowSpeechTranscript]) -> Void)? {
+        get { speechEngine.onTranscripts }
+        set { speechEngine.onTranscripts = newValue }
+    }
+
+    public var onPeak: (@Sendable (Double) -> Void)? {
+        get { speechEngine.onPeak }
+        set { speechEngine.onPeak = newValue }
+    }
 
     public init(url: URL) throws {
         speechEngine = ScarecrowSpeechEngine(url: url)
@@ -354,6 +477,10 @@ public final class LiveScarecrowiOSAudioRecorder: ScarecrowiOSAudioRecording {
     public var isRecording: Bool { speechEngine.isRecording }
 
     public func start() throws { try speechEngine.start() }
+
+    public func pause() { speechEngine.pause() }
+
+    public func resume() throws { try speechEngine.resume() }
 
     public func stop() { speechEngine.stop() }
 }
@@ -369,11 +496,27 @@ public final class LiveScarecrowiOSAudioRecorderProvider: ScarecrowiOSAudioRecor
 
 @MainActor
 public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUploadProviding {
-    nonisolated(unsafe) private let uploader: ScarecrowSessionUploader
+    private let outbox: ScarecrowOutbox
+    private var isPrepared = false
 
-    public init(container: CKContainer = CKContainer(identifier: "iCloud.com.zerodelta.scarecrow.ios")) {
-        uploader = ScarecrowSessionUploader(
-            database: ScarecrowCloudKitDatabase(database: container.privateCloudDatabase))
+    public init(
+        container: CKContainer = CKContainer(identifier: "iCloud.com.zerodelta.scarecrow.ios"),
+        outboxDirectory: URL? = nil
+    ) {
+        let applicationSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        outbox = ScarecrowOutbox(
+            outboxDirectory: outboxDirectory ?? applicationSupport
+                .appendingPathComponent("Scarecrow", isDirectory: true)
+                .appendingPathComponent("Outbox", isDirectory: true),
+            transport: ScarecrowCloudKitDatabase(database: container.privateCloudDatabase),
+            connectivity: ScarecrowNetworkConnectivityProvider())
+    }
+
+    public func prepare() async throws {
+        guard !isPrepared else { return }
+        try await outbox.start()
+        isPrepared = true
     }
 
     public func upload(
@@ -383,16 +526,16 @@ public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUp
         manifestURL: URL,
         byteCount: Int64,
         audioSHA256: String,
+        eventsAsset: ScarecrowEventsAsset?,
         onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
     ) async throws -> ScarecrowUploadResult {
-        try await uploader.upload(
+        try await prepare()
+        _ = try await outbox.journalPackage(
             sessionID: sessionID,
             createdAt: createdAt,
-            audioURL: audioURL,
-            manifestURL: manifestURL,
-            byteCount: byteCount,
-            audioSHA256: audioSHA256,
-            onProgress: onProgress)
+            audioSourceURL: audioURL,
+            eventsAsset: eventsAsset)
+        return try await outbox.publish(sessionID: sessionID, onProgress: onProgress)
     }
 }
 
@@ -499,16 +642,49 @@ public struct ScarecrowiOSContentView: View {
                         .foregroundStyle(Color.scarecrowSharedText.opacity(0.45))
                 }
                 captureRing
-                if model.captureState == .recording {
+                audioMeterDisplay
+                if model.isRecordingPaused {
+                    liveTranscriptDisplay
+                    annotationsSection
+                    Text("Recording is paused.")
+                        .font(ScarecrowDesign.Typography.body)
+                        .foregroundStyle(Color.scarecrowSharedText.opacity(0.7))
+                    HStack(spacing: 10) {
+                        Button("Resume") {
+                            model.resumeRecording()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color.scarecrowSharedAccent)
+                        .accessibilityIdentifier("scarecrow.resumeRecording")
+
+                        Button("Stop recording") {
+                            Task { await model.stopRecordingAndUpload() }
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(Color.scarecrowSharedAccent)
+                        .accessibilityIdentifier("scarecrow.stopRecording")
+                    }
+                } else if model.captureState == .recording {
+                    liveTranscriptDisplay
+                    annotationsSection
                     Text("Stopping automatically sends this recording to iCloud.")
                         .font(ScarecrowDesign.Typography.body)
                         .foregroundStyle(Color.scarecrowSharedText.opacity(0.7))
-                    Button("Stop recording") {
-                        Task { await model.stopRecordingAndUpload() }
+                    HStack(spacing: 10) {
+                        Button("Pause") {
+                            model.pauseRecording()
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(Color.scarecrowSharedAccent)
+                        .accessibilityIdentifier("scarecrow.pauseRecording")
+
+                        Button("Stop recording") {
+                            Task { await model.stopRecordingAndUpload() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color.scarecrowSharedAccent)
+                        .accessibilityIdentifier("scarecrow.stopRecording")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Color.scarecrowSharedAccent)
-                    .accessibilityIdentifier("scarecrow.stopRecording")
                 } else if model.captureState == .uploading {
                     Text(uploadStatus)
                         .font(ScarecrowDesign.Typography.body)
@@ -542,8 +718,127 @@ public struct ScarecrowiOSContentView: View {
         }
     }
 
+    private var audioMeterDisplay: some View {
+        if model.captureState == .recording || model.isRecordingPaused {
+            return AnyView(
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("AUDIO LEVEL")
+                        .font(ScarecrowDesign.Typography.eyebrow)
+                        .tracking(1.1)
+                        .foregroundStyle(Color.scarecrowSharedText.opacity(0.62))
+                    GeometryReader { geometry in
+                        ZStack(alignment: .leading) {
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(Color.scarecrowSharedBorder.opacity(0.3))
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(Color.scarecrowSharedAccent)
+                                .frame(width: geometry.size.width * min(max(model.audioLevelMeter, 0), 1))
+                        }
+                    }
+                    .frame(height: 8)
+                }
+            )
+        }
+        return AnyView(EmptyView())
+    }
+
+    private var liveTranscriptDisplay: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("LIVE TRANSCRIPT")
+                .font(ScarecrowDesign.Typography.eyebrow)
+                .tracking(1.1)
+                .foregroundStyle(Color.scarecrowSharedText.opacity(0.62))
+            let displayText = model.liveTranscripts
+                .map { $0.text }
+                .joined(separator: " ")
+            Text(displayText.isEmpty ? "Listening..." : displayText)
+                .font(ScarecrowDesign.Typography.body)
+                .foregroundStyle(Color.scarecrowSharedText)
+                .lineLimit(5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+                .background(Color.scarecrowSharedBackground.opacity(0.5))
+                .cornerRadius(6)
+                .accessibilityIdentifier("scarecrow.liveTranscript")
+        }
+    }
+
+    private var annotationsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("ANNOTATIONS")
+                .font(ScarecrowDesign.Typography.eyebrow)
+                .tracking(1.1)
+                .foregroundStyle(Color.scarecrowSharedText.opacity(0.62))
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Recording name (optional)")
+                    .font(ScarecrowDesign.Typography.eyebrow)
+                    .tracking(1)
+                    .foregroundStyle(Color.scarecrowSharedText.opacity(0.7))
+                TextField("e.g., Meeting with Alice", text: $model.recordingName)
+                    .foregroundColor(Color.scarecrowSharedText)
+                    .padding(8)
+                    .background(Color.scarecrowSharedBackground.opacity(0.5))
+                    .cornerRadius(6)
+                    .accessibilityIdentifier("scarecrow.recordingName")
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Notes (optional)")
+                    .font(ScarecrowDesign.Typography.eyebrow)
+                    .tracking(1)
+                    .foregroundStyle(Color.scarecrowSharedText.opacity(0.7))
+                TextEditor(text: $model.annotationNotes)
+                    .frame(height: 60)
+                    .foregroundColor(Color.scarecrowSharedText)
+                    .background(Color.scarecrowSharedBackground.opacity(0.5))
+                    .cornerRadius(6)
+                    .accessibilityIdentifier("scarecrow.annotationNotes")
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Context (optional)")
+                    .font(ScarecrowDesign.Typography.eyebrow)
+                    .tracking(1)
+                    .foregroundStyle(Color.scarecrowSharedText.opacity(0.7))
+                TextEditor(text: $model.annotationContext)
+                    .frame(height: 60)
+                    .foregroundColor(Color.scarecrowSharedText)
+                    .background(Color.scarecrowSharedBackground.opacity(0.5))
+                    .cornerRadius(6)
+                    .accessibilityIdentifier("scarecrow.annotationContext")
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Tasks (optional)")
+                    .font(ScarecrowDesign.Typography.eyebrow)
+                    .tracking(1)
+                    .foregroundStyle(Color.scarecrowSharedText.opacity(0.7))
+                TextEditor(text: $model.annotationTasks)
+                    .frame(height: 60)
+                    .foregroundColor(Color.scarecrowSharedText)
+                    .background(Color.scarecrowSharedBackground.opacity(0.5))
+                    .cornerRadius(6)
+                    .accessibilityIdentifier("scarecrow.annotationTasks")
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Speaker hints (optional)")
+                    .font(ScarecrowDesign.Typography.eyebrow)
+                    .tracking(1)
+                    .foregroundStyle(Color.scarecrowSharedText.opacity(0.7))
+                TextEditor(text: $model.annotationSpeakerHints)
+                    .frame(height: 60)
+                    .foregroundColor(Color.scarecrowSharedText)
+                    .background(Color.scarecrowSharedBackground.opacity(0.5))
+                    .cornerRadius(6)
+                    .accessibilityIdentifier("scarecrow.annotationSpeakerHints")
+            }
+        }
+    }
+
     private var captureRing: some View {
-        let isRecording = model.captureState == .recording
+        let isRecording = model.captureState == .recording && !model.isRecordingPaused
         let fraction = isRecording
             ? min(max(model.elapsedSeconds / ScarecrowiOSViewModel.maximumRecordingSeconds, 0.0), 1.0)
             : 0.0
@@ -579,7 +874,7 @@ public struct ScarecrowiOSContentView: View {
             if model.accountState == .checking || model.microphoneState == .unknown { return .pending }
             if model.accountState == .unavailable || model.microphoneState == .denied { return .degraded }
             return .idle
-        case .recording: return .recording
+        case .recording: return model.isRecordingPaused ? .paused : .recording
         case .uploading: return .processing
         case .success: return .idle
         case .failure: return .error
@@ -593,7 +888,7 @@ public struct ScarecrowiOSContentView: View {
         case .idle where model.accountState == .unavailable: return "iCloud is unavailable"
         case .idle where model.microphoneState == .denied: return "Microphone access is denied"
         case .idle: return ScarecrowDesign.FieldSignalState.idle.defaultDetail
-        case .recording: return "Microphone is live"
+        case .recording: return model.isRecordingPaused ? "Recording is paused" : "Microphone is live"
         case .uploading: return uploadStatus
         case .success: return "Recording is synced"
         case .failure(let message): return message
@@ -710,6 +1005,7 @@ private final class ScarecrowiOSTestHostUploader: @unchecked Sendable, Scarecrow
         manifestURL: URL,
         byteCount: Int64,
         audioSHA256: String,
+        eventsAsset: ScarecrowEventsAsset?,
         onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
     ) async throws -> ScarecrowUploadResult {
         throw ScarecrowCloudError.accountUnavailable

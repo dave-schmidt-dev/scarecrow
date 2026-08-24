@@ -57,6 +57,42 @@ final class ScarecrowiOSTests: XCTestCase {
         }
     }
 
+    final class RecorderWithPause: ScarecrowiOSLiveAudioRecording {
+        private(set) var isRecording = false
+        private let url: URL
+        private(set) var stopCount = 0
+        private(set) var isPaused = false
+        var onTranscripts: (@Sendable ([ScarecrowSpeechTranscript]) -> Void)?
+        var onPeak: (@Sendable (Double) -> Void)?
+
+        init(url: URL) { self.url = url }
+
+        func start() throws {
+            isRecording = true
+        }
+
+        func stop() {
+            guard isRecording else { return }
+            isRecording = false
+            stopCount += 1
+            try? Data([82, 73, 70, 70, 1, 2, 3, 4]).write(to: url, options: .atomic)
+        }
+
+        func pause() { isPaused = true }
+
+        func resume() throws { isPaused = false }
+    }
+
+    final class RecorderWithPauseFactory: ScarecrowiOSAudioRecorderProviding {
+        private(set) var lastRecorder: RecorderWithPause?
+
+        func makeRecorder(at url: URL) throws -> any ScarecrowiOSAudioRecording {
+            let recorder = RecorderWithPause(url: url)
+            lastRecorder = recorder
+            return recorder
+        }
+    }
+
     final class RecorderFactory: ScarecrowiOSAudioRecorderProviding {
         private(set) var lastRecorder: Recorder?
         func makeRecorder(at url: URL) throws -> any ScarecrowiOSAudioRecording {
@@ -73,7 +109,7 @@ final class ScarecrowiOSTests: XCTestCase {
         }
 
         var behavior: Behavior
-        private(set) var calls: [(sessionID: String, byteCount: Int64, digest: String, recorderWasClosed: Bool)] = []
+        private(set) var calls: [(sessionID: String, byteCount: Int64, digest: String, recorderWasClosed: Bool, events: ScarecrowEventsAsset?)] = []
         private(set) var progressPhases: [ScarecrowProgress.Phase] = []
 
         init(_ behavior: Behavior) { self.behavior = behavior }
@@ -85,11 +121,12 @@ final class ScarecrowiOSTests: XCTestCase {
             manifestURL: URL,
             byteCount: Int64,
             audioSHA256: String,
+            eventsAsset: ScarecrowEventsAsset?,
             onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
         ) async throws -> ScarecrowUploadResult {
             let data = try Data(contentsOf: audioURL)
             let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-            calls.append((sessionID, byteCount, audioSHA256, true))
+            calls.append((sessionID, byteCount, audioSHA256, true, eventsAsset))
             let phases = ScarecrowiOSTests.expectedProgressPhases
             for phase in phases {
                 progressPhases.append(phase)
@@ -195,6 +232,65 @@ final class ScarecrowiOSTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(model.elapsedSeconds, 1.0)
         XCTAssertLessThanOrEqual(model.elapsedSeconds, ScarecrowiOSViewModel.maximumRecordingSeconds)
         await model.stopRecordingAndUpload()
+    }
+
+    func testPauseResumeAndLocalLiveSignalsUseRecorderProtocol() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scarecrow-ios-live-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let factory = RecorderWithPauseFactory()
+        let model = ScarecrowiOSViewModel(
+            account: Account(.available),
+            microphone: Microphone(.authorized),
+            recorderFactory: factory,
+            uploader: Uploader(.succeed),
+            fileDirectory: directory,
+            sessionIDProvider: { "live-session" })
+
+        await model.refreshPreflight()
+        model.startRecording()
+        let recorder = try XCTUnwrap(factory.lastRecorder)
+        recorder.onPeak?(0.75)
+        recorder.onTranscripts?([
+            .init(text: "local words", startSeconds: 0, endSeconds: 1, isFinal: false),
+        ])
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(model.audioLevelMeter, 0.75)
+        XCTAssertEqual(model.liveTranscripts.map(\.text), ["local words"])
+
+        model.pauseRecording()
+        XCTAssertTrue(model.isRecordingPaused)
+        XCTAssertTrue(recorder.isPaused)
+        model.resumeRecording()
+        XCTAssertFalse(model.isRecordingPaused)
+        XCTAssertFalse(recorder.isPaused)
+        await model.stopRecordingAndUpload()
+    }
+
+    func testAnnotationsAreAttachedToAutomaticUpload() async throws {
+        let uploader = Uploader(.succeed)
+        let (model, _, directory) = makeModel(uploader: uploader)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await model.refreshPreflight()
+        model.startRecording()
+        model.recordingName = "Field interview"
+        model.annotationNotes = "Follow up tomorrow"
+        model.annotationContext = "Client site"
+        model.annotationTasks = "Send summary\n\nArchive audio"
+        model.annotationSpeakerHints = "Alice\nBob"
+
+        await model.stopRecordingAndUpload()
+
+        let events = try XCTUnwrap(uploader.calls.first?.events?.events)
+        XCTAssertEqual(events.map(\.kind), [
+            .lifecycle, .context, .note, .context, .task, .task, .speakerHint, .speakerHint, .lifecycle,
+        ])
+        XCTAssertEqual(events.compactMap(\.text), [
+            "Field interview", "Follow up tomorrow", "Client site", "Send summary", "Archive audio",
+        ])
+        XCTAssertEqual(events.compactMap(\.speakerName), ["Alice", "Bob"])
+        XCTAssertEqual(events.compactMap(\.lifecycleEvent), ["recording_started", "recording_stopped"])
     }
 
     private static var expectedProgressPhases: [ScarecrowProgress.Phase] {

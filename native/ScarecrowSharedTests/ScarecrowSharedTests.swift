@@ -674,4 +674,186 @@ final class ScarecrowSharedTests: XCTestCase {
             guard case .digestConflict = error else { return XCTFail("Unexpected error: \(error)") }
         }
     }
+
+    func testPhoneImportReceiptValidationSuccessAndMismatches() throws {
+        let receipt = PhoneImportReceipt(
+            sessionID: "valid-session",
+            manifestDigest: String(repeating: "1", count: 64),
+            audioSHA256: String(repeating: "2", count: 64),
+            eventsSHA256: String(repeating: "3", count: 64),
+            audioByteCount: 16000,
+            eventsByteCount: 500,
+            importedAt: Date(timeIntervalSince1970: 100),
+            eventCounts: ["note": 1],
+            status: "imported"
+        )
+
+        // Exact match succeeds
+        XCTAssertNoThrow(
+            try receipt.validate(
+                expectedSessionID: "valid-session",
+                expectedManifestDigest: String(repeating: "1", count: 64),
+                expectedAudioSHA256: String(repeating: "2", count: 64),
+                expectedAudioByteCount: 16000,
+                expectedEventsSHA256: String(repeating: "3", count: 64),
+                expectedEventsByteCount: 500
+            )
+        )
+
+        // Session ID mismatch
+        XCTAssertThrowsError(
+            try receipt.validate(
+                expectedSessionID: "other-session",
+                expectedManifestDigest: String(repeating: "1", count: 64),
+                expectedAudioSHA256: String(repeating: "2", count: 64),
+                expectedAudioByteCount: 16000
+            )
+        ) { error in
+            guard case ScarecrowCloudError.receiptMismatch = error else {
+                return XCTFail("Expected receiptMismatch but got \(error)")
+            }
+        }
+
+        // Manifest digest mismatch
+        XCTAssertThrowsError(
+            try receipt.validate(
+                expectedSessionID: "valid-session",
+                expectedManifestDigest: String(repeating: "9", count: 64),
+                expectedAudioSHA256: String(repeating: "2", count: 64),
+                expectedAudioByteCount: 16000
+            )
+        ) { error in
+            guard case ScarecrowCloudError.receiptMismatch = error else {
+                return XCTFail("Expected receiptMismatch but got \(error)")
+            }
+        }
+
+        // Audio SHA mismatch
+        XCTAssertThrowsError(
+            try receipt.validate(
+                expectedSessionID: "valid-session",
+                expectedManifestDigest: String(repeating: "1", count: 64),
+                expectedAudioSHA256: String(repeating: "9", count: 64),
+                expectedAudioByteCount: 16000
+            )
+        ) { error in
+            guard case ScarecrowCloudError.receiptMismatch = error else {
+                return XCTFail("Expected receiptMismatch but got \(error)")
+            }
+        }
+
+        // Audio byte count mismatch
+        XCTAssertThrowsError(
+            try receipt.validate(
+                expectedSessionID: "valid-session",
+                expectedManifestDigest: String(repeating: "1", count: 64),
+                expectedAudioSHA256: String(repeating: "2", count: 64),
+                expectedAudioByteCount: 999
+            )
+        ) { error in
+            guard case ScarecrowCloudError.receiptMismatch = error else {
+                return XCTFail("Expected receiptMismatch but got \(error)")
+            }
+        }
+
+        // Events SHA mismatch
+        XCTAssertThrowsError(
+            try receipt.validate(
+                expectedSessionID: "valid-session",
+                expectedManifestDigest: String(repeating: "1", count: 64),
+                expectedAudioSHA256: String(repeating: "2", count: 64),
+                expectedAudioByteCount: 16000,
+                expectedEventsSHA256: String(repeating: "9", count: 64),
+                expectedEventsByteCount: 500
+            )
+        ) { error in
+            guard case ScarecrowCloudError.receiptMismatch = error else {
+                return XCTFail("Expected receiptMismatch but got \(error)")
+            }
+        }
+
+        // Events byte count mismatch
+        XCTAssertThrowsError(
+            try receipt.validate(
+                expectedSessionID: "valid-session",
+                expectedManifestDigest: String(repeating: "1", count: 64),
+                expectedAudioSHA256: String(repeating: "2", count: 64),
+                expectedAudioByteCount: 16000,
+                expectedEventsSHA256: String(repeating: "3", count: 64),
+                expectedEventsByteCount: 999
+            )
+        ) { error in
+            guard case ScarecrowCloudError.receiptMismatch = error else {
+                return XCTFail("Expected receiptMismatch but got \(error)")
+            }
+        }
+
+        // Invalid status
+        let badStatusReceipt = PhoneImportReceipt(
+            sessionID: "valid-session",
+            manifestDigest: String(repeating: "1", count: 64),
+            audioSHA256: String(repeating: "2", count: 64),
+            audioByteCount: 16000,
+            importedAt: Date(timeIntervalSince1970: 100),
+            eventCounts: [:],
+            status: "failed"
+        )
+        XCTAssertThrowsError(
+            try badStatusReceipt.validate(
+                expectedSessionID: "valid-session",
+                expectedManifestDigest: String(repeating: "1", count: 64),
+                expectedAudioSHA256: String(repeating: "2", count: 64),
+                expectedAudioByteCount: 16000
+            )
+        ) { error in
+            guard case ScarecrowCloudError.invalidRecord = error else {
+                return XCTFail("Expected invalidRecord but got \(error)")
+            }
+        }
+    }
+
+    func testOutboxRecordSerializationAndDefaults() throws {
+        let record = ScarecrowOutboxRecord(
+            sessionID: "sess-outbox-01",
+            createdAt: Date(timeIntervalSince1970: 500),
+            audioFileName: "audio.wav",
+            audioByteCount: 32000,
+            audioSHA256: String(repeating: "a", count: 64),
+            eventsFileName: "events.jsonl",
+            eventsByteCount: 128,
+            eventsSHA256: String(repeating: "e", count: 64),
+            manifestDigest: String(repeating: "m", count: 64),
+            state: .queued,
+            lastError: nil,
+            retryCount: 0,
+            updatedAt: Date(timeIntervalSince1970: 500),
+            isMarkedIncomplete: false
+        )
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(record)
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(ScarecrowOutboxRecord.self, from: data)
+
+        XCTAssertEqual(decoded, record)
+        XCTAssertEqual(decoded.id, "sess-outbox-01")
+        XCTAssertEqual(decoded.sessionID, "sess-outbox-01")
+        XCTAssertEqual(decoded.audioByteCount, 32000)
+        XCTAssertEqual(decoded.eventsByteCount, 128)
+        XCTAssertEqual(decoded.state, .queued)
+        XCTAssertFalse(decoded.isMarkedIncomplete)
+
+        // Test all states
+        for state in ScarecrowOutboxPackageState.allCases {
+            var r = record
+            r.state = state
+            let d = try encoder.encode(r)
+            let dec = try decoder.decode(ScarecrowOutboxRecord.self, from: d)
+            XCTAssertEqual(dec.state, state)
+        }
+    }
 }
