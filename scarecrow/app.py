@@ -33,6 +33,16 @@ from scarecrow import audio_plane, capture, config, devices, shutdown
 from scarecrow.aec_capture import EchoCancelledCapture, FarFrameSinkHolder
 from scarecrow.batching import BatchCoordinator, BatchCoordinatorBindings
 from scarecrow.config import Config
+from scarecrow.native_runtime import (
+    CallbackCaptureOwner,
+    CommandName,
+    RuntimeCommand,
+    RuntimeCoordinator,
+    RuntimeEvent,
+    RuntimeState,
+    ScarecrowHeadlessCaptureOwner,
+    TUIDecisionAdapter,
+)
 from scarecrow.recorder import AudioRecorder
 from scarecrow.session import (
     PHASE_COMPRESS,
@@ -517,6 +527,25 @@ class ScarecrowApp(App[None]):
         self._sys_audio_enabled = sys_audio
         self._sys_capture: SystemAudioCapture | None = None
         self._transcriber: Transcriber | None = transcriber
+        # Shared headless owner seam.  The TUI retains its proven capture/AEC
+        # construction behind an injected adapter; the coordinator owns
+        # lifecycle transitions and the native bridge consumes the same API.
+        self._legacy_capture_backend = CallbackCaptureOwner(
+            start=self._start_recording_callback,
+            pause=self._pause_recording_impl,
+            resume=self._resume_recording_impl,
+            stop=self._stop_recording_impl,
+            discard=self._discard_recording_impl,
+        )
+        self._runtime_capture = ScarecrowHeadlessCaptureOwner(
+            backend=self._legacy_capture_backend
+        )
+        self._runtime_owner = RuntimeCoordinator(
+            capture=self._runtime_capture,
+            owner_id="tui",
+            decision_adapter=TUIDecisionAdapter(),
+            event_sink=self._on_runtime_event,
+        )
         self._status_message: str = ""
         self._status_is_error = False
         self._daemon_busy_count = 0
@@ -565,6 +594,7 @@ class ScarecrowApp(App[None]):
                 on_status=self._set_status,
             )
         )
+
         # Gain preset state
         self._vad_sensitivity: str = "normal"
         self._sys_vad_sensitivity: str = "normal"
@@ -643,6 +673,40 @@ class ScarecrowApp(App[None]):
                 run_teardown_off_loop=self._run_teardown_off_loop,
             )
         )
+
+    def _on_runtime_event(self, event: RuntimeEvent) -> None:
+        """Record shared-owner events without touching Textual off-loop."""
+        if event.name.value in {"warning", "error"}:
+            log.warning("runtime %s: %s", event.name.value, event.payload)
+
+    def _start_recording_callback(self, _payload: object) -> object:
+        """Start callback owned by ``RuntimeCoordinator``."""
+        self._start_recording_impl()
+        if self._session is None or self._audio_recorder is None:
+            raise RuntimeError("capture startup did not produce an active session")
+        return str(self._session.session_dir)
+
+    def _pause_recording_impl(self) -> object:
+        """Idempotent pause callback for the shared owner."""
+        if self.state is AppState.RECORDING:
+            self._action_pause_impl()
+        return None
+
+    def _resume_recording_impl(self) -> object:
+        """Idempotent resume callback for the shared owner."""
+        if self.state is AppState.PAUSED:
+            self._action_pause_impl()
+        return None
+
+    def _stop_recording_impl(self) -> object:
+        """Stop callback for the shared owner."""
+        self.cleanup_after_exit(include_ui=True)
+        return None
+
+    def _discard_recording_impl(self) -> object:
+        """Discard callback for the shared owner."""
+        self.cleanup_after_exit(include_ui=False, discard=True)
+        return None
 
     def _aggregate_sample_rate(self) -> int | None:
         """Return the live aggregate rate used by tee archive writers."""
@@ -2454,6 +2518,19 @@ class ScarecrowApp(App[None]):
             )
 
     def _start_recording(self) -> None:
+        """Route TUI start through the shared runtime owner."""
+        if self.state is not AppState.IDLE:
+            return
+        if self._transcriber is None or not self._transcriber.is_ready:
+            self._start_recording_impl()
+            return
+        response = self._runtime_owner.dispatch(
+            RuntimeCommand(CommandName.START, payload={"surface": "tui"})
+        )
+        if not response.ok and self.state is AppState.IDLE:
+            self._show_error(response.error or "Could not start recording.")
+
+    def _start_recording_impl(self) -> None:
         if self.state is not AppState.IDLE:
             return
         if self._transcriber is None or not self._transcriber.is_ready:
@@ -2754,6 +2831,32 @@ class ScarecrowApp(App[None]):
                 rec.drain_buffer()
 
     def action_pause(self) -> None:
+        """Route pause/resume through the shared runtime owner."""
+        if self._rotation_pending:
+            log.info("Pause/resume skipped — teardown in progress")
+            self._set_status("Pause skipped — rotation in progress")
+            return
+        if self.state is AppState.RECORDING:
+            name = CommandName.PAUSE
+            expected_runtime_state = RuntimeState.RECORDING
+        elif self.state is AppState.PAUSED:
+            name = CommandName.RESUME
+            expected_runtime_state = RuntimeState.PAUSED
+        else:
+            return
+        # A few legacy test/adaptor paths set the Textual reactive directly.
+        # Reconcile that boundary before dispatching so the coordinator still
+        # remains the owner of the actual pause/resume operation.
+        if self._runtime_owner.state is not expected_runtime_state:
+            self._runtime_owner.observe_external_capture(
+                state=expected_runtime_state,
+                writer=self._audio_recorder,
+            )
+        response = self._runtime_owner.dispatch(RuntimeCommand(name))
+        if not response.ok:
+            self._show_error(response.error or f"Could not {name.value} recording.")
+
+    def _action_pause_impl(self) -> None:
         if self._rotation_pending:
             # A teardown worker (device switch, rotation,
             # device-refresh, discard-quit) owns the recorders right now —
@@ -3978,7 +4081,16 @@ class ScarecrowApp(App[None]):
         self.exit()
 
     def _stop_recording(self) -> None:
-        self.cleanup_after_exit(include_ui=True)
+        """Route explicit TUI stop through the shared runtime owner."""
+        if self._runtime_owner.state not in {
+            RuntimeState.RECORDING,
+            RuntimeState.PAUSED,
+        }:
+            self.cleanup_after_exit(include_ui=True)
+            return
+        response = self._runtime_owner.dispatch(RuntimeCommand(CommandName.STOP))
+        if not response.ok:
+            self._show_error(response.error or "Could not stop recording.")
 
     def cleanup_after_exit(
         self, *, include_ui: bool = False, discard: bool = False
@@ -4305,6 +4417,7 @@ class ScarecrowApp(App[None]):
             self._aec_capture = None
         self._audio_recorder = None
         self._sys_capture = None
+        self._runtime_owner.release_external_capture()
 
     def _cleanup_shutdown_executor(self) -> None:
         # Cancel queued futures immediately, then give the running worker a

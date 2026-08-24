@@ -13,6 +13,8 @@ def test_runner_script_runs_isolated_processes_for_files() -> None:
     assert '"$(uname -s)" = "Darwin"' in script
     assert "run_pytest_file.py" in script
     assert "tests/test_app.py" in script
+    assert "tests/test_native_runtime.py" in script
+    assert "tests/test_native_bridge.py" in script
     assert "tests/test_app_recording.py" in script
     assert "tests/test_setup.py" in script
     assert "tests/test_transcriber.py" in script
