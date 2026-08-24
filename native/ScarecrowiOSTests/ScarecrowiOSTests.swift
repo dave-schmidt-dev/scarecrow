@@ -6,6 +6,25 @@ import ScarecrowiOS
 
 @MainActor
 final class ScarecrowiOSTests: XCTestCase {
+    func testFieldSignalVisibleFixturesCoverEveryRequiredState() {
+        let expected: [ScarecrowDesign.FieldSignalState] = [
+            .idle, .recording, .paused, .processing,
+            .pending, .degraded, .interrupted, .error,
+        ]
+
+        XCTAssertEqual(ScarecrowDesign.fieldSignalFixtures, expected)
+        XCTAssertEqual(expected.map(\.label), [
+            "IDLE", "RECORDING", "PAUSED", "PROCESSING",
+            "PENDING", "DEGRADED", "INTERRUPTED", "ERROR",
+        ])
+        for state in ScarecrowDesign.fieldSignalFixtures {
+            XCTAssertFalse(state.label.isEmpty)
+            XCTAssertFalse(state.title.isEmpty)
+            XCTAssertFalse(state.defaultDetail.isEmpty)
+            XCTAssertEqual(state.label, state.rawValue.uppercased())
+        }
+    }
+
     final class Account: ScarecrowiOSAccountProviding {
         var state: ScarecrowiOSAccountState
         init(_ state: ScarecrowiOSAccountState) { self.state = state }

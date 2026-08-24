@@ -7,6 +7,25 @@ import ScarecrowShared
 
 @MainActor
 final class ScarecrowMacTests: XCTestCase {
+    func testFieldSignalVisibleFixturesCoverEveryRequiredState() {
+        let expected: [ScarecrowDesign.FieldSignalState] = [
+            .idle, .recording, .paused, .processing,
+            .pending, .degraded, .interrupted, .error,
+        ]
+
+        XCTAssertEqual(ScarecrowDesign.fieldSignalFixtures, expected)
+        XCTAssertEqual(expected.map(\.label), [
+            "IDLE", "RECORDING", "PAUSED", "PROCESSING",
+            "PENDING", "DEGRADED", "INTERRUPTED", "ERROR",
+        ])
+        for state in ScarecrowDesign.fieldSignalFixtures {
+            XCTAssertFalse(state.label.isEmpty)
+            XCTAssertFalse(state.title.isEmpty)
+            XCTAssertFalse(state.defaultDetail.isEmpty)
+            XCTAssertEqual(state.label, state.rawValue.uppercased())
+        }
+    }
+
     func testExactManifestThenChunkFetchAndTranscript() async throws {
         let fixture = try Fixture()
         let database = FakeDatabase(records: fixture.records)

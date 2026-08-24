@@ -731,49 +731,80 @@ public struct ScarecrowMacContentView: View {
 
     public var body: some View {
         ZStack {
-            Color(red: 0.082, green: 0.09, blue: 0.086).ignoresSafeArea()
-            VStack(alignment: .leading, spacing: 18) {
-                HStack {
-                    Label("Watching iCloud", systemImage: model.isMonitoring ? "eye" : "pause.circle")
-                        .font(.headline)
-                        .foregroundStyle(Color(red: 0.847, green: 0.925, blue: 0.835))
+            Color.scarecrowSharedBackground.ignoresSafeArea()
+            VStack(alignment: .leading, spacing: 20) {
+                HStack(alignment: .top, spacing: 12) {
+                    ScarecrowMark(size: 46)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("FIELD SIGNAL")
+                            .font(ScarecrowDesign.Typography.eyebrow)
+                            .tracking(1.5)
+                            .foregroundStyle(Color.scarecrowSharedAccent)
+                        Text("Scarecrow Mac")
+                            .font(ScarecrowDesign.Typography.display)
+                            .foregroundStyle(Color.scarecrowSharedText)
+                        Text("A quiet receiver for the latest iCloud session.")
+                            .font(ScarecrowDesign.Typography.body)
+                            .foregroundStyle(Color.scarecrowSharedText.opacity(0.7))
+                    }
                     Spacer()
                     Button("Refresh") { model.refresh() }
                         .buttonStyle(.bordered)
-                        .tint(Color(red: 0.847, green: 0.714, blue: 0.416))
+                        .tint(Color.scarecrowSharedAccent)
                         .accessibilityIdentifier("refresh")
                 }
-                Text(model.status)
-                    .font(.subheadline)
-                    .foregroundStyle(model.errorMessage == nil ? Color(red: 0.435, green: 0.545, blue: 0.384) : Color(red: 0.788, green: 0.420, blue: 0.294))
-                    .accessibilityIdentifier("watch-status")
-                if model.progressFraction > 0, model.progressFraction < 1 {
-                    ProgressView(value: model.progressFraction).tint(Color(red: 0.847, green: 0.714, blue: 0.416))
-                }
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Latest transcript")
-                        .font(.headline)
-                        .foregroundStyle(Color(red: 0.847, green: 0.714, blue: 0.416))
-                    Text(model.transcript.isEmpty ? "No recording has arrived yet." : model.transcript)
-                        .font(.body)
-                        .foregroundStyle(Color(red: 0.910, green: 0.925, blue: 0.898))
-                        .textSelection(.enabled)
-                        .accessibilityIdentifier("transcript")
-                    if let date = model.lastRecordingAt {
-                        Text("Last recording \(date.formatted(date: .abbreviated, time: .shortened))")
-                            .font(.caption)
-                            .foregroundStyle(Color(red: 0.55, green: 0.58, blue: 0.54))
-                    }
-                }
-                .padding(18)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(red: 0.125, green: 0.137, blue: 0.122))
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                if let errorMessage = model.errorMessage {
-                    Text(errorMessage)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    ScarecrowFieldSignalRail(
+                        state: fieldSignalState,
+                        detail: fieldSignalDetail,
+                        accessibilityIdentifier: "scarecrow.signalStatus")
+                    Text(model.status)
                         .font(.caption)
-                        .foregroundStyle(Color(red: 0.788, green: 0.420, blue: 0.294))
-                        .accessibilityIdentifier("error-message")
+                        .foregroundStyle(Color.scarecrowSharedText.opacity(0.55))
+                }
+                .accessibilityIdentifier("watch-status")
+
+                if model.progressFraction > 0, model.progressFraction < 1 {
+                    ProgressView(value: model.progressFraction)
+                        .tint(Color.scarecrowSharedAccent)
+                        .accessibilityIdentifier("scarecrow.processingProgress")
+                }
+
+                ScarecrowSessionCard {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Text("LATEST SESSION")
+                                .font(ScarecrowDesign.Typography.eyebrow)
+                                .tracking(1.2)
+                                .foregroundStyle(Color.scarecrowSharedText.opacity(0.62))
+                            Spacer()
+                            Text(model.lastRecordingAt == nil ? "PENDING" : "RECEIVED")
+                                .font(ScarecrowDesign.Typography.eyebrow)
+                                .tracking(1.1)
+                                .foregroundStyle(Color.scarecrowSharedAccent)
+                        }
+                        Text(model.transcript.isEmpty ? "No recording has arrived yet." : model.transcript)
+                            .font(ScarecrowDesign.Typography.body)
+                            .foregroundStyle(Color.scarecrowSharedText)
+                            .textSelection(.enabled)
+                            .accessibilityIdentifier("transcript")
+                        if let date = model.lastRecordingAt {
+                            Text("Last recording \(date.formatted(date: .abbreviated, time: .shortened))")
+                                .font(.caption)
+                                .foregroundStyle(Color.scarecrowSharedText.opacity(0.55))
+                        }
+                    }
+                    .accessibilityIdentifier("scarecrow.latestSessionCard")
+                }
+                if let errorMessage = model.errorMessage {
+                    ScarecrowSessionCard {
+                        ScarecrowFieldSignalRail(
+                            state: .error,
+                            detail: errorMessage,
+                            accessibilityIdentifier: "scarecrow.errorStatus")
+                    }
+                    .accessibilityIdentifier("error-message")
                 }
                 Spacer()
             }
@@ -783,6 +814,22 @@ public struct ScarecrowMacContentView: View {
         .preferredColorScheme(.dark)
         .task { model.startMonitoring() }
         .onDisappear { model.stopMonitoring() }
+    }
+
+    private var fieldSignalState: ScarecrowDesign.FieldSignalState {
+        switch model.status {
+        case "Monitoring paused": return .paused
+        case let status where status.contains("unavailable"): return .degraded
+        case let status where status.contains("Couldn’t"): return .interrupted
+        case "New recording found": return .processing
+        case let status where status.contains("Next iCloud check"): return .pending
+        case "Checking iCloud…": return .processing
+        default: return model.errorMessage != nil ? .error : (model.isMonitoring ? .idle : .pending)
+        }
+    }
+
+    private var fieldSignalDetail: String {
+        model.errorMessage ?? model.status
     }
 }
 
