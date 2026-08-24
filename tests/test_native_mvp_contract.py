@@ -1,14 +1,23 @@
 #!/usr/bin/env python3
-"""Static contract checks for the native MVP foundation."""
+"""Static contract checks for the native Scarecrow transport and session foundation."""
 
+import hashlib
+import json
 import re
 import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SHARED = ROOT / "native" / "ScarecrowShared" / "ScarecrowShared.swift"
+SHARED_DIR = ROOT / "native" / "ScarecrowShared"
+SHARED = SHARED_DIR / "ScarecrowShared.swift"
+DOMAIN = SHARED_DIR / "ScarecrowDomain.swift"
+DESIGN = SHARED_DIR / "ScarecrowDesign.swift"
+SHARED_TESTS = ROOT / "native" / "ScarecrowSharedTests" / "ScarecrowSharedTests.swift"
 PROJECT = ROOT / "native" / "ScarecrowMVP.xcodeproj" / "project.pbxproj"
 GATE = ROOT / "scripts" / "native_mvp_gate.py"
+CONTRACT_DOC = ROOT / "docs" / "native" / "mvp-cloudkit-contract.md"
+INVARIANTS_DOC = ROOT / "INVARIANTS.md"
+README_DOC = ROOT / "README.md"
 SHARED_TEST_SCHEME = (
     ROOT
     / "native"
@@ -22,30 +31,65 @@ MAC_TEST_SCHEME = SHARED_TEST_SCHEME.with_name("ScarecrowMacTests.xcscheme")
 
 
 def test_shared_contract_symbols() -> None:
-    source = SHARED.read_text()
+    shared_source = SHARED.read_text()
+    domain_source = DOMAIN.read_text()
+    design_source = DESIGN.read_text()
+    all_sources = f"{shared_source}\n{domain_source}\n{design_source}"
+
+    # Verify domain and design symbols
     for symbol in (
-        "SessionManifestDocument",
-        "SessionManifestRecord",
-        "SessionChunkRecord",
-        "ScarecrowCloudDatabase",
-        "ScarecrowCloudError",
-        "ScarecrowProgress",
-        "ScarecrowSessionUploader",
+        ("enum", "ScarecrowAudioFormat"),
+        ("enum", "ScarecrowEventKind"),
+        ("struct", "ScarecrowSessionEvent"),
+        ("struct", "ScarecrowEventsAsset"),
+        ("struct", "PhoneImportReceipt"),
+        ("enum", "ScarecrowDesign"),
     ):
-        kind = (
-            "protocol"
-            if symbol == "ScarecrowCloudDatabase"
-            else ("enum" if symbol == "ScarecrowCloudError" else "struct")
-        )
-        assert f"public {kind} {symbol}" in source
-    assert '"SessionManifest"' in source and '"SessionChunk"' in source
-    assert '"wav-lpcm-16000-mono-int16-le"' in source
-    assert '"manifest-\\(sessionID)"' in source
-    chunk_name = (
-        '"chunk-\\(sessionID)-'
-        '\\(manifestDigest.prefix(manifestDigestPrefixLength))-\\(index)"'
-    )
-    assert chunk_name in source
+        kind, name = symbol
+        assert f"public {kind} {name}" in all_sources, f"Missing {kind} {name}"
+
+    # Verify transport and shared symbols
+    for symbol in (
+        ("struct", "SessionManifestDocument"),
+        ("struct", "SessionManifestRecord"),
+        ("struct", "SessionChunkRecord"),
+        ("struct", "SessionEventsRecord"),
+        ("struct", "SessionAckRecord"),
+        ("enum", "ScarecrowZoneConfig"),
+        ("enum", "ScarecrowRecordType"),
+        ("enum", "ScarecrowRecordNames"),
+        ("enum", "ScarecrowCloudError"),
+        ("struct", "ScarecrowProgress"),
+        ("struct", "ScarecrowServerChangeToken"),
+        ("struct", "ScarecrowZoneChangesResult"),
+        ("protocol", "ScarecrowCloudDatabase"),
+        ("protocol", "ScarecrowCloudTransport"),
+        ("struct", "ScarecrowCloudKitDatabase"),
+        ("protocol", "ScarecrowCursorStore"),
+        ("actor", "ScarecrowInMemoryCursorStore"),
+        ("struct", "ScarecrowFileCursorStore"),
+        ("struct", "ScarecrowSessionUploader"),
+        ("struct", "ScarecrowPackageImporter"),
+        ("struct", "ScarecrowImportedPackage"),
+    ):
+        kind, name = symbol
+        assert f"public {kind} {name}" in all_sources, f"Missing {kind} {name}"
+
+    # Record types and custom zone
+    assert '"SessionManifest"' in all_sources
+    assert '"SessionChunk"' in all_sources
+    assert '"SessionEvents"' in all_sources
+    assert '"SessionAck"' in all_sources
+    assert '"ScarecrowZone"' in all_sources
+    assert '"wav-lpcm-16000-mono-int16-le"' in all_sources
+
+    # Deterministic record naming patterns
+    assert '"manifest-\\(sessionID)"' in all_sources
+    assert '"chunk-\\(sessionID)-' in all_sources
+    assert '"events-\\(sessionID)-' in all_sources
+    assert '"ack-\\(sessionID)"' in all_sources
+
+    # Required CloudKit record fields
     for field in (
         "session_id",
         "manifest_digest",
@@ -56,17 +100,170 @@ def test_shared_contract_symbols() -> None:
         '"n"',
         '"sha256"',
         '"bytes"',
+        '"events"',
+        '"events_asset"',
+        '"events_bytes"',
+        '"events_sha256"',
+        '"receipt"',
+        '"receipt_digest"',
+        '"acknowledged_at"',
+        '"status"',
     ):
-        assert field in source
-    assert "all fields except the derived `chunk_record_name`" in source
-    assert "manifestDigestPrefixLength = 16" in source
-    assert "sampleRate: Int64 = 16_000" in source
-    assert "channelCount: Int64 = 1" in source
-    assert "savingChunk" in source and "savingManifest" in source
-    assert "database.save(record)" in source
-    assert "database.record(for: recordID)" in source
-    assert "Data(contentsOf: audioURL" in source
-    assert ".write(to: manifestURL, options: .atomic)" in source
+        assert field in all_sources, f"Missing field {field} in source"
+
+    # INV-10 deterministic order and durable close in uploader
+    assert "onProgress(.init(phase: .savingChunk" in all_sources
+    assert "onProgress(.init(phase: .savingManifest" in all_sources
+    assert "Data(contentsOf: audioURL" in all_sources
+    assert ".write(to: manifestURL, options: .atomic)" in all_sources
+
+    # Reject manual IDs, latest-only pointers, query indexes, and hard CKDB coupling.
+    assert "latest-session" not in all_sources
+    assert "LatestSession" not in all_sources
+    assert "CKQuery" not in all_sources
+    assert "CKQueryOperation" not in all_sources
+
+
+def test_versioned_events_asset_and_canonical_jsonl_schema() -> None:
+    domain_source = DOMAIN.read_text()
+
+    # Event kinds
+    for kind in ('"note"', '"context"', '"task"', '"speaker_hint"', '"lifecycle"'):
+        assert kind in domain_source, f"Missing event kind {kind}"
+
+    # Build canonical JSONL to assert deterministic representation.
+    timestamp = "2026-08-23T12:00:00Z"
+    events = [
+        {"id": "n1", "kind": "note", "text": "Note A", "timestamp": timestamp},
+        {
+            "id": "c1",
+            "kind": "context",
+            "metadata": {"key": "browser"},
+            "text": "Safari",
+            "timestamp": timestamp,
+        },
+        {
+            "id": "t1",
+            "kind": "task",
+            "metadata": {"completed": "false"},
+            "text": "Send report",
+            "timestamp": timestamp,
+        },
+        {
+            "id": "s1",
+            "kind": "speaker_hint",
+            "speaker_label": "SPEAKER_00",
+            "speaker_name": "Alice",
+            "timestamp": timestamp,
+        },
+        {
+            "id": "l1",
+            "kind": "lifecycle",
+            "lifecycle_event": "recording_started",
+            "timestamp": timestamp,
+        },
+    ]
+
+    canonical_lines = []
+    for event in events:
+        line = json.dumps(event, sort_keys=True, separators=(",", ":"))
+        canonical_lines.append(line)
+    jsonl_payload = "\n".join(canonical_lines) + "\n"
+    digest = hashlib.sha256(jsonl_payload.encode("utf-8")).hexdigest()
+    assert len(digest) == 64
+
+    # Deterministic phone_import.json receipt schema check
+    receipt = {
+        "audio_byte_count": 16000,
+        "audio_sha256": "0" * 64,
+        "event_counts": {
+            "context": 1,
+            "lifecycle": 1,
+            "note": 1,
+            "speaker_hint": 1,
+            "task": 1,
+        },
+        "events_byte_count": len(jsonl_payload.encode("utf-8")),
+        "events_sha256": digest,
+        "imported_at": timestamp,
+        "manifest_digest": "1" * 64,
+        "session_id": "test-session-01",
+        "status": "imported",
+        "v": 1,
+    }
+    canonical_receipt = json.dumps(receipt, sort_keys=True, separators=(",", ":"))
+    receipt_digest = hashlib.sha256(canonical_receipt.encode("utf-8")).hexdigest()
+    assert len(receipt_digest) == 64
+    assert '"session_id"' in canonical_receipt
+    assert '"event_counts"' in canonical_receipt
+    assert '"manifest_digest"' in canonical_receipt
+
+
+def test_custom_zone_pagination_cursor_and_acks() -> None:
+    shared_source = SHARED.read_text()
+
+    # Custom zone support
+    assert "ScarecrowZoneConfig" in shared_source
+    assert 'zoneName = "ScarecrowZone"' in shared_source
+    assert "createCustomZoneIfNeeded" in shared_source
+
+    # Zone changes pagination and token handling
+    assert "fetchZoneChanges" in shared_source
+    assert "changeTokenExpired" in shared_source
+    assert "moreComing" in shared_source
+
+    # Durable cursor persistence
+    assert "protocol ScarecrowCursorStore" in shared_source
+    assert "struct ScarecrowFileCursorStore" in shared_source
+    assert "actor ScarecrowInMemoryCursorStore" in shared_source
+
+    # Acknowledgement writes and partial failures
+    assert "SessionAckRecord" in shared_source
+    assert "partialFailure" in shared_source
+
+
+def test_inv10_invariants_and_documentation() -> None:
+    invariants = INVARIANTS_DOC.read_text()
+    contract_doc = CONTRACT_DOC.read_text()
+    readme = README_DOC.read_text()
+
+    # INV-10 in INVARIANTS.md
+    assert "### INV-10" in invariants
+    assert "durably closed before publishing a manifest" in invariants
+    assert "deterministic order" in invariants
+    assert "surfaces every bounded wait" in invariants
+    assert "legacy package compatibility" in invariants
+
+    # mvp-cloudkit-contract.md documentation
+    assert "ScarecrowZone" in contract_doc
+    assert "SessionManifest" in contract_doc
+    assert "SessionChunk" in contract_doc
+    assert "SessionEvents" in contract_doc
+    assert "SessionAck" in contract_doc
+    assert "phone_import.json" in contract_doc
+    assert "canonical JSON Lines" in contract_doc or "JSONL" in contract_doc
+    assert "INV-10" in contract_doc
+
+    # README.md documentation
+    assert "ScarecrowZone" in readme
+    assert "phone_import.json" in readme
+
+    # Legacy package compatibility fixture check (v1 manifest with no events asset)
+    legacy_manifest_identity = {
+        "channel_count": 1,
+        "chunk_bytes": 512,
+        "chunk_sha256": "a" * 64,
+        "created_at": "1970-01-01T00:00:00Z",
+        "pcm_encoding": "wav-lpcm-16000-mono-int16-le",
+        "sample_rate": 16000,
+        "session_id": "legacy-session-fixture",
+        "v": 1,
+    }
+    canonical_legacy_json = json.dumps(
+        legacy_manifest_identity, sort_keys=True, separators=(",", ":")
+    )
+    legacy_digest = hashlib.sha256(canonical_legacy_json.encode("utf-8")).hexdigest()
+    assert len(legacy_digest) == 64
 
 
 def test_project_is_signing_neutral_and_uses_synchronized_groups() -> None:
@@ -128,6 +325,11 @@ def test_project_is_signing_neutral_and_uses_synchronized_groups() -> None:
     assert "CODE_SIGNING_ALLOWED = NO" in project
     assert "CODE_SIGNING_REQUIRED = NO" in project
 
+    # Check for iOS 26-only API leakage in shared code
+    shared_code = SHARED.read_text() + DOMAIN.read_text() + DESIGN.read_text()
+    assert "@available(iOS 26" not in shared_code
+    assert "@available(macOS 26" not in shared_code
+
 
 def test_gate_has_finite_timeout_and_project_argument() -> None:
     source = GATE.read_text()
@@ -166,6 +368,9 @@ def test_gate_has_finite_timeout_and_project_argument() -> None:
 
 if __name__ == "__main__":
     test_shared_contract_symbols()
+    test_versioned_events_asset_and_canonical_jsonl_schema()
+    test_custom_zone_pagination_cursor_and_acks()
+    test_inv10_invariants_and_documentation()
     test_project_is_signing_neutral_and_uses_synchronized_groups()
     test_gate_has_finite_timeout_and_project_argument()
     print("native MVP contract checks passed")

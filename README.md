@@ -437,11 +437,16 @@ Separately, opt-in hardware-touching diagnostics live under `scripts/repro_*.py`
 ### Native Swift MVP foundation
 
 The unsigned native foundation lives under `native/ScarecrowMVP.xcodeproj`.
-It freezes the exact Development CloudKit `SessionManifest`/`SessionChunk`
-fields, deterministic record names, canonical manifest asset, and a
-protocol-backed one-chunk upload seam. The project predeclares synchronized
-Shared, iOS, Mac, and matching test folders so app lanes do not edit the project
-file. The shared contract performs no Apple-side writes.
+It freezes the Development CloudKit custom-zone (`ScarecrowZone`) transport,
+`SessionManifest`/`SessionChunk`/`SessionEvents`/`SessionAck` records,
+canonical manifest asset, versioned canonical JSONL events asset (notes,
+context, tasks, speaker hints, lifecycle events), deterministic `phone_import.json`
+receipts, durable cursor persistence, and protocol-backed sync and upload seams.
+The contract requires no manual session ID, latest-only pointer, or query index,
+and accepts multiple pending packages while preserving legacy-package compatibility.
+The project predeclares synchronized Shared, iOS, Mac, and matching test folders
+so app lanes do not edit the project file. The shared contract performs no Apple-side
+writes without entitlements.
 
 Use the bounded native gate for the shared foundation:
 

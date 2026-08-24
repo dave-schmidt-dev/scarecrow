@@ -64,8 +64,8 @@ gate_test: tests/test_inv9_single_tap.py
 threshold: 3
 rationale: Two independent taps on the global system-audio source are the precondition for the tap-wedging failure behind INV-6's repeated recoveries. The aggregate is created before live streams open, and its far frames feed the single system-audio writer. The invariant is unconditional: no focus or fallback path may create a second tap. Added 2026-08-07 (unified aggregate capture plan).
 
-### INV-10 — Native CloudKit upload starts only after the local WAV is durably closed, saves the deterministic single chunk before its manifest, and surfaces every bounded wait.
+### INV-10 — Native CloudKit upload starts only after local audio and event assets are durably closed before publishing a manifest, saves records in deterministic order (events and audio chunks before manifest, acknowledgements after import), and surfaces every bounded wait while preserving legacy package compatibility.
 area: ["native/ScarecrowShared/**", "native/ScarecrowiOS/**", "native/ScarecrowMac/**", "scripts/native_mvp_gate.py"]
 gate_test: tests/test_native_mvp_contract.py
 threshold: 3
-rationale: Preserves recording integrity, the frozen one-chunk CloudKit contract, visible progress, and signing-neutral local validation without claiming Apple-side execution.
+rationale: Preserves recording integrity, the custom-zone CloudKit transport contract, visible progress, and signing-neutral local validation without claiming Apple-side execution.
