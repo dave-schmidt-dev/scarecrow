@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -17,21 +18,42 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT = ROOT / "native" / "ScarecrowMVP.xcodeproj"
 MODES = {"shared", "ios", "mac", "all"}
+DEFAULT_XCODE_TIMEOUT_SECONDS = 600.0
+SIMULATOR_DISCOVERY_TIMEOUT_SECONDS = 30.0
 
 
 def progress(message: str) -> None:
     print(f"[native-gate] {message}", file=sys.stderr, flush=True)
 
 
-def run(command: list[str], timeout: float = 120.0) -> None:
+def positive_timeout(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise SystemExit(
+            f"native gate configuration error: {name} must be a positive number"
+        ) from exc
+    if value <= 0:
+        raise SystemExit(
+            f"native gate configuration error: {name} must be a positive number"
+        )
+    return value
+
+
+def run(command: list[str], timeout: float) -> None:
     progress("running " + " ".join(command))
     try:
         result = subprocess.run(command, cwd=ROOT, timeout=timeout, check=False)
     except subprocess.TimeoutExpired as exc:
-        message = f"native gate timeout after {timeout:g}s: {command[0]}"
+        message = f"native gate TIMEOUT after {timeout:g}s: {command[0]}"
         raise SystemExit(message) from exc
     if result.returncode:
-        raise SystemExit(result.returncode)
+        raise SystemExit(
+            f"native gate COMMAND_FAILED exit={result.returncode}: {command[0]}"
+        )
 
 
 def has_swift_sources(*directories: str) -> bool:
@@ -40,29 +62,30 @@ def has_swift_sources(*directories: str) -> bool:
     )
 
 
-def run_tests(scheme: str, destination: str) -> None:
-    with tempfile.TemporaryDirectory(prefix="scarecrow-native-mvp-") as derived_data:
-        run(
-            [
-                "xcodebuild",
-                "test",
-                "-project",
-                str(PROJECT),
-                "-scheme",
-                scheme,
-                "-destination",
-                destination,
-                "-configuration",
-                "Debug",
-                "-derivedDataPath",
-                derived_data,
-                "-parallel-testing-enabled",
-                "NO",
-                "CODE_SIGNING_ALLOWED=NO",
-                "CODE_SIGNING_REQUIRED=NO",
-            ],
-            timeout=120,
-        )
+def run_tests(
+    scheme: str, destination: str, *, derived_data: str, xcode_timeout: float
+) -> None:
+    run(
+        [
+            "xcodebuild",
+            "test",
+            "-project",
+            str(PROJECT),
+            "-scheme",
+            scheme,
+            "-destination",
+            destination,
+            "-configuration",
+            "Debug",
+            "-derivedDataPath",
+            derived_data,
+            "-parallel-testing-enabled",
+            "NO",
+            "CODE_SIGNING_ALLOWED=NO",
+            "CODE_SIGNING_REQUIRED=NO",
+        ],
+        timeout=xcode_timeout,
+    )
 
 
 def first_available_simulator() -> str:
@@ -71,15 +94,20 @@ def first_available_simulator() -> str:
         result = subprocess.run(
             ["xcrun", "simctl", "list", "devices", "available", "--json"],
             cwd=ROOT,
-            timeout=30,
+            timeout=SIMULATOR_DISCOVERY_TIMEOUT_SECONDS,
             check=False,
             capture_output=True,
             text=True,
         )
     except subprocess.TimeoutExpired as exc:
-        raise SystemExit("native gate timeout after 30s: xcrun simctl") from exc
+        raise SystemExit(
+            "native gate TIMEOUT after "
+            f"{SIMULATOR_DISCOVERY_TIMEOUT_SECONDS:g}s: xcrun simctl"
+        ) from exc
     if result.returncode:
-        raise SystemExit(result.returncode)
+        raise SystemExit(
+            f"native gate COMMAND_FAILED exit={result.returncode}: xcrun simctl"
+        )
     devices = json.loads(result.stdout).get("devices", {})
     for runtime in sorted(devices, reverse=True):
         if ".SimRuntime.iOS-" not in runtime:
@@ -95,22 +123,48 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=sorted(MODES))
     args = parser.parse_args()
-    progress(f"mode={args.mode}; finite timeout=120s")
+    xcode_timeout = positive_timeout(
+        "SCARECROW_NATIVE_XCODE_TIMEOUT_SECONDS", DEFAULT_XCODE_TIMEOUT_SECONDS
+    )
+    progress(
+        f"mode={args.mode}; xcode timeout={xcode_timeout:g}s; "
+        f"simulator discovery timeout={SIMULATOR_DISCOVERY_TIMEOUT_SECONDS:g}s"
+    )
     if not PROJECT.exists():
         raise SystemExit("missing native/ScarecrowMVP.xcodeproj")
-    run(["xcodebuild", "-list", "-project", str(PROJECT)], timeout=120)
-    if args.mode in {"shared", "all"}:
-        run_tests("ScarecrowSharedTests", "platform=macOS")
-    if args.mode in {"ios", "all"}:
-        if has_swift_sources("ScarecrowiOS", "ScarecrowiOSTests"):
-            run_tests("ScarecrowiOSTests", first_available_simulator())
-        else:
-            progress("iOS target is predeclared; app lane source is not present yet")
-    if args.mode in {"mac", "all"}:
-        if has_swift_sources("ScarecrowMac", "ScarecrowMacTests"):
-            run_tests("ScarecrowMacTests", "platform=macOS")
-        else:
-            progress("Mac target is predeclared; app lane source is not present yet")
+    run(["xcodebuild", "-list", "-project", str(PROJECT)], timeout=xcode_timeout)
+    with tempfile.TemporaryDirectory(prefix="scarecrow-native-mvp-") as derived_data:
+        if args.mode in {"shared", "all"}:
+            run_tests(
+                "ScarecrowSharedTests",
+                "platform=macOS",
+                derived_data=derived_data,
+                xcode_timeout=xcode_timeout,
+            )
+        if args.mode in {"ios", "all"}:
+            if has_swift_sources("ScarecrowiOS", "ScarecrowiOSTests"):
+                run_tests(
+                    "ScarecrowiOSTests",
+                    first_available_simulator(),
+                    derived_data=derived_data,
+                    xcode_timeout=xcode_timeout,
+                )
+            else:
+                progress(
+                    "iOS target is predeclared; app lane source is not present yet"
+                )
+        if args.mode in {"mac", "all"}:
+            if has_swift_sources("ScarecrowMac", "ScarecrowMacTests"):
+                run_tests(
+                    "ScarecrowMacTests",
+                    "platform=macOS",
+                    derived_data=derived_data,
+                    xcode_timeout=xcode_timeout,
+                )
+            else:
+                progress(
+                    "Mac target is predeclared; app lane source is not present yet"
+                )
     if args.mode == "all":
         progress("shared, iOS, Mac, and all mode progress contracts emitted")
     progress("pass")

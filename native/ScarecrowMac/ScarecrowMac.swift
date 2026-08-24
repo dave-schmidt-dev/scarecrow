@@ -123,7 +123,15 @@ private struct ChunkRecordValues {
 
 /// The Mac lane consumes one immutable CloudKit manifest and its one chunk.
 /// It deliberately has no capture, polling, background, or account-discovery API.
-public struct ScarecrowMacCoordinator: @unchecked Sendable {
+public protocol ScarecrowMacTranscribing: Sendable {
+    func run(
+        sessionID: String,
+        onProgress: @Sendable @escaping (ScarecrowMacProgress) -> Void,
+        onTranscript: @Sendable @escaping (String) -> Void
+    ) async throws -> ScarecrowMacRunResult
+}
+
+public struct ScarecrowMacCoordinator: @unchecked Sendable, ScarecrowMacTranscribing {
     private let database: any ScarecrowCloudDatabase
     private let stagingDirectory: URL
     private let speechStack: any ScarecrowSpeechStack
@@ -385,8 +393,54 @@ private func withTimeout<T: Sendable>(seconds: TimeInterval, operation: String, 
     }
 }
 
-/// A single request/response over a Unix-domain socket. The request is bounded
-/// to a staged file path and the response is bounded to one newline-delimited JSON object.
+/// Speech-stack daemon protocol version supported by this client.
+public enum ScarecrowSpeechDaemonProtocol {
+    public static let version = 2
+    public static let requestFrameType: UInt8 = 1
+    public static let resultFrameType: UInt8 = 2
+    public static let errorFrameType: UInt8 = 3
+
+    public static func request(audioPath: String, requestID: String = UUID().uuidString, timeout: TimeInterval) throws -> Data {
+        let payload = try JSONSerialization.data(withJSONObject: [
+            "protocol_version": version,
+            "request_id": requestID,
+            "kind": "stt_path",
+            "params": ["audio_path": audioPath],
+            "lane": "interactive",
+            "timeout": timeout,
+        ], options: [])
+        return frame(type: requestFrameType, payload: payload)
+    }
+
+    public static func frame(type: UInt8, payload: Data) -> Data {
+        var length = UInt32(payload.count + 1).bigEndian
+        var data = Data(bytes: &length, count: MemoryLayout<UInt32>.size)
+        data.append(type)
+        data.append(payload)
+        return data
+    }
+
+    public static func transcript(frameType: UInt8, payload: Data) throws -> String {
+        guard let object = try JSONSerialization.jsonObject(with: payload) as? [String: Any] else {
+            throw ScarecrowMacError.speechStack("malformed response")
+        }
+        if frameType == errorFrameType {
+            let errorClass = (object["error_class"] as? String) ?? (object["error_type"] as? String) ?? ""
+            let message = (object["message"] as? String) ?? "speech daemon error"
+            if errorClass.caseInsensitiveCompare("busy") == .orderedSame { throw ScarecrowMacError.busy }
+            if errorClass.caseInsensitiveCompare("timeout") == .orderedSame { throw ScarecrowMacError.timeout("speech request") }
+            throw ScarecrowMacError.speechStack(message)
+        }
+        guard frameType == resultFrameType,
+              let result = object["result"] as? [String: Any],
+              let text = result["text"] as? String else {
+            throw ScarecrowMacError.speechStack("response has no transcript")
+        }
+        return text
+    }
+}
+
+/// A single framed request/response over the speech-stack Unix-domain socket.
 public struct ScarecrowUnixSpeechStack: ScarecrowSpeechStack {
     public let socketPath: String
     public let maximumResponseBytes: Int
@@ -438,78 +492,218 @@ public struct ScarecrowUnixSpeechStack: ScarecrowSpeechStack {
             if errno == EBUSY { throw ScarecrowMacError.busy }
             throw ScarecrowMacError.speechStack(String(cString: strerror(errno)))
         }
-        let request = try JSONSerialization.data(withJSONObject: ["wav_path": wavURL.path], options: []) + Data([10])
-        let sent = request.withUnsafeBytes { send(fd, $0.baseAddress, request.count, 0) }
-        guard sent == request.count else { throw ScarecrowMacError.speechStack("request was not fully sent") }
-        var response = Data()
-        var buffer = [UInt8](repeating: 0, count: 4096)
-        while response.count < maximumResponseBytes {
-            let received = recv(fd, &buffer, buffer.count, 0)
+        let request = try ScarecrowSpeechDaemonProtocol.request(audioPath: wavURL.path, timeout: timeout)
+        var sent = 0
+        while sent < request.count {
+            let count = request.withUnsafeBytes { bytes in
+                send(fd, bytes.baseAddress?.advanced(by: sent), request.count - sent, 0)
+            }
+            guard count > 0 else { throw ScarecrowMacError.speechStack("request was not fully sent") }
+            sent += count
+        }
+        let header = try receiveExactly(fd: fd, count: MemoryLayout<UInt32>.size)
+        let frameLength = header.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(as: UInt32.self)) }
+        guard frameLength >= 1, frameLength <= maximumResponseBytes else {
+            throw ScarecrowMacError.speechStack("empty or oversized response")
+        }
+        let body = try receiveExactly(fd: fd, count: Int(frameLength))
+        guard let frameType = body.first else { throw ScarecrowMacError.speechStack("empty response") }
+        return try ScarecrowSpeechDaemonProtocol.transcript(frameType: frameType, payload: body.dropFirst())
+    }
+
+    private static func receiveExactly(fd: Int32, count: Int) throws -> Data {
+        var result = Data()
+        var buffer = [UInt8](repeating: 0, count: min(4096, count))
+        while result.count < count {
+            let received = recv(fd, &buffer, min(buffer.count, count - result.count), 0)
             if received < 0, errno == EAGAIN || errno == EWOULDBLOCK {
                 throw ScarecrowMacError.timeout("speech request")
             }
-            if received <= 0 { break }
-            response.append(contentsOf: buffer[0..<received])
-            if response.contains(10) { break }
+            guard received > 0 else { throw ScarecrowMacError.speechStack("connection closed before a complete response") }
+            result.append(contentsOf: buffer[0..<received])
         }
-        guard response.count > 0, response.count <= maximumResponseBytes else { throw ScarecrowMacError.speechStack("empty or oversized response") }
-        let line = response.split(separator: 10, maxSplits: 1).first ?? response[...]
-        guard let object = try JSONSerialization.jsonObject(with: Data(line)) as? [String: Any] else { throw ScarecrowMacError.speechStack("malformed response") }
-        if let status = object["status"] as? String, status.caseInsensitiveCompare("busy") == .orderedSame { throw ScarecrowMacError.busy }
-        guard let transcript = object["transcript"] as? String else { throw ScarecrowMacError.speechStack("response has no transcript") }
-        return transcript
+        return result
+    }
+}
+
+public enum ScarecrowSpeechStackEndpoint {
+    public static let defaultsKey = "SpeechStackSocketPath"
+
+    public static func resolve(defaults: UserDefaults = .standard, bundle: Bundle = .main) -> String? {
+        resolve(
+            override: defaults.string(forKey: defaultsKey),
+            stamped: bundle.object(forInfoDictionaryKey: defaultsKey) as? String)
+    }
+
+    public static func resolve(override: String?, stamped: String?) -> String? {
+        [override, stamped]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+    }
+}
+
+public struct ScarecrowLatestSession: Equatable, Sendable {
+    public let sessionID: String
+    public let recordedAt: Date?
+
+    public init(sessionID: String, recordedAt: Date? = nil) throws {
+        guard ScarecrowMacCoordinator.isValidSessionID(sessionID) else { throw ScarecrowMacError.invalidSessionID }
+        self.sessionID = sessionID
+        self.recordedAt = recordedAt
+    }
+}
+
+public protocol ScarecrowLatestSessionProviding: Sendable {
+    func fetchLatestSession() async throws -> ScarecrowLatestSession
+}
+
+/// The pointer is a single exact record. There are no queries, indexes,
+/// subscriptions, or directory scans in the Mac lane.
+public struct ScarecrowCloudKitLatestSessionProvider: ScarecrowLatestSessionProviding, @unchecked Sendable {
+    public static let recordName = "latest-session"
+    public static let recordType = "LatestSession"
+
+    private let database: any ScarecrowCloudDatabase
+    private let fetchTimeout: TimeInterval
+
+    public init(database: any ScarecrowCloudDatabase, fetchTimeout: TimeInterval = 10) {
+        self.database = database
+        self.fetchTimeout = fetchTimeout
+    }
+
+    public func fetchLatestSession() async throws -> ScarecrowLatestSession {
+        do {
+            let record = try await withTimeout(seconds: fetchTimeout, operation: "Latest iCloud session fetch") {
+                try await database.record(for: CKRecord.ID(recordName: Self.recordName))
+            }
+            guard record.recordType == Self.recordType, record.recordID.recordName == Self.recordName,
+                  let sessionID = record["session_id"] as? String else {
+                throw ScarecrowMacError.invalidRecord("LatestSession pointer is incomplete")
+            }
+            let recordedAt = (record["created_at"] as? Date) ?? (record["recorded_at"] as? Date)
+            return try ScarecrowLatestSession(sessionID: sessionID, recordedAt: recordedAt)
+        } catch let error as ScarecrowCloudError {
+            switch error {
+            case .accountUnavailable: throw ScarecrowMacError.accountUnavailable
+            case .permissionDenied: throw ScarecrowMacError.permissionDenied
+            case .recordNotFound: throw ScarecrowMacError.recordNotFound(Self.recordName)
+            default: throw ScarecrowMacError.invalidRecord(error.localizedDescription)
+            }
+        } catch is TimeoutError {
+            throw ScarecrowMacError.timeout("Latest iCloud session fetch")
+        } catch let error as ScarecrowMacError {
+            throw error
+        } catch {
+            throw ScarecrowMacError.invalidRecord(error.localizedDescription)
+        }
     }
 }
 
 @MainActor
 public final class ScarecrowMacViewModel: ObservableObject {
-    @Published public var sessionID = ""
-    @Published public private(set) var accountState: ScarecrowMacAccountState = .checking
-    @Published public private(set) var progressMessage = "Ready"
-    @Published public private(set) var progressFraction = 0.0
+    public typealias Sleep = @Sendable (TimeInterval) async throws -> Void
+    public static let defaultPollInterval: TimeInterval = 3
+
+    @Published public private(set) var status = "Starting iCloud watch"
     @Published public private(set) var transcript = ""
+    @Published public private(set) var lastRecordingAt: Date?
+    @Published public private(set) var isMonitoring = false
     @Published public private(set) var errorMessage: String?
-    private let coordinator: ScarecrowMacCoordinator
-    private let account: any ScarecrowMacAccountProviding
+    @Published public private(set) var progressFraction = 0.0
 
-    public init(coordinator: ScarecrowMacCoordinator, account: any ScarecrowMacAccountProviding) {
+    private let latestSession: any ScarecrowLatestSessionProviding
+    private let coordinator: any ScarecrowMacTranscribing
+    private let pollInterval: TimeInterval
+    private let sleep: Sleep
+    private var monitorTask: Task<Void, Never>?
+    private var generation = 0
+    private var lastHandledSessionID: String?
+
+    public init(
+        latestSession: any ScarecrowLatestSessionProviding,
+        coordinator: any ScarecrowMacTranscribing,
+        pollInterval: TimeInterval = ScarecrowMacViewModel.defaultPollInterval,
+        sleep: @escaping Sleep = ScarecrowMacViewModel.defaultSleep
+    ) {
+        self.latestSession = latestSession
         self.coordinator = coordinator
-        self.account = account
+        self.pollInterval = max(0.01, pollInterval)
+        self.sleep = sleep
     }
 
-    public var canRun: Bool {
-        accountState == .available && ScarecrowMacCoordinator.isValidSessionID(sessionID)
-    }
-
-    public func refreshAccount() async {
-        accountState = .checking
-        accountState = await account.accountState()
-        if accountState == .unavailable {
-            errorMessage = "Sign in to iCloud on this Mac before fetching a session."
-        } else if errorMessage == "Sign in to iCloud on this Mac before fetching a session." {
-            errorMessage = nil
+    public func startMonitoring() {
+        guard monitorTask == nil else { return }
+        generation += 1
+        let runGeneration = generation
+        isMonitoring = true
+        status = "Checking iCloud…"
+        monitorTask = Task { [weak self] in
+            guard let self else { return }
+            await self.monitorLoop(generation: runGeneration)
         }
     }
 
-    public func run() {
-        guard accountState == .available else {
-            errorMessage = "Sign in to iCloud on this Mac before fetching a session."
-            return
-        }
-        errorMessage = nil
-        transcript = ""
-        let id = sessionID
-        Task {
-            do {
-                _ = try await coordinator.run(sessionID: id, onProgress: { [weak self] update in
-                    Task { @MainActor in self?.progressMessage = update.message; self?.progressFraction = update.fraction }
-                }, onTranscript: { [weak self] value in
-                    Task { @MainActor in self?.transcript = value }
-                })
-            } catch {
-                errorMessage = error.localizedDescription
+    public func stopMonitoring() {
+        generation += 1
+        monitorTask?.cancel()
+        monitorTask = nil
+        isMonitoring = false
+        status = "Monitoring paused"
+    }
+
+    public func refresh() {
+        stopMonitoring()
+        startMonitoring()
+    }
+
+    private func monitorLoop(generation runGeneration: Int) async {
+        defer {
+            if generation == runGeneration {
+                monitorTask = nil
+                isMonitoring = false
             }
         }
+        while !Task.isCancelled && generation == runGeneration {
+            status = "Checking iCloud…"
+            do {
+                let pointer = try await latestSession.fetchLatestSession()
+                lastRecordingAt = pointer.recordedAt
+                if pointer.sessionID != lastHandledSessionID {
+                    status = "New recording found"
+                    progressFraction = 0
+                    let result = try await coordinator.run(
+                        sessionID: pointer.sessionID,
+                        onProgress: { [weak self] progress in
+                            Task { @MainActor in
+                                guard let self, self.generation == runGeneration else { return }
+                                self.status = progress.message
+                                self.progressFraction = progress.fraction
+                            }
+                        },
+                        onTranscript: { _ in })
+                    guard generation == runGeneration, !Task.isCancelled else { return }
+                    transcript = result.transcript
+                    lastHandledSessionID = pointer.sessionID
+                }
+                errorMessage = nil
+                status = "Watching iCloud"
+            } catch is CancellationError {
+                return
+            } catch let error as ScarecrowMacError {
+                errorMessage = error.localizedDescription
+                status = error == .accountUnavailable ? "iCloud unavailable — retrying" : "Couldn’t check iCloud — retrying"
+            } catch {
+                errorMessage = error.localizedDescription
+                status = "Couldn’t check iCloud — retrying"
+            }
+            guard generation == runGeneration, !Task.isCancelled else { return }
+            status = "Next iCloud check in \(Int(pollInterval.rounded())) seconds"
+            do { try await sleep(pollInterval) } catch { return }
+        }
+    }
+
+    public static let defaultSleep: Sleep = { seconds in
+        try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
     }
 }
 
@@ -536,43 +730,73 @@ public struct ScarecrowMacContentView: View {
     public init(model: ScarecrowMacViewModel) { self.model = model }
 
     public var body: some View {
-        Form {
-            Section("iCloud account") {
-                Label(
-                    model.accountState == .available ? "iCloud account available" : "iCloud account unavailable",
-                    systemImage: model.accountState == .available ? "checkmark.circle" : "icloud.slash")
+        ZStack {
+            Color(red: 0.082, green: 0.09, blue: 0.086).ignoresSafeArea()
+            VStack(alignment: .leading, spacing: 18) {
+                HStack {
+                    Label("Watching iCloud", systemImage: model.isMonitoring ? "eye" : "pause.circle")
+                        .font(.headline)
+                        .foregroundStyle(Color(red: 0.847, green: 0.925, blue: 0.835))
+                    Spacer()
+                    Button("Refresh") { model.refresh() }
+                        .buttonStyle(.bordered)
+                        .tint(Color(red: 0.847, green: 0.714, blue: 0.416))
+                        .accessibilityIdentifier("refresh")
+                }
+                Text(model.status)
+                    .font(.subheadline)
+                    .foregroundStyle(model.errorMessage == nil ? Color(red: 0.435, green: 0.545, blue: 0.384) : Color(red: 0.788, green: 0.420, blue: 0.294))
+                    .accessibilityIdentifier("watch-status")
+                if model.progressFraction > 0, model.progressFraction < 1 {
+                    ProgressView(value: model.progressFraction).tint(Color(red: 0.847, green: 0.714, blue: 0.416))
+                }
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Latest transcript")
+                        .font(.headline)
+                        .foregroundStyle(Color(red: 0.847, green: 0.714, blue: 0.416))
+                    Text(model.transcript.isEmpty ? "No recording has arrived yet." : model.transcript)
+                        .font(.body)
+                        .foregroundStyle(Color(red: 0.910, green: 0.925, blue: 0.898))
+                        .textSelection(.enabled)
+                        .accessibilityIdentifier("transcript")
+                    if let date = model.lastRecordingAt {
+                        Text("Last recording \(date.formatted(date: .abbreviated, time: .shortened))")
+                            .font(.caption)
+                            .foregroundStyle(Color(red: 0.55, green: 0.58, blue: 0.54))
+                    }
+                }
+                .padding(18)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(red: 0.125, green: 0.137, blue: 0.122))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                if let errorMessage = model.errorMessage {
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(Color(red: 0.788, green: 0.420, blue: 0.294))
+                        .accessibilityIdentifier("error-message")
+                }
+                Spacer()
             }
-            Section("iCloud session") {
-                TextField("Session ID", text: $model.sessionID)
-                    .textFieldStyle(.roundedBorder)
-                    .accessibilityLabel("Session ID")
-                Button("Fetch and transcribe") { model.run() }
-                    .disabled(!model.canRun)
-                    .accessibilityIdentifier("fetch-and-transcribe")
-            }
-            Section("Progress") {
-                ProgressView(value: model.progressFraction)
-                Text(model.progressMessage).accessibilityIdentifier("progress-message")
-            }
-            if let errorMessage = model.errorMessage {
-                Section("Error") { Text(errorMessage).foregroundStyle(.red).accessibilityIdentifier("error-message") }
-            }
-            Section("Transcript") {
-                Text(model.transcript.isEmpty ? "No transcript yet" : model.transcript)
-                    .textSelection(.enabled)
-                    .accessibilityIdentifier("transcript")
-            }
+            .padding(24)
+            .frame(minWidth: 520, minHeight: 340)
         }
-        .padding()
-        .frame(minWidth: 480, minHeight: 360)
-        .task { await model.refreshAccount() }
+        .preferredColorScheme(.dark)
+        .task { model.startMonitoring() }
+        .onDisappear { model.stopMonitoring() }
     }
 }
 
 @main
 struct ScarecrowMacApp: App {
     var body: some Scene {
-        WindowGroup { ScarecrowMacContentView(model: makeModel()) }
+        WindowGroup {
+            if NSClassFromString("XCTestCase") != nil {
+                Text("Scarecrow Mac test host")
+                    .accessibilityIdentifier("mac-test-host")
+            } else {
+                ScarecrowMacContentView(model: makeModel())
+            }
+        }
     }
 
     private func makeModel() -> ScarecrowMacViewModel {
@@ -580,40 +804,14 @@ struct ScarecrowMacApp: App {
             fatalError("Application Support is unavailable")
         }
         let support = appSupport.appendingPathComponent("Scarecrow", isDirectory: true)
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
-            return ScarecrowMacViewModel(
-                coordinator: ScarecrowMacCoordinator(
-                    database: ScarecrowMacTestHostDatabase(),
-                    stagingDirectory: support,
-                    speechStack: ScarecrowMacTestHostSpeechStack()),
-                account: ScarecrowMacTestHostAccount())
-        }
         let container = CKContainer(identifier: "iCloud.com.zerodelta.scarecrow.ios")
-        return ScarecrowMacViewModel(coordinator: ScarecrowMacCoordinator(
-            database: ScarecrowCloudKitDatabase(database: container.privateCloudDatabase),
-            stagingDirectory: support,
-            speechStack: ScarecrowUnixSpeechStack(socketPath: "/tmp/scarecrow-speech.sock")),
-            account: LiveScarecrowMacAccountProvider(container: container))
+        let speechSocketPath = ScarecrowSpeechStackEndpoint.resolve() ?? ""
+        let database = ScarecrowCloudKitDatabase(database: container.privateCloudDatabase)
+        return ScarecrowMacViewModel(
+            latestSession: ScarecrowCloudKitLatestSessionProvider(database: database),
+            coordinator: ScarecrowMacCoordinator(
+                database: database,
+                stagingDirectory: support,
+                speechStack: ScarecrowUnixSpeechStack(socketPath: speechSocketPath)))
     }
-}
-
-private struct ScarecrowMacTestHostDatabase: ScarecrowCloudDatabase {
-    func save(_ record: CKRecord) async throws -> CKRecord {
-        throw ScarecrowCloudError.accountUnavailable
-    }
-
-    func record(for recordID: CKRecord.ID) async throws -> CKRecord {
-        throw ScarecrowCloudError.accountUnavailable
-    }
-}
-
-private struct ScarecrowMacTestHostSpeechStack: ScarecrowSpeechStack {
-    func transcribe(wavURL: URL, timeout: TimeInterval) async throws -> String {
-        throw ScarecrowMacError.speechStack("unit-test host does not use the live speech stack")
-    }
-}
-
-@MainActor
-private struct ScarecrowMacTestHostAccount: ScarecrowMacAccountProviding {
-    func accountState() async -> ScarecrowMacAccountState { .unavailable }
 }

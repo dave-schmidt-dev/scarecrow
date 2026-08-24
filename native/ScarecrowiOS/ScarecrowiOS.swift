@@ -86,6 +86,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     private var recordingURL: URL?
     private var pendingUpload: PendingUpload?
     private var hardStopTask: Task<Void, Never>?
+    private var elapsedTickerTask: Task<Void, Never>?
     private var recordingStartedAt: Date?
 
     private struct PendingUpload {
@@ -161,6 +162,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
             errorMessage = nil
             canRetry = false
             captureState = .recording
+            scheduleElapsedTicker()
             scheduleHardStop()
         } catch {
             showFailure("Could not start recording: \(error.localizedDescription)", retry: false)
@@ -173,6 +175,8 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         }
         hardStopTask?.cancel()
         hardStopTask = nil
+        elapsedTickerTask?.cancel()
+        elapsedTickerTask = nil
 
         // stop() is intentionally followed by releasing the recorder before any
         // read/hash or CloudKit asset construction. This closes the WAV first.
@@ -235,10 +239,38 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         }
     }
 
+    private func scheduleElapsedTicker() {
+        elapsedTickerTask?.cancel()
+        elapsedTickerTask = Task { [weak self] in
+            do {
+                while !Task.isCancelled {
+                    try await Task.sleep(for: .milliseconds(100))
+                    guard !Task.isCancelled else { return }
+                    await self?.updateElapsedTime()
+                }
+            } catch {
+                return
+            }
+        }
+    }
+
+    private func updateElapsedTime() {
+        guard captureState == .recording, let startedAt = recordingStartedAt else { return }
+        elapsedSeconds = min(
+            max(0, dateProvider().timeIntervalSince(startedAt)),
+            Self.maximumRecordingSeconds)
+    }
+
     private func upload(_ pending: PendingUpload) async {
         captureState = .uploading
         errorMessage = nil
         canRetry = false
+        let progressStream = AsyncStream.makeStream(of: ScarecrowProgress.self)
+        let progressConsumer = Task { @MainActor [weak self] in
+            for await update in progressStream.stream {
+                self?.progress = update
+            }
+        }
         do {
             let result = try await uploader.upload(
                 sessionID: pending.sessionID,
@@ -247,15 +279,17 @@ public final class ScarecrowiOSViewModel: ObservableObject {
                 manifestURL: pending.manifestURL,
                 byteCount: pending.byteCount,
                 audioSHA256: pending.audioSHA256,
-                onProgress: { [weak self] update in
-                    MainActor.assumeIsolated {
-                        self?.progress = update
-                    }
+                onProgress: { update in
+                    progressStream.continuation.yield(update)
                 })
+            progressStream.continuation.finish()
+            await progressConsumer.value
             progress = .init(phase: .complete, message: "Upload complete", fraction: 1)
             captureState = .success(sessionID: result.sessionID)
             pendingUpload = nil
         } catch {
+            progressStream.continuation.finish()
+            await progressConsumer.value
             showFailure("Upload failed: \(error.localizedDescription)", retry: true)
         }
     }
@@ -391,81 +425,173 @@ public struct ScarecrowiOSContentView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    Text("Scarecrow")
-                        .font(.largeTitle.bold())
-                    Text("Record a short clip and upload it to your private iCloud database.")
-                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Scarecrow")
+                            .font(.largeTitle.bold())
+                            .foregroundStyle(Color.scarecrowText)
+                        Text("Record with a live transcript, then sync safely to your Mac.")
+                            .foregroundStyle(Color.scarecrowText.opacity(0.7))
+                    }
 
                     accessCard
                     captureCard
                     if let errorMessage = model.errorMessage {
                         VStack(alignment: .leading, spacing: 10) {
                             Label(errorMessage, systemImage: "exclamationmark.triangle")
-                                .foregroundStyle(.red)
+                                .foregroundStyle(Color.scarecrowError)
                             if model.canRetry {
-                                Button("Retry upload") {
+                                Button("Try again") {
                                     Task { await model.retryUpload() }
                                 }
                                 .buttonStyle(.borderedProminent)
+                                .tint(Color.scarecrowAccent)
+                                .accessibilityIdentifier("scarecrow.retry")
                             }
                         }
+                        .padding()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.scarecrowCard, in: RoundedRectangle(cornerRadius: 18))
                     }
                 }
                 .padding()
             }
-            .navigationTitle("MVP")
+            .scrollIndicators(.hidden)
+            .background(Color.scarecrowBackground.ignoresSafeArea())
+            .navigationTitle("Record")
+            .navigationBarTitleDisplayMode(.inline)
         }
+        .preferredColorScheme(.dark)
     }
 
     private var accessCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Access").font(.headline)
+            Text("Ready when you are")
+                .font(.headline)
+                .foregroundStyle(Color.scarecrowText)
             Label(
-                model.accountState == .available ? "iCloud account available" : "iCloud account unavailable",
+                model.accountState == .available ? "iCloud is ready" : "Sign in to iCloud to continue",
                 systemImage: model.accountState == .available ? "checkmark.circle" : "icloud.slash")
+                .foregroundStyle(model.accountState == .available ? Color.scarecrowSuccess : Color.scarecrowText)
             Label(
-                model.microphoneState == .authorized ? "Microphone ready" : "Microphone permission needed",
+                model.microphoneState == .authorized ? "Microphone is ready" : "Microphone permission needed",
                 systemImage: model.microphoneState == .authorized ? "checkmark.circle" : "mic.slash")
+                .foregroundStyle(model.microphoneState == .authorized ? Color.scarecrowSuccess : Color.scarecrowText)
             if model.microphoneState != .authorized {
                 Button("Allow Microphone") {
                     Task { await model.requestMicrophoneAccess() }
                 }
                 .buttonStyle(.bordered)
+                .tint(Color.scarecrowAccent)
+                .accessibilityIdentifier("scarecrow.allowMicrophone")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding()
-        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .background(Color.scarecrowCard, in: RoundedRectangle(cornerRadius: 18))
     }
 
     private var captureCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Capture").font(.headline)
+            Text("Record")
+                .font(.headline)
+                .foregroundStyle(Color.scarecrowText)
+            captureRing
             if model.captureState == .recording {
-                Text("Recording \(Int(model.elapsedSeconds)) / 30 seconds")
-                Button("Stop and upload") {
+                Text("Stopping automatically sends this recording to iCloud.")
+                    .font(.subheadline)
+                    .foregroundStyle(Color.scarecrowText.opacity(0.7))
+                Button("Stop recording") {
                     Task { await model.stopRecordingAndUpload() }
                 }
                 .buttonStyle(.borderedProminent)
-            } else if case .success(let sessionID) = model.captureState {
-                Label("Uploaded session \(sessionID)", systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
+                .tint(Color.scarecrowAccent)
+                .accessibilityIdentifier("scarecrow.stopRecording")
+            } else if model.captureState == .uploading {
+                Text(uploadStatus)
+                    .foregroundStyle(Color.scarecrowText)
+                if let progress = model.progress {
+                    ProgressView(value: progress.fraction)
+                        .tint(Color.scarecrowAccent)
+                        .accessibilityIdentifier("scarecrow.uploadProgress")
+                    Text("\(Int(progress.fraction * 100))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(Color.scarecrowText.opacity(0.7))
+                }
+            } else if case .success = model.captureState {
+                Label("Sent to iCloud", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(Color.scarecrowSuccess)
                 Button("Record another") { model.refreshForNewCapture() }
                     .buttonStyle(.bordered)
+                    .tint(Color.scarecrowAccent)
+                    .accessibilityIdentifier("scarecrow.recordAnother")
             } else {
                 Button("Start recording") { model.startRecording() }
                     .buttonStyle(.borderedProminent)
+                    .tint(Color.scarecrowAccent)
                     .disabled(!model.isReadyToRecord)
-            }
-            if let progress = model.progress, model.captureState == .uploading {
-                ProgressView(value: progress.fraction)
-                Text(progress.message).font(.caption).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("scarecrow.startRecording")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding()
-        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .background(Color.scarecrowCard, in: RoundedRectangle(cornerRadius: 18))
     }
+
+    private var captureRing: some View {
+        let isRecording = model.captureState == .recording
+        let fraction = isRecording
+            ? min(max(model.elapsedSeconds / ScarecrowiOSViewModel.maximumRecordingSeconds, 0.0), 1.0)
+            : 0.0
+        return ZStack {
+            Circle()
+                .stroke(Color.scarecrowBackground, lineWidth: 16)
+            Circle()
+                .trim(from: 0, to: max(fraction, isRecording ? 0.02 : 0))
+                .stroke(Color.scarecrowAccent, style: StrokeStyle(lineWidth: 16, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+                .animation(.linear(duration: 0.1), value: fraction)
+            VStack(spacing: 4) {
+                Text(timerText)
+                    .font(.system(size: 34, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Color.scarecrowText)
+                Text(isRecording ? "RECORDING" : "READY")
+                    .font(.caption.weight(.semibold))
+                    .tracking(1.4)
+                    .foregroundStyle(isRecording ? Color.scarecrowAccent : Color.scarecrowText.opacity(0.6))
+            }
+        }
+        .frame(width: 220, height: 220)
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .ignore)
+        .accessibilityIdentifier("scarecrow.captureRing")
+        .accessibilityLabel(isRecording ? "Recording timer" : "Recording ready")
+        .accessibilityValue(timerText)
+    }
+
+    private var timerText: String {
+        let totalSeconds = max(0, Int(model.elapsedSeconds.rounded(.down)))
+        return String(format: "%02d:%02d", totalSeconds / 60, totalSeconds % 60)
+    }
+
+    private var uploadStatus: String {
+        guard let phase = model.progress?.phase.rawValue else { return "Sending to iCloud" }
+        switch phase {
+        case "validating", "stagingManifest": return "Preparing recording"
+        case "savingChunk": return "Sending recording"
+        case "savingManifest": return "Finishing up"
+        case "complete": return "Sent to iCloud"
+        default: return "Sending to iCloud"
+    }
+}
+}
+
+private extension Color {
+    static let scarecrowBackground = Color(red: 21 / 255, green: 23 / 255, blue: 22 / 255)
+    static let scarecrowCard = Color(red: 32 / 255, green: 35 / 255, blue: 31 / 255)
+    static let scarecrowAccent = Color(red: 216 / 255, green: 182 / 255, blue: 106 / 255)
+    static let scarecrowSuccess = Color(red: 111 / 255, green: 139 / 255, blue: 98 / 255)
+    static let scarecrowText = Color(red: 232 / 255, green: 236 / 255, blue: 229 / 255)
+    static let scarecrowError = Color(red: 201 / 255, green: 107 / 255, blue: 75 / 255)
 }
 
 extension ScarecrowiOSViewModel {

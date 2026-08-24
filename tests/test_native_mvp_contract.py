@@ -132,13 +132,19 @@ def test_project_is_signing_neutral_and_uses_synchronized_groups() -> None:
 def test_gate_has_finite_timeout_and_project_argument() -> None:
     source = GATE.read_text()
     assert "timeout=" in source and "TimeoutExpired" in source
+    assert "DEFAULT_XCODE_TIMEOUT_SECONDS = 600.0" in source
+    assert "SIMULATOR_DISCOVERY_TIMEOUT_SECONDS = 30.0" in source
+    assert "SCARECROW_NATIVE_XCODE_TIMEOUT_SECONDS" in source
+    assert "native gate TIMEOUT" in source
+    assert "native gate COMMAND_FAILED" in source
     assert '"-project", str(PROJECT)' in source
-    assert 'run_tests("ScarecrowSharedTests", "platform=macOS")' in source
-    assert 'run_tests("ScarecrowiOSTests", first_available_simulator())' in source
+    assert '"ScarecrowSharedTests"' in source
+    assert '"ScarecrowiOSTests"' in source
+    assert "first_available_simulator()" in source
     assert 'if ".SimRuntime.iOS-" not in runtime:' in source
-    assert 'run_tests("ScarecrowMacTests", "platform=macOS")' in source
+    assert '"ScarecrowMacTests"' in source
     assert '"xcrun", "simctl"' in source
-    assert 'TemporaryDirectory(prefix="scarecrow-native-mvp-")' in source
+    assert source.count('TemporaryDirectory(prefix="scarecrow-native-mvp-")') == 1
     for scheme_path, target_id, target_name in (
         (SHARED_TEST_SCHEME, "A00000000000000000000063", "ScarecrowSharedTests"),
         (IOS_TEST_SCHEME, "A00000000000000000000064", "ScarecrowiOSTests"),

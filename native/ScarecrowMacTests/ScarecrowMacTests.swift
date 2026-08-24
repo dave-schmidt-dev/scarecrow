@@ -7,25 +7,6 @@ import ScarecrowShared
 
 @MainActor
 final class ScarecrowMacTests: XCTestCase {
-    final class Account: ScarecrowMacAccountProviding {
-        let state: ScarecrowMacAccountState
-        init(_ state: ScarecrowMacAccountState) { self.state = state }
-        func accountState() async -> ScarecrowMacAccountState { state }
-    }
-
-    func testAccountReadinessBlocksFetch() async throws {
-        let fixture = try Fixture()
-        let database = FakeDatabase(records: fixture.records)
-        let model = ScarecrowMacViewModel(
-            coordinator: fixture.coordinator(database: database, speech: FakeSpeech(result: "unused")),
-            account: Account(.unavailable))
-        model.sessionID = fixture.sessionID
-        await model.refreshAccount()
-        model.run()
-        XCTAssertFalse(model.canRun)
-        XCTAssertEqual(model.errorMessage, "Sign in to iCloud on this Mac before fetching a session.")
-        XCTAssertTrue(database.requestedNames.isEmpty)
-    }
     func testExactManifestThenChunkFetchAndTranscript() async throws {
         let fixture = try Fixture()
         let database = FakeDatabase(records: fixture.records)
@@ -104,6 +85,32 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertTrue(ScarecrowMacCoordinator.isValidSessionID("2026-08-23_01.test"))
         XCTAssertFalse(ScarecrowMacCoordinator.isValidSessionID("../../private"))
         XCTAssertFalse(ScarecrowMacCoordinator.isValidSessionID(""))
+    }
+
+    func testSpeechStackEndpointPrefersRuntimeOverrideAndRejectsBlankValues() {
+        XCTAssertEqual(
+            ScarecrowSpeechStackEndpoint.resolve(override: " /tmp/override.sock ", stamped: "/tmp/stamped.sock"),
+            "/tmp/override.sock")
+        XCTAssertEqual(
+            ScarecrowSpeechStackEndpoint.resolve(override: "  ", stamped: " /tmp/stamped.sock\n"),
+            "/tmp/stamped.sock")
+        XCTAssertNil(ScarecrowSpeechStackEndpoint.resolve(override: nil, stamped: "\n"))
+    }
+
+    func testSpeechDaemonProtocolMatchesVersionTwoFraming() throws {
+        let frame = try ScarecrowSpeechDaemonProtocol.request(
+            audioPath: "/tmp/capture.wav", requestID: "request-1", timeout: 20)
+        XCTAssertEqual(Array(frame.prefix(5)), [0, 0, 0, UInt8(frame.count - 4), 1])
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: frame.dropFirst(5)) as? [String: Any])
+        XCTAssertEqual(object["protocol_version"] as? Int, 2)
+        XCTAssertEqual(object["kind"] as? String, "stt_path")
+        XCTAssertEqual((object["params"] as? [String: String])?["audio_path"], "/tmp/capture.wav")
+
+        let payload = try JSONSerialization.data(withJSONObject: ["result": ["text": "hello"]])
+        XCTAssertEqual(
+            try ScarecrowSpeechDaemonProtocol.transcript(frameType: 2, payload: payload),
+            "hello")
     }
 }
 

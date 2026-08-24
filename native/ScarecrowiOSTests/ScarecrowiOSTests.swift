@@ -71,10 +71,13 @@ final class ScarecrowiOSTests: XCTestCase {
             let data = try Data(contentsOf: audioURL)
             let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
             calls.append((sessionID, byteCount, audioSHA256, true))
-            let phases: [ScarecrowProgress.Phase] = [.validating, .stagingManifest, .savingChunk, .savingManifest, .complete]
+            let phases = ScarecrowiOSTests.expectedProgressPhases
             for phase in phases {
                 progressPhases.append(phase)
-                onProgress(.init(phase: phase, message: phase.rawValue, fraction: 0.5))
+                let update = ScarecrowProgress(phase: phase, message: phase.rawValue, fraction: 0.5)
+                DispatchQueue.global(qos: .userInitiated).sync {
+                    onProgress(update)
+                }
             }
             if behavior == .failOnce {
                 behavior = .succeed
@@ -95,7 +98,8 @@ final class ScarecrowiOSTests: XCTestCase {
         microphoneState: ScarecrowiOSMicrophoneState = .authorized,
         uploader: Uploader,
         factory: RecorderFactory = RecorderFactory(),
-        directory: URL? = nil
+        directory: URL? = nil,
+        dateProvider: @escaping () -> Date = { Date(timeIntervalSince1970: 100) }
     ) -> (ScarecrowiOSViewModel, RecorderFactory, URL) {
         let directory = directory ?? FileManager.default.temporaryDirectory
             .appendingPathComponent("scarecrow-ios-tests-(UUID().uuidString)", isDirectory: true)
@@ -107,7 +111,7 @@ final class ScarecrowiOSTests: XCTestCase {
             uploader: uploader,
             fileDirectory: directory,
             sessionIDProvider: { "stable-session" },
-            dateProvider: { Date(timeIntervalSince1970: 100) })
+            dateProvider: dateProvider)
         return (model, factory, directory)
     }
 
@@ -157,7 +161,24 @@ final class ScarecrowiOSTests: XCTestCase {
         await model.retryUpload()
         XCTAssertEqual(model.captureState, .success(sessionID: "stable-session"))
         XCTAssertEqual(uploader.calls.map(\.sessionID), ["stable-session", "stable-session"])
-        let expected: [ScarecrowProgress.Phase] = [.validating, .stagingManifest, .savingChunk, .savingManifest, .complete]
-        XCTAssertEqual(uploader.progressPhases, expected + expected)
+        XCTAssertEqual(uploader.progressPhases, Self.expectedProgressPhases + Self.expectedProgressPhases)
+    }
+
+    func testElapsedTickerAdvancesDuringRecording() async throws {
+        var now = Date(timeIntervalSince1970: 100)
+        let uploader = Uploader(.succeed)
+        let (model, _, directory) = makeModel(uploader: uploader, dateProvider: { now })
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await model.refreshPreflight()
+        model.startRecording()
+        now = now.addingTimeInterval(1.5)
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertGreaterThanOrEqual(model.elapsedSeconds, 1.0)
+        XCTAssertLessThanOrEqual(model.elapsedSeconds, ScarecrowiOSViewModel.maximumRecordingSeconds)
+        await model.stopRecordingAndUpload()
+    }
+
+    private static var expectedProgressPhases: [ScarecrowProgress.Phase] {
+        [.validating, .stagingManifest, .savingChunk, .savingManifest, .complete]
     }
 }
