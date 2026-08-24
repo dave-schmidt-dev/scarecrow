@@ -16,5 +16,7 @@
 	<string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
 	<key>SpeechStackSocketPath</key>
 	<string>$(SPEECH_STACK_SOCKET_PATH)</string>
+	<key>ScarecrowBridgeLauncher</key>
+	<string>$(SCARECROW_BRIDGE_LAUNCHER)</string>
 </dict>
 </plist>

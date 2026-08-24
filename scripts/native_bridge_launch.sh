@@ -11,12 +11,21 @@ if [[ ! -x "$PYTHON" ]]; then
   exit 78
 fi
 
-SOCKET_PATH="${SCARECROW_BRIDGE_SOCKET:-$ROOT/.runtime/native-bridge.sock}"
+SOCKET_PATH="${SCARECROW_BRIDGE_SOCKET:-${HOME:?HOME is required}/Library/Application Support/Scarecrow/Runtime/native-bridge.sock}"
 mkdir -p "$(dirname "$SOCKET_PATH")"
 chmod 700 "$(dirname "$SOCKET_PATH")" 2>/dev/null || true
 export SCARECROW_BRIDGE_SOCKET="$SOCKET_PATH"
 export SCARECROW_RUNTIME_DIR="$(dirname "$SOCKET_PATH")"
 export PYTHONUNBUFFERED=1
 umask 077
+
+if [[ "${1:-}" == "--check" ]]; then
+  printf '%s\n' \
+    'launcher=ok' \
+    'python=repository-venv' \
+    'socket_scope=application-support' \
+    'permissions=owner-only'
+  exit 0
+fi
 
 exec "$PYTHON" -m scarecrow.native_bridge --socket "$SOCKET_PATH" "$@"

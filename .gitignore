@@ -70,3 +70,8 @@ companion/build/
 
 # Swift spike build products (binaries + signed bundles)
 spikes/*/build/
+# Hydra: multi-agent run protocol, its failure record, and per-run coordination
+# state. Local audit material, not a public object -- same class as HISTORY.md,
+# TASKS.md and comms/. This repo has a public remote; the record names usage and
+# tallies agent failures. Never force-add.
+hydra/
