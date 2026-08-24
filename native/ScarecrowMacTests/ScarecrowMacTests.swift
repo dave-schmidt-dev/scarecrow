@@ -7,6 +7,49 @@ import ScarecrowShared
 
 @MainActor
 final class ScarecrowMacTests: XCTestCase {
+    func testLocalRecorderModelOwnsLifecycleStreamsAndAnnotations() async {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        bridge.emitConnection(.connected)
+        XCTAssertTrue(model.canStart)
+
+        model.sessionName = "weekly-review"
+        model.start()
+        await Task.yield()
+        XCTAssertEqual(bridge.commands.first?.name, "start")
+        XCTAssertEqual(bridge.commands.first?.payload["session_name"], "weekly-review")
+
+        bridge.emit(.init(name: "meter", state: .recording, text: nil, source: nil, micLevel: 0.4, systemLevel: 0.7, elapsed: 9, decision: nil))
+        bridge.emit(.init(name: "transcript", state: .recording, text: "roadmap", source: "system", micLevel: nil, systemLevel: nil, elapsed: 9, decision: nil))
+        XCTAssertEqual(model.runtimeState, .recording)
+        XCTAssertEqual(model.micLevel, 0.4)
+        XCTAssertEqual(model.systemLevel, 0.7)
+        XCTAssertEqual(model.transcriptLines, ["[SYSTEM] roadmap"])
+
+        model.contextText = "Acme is spelled ACME"
+        model.submitContext()
+        await Task.yield()
+        XCTAssertTrue(bridge.commands.contains { $0.name == "context" && $0.payload["text"] == "Acme is spelled ACME" })
+    }
+
+    func testDecisionAndDegradedStateStayVisible() async {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        let request = ScarecrowBridgeDecisionRequest(id: "review-1", kind: "speaker", prompt: "Name speaker", options: ["Dave"])
+        bridge.emit(.init(name: "decision_request", state: .processing, text: nil, source: nil, micLevel: nil, systemLevel: nil, elapsed: nil, decision: request))
+        XCTAssertEqual(model.pendingDecision, request)
+        XCTAssertEqual(model.decisionText, "Dave")
+        model.resolveDecision(accepted: true)
+        await Task.yield()
+        XCTAssertEqual(bridge.decisions.first?.request, request)
+        XCTAssertEqual(bridge.decisions.first?.value, "Dave")
+
+        bridge.emitConnection(.restarting(attempt: 2))
+        XCTAssertTrue(model.status.contains("restart 2"))
+        bridge.emitConnection(.degraded("venv missing"))
+        XCTAssertEqual(model.errorMessage, "venv missing")
+    }
+
     func testFieldSignalVisibleFixturesCoverEveryRequiredState() {
         let expected: [ScarecrowDesign.FieldSignalState] = [
             .idle, .recording, .paused, .processing,
@@ -131,6 +174,25 @@ final class ScarecrowMacTests: XCTestCase {
             try ScarecrowSpeechDaemonProtocol.transcript(frameType: 2, payload: payload),
             "hello")
     }
+}
+
+@MainActor
+private final class FakeBridge: ScarecrowBridgeServing {
+    struct SentCommand { let name: String; let payload: [String: String] }
+    struct SentDecision { let request: ScarecrowBridgeDecisionRequest; let value: String; let accepted: Bool }
+    var onEvent: ((ScarecrowBridgeEvent) -> Void)?
+    var onConnectionState: ((ScarecrowBridgeConnectionState) -> Void)?
+    var commands: [SentCommand] = []
+    var decisions: [SentDecision] = []
+
+    func connect() async {}
+    func disconnect() {}
+    func send(command: String, payload: [String: String]) async throws { commands.append(.init(name: command, payload: payload)) }
+    func sendDecision(_ request: ScarecrowBridgeDecisionRequest, value: String, accepted: Bool) async throws {
+        decisions.append(.init(request: request, value: value, accepted: accepted))
+    }
+    func emit(_ event: ScarecrowBridgeEvent) { onEvent?(event) }
+    func emitConnection(_ state: ScarecrowBridgeConnectionState) { onConnectionState?(state) }
 }
 
 private final class FakeDatabase: ScarecrowCloudDatabase, @unchecked Sendable {
