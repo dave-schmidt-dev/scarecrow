@@ -13,11 +13,13 @@ import subprocess
 import sys
 from datetime import date
 from pathlib import Path
+from unittest.mock import patch
 
 # Mirror the import mechanism from test_report.py
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
+import cleanup as cleanup_script  # noqa: E402
 from report import find_sessions, session_is_live  # noqa: E402
 
 import scarecrow.session as _scarecrow_session  # noqa: E402
@@ -87,6 +89,66 @@ def test_live_session_never_discarded(tmp_path: Path) -> None:
 
     results = find_sessions(recordings_dir, _DATE_RANGE_START, _DATE_RANGE_END)
     assert sess not in results, "find_sessions must NOT include a live session (INV-5)"
+
+
+def test_awaiting_decision_is_listed_but_never_moved(tmp_path: Path) -> None:
+    recordings_dir = tmp_path / "recordings"
+    recordings_dir.mkdir()
+    sess = _make_session(recordings_dir)
+    (sess / ".active").write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "phase": "awaiting-decision",
+                "start": "2026-07-01T10:00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert sess in find_sessions(recordings_dir, _DATE_RANGE_START, _DATE_RANGE_END)
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(PROJECT_ROOT / "scripts" / "cleanup.py"),
+            "--day",
+            "2026-07-01",
+            "--dry-run",
+        ],
+        env={**os.environ, "SCARECROW_DEFAULT_RECORDINGS_DIR": str(recordings_dir)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0
+    assert "decision pending (protected)" in result.stdout
+    assert sess.exists()
+
+
+def test_mutation_guard_rechecks_awaiting_decision_after_enumeration(
+    tmp_path: Path,
+) -> None:
+    """A decision marker appearing after enumeration still blocks the move."""
+    recordings_dir = tmp_path / "recordings"
+    recordings_dir.mkdir()
+    sess = _make_session(recordings_dir)
+    checks = iter([False, True])
+
+    with (
+        patch.object(cleanup_script, "find_sessions", return_value=[sess]),
+        patch.object(
+            cleanup_script,
+            "session_awaits_decision",
+            side_effect=lambda _path: next(checks),
+        ),
+        patch.object(cleanup_script, "session_is_live", return_value=False),
+        patch("builtins.input", return_value="y"),
+        patch.object(sys, "argv", ["cleanup.py", "--day", "2026-07-01"]),
+    ):
+        assert cleanup_script.main() == 0
+
+    assert sess.exists()
+    assert not (recordings_dir / ".discarded" / sess.name).exists()
 
 
 # ---------------------------------------------------------------------------

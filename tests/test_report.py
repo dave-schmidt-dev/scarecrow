@@ -106,6 +106,23 @@ def test_find_sessions_filters_by_date(tmp_path: Path) -> None:
     assert not any("gamma" in n for n in names)
 
 
+def test_find_sessions_includes_awaiting_decision_for_visibility(
+    tmp_path: Path,
+) -> None:
+    session = _make_session_dir(tmp_path, "2026-04-02_10-00-00_phone")
+    (session / ".active").write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "phase": "awaiting-decision",
+                "start": "2026-04-02T10:00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert find_sessions(tmp_path, date(2026, 4, 2), date(2026, 4, 2)) == [session]
+
+
 def test_find_sessions_excludes_non_matching_dirs(tmp_path: Path) -> None:
     (tmp_path / "not-a-session").mkdir()
     (tmp_path / "2026-04-01_10-00-00").mkdir()

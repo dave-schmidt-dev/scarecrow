@@ -9,7 +9,26 @@ from pathlib import Path
 
 import pytest
 
-from scarecrow.session import Session, resolve_audio_path
+from scarecrow.session import (
+    PHASE_AWAITING_DECISION,
+    Session,
+    describe_interruption,
+    find_interrupted_sessions,
+    resolve_audio_path,
+    session_awaits_decision,
+)
+
+
+def test_awaiting_decision_is_named_and_surfaces_even_with_live_owner(
+    tmp_path: Path,
+) -> None:
+    session = Session(base_dir=tmp_path)
+    session.stamp_active_phase(PHASE_AWAITING_DECISION)
+    assert session_awaits_decision(session.session_dir)
+    assert find_interrupted_sessions(tmp_path) == [
+        (session.session_dir, PHASE_AWAITING_DECISION)
+    ]
+    assert describe_interruption(PHASE_AWAITING_DECISION) == "while awaiting a decision"
 
 
 def _read_jsonl(path: Path) -> list[dict]:

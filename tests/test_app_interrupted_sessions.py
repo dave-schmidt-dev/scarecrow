@@ -32,6 +32,7 @@ from unittest.mock import MagicMock, patch
 from scarecrow.app import ScarecrowApp
 from scarecrow.config import Config
 from scarecrow.session import (
+    PHASE_AWAITING_DECISION,
     PHASE_COMPRESS,
     PHASE_DIARIZE,
     PHASE_REVIEW,
@@ -188,6 +189,24 @@ def test_describe_interruption_covers_every_known_phase() -> None:
     assert describe_interruption(PHASE_DIARIZE) == "while identifying speakers"
     assert describe_interruption(PHASE_SUMMARIZE) == "while summarizing"
     assert describe_interruption(PHASE_REVIEW) == "while rendering the summary"
+    assert describe_interruption(PHASE_AWAITING_DECISION) == "while awaiting a decision"
+
+
+def test_awaiting_decision_restores_pending_copy_not_damage_copy(
+    tmp_path: Path,
+) -> None:
+    app = _app_with_recordings_dir(tmp_path)
+    sess = _session_dir(tmp_path, "2026-08-24_01-02-03_phone")
+    _write_marker(sess, pid=_DEAD_PID, phase=PHASE_AWAITING_DECISION)
+    app.notify = MagicMock()  # type: ignore[method-assign]
+
+    app._check_interrupted_sessions()
+
+    app.notify.assert_called_once()
+    message = app.notify.call_args.args[0]
+    assert "Decision pending" in message
+    assert "interrupted" not in message
+    assert "reprocess" not in message
 
 
 def test_describe_interruption_falls_back_to_raw_phase_for_unknown_value() -> None:

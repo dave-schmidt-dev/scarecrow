@@ -37,6 +37,7 @@ TEST_FILES=(
   tests/test_native_mvp_contract.py
   tests/test_native_runtime.py
   tests/test_native_bridge.py
+  tests/test_native_import.py
   tests/test_app.py
   tests/test_jsonl_schema.py
   tests/test_recorder.py

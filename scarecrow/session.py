@@ -35,6 +35,7 @@ PHASE_COMPRESS = "compress"
 PHASE_DIARIZE = "diarize"
 PHASE_SUMMARIZE = "summarize"
 PHASE_REVIEW = "review"
+PHASE_AWAITING_DECISION = "awaiting-decision"
 
 #: Human-readable recovery hint per phase, shown when a stale marker is found.
 _PHASE_LABELS = {
@@ -42,6 +43,7 @@ _PHASE_LABELS = {
     PHASE_DIARIZE: "identifying speakers",
     PHASE_SUMMARIZE: "summarizing",
     PHASE_REVIEW: "rendering the summary",
+    PHASE_AWAITING_DECISION: "awaiting a decision",
 }
 
 
@@ -73,6 +75,12 @@ def read_active_marker(session_dir: Path) -> dict | None:
     except json.JSONDecodeError:
         return None
     return data if isinstance(data, dict) else None
+
+
+def session_awaits_decision(session_dir: Path) -> bool:
+    """True when a durable native decision, not background work, owns it."""
+    marker = read_active_marker(session_dir)
+    return marker is not None and marker.get("phase") == PHASE_AWAITING_DECISION
 
 
 def session_is_live(session_dir: Path) -> bool:
@@ -158,11 +166,13 @@ def session_is_live(session_dir: Path) -> bool:
 
 
 def find_interrupted_sessions(recordings_dir: Path) -> list[tuple[Path, str | None]]:
-    """Sessions whose owner process died before ``release_active_marker()``.
+    """Interrupted sessions plus imported sessions awaiting a user decision.
 
     Returns ``(session_dir, phase)`` pairs, oldest first. ``phase`` is the
     post-exit stage that was in flight (see ``PHASE_*``), or None if the
-    session was interrupted while still recording.
+    session was interrupted while still recording. ``awaiting-decision`` is
+    returned even for a live owner because it is durable pending UI state,
+    not evidence of damage.
 
     Detection deliberately infers from the ``.active`` marker rather than
     relying on a sentinel written *at* interrupt time: a ``kill -9`` or power
@@ -193,7 +203,12 @@ def find_interrupted_sessions(recordings_dir: Path) -> list[tuple[Path, str | No
         # signal regardless of whether its contents survived. A truncated
         # marker (interrupted mid-write) would otherwise read as "no marker"
         # and hide the very session most likely to be damaged.
-        if not (session_dir / ".active").exists() or session_is_live(session_dir):
+        if not (session_dir / ".active").exists():
+            continue
+        # A native import waiting on the user is intentionally durable across
+        # relaunch.  Surface it even when its original supervisor is still
+        # alive; it is pending work, not a damaged/in-progress recording.
+        if session_is_live(session_dir) and not session_awaits_decision(session_dir):
             continue
         data = read_active_marker(session_dir) or {}
         phase = data.get("phase")

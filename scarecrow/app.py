@@ -45,6 +45,7 @@ from scarecrow.native_runtime import (
 )
 from scarecrow.recorder import AudioRecorder
 from scarecrow.session import (
+    PHASE_AWAITING_DECISION,
     PHASE_COMPRESS,
     PHASE_DIARIZE,
     PHASE_REVIEW,
@@ -833,23 +834,37 @@ class ScarecrowApp(App[None]):
         if not interrupted:
             return
 
-        newest_dir, newest_phase = interrupted[-1]
+        awaiting = [item for item in interrupted if item[1] == PHASE_AWAITING_DECISION]
+        damaged = [item for item in interrupted if item[1] != PHASE_AWAITING_DECISION]
+        if awaiting:
+            names = ", ".join(path.name for path, _phase in awaiting[-3:])
+            suffix = "" if len(awaiting) <= 3 else f" and {len(awaiting) - 3} more"
+            self.notify(
+                f"Decision pending for {names}{suffix} — "
+                "Scarecrow Mac must resolve it before archival",
+                severity="information",
+                timeout=10,
+            )
+        if not damaged:
+            return
+
+        newest_dir, newest_phase = damaged[-1]
         where = describe_interruption(newest_phase)
-        for session_dir, phase in interrupted:
+        for session_dir, phase in damaged:
             log.warning(
                 "Session %s has unfinished post-processing (interrupted %s)",
                 session_dir.name,
                 describe_interruption(phase),
             )
 
-        if len(interrupted) == 1:
+        if len(damaged) == 1:
             message = (
                 f"{newest_dir.name} was interrupted {where} — "
                 f"run 'scarecrow reprocess --latest' to finish it"
             )
         else:
             message = (
-                f"{len(interrupted)} sessions have unfinished post-processing "
+                f"{len(damaged)} sessions have unfinished post-processing "
                 f"(latest: {newest_dir.name}, interrupted {where}) — "
                 f"run 'scarecrow reprocess <session-dir>' on each"
             )

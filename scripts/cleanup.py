@@ -30,6 +30,7 @@ from report import (  # noqa: E402
     extract_transcript_preview,
     find_sessions,
     read_session_meta,
+    session_awaits_decision,
     session_is_live,
 )
 
@@ -108,8 +109,13 @@ def main() -> int:
 
     # Find discard candidates
     candidates: list[dict] = []
-    protected = 0
+    action_protected = 0
+    decision_pending = 0
     for sess_dir in sessions:
+        if session_awaits_decision(sess_dir):
+            print(f"  {sess_dir.name}: decision pending (protected)")
+            decision_pending += 1
+            continue
         meta = read_session_meta(sess_dir)
         if meta is None:
             continue
@@ -125,7 +131,7 @@ def main() -> int:
         if not args.force:
             items = extract_action_items(sess_dir / "summary.md")
             if items:
-                protected += 1
+                action_protected += 1
                 continue
 
         preview = extract_transcript_preview(sess_dir)
@@ -135,8 +141,10 @@ def main() -> int:
 
     if not candidates:
         print("No sessions to discard.")
-        if protected:
-            print(f"  ({protected} session(s) protected — have action items)")
+        if action_protected:
+            print(f"  ({action_protected} session(s) protected — have action items)")
+        if decision_pending:
+            print(f"  ({decision_pending} session(s) protected — decision pending)")
         return 0
 
     # Display candidates
@@ -173,8 +181,10 @@ def main() -> int:
 
     print()
     size_mb = total_size / (1024 * 1024)
-    if protected:
-        print(f"  ({protected} brief session(s) protected — have action items)")
+    if action_protected:
+        print(f"  ({action_protected} brief session(s) protected — have action items)")
+    if decision_pending:
+        print(f"  ({decision_pending} session(s) protected — decision pending)")
     print(f"  {size_mb:.0f} MB would be freed")
     print()
 
@@ -200,8 +210,14 @@ def main() -> int:
     for meta in candidates:
         src = meta["dir"]
         dest = discarded_dir / src.name
-        if session_is_live(src):
-            print(f"  Skipping {src.name}: recording is still active", file=sys.stderr)
+        awaiting_decision = session_awaits_decision(src)
+        if awaiting_decision or session_is_live(src):
+            reason = (
+                "a decision is pending"
+                if awaiting_decision
+                else "recording is still active"
+            )
+            print(f"  Skipping {src.name}: {reason}", file=sys.stderr)
             continue
         try:
             shutil.move(str(src), str(dest))
