@@ -1,6 +1,7 @@
 @preconcurrency import AVFoundation
 import CoreMedia
 import Foundation
+import ScarecrowShared
 import Speech
 
 /// A time-indexed transcript emitted by the on-device Speech analyzer.
@@ -108,15 +109,22 @@ final class ScarecrowPCMBufferHandoff: @unchecked Sendable {
     }
 
     /// The only method called from the AVAudioEngine tap.
-    func copyFromTap(_ buffer: AVAudioPCMBuffer) -> Bool {
-        guard let channels = buffer.floatChannelData,
-              buffer.frameLength > 0,
-              Int(buffer.frameLength) <= maximumFrames,
-              Int(buffer.format.channelCount) <= maximumChannels else { return false }
+    ///
+    /// Returns `nil` when the buffer was taken, or the specific reason it was
+    /// not. It used to return `Bool`, and the single caller discarded it, so
+    /// every rejection reached the encoder as silence and produced a valid WAV
+    /// with no audio in it.
+    func copyFromTap(_ buffer: AVAudioPCMBuffer) -> ScarecrowTapRejection? {
+        guard let channels = buffer.floatChannelData else { return .noChannelData }
+        guard buffer.frameLength > 0 else { return .emptyBuffer }
+        guard Int(buffer.frameLength) <= maximumFrames else { return .framesExceedCapacity }
+        guard Int(buffer.format.channelCount) <= maximumChannels else {
+            return .channelsExceedCapacity
+        }
         let frameCount = Int(buffer.frameLength)
         let channelCount = Int(buffer.format.channelCount)
         return lock.withLock {
-            guard slots[producerIndex].state == .free else { return false }
+            guard slots[producerIndex].state == .free else { return .queueFull }
             let slotIndex = producerIndex
             producerIndex = (producerIndex + 1) % slots.count
             for frame in 0..<frameCount {
@@ -130,7 +138,7 @@ final class ScarecrowPCMBufferHandoff: @unchecked Sendable {
             slots[slotIndex].state = .ready
             ready[(readyHead + readyCount) % ready.count] = slotIndex
             readyCount += 1
-            return true
+            return nil
         }
     }
 
@@ -162,6 +170,9 @@ final class ScarecrowPCMBufferHandoff: @unchecked Sendable {
     }
 
     var droppedBufferCount: Int { lock.withLock { slots.filter { $0.state != .free }.count } }
+
+    var frameCapacity: Int { maximumFrames }
+    var channelCapacity: Int { maximumChannels }
 }
 
 final class ScarecrowPeakHold: @unchecked Sendable {
@@ -289,6 +300,7 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     private let resumesExistingCapture: Bool
     private let engine = AVAudioEngine()
     private let handoff = ScarecrowPCMBufferHandoff()
+    private let tapCounters = ScarecrowTapCounters()
     private let transcriptStore = ScarecrowSpeechTranscriptStore()
     private let lifecycle = ScarecrowSpeechLifecycle()
     private var worker: ScarecrowAudioWorker?
@@ -343,7 +355,13 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
             isRecording = true
             lifecycle.begin()
             captureState = .recording
+            ScarecrowLog.shared.notice(
+                ScarecrowLogCategory.engine,
+                "capture started at \(outputURL.lastPathComponent)"
+                    + " resuming=\(resumesExistingCapture)"
+            )
         } catch {
+            ScarecrowLog.shared.error(ScarecrowLogCategory.engine, "capture failed to start: \(error)")
             try? newWriter.closeDurably()
             try? FileManager.default.removeItem(at: incompleteURL)
             throw error
@@ -379,18 +397,39 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         lifecycle.finish()
         captureState = .finished
+        ScarecrowLog.shared.notice(ScarecrowLogCategory.engine, "capture stopped")
     }
 
     private func configureSession() throws {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.record, mode: .measurement, options: [])
         try session.setActive(true)
+        ScarecrowLog.shared.info(
+            ScarecrowLogCategory.audio,
+            "session active rate=\(session.sampleRate) inputs=\(session.inputNumberOfChannels)"
+                + " route=\(session.currentRoute.inputs.map(\.portType.rawValue).joined(separator: ","))"
+        )
     }
 
     private func installInputTap() throws {
         let input = engine.inputNode
         input.removeTap(onBus: 0)
-        input.installTap(onBus: 0, bufferSize: 1_024, format: nil, block: scarecrowTapBlock(handoff: handoff))
+        let format = input.outputFormat(forBus: 0)
+        // `bufferSize:` is a request, not a contract -- the device may deliver
+        // larger buffers, and the handoff rejects anything past its slot size.
+        // Log what the node actually declares so a mismatch is visible before
+        // the first buffer rather than inferred from an empty file afterwards.
+        ScarecrowLog.shared.info(
+            ScarecrowLogCategory.audio,
+            "installing tap format=\(format.sampleRate)Hz x\(format.channelCount)"
+                + " handoffLimit=\(handoff.frameCapacity)x\(handoff.channelCapacity)"
+        )
+        input.installTap(
+            onBus: 0,
+            bufferSize: 1_024,
+            format: nil,
+            block: scarecrowTapBlock(handoff: handoff, counters: tapCounters)
+        )
         engine.prepare()
         try engine.start()
     }
@@ -405,10 +444,12 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     private func startWorker(writer: ScarecrowWAVWriter) {
         let worker = ScarecrowAudioWorker(
             handoff: handoff,
+            counters: tapCounters,
             onPeak: { [weak self] value in
                 scarecrowOnMain { self?.heldPeak = value; self?.onPeak?(value) }
             },
             onFailure: { [weak self] message in
+                ScarecrowLog.shared.error(ScarecrowLogCategory.audio, "worker failure: \(message)")
                 scarecrowOnMain { self?.captureState = .failed(message: message) }
             })
         worker.start(writer: writer)

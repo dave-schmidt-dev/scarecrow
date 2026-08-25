@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreMedia
 import Foundation
+import ScarecrowShared
 @testable import ScarecrowiOS
 import XCTest
 
@@ -14,15 +15,45 @@ final class ScarecrowSpeechEngineTests: XCTestCase {
         buffer.floatChannelData![0][0] = 0.25
         buffer.floatChannelData![0][1] = -0.5
 
-        XCTAssertTrue(handoff.copyFromTap(buffer))
-        XCTAssertFalse(handoff.copyFromTap(buffer), "The render handoff must be bounded.")
+        XCTAssertNil(handoff.copyFromTap(buffer))
+        XCTAssertEqual(
+            handoff.copyFromTap(buffer),
+            .queueFull,
+            "The render handoff must be bounded, and must say why it refused."
+        )
         let frame = try! XCTUnwrap(handoff.dequeue())
         handoff.withSamples(frame) { samples in
             XCTAssertEqual(samples[0], 0.25, accuracy: 0.0001)
             XCTAssertEqual(samples[1], -0.5, accuracy: 0.0001)
         }
         handoff.release(frame)
-        XCTAssertTrue(handoff.copyFromTap(buffer))
+        XCTAssertNil(handoff.copyFromTap(buffer))
+    }
+
+    /// Every rejection reason has to be distinguishable at the call site. The
+    /// empty-WAV failure came from a `Bool` that collapsed all of these into
+    /// "not accepted" and a caller that then discarded it, so a dropped buffer
+    /// was indistinguishable from silence all the way to a valid, empty file.
+    func testEachRejectionReasonIsReportedDistinctly() {
+        let handoff = ScarecrowPCMBufferHandoff(capacity: 1, maximumFrames: 4, maximumChannels: 1)
+        let mono = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+
+        let empty = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: 4)!
+        empty.frameLength = 0
+        XCTAssertEqual(handoff.copyFromTap(empty), .emptyBuffer)
+
+        let oversized = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: 64)!
+        oversized.frameLength = 64
+        XCTAssertEqual(
+            handoff.copyFromTap(oversized),
+            .framesExceedCapacity,
+            "installTap's bufferSize is advisory; a device may hand over more."
+        )
+
+        let stereo = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
+        let wide = AVAudioPCMBuffer(pcmFormat: stereo, frameCapacity: 4)!
+        wide.frameLength = 2
+        XCTAssertEqual(handoff.copyFromTap(wide), .channelsExceedCapacity)
     }
 
     func testVolatileTranscriptIsReplacedByFinalTimeIndexedResult() {
@@ -108,6 +139,7 @@ final class ScarecrowSpeechEngineTests: XCTestCase {
         let handoff = ScarecrowPCMBufferHandoff()
         let worker = ScarecrowAudioWorker(
             handoff: handoff,
+            counters: ScarecrowTapCounters(),
             onPeak: { value in observed.recordPeak(value, onMain: Thread.isMainThread); metered.fulfill() },
             onFailure: { message in observed.recordFailure(message) })
         worker.start(writer: writer)
@@ -116,7 +148,7 @@ final class ScarecrowSpeechEngineTests: XCTestCase {
         let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 480)!
         buffer.frameLength = 480
         for index in 0..<480 { buffer.floatChannelData![0][index] = index.isMultiple(of: 2) ? 0.5 : -0.5 }
-        XCTAssertTrue(handoff.copyFromTap(buffer))
+        XCTAssertNil(handoff.copyFromTap(buffer))
 
         await fulfillment(of: [metered], timeout: 5)
         worker.finish(clearingMarkerAt: marker)
@@ -137,7 +169,8 @@ final class ScarecrowSpeechEngineTests: XCTestCase {
     /// the main queue is exactly the production sequence.
     func testInputTapBlockFormedOnMainRunsOnTheAudioQueueWithoutTrapping() async throws {
         let handoff = ScarecrowPCMBufferHandoff(capacity: 2, maximumFrames: 4, maximumChannels: 1)
-        let block = scarecrowTapBlock(handoff: handoff)
+        let counters = ScarecrowTapCounters()
+        let block = scarecrowTapBlock(handoff: handoff, counters: counters)
         let delivered = expectation(description: "tap delivered off-main")
 
         DispatchQueue(label: "test.avfaudio-realtime").async {
@@ -158,6 +191,8 @@ final class ScarecrowSpeechEngineTests: XCTestCase {
             XCTAssertEqual(samples[1], -0.25, accuracy: 0.0001)
         }
         handoff.release(frame)
+        XCTAssertEqual(counters.snapshot().accepted, 1)
+        XCTAssertEqual(counters.snapshot().rejected, 0)
     }
 
     /// The worker's sinks are the only way results re-enter the engine, so the

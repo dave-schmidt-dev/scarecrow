@@ -1,5 +1,6 @@
 @preconcurrency import AVFoundation
 import Foundation
+import ScarecrowShared
 import Speech
 
 /// Re-establishes main-actor isolation on the main queue, preserving FIFO order.
@@ -20,26 +21,21 @@ func scarecrowOnMain(_ body: @escaping @Sendable @MainActor () -> Void) {
 /// inheritance is lexical. AVFAudio then calls it on its realtime messenger
 /// queue and the executor check traps on the first buffer. Forming it here,
 /// where there is no enclosing isolation to inherit, is the fix.
-func scarecrowTapBlock(handoff: ScarecrowPCMBufferHandoff) -> AVAudioNodeTapBlock {
-    let seen = ScarecrowDiagCounter()
-    return { buffer, _ in
-        let accepted = handoff.copyFromTap(buffer)
-        let n = seen.next()
-        if n <= 3 || n % 200 == 0 {
-            scarecrowDiag("tap #\(n) frames=\(buffer.frameLength) sr=\(buffer.format.sampleRate) ch=\(buffer.format.channelCount) fcd=\(buffer.floatChannelData != nil) accepted=\(accepted)")
-        }
+func scarecrowTapBlock(
+    handoff: ScarecrowPCMBufferHandoff,
+    counters: ScarecrowTapCounters
+) -> AVAudioNodeTapBlock {
+    { buffer, _ in
+        // Counters only. This runs on AVFAudio's realtime thread, where a file
+        // write or a contended lock can stall the audio callback; the drain
+        // queue turns these into log lines where blocking is allowed.
+        counters.record(
+            rejection: handoff.copyFromTap(buffer),
+            frameCount: Int(buffer.frameLength),
+            channelCount: Int(buffer.format.channelCount),
+            sampleRate: buffer.format.sampleRate
+        )
     }
-}
-
-/// TEMPORARY diagnostics for the empty-WAV investigation. Remove with the fix.
-func scarecrowDiag(_ message: String) {
-    FileHandle.standardError.write(Data("[scarecrow] \(message)\n".utf8))
-}
-
-final class ScarecrowDiagCounter: @unchecked Sendable {
-    private let lock = NSLock()
-    private var count = 0
-    func next() -> Int { lock.withLock { count += 1; return count } }
 }
 
 /// The microphone drain path, isolated to its own serial queue and nothing else.
@@ -55,21 +51,29 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
     private let onPeak: @Sendable (Double) -> Void
     private let onFailure: @Sendable (String) -> Void
 
+    /// Counters the realtime tap writes and this queue reports. Shared with the
+    /// tap block the engine installs, which is why it is injected rather than
+    /// created here -- the tap exists before the worker does.
+    private let counters: ScarecrowTapCounters
+
     /// Touched only on `queue`.
     private var writer: ScarecrowWAVWriter?
-    /// TEMPORARY diagnostics counter for the empty-WAV investigation.
-    private var diagConversions = 0
     private var converter: AVAudioConverter?
+    private var convertedFrames = 0
+    private var writtenSamples = 0
+    private var drainTicks = 0
     private var analysisInput: AsyncStream<AnalyzerInput>.Continuation?
     /// Touched only by the owning engine, on the main actor.
     private var timer: DispatchSourceTimer?
 
     init(
         handoff: ScarecrowPCMBufferHandoff,
+        counters: ScarecrowTapCounters,
         onPeak: @escaping @Sendable (Double) -> Void,
         onFailure: @escaping @Sendable (String) -> Void
     ) {
         self.handoff = handoff
+        self.counters = counters
         self.onPeak = onPeak
         self.onFailure = onFailure
     }
@@ -77,7 +81,14 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
     /// Hands the open writer over and starts the drain timer. The writer is not
     /// touched off `queue` again by anyone, including the caller.
     func start(writer: ScarecrowWAVWriter) {
-        queue.sync { self.writer = writer }
+        queue.sync {
+            self.writer = writer
+            self.convertedFrames = 0
+            self.writtenSamples = 0
+            self.drainTicks = 0
+        }
+        counters.reset()
+        ScarecrowLog.shared.info(ScarecrowLogCategory.audio, "worker started, drain timer at 10ms")
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(10), leeway: .milliseconds(3))
         timer.setEventHandler { [weak self] in self?.drainAvailableFrames() }
@@ -100,15 +111,30 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
         timer = nil
         queue.sync {
             self.drainAvailableFrames(reportingFailures: false)
+            // Report before closing: this is the line that explains an empty
+            // WAV without another device round trip. A capture that wrote no
+            // samples is a failure even though nothing threw.
+            self.counters.report("session end")
+            let level: ScarecrowLogLevel = self.writtenSamples == 0 ? .error : .info
+            ScarecrowLog.shared.log(
+                level,
+                ScarecrowLogCategory.audio,
+                "worker finished converted=\(self.convertedFrames) samplesWritten=\(self.writtenSamples)"
+            )
             do {
                 try self.writer?.closeDurably()
                 self.writer = nil
                 try FileManager.default.removeItem(at: marker)
             } catch {
+                ScarecrowLog.shared.error(
+                    ScarecrowLogCategory.audio,
+                    "durable close failed: \(error)"
+                )
                 self.onFailure("WAV could not be durably closed: \(error.localizedDescription)")
             }
             self.analysisInput?.finish()
             self.analysisInput = nil
+            ScarecrowLog.shared.flush()
         }
     }
 
@@ -116,12 +142,20 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
     /// type exists to hold: the drain never runs anywhere else.
     func drainAvailableFrames(reportingFailures: Bool = true) {
         dispatchPrecondition(condition: .onQueue(queue))
+        drainTicks += 1
+        // ~5s at the 10ms timer. Cheap enough to leave on permanently, and it
+        // is what turns "the recording was silent" into a specific reason
+        // while the session is still running.
+        if drainTicks % 500 == 0 { counters.report("in flight") }
         while let frame = handoff.dequeue() {
             defer { handoff.release(frame) }
             do {
                 try convertAndFanOut(frame)
             } catch {
-                scarecrowDiag("drain error: \(error)")
+                ScarecrowLog.shared.error(
+                    ScarecrowLogCategory.audio,
+                    "conversion threw at frame \(convertedFrames): \(error)"
+                )
                 guard reportingFailures else { continue }
                 onFailure("Audio conversion failed: \(error.localizedDescription)")
                 return
@@ -154,9 +188,21 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
         }
         guard status != .error, let samples = converted.int16ChannelData?[0] else { throw conversionError ?? CocoaError(.coderInvalidValue) }
         let pointer = UnsafeBufferPointer(start: samples, count: Int(converted.frameLength))
-        diagConversions += 1
-        if diagConversions <= 3 || diagConversions % 200 == 0 {
-            scarecrowDiag("convert #\(diagConversions) in=\(frame.frameCount)@\(frame.sampleRate) out=\(converted.frameLength) status=\(status.rawValue) writer=\(writer != nil)")
+        convertedFrames += 1
+        writtenSamples += pointer.count
+        // A converter that emits zero output frames is silent by construction,
+        // so say so once rather than letting it accumulate into an empty file.
+        if pointer.isEmpty {
+            ScarecrowLog.shared.warning(
+                ScarecrowLogCategory.audio,
+                "converter emitted 0 frames from \(frame.frameCount)@\(frame.sampleRate)"
+            )
+        } else if convertedFrames == 1 {
+            ScarecrowLog.shared.info(
+                ScarecrowLogCategory.audio,
+                "first conversion \(frame.frameCount)@\(frame.sampleRate)x\(frame.channelCount)"
+                    + " -> \(pointer.count)@16000 writer=\(writer != nil)"
+            )
         }
         try writer?.append(pointer)
         onPeak(peakHold.observe(samples: pointer))

@@ -1097,6 +1097,8 @@ public struct ScarecrowMacContentView: View {
 
 @main
 struct ScarecrowMacApp: App {
+    init() { ScarecrowLog.bootstrapForApp("mac") }
+
     var body: some Scene {
         WindowGroup {
             if NSClassFromString("XCTestCase") != nil {

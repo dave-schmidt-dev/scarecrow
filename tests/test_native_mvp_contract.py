@@ -33,6 +33,10 @@ IOS_SPEECH_ENGINE_TESTS = (
     ROOT / "native" / "ScarecrowiOSTests" / "ScarecrowSpeechEngineTests.swift"
 )
 IOS_AUDIO_WORKER = ROOT / "native" / "ScarecrowiOS" / "ScarecrowAudioWorker.swift"
+IOS_APP = ROOT / "native" / "ScarecrowiOS" / "ScarecrowiOS.swift"
+MAC_APP = ROOT / "native" / "ScarecrowMac" / "ScarecrowMac.swift"
+SHARED_LOG = SHARED_DIR / "ScarecrowLog.swift"
+SHARED_AUDIO_DIAGNOSTICS = SHARED_DIR / "ScarecrowAudioDiagnostics.swift"
 
 
 def configuration_settings(project: str, identifier: str) -> str:
@@ -369,7 +373,7 @@ def test_ios_26_speech_engine_contract_isolated_from_shared_floor() -> None:
     assert "SpeechAnalyzer" in source
     assert ".timeIndexedProgressiveTranscription" in source
     assert "AssetInventory.assetInstallationRequest" in source
-    assert "installTap(onBus: 0" in source
+    assert "input.installTap(" in source
     assert "ScarecrowPCMBufferHandoff" in source
     assert "closeDurably" in source
     assert 'appendingPathExtension("incomplete")' in source
@@ -385,6 +389,7 @@ def test_ios_26_speech_engine_contract_isolated_from_shared_floor() -> None:
         "testWorkerDrainTimerConvertsAndWritesOffTheMainQueue",
         "testMainHopFromTheAudioQueueRestoresMainActorIsolation",
         "testInputTapBlockFormedOnMainRunsOnTheAudioQueueWithoutTrapping",
+        "testEachRejectionReasonIsReportedDistinctly",
     ):
         assert test_name in tests
 
@@ -474,21 +479,99 @@ def test_ios_input_tap_block_is_built_outside_the_main_actor() -> None:
     worker = IOS_AUDIO_WORKER.read_text()
     engine = IOS_SPEECH_ENGINE.read_text()
 
-    signature = (
-        "func scarecrowTapBlock(handoff: ScarecrowPCMBufferHandoff)"
-        " -> AVAudioNodeTapBlock"
-    )
-    assert signature in worker
+    assert "func scarecrowTapBlock(" in worker
+    assert "-> AVAudioNodeTapBlock {" in worker
     body = worker[worker.index("func scarecrowTapBlock") :]
     assert "@MainActor" not in body.split("\n\n")[0], (
         "The tap factory must carry no isolation."
     )
 
     install = engine[engine.index("input.installTap(") :]
-    call = install[: install.index("\n")]
-    assert "block: scarecrowTapBlock(handoff: handoff)" in call, (
-        "The engine must pass the nonisolated factory's block, not an inline closure."
-    )
-    assert "{" not in call, (
+    call = install[: install.index("\n        )")]
+    assert (
+        "block: scarecrowTapBlock(handoff: handoff, counters: tapCounters)" in call
+    ), "The engine must pass the nonisolated factory's block, not an inline closure."
+    block_line = next(line for line in call.splitlines() if "block:" in line)
+    assert "{" not in block_line, (
         "A trailing closure here re-inherits the engine's isolation."
+    )
+
+
+def test_shared_logging_is_retrievable_from_a_device() -> None:
+    """Both clients must log to a file a device can hand back.
+
+    The unified log alone is not enough: it cannot be pulled from a locked-down
+    iPhone without a sysdiagnose, and the empty-capture investigation cost a
+    full build-install-record round trip precisely because the app wrote
+    nothing durable. The file lives in Application Support because the system
+    may purge Caches at exactly the memory pressure worth investigating.
+    """
+    log = SHARED_LOG.read_text()
+
+    assert "public final class ScarecrowLog" in log
+    assert "ScarecrowFileLogSink" in log
+    assert "ScarecrowOSLogSink" in log
+    assert ".applicationSupportDirectory" in log
+    assert ".cachesDirectory" not in log, (
+        "Caches is purgeable; a log that vanishes under pressure is not evidence."
+    )
+    assert 'appendingPathComponent("Logs"' in log
+    assert "record.level >= .warning || pending.count >= flushThreshold" in log, (
+        "Warnings must reach disk before the process can die on them."
+    )
+
+    for client, source in (("ios", IOS_APP), ("mac", MAC_APP)):
+        assert f'ScarecrowLog.bootstrapForApp("{client}")' in source.read_text(), (
+            f"The {client} app must install the log sinks at launch."
+        )
+
+
+def test_the_realtime_tap_block_only_touches_counters() -> None:
+    """No file or lock work on AVFAudio's realtime thread.
+
+    The tap block runs on the audio render thread. A file write or a contended
+    lock there can make the audio thread wait on a lower-priority one, and the
+    result is a dropout in the recording being diagnosed. Counters are bumped
+    on the realtime side; the drain queue turns them into log lines.
+    """
+    worker = IOS_AUDIO_WORKER.read_text()
+    start = worker.index("func scarecrowTapBlock(")
+    block = worker[start : worker.index("\n}\n", start)]
+
+    assert "counters.record(" in block
+    for banned in ("FileHandle", "ScarecrowLog", "print(", "NSLock"):
+        assert banned not in block, (
+            f"{banned} on the realtime audio thread risks a dropout."
+        )
+
+
+def test_a_dropped_audio_buffer_is_distinguishable_from_silence() -> None:
+    """``copyFromTap`` must report why it refused a buffer.
+
+    It returned ``Bool`` and its only caller discarded it, so a rejected buffer
+    produced a valid WAV containing nothing: no crash, no error, no signal at
+    all. Every rejection reason is now named, counted, and logged at warning.
+    """
+    engine = IOS_SPEECH_ENGINE.read_text()
+    diagnostics = SHARED_AUDIO_DIAGNOSTICS.read_text()
+
+    assert (
+        "func copyFromTap(_ buffer: AVAudioPCMBuffer) -> ScarecrowTapRejection?"
+        in engine
+    )
+    for reason in (
+        "noChannelData",
+        "emptyBuffer",
+        "framesExceedCapacity",
+        "channelsExceedCapacity",
+        "queueFull",
+    ):
+        assert f"case {reason}" in diagnostics
+        assert f".{reason}" in engine, (
+            f"{reason} is defined but never returned, so it can never be diagnosed."
+        )
+
+    worker = IOS_AUDIO_WORKER.read_text()
+    assert "counters.report(" in worker, (
+        "Counters nobody reports are the same silence, one layer down."
     )

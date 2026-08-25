@@ -955,6 +955,7 @@ struct ScarecrowiOSApp: App {
     @StateObject private var model: ScarecrowiOSViewModel
 
     init() {
+        ScarecrowLog.bootstrapForApp("ios")
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
             _model = StateObject(wrappedValue: ScarecrowiOSViewModel(
                 account: ScarecrowiOSTestHostAccount(),
