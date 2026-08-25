@@ -536,6 +536,20 @@ def test_shared_logging_is_retrievable_from_a_device() -> None:
         "The launch banner must be forced to disk, or a crashing build pulls "
         "back an empty file that cannot even name itself."
     )
+    assert "buildStamp(bundle)" in bootstrap, (
+        "Version and build are static across a debugging session, so the "
+        "banner also needs a per-build stamp to answer 'is this the binary "
+        "I just installed?'."
+    )
+
+    for config in ("iOS Debug", "iOS Release", "Mac Debug", "Mac Release"):
+        settings = PROJECT.read_text()
+        start = settings.index(f"/* {config} */")
+        block = settings[start : settings.index("}; name =", start)]
+        for key in ("MARKETING_VERSION", "CURRENT_PROJECT_VERSION"):
+            assert key in block, (
+                f"{config} has no {key}, so the launch banner reports '?'."
+            )
 
 
 def test_the_realtime_tap_block_only_touches_counters() -> None:

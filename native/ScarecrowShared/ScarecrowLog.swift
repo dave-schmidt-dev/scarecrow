@@ -375,6 +375,20 @@ extension ScarecrowLog {
     /// ambiguous. Tests exercise the sinks directly against a temporary
     /// directory instead.
     @discardableResult
+    /// Modification time of the bundle executable, as a build identity.
+    ///
+    /// The version and build number are static across a debugging session, so
+    /// they cannot answer "is the binary on the device the one I just built?"
+    /// -- the question that costs a round trip when the answer is no. The
+    /// executable's timestamp changes on every build and needs no bookkeeping.
+    private static func buildStamp(_ bundle: Bundle) -> String {
+        guard let executable = bundle.executableURL,
+              let modified = try? FileManager.default
+                  .attributesOfItem(atPath: executable.path)[.modificationDate] as? Date
+        else { return "unknown" }
+        return ScarecrowLogRecord.stamp(modified)
+    }
+
     public static func bootstrapForApp(
         _ client: String,
         bundle: Bundle = .main,
@@ -387,8 +401,8 @@ extension ScarecrowLog {
         let build = bundle.infoDictionary?["CFBundleVersion"] as? String ?? "?"
         shared.notice(
             ScarecrowLogCategory.ui,
-            "scarecrow \(client) \(version) (\(build)) launched;"
-                + " log=\(location?.path ?? "memory only")"
+            "scarecrow \(client) \(version) (\(build)) built \(buildStamp(bundle))"
+                + " launched; log=\(location?.path ?? "memory only")"
         )
         // Force the banner to disk. Notice is below the warning threshold that
         // flushes eagerly, so without this the file sits at zero bytes until
