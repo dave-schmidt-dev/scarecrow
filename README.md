@@ -493,6 +493,41 @@ Every native `xcodebuild` invocation must include
 `-project native/ScarecrowMVP.xcodeproj`. Signing, entitlements, Production,
 TestFlight, and physical-device acceptance remain separate owner gates.
 
+#### Native logging and device diagnostics
+
+`ScarecrowShared/ScarecrowLog.swift` is the log both clients use. Each app calls
+`ScarecrowLog.bootstrapForApp(_:)` once at launch, which installs two sinks:
+
+- an `os.Logger` mirror, readable live in Console.app or via
+  `log stream --predicate 'subsystem == "com.zerodelta.scarecrow"'`;
+- a size-rotated file at `Library/Application Support/Scarecrow/Logs/scarecrow.log`
+  inside the app container (2 MB, three generations retained).
+
+The file exists because the unified log cannot be pulled off a physical iPhone
+without a sysdiagnose. Application Support rather than Caches, because the
+system may purge Caches at exactly the memory pressure worth investigating.
+Records at `warning` and above flush before the next statement runs, so a crash
+cannot swallow the line explaining it.
+
+`ScarecrowLog` is deliberately neither an actor nor `@MainActor`: it is called
+from the audio drain queue, the outbox actor, and the main actor, and an
+isolated logger would force an `await` at every call site. Nothing logs from
+AVFAudio's realtime thread — that path only bumps `ScarecrowTapCounters`, and
+the drain queue turns them into lines every ~5 s and at session end.
+
+Retrieve the file from a Development-signed build (`get-task-allow` is what
+exposes the container):
+
+```bash
+scripts/pull_device_log.sh                 # single connected device -> .logs/device/
+scripts/pull_device_log.sh <udid> <dest>
+```
+
+The script prints every `WARN`/`ERROR` line after copying. A capture that
+records no audio shows up there as a `session end delivered=... accepted=0`
+line naming the specific rejection — `frames_exceed_capacity`, `queue_full`,
+`no_channel_data`, and so on — rather than as a silent, well-formed WAV.
+
 ### AEC echo-cancellation efficacy analysis
 
 The `SCARECROW_AEC_CAPTURE_CORPUS` flag plus `scripts/efficacy_hallucination_corpus.py` measure how often the speech model hallucinates filler tokens (`mm`/`mmhmm`/`mhm`) on post-AEC near-silence — the audio the live pipeline must avoid transcribing.
