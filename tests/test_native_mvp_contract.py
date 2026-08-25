@@ -29,7 +29,10 @@ SHARED_TEST_SCHEME = (
 IOS_TEST_SCHEME = SHARED_TEST_SCHEME.with_name("ScarecrowiOSTests.xcscheme")
 MAC_TEST_SCHEME = SHARED_TEST_SCHEME.with_name("ScarecrowMacTests.xcscheme")
 IOS_SPEECH_ENGINE = ROOT / "native" / "ScarecrowiOS" / "ScarecrowSpeechEngine.swift"
-IOS_SPEECH_ENGINE_TESTS = ROOT / "native" / "ScarecrowiOSTests" / "ScarecrowSpeechEngineTests.swift"
+IOS_SPEECH_ENGINE_TESTS = (
+    ROOT / "native" / "ScarecrowiOSTests" / "ScarecrowSpeechEngineTests.swift"
+)
+IOS_AUDIO_WORKER = ROOT / "native" / "ScarecrowiOS" / "ScarecrowAudioWorker.swift"
 
 
 def configuration_settings(project: str, identifier: str) -> str:
@@ -340,7 +343,12 @@ def test_project_is_signing_neutral_and_uses_synchronized_groups() -> None:
         settings = configuration_settings(project, identifier)
         assert "IPHONEOS_DEPLOYMENT_TARGET = 17.0" in settings
         assert "MACOSX_DEPLOYMENT_TARGET = 14.2" in settings
-    for identifier in ("A00000000000000000000095", "A00000000000000000000096", "A0000000000000000000009B", "A0000000000000000000009C"):
+    for identifier in (
+        "A00000000000000000000095",
+        "A00000000000000000000096",
+        "A0000000000000000000009B",
+        "A0000000000000000000009C",
+    ):
         settings = configuration_settings(project, identifier)
         assert "IPHONEOS_DEPLOYMENT_TARGET = 26.0" in settings
         assert "MACOSX_DEPLOYMENT_TARGET" not in settings
@@ -363,10 +371,8 @@ def test_ios_26_speech_engine_contract_isolated_from_shared_floor() -> None:
     assert "AssetInventory.assetInstallationRequest" in source
     assert "installTap(onBus: 0" in source
     assert "ScarecrowPCMBufferHandoff" in source
-    assert "workerQueue" in source
-    assert "AVAudioConverter" in source
     assert "closeDurably" in source
-    assert "appendingPathExtension(\"incomplete\")" in source
+    assert 'appendingPathExtension("incomplete")' in source
     assert "recoverIncompleteCapture" in source
     assert "interruptionNotification" in source
     assert "routeChangeNotification" in source
@@ -376,8 +382,38 @@ def test_ios_26_speech_engine_contract_isolated_from_shared_floor() -> None:
         "testVolatileTranscriptIsReplacedByFinalTimeIndexedResult",
         "testFinalizeAndDiscardRecoveryRespectIncompleteMarker",
         "testSpeechStatesCoverAuthorizationInstallPauseInterruptionAndRouteRecovery",
+        "testWorkerDrainTimerConvertsAndWritesOffTheMainQueue",
+        "testMainHopFromTheAudioQueueRestoresMainActorIsolation",
     ):
         assert test_name in tests
+
+
+def test_ios_audio_drain_path_is_not_main_actor_isolated() -> None:
+    """The drain must stay off the main actor.
+
+    A closure formed inside the ``@MainActor`` engine inherits its isolation.
+    Handing such a closure to Dispatch made the first timer tick trap in
+    ``dispatch_assert_queue``, which crashed capture on the physical iPhone.
+    """
+    worker = IOS_AUDIO_WORKER.read_text()
+    engine = IOS_SPEECH_ENGINE.read_text()
+
+    assert "final class ScarecrowAudioWorker" in worker
+    body = worker[worker.index("final class ScarecrowAudioWorker") :]
+    assert "@MainActor" not in body, "The drain type must carry no actor isolation."
+    assert "@MainActor\nfinal class ScarecrowAudioWorker" not in worker
+    assert "DispatchSource.makeTimerSource" in worker
+    assert "dispatchPrecondition(condition: .onQueue(queue))" in worker
+    assert "AVAudioConverter" in worker
+    assert "closeDurably" in worker
+
+    # The engine may not own any part of the off-main path again.
+    assert "DispatchSource.makeTimerSource" not in engine
+    assert "AVAudioConverter" not in engine
+    assert "scarecrowOnMain" in engine
+    assert "DispatchQueue.main.async" not in engine, (
+        "Main hops must go through scarecrowOnMain so an off-main caller cannot trap."
+    )
 
 
 def test_gate_has_finite_timeout_and_project_argument() -> None:

@@ -88,4 +88,84 @@ final class ScarecrowSpeechEngineTests: XCTestCase {
         XCTAssertEqual(ScarecrowSpeechCaptureState.finished, .finished)
         XCTAssertEqual(ScarecrowiOSMicrophoneState.denied, .denied)
     }
+
+    /// Regression: the drain timer used to call main-actor-isolated engine
+    /// methods from the audio queue, which traps in `dispatch_assert_queue` on
+    /// the first tick. The worker must convert, meter, and write off-main.
+    func testWorkerDrainTimerConvertsAndWritesOffTheMainQueue() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let wav = directory.appendingPathComponent("capture.wav")
+        let marker = wav.appendingPathExtension("incomplete")
+        try Data("capture in progress\n".utf8).write(to: marker)
+        let writer = ScarecrowWAVWriter(url: wav)
+        try writer.open()
+
+        let observed = ScarecrowWorkerProbe()
+        let metered = expectation(description: "peak fan-out")
+        metered.assertForOverFulfill = false
+        let handoff = ScarecrowPCMBufferHandoff()
+        let worker = ScarecrowAudioWorker(
+            handoff: handoff,
+            onPeak: { value in observed.recordPeak(value, onMain: Thread.isMainThread); metered.fulfill() },
+            onFailure: { message in observed.recordFailure(message) })
+        worker.start(writer: writer)
+
+        let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 480)!
+        buffer.frameLength = 480
+        for index in 0..<480 { buffer.floatChannelData![0][index] = index.isMultiple(of: 2) ? 0.5 : -0.5 }
+        XCTAssertTrue(handoff.copyFromTap(buffer))
+
+        await fulfillment(of: [metered], timeout: 5)
+        worker.finish(clearingMarkerAt: marker)
+
+        XCTAssertFalse(observed.sawMainQueue, "Conversion and WAV I/O must not run on the main queue.")
+        XCTAssertGreaterThan(observed.peak, 0, "The worker must meter the frames it converted.")
+        XCTAssertNil(observed.failure)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path), "finish() clears the marker only after a durable close.")
+        let contents = try Data(contentsOf: wav)
+        XCTAssertEqual(Data(contents.prefix(4)), Data("RIFF".utf8))
+        XCTAssertGreaterThan(contents.count, 44, "Converted 16 kHz samples must reach the WAV data chunk.")
+    }
+
+    /// The worker's sinks are the only way results re-enter the engine, so the
+    /// hop must land on the main queue with main-actor isolation intact.
+    func testMainHopFromTheAudioQueueRestoresMainActorIsolation() async {
+        let landed = expectation(description: "main hop")
+        let observed = ScarecrowWorkerProbe()
+        DispatchQueue(label: "test.audio-worker").async {
+            XCTAssertFalse(Thread.isMainThread)
+            scarecrowOnMain {
+                MainActor.assertIsolated()
+                observed.recordPeak(1, onMain: Thread.isMainThread)
+                landed.fulfill()
+            }
+        }
+        await fulfillment(of: [landed], timeout: 5)
+        XCTAssertTrue(observed.sawMainQueue)
+    }
+}
+
+/// Collects worker sink calls across queues without adding main-actor state to
+/// the audio path under test.
+private final class ScarecrowWorkerProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var peakValue: Double = 0
+    private var mainQueueSeen = false
+    private var failureMessage: String?
+
+    func recordPeak(_ value: Double, onMain: Bool) {
+        lock.withLock {
+            peakValue = max(peakValue, value)
+            mainQueueSeen = mainQueueSeen || onMain
+        }
+    }
+
+    func recordFailure(_ message: String) { lock.withLock { failureMessage = message } }
+
+    var peak: Double { lock.withLock { peakValue } }
+    var sawMainQueue: Bool { lock.withLock { mainQueueSeen } }
+    var failure: String? { lock.withLock { failureMessage } }
 }

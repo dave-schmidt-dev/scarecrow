@@ -180,7 +180,7 @@ final class ScarecrowPeakHold: @unchecked Sendable {
     }
 }
 
-private final class ScarecrowConverterInputState: @unchecked Sendable {
+final class ScarecrowConverterInputState: @unchecked Sendable {
     var wasSupplied = false
 }
 
@@ -275,7 +275,7 @@ final class ScarecrowWAVWriter: @unchecked Sendable {
 
 /// Foreground-only microphone capture with a single AVAudioEngine input tap.
 @MainActor
-public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording, @unchecked Sendable {
+public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     public private(set) var isRecording = false
     public private(set) var captureState: ScarecrowSpeechCaptureState = .idle
     public private(set) var heldPeak: Double = 0
@@ -289,14 +289,9 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording, 
     private let resumesExistingCapture: Bool
     private let engine = AVAudioEngine()
     private let handoff = ScarecrowPCMBufferHandoff()
-    private let workerQueue = DispatchQueue(label: "com.zerodelta.scarecrow.ios.audio-worker", qos: .userInitiated)
     private let transcriptStore = ScarecrowSpeechTranscriptStore()
-    private let peakHold = ScarecrowPeakHold()
     private let lifecycle = ScarecrowSpeechLifecycle()
-    private var writer: ScarecrowWAVWriter?
-    private var workerTimer: DispatchSourceTimer?
-    private var converter: AVAudioConverter?
-    private var analysisInput: AsyncStream<AnalyzerInput>.Continuation?
+    private var worker: ScarecrowAudioWorker?
     private var analyzer: SpeechAnalyzer?
     private var transcriber: SpeechTranscriber?
     private var analysisTask: Task<Void, Never>?
@@ -340,10 +335,9 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording, 
         let newWriter = ScarecrowWAVWriter(url: outputURL)
         do {
             try newWriter.open(resuming: resumesExistingCapture)
-            writer = newWriter
             try configureSession()
             try installInputTap()
-            startWorker()
+            startWorker(writer: newWriter)
             observeAudioSessionChanges()
             beginSpeechAnalysis()
             isRecording = true
@@ -376,11 +370,8 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording, 
         captureState = .finalizing
         stopInput()
         removeObservers()
-        workerTimer?.cancel()
-        workerTimer = nil
-        workerQueue.sync { [weak self] in self?.drainAndCloseWriter() }
-        analysisInput?.finish()
-        analysisInput = nil
+        worker?.finish(clearingMarkerAt: incompleteURL)
+        worker = nil
         let analyzer = analyzer
         Task {
             if let analyzer { try? await analyzer.finalizeAndFinishThroughEndOfInput() }
@@ -411,64 +402,19 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording, 
         engine.stop()
     }
 
-    private func startWorker() {
-        let timer = DispatchSource.makeTimerSource(queue: workerQueue)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(10), leeway: .milliseconds(3))
-        timer.setEventHandler { [weak self] in self?.drainAvailableFrames() }
-        timer.resume()
-        workerTimer = timer
-    }
-
-    private func drainAvailableFrames() {
-        while let frame = handoff.dequeue() {
-            defer { handoff.release(frame) }
-            do { try convertAndFanOut(frame) } catch { fail("Audio conversion failed: \(error.localizedDescription)"); return }
-        }
-    }
-
-    private func convertAndFanOut(_ frame: ScarecrowPCMBufferHandoff.Frame) throws {
-        let sourceFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: frame.sampleRate, channels: AVAudioChannelCount(frame.channelCount), interleaved: false)!
-        let source = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: AVAudioFrameCount(frame.frameCount))!
-        source.frameLength = AVAudioFrameCount(frame.frameCount)
-        handoff.withSamples(frame) { samples in
-            guard let channels = source.floatChannelData else { return }
-            for index in 0..<frame.frameCount {
-                for channel in 0..<frame.channelCount { channels[channel][index] = samples[index * frame.channelCount + channel] }
-            }
-        }
-        let outputFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: false)!
-        if converter == nil || converter?.inputFormat != sourceFormat { converter = AVAudioConverter(from: sourceFormat, to: outputFormat) }
-        guard let converter else { throw CocoaError(.coderInvalidValue) }
-        let capacity = AVAudioFrameCount((Double(frame.frameCount) * 16_000 / frame.sampleRate).rounded(.up) + 32)
-        let converted = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity)!
-        let inputState = ScarecrowConverterInputState()
-        var conversionError: NSError?
-        let status = converter.convert(to: converted, error: &conversionError) { _, status in
-            if inputState.wasSupplied { status.pointee = .noDataNow; return nil }
-            inputState.wasSupplied = true
-            status.pointee = .haveData
-            return source
-        }
-        guard status != .error, let samples = converted.int16ChannelData?[0] else { throw conversionError ?? CocoaError(.coderInvalidValue) }
-        let pointer = UnsafeBufferPointer(start: samples, count: Int(converted.frameLength))
-        try writer?.append(pointer)
-        publishPeak(peakHold.observe(samples: pointer))
-        analysisInput?.yield(AnalyzerInput(buffer: converted, bufferStartTime: nil))
-    }
-
-    private func drainAndCloseWriter() {
-        // Finalization is serial: all fan-out writes happen before the header patch/fsync.
-        while let frame = handoff.dequeue() {
-            defer { handoff.release(frame) }
-            try? convertAndFanOut(frame)
-        }
-        do {
-            try writer?.closeDurably()
-            writer = nil
-            try FileManager.default.removeItem(at: incompleteURL)
-        } catch {
-            fail("WAV could not be durably closed: \(error.localizedDescription)")
-        }
+    /// Every result the worker produces re-enters the main actor through
+    /// `scarecrowOnMain`; the engine never runs on the audio queue itself.
+    private func startWorker(writer: ScarecrowWAVWriter) {
+        let worker = ScarecrowAudioWorker(
+            handoff: handoff,
+            onPeak: { [weak self] value in
+                scarecrowOnMain { self?.heldPeak = value; self?.onPeak?(value) }
+            },
+            onFailure: { [weak self] message in
+                scarecrowOnMain { self?.captureState = .failed(message: message) }
+            })
+        worker.start(writer: writer)
+        self.worker = worker
     }
 
     private func beginSpeechAnalysis() {
@@ -493,7 +439,7 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording, 
             @unknown default:
                 self.publishModelState(.unavailable(message: "On-device transcription status is unknown.")); return
             }
-            let stream = AsyncStream<AnalyzerInput> { continuation in self.analysisInput = continuation }
+            let stream = AsyncStream<AnalyzerInput> { continuation in self.worker?.setAnalysisInput(continuation) }
             let analyzer = SpeechAnalyzer(modules: modules)
             self.analyzer = analyzer
             do {
@@ -527,18 +473,14 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording, 
             endSeconds: CMTimeGetSeconds(range.end),
             isFinal: result.isFinal)
         let snapshot = transcriptStore.apply(transcript)
-        DispatchQueue.main.async { [weak self] in
+        scarecrowOnMain { [weak self] in
             self?.transcripts = snapshot
             self?.onTranscripts?(snapshot)
         }
     }
 
-    private func publishPeak(_ value: Double) {
-        DispatchQueue.main.async { [weak self] in self?.heldPeak = value; self?.onPeak?(value) }
-    }
-
     private func publishModelState(_ state: ScarecrowSpeechModelState) {
-        DispatchQueue.main.async { [weak self] in self?.onModelState?(state) }
+        scarecrowOnMain { [weak self] in self?.onModelState?(state) }
     }
 
     private func observeAudioSessionChanges() {
@@ -570,6 +512,6 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording, 
     private func removeObservers() { observers.forEach(NotificationCenter.default.removeObserver); observers.removeAll() }
 
     private func fail(_ message: String) {
-        DispatchQueue.main.async { [weak self] in self?.captureState = .failed(message: message) }
+        scarecrowOnMain { [weak self] in self?.captureState = .failed(message: message) }
     }
 }

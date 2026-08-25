@@ -5,6 +5,23 @@ Development environment. It documents code, record schemas, canonical asset
 formats, zone synchronization, and fake-backed tests; it performs no Apple-side
 mutation without entitlements.
 
+## Current Local-Alpha Handoff — 2026-08-25
+
+The current candidate is `b4684fa` plus the 2026-08-25 audio-worker repair. Its
+unsigned Mac and iOS gates passed, and a Development-signed iPhone build was
+installed for owner exercise. That is not transport acceptance: Start Recording
+crashed before a WAV was captured, so no physical iPhone → Development CloudKit
+→ Mac import → transcription round trip has succeeded. Do not use the local
+gates, installation, or this document as a substitute for that vertical-slice
+evidence.
+
+The iOS audio-worker/main-actor boundary is now repaired and covered off-main in
+the iOS gate, but no capture has been proven on the device. Before another
+alpha, prove a bounded physical capture from a replacement build, then apply the
+reviewed native navigation and status design in
+`reports/2026-08-25-native-alpha-ux-mockups.html`. Production CloudKit and
+TestFlight remain out of scope.
+
 ## Custom Record Zone
 
 All Scarecrow sync records live in a dedicated custom record zone in the user's
