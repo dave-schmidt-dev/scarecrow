@@ -384,6 +384,7 @@ def test_ios_26_speech_engine_contract_isolated_from_shared_floor() -> None:
         "testSpeechStatesCoverAuthorizationInstallPauseInterruptionAndRouteRecovery",
         "testWorkerDrainTimerConvertsAndWritesOffTheMainQueue",
         "testMainHopFromTheAudioQueueRestoresMainActorIsolation",
+        "testInputTapBlockFormedOnMainRunsOnTheAudioQueueWithoutTrapping",
     ):
         assert test_name in tests
 
@@ -460,3 +461,34 @@ if __name__ == "__main__":
     test_ios_26_speech_engine_contract_isolated_from_shared_floor()
     test_gate_has_finite_timeout_and_project_argument()
     print("native MVP contract checks passed")
+
+
+def test_ios_input_tap_block_is_built_outside_the_main_actor() -> None:
+    """The tap block must not be formed inside the ``@MainActor`` engine.
+
+    Isolation inheritance is lexical, so an inline tap closure carried
+    ``@MainActor`` even though it captured no ``self``. AVFAudio then ran it on
+    its realtime messenger queue and the executor check trapped on the first
+    buffer, killing capture the instant the microphone opened.
+    """
+    worker = IOS_AUDIO_WORKER.read_text()
+    engine = IOS_SPEECH_ENGINE.read_text()
+
+    signature = (
+        "func scarecrowTapBlock(handoff: ScarecrowPCMBufferHandoff)"
+        " -> AVAudioNodeTapBlock"
+    )
+    assert signature in worker
+    body = worker[worker.index("func scarecrowTapBlock") :]
+    assert "@MainActor" not in body.split("\n\n")[0], (
+        "The tap factory must carry no isolation."
+    )
+
+    install = engine[engine.index("input.installTap(") :]
+    call = install[: install.index("\n")]
+    assert "block: scarecrowTapBlock(handoff: handoff)" in call, (
+        "The engine must pass the nonisolated factory's block, not an inline closure."
+    )
+    assert "{" not in call, (
+        "A trailing closure here re-inherits the engine's isolation."
+    )

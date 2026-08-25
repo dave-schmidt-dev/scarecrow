@@ -130,6 +130,36 @@ final class ScarecrowSpeechEngineTests: XCTestCase {
         XCTAssertGreaterThan(contents.count, 44, "Converted 16 kHz samples must reach the WAV data chunk.")
     }
 
+    /// Regression: the input-tap block was written inline inside the engine's
+    /// `@MainActor` context, so it inherited that isolation even though it
+    /// captured no `self`, and AVFAudio trapped on the first buffer delivered
+    /// to its realtime queue. Forming it on the main actor and calling it off
+    /// the main queue is exactly the production sequence.
+    func testInputTapBlockFormedOnMainRunsOnTheAudioQueueWithoutTrapping() async throws {
+        let handoff = ScarecrowPCMBufferHandoff(capacity: 2, maximumFrames: 4, maximumChannels: 1)
+        let block = scarecrowTapBlock(handoff: handoff)
+        let delivered = expectation(description: "tap delivered off-main")
+
+        DispatchQueue(label: "test.avfaudio-realtime").async {
+            XCTAssertFalse(Thread.isMainThread)
+            let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4)!
+            buffer.frameLength = 2
+            buffer.floatChannelData![0][0] = 0.75
+            buffer.floatChannelData![0][1] = -0.25
+            block(buffer, AVAudioTime(sampleTime: 0, atRate: 48_000))
+            delivered.fulfill()
+        }
+        await fulfillment(of: [delivered], timeout: 5)
+
+        let frame = try XCTUnwrap(handoff.dequeue(), "The tap must have enqueued the buffer it was handed.")
+        handoff.withSamples(frame) { samples in
+            XCTAssertEqual(samples[0], 0.75, accuracy: 0.0001)
+            XCTAssertEqual(samples[1], -0.25, accuracy: 0.0001)
+        }
+        handoff.release(frame)
+    }
+
     /// The worker's sinks are the only way results re-enter the engine, so the
     /// hop must land on the main queue with main-actor isolation intact.
     func testMainHopFromTheAudioQueueRestoresMainActorIsolation() async {

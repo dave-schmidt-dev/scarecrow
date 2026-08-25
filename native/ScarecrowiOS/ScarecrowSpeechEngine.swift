@@ -390,9 +390,7 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     private func installInputTap() throws {
         let input = engine.inputNode
         input.removeTap(onBus: 0)
-        input.installTap(onBus: 0, bufferSize: 1_024, format: nil) { [handoff] buffer, _ in
-            _ = handoff.copyFromTap(buffer)
-        }
+        input.installTap(onBus: 0, bufferSize: 1_024, format: nil, block: scarecrowTapBlock(handoff: handoff))
         engine.prepare()
         try engine.start()
     }

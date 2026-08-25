@@ -12,6 +12,36 @@ func scarecrowOnMain(_ body: @escaping @Sendable @MainActor () -> Void) {
     DispatchQueue.main.async { MainActor.assumeIsolated { body() } }
 }
 
+/// Builds the AVAudioEngine input-tap block outside any actor context.
+///
+/// The same hazard as `scarecrowOnMain`, reached by a different route: a tap
+/// block written inline inside `ScarecrowSpeechEngine.installInputTap()`
+/// inherits `@MainActor` even when it captures no `self`, because isolation
+/// inheritance is lexical. AVFAudio then calls it on its realtime messenger
+/// queue and the executor check traps on the first buffer. Forming it here,
+/// where there is no enclosing isolation to inherit, is the fix.
+func scarecrowTapBlock(handoff: ScarecrowPCMBufferHandoff) -> AVAudioNodeTapBlock {
+    let seen = ScarecrowDiagCounter()
+    return { buffer, _ in
+        let accepted = handoff.copyFromTap(buffer)
+        let n = seen.next()
+        if n <= 3 || n % 200 == 0 {
+            scarecrowDiag("tap #\(n) frames=\(buffer.frameLength) sr=\(buffer.format.sampleRate) ch=\(buffer.format.channelCount) fcd=\(buffer.floatChannelData != nil) accepted=\(accepted)")
+        }
+    }
+}
+
+/// TEMPORARY diagnostics for the empty-WAV investigation. Remove with the fix.
+func scarecrowDiag(_ message: String) {
+    FileHandle.standardError.write(Data("[scarecrow] \(message)\n".utf8))
+}
+
+final class ScarecrowDiagCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    func next() -> Int { lock.withLock { count += 1; return count } }
+}
+
 /// The microphone drain path, isolated to its own serial queue and nothing else.
 ///
 /// This type is deliberately not actor-isolated and holds no reference to the
@@ -27,6 +57,8 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
 
     /// Touched only on `queue`.
     private var writer: ScarecrowWAVWriter?
+    /// TEMPORARY diagnostics counter for the empty-WAV investigation.
+    private var diagConversions = 0
     private var converter: AVAudioConverter?
     private var analysisInput: AsyncStream<AnalyzerInput>.Continuation?
     /// Touched only by the owning engine, on the main actor.
@@ -89,6 +121,7 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
             do {
                 try convertAndFanOut(frame)
             } catch {
+                scarecrowDiag("drain error: \(error)")
                 guard reportingFailures else { continue }
                 onFailure("Audio conversion failed: \(error.localizedDescription)")
                 return
@@ -121,6 +154,10 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
         }
         guard status != .error, let samples = converted.int16ChannelData?[0] else { throw conversionError ?? CocoaError(.coderInvalidValue) }
         let pointer = UnsafeBufferPointer(start: samples, count: Int(converted.frameLength))
+        diagConversions += 1
+        if diagConversions <= 3 || diagConversions % 200 == 0 {
+            scarecrowDiag("convert #\(diagConversions) in=\(frame.frameCount)@\(frame.sampleRate) out=\(converted.frameLength) status=\(status.rawValue) writer=\(writer != nil)")
+        }
         try writer?.append(pointer)
         onPeak(peakHold.observe(samples: pointer))
         analysisInput?.yield(AnalyzerInput(buffer: converted, bufferStartTime: nil))
