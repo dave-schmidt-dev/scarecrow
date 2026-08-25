@@ -525,6 +525,18 @@ def test_shared_logging_is_retrievable_from_a_device() -> None:
             f"The {client} app must install the log sinks at launch."
         )
 
+    # The launch banner is notice-level, below the threshold that flushes
+    # eagerly, so it buffers. Observed on the device: the pulled file was zero
+    # bytes after a clean launch. A build that crashes before 8 KB accumulates
+    # would then be indistinguishable from one that never started -- the banner
+    # names the version and build, so it has to be on disk when the app is.
+    bootstrap_start = log.index("public static func bootstrapForApp(")
+    bootstrap = log[bootstrap_start : log.index("\n    }\n", bootstrap_start)]
+    assert "shared.flush()" in bootstrap, (
+        "The launch banner must be forced to disk, or a crashing build pulls "
+        "back an empty file that cannot even name itself."
+    )
+
 
 def test_the_realtime_tap_block_only_touches_counters() -> None:
     """No file or lock work on AVFAudio's realtime thread.
@@ -542,6 +554,24 @@ def test_the_realtime_tap_block_only_touches_counters() -> None:
     for banned in ("FileHandle", "ScarecrowLog", "print(", "NSLock"):
         assert banned not in block, (
             f"{banned} on the realtime audio thread risks a dropout."
+        )
+
+    # The invariant is the realtime *path*, not the realtime *function*. The
+    # block above calls straight into ScarecrowTapCounters.record, so a log
+    # statement added there is a file write on the audio thread that the
+    # slice-and-ban check on scarecrowTapBlock alone would never see.
+    diagnostics = SHARED_AUDIO_DIAGNOSTICS.read_text()
+    record_start = diagnostics.index("public func record(")
+    record_end = diagnostics.index("\n    }\n", record_start)
+    record_body = diagnostics[record_start:record_end]
+
+    assert "state.withLock" in record_body, (
+        "record() must stay a single uncontended lock acquisition."
+    )
+    for banned in ("FileHandle", "ScarecrowLog", "print(", "NSLock", "await"):
+        assert banned not in record_body, (
+            f"{banned} inside record() puts it on the realtime audio thread "
+            "by way of the tap block."
         )
 
 

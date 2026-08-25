@@ -390,6 +390,11 @@ extension ScarecrowLog {
             "scarecrow \(client) \(version) (\(build)) launched;"
                 + " log=\(location?.path ?? "memory only")"
         )
+        // Force the banner to disk. Notice is below the warning threshold that
+        // flushes eagerly, so without this the file sits at zero bytes until
+        // 8 KB accumulates -- and a launch that crashes before then is pulled
+        // off the device as an empty file that cannot even name the build.
+        shared.flush()
         return location
     }
 }

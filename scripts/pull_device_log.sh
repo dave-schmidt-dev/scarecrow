@@ -17,13 +17,18 @@ DEVICE="${1:-}"
 DEST="${2:-.logs/device}"
 
 if [ -z "$DEVICE" ]; then
-    DEVICE=$(xcrun devicectl list devices --quiet --json-output /dev/stdout \
-        | python3 -c 'import json,sys; d=json.load(sys.stdin)["result"]["devices"]; print(d[0]["identifier"] if len(d)==1 else "")')
-    if [ -z "$DEVICE" ]; then
-        echo "Pass a device UDID: zero or several devices are connected." >&2
-        echo "  xcrun devicectl list devices" >&2
-        exit 2
-    fi
+    # --json-output needs a real file: devicectl opens it for writing and
+    # /dev/stdout fails with NSPOSIXErrorDomain 22 under command substitution.
+    #
+    # `list devices` also reports every *paired* device, not the connected
+    # ones -- tunnelState reads "disconnected" even for a device that just
+    # accepted a launch, because the tunnel is raised on demand. So auto-detect
+    # only when the pairing list is unambiguous, and otherwise name the
+    # candidates rather than telling the caller to go run another command.
+    devices_json=$(mktemp -t scarecrow-devices)
+    trap 'rm -f "$devices_json"' EXIT
+    xcrun devicectl list devices --quiet --json-output "$devices_json" >/dev/null 2>&1 || true
+    DEVICE=$(python3 "$(dirname "$0")/pick_device.py" "$devices_json") || exit 2
 fi
 
 mkdir -p "$DEST"
@@ -31,12 +36,22 @@ mkdir -p "$DEST"
 # Listing first turns "the app never wrote a log" into a distinct, readable
 # failure instead of an opaque copy error.
 echo "listing $CONTAINER_PATH on $DEVICE" >&2
-if ! xcrun devicectl device info files \
+# Not `devicectl ... | tee`: in a pipeline $? is tee's status, and tee always
+# succeeds. pipefail happens to rescue that today, but the check should not
+# depend on a shell option set thirty lines away -- capture, test, then write.
+set +e
+listing=$(xcrun devicectl device info files \
     --device "$DEVICE" \
     --domain-type appDataContainer \
     --domain-identifier "$BUNDLE_ID" \
     --username mobile \
-    "$CONTAINER_PATH" 2>&1 | tee "$DEST/listing.txt"; then
+    --subdirectory "$CONTAINER_PATH" 2>&1)
+listing_status=$?
+set -e
+printf '%s\n' "$listing" | tee "$DEST/listing.txt"
+
+if [ "$listing_status" -ne 0 ]; then
+    echo >&2
     echo "No log directory in the container. Launch the app once: it writes" >&2
     echo "the banner at startup, before any recording." >&2
     exit 1
@@ -51,6 +66,28 @@ xcrun devicectl device copy from \
     --source "$CONTAINER_PATH" \
     --destination "$DEST"
 
+# `copy from` flattens the source directory onto the destination, so the logs
+# land in $DEST directly rather than under $DEST/Logs. Find them rather than
+# guessing: a glob that misses prints "(none)" and reads as "no warnings",
+# which is the opposite of what an unmatched path means.
+pulled=()
+while IFS= read -r -d '' f; do
+    pulled+=("$f")
+done < <(find "$DEST" -name 'scarecrow.log*' -type f -print0)
+
+echo >&2
+if [ ${#pulled[@]} -eq 0 ]; then
+    echo "No scarecrow.log under $DEST -- the copy produced nothing." >&2
+    exit 1
+fi
+
+echo "pulled ${#pulled[@]} file(s):" >&2
+for f in "${pulled[@]}"; do
+    echo "  $f ($(wc -c < "$f" | tr -d ' ') bytes)" >&2
+done
+
 echo >&2
 echo "warnings and errors:" >&2
-grep -hE ' (WARN |ERROR) ' "$DEST"/Logs/scarecrow.log* 2>/dev/null || echo "  (none)" >&2
+if ! grep -hE ' (WARN |ERROR) ' "${pulled[@]}"; then
+    echo "  (none)" >&2
+fi
