@@ -124,7 +124,23 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
             do {
                 try self.writer?.closeDurably()
                 self.writer = nil
-                try FileManager.default.removeItem(at: marker)
+                if self.writtenSamples == 0 {
+                    // A capture that wrote no samples is a failure even though
+                    // nothing threw. Leaving the marker is what stops a
+                    // structurally valid, audio-free WAV from reaching the
+                    // outbox as a finished recording -- the 44-byte package
+                    // that was uploaded looked complete to every layer above
+                    // this one. The file goes in front of recovery instead.
+                    //
+                    // onFailure hops to main, which is blocked inside stop()
+                    // until this returns, so .failed lands after .finished
+                    // rather than being overwritten by it.
+                    self.onFailure(
+                        "Recorded no audio. \(self.counters.snapshot().summary)"
+                    )
+                } else {
+                    try FileManager.default.removeItem(at: marker)
+                }
             } catch {
                 ScarecrowLog.shared.error(
                     ScarecrowLogCategory.audio,

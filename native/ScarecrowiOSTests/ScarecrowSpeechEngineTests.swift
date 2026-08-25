@@ -34,6 +34,89 @@ final class ScarecrowSpeechEngineTests: XCTestCase {
     /// empty-WAV failure came from a `Bool` that collapsed all of these into
     /// "not accepted" and a caller that then discarded it, so a dropped buffer
     /// was indistinguishable from silence all the way to a valid, empty file.
+    /// The empty-capture bug, at the production handoff size.
+    ///
+    /// `configureSession` never sets a preferred IO buffer duration, so the
+    /// session runs at the system default of roughly 0.1s. At the 48 kHz the
+    /// device reports, that is 4800 frames per tap callback -- and
+    /// `installTap(bufferSize: 1_024)` does not change it, because the size is
+    /// a request the engine is free to ignore. 4800 does not fit a 4096-frame
+    /// slot, so every buffer was rejected: no crash, no throw, no error
+    /// surfaced, and a structurally valid 44-byte WAV containing no audio.
+    func testTheDefaultHandoffRejectsARealDeviceTapBuffer() {
+        let deviceRate = 48_000.0
+        let systemDefaultIOBufferDuration = 0.1
+        let framesPerCallback = Int(deviceRate * systemDefaultIOBufferDuration)
+        XCTAssertEqual(framesPerCallback, 4_800)
+
+        let production = ScarecrowPCMBufferHandoff()
+        XCTAssertLessThan(
+            production.frameCapacity,
+            framesPerCallback,
+            "This assertion failing means the capacity bug is fixed; update the test."
+        )
+
+        let mono = AVAudioFormat(standardFormatWithSampleRate: deviceRate, channels: 1)!
+        let realistic = AVAudioPCMBuffer(
+            pcmFormat: mono,
+            frameCapacity: AVAudioFrameCount(framesPerCallback)
+        )!
+        realistic.frameLength = AVAudioFrameCount(framesPerCallback)
+
+        XCTAssertEqual(
+            production.copyFromTap(realistic),
+            .framesExceedCapacity,
+            "A 44-byte WAV with no error is what this rejection looks like downstream."
+        )
+    }
+
+    /// The repair: size the slots from the live session, not from a guess.
+    func testReservingForTheLiveFormatAcceptsWhatTheDefaultRejected() {
+        let deviceRate = 48_000.0
+        let framesPerCallback = 4_800
+
+        let handoff = ScarecrowPCMBufferHandoff()
+        let mono = AVAudioFormat(standardFormatWithSampleRate: deviceRate, channels: 1)!
+        let realistic = AVAudioPCMBuffer(
+            pcmFormat: mono,
+            frameCapacity: AVAudioFrameCount(framesPerCallback)
+        )!
+        realistic.frameLength = AVAudioFrameCount(framesPerCallback)
+        realistic.floatChannelData![0][0] = 0.5
+        XCTAssertEqual(handoff.copyFromTap(realistic), .framesExceedCapacity)
+
+        handoff.reserve(
+            frames: ScarecrowSpeechEngine.minimumTapFrames,
+            channels: 1
+        )
+        XCTAssertGreaterThanOrEqual(handoff.frameCapacity, framesPerCallback)
+        XCTAssertNil(handoff.copyFromTap(realistic))
+
+        // The buffer must arrive intact, not merely be accepted.
+        let frame = handoff.dequeue()
+        XCTAssertNotNil(frame)
+        XCTAssertEqual(frame?.frameCount, framesPerCallback)
+        handoff.withSamples(frame!) { samples in
+            XCTAssertEqual(samples[0], 0.5, accuracy: 0.0001)
+        }
+    }
+
+    /// `reserve` only grows: a narrower later format must not shrink the slots
+    /// out from under a size that already worked.
+    func testReserveNeverShrinksTheSlots() {
+        let handoff = ScarecrowPCMBufferHandoff(
+            capacity: 2,
+            maximumFrames: 4_096,
+            maximumChannels: 2
+        )
+        handoff.reserve(frames: 8_192, channels: 2)
+        XCTAssertEqual(handoff.frameCapacity, 8_192)
+
+        handoff.reserve(frames: 512, channels: 1)
+        XCTAssertEqual(handoff.frameCapacity, 8_192)
+        XCTAssertEqual(handoff.channelCapacity, 2)
+    }
+
     func testEachRejectionReasonIsReportedDistinctly() {
         let handoff = ScarecrowPCMBufferHandoff(capacity: 1, maximumFrames: 4, maximumChannels: 1)
         let mono = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
@@ -123,6 +206,58 @@ final class ScarecrowSpeechEngineTests: XCTestCase {
     /// Regression: the drain timer used to call main-actor-isolated engine
     /// methods from the audio queue, which traps in `dispatch_assert_queue` on
     /// the first tick. The worker must convert, meter, and write off-main.
+    /// The 44-byte package must never look like a finished recording.
+    ///
+    /// Every layer above the worker treated the empty capture as complete:
+    /// the marker was cleared, the manifest written, the package uploaded.
+    /// Nothing threw, so nothing objected. A capture that wrote no samples is
+    /// a failure regardless of whether an error was raised on the way there.
+    func testACaptureThatWroteNoSamplesFailsInsteadOfShippingAnEmptyWAV() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let wav = directory.appendingPathComponent("capture.wav")
+        let marker = wav.appendingPathExtension("incomplete")
+        try Data("capture in progress\n".utf8).write(to: marker)
+        let writer = ScarecrowWAVWriter(url: wav)
+        try writer.open()
+
+        let observed = ScarecrowWorkerProbe()
+        let counters = ScarecrowTapCounters()
+        let worker = ScarecrowAudioWorker(
+            handoff: ScarecrowPCMBufferHandoff(),
+            counters: counters,
+            onPeak: { _ in },
+            onFailure: { message in observed.recordFailure(message) })
+        worker.start(writer: writer)
+
+        // Exactly the production symptom: the tap fired, and every buffer was
+        // rejected for exceeding the slot size.
+        counters.record(
+            rejection: .framesExceedCapacity,
+            frameCount: 4_800,
+            channelCount: 1,
+            sampleRate: 48_000
+        )
+        worker.finish(clearingMarkerAt: marker)
+
+        XCTAssertNotNil(observed.failure, "An audio-free capture must surface as a failure.")
+        XCTAssertTrue(
+            observed.failure?.contains("Recorded no audio") == true,
+            "The failure must say what went wrong, got: \(observed.failure ?? "nil")"
+        )
+        XCTAssertTrue(
+            observed.failure?.contains("frames_exceed_capacity") == true,
+            "The failure must name the rejection reason, got: \(observed.failure ?? "nil")"
+        )
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: marker.path),
+            "The marker must survive so the outbox never sees this as finished."
+        )
+        XCTAssertEqual(try Data(contentsOf: wav).count, 44, "This is the bare header.")
+    }
+
     func testWorkerDrainTimerConvertsAndWritesOffTheMainQueue() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

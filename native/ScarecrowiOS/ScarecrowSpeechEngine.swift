@@ -94,8 +94,8 @@ final class ScarecrowPCMBufferHandoff: @unchecked Sendable {
     }
 
     private let lock = NSLock()
-    private let maximumFrames: Int
-    private let maximumChannels: Int
+    private var maximumFrames: Int
+    private var maximumChannels: Int
     private var slots: [Slot]
     private var ready: [Int]
     private var readyHead = 0
@@ -106,6 +106,37 @@ final class ScarecrowPCMBufferHandoff: @unchecked Sendable {
         self.maximumChannels = maximumChannels
         slots = (0..<capacity).map { _ in Slot(samples: .init(repeating: 0, count: maximumFrames * maximumChannels)) }
         ready = .init(repeating: 0, count: capacity)
+    }
+
+    /// Grow the slots so a tap buffer of the given shape fits.
+    ///
+    /// Sizing the slots at `init` from a guess is what produced the empty
+    /// capture: `installTap(bufferSize:)` is a request the engine may ignore,
+    /// and `AVAudioSession.setPreferredIOBufferDuration` is only a preference,
+    /// so the real delivery size is not knowable until the session is live and
+    /// the input format has been read. A device running the 0.1s system
+    /// default at 48 kHz hands over 4800 frames, which a 4096-frame slot
+    /// rejected on every single callback.
+    ///
+    /// Only ever grows, and must be called before the tap is installed: it
+    /// reallocates the slots, so it is not safe against a running producer.
+    func reserve(frames: Int, channels: Int) {
+        lock.withLock {
+            let targetFrames = max(maximumFrames, frames)
+            let targetChannels = max(maximumChannels, channels)
+            guard targetFrames != maximumFrames || targetChannels != maximumChannels else {
+                return
+            }
+            maximumFrames = targetFrames
+            maximumChannels = targetChannels
+            slots = slots.map { _ in
+                Slot(samples: .init(repeating: 0, count: targetFrames * targetChannels))
+            }
+            ready = .init(repeating: 0, count: slots.count)
+            readyHead = 0
+            readyCount = 0
+            producerIndex = 0
+        }
     }
 
     /// The only method called from the AVAudioEngine tap.
@@ -299,6 +330,14 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     private let incompleteURL: URL
     private let resumesExistingCapture: Bool
     private let engine = AVAudioEngine()
+    /// Floor for the handoff slots, independent of what the session reports.
+    ///
+    /// Covers the 0.1s system default at 48 kHz (4800 frames) even if the
+    /// preferred IO buffer duration is refused outright and `ioBufferDuration`
+    /// still reads small, which is the exact combination that produced a
+    /// 44-byte WAV with no error anywhere in the path.
+    static let minimumTapFrames = 8_192
+
     private let handoff = ScarecrowPCMBufferHandoff()
     private let tapCounters = ScarecrowTapCounters()
     private let transcriptStore = ScarecrowSpeechTranscriptStore()
@@ -403,10 +442,17 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     private func configureSession() throws {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.record, mode: .measurement, options: [])
+        // Ask for a delivery size rather than discovering one. The system
+        // default is roughly 0.1s, which is 4800 frames at 48 kHz; asking for
+        // 20ms brings the callback close to the tap's requested 1024. This is
+        // a preference, not a contract, which is why the handoff is also sized
+        // from what the session actually reports below.
+        try? session.setPreferredIOBufferDuration(0.02)
         try session.setActive(true)
         ScarecrowLog.shared.info(
             ScarecrowLogCategory.audio,
             "session active rate=\(session.sampleRate) inputs=\(session.inputNumberOfChannels)"
+                + " ioBuffer=\(session.ioBufferDuration)s"
                 + " route=\(session.currentRoute.inputs.map(\.portType.rawValue).joined(separator: ","))"
         )
     }
@@ -415,13 +461,20 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
         let input = engine.inputNode
         input.removeTap(onBus: 0)
         let format = input.outputFormat(forBus: 0)
-        // `bufferSize:` is a request, not a contract -- the device may deliver
-        // larger buffers, and the handoff rejects anything past its slot size.
-        // Log what the node actually declares so a mismatch is visible before
-        // the first buffer rather than inferred from an empty file afterwards.
+        // `bufferSize:` is a request, not a contract, and so is the preferred
+        // IO buffer duration. Size the slots from what the session actually
+        // reports, with headroom, so a route change to a longer buffer or a
+        // higher rate cannot silently start dropping every callback again.
+        let session = AVAudioSession.sharedInstance()
+        let expectedFrames = Int((session.ioBufferDuration * format.sampleRate).rounded(.up))
+        handoff.reserve(
+            frames: max(ScarecrowSpeechEngine.minimumTapFrames, expectedFrames * 2),
+            channels: Int(format.channelCount)
+        )
         ScarecrowLog.shared.info(
             ScarecrowLogCategory.audio,
             "installing tap format=\(format.sampleRate)Hz x\(format.channelCount)"
+                + " ioBuffer=\(session.ioBufferDuration)s expectedFrames=\(expectedFrames)"
                 + " handoffLimit=\(handoff.frameCapacity)x\(handoff.channelCapacity)"
         )
         input.installTap(

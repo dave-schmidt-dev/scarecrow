@@ -390,8 +390,66 @@ def test_ios_26_speech_engine_contract_isolated_from_shared_floor() -> None:
         "testMainHopFromTheAudioQueueRestoresMainActorIsolation",
         "testInputTapBlockFormedOnMainRunsOnTheAudioQueueWithoutTrapping",
         "testEachRejectionReasonIsReportedDistinctly",
+        "testTheDefaultHandoffRejectsARealDeviceTapBuffer",
+        "testReservingForTheLiveFormatAcceptsWhatTheDefaultRejected",
+        "testReserveNeverShrinksTheSlots",
+        "testACaptureThatWroteNoSamplesFailsInsteadOfShippingAnEmptyWAV",
     ):
         assert test_name in tests
+
+
+def test_the_tap_handoff_is_sized_from_the_live_session() -> None:
+    """The empty-capture defect and its two-part repair.
+
+    `installTap(bufferSize:)` is a request the engine may ignore, and the
+    system default IO buffer duration of roughly 0.1s is 4800 frames at the
+    48 kHz an iPhone reports. Those did not fit the 4096-frame slots the
+    handoff allocated at init, so every callback was rejected and the capture
+    produced a structurally valid 44-byte WAV with no error anywhere.
+
+    So the slots are sized from the live session rather than from a guess, and
+    a capture that wrote no samples fails instead of shipping.
+    """
+    engine = IOS_SPEECH_ENGINE.read_text()
+
+    assert "func reserve(frames: Int, channels: Int)" in engine, (
+        "The handoff must be able to grow to the format the session reports."
+    )
+    assert "private var maximumFrames: Int" in engine, "reserve() cannot grow a let."
+    assert "setPreferredIOBufferDuration" in engine, (
+        "Ask for a delivery size rather than discovering one."
+    )
+    assert "handoff.reserve(" in engine, (
+        "installInputTap must size the slots before the first buffer arrives."
+    )
+    assert "session.ioBufferDuration * format.sampleRate" in engine, (
+        "The reservation must come from the live session, not a constant."
+    )
+    assert "minimumTapFrames = 8_192" in engine, (
+        "The floor must clear the 4800-frame system default outright."
+    )
+
+    reserve_start = engine.index("func reserve(frames: Int, channels: Int)")
+    reserve_end = engine.index("\n    }\n", reserve_start)
+    reserve = engine[reserve_start:reserve_end]
+    assert "max(maximumFrames, frames)" in reserve, (
+        "reserve() must only grow: a narrower later route must not shrink "
+        "slots that already work."
+    )
+
+    worker = IOS_AUDIO_WORKER.read_text()
+    assert "self.writtenSamples == 0 {" in worker, (
+        "A capture that wrote no samples must be treated as a failure."
+    )
+    assert 'onFailure(\n                        "Recorded no audio.' in worker, (
+        "The empty capture must reach the failure surface, not just the log."
+    )
+    marker_removal = worker.index("removeItem(at: marker)")
+    guarded = worker[worker.index("self.writtenSamples == 0 {") : marker_removal]
+    assert "} else {" in guarded, (
+        "The marker must only be cleared on the non-empty branch, or the "
+        "outbox still sees a 44-byte package as a finished recording."
+    )
 
 
 def test_ios_audio_drain_path_is_not_main_actor_isolated() -> None:
