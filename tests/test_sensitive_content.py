@@ -129,3 +129,29 @@ def test_revision_scan_catches_media_added_then_deleted(
     finally:
         monkeypatch.setattr(gate, "REPO_ROOT", original_root)
     assert any("private.wav" in failure for failure in failures)
+
+
+def test_revision_scan_checks_duplicate_blob_at_each_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approved_path = "scripts/fixtures/audio/synthetic.wav"
+    unapproved_path = "tests/fixtures/recordings/duplicate.wav"
+    content = b"the same bytes at two paths"
+    _init_repo(tmp_path, _manifest(approved_path, content))
+    approved = tmp_path / approved_path
+    approved.parent.mkdir(parents=True, exist_ok=True)
+    approved.write_bytes(content)
+    _git(tmp_path, "add", approved_path)
+    _git(tmp_path, "commit", "-qm", "add approved fixture")
+    unapproved = tmp_path / unapproved_path
+    unapproved.parent.mkdir(parents=True)
+    unapproved.write_bytes(content)
+    _git(tmp_path, "add", unapproved_path)
+    _git(tmp_path, "commit", "-qm", "add duplicate at unapproved path")
+    original_root = gate.REPO_ROOT
+    monkeypatch.setattr(gate, "REPO_ROOT", tmp_path)
+    try:
+        failures = gate.scan_revision_range("HEAD~1..HEAD")
+    finally:
+        monkeypatch.setattr(gate, "REPO_ROOT", original_root)
+    assert any(unapproved_path in failure for failure in failures)

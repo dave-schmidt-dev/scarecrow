@@ -493,8 +493,14 @@ The hooks enforce these repo rules:
 - fail the commit if `README.md` or `HISTORY.md` is missing
 - fail the commit if staged code changes do not include an update to `HISTORY.md`
 - fail the commit if `HISTORY.md` contains a squashed `### [BUG-]` entry without a regression test reference
+- run the local sensitive-content provenance/path gate on staged files at commit time
 - run `ruff` and `vulture` on pre-commit
+- run the same sensitive-content provenance/path gate across every commit and path in the push range
 - run the full test suite on pre-push
+
+The sensitive-content gate is a local provenance and path-enforcement check. It
+does not decode audio or semantically determine whether a recording contains
+PII; secret scanning and human review remain separate responsibilities.
 
 ## Troubleshooting
 

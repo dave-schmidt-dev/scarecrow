@@ -245,10 +245,12 @@ def scan_staged() -> list[str]:
 
 
 def scan_revision_range(revision_range: str) -> list[str]:
-    """Scan every blob reachable from a revision expression.
+    """Scan every path in every commit selected by a revision expression.
 
-    ``git rev-list --objects`` includes blobs from intermediate commits, so a
-    recording added and deleted during a push is still checked.
+    Walking each commit's tree is intentional.  ``git rev-list --objects``
+    deduplicates identical blobs and reports only one path, which can hide an
+    unapproved path when the same bytes also exist at an approved path.  Tree
+    walking also retains files that were added and deleted during the push.
     """
     try:
         manifest_blob = _read_blob(f"HEAD:{PROVENANCE_PATH}")
@@ -256,29 +258,43 @@ def scan_revision_range(revision_range: str) -> list[str]:
         raise GateError(f"{PROVENANCE_PATH} is missing from HEAD") from exc
     manifest = _load_manifest(manifest_blob)
     failures = []
-    seen: set[tuple[str, str]] = set()
-    for line in _git("rev-list", "--objects", revision_range).splitlines():
-        object_id, separator, path = line.partition(" ")
-        if not separator or not path or (object_id, path) in seen:
-            continue
-        seen.add((object_id, path))
-        object_type = subprocess.run(
-            ["git", "cat-file", "-t", object_id],
+    seen_entries: set[tuple[str, str]] = set()
+    seen_failures: set[str] = set()
+    for commit in _git("rev-list", revision_range).splitlines():
+        tree = subprocess.run(
+            ["git", "ls-tree", "--full-tree", "-r", "-z", commit],
             cwd=REPO_ROOT,
             capture_output=True,
-            check=True,
-        ).stdout.strip()
-        if object_type != b"blob":
-            continue
-        content = subprocess.run(
-            ["git", "cat-file", "blob", object_id],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            check=True,
-        ).stdout
-        failure = _check_blob(path, content, manifest)
-        if failure:
-            failures.append(failure)
+            check=False,
+        )
+        if tree.returncode:
+            detail = tree.stderr.decode("utf-8", "replace").strip()
+            raise GateError(detail or f"cannot read tree for commit {commit}")
+        for record in tree.stdout.split(b"\0"):
+            if not record:
+                continue
+            metadata, separator, raw_path = record.partition(b"\t")
+            if not separator:
+                raise GateError(f"cannot parse tree entry in commit {commit}")
+            fields = metadata.split()
+            if len(fields) != 3 or fields[1] != b"blob":
+                continue
+            object_id = fields[2].decode("ascii")
+            path = raw_path.decode("utf-8", "surrogateescape")
+            entry_key = (object_id, path)
+            if entry_key in seen_entries:
+                continue
+            seen_entries.add(entry_key)
+            content = subprocess.run(
+                ["git", "cat-file", "blob", object_id],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                check=True,
+            ).stdout
+            failure = _check_blob(path, content, manifest)
+            if failure and failure not in seen_failures:
+                seen_failures.add(failure)
+                failures.append(failure)
     return failures
 
 
