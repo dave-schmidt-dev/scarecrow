@@ -12,14 +12,15 @@ Scarecrow sends batch transcription to the resident speech-stack daemon. You can
 
 ## Bug Tracking
 
-Bug entries live inline in [HISTORY.md](HISTORY.md) under their date heading. Two heading forms are used in practice:
+Bug history is maintained in the local-only, gitignored `HISTORY.md`; it is
+intentionally absent from public clones. Two heading forms are used in practice:
 
 - `### [BUG-<slug>]` — formal bug entries; the pre-commit hook enforces that any such entry marked `- Status: squashed` must include a `- Regression test:` line referencing a test path (`tests/`) or test node (`::`).
 - `### [bug] <description>` — lightweight bug entries (lowercase); not enforced by the hook but follow the same documentation conventions.
 
 The project is closed-loop: [`INVARIANTS.md`](INVARIANTS.md) holds the system contracts (INV-1…INV-8 plus INV-9 — exactly one live CoreAudio Process Tap per session, added 2026-08-07) and [`ledger.yaml`](ledger.yaml) tracks their gate-test coverage. A bug entry in an invariant's `area:` should cite it as `inv: INV-<id>` alongside `| files:` so the harvest tool can map it.
 
-Future fixes must follow these rules:
+Future fixes in a maintainer checkout must follow these rules:
 
 - Add a bug entry under the current date in `HISTORY.md` whenever a bug is found, investigated, worked around, or fixed.
 - A bug is not considered squashed until a regression test exists for the exact failing logic path and that test passes.
@@ -474,7 +475,9 @@ Two read-only scripts triage archived `.logs/scarecrow.log*`/`transcript.jsonl` 
 
 Pre-commit hooks run ruff (lint + format) and vulture automatically.
 
-When fixing bugs, add a bug entry under the current date in `HISTORY.md` (either `### [BUG-<slug>]` or `### [bug] <description>`) and add or extend the matching regression test in the same change.
+When fixing bugs, add a bug entry under the current date in the local-only
+`HISTORY.md` (either `### [BUG-<slug>]` or `### [bug] <description>`) and add or
+extend the matching regression test in the same change.
 
 ### Commit discipline
 
@@ -490,9 +493,8 @@ uv run pre-commit install --hook-type pre-commit --hook-type pre-push
 
 The hooks enforce these repo rules:
 
-- fail the commit if `README.md` or `HISTORY.md` is missing
-- fail the commit if staged code changes do not include an update to `HISTORY.md`
-- fail the commit if `HISTORY.md` contains a squashed `### [BUG-]` entry without a regression test reference
+- fail the commit if `README.md` or `INVARIANTS.md` is missing
+- validate `HISTORY.md` bug entries when that local-only file is present
 - run the local sensitive-content provenance/path gate on staged files at commit time
 - run `ruff` and `vulture` on pre-commit
 - run the same sensitive-content provenance/path gate across every commit and path in the push range

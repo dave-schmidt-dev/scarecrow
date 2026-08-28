@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -43,6 +44,40 @@ def test_sensitive_fixture_paths_are_rejected_without_reading_content() -> None:
 def test_unknown_media_is_denied_by_default() -> None:
     assert gate._check_blob("tests/fixtures/audio/new-capture.wav", b"RIFF", {})
     assert gate._check_blob("benchmarks/demo.mp3", b"audio", {})
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    (".pcm", ".raw", ".amr", ".wma", ".avi", ".m4v", ".au", ".aif", ".3gp"),
+)
+def test_raw_and_common_media_suffixes_are_denied_by_default(suffix: str) -> None:
+    assert gate._check_blob(f"exports/capture{suffix}", b"media", {})
+
+
+def test_textual_raw_snapshots_are_not_classified_as_audio() -> None:
+    path = "tests/__snapshots__/test_tui_snapshots/example.raw"
+    assert gate._check_blob(path, b"Textual snapshot markup", {}) is None
+
+
+@pytest.mark.parametrize(
+    "path",
+    (
+        "exports/transcript.txt",
+        "exports/session.jsonl",
+        "exports/recording.srt",
+        "exports/call.vtt",
+        "exports/recordings.csv",
+    ),
+)
+def test_sensitive_text_exports_outside_fixtures_are_rejected(path: str) -> None:
+    assert gate._check_blob(path, b"private export", {})
+
+
+def test_json_path_and_payload_checks_avoid_broad_false_positives() -> None:
+    assert (
+        gate._check_blob("app/sessions/config.json", b'{"enabled": true}', {}) is None
+    )
+    assert gate._check_blob("app/metadata.json", b'{"transcript": "private"}', {})
 
 
 def test_manifest_hash_and_synthetic_kind_are_required() -> None:
@@ -155,3 +190,109 @@ def test_revision_scan_checks_duplicate_blob_at_each_path(
     finally:
         monkeypatch.setattr(gate, "REPO_ROOT", original_root)
     assert any(unapproved_path in failure for failure in failures)
+
+
+def test_revision_scan_uses_manifest_ref_for_non_head_tip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approved_path = "scripts/fixtures/audio/branch.wav"
+    content = b"branch synthetic media"
+    base_manifest = {
+        "schema_version": 1,
+        "status": "synthetic_only",
+        "purpose": "test fixture",
+        "files": {},
+    }
+    _init_repo(tmp_path, base_manifest)
+    branch = subprocess.run(
+        ["git", "checkout", "-qb", "feature"], cwd=tmp_path, check=True
+    )
+    del branch
+    media = tmp_path / approved_path
+    media.parent.mkdir(parents=True, exist_ok=True)
+    media.write_bytes(content)
+    manifest = _manifest(approved_path, content)
+    (tmp_path / gate.PROVENANCE_PATH).write_text(json.dumps(manifest), encoding="utf-8")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-qm", "branch fixture")
+    branch_tip = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    _git(tmp_path, "checkout", "-q", "-b", "mainline")
+    (tmp_path / gate.PROVENANCE_PATH).write_text(
+        json.dumps(base_manifest), encoding="utf-8"
+    )
+    _git(tmp_path, "add", gate.PROVENANCE_PATH)
+    _git(tmp_path, "commit", "-qm", "mainline manifest")
+    original_root = gate.REPO_ROOT
+    monkeypatch.setattr(gate, "REPO_ROOT", tmp_path)
+    try:
+        failures = gate.scan_revision_range(
+            f"{branch_tip}~1..{branch_tip}", manifest_ref=branch_tip
+        )
+    finally:
+        monkeypatch.setattr(gate, "REPO_ROOT", original_root)
+    assert failures == []
+
+
+def _run_hook(
+    root: Path, stdin: str, env: dict[str, str]
+) -> subprocess.CompletedProcess[str]:
+    hook = root / "scripts" / "check_sensitive_content_pre_push.sh"
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    hook.write_text(
+        (
+            Path(__file__).parents[1]
+            / "scripts"
+            / "check_sensitive_content_pre_push.sh"
+        ).read_text(),
+        encoding="utf-8",
+    )
+    hook.chmod(0o755)
+    fake_python = root / ".venv" / "bin" / "python"
+    fake_python.parent.mkdir(parents=True)
+    fake_python.write_text(
+        '#!/bin/sh\nprintf \'%s\\n\' "$*" > "$HOOK_ARGS"\n', encoding="utf-8"
+    )
+    fake_python.chmod(0o755)
+    process_env = {**os.environ, **env, "HOOK_ARGS": str(root / "hook-args")}
+    return subprocess.run(
+        ["bash", str(hook)],
+        cwd=root,
+        input=stdin,
+        text=True,
+        capture_output=True,
+        env=process_env,
+    )
+
+
+def test_pre_push_hook_uses_pre_commit_refs_when_stdin_is_empty(tmp_path: Path) -> None:
+    result = _run_hook(
+        tmp_path, "", {"PRE_COMMIT_FROM_REF": "old", "PRE_COMMIT_TO_REF": "new"}
+    )
+    assert result.returncode == 0
+    args = (tmp_path / "hook-args").read_text(encoding="utf-8")
+    assert "--range old..new --manifest-ref new" in args
+
+
+def test_pre_push_hook_supports_new_branch_zero_oid(tmp_path: Path) -> None:
+    result = _run_hook(
+        tmp_path,
+        f"refs/heads/new new refs/remotes/origin/new {'0' * 40}\n",
+        {},
+    )
+    assert result.returncode == 0
+    args = (tmp_path / "hook-args").read_text(encoding="utf-8")
+    assert "--range new --manifest-ref new" in args
+
+
+def test_pre_push_hook_fails_closed_for_incomplete_ref_environment(
+    tmp_path: Path,
+) -> None:
+    result = _run_hook(tmp_path, "", {"PRE_COMMIT_FROM_REF": "old"})
+    assert result.returncode != 0
+    assert "incomplete pre-commit ref environment" in result.stderr

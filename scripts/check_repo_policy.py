@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-REQUIRED_DOCS = ("README.md", "HISTORY.md")
+REQUIRED_DOCS = ("README.md", "INVARIANTS.md")
 CODE_PREFIXES = ("scarecrow/", "tests/", "scripts/")
 CODE_SUFFIXES = (".py", ".tcss", ".toml", ".yaml", ".yml", ".json", ".md")
 _TRANSCRIBER_PATH = Path("scarecrow/transcriber.py")
@@ -51,10 +51,8 @@ def check_required_docs() -> list[str]:
 
 
 def check_history_updated(staged_files: list[str]) -> list[str]:
-    if "HISTORY.md" in staged_files:
-        return []
-    if any(_is_code_change(path) for path in staged_files):
-        print("reminder: HISTORY.md not staged with this code change.", file=sys.stderr)
+    # HISTORY.md is intentionally gitignored and local-only.  Public clones
+    # must be policy-valid without requiring that audit log to exist.
     return []
 
 

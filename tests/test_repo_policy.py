@@ -10,14 +10,14 @@ import pytest
 from scripts import check_repo_policy
 
 
-def test_check_history_updated_warns_but_does_not_block_code_changes(
+def test_check_history_updated_is_noop_for_public_clones(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     staged = ["scarecrow/app.py"]
     failures = check_repo_policy.check_history_updated(staged)
     assert failures == []
     captured = capsys.readouterr()
-    assert "HISTORY.md" in captured.err
+    assert captured.err == ""
 
 
 def test_check_history_updated_no_warning_when_history_staged(
@@ -28,6 +28,23 @@ def test_check_history_updated_no_warning_when_history_staged(
     assert failures == []
     captured = capsys.readouterr()
     assert captured.err == ""
+
+
+def test_required_docs_excludes_local_history() -> None:
+    assert check_repo_policy.REQUIRED_DOCS == ("README.md", "INVARIANTS.md")
+
+
+def test_public_clone_without_history_still_passes_required_docs(
+    tmp_path: Path,
+) -> None:
+    original_root = check_repo_policy.REPO_ROOT
+    try:
+        check_repo_policy.REPO_ROOT = tmp_path
+        (tmp_path / "README.md").write_text("# Scarecrow\n", encoding="utf-8")
+        (tmp_path / "INVARIANTS.md").write_text("# Invariants\n", encoding="utf-8")
+        assert check_repo_policy.check_required_docs() == []
+    finally:
+        check_repo_policy.REPO_ROOT = original_root
 
 
 def test_check_history_updated_no_warning_for_non_code_changes(

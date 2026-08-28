@@ -27,10 +27,15 @@ PROVENANCE_PATH = "scripts/fixtures/audio-provenance.json"
 MEDIA_SUFFIXES = frozenset(
     {
         ".aac",
+        ".aif",
         ".aiff",
+        ".amr",
+        ".au",
+        ".avi",
         ".caf",
         ".flac",
         ".m4a",
+        ".m4v",
         ".mka",
         ".mkv",
         ".mov",
@@ -39,8 +44,12 @@ MEDIA_SUFFIXES = frozenset(
         ".oga",
         ".ogg",
         ".opus",
+        ".pcm",
+        ".raw",
+        ".3gp",
         ".wav",
         ".webm",
+        ".wma",
     }
 )
 TEXT_FIXTURE_SUFFIXES = frozenset({".csv", ".json", ".jsonl", ".srt", ".txt", ".vtt"})
@@ -112,15 +121,61 @@ def _path_is_fixture(path: str) -> bool:
 
 def _is_sensitive_text_path(path: str) -> bool:
     pure = PurePosixPath(path)
-    if pure.suffix.lower() not in TEXT_FIXTURE_SUFFIXES or not _path_is_fixture(path):
+    if pure.suffix.lower() not in TEXT_FIXTURE_SUFFIXES:
         return False
     normalized = re.sub(r"[^a-z0-9]+", "_", path.lower()).strip("_")
     tokens = set(normalized.split("_"))
-    return "live_bridge" in normalized or bool(tokens & set(SENSITIVE_FIXTURE_TOKENS))
+    if _path_is_fixture(path):
+        return "live_bridge" in normalized or bool(
+            tokens & set(SENSITIVE_FIXTURE_TOKENS)
+        )
+
+    # Outside fixtures, only the filename is considered for JSON.  This keeps
+    # an ordinary config/state JSON under a ``sessions/`` directory from being
+    # classified by its parent directory alone.  Other export-oriented text
+    # formats are unambiguous enough to use the complete path.
+    if pure.suffix.lower() == ".json":
+        filename = re.sub(r"[^a-z0-9]+", "_", pure.stem.lower()).strip("_")
+        return bool(set(filename.split("_")) & set(SENSITIVE_FIXTURE_TOKENS))
+    return bool(tokens & set(SENSITIVE_FIXTURE_TOKENS))
+
+
+def _json_has_sensitive_keys(content: bytes) -> bool:
+    """Detect export-shaped JSON without scanning arbitrary JSON values."""
+    try:
+        value = json.loads(content.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+
+    def walk(node: Any) -> bool:
+        if isinstance(node, dict):
+            for key, child in node.items():
+                normalized = re.sub(r"[^a-z0-9]+", "_", str(key).lower()).strip("_")
+                if set(normalized.split("_")) & {
+                    "call",
+                    "calls",
+                    "recording",
+                    "recordings",
+                    "session",
+                    "sessions",
+                    "transcript",
+                    "transcripts",
+                } and isinstance(child, (str, list, dict)):
+                    return True
+                if walk(child):
+                    return True
+        elif isinstance(node, list):
+            return any(walk(child) for child in node)
+        return False
+
+    return walk(value)
 
 
 def _is_media_path(path: str) -> bool:
-    return PurePosixPath(path).suffix.lower() in MEDIA_SUFFIXES
+    pure = PurePosixPath(path)
+    if pure.suffix.lower() == ".raw" and "__snapshots__" in pure.parts:
+        return False
+    return pure.suffix.lower() in MEDIA_SUFFIXES
 
 
 def _read_blob(path: str) -> bytes:
@@ -207,7 +262,10 @@ def _load_manifest(blob: bytes | None = None) -> dict[str, dict[str, Any]]:
 def _check_blob(
     path: str, content: bytes, manifest: dict[str, dict[str, Any]]
 ) -> str | None:
-    if _is_sensitive_text_path(path):
+    if _is_sensitive_text_path(path) or (
+        PurePosixPath(path).suffix.lower() == ".json"
+        and _json_has_sensitive_keys(content)
+    ):
         return f"sensitive fixture path is not permitted: {path}"
     if not _is_media_path(path):
         return None
@@ -244,7 +302,7 @@ def scan_staged() -> list[str]:
     return failures
 
 
-def scan_revision_range(revision_range: str) -> list[str]:
+def scan_revision_range(revision_range: str, manifest_ref: str = "HEAD") -> list[str]:
     """Scan every path in every commit selected by a revision expression.
 
     Walking each commit's tree is intentional.  ``git rev-list --objects``
@@ -253,9 +311,9 @@ def scan_revision_range(revision_range: str) -> list[str]:
     walking also retains files that were added and deleted during the push.
     """
     try:
-        manifest_blob = _read_blob(f"HEAD:{PROVENANCE_PATH}")
+        manifest_blob = _read_blob(f"{manifest_ref}:{PROVENANCE_PATH}")
     except subprocess.CalledProcessError as exc:
-        raise GateError(f"{PROVENANCE_PATH} is missing from HEAD") from exc
+        raise GateError(f"{PROVENANCE_PATH} is missing from {manifest_ref}") from exc
     manifest = _load_manifest(manifest_blob)
     failures = []
     seen_entries: set[tuple[str, str]] = set()
@@ -303,12 +361,17 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--staged-only", action="store_true")
     mode.add_argument("--range", dest="revision_range")
+    parser.add_argument(
+        "--manifest-ref",
+        default="HEAD",
+        help="Revision whose synthetic provenance manifest validates a range scan.",
+    )
     args = parser.parse_args(argv)
     try:
         failures = (
             scan_staged()
             if args.staged_only
-            else scan_revision_range(args.revision_range)
+            else scan_revision_range(args.revision_range, args.manifest_ref)
         )
     except GateError as exc:
         print(f"sensitive-content gate: {exc}", file=sys.stderr)
