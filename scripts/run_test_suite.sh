@@ -40,6 +40,7 @@ TEST_FILES=(
   tests/test_recorder.py
   tests/test_recorder_restart_stream.py
   tests/test_repo_policy.py
+  tests/test_sensitive_content.py
   tests/test_restart_phase_hook.py
   tests/test_session.py
   tests/test_marker_liveness.py

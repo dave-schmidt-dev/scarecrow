@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "status": "synthetic_only",
+  "purpose": "Hermetic audio-loader and VAD-plumbing fixtures; not production efficacy evidence.",
+  "files": {
+    "scripts/fixtures/aec-corpus/synthetic-silence-steady.wav": {
+      "kind": "synthetic",
+      "label": "EXPECTED_SILENCE",
+      "source": "deterministic_formula",
+      "generator": "scripts/fixtures/aec-corpus/generate_synthetic_corpus.py",
+      "description": "60 seconds of deterministic 180 Hz and 360 Hz low-level tones; no speech.",
+      "sha256": "9e090e6511b7deca0964d0586b30e897d93060cf2c6db68ebceb883ab142e767"
+    },
+    "scripts/fixtures/aec-corpus/synthetic-silence-pulsed.wav": {
+      "kind": "synthetic",
+      "label": "EXPECTED_SILENCE",
+      "source": "deterministic_formula",
+      "generator": "scripts/fixtures/aec-corpus/generate_synthetic_corpus.py",
+      "description": "60 seconds of deterministic 440 Hz tone pulses separated by digital silence; no speech.",
+      "sha256": "b05ff5dec0dc42889bfe5877b6ebbdc20b38ec3e57ab99b6c2456336a0d1cea8"
+    },
+    "scripts/fixtures/aec-corpus/synthetic-speech-neutral.wav": {
+      "kind": "synthetic",
+      "label": "EXPECTED_SPEECH",
+      "source": "local_offline_speech_tts",
+      "generator": "speech-tts --voice af_heart --speed 1.0 --lang en-us",
+      "text": "This is a synthetic Scarecrow fixture. It contains no personal information and is used only for automated testing.",
+      "description": "Neutral sentence synthesized locally, then normalized to mono 16 kHz PCM.",
+      "sha256": "c78b52f70b313eb64a395d9c0cae3c2162d04a28fc1aa5082e0501f5cab7abf3"
+    },
+    "scripts/fixtures/aec-corpus-enrichment/synthetic-enrichment-silence-steady-gain.wav": {
+      "kind": "synthetic",
+      "label": "EXPECTED_SILENCE",
+      "source": "scripts/fixtures/aec-corpus/synthetic-silence-steady.wav",
+      "generator": "scripts/fixtures/aec-corpus-enrichment/generate_clips.py",
+      "transform": "gain x1.2",
+      "sha256": "ffdc74d55f16391059822a1c0c6896627c7e154badfdefc48f349aed8f08883d"
+    },
+    "scripts/fixtures/aec-corpus-enrichment/synthetic-enrichment-silence-pulsed-segment.wav": {
+      "kind": "synthetic",
+      "label": "EXPECTED_SILENCE",
+      "source": "scripts/fixtures/aec-corpus/synthetic-silence-pulsed.wav",
+      "generator": "scripts/fixtures/aec-corpus-enrichment/generate_clips.py",
+      "transform": "seconds [10,40), gain x0.6",
+      "sha256": "0597f060bc37ac154b8fc10e764b8373c5de011463f1b72adcc0d7cfd4f11b95"
+    },
+    "scripts/fixtures/aec-corpus-enrichment/synthetic-enrichment-speech-quiet.wav": {
+      "kind": "synthetic",
+      "label": "EXPECTED_SPEECH",
+      "source": "scripts/fixtures/aec-corpus/synthetic-speech-neutral.wav",
+      "generator": "scripts/fixtures/aec-corpus-enrichment/generate_clips.py",
+      "transform": "gain x0.15",
+      "sha256": "1c52cced9d831094a60f504beb8f21ff230d2a7182c362b0bd341fb08f8930ac"
+    },
+    "scripts/fixtures/aec-corpus-enrichment/synthetic-enrichment-speech-segment.wav": {
+      "kind": "synthetic",
+      "label": "EXPECTED_SPEECH",
+      "source": "scripts/fixtures/aec-corpus/synthetic-speech-neutral.wav",
+      "generator": "scripts/fixtures/aec-corpus-enrichment/generate_clips.py",
+      "transform": "seconds [2,7)",
+      "sha256": "fa42e59a4afac44f2378483603e9909af6b752508cfad86697e3f7f3535de5c6"
+    },
+    "scripts/fixtures/aec-corpus-enrichment/synthetic-enrichment-speech-quieter.wav": {
+      "kind": "synthetic",
+      "label": "EXPECTED_SPEECH",
+      "source": "scripts/fixtures/aec-corpus/synthetic-speech-neutral.wav",
+      "generator": "scripts/fixtures/aec-corpus-enrichment/generate_clips.py",
+      "transform": "gain x0.10",
+      "sha256": "5b3d7df08fcd56bf572b0bd9ff895b93b5dd624dbf0006a6d1baf7c935db74f6"
+    }
+  }
+}

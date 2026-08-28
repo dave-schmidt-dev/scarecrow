@@ -46,6 +46,13 @@ uv run vulture scarecrow/ vulture_whitelist.py --min-confidence=80 --ignore-name
 
 Fast checks (ruff + vulture) run in the pre-commit hook; the full suite runs pre-push.
 
+The `sensitive-content` pre-commit and pre-push hooks enforce the repository
+content boundary. They reject recording/transcript/session/log fixture paths
+and all unlisted audio/video. Synthetic fixture media must have an exact
+SHA-256 and generator record in `scripts/fixtures/audio-provenance.json`.
+This is a path/provenance gate, not semantic speech or PII analysis; use a
+dedicated secret scanner and human review for text content.
+
 ## Hermetic test inventory (in the gate)
 
 Representative files added or reshaped by the testing-harness plan. Counts are from a

@@ -1,24 +1,10 @@
 #!/usr/bin/env python3
-"""Measure raw AEC hallucination propensity against the harvested corpus.
+"""Measure optional corpus replay behavior through the live VAD plumbing.
 
-Mode (a): decodes the AEC hallucination-efficacy corpus (see
-``.logs/aec-corpus/``, gitignored) at the LIVE pipeline's VAD-drain
-granularity, not whole-clip. An earlier version of this script transcribed
-each ~60s clip in one ``transcribe_pcm`` call and measured 0 hallucinations
--- that 0 was an artifact of averaging away the effect: Parakeet only
-hallucinates filler tokens ("mm"/"mmhmm"/"mhm") on SHORT near-silence
-windows, and a single 60s decode washes them out. Proven empirically:
-decoding the far-only EXPECTED_SILENCE run in 1s windows yielded 53/62
-non-empty windows full of filler tokens, while the whole-clip decode of the
-same run yielded 0.
-
-Each labeled clip is replayed through ``scripts/corpus_replay.py``'s
-``CorpusReplayMic`` (Task C.3) -- a real ``scarecrow.audio_util.ChunkBuffer``
-fed the clip's audio in the same 160-sample/10ms frames the live AEC capture
-path appends -- so the buffers decoded here are drained at EXACTLY the
-granularity ``scarecrow.batching.poll_drain``/``_soft_drain_mic`` would
-produce, with no low-floor-streak gating (this measures the RAW,
-UNGATED hallucination propensity, not what the gate lets through).
+Mode (a) replays labeled clips at the live VAD-drain granularity. Mode (b)
+replays them through the VAD gate and reports submitted buffers. The checked-
+in fixture corpus is synthetic and is intended for hermetic plumbing checks;
+results from it are not production efficacy evidence.
 
 Every drained buffer is decoded via the resident speech daemon
 (``speech_stack.client.stt_pcm``) -- the SAME STT route the live pipeline's
@@ -87,8 +73,8 @@ Mechanism, per run (one run == one Config field/value pair, e.g.
 scalar ``scarecrow.config.Config`` field and prints a summary table -- the
 raw A/B data for Task C.5 and the cross-check material for Task C.4. This
 script builds and reports the raw numbers only; the human orchestrator owns
-the C.4 cross-check ANALYSIS (interpreting *why* mode (b)'s count differs
-from mode (a)'s 66). ``--streak S1 S2 ...`` and ``--sweep`` are
+the C.4 cross-check ANALYSIS (interpreting differences between replay modes).
+``--streak S1 S2 ...`` and ``--sweep`` are
 backward-compatible aliases that desugar to
 ``--knob VAD_LOW_FLOOR_STREAK=S1,S2,...`` / ``--knob
 VAD_LOW_FLOOR_STREAK=1,2,3`` respectively -- the original, streak-only
@@ -104,28 +90,17 @@ suppressed. It is additive -- reported as an extra section in
 ``_print_report``'s output, computed from data both modes already collect,
 with no change to any existing count.
 
-Pinned reproducibility fixture (Task A0.3, B3/CR-3/CV-7): ``.logs/aec-corpus``
-is gitignored/ephemeral, so every historical count in this docstring and in
-the Cluster 2 plan doc was only ever reproducible by whoever happened to
-still have that local harvest. ``FIXTURE_CORPUS_DIR``
-(``scripts/fixtures/aec-corpus/``) is a checked-in, byte-identical copy of
-that harvest's 3 usable clips (2 ``EXPECTED_SILENCE`` + 1
-``EXPECTED_SPEECH``; the 44-byte empty near-only run is omitted, matching
-``load_labeled_clips``'s zero-frame skip) -- run
-``--corpus-dir scripts/fixtures/aec-corpus`` against it instead of the
-gitignored dir to get a baseline anyone can reproduce from a fresh clone.
-See ``scripts/fixtures/aec-corpus/README.md`` for the validity rule (a run
-is valid iff every ``ClipResult.skipped_buffer_count`` is 0 -- see
-``BufferResult.skipped``'s docstring for what a skip means) and the actual
-recorded mode (a)/(b) numbers against this fixture, with provenance for
-each.
+The checked-in ``FIXTURE_CORPUS_DIR`` contains three synthetic clips (two
+``EXPECTED_SILENCE`` and one ``EXPECTED_SPEECH``). See its README and
+``scripts/fixtures/audio-provenance.json`` for provenance. No historical
+hardware baseline is represented here.
 
 Usage:
     .venv/bin/python scripts/efficacy_hallucination_corpus.py
     .venv/bin/python scripts/efficacy_hallucination_corpus.py \\
         --corpus-dir .logs/aec-corpus
     .venv/bin/python scripts/efficacy_hallucination_corpus.py \\
-        --corpus-dir scripts/fixtures/aec-corpus   # pinned baseline (A0.3)
+        --corpus-dir scripts/fixtures/aec-corpus   # synthetic plumbing fixture
     .venv/bin/python scripts/efficacy_hallucination_corpus.py --verbose
     .venv/bin/python scripts/efficacy_hallucination_corpus.py --mode b
     .venv/bin/python scripts/efficacy_hallucination_corpus.py --mode b \\
@@ -154,13 +129,8 @@ from corpus_replay import CorpusReplayMic
 DEFAULT_CORPUS_DIR = Path(".logs/aec-corpus")
 LABELS_FILENAME = "labels.json"
 
-# Task A0.3 (B3/CR-3/CV-7): checked-in reproducibility fixture -- a
-# byte-identical copy of 3 clips from the gitignored/ephemeral
-# DEFAULT_CORPUS_DIR harvest (verified via `shasum -a 256` at commit time;
-# see scripts/fixtures/aec-corpus/README.md for the validity rule and the
-# recorded baseline numbers). Not the default -- opt in via
-# `--corpus-dir scripts/fixtures/aec-corpus` -- so DEFAULT_CORPUS_DIR keeps
-# pointing at whatever the operator has actually harvested locally.
+# Checked-in synthetic plumbing fixture. The default remains the operator's
+# local corpus path; use the fixture path explicitly for hermetic replay.
 FIXTURE_CORPUS_DIR = Path("scripts/fixtures/aec-corpus")
 
 EXPECTED_SILENCE = "EXPECTED_SILENCE"

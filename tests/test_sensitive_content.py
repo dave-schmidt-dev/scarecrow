@@ -1,0 +1,131 @@
+"""Regression tests for the repository content boundary."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from scripts import check_sensitive_content as gate
+
+
+def _manifest(path: str, content: bytes) -> dict:
+    return {
+        "schema_version": 1,
+        "status": "synthetic_only",
+        "purpose": "test fixture",
+        "files": {
+            path: {
+                "kind": "synthetic",
+                "label": "EXPECTED_SPEECH",
+                "source": "deterministic_formula",
+                "generator": "tests/test_sensitive_content.py",
+                "sha256": hashlib.sha256(content).hexdigest(),
+            }
+        },
+    }
+
+
+def test_sensitive_fixture_paths_are_rejected_without_reading_content() -> None:
+    paths = (
+        "tests/fixtures/native/live_bridge_frames.jsonl",
+        "tests/fixtures/native/session_metrics.jsonl",
+        "tests/fixtures/remote/ios_session_start.jsonl",
+        "tests/fixtures/recording_transcript.jsonl",
+    )
+    for path in paths:
+        assert gate._check_blob(path, b"opaque fixture bytes", {})
+
+
+def test_unknown_media_is_denied_by_default() -> None:
+    assert gate._check_blob("tests/fixtures/audio/new-capture.wav", b"RIFF", {})
+    assert gate._check_blob("benchmarks/demo.mp3", b"audio", {})
+
+
+def test_manifest_hash_and_synthetic_kind_are_required() -> None:
+    path = "scripts/fixtures/audio/synthetic.wav"
+    content = b"synthetic media"
+    manifest = _manifest(path, content)
+    assert gate._check_blob(path, content, manifest["files"]) is None
+    assert gate._check_blob(path, b"changed media", manifest["files"])
+    manifest["files"][path]["kind"] = "recorded"
+    assert gate._check_blob(path, content, manifest["files"])
+
+
+def test_manifest_rejects_private_origin_markers(tmp_path: Path) -> None:
+    path = "scripts/fixtures/audio/synthetic.wav"
+    content = b"synthetic media"
+    document = _manifest(path, content)
+    document["files"][path]["source"] = ".logs/aec-corpus"
+    manifest_path = tmp_path / "audio-provenance.json"
+    manifest_path.write_text(json.dumps(document), encoding="utf-8")
+    with pytest.raises(gate.GateError, match="private origin marker"):
+        gate._load_manifest(manifest_path.read_bytes())
+
+
+def _git(root: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+
+
+def _init_repo(root: Path, manifest: dict) -> None:
+    _git(root, "init", "-q")
+    _git(root, "config", "user.email", "test@example.invalid")
+    _git(root, "config", "user.name", "Content Gate Test")
+    manifest_path = root / gate.PROVENANCE_PATH
+    manifest_path.parent.mkdir(parents=True)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    _git(root, "add", ".")
+    _git(root, "commit", "-qm", "base")
+
+
+def test_staged_scan_checks_staged_blob_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    manifest = {
+        "schema_version": 1,
+        "status": "synthetic_only",
+        "purpose": "test fixture",
+        "files": {},
+    }
+    _init_repo(root, manifest)
+    media = root / "tests" / "fixtures" / "audio" / "new-capture.wav"
+    media.parent.mkdir(parents=True)
+    media.write_bytes(b"unapproved")
+    _git(root, "add", str(media))
+    original_root = gate.REPO_ROOT
+    monkeypatch.setattr(gate, "REPO_ROOT", root)
+    try:
+        failures = gate.scan_staged()
+    finally:
+        monkeypatch.setattr(gate, "REPO_ROOT", original_root)
+    assert any("denied without synthetic provenance" in failure for failure in failures)
+
+
+def test_revision_scan_catches_media_added_then_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    media_path = "tests/fixtures/recordings/private.wav"
+    content = b"private recording bytes"
+    _init_repo(root, _manifest("scripts/fixtures/audio/synthetic.wav", b"unused"))
+    media = root / media_path
+    media.parent.mkdir(parents=True)
+    media.write_bytes(content)
+    _git(root, "add", media_path)
+    _git(root, "commit", "-qm", "fixture")
+    media.unlink()
+    _git(root, "add", "-u")
+    _git(root, "commit", "-qm", "remove fixture")
+    original_root = gate.REPO_ROOT
+    monkeypatch.setattr(gate, "REPO_ROOT", root)
+    try:
+        failures = gate.scan_revision_range("HEAD~2..HEAD")
+    finally:
+        monkeypatch.setattr(gate, "REPO_ROOT", original_root)
+    assert any("private.wav" in failure for failure in failures)

@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""Reject checked-in recordings and unapproved fixture media.
+
+This is a provenance gate, not a semantic PII detector.  It never decodes
+audio or attempts to infer whether speech contains a person's words.  Audio
+and video are denied by default; a checked-in fixture is permitted only when
+its exact SHA-256 and synthetic origin are recorded in the strict provenance
+manifest.  Text/session-path checks protect the common raw-export shapes, but
+credential and source-text scanning remains the responsibility of a dedicated
+secret scanner and human review.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PROVENANCE_PATH = "scripts/fixtures/audio-provenance.json"
+
+MEDIA_SUFFIXES = frozenset(
+    {
+        ".aac",
+        ".aiff",
+        ".caf",
+        ".flac",
+        ".m4a",
+        ".mka",
+        ".mkv",
+        ".mov",
+        ".mp3",
+        ".mp4",
+        ".oga",
+        ".ogg",
+        ".opus",
+        ".wav",
+        ".webm",
+    }
+)
+TEXT_FIXTURE_SUFFIXES = frozenset({".csv", ".json", ".jsonl", ".srt", ".txt", ".vtt"})
+FIXTURE_PARTS = frozenset({"fixture", "fixtures", "recordings", "logs", ".logs"})
+SENSITIVE_FIXTURE_TOKENS = (
+    "call",
+    "live_bridge",
+    "record",
+    "recorded",
+    "recording",
+    "recordings",
+    "session",
+    "sessions",
+    "transcript",
+    "transcripts",
+    "metric",
+    "metrics",
+    "log",
+    "logs",
+)
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+PRIVATE_ORIGIN_MARKERS = (
+    ".logs/",
+    "real-hardware",
+    "real hardware",
+    "hardware-captured",
+    "hardware captured",
+    "recorded baseline",
+    "personal recording",
+)
+ALLOWED_ENTRY_KEYS = frozenset(
+    {
+        "kind",
+        "label",
+        "source",
+        "generator",
+        "description",
+        "text",
+        "transform",
+        "sha256",
+    }
+)
+REQUIRED_ENTRY_KEYS = frozenset({"kind", "label", "source", "generator", "sha256"})
+
+
+class GateError(Exception):
+    """A repository content policy violation."""
+
+
+def _git(*args: str, input_text: str | None = None) -> str:
+    result = subprocess.run(
+        ["git", *args],
+        cwd=REPO_ROOT,
+        input=input_text,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode:
+        detail = result.stderr.strip() or "git command failed"
+        raise GateError(detail)
+    return result.stdout
+
+
+def _path_is_fixture(path: str) -> bool:
+    parts = {part.lower() for part in PurePosixPath(path).parts}
+    return bool(parts & FIXTURE_PARTS)
+
+
+def _is_sensitive_text_path(path: str) -> bool:
+    pure = PurePosixPath(path)
+    if pure.suffix.lower() not in TEXT_FIXTURE_SUFFIXES or not _path_is_fixture(path):
+        return False
+    normalized = re.sub(r"[^a-z0-9]+", "_", path.lower()).strip("_")
+    tokens = set(normalized.split("_"))
+    return "live_bridge" in normalized or bool(tokens & set(SENSITIVE_FIXTURE_TOKENS))
+
+
+def _is_media_path(path: str) -> bool:
+    return PurePosixPath(path).suffix.lower() in MEDIA_SUFFIXES
+
+
+def _read_blob(path: str) -> bytes:
+    return subprocess.run(
+        ["git", "show", path],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        check=True,
+    ).stdout
+
+
+def _load_manifest(blob: bytes | None = None) -> dict[str, dict[str, Any]]:
+    try:
+        raw = (
+            json.loads(blob.decode("utf-8"))
+            if blob is not None
+            else json.loads((REPO_ROOT / PROVENANCE_PATH).read_text(encoding="utf-8"))
+        )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise GateError(f"{PROVENANCE_PATH}: invalid JSON manifest ({exc})") from exc
+
+    if not isinstance(raw, dict) or set(raw) != {
+        "schema_version",
+        "status",
+        "purpose",
+        "files",
+    }:
+        raise GateError(
+            f"{PROVENANCE_PATH}: expected schema_version, status, purpose, and files"
+        )
+    if raw["schema_version"] != 1 or raw["status"] != "synthetic_only":
+        raise GateError(f"{PROVENANCE_PATH}: only schema 1 synthetic_only is allowed")
+    if not isinstance(raw["purpose"], str) or not raw["purpose"].strip():
+        raise GateError(f"{PROVENANCE_PATH}: purpose must be non-empty text")
+    files = raw["files"]
+    if not isinstance(files, dict):
+        raise GateError(
+            f"{PROVENANCE_PATH}: files must be an object keyed by repository path"
+        )
+
+    validated: dict[str, dict[str, Any]] = {}
+    for path, entry in files.items():
+        if not isinstance(path, str) or not path or Path(path).is_absolute():
+            raise GateError(f"{PROVENANCE_PATH}: invalid media path entry")
+        normalized = PurePosixPath(path).as_posix()
+        if normalized != path or ".." in PurePosixPath(path).parts:
+            raise GateError(
+                f"{PROVENANCE_PATH}: media paths must be normalized: {path}"
+            )
+        if not isinstance(entry, dict) or not set(entry) >= REQUIRED_ENTRY_KEYS:
+            raise GateError(f"{PROVENANCE_PATH}: incomplete provenance for {path}")
+        if set(entry) - ALLOWED_ENTRY_KEYS:
+            raise GateError(f"{PROVENANCE_PATH}: unknown provenance field for {path}")
+        if entry["kind"] != "synthetic" or not isinstance(entry["label"], str):
+            raise GateError(f"{PROVENANCE_PATH}: {path} is not marked synthetic")
+        if (
+            not isinstance(entry["source"], str)
+            or not entry["source"].strip()
+            or not isinstance(entry["generator"], str)
+            or not entry["generator"].strip()
+        ):
+            raise GateError(
+                f"{PROVENANCE_PATH}: {path} needs source and generator text"
+            )
+        if any(
+            key in entry and not isinstance(entry[key], str)
+            for key in ("description", "transform")
+        ):
+            raise GateError(
+                f"{PROVENANCE_PATH}: optional provenance text is invalid for {path}"
+            )
+        digest = entry["sha256"]
+        if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
+            raise GateError(f"{PROVENANCE_PATH}: invalid SHA-256 for {path}")
+        provenance_text = " ".join(str(value).lower() for value in entry.values())
+        if any(marker in provenance_text for marker in PRIVATE_ORIGIN_MARKERS):
+            raise GateError(f"{PROVENANCE_PATH}: private origin marker for {path}")
+        if not _is_media_path(path):
+            raise GateError(f"{PROVENANCE_PATH}: non-media path listed: {path}")
+        validated[path] = entry
+    return validated
+
+
+def _check_blob(
+    path: str, content: bytes, manifest: dict[str, dict[str, Any]]
+) -> str | None:
+    if _is_sensitive_text_path(path):
+        return f"sensitive fixture path is not permitted: {path}"
+    if not _is_media_path(path):
+        return None
+    entry = manifest.get(path)
+    if entry is None:
+        return f"media is denied without synthetic provenance: {path}"
+    if entry.get("kind") != "synthetic":
+        return f"media provenance is not synthetic: {path}"
+    digest = hashlib.sha256(content).hexdigest()
+    if digest != entry["sha256"]:
+        return f"media hash does not match synthetic provenance: {path}"
+    return None
+
+
+def scan_staged() -> list[str]:
+    """Scan added/changed staged blobs, including staged media bytes."""
+    staged = _git("diff", "--cached", "--name-only", "--diff-filter=ACMR").splitlines()
+    try:
+        manifest_blob = _read_blob(f":{PROVENANCE_PATH}")
+    except subprocess.CalledProcessError as exc:
+        raise GateError(
+            f"{PROVENANCE_PATH} must be tracked in the index for staged scans"
+        ) from exc
+    manifest = _load_manifest(manifest_blob)
+    failures = []
+    for path in staged:
+        try:
+            content = _read_blob(f":{path}")
+        except subprocess.CalledProcessError as exc:
+            raise GateError(f"cannot read staged blob: {path}") from exc
+        failure = _check_blob(path, content, manifest)
+        if failure:
+            failures.append(failure)
+    return failures
+
+
+def scan_revision_range(revision_range: str) -> list[str]:
+    """Scan every blob reachable from a revision expression.
+
+    ``git rev-list --objects`` includes blobs from intermediate commits, so a
+    recording added and deleted during a push is still checked.
+    """
+    try:
+        manifest_blob = _read_blob(f"HEAD:{PROVENANCE_PATH}")
+    except subprocess.CalledProcessError as exc:
+        raise GateError(f"{PROVENANCE_PATH} is missing from HEAD") from exc
+    manifest = _load_manifest(manifest_blob)
+    failures = []
+    seen: set[tuple[str, str]] = set()
+    for line in _git("rev-list", "--objects", revision_range).splitlines():
+        object_id, separator, path = line.partition(" ")
+        if not separator or not path or (object_id, path) in seen:
+            continue
+        seen.add((object_id, path))
+        object_type = subprocess.run(
+            ["git", "cat-file", "-t", object_id],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            check=True,
+        ).stdout.strip()
+        if object_type != b"blob":
+            continue
+        content = subprocess.run(
+            ["git", "cat-file", "blob", object_id],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            check=True,
+        ).stdout
+        failure = _check_blob(path, content, manifest)
+        if failure:
+            failures.append(failure)
+    return failures
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--staged-only", action="store_true")
+    mode.add_argument("--range", dest="revision_range")
+    args = parser.parse_args(argv)
+    try:
+        failures = (
+            scan_staged()
+            if args.staged_only
+            else scan_revision_range(args.revision_range)
+        )
+    except GateError as exc:
+        print(f"sensitive-content gate: {exc}", file=sys.stderr)
+        return 1
+    if failures:
+        for failure in failures:
+            print(f"sensitive-content gate: {failure}", file=sys.stderr)
+        return 1
+    print("sensitive-content gate: passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

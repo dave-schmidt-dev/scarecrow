@@ -1,8 +1,8 @@
 {
-  "_comment": "Task A0.3 (Cluster 2) pinned reproducibility fixture -- a checked-in, byte-identical copy of 3 clips from the gitignored .logs/aec-corpus/ harvest (verified via `shasum -a 256` at commit time). Per-clip ground-truth labels for the AEC hallucination-efficacy corpus (Phase C). EXPECTED_SILENCE = cleaned audio should contain no near-end speech, so any non-empty STT output is a hallucination fragment. EXPECTED_SPEECH = near-end talker present, transcript expected. Source-harvested 2026-07-31; run 2 (near-only, aec-corpus-20260731T164151.wav) was a 44-byte empty file in the source harvest (AEC never started that session) and is intentionally omitted here, matching the loader's zero-frame skip. See scripts/fixtures/aec-corpus/README.md for the validity rule and recorded baseline numbers.",
+  "_comment": "Synthetic reproducibility fixture. All clips are generated without hardware recordings or personal content; see scripts/fixtures/audio-provenance.json. EXPECTED_SILENCE contains deterministic non-speech tones. EXPECTED_SPEECH contains a neutral offline TTS sentence made specifically for this test corpus. No efficacy baseline is claimed from these fixtures.",
   "labels": {
-    "aec-corpus-20260731T164023.wav": "EXPECTED_SILENCE",
-    "aec-corpus-20260731T164309.wav": "EXPECTED_SPEECH",
-    "aec-corpus-20260731T164411.wav": "EXPECTED_SILENCE"
+    "synthetic-silence-steady.wav": "EXPECTED_SILENCE",
+    "synthetic-speech-neutral.wav": "EXPECTED_SPEECH",
+    "synthetic-silence-pulsed.wav": "EXPECTED_SILENCE"
   }
 }
