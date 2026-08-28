@@ -461,11 +461,9 @@ The iOS app targets iOS 26 (the shared framework remains at iOS 17). Its foregro
 
 #### Local native alpha handoff — 2026-08-25
 
-`b4684fa` plus the 2026-08-25 audio-worker repair is the current local-alpha
-baseline. The latest local evidence is the unsigned Mac gate (24 tests), iOS
-gate (24 tests), and Python suite (89/89 files). A signed Development build was
-installed and launched on the owner's physical iPhone; it is **not** a
-successful capture or CloudKit acceptance run.
+`6f2826c` is the current local-alpha baseline. The latest local evidence is the
+unsigned Mac gate (24 tests), iOS gate (24 tests), Python suite (89/89 files),
+and a successful Development-signed physical iPhone capture on 2026-08-28.
 
 Tapping Start Recording crashed immediately because the dedicated audio-worker
 timer reached the `@MainActor` speech engine: a closure formed inside the engine
@@ -473,9 +471,11 @@ inherits its isolation, so the first 10 ms tick tripped
 `dispatch_assert_queue`. The drain, conversion, WAV append, peak metering, and
 analyzer yield now live in the non-isolated `ScarecrowAudioWorker`, which owns
 the writer on its own serial queue; results re-enter the main actor only through
-`scarecrowOnMain`. The trap is reproduced and covered off-main in the iOS gate,
-but the repair has not yet run on the physical iPhone — prove a bounded physical
-recording from a replacement build before another alpha.
+`scarecrowOnMain`. The replacement build completed a 2026-08-28 physical run:
+157/157 tap buffers accepted, zero rejected, 251,146 samples written, live
+transcription visible, and full-screen presentation confirmed. This proves
+local foreground capture only; CloudKit, Mac import, and transcription receipt
+remain separate acceptance work.
 
 Native UI also remains below the TUI's operational surface: both clients are
 single-scroll layouts, the Mac duplicates a degraded recorder condition, and
@@ -483,9 +483,11 @@ the native apps do not yet expose complete recording, connection, input, or
 permission management. The reviewed design and fault evidence are in
 [`reports/2026-08-25-native-alpha-ux-mockups.html`](reports/2026-08-25-native-alpha-ux-mockups.html).
 Implement the adaptive Capture / Recordings / Inputs / Connections / Settings
-shell after the crash fix, rather than shrinking the existing cards. The iPhone
-letterboxed presentation is likely related to absent launch-screen metadata;
-confirm it from the replacement physical build before calling it fixed.
+shell rather than shrinking the existing cards. Owner feedback from the
+physical run adds one explicit requirement: the recording rail's center circle
+is the primary Start/Stop control, because the current Stop button falls below
+the growing transcript and requires scrolling. The replacement build's
+full-screen presentation confirms the launch-screen metadata repair.
 
 Each capture creates a sibling `.wav.incomplete` marker before audio starts. The marker remains through interruption, route change, suspension, or crash, and is cleared only after the worker flushes, patches, synchronizes, and closes the WAV. Recovery offers explicit resume, finalize, or discard; no reader may consume an artifact while its marker exists.
 
