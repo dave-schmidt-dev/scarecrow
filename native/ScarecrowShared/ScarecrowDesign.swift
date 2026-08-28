@@ -5,6 +5,30 @@ import SwiftUI
 
 /// Scarecrow design tokens and palette shared across iOS and macOS platforms.
 public enum ScarecrowDesign: Sendable {
+    /// The shared information architecture for both native shells.
+    public enum Destination: String, CaseIterable, Identifiable, Sendable {
+        case capture
+        case recordings
+        case inputs
+        case connections
+        case settings
+
+        public var id: String { rawValue }
+        public var title: String { rawValue.capitalized }
+        public var navigationIdentifier: String { "scarecrow.nav.\(rawValue)" }
+        public var pageIdentifier: String { "scarecrow.page.\(rawValue)" }
+
+        public var symbolName: String {
+            switch self {
+            case .capture: return "waveform"
+            case .recordings: return "tray.full"
+            case .inputs: return "mic"
+            case .connections: return "point.3.connected.trianglepath.dotted"
+            case .settings: return "gearshape"
+            }
+        }
+    }
+
     public enum Colors: Sendable {
         public static let backgroundHex = "#151716"
         public static let cardHex = "#20231F"
@@ -248,6 +272,75 @@ public struct ScarecrowSessionCard<Content: View>: View {
                     .stroke(Color.scarecrowSharedBorder.opacity(0.7), lineWidth: 1)
             )
             .clipShape(RoundedRectangle(cornerRadius: CGFloat(ScarecrowDesign.Metrics.cardCornerRadius)))
+    }
+}
+
+/// A fixed recording rail whose center control remains the primary Start/Stop
+/// action while scrollable transcript content grows behind it.
+public struct ScarecrowRecordingRail<Leading: View, Trailing: View>: View {
+    public let isRecording: Bool
+    public let isEnabled: Bool
+    public let elapsed: String
+    public let accessibilityIdentifier: String
+    private let action: () -> Void
+    private let leading: Leading
+    private let trailing: Trailing
+
+    public init(
+        isRecording: Bool,
+        isEnabled: Bool = true,
+        elapsed: String,
+        accessibilityIdentifier: String,
+        action: @escaping () -> Void,
+        @ViewBuilder leading: () -> Leading,
+        @ViewBuilder trailing: () -> Trailing
+    ) {
+        self.isRecording = isRecording
+        self.isEnabled = isEnabled
+        self.elapsed = elapsed
+        self.accessibilityIdentifier = accessibilityIdentifier
+        self.action = action
+        self.leading = leading()
+        self.trailing = trailing()
+    }
+
+    public var body: some View {
+        HStack(spacing: 18) {
+            leading
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            Button(action: action) {
+                VStack(spacing: 3) {
+                    Image(systemName: isRecording ? "stop.fill" : "record.circle")
+                        .font(.system(size: 20, weight: .bold))
+                    Text(isRecording ? "Stop" : "Start")
+                        .font(ScarecrowDesign.Typography.eyebrow)
+                }
+                .foregroundStyle(isRecording ? Color.scarecrowSharedBackground : Color.scarecrowSharedText)
+                .frame(width: 72, height: 72)
+                .background(isRecording ? Color.scarecrowSharedAccent : Color.scarecrowSharedCard)
+                .clipShape(Circle())
+                .overlay(Circle().stroke(Color.scarecrowSharedAccent, lineWidth: 2))
+            }
+            .buttonStyle(.plain)
+            .disabled(!isEnabled)
+            .opacity(isEnabled ? 1 : 0.45)
+            .frame(minWidth: 72, minHeight: 72)
+            .accessibilityIdentifier(accessibilityIdentifier)
+            .accessibilityLabel(isRecording ? "Stop recording" : "Start recording")
+            .accessibilityHint(isRecording ? "Stops and processes the current recording" : "Starts a new recording")
+            trailing
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, ScarecrowDesign.Metrics.standardPadding)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(Color.scarecrowSharedBorder.opacity(0.7))
+                .frame(height: 1)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityValue(elapsed)
     }
 }
 #endif

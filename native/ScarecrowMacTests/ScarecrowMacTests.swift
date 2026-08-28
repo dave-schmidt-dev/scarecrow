@@ -48,6 +48,11 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertTrue(model.status.contains("restart 2"))
         bridge.emitConnection(.degraded("venv missing"))
         XCTAssertEqual(model.errorMessage, "venv missing")
+        XCTAssertEqual(model.status, "Recorder unavailable")
+
+        bridge.emitConnection(.connected)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.status, "Local recorder ready")
     }
 
     func testFieldSignalVisibleFixturesCoverEveryRequiredState() {
@@ -67,6 +72,19 @@ final class ScarecrowMacTests: XCTestCase {
             XCTAssertFalse(state.defaultDetail.isEmpty)
             XCTAssertEqual(state.label, state.rawValue.uppercased())
         }
+    }
+
+    func testAdaptiveNavigationExposesEveryNativeDestination() {
+        XCTAssertEqual(
+            ScarecrowDesign.Destination.allCases.map(\.title),
+            ["Capture", "Recordings", "Inputs", "Connections", "Settings"])
+        XCTAssertEqual(
+            ScarecrowDesign.Destination.allCases.map(\.navigationIdentifier),
+            ["scarecrow.nav.capture", "scarecrow.nav.recordings", "scarecrow.nav.inputs", "scarecrow.nav.connections", "scarecrow.nav.settings"])
+        XCTAssertEqual(
+            ScarecrowDesign.Destination.allCases.map(\.pageIdentifier),
+            ["scarecrow.page.capture", "scarecrow.page.recordings", "scarecrow.page.inputs", "scarecrow.page.connections", "scarecrow.page.settings"])
+        XCTAssertTrue(ScarecrowDesign.Destination.allCases.allSatisfy { !$0.symbolName.isEmpty })
     }
 
     func testExactManifestThenChunkFetchAndTranscript() async throws {

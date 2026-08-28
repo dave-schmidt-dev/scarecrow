@@ -911,10 +911,18 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     private func apply(connection: ScarecrowBridgeConnectionState) {
         connectionState = connection
         switch connection {
-        case .disconnected: status = "Local recorder disconnected"
-        case .connecting: status = "Starting local recorder…"
-        case .connected: status = "Local recorder ready"
-        case .restarting(let attempt): status = "Recorder interrupted — restart \(attempt) of 3"
+        case .disconnected:
+            status = "Local recorder disconnected"
+            errorMessage = nil
+        case .connecting:
+            status = "Starting local recorder…"
+            errorMessage = nil
+        case .connected:
+            status = "Local recorder ready"
+            errorMessage = nil
+        case .restarting(let attempt):
+            status = "Recorder interrupted — restart \(attempt) of 3"
+            errorMessage = nil
         case .degraded(let reason):
             status = "Recorder unavailable"
             errorMessage = reason
@@ -947,28 +955,31 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
 public struct ScarecrowMacContentView: View {
     @ObservedObject private var model: ScarecrowLocalRecorderViewModel
     @State private var confirmsDiscard = false
+    @State private var selection: ScarecrowDesign.Destination? = .capture
 
     public init(model: ScarecrowLocalRecorderViewModel) { self.model = model }
 
     public var body: some View {
-        ZStack {
-            Color.scarecrowSharedBackground.ignoresSafeArea()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    header
-                    ScarecrowFieldSignalRail(state: fieldSignalState, detail: model.status)
-                    meters
-                    controls
-                    annotations
-                    transcript
-                    if let request = model.pendingDecision { decisionCard(request) }
-                    if let error = model.errorMessage {
-                        ScarecrowSessionCard { ScarecrowFieldSignalRail(state: .degraded, detail: error) }
-                    }
-                }
-                .padding(24)
+        NavigationSplitView {
+            List(ScarecrowDesign.Destination.allCases, selection: $selection) { destination in
+                Label(destination.title, systemImage: destination.symbolName)
+                    .tag(destination)
+                    .accessibilityIdentifier(destination.navigationIdentifier)
             }
+            .navigationTitle("Scarecrow")
+        } detail: {
+            Group {
+                switch selection ?? .capture {
+                case .capture: captureScreen
+                case .recordings: destinationScreen(.recordings, detail: "Completed and imported recordings appear here.")
+                case .inputs: inputsScreen
+                case .connections: connectionsScreen
+                case .settings: destinationScreen(.settings, detail: "Local recorder behavior and storage settings.")
+                }
+            }
+            .background(Color.scarecrowSharedBackground.ignoresSafeArea())
         }
+        .navigationSplitViewStyle(.balanced)
         .preferredColorScheme(.dark)
         .frame(minWidth: 720, minHeight: 620)
         .task { await model.connect() }
@@ -979,6 +990,112 @@ public struct ScarecrowMacContentView: View {
         } message: {
             Text("The local session will be moved to Scarecrow’s discarded recordings and cannot be resumed.")
         }
+    }
+
+    private var captureScreen: some View {
+        ZStack {
+            Color.scarecrowSharedBackground.ignoresSafeArea()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    header
+                    ScarecrowFieldSignalRail(state: fieldSignalState, detail: canonicalStatusDetail)
+                        .accessibilityIdentifier("canonical-recorder-status")
+                    controls
+                    annotations
+                    transcript
+                    if let request = model.pendingDecision { decisionCard(request) }
+                }
+                .padding(24)
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                recordingRail
+            }
+        }
+        .accessibilityIdentifier(ScarecrowDesign.Destination.capture.pageIdentifier)
+    }
+
+    private var recordingRail: some View {
+        ScarecrowRecordingRail(
+            isRecording: model.canStop,
+            isEnabled: model.canStart || model.canStop,
+            elapsed: formatElapsed(model.elapsed),
+            accessibilityIdentifier: "scarecrow.captureRing",
+            action: model.canStop ? model.stop : model.start
+        ) {
+            if model.canPause {
+                Button("Pause") { model.pause() }
+                    .buttonStyle(.bordered)
+                    .frame(minHeight: 44)
+                    .accessibilityIdentifier("pause")
+            } else if model.canResume {
+                Button("Resume") { model.resume() }
+                    .buttonStyle(.bordered)
+                    .frame(minHeight: 44)
+                    .accessibilityIdentifier("resume")
+            } else {
+                Text("FIELD SIGNAL")
+                    .font(ScarecrowDesign.Typography.eyebrow)
+                    .foregroundStyle(Color.scarecrowSharedAccent)
+            }
+        } trailing: {
+            Button("Discard", role: .destructive) { confirmsDiscard = true }
+                .disabled(!model.canStop)
+                .buttonStyle(.bordered)
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("discard")
+        }
+        .background(Color.scarecrowSharedBackground)
+        .accessibilityIdentifier("recording-rail")
+    }
+
+    private var inputsScreen: some View {
+        destinationContainer(.inputs) {
+            meters
+            ScarecrowSessionCard {
+                Text("Microphone and system-audio levels are reported by the local recorder bridge. System-owned permissions must be granted in macOS Settings.")
+                    .font(ScarecrowDesign.Typography.body)
+                    .foregroundStyle(Color.scarecrowSharedText.opacity(0.76))
+            }
+        }
+    }
+
+    private var connectionsScreen: some View {
+        destinationContainer(.connections) {
+            ScarecrowFieldSignalRail(state: fieldSignalState, detail: canonicalStatusDetail)
+                .accessibilityIdentifier("canonical-recorder-status")
+        }
+    }
+
+    private func destinationScreen(_ destination: ScarecrowDesign.Destination, detail: String) -> some View {
+        destinationContainer(destination) {
+            ScarecrowSessionCard {
+                Text(detail)
+                    .font(ScarecrowDesign.Typography.body)
+                    .foregroundStyle(Color.scarecrowSharedText.opacity(0.76))
+            }
+        }
+    }
+
+    private func destinationContainer<Content: View>(
+        _ destination: ScarecrowDesign.Destination,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                Label(destination.title, systemImage: destination.symbolName)
+                    .font(ScarecrowDesign.Typography.display)
+                    .foregroundStyle(Color.scarecrowSharedText)
+                content()
+                Spacer(minLength: 0)
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .accessibilityIdentifier(destination.pageIdentifier)
+    }
+
+    private var canonicalStatusDetail: String {
+        model.errorMessage ?? model.status
     }
 
     private var header: some View {
@@ -1005,19 +1122,9 @@ public struct ScarecrowMacContentView: View {
 
     private var controls: some View {
         ScarecrowSessionCard {
-            VStack(alignment: .leading, spacing: 12) {
-                TextField("Session name (optional)", text: $model.sessionName).textFieldStyle(.roundedBorder).accessibilityIdentifier("session-name")
-                HStack {
-                    Button("Start") { model.start() }.disabled(!model.canStart).accessibilityIdentifier("start")
-                    Button("Pause") { model.pause() }.disabled(!model.canPause).accessibilityIdentifier("pause")
-                    Button("Resume") { model.resume() }.disabled(!model.canResume).accessibilityIdentifier("resume")
-                    Button("Stop & Process") { model.stop() }.disabled(!model.canStop).accessibilityIdentifier("stop")
-                    Spacer()
-                    Button("Discard", role: .destructive) { confirmsDiscard = true }.disabled(!model.canStop).accessibilityIdentifier("discard")
-                }
-                .buttonStyle(.bordered)
-                .tint(Color.scarecrowSharedAccent)
-            }
+            TextField("Session name (optional)", text: $model.sessionName)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier("session-name")
         }
     }
 

@@ -25,6 +25,19 @@ final class ScarecrowiOSTests: XCTestCase {
         }
     }
 
+    func testAdaptiveNavigationExposesEveryNativeDestination() {
+        XCTAssertEqual(
+            ScarecrowDesign.Destination.allCases.map(\.title),
+            ["Capture", "Recordings", "Inputs", "Connections", "Settings"])
+        XCTAssertEqual(
+            ScarecrowDesign.Destination.allCases.map(\.navigationIdentifier),
+            ["scarecrow.nav.capture", "scarecrow.nav.recordings", "scarecrow.nav.inputs", "scarecrow.nav.connections", "scarecrow.nav.settings"])
+        XCTAssertEqual(
+            ScarecrowDesign.Destination.allCases.map(\.pageIdentifier),
+            ["scarecrow.page.capture", "scarecrow.page.recordings", "scarecrow.page.inputs", "scarecrow.page.connections", "scarecrow.page.settings"])
+        XCTAssertTrue(ScarecrowDesign.Destination.allCases.allSatisfy { !$0.symbolName.isEmpty })
+    }
+
     final class Account: ScarecrowiOSAccountProviding {
         var state: ScarecrowiOSAccountState
         init(_ state: ScarecrowiOSAccountState) { self.state = state }

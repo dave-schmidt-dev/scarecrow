@@ -539,15 +539,23 @@ public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUp
     }
 }
 
+private enum ScarecrowiOSRoot: Hashable {
+    case capture
+    case recordings
+    case more
+}
+
 public struct ScarecrowiOSContentView: View {
     @ObservedObject private var model: ScarecrowiOSViewModel
+    @State private var selection: ScarecrowiOSRoot = .capture
 
     public init(model: ScarecrowiOSViewModel) { self.model = model }
 
     public var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
+        TabView(selection: $selection) {
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
                     HStack(alignment: .top, spacing: 12) {
                         ScarecrowMark(size: 46)
                         VStack(alignment: .leading, spacing: 4) {
@@ -568,7 +576,6 @@ public struct ScarecrowiOSContentView: View {
                         state: fieldSignalState,
                         detail: fieldSignalDetail,
                         accessibilityIdentifier: "scarecrow.signalStatus")
-                    accessCard
                     captureCard
                     if let errorMessage = model.errorMessage {
                         ScarecrowSessionCard {
@@ -589,14 +596,77 @@ public struct ScarecrowiOSContentView: View {
                         }
                     }
                 }
-                .padding()
+                    .padding()
+                }
+                .scrollIndicators(.hidden)
+                .background(Color.scarecrowSharedBackground.ignoresSafeArea())
+                .navigationTitle("Capture")
+                .navigationBarTitleDisplayMode(.inline)
+                .safeAreaInset(edge: .bottom, spacing: 0) { recordingRail }
             }
-            .scrollIndicators(.hidden)
-            .background(Color.scarecrowSharedBackground.ignoresSafeArea())
-            .navigationTitle("Record")
-            .navigationBarTitleDisplayMode(.inline)
+            .accessibilityIdentifier(ScarecrowDesign.Destination.capture.pageIdentifier)
+            .tag(ScarecrowiOSRoot.capture)
+            .tabItem {
+                Label("Capture", systemImage: ScarecrowDesign.Destination.capture.symbolName)
+                    .accessibilityIdentifier(ScarecrowDesign.Destination.capture.navigationIdentifier)
+            }
+
+            recordingsScreen
+                .tag(ScarecrowiOSRoot.recordings)
+                .tabItem {
+                    Label("Recordings", systemImage: ScarecrowDesign.Destination.recordings.symbolName)
+                        .accessibilityIdentifier(ScarecrowDesign.Destination.recordings.navigationIdentifier)
+                }
+            moreScreen
+                .tag(ScarecrowiOSRoot.more)
+                .tabItem {
+                    Label("More", systemImage: "ellipsis.circle")
+                        .accessibilityIdentifier("scarecrow.nav.more")
+                }
         }
+        .tint(Color.scarecrowSharedAccent)
         .preferredColorScheme(.dark)
+    }
+
+    private var recordingRail: some View {
+        ScarecrowRecordingRail(
+            isRecording: model.captureState == .recording,
+            isEnabled: model.captureState == .recording || model.isReadyToRecord || isSuccessful,
+            elapsed: timerText,
+            accessibilityIdentifier: "scarecrow.captureRing",
+            action: primaryCaptureAction
+        ) {
+            if model.captureState == .recording {
+                Button(model.isRecordingPaused ? "Resume" : "Pause") {
+                    model.isRecordingPaused ? model.resumeRecording() : model.pauseRecording()
+                }
+                .buttonStyle(.bordered)
+                .tint(Color.scarecrowSharedAccent)
+                .frame(minHeight: 44)
+                .accessibilityIdentifier(model.isRecordingPaused
+                    ? "scarecrow.resumeRecording"
+                    : "scarecrow.pauseRecording")
+            } else {
+                Text("30 SEC MAX")
+                    .font(ScarecrowDesign.Typography.eyebrow)
+                    .foregroundStyle(Color.scarecrowSharedText.opacity(0.55))
+            }
+        } trailing: {
+            Text(timerText)
+                .font(.body.monospacedDigit())
+                .foregroundStyle(Color.scarecrowSharedText)
+        }
+        .background(Color.scarecrowSharedBackground)
+        .accessibilityIdentifier("scarecrow.recordingRail")
+    }
+
+    private func primaryCaptureAction() {
+        if model.captureState == .recording {
+            Task { await model.stopRecordingAndUpload() }
+        } else {
+            if isSuccessful { model.refreshForNewCapture() }
+            model.startRecording()
+        }
     }
 
     private var accessCard: some View {
@@ -641,7 +711,6 @@ public struct ScarecrowiOSContentView: View {
                         .font(ScarecrowDesign.Typography.eyebrow)
                         .foregroundStyle(Color.scarecrowSharedText.opacity(0.45))
                 }
-                captureRing
                 audioMeterDisplay
                 if model.isRecordingPaused {
                     liveTranscriptDisplay
@@ -649,42 +718,12 @@ public struct ScarecrowiOSContentView: View {
                     Text("Recording is paused.")
                         .font(ScarecrowDesign.Typography.body)
                         .foregroundStyle(Color.scarecrowSharedText.opacity(0.7))
-                    HStack(spacing: 10) {
-                        Button("Resume") {
-                            model.resumeRecording()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(Color.scarecrowSharedAccent)
-                        .accessibilityIdentifier("scarecrow.resumeRecording")
-
-                        Button("Stop recording") {
-                            Task { await model.stopRecordingAndUpload() }
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(Color.scarecrowSharedAccent)
-                        .accessibilityIdentifier("scarecrow.stopRecording")
-                    }
                 } else if model.captureState == .recording {
                     liveTranscriptDisplay
                     annotationsSection
                     Text("Stopping automatically sends this recording to iCloud.")
                         .font(ScarecrowDesign.Typography.body)
                         .foregroundStyle(Color.scarecrowSharedText.opacity(0.7))
-                    HStack(spacing: 10) {
-                        Button("Pause") {
-                            model.pauseRecording()
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(Color.scarecrowSharedAccent)
-                        .accessibilityIdentifier("scarecrow.pauseRecording")
-
-                        Button("Stop recording") {
-                            Task { await model.stopRecordingAndUpload() }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(Color.scarecrowSharedAccent)
-                        .accessibilityIdentifier("scarecrow.stopRecording")
-                    }
                 } else if model.captureState == .uploading {
                     Text(uploadStatus)
                         .font(ScarecrowDesign.Typography.body)
@@ -703,16 +742,10 @@ public struct ScarecrowiOSContentView: View {
                         state: .idle,
                         detail: "Sent to iCloud",
                         accessibilityIdentifier: "scarecrow.syncedStatus")
-                    Button("Record another") { model.refreshForNewCapture() }
-                        .buttonStyle(.bordered)
-                        .tint(Color.scarecrowSharedAccent)
-                        .accessibilityIdentifier("scarecrow.recordAnother")
                 } else {
-                    Button("Start recording") { model.startRecording() }
-                        .buttonStyle(.borderedProminent)
-                        .tint(Color.scarecrowSharedAccent)
-                        .disabled(!model.isReadyToRecord)
-                        .accessibilityIdentifier("scarecrow.startRecording")
+                    Text(model.isReadyToRecord ? "Use the center control to start." : "Resolve capture conditions in Inputs or Connections.")
+                        .font(ScarecrowDesign.Typography.body)
+                        .foregroundStyle(Color.scarecrowSharedText.opacity(0.7))
                 }
             }
         }
@@ -837,37 +870,6 @@ public struct ScarecrowiOSContentView: View {
         }
     }
 
-    private var captureRing: some View {
-        let isRecording = model.captureState == .recording && !model.isRecordingPaused
-        let fraction = isRecording
-            ? min(max(model.elapsedSeconds / ScarecrowiOSViewModel.maximumRecordingSeconds, 0.0), 1.0)
-            : 0.0
-        return ZStack {
-            Circle()
-                .stroke(Color.scarecrowSharedBackground, lineWidth: CGFloat(ScarecrowDesign.Metrics.ringLineWidth))
-            Circle()
-                .trim(from: 0, to: max(fraction, isRecording ? 0.02 : 0))
-                .stroke(Color.scarecrowSharedAccent, style: StrokeStyle(lineWidth: CGFloat(ScarecrowDesign.Metrics.ringLineWidth), lineCap: .round))
-                .rotationEffect(.degrees(-90))
-                .animation(.linear(duration: 0.1), value: fraction)
-            VStack(spacing: 4) {
-                Text(timerText)
-                    .font(ScarecrowDesign.Typography.metric)
-                    .foregroundStyle(Color.scarecrowSharedText)
-                Text(isRecording ? ScarecrowDesign.FieldSignalState.recording.label : ScarecrowDesign.FieldSignalState.idle.label)
-                    .font(ScarecrowDesign.Typography.eyebrow)
-                    .tracking(1.4)
-                    .foregroundStyle(isRecording ? Color.scarecrowSharedAccent : Color.scarecrowSharedText.opacity(0.6))
-            }
-        }
-        .frame(width: 220, height: 220)
-        .frame(maxWidth: .infinity)
-        .accessibilityElement(children: .ignore)
-        .accessibilityIdentifier("scarecrow.captureRing")
-        .accessibilityLabel(isRecording ? "Recording timer" : "Recording ready")
-        .accessibilityValue(timerText)
-    }
-
     private var fieldSignalState: ScarecrowDesign.FieldSignalState {
         switch model.captureState {
         case .idle:
@@ -908,8 +910,98 @@ public struct ScarecrowiOSContentView: View {
         case "savingManifest": return "Finishing up"
         case "complete": return "Sent to iCloud"
         default: return "Sending to iCloud"
+        }
     }
-}
+
+    private var isSuccessful: Bool {
+        if case .success = model.captureState { return true }
+        return false
+    }
+
+    private var recordingsScreen: some View {
+        NavigationStack {
+            destinationPage(.recordings, detail: "Sent recordings and transfers appear here after capture.")
+        }
+    }
+
+    private var moreScreen: some View {
+        NavigationStack {
+            List {
+                NavigationLink {
+                    inputsScreen
+                } label: {
+                    Label("Inputs", systemImage: ScarecrowDesign.Destination.inputs.symbolName)
+                        .accessibilityIdentifier(ScarecrowDesign.Destination.inputs.navigationIdentifier)
+                }
+                NavigationLink {
+                    connectionsScreen
+                } label: {
+                    Label("Connections", systemImage: ScarecrowDesign.Destination.connections.symbolName)
+                        .accessibilityIdentifier(ScarecrowDesign.Destination.connections.navigationIdentifier)
+                }
+                NavigationLink {
+                    settingsScreen
+                } label: {
+                    Label("Settings", systemImage: ScarecrowDesign.Destination.settings.symbolName)
+                        .accessibilityIdentifier(ScarecrowDesign.Destination.settings.navigationIdentifier)
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Color.scarecrowSharedBackground.ignoresSafeArea())
+            .navigationTitle("More")
+        }
+        .accessibilityIdentifier("scarecrow.page.more")
+    }
+
+    private var inputsScreen: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                destinationHeader(.inputs, detail: "Microphone permission and capture readiness.")
+                accessCard
+            }
+            .padding()
+        }
+        .background(Color.scarecrowSharedBackground.ignoresSafeArea())
+        .navigationTitle("Inputs")
+        .accessibilityIdentifier(ScarecrowDesign.Destination.inputs.pageIdentifier)
+    }
+
+    private var connectionsScreen: some View {
+        destinationPage(
+            .connections,
+            detail: model.accountState == .available
+                ? "iCloud Development is available on this iPhone."
+                : "iCloud needs attention before recordings can sync.")
+    }
+
+    private var settingsScreen: some View {
+        destinationPage(.settings, detail: "Recordings stop automatically at 30 seconds. Audio stays local until upload begins.")
+    }
+
+    private func destinationPage(_ destination: ScarecrowDesign.Destination, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 18) {
+            destinationHeader(destination, detail: detail)
+            Spacer()
+        }
+        .padding()
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Color.scarecrowSharedBackground.ignoresSafeArea())
+        .navigationTitle(destination.title)
+        .accessibilityIdentifier(destination.pageIdentifier)
+    }
+
+    private func destinationHeader(_ destination: ScarecrowDesign.Destination, detail: String) -> some View {
+        ScarecrowSessionCard {
+            VStack(alignment: .leading, spacing: 8) {
+                Label(destination.title, systemImage: destination.symbolName)
+                    .font(ScarecrowDesign.Typography.section)
+                    .foregroundStyle(Color.scarecrowSharedAccent)
+                Text(detail)
+                    .font(ScarecrowDesign.Typography.body)
+                    .foregroundStyle(Color.scarecrowSharedText.opacity(0.76))
+            }
+        }
+    }
 }
 
 private struct ScarecrowAccessRow: View {

@@ -480,6 +480,54 @@ def test_ios_audio_drain_path_is_not_main_actor_isolated() -> None:
     )
 
 
+def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
+    """Both native clients expose the reviewed shell and a stable primary control."""
+    design = DESIGN.read_text()
+    ios = IOS_APP.read_text()
+    mac = MAC_APP.read_text()
+
+    for destination in ("capture", "recordings", "inputs", "connections", "settings"):
+        assert f"case {destination}" in design
+    assert (
+        'public var navigationIdentifier: String { "scarecrow.nav.\\(rawValue)" }'
+        in design
+    )
+    assert (
+        'public var pageIdentifier: String { "scarecrow.page.\\(rawValue)" }' in design
+    )
+    assert "public struct ScarecrowRecordingRail" in design
+    assert ".frame(width: 72, height: 72)" in design
+    assert (
+        '.accessibilityLabel(isRecording ? "Stop recording" : "Start recording")'
+        in design
+    )
+
+    assert "TabView(selection: $selection)" in ios
+    assert ".tag(ScarecrowiOSRoot.capture)" in ios
+    assert ".tag(ScarecrowiOSRoot.recordings)" in ios
+    assert ".tag(ScarecrowiOSRoot.more)" in ios
+    assert ios.count("NavigationLink {") == 3
+    assert '"scarecrow.nav.more"' in ios
+    assert '"scarecrow.page.more"' in ios
+    assert ".tag(ScarecrowDesign.Destination.inputs)" not in ios
+    assert ".tag(ScarecrowDesign.Destination.connections)" not in ios
+    assert ".tag(ScarecrowDesign.Destination.settings)" not in ios
+    assert ".safeAreaInset(edge: .bottom" in ios
+    assert '"scarecrow.recordingRail"' in ios
+    assert 'accessibilityIdentifier: "scarecrow.captureRing"' in ios
+
+    assert "NavigationSplitView" in mac
+    assert ".safeAreaInset(edge: .bottom" in mac
+    assert '"recording-rail"' in mac
+    assert 'accessibilityIdentifier: "scarecrow.captureRing"' in mac
+    assert "destination.navigationIdentifier" in mac
+    assert "destination.pageIdentifier" in mac
+    assert "detail: canonicalStatusDetail" in mac
+    assert "if let error = model.errorMessage" not in mac, (
+        "A degraded bridge condition must not render a second error card."
+    )
+
+
 def test_gate_has_finite_timeout_and_project_argument() -> None:
     source = GATE.read_text()
     assert "timeout=" in source and "TimeoutExpired" in source
