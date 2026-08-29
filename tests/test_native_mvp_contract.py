@@ -605,6 +605,27 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert ".safeAreaInset(edge: .bottom" in ios
     assert '"scarecrow.recordingRail"' in ios
     assert 'accessibilityIdentifier: "scarecrow.captureRing"' in ios
+    root_view = ios[
+        ios.index("private func rootView(for destination:") : ios.index(
+            "private var recordingRail"
+        )
+    ]
+    capture_root = root_view[
+        root_view.index("case .capture:") : root_view.index("case .recordings:")
+    ]
+    full_viewport_frame = (
+        ".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)"
+    )
+    assert full_viewport_frame in capture_root, (
+        "Capture must explicitly own the full viewport while captureCard is empty "
+        "in idle and successful states."
+    )
+    assert capture_root.index(full_viewport_frame) < capture_root.index(
+        ".background(Color.scarecrowBackground"
+    ), (
+        "The full-viewport frame must contain Capture's background, or an empty "
+        "captureCard can still leave a collapsed background strip."
+    )
 
     assert "NavigationSplitView" in mac
     assert ".safeAreaInset(edge: .bottom" in mac

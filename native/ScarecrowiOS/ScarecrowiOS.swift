@@ -870,6 +870,10 @@ public struct ScarecrowiOSContentView: View {
                         .padding()
                     }
                     .scrollIndicators(.hidden)
+                    // `captureCard` is intentionally empty while idle or after a
+                    // successful delivery. Keep that empty viewport full-width so
+                    // the Capture tab cannot collapse to the card's intrinsic size.
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .background(Color.scarecrowBackground.ignoresSafeArea())
                     .safeAreaInset(edge: .bottom, spacing: 0) { recordingRail }
                 }
