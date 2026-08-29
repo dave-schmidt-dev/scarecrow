@@ -74,7 +74,7 @@ final class ScarecrowMacTests: XCTestCase {
         }
     }
 
-    func testAdaptiveNavigationExposesEveryNativeDestination() {
+    func testSharedDestinationMetadataDescribesAllCrossPlatformSurfaces() {
         XCTAssertEqual(
             ScarecrowDesign.Destination.allCases.map(\.title),
             ["Capture", "Recordings", "Inputs", "Connections", "Settings"])

@@ -724,115 +724,6 @@ public final class LiveScarecrowMacAccountProvider: ScarecrowMacAccountProviding
     }
 }
 
-private struct LegacyScarecrowMacContentView: View {
-    @ObservedObject private var model: ScarecrowMacViewModel
-
-    init(model: ScarecrowMacViewModel) { self.model = model }
-
-    public var body: some View {
-        ZStack {
-            Color.scarecrowSharedBackground.ignoresSafeArea()
-            VStack(alignment: .leading, spacing: 20) {
-                HStack(alignment: .top, spacing: 12) {
-                    ScarecrowMark(size: 46)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("FIELD SIGNAL")
-                            .font(ScarecrowDesign.Typography.eyebrow)
-                            .tracking(1.5)
-                            .foregroundStyle(Color.scarecrowSharedAccent)
-                        Text("Scarecrow Mac")
-                            .font(ScarecrowDesign.Typography.display)
-                            .foregroundStyle(Color.scarecrowSharedText)
-                        Text("A quiet receiver for the latest iCloud session.")
-                            .font(ScarecrowDesign.Typography.body)
-                            .foregroundStyle(Color.scarecrowSharedText.opacity(0.7))
-                    }
-                    Spacer()
-                    Button("Refresh") { model.refresh() }
-                        .buttonStyle(.bordered)
-                        .tint(Color.scarecrowSharedAccent)
-                        .accessibilityIdentifier("refresh")
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    ScarecrowFieldSignalRail(
-                        state: fieldSignalState,
-                        detail: fieldSignalDetail,
-                        accessibilityIdentifier: "scarecrow.signalStatus")
-                    Text(model.status)
-                        .font(.caption)
-                        .foregroundStyle(Color.scarecrowSharedText.opacity(0.55))
-                }
-                .accessibilityIdentifier("watch-status")
-
-                if model.progressFraction > 0, model.progressFraction < 1 {
-                    ProgressView(value: model.progressFraction)
-                        .tint(Color.scarecrowSharedAccent)
-                        .accessibilityIdentifier("scarecrow.processingProgress")
-                }
-
-                ScarecrowSessionCard {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack {
-                            Text("LATEST SESSION")
-                                .font(ScarecrowDesign.Typography.eyebrow)
-                                .tracking(1.2)
-                                .foregroundStyle(Color.scarecrowSharedText.opacity(0.62))
-                            Spacer()
-                            Text(model.lastRecordingAt == nil ? "PENDING" : "RECEIVED")
-                                .font(ScarecrowDesign.Typography.eyebrow)
-                                .tracking(1.1)
-                                .foregroundStyle(Color.scarecrowSharedAccent)
-                        }
-                        Text(model.transcript.isEmpty ? "No recording has arrived yet." : model.transcript)
-                            .font(ScarecrowDesign.Typography.body)
-                            .foregroundStyle(Color.scarecrowSharedText)
-                            .textSelection(.enabled)
-                            .accessibilityIdentifier("transcript")
-                        if let date = model.lastRecordingAt {
-                            Text("Last recording \(date.formatted(date: .abbreviated, time: .shortened))")
-                                .font(.caption)
-                                .foregroundStyle(Color.scarecrowSharedText.opacity(0.55))
-                        }
-                    }
-                    .accessibilityIdentifier("scarecrow.latestSessionCard")
-                }
-                if let errorMessage = model.errorMessage {
-                    ScarecrowSessionCard {
-                        ScarecrowFieldSignalRail(
-                            state: .error,
-                            detail: errorMessage,
-                            accessibilityIdentifier: "scarecrow.errorStatus")
-                    }
-                    .accessibilityIdentifier("error-message")
-                }
-                Spacer()
-            }
-            .padding(24)
-            .frame(minWidth: 520, minHeight: 340)
-        }
-        .preferredColorScheme(.dark)
-        .task { model.startMonitoring() }
-        .onDisappear { model.stopMonitoring() }
-    }
-
-    private var fieldSignalState: ScarecrowDesign.FieldSignalState {
-        switch model.status {
-        case "Monitoring paused": return .paused
-        case let status where status.contains("unavailable"): return .degraded
-        case let status where status.contains("Couldn’t"): return .interrupted
-        case "New recording found": return .processing
-        case let status where status.contains("Next iCloud check"): return .pending
-        case "Checking iCloud…": return .processing
-        default: return model.errorMessage != nil ? .error : (model.isMonitoring ? .idle : .pending)
-        }
-    }
-
-    private var fieldSignalDetail: String {
-        model.errorMessage ?? model.status
-    }
-}
-
 @MainActor
 public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public private(set) var connectionState: ScarecrowBridgeConnectionState = .disconnected
@@ -952,16 +843,401 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     }
 }
 
+public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
+    public enum Source: String, Sendable { case local = "Mac", phone = "iPhone" }
+
+    public let id: String
+    public let name: String
+    public let recordedAt: Date
+    public let source: Source
+    public let byteCount: Int64?
+
+    public init(id: String, name: String, recordedAt: Date, source: Source, byteCount: Int64?) {
+        self.id = id
+        self.name = name
+        self.recordedAt = recordedAt
+        self.source = source
+        self.byteCount = byteCount
+    }
+}
+
+/// Reads only completed local sessions and durably indexed phone imports.
+public struct ScarecrowMacRecordingCatalog: Sendable {
+    private struct ImportIndexEntry: Decodable {
+        let audioSHA256: String
+        let audioBytes: Int64
+        let directory: String
+        let eventsSHA256: String?
+        let eventsBytes: Int64?
+        let manifestDigest: String
+
+        private enum CodingKeys: String, CodingKey {
+            case audioSHA256 = "audio_sha256"
+            case audioBytes = "audio_bytes"
+            case directory
+            case eventsSHA256 = "events_sha256"
+            case eventsBytes = "events_bytes"
+            case manifestDigest = "manifest_digest"
+        }
+
+        private enum LegacyCodingKeys: String, CodingKey {
+            case audioSHA256
+            case audioBytes
+            case directory
+            case eventsSHA256
+            case eventsBytes
+            case manifestDigest
+        }
+
+        init(from decoder: Decoder) throws {
+            if let canonical = try? decoder.container(keyedBy: CodingKeys.self),
+               let audioSHA256 = try? canonical.decode(String.self, forKey: .audioSHA256),
+               let audioBytes = try? canonical.decode(Int64.self, forKey: .audioBytes),
+               let directory = try? canonical.decode(String.self, forKey: .directory),
+               let manifestDigest = try? canonical.decode(String.self, forKey: .manifestDigest) {
+                self.audioSHA256 = audioSHA256
+                self.audioBytes = audioBytes
+                self.directory = directory
+                self.eventsSHA256 = try canonical.decodeIfPresent(String.self, forKey: .eventsSHA256)
+                self.eventsBytes = try canonical.decodeIfPresent(Int64.self, forKey: .eventsBytes)
+                self.manifestDigest = manifestDigest
+                return
+            }
+
+            let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
+            audioSHA256 = try legacy.decode(String.self, forKey: .audioSHA256)
+            audioBytes = try legacy.decode(Int64.self, forKey: .audioBytes)
+            directory = try legacy.decode(String.self, forKey: .directory)
+            eventsSHA256 = try legacy.decodeIfPresent(String.self, forKey: .eventsSHA256)
+            eventsBytes = try legacy.decodeIfPresent(Int64.self, forKey: .eventsBytes)
+            manifestDigest = try legacy.decode(String.self, forKey: .manifestDigest)
+        }
+    }
+    private struct IndexedPhoneRecording {
+        let sessionID: String
+        let entry: ImportIndexEntry
+    }
+
+    private let recordingsDirectory: URL
+
+    public init(recordingsDirectory: URL) {
+        self.recordingsDirectory = recordingsDirectory
+    }
+
+    public func load() throws -> [ScarecrowMacRecordingRow] {
+        guard isDirectory(recordingsDirectory) else { return [] }
+        let indexedPhoneDirectories = try phoneDirectories()
+        let candidates = try FileManager.default.contentsOfDirectory(
+            at: recordingsDirectory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )
+        return candidates.compactMap { directory in
+            guard !directory.lastPathComponent.hasPrefix("."), isDirectory(directory) else { return nil }
+            if let indexed = indexedPhoneDirectories[directory.lastPathComponent] {
+                return phoneRow(directory, indexed: indexed)
+            }
+            return localRow(directory)
+        }.sorted { left, right in
+            if left.recordedAt != right.recordedAt { return left.recordedAt > right.recordedAt }
+            return left.name < right.name
+        }
+    }
+
+    private func phoneDirectories() throws -> [String: IndexedPhoneRecording] {
+        let indexURL = recordingsDirectory.appendingPathComponent(".native-import-index.json")
+        guard isRegularFile(indexURL) else { return [:] }
+        let data = try Data(contentsOf: indexURL, options: .mappedIfSafe)
+        guard data.count <= 4 * 1_024 * 1_024 else { return [:] }
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw ScarecrowCloudError.invalidRecord("native import index root is not an object")
+        }
+        let decoder = JSONDecoder()
+        return object.reduce(into: [:]) { result, item in
+            let (sessionID, value) = item
+            guard let entryData = try? JSONSerialization.data(withJSONObject: value),
+                  let entry = try? decoder.decode(ImportIndexEntry.self, from: entryData) else {
+                ScarecrowLog.shared.warning(
+                    ScarecrowLogCategory.importer,
+                    "Skipping unreadable catalog index entry for \(sessionID)")
+                return
+            }
+            guard entry.directory == URL(fileURLWithPath: entry.directory).lastPathComponent,
+                  !entry.directory.hasPrefix(".") else { return }
+            result[entry.directory] = .init(sessionID: sessionID, entry: entry)
+        }
+    }
+
+    private func phoneRow(_ directory: URL, indexed: IndexedPhoneRecording) -> ScarecrowMacRecordingRow? {
+        let receiptURL = directory.appendingPathComponent("phone_import.json")
+        let audioURL = directory.appendingPathComponent("audio.wav")
+        let transcriptURL = directory.appendingPathComponent("transcript.jsonl")
+        guard isRegularFile(receiptURL), isRegularFile(audioURL), isRegularFile(transcriptURL),
+              let data = try? Data(contentsOf: receiptURL, options: .mappedIfSafe),
+              data.count <= 256 * 1_024,
+              let receipt = try? PhoneImportReceipt.decodeCanonical(data),
+              receipt.status == "imported",
+              receipt.sessionID == indexed.sessionID,
+              receipt.manifestDigest == indexed.entry.manifestDigest,
+              receipt.audioSHA256 == indexed.entry.audioSHA256,
+              receipt.audioByteCount == indexed.entry.audioBytes,
+              receipt.eventsSHA256 == indexed.entry.eventsSHA256,
+              receipt.eventsByteCount == indexed.entry.eventsBytes,
+              regularFileByteCount(audioURL) == receipt.audioByteCount,
+              regularFileByteCount(transcriptURL) == (receipt.eventsByteCount ?? 0) else { return nil }
+        let byteCount = safeDirectoryByteCount(directory)
+        return .init(
+            id: directory.lastPathComponent,
+            name: directory.lastPathComponent,
+            recordedAt: receipt.importedAt,
+            source: .phone,
+            byteCount: byteCount
+        )
+    }
+
+    private func localRow(_ directory: URL) -> ScarecrowMacRecordingRow? {
+        let name = directory.lastPathComponent
+        guard !name.hasSuffix("_phone"),
+              let recordedAt = timestamp(from: name),
+              !FileManager.default.fileExists(atPath: directory.appendingPathComponent(".active").path),
+              isRegularFile(directory.appendingPathComponent("transcript.jsonl")) else { return nil }
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ), files.contains(where: { file in
+            let filename = file.lastPathComponent.lowercased()
+            return isRegularFile(file)
+                && filename.hasPrefix("audio")
+                && (filename.hasSuffix(".wav") || filename.hasSuffix(".flac"))
+                && !filename.hasSuffix(".incomplete")
+                && !filename.hasSuffix(".partial")
+        }), !files.contains(where: { $0.lastPathComponent.hasSuffix(".incomplete") }) else { return nil }
+        return .init(
+            id: name,
+            name: name,
+            recordedAt: recordedAt,
+            source: .local,
+            byteCount: safeDirectoryByteCount(directory)
+        )
+    }
+
+    private func timestamp(from name: String) -> Date? {
+        guard name.count >= 19 else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+        return formatter.date(from: String(name.prefix(19)))
+    }
+
+    private func safeDirectoryByteCount(_ directory: URL) -> Int64? {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else { return nil }
+        var total: Int64 = 0
+        for file in files where isRegularFile(file) {
+            var info = stat()
+            guard lstat(file.path, &info) == 0, info.st_size >= 0,
+                  total <= Int64.max - info.st_size else { return nil }
+            total += info.st_size
+        }
+        return total
+    }
+
+    private func isDirectory(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR
+    }
+
+    private func isRegularFile(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG
+    }
+
+    private func regularFileByteCount(_ url: URL) -> Int64? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size >= 0 else { return nil }
+        return info.st_size
+    }
+}
+
+@MainActor
+public final class ScarecrowMacRecordingsViewModel: ObservableObject {
+    @Published public private(set) var rows: [ScarecrowMacRecordingRow] = []
+    @Published public private(set) var isRefreshing = false
+    @Published public private(set) var errorMessage: String?
+    private let catalog: ScarecrowMacRecordingCatalog
+
+    public init(recordingsDirectory: URL) {
+        self.catalog = ScarecrowMacRecordingCatalog(recordingsDirectory: recordingsDirectory)
+    }
+
+    public func refresh() {
+        isRefreshing = true
+        errorMessage = nil
+        let catalog = catalog
+        Task {
+            do {
+                rows = try await Task.detached { try catalog.load() }.value
+            } catch {
+                errorMessage = "Recordings could not be refreshed."
+            }
+            isRefreshing = false
+        }
+    }
+}
+
+@MainActor
+public final class ScarecrowMacNearbyViewModel: ObservableObject {
+    public enum State: Equatable { case notPaired, pairing, confirming(String), paired, deniedOrUnavailable(String) }
+
+    @Published public private(set) var state: State = .notPaired
+    @Published public private(set) var status = "No iPhone paired"
+    @Published public private(set) var pairedAt: Date?
+    @Published public private(set) var lastSeenAt: Date?
+    @Published public private(set) var peerInstallID: String?
+    private let keychain: ScarecrowNearbyKeychain
+    private let pairingServer: ScarecrowNearbyPairingServer
+    private let recordingsDirectory: URL
+    private let onRecordingCommitted: @MainActor @Sendable () -> Void
+    private var receiver: ScarecrowNearbyReceiver?
+    private var approval: CheckedContinuation<Bool, Never>?
+    private var foregroundEligible = false
+
+    public init(
+        keychain: ScarecrowNearbyKeychain = .init(service: "com.zerodelta.scarecrow.mac.nearby"),
+        recordingsDirectory: URL? = nil,
+        onRecordingCommitted: @escaping @MainActor @Sendable () -> Void = {}
+    ) {
+        self.keychain = keychain
+        self.pairingServer = ScarecrowNearbyPairingServer(keychain: keychain)
+        self.recordingsDirectory = recordingsDirectory
+            ?? URL(fileURLWithPath: ProcessInfo.processInfo.environment["SCARECROW_DEFAULT_RECORDINGS_DIR"]
+                ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("recordings").path)
+        self.onRecordingCommitted = onRecordingCommitted
+        refreshPairState()
+    }
+
+    public func setForegroundEligible(_ eligible: Bool) {
+        foregroundEligible = eligible
+        if !eligible {
+            approval?.resume(returning: false); approval = nil
+            pairingServer.stop()
+        }
+        reconcileTransferListener()
+    }
+
+    public func startPairing() {
+        approval?.resume(returning: false); approval = nil
+        receiver?.stop(); receiver = nil
+        state = .pairing
+        status = "Opening a two-minute pairing window"
+        do {
+            try pairingServer.start(
+                onStatus: { [weak self] message in self?.status = message },
+                approval: { [weak self] code in
+                    guard let self else { return false }
+                    self.state = .confirming(code)
+                    return await withCheckedContinuation { self.approval = $0 }
+                },
+                onPaired: { [weak self] pair in
+                    self?.applyPair(pair)
+                    self?.reconcileTransferListener()
+                })
+        } catch {
+            state = .deniedOrUnavailable(error.localizedDescription)
+            status = error.localizedDescription
+        }
+    }
+
+    public func confirm() { approval?.resume(returning: true); approval = nil }
+    public func deny() { approval?.resume(returning: false); approval = nil }
+
+    public func forget() {
+        approval?.resume(returning: false); approval = nil
+        pairingServer.stop(); receiver?.stop(); receiver = nil
+        if let pairs = try? keychain.loadPairs() { pairs.forEach { ScarecrowNearbyContactStore.remove(pairID: $0.pairID); try? keychain.removePair($0.pairID) } }
+        state = .notPaired
+        pairedAt = nil
+        lastSeenAt = nil
+        peerInstallID = nil
+        status = "Pair forgotten. Nearby credentials were removed."
+    }
+
+    public func refresh() {
+        refreshPairState()
+    }
+
+    private func refreshPairState() {
+        if let pair = try? keychain.selectedPair() {
+            applyPair(pair)
+            status = "Paired. Direct listener starts only while Scarecrow is active."
+        } else {
+            pairedAt = nil
+            lastSeenAt = nil
+            peerInstallID = nil
+        }
+    }
+
+    private func applyPair(_ pair: ScarecrowNearbyPairRecord) {
+        state = .paired
+        pairedAt = pair.pairedAt
+        lastSeenAt = ScarecrowNearbyContactStore.lastSeen(pairID: pair.pairID)
+        peerInstallID = pair.peerInstallID
+    }
+
+    private func reconcileTransferListener() {
+        receiver?.stop(); receiver = nil
+        guard foregroundEligible, let pair = try? keychain.selectedPair() else {
+            if state == .paired { status = "Paired; direct transfers paused while Scarecrow is not active." }
+            return
+        }
+        do {
+            let receiver = ScarecrowNearbyReceiver(
+                pair: pair,
+                identity: try keychain.loadOrCreateIdentity(),
+                committer: ScarecrowMacCanonicalCommitter(recordingsDirectory: recordingsDirectory),
+                onStatus: { [weak self] message in Task { @MainActor in self?.status = message } },
+                onCommitted: { [weak self] in
+                    Task { @MainActor in self?.onRecordingCommitted() }
+                })
+            try receiver.start()
+            self.receiver = receiver
+        } catch {
+            state = .deniedOrUnavailable(error.localizedDescription)
+            status = error.localizedDescription
+        }
+    }
+}
+
 public struct ScarecrowMacContentView: View {
     @ObservedObject private var model: ScarecrowLocalRecorderViewModel
+    @StateObject private var nearby: ScarecrowMacNearbyViewModel
+    @StateObject private var recordings: ScarecrowMacRecordingsViewModel
+    @Environment(\.scenePhase) private var scenePhase
     @State private var confirmsDiscard = false
     @State private var selection: ScarecrowDesign.Destination? = .capture
 
-    public init(model: ScarecrowLocalRecorderViewModel) { self.model = model }
+    public init(model: ScarecrowLocalRecorderViewModel, recordingsDirectory: URL? = nil) {
+        self.model = model
+        let directory = recordingsDirectory
+            ?? URL(fileURLWithPath: ProcessInfo.processInfo.environment["SCARECROW_DEFAULT_RECORDINGS_DIR"]
+                ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("recordings").path)
+        let recordingsModel = ScarecrowMacRecordingsViewModel(recordingsDirectory: directory)
+        _recordings = StateObject(wrappedValue: recordingsModel)
+        _nearby = StateObject(wrappedValue: ScarecrowMacNearbyViewModel(
+            recordingsDirectory: directory,
+            onRecordingCommitted: { [weak recordingsModel] in recordingsModel?.refresh() }
+        ))
+    }
 
     public var body: some View {
         NavigationSplitView {
-            List(ScarecrowDesign.Destination.allCases, selection: $selection) { destination in
+            List(ScarecrowDesign.Destination.allCases.filter { $0 != .connections }, selection: $selection) { destination in
                 Label(destination.title, systemImage: destination.symbolName)
                     .tag(destination)
                     .accessibilityIdentifier(destination.navigationIdentifier)
@@ -971,18 +1247,21 @@ public struct ScarecrowMacContentView: View {
             Group {
                 switch selection ?? .capture {
                 case .capture: captureScreen
-                case .recordings: destinationScreen(.recordings, detail: "Completed and imported recordings appear here.")
+                case .recordings: recordingsScreen
                 case .inputs: inputsScreen
-                case .connections: connectionsScreen
-                case .settings: destinationScreen(.settings, detail: "Local recorder behavior and storage settings.")
+                case .connections: settingsScreen
+                case .settings: settingsScreen
                 }
             }
-            .background(Color.scarecrowSharedBackground.ignoresSafeArea())
+            .background(Color.scarecrowBackground.ignoresSafeArea())
         }
         .navigationSplitViewStyle(.balanced)
         .preferredColorScheme(.dark)
         .frame(minWidth: 720, minHeight: 620)
         .task { await model.connect() }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            nearby.setForegroundEligible(phase == .active)
+        }
         .onDisappear { model.disconnect() }
         .alert("Discard this recording?", isPresented: $confirmsDiscard) {
             Button("Keep Recording", role: .cancel) {}
@@ -994,7 +1273,7 @@ public struct ScarecrowMacContentView: View {
 
     private var captureScreen: some View {
         ZStack {
-            Color.scarecrowSharedBackground.ignoresSafeArea()
+            Color.scarecrowBackground.ignoresSafeArea()
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     header
@@ -1025,26 +1304,26 @@ public struct ScarecrowMacContentView: View {
             if model.canPause {
                 Button("Pause") { model.pause() }
                     .buttonStyle(.bordered)
-                    .frame(minHeight: 44)
+                    .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
                     .accessibilityIdentifier("pause")
             } else if model.canResume {
                 Button("Resume") { model.resume() }
                     .buttonStyle(.bordered)
-                    .frame(minHeight: 44)
+                    .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
                     .accessibilityIdentifier("resume")
             } else {
                 Text("FIELD SIGNAL")
                     .font(ScarecrowDesign.Typography.eyebrow)
-                    .foregroundStyle(Color.scarecrowSharedAccent)
+                    .foregroundStyle(Color.scarecrowAccent)
             }
         } trailing: {
             Button("Discard", role: .destructive) { confirmsDiscard = true }
                 .disabled(!model.canStop)
                 .buttonStyle(.bordered)
-                .frame(minHeight: 44)
+                .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
                 .accessibilityIdentifier("discard")
         }
-        .background(Color.scarecrowSharedBackground)
+        .background(Color.scarecrowBackground)
         .accessibilityIdentifier("recording-rail")
     }
 
@@ -1054,26 +1333,128 @@ public struct ScarecrowMacContentView: View {
             ScarecrowSessionCard {
                 Text("Microphone and system-audio levels are reported by the local recorder bridge. System-owned permissions must be granted in macOS Settings.")
                     .font(ScarecrowDesign.Typography.body)
-                    .foregroundStyle(Color.scarecrowSharedText.opacity(0.76))
+                    .foregroundStyle(Color.scarecrowTextSecondary)
             }
         }
     }
 
-    private var connectionsScreen: some View {
-        destinationContainer(.connections) {
-            ScarecrowFieldSignalRail(state: fieldSignalState, detail: canonicalStatusDetail)
-                .accessibilityIdentifier("canonical-recorder-status")
-        }
-    }
-
-    private func destinationScreen(_ destination: ScarecrowDesign.Destination, detail: String) -> some View {
-        destinationContainer(destination) {
-            ScarecrowSessionCard {
-                Text(detail)
+    private var recordingsScreen: some View {
+        destinationContainer(.recordings) {
+            HStack {
+                Text("Completed recordings on this Mac")
                     .font(ScarecrowDesign.Typography.body)
-                    .foregroundStyle(Color.scarecrowSharedText.opacity(0.76))
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                Spacer()
+                Button("Refresh", systemImage: "arrow.clockwise") { recordings.refresh() }
+                    .disabled(recordings.isRefreshing)
+                    .accessibilityIdentifier("scarecrow.recordings.refresh")
+            }
+            if recordings.isRefreshing && recordings.rows.isEmpty {
+                ProgressView("Refreshing recordings…")
+            } else if let error = recordings.errorMessage {
+                ScarecrowSessionCard { Text(error) }
+            } else if recordings.rows.isEmpty {
+                ScarecrowSessionCard {
+                    Text("No completed recordings yet.")
+                        .foregroundStyle(Color.scarecrowTextSecondary)
+                        .accessibilityIdentifier("scarecrow.recordings.empty")
+                }
+            } else {
+                LazyVStack(spacing: 12) {
+                    ForEach(recordings.rows) { row in
+                        ScarecrowSessionCard {
+                            HStack(alignment: .top, spacing: 14) {
+                                Image(systemName: row.source == .phone ? "iphone" : "desktopcomputer")
+                                    .foregroundStyle(Color.scarecrowAccent)
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(row.name).font(.headline)
+                                    Text(row.recordedAt.formatted(date: .abbreviated, time: .shortened))
+                                        .foregroundStyle(Color.scarecrowTextSecondary)
+                                }
+                                Spacer()
+                                VStack(alignment: .trailing, spacing: 5) {
+                                    Text(row.source.rawValue)
+                                    if let bytes = row.byteCount {
+                                        Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+                                            .foregroundStyle(Color.scarecrowTextSecondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .accessibilityIdentifier("scarecrow.recordings.catalog")
             }
         }
+        .task { recordings.refresh() }
+    }
+
+    private var nearbyTransferCard: some View {
+        ScarecrowSessionCard {
+            VStack(alignment: .leading, spacing: 12) {
+                    Text("Nearby transfer")
+                        .font(ScarecrowDesign.Typography.section)
+                        .foregroundStyle(Color.scarecrowAccent)
+                    Text("When the paired iPhone is reachable, recordings transfer directly over a protected local or peer-to-peer connection. If it is unavailable, Scarecrow sends the recording through iCloud automatically.")
+                        .font(ScarecrowDesign.Typography.body)
+                        .foregroundStyle(Color.scarecrowTextSecondary)
+                    Text(nearby.status).accessibilityIdentifier("scarecrow.pairing.status")
+                    if nearby.state == .paired {
+                        deviceDetails
+                    }
+                    if case .confirming(let code) = nearby.state {
+                        Text(code)
+                            .font(.title.monospacedDigit().weight(.bold))
+                            .accessibilityIdentifier("scarecrow.pairingCode")
+                        Text("Confirm only if this exact 8-digit code is visible on the iPhone.")
+                        HStack {
+                            Button("Confirm") { nearby.confirm() }
+                                .buttonStyle(.borderedProminent)
+                                .accessibilityIdentifier("scarecrow.pairing.confirm")
+                            Button("Doesn’t Match", role: .destructive) { nearby.deny() }
+                        }
+                    } else if nearby.state == .paired {
+                        HStack {
+                            Button("Forget iPhone", role: .destructive) { nearby.forget() }
+                            Button("Re-pair") { nearby.forget(); nearby.startPairing() }
+                        }
+                    } else {
+                        Button("Pair an iPhone") { nearby.startPairing() }
+                            .disabled(nearby.state == .pairing)
+                            .buttonStyle(.borderedProminent)
+                            .accessibilityIdentifier("scarecrow.pairing.start")
+                    }
+            }
+        }
+    }
+
+    private var deviceDetails: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if let peerInstallID = nearby.peerInstallID {
+                Text("Paired iPhone · \(shortInstallID(peerInstallID))")
+            }
+            if let pairedAt = nearby.pairedAt {
+                Text("Paired \(pairedAt.formatted(date: .abbreviated, time: .shortened))")
+            }
+            if let lastSeenAt = nearby.lastSeenAt {
+                Text("Last direct contact \(lastSeenAt.formatted(date: .abbreviated, time: .shortened))")
+            } else {
+                Text("Last direct contact: none yet")
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(Color.scarecrowTextSecondary)
+    }
+
+    private func shortInstallID(_ value: String) -> String {
+        String(value.prefix(8)).uppercased()
+    }
+
+    private var settingsScreen: some View {
+        destinationContainer(.settings) {
+            nearbyTransferCard
+        }
+        .onAppear { nearby.refresh() }
     }
 
     private func destinationContainer<Content: View>(
@@ -1082,9 +1463,6 @@ public struct ScarecrowMacContentView: View {
     ) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                Label(destination.title, systemImage: destination.symbolName)
-                    .font(ScarecrowDesign.Typography.display)
-                    .foregroundStyle(Color.scarecrowSharedText)
                 content()
                 Spacer(minLength: 0)
             }
@@ -1102,12 +1480,12 @@ public struct ScarecrowMacContentView: View {
         HStack(spacing: 12) {
             ScarecrowMark(size: 46)
             VStack(alignment: .leading, spacing: 3) {
-                Text("FIELD SIGNAL").font(ScarecrowDesign.Typography.eyebrow).foregroundStyle(Color.scarecrowSharedAccent)
-                Text("Scarecrow Mac").font(ScarecrowDesign.Typography.display).foregroundStyle(Color.scarecrowSharedText)
-                Text("Local microphone and system-audio recorder").foregroundStyle(Color.scarecrowSharedText.opacity(0.7))
+                Text("FIELD SIGNAL").font(ScarecrowDesign.Typography.eyebrow).foregroundStyle(Color.scarecrowAccent)
+                Text("Scarecrow Mac").font(ScarecrowDesign.Typography.display).foregroundStyle(Color.scarecrowTextPrimary)
+                Text("Local microphone and system-audio recorder").foregroundStyle(Color.scarecrowTextSecondary)
             }
             Spacer()
-            Text(formatElapsed(model.elapsed)).font(ScarecrowDesign.Typography.metric).foregroundStyle(Color.scarecrowSharedAccent)
+            Text(formatElapsed(model.elapsed)).font(ScarecrowDesign.Typography.metric).foregroundStyle(Color.scarecrowAccent)
         }
     }
 
@@ -1141,10 +1519,10 @@ public struct ScarecrowMacContentView: View {
     private var transcript: some View {
         ScarecrowSessionCard {
             VStack(alignment: .leading, spacing: 8) {
-                Text("LIVE TRANSCRIPT").font(ScarecrowDesign.Typography.eyebrow).foregroundStyle(Color.scarecrowSharedAccent)
+                Text("LIVE TRANSCRIPT").font(ScarecrowDesign.Typography.eyebrow).foregroundStyle(Color.scarecrowAccent)
                 Text(model.transcriptLines.isEmpty ? "Transcript will appear while this Mac records." : model.transcriptLines.joined(separator: "\n\n"))
                     .font(ScarecrowDesign.Typography.body)
-                    .foregroundStyle(Color.scarecrowSharedText)
+                    .foregroundStyle(Color.scarecrowTextPrimary)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, minHeight: 150, alignment: .topLeading)
                     .accessibilityIdentifier("live-transcript")
@@ -1155,8 +1533,8 @@ public struct ScarecrowMacContentView: View {
     private func decisionCard(_ request: ScarecrowBridgeDecisionRequest) -> some View {
         ScarecrowSessionCard {
             VStack(alignment: .leading, spacing: 10) {
-                Text("\(request.kind.uppercased()) DECISION").font(ScarecrowDesign.Typography.eyebrow).foregroundStyle(Color.scarecrowSharedAccent)
-                Text(request.prompt).foregroundStyle(Color.scarecrowSharedText)
+                Text("\(request.kind.uppercased()) DECISION").font(ScarecrowDesign.Typography.eyebrow).foregroundStyle(Color.scarecrowAccent)
+                Text(request.prompt).foregroundStyle(Color.scarecrowTextPrimary)
                 TextField("Decision", text: $model.decisionText).textFieldStyle(.roundedBorder)
                 HStack {
                     Button("Accept") { model.resolveDecision(accepted: true) }
@@ -1169,7 +1547,7 @@ public struct ScarecrowMacContentView: View {
     private func levelRow(_ label: String, value: Double, identifier: String) -> some View {
         HStack {
             Text(label).font(ScarecrowDesign.Typography.eyebrow).frame(width: 70, alignment: .leading)
-            ProgressView(value: value).tint(value > 0.85 ? Color.scarecrowSharedError : Color.scarecrowSharedSuccess)
+            ProgressView(value: value).tint(value > 0.85 ? Color.scarecrowError : Color.scarecrowSuccess)
             Text("\(Int(value * 100))%").font(.caption.monospacedDigit()).frame(width: 40, alignment: .trailing)
         }.accessibilityIdentifier(identifier)
     }

@@ -1,102 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-  <g transform="rotate(-8 64 64)">
-    <!-- Wooden post -->
-    <rect x="59" y="75" width="7" height="48" rx="2" fill="#8B6914"/>
-    <rect x="60" y="78" width="2" height="44" fill="#7A5C10" opacity="0.4"/>
-
-    <!-- Crossbar -->
-    <rect x="14" y="75" width="97" height="5" rx="2.5" fill="#8B6914"/>
-    <rect x="14" y="76" width="97" height="1.5" fill="#7A5C10" opacity="0.3"/>
-
-    <!-- Left hand — floppy glove -->
-    <circle cx="16" cy="77" r="5" fill="#D2B48C"/>
-    <ellipse cx="12" cy="74" rx="2" ry="3" fill="#D2B48C" transform="rotate(-20 12 74)"/>
-    <ellipse cx="15" cy="72" rx="1.5" ry="3" fill="#D2B48C" transform="rotate(-5 15 72)"/>
-    <ellipse cx="18" cy="72" rx="1.5" ry="2.5" fill="#D2B48C" transform="rotate(10 18 72)"/>
-    <!-- Straw from left sleeve -->
-    <line x1="18" y1="76" x2="10" y2="68" stroke="#E8C84A" stroke-width="2" stroke-linecap="round"/>
-    <line x1="16" y1="78" x2="6" y2="74" stroke="#DAA520" stroke-width="2" stroke-linecap="round"/>
-    <line x1="17" y1="74" x2="8" y2="70" stroke="#D4A017" stroke-width="1.5" stroke-linecap="round"/>
-
-    <!-- Right hand — gripping the microphone -->
-    <!-- Mic handle (behind hand) -->
-    <rect x="106" y="68" width="5" height="20" rx="2.5" fill="#555" transform="rotate(15 108 78)"/>
-    <!-- Mic head -->
-    <ellipse cx="109" cy="66" rx="6" ry="8" fill="#333" transform="rotate(15 108 78)"/>
-    <ellipse cx="109" cy="64" rx="5.5" ry="5" fill="#555" transform="rotate(15 108 78)"/>
-    <!-- Mic grille lines -->
-    <line x1="105" y1="62" x2="113" y2="60" stroke="#666" stroke-width="0.6" transform="rotate(15 108 78)"/>
-    <line x1="105" y1="64" x2="113" y2="62" stroke="#666" stroke-width="0.6" transform="rotate(15 108 78)"/>
-    <line x1="105" y1="66" x2="113" y2="64" stroke="#666" stroke-width="0.6" transform="rotate(15 108 78)"/>
-    <!-- Hand wrapping around handle -->
-    <ellipse cx="109" cy="76" rx="5" ry="4" fill="#D2B48C" transform="rotate(15 108 78)"/>
-    <ellipse cx="107" cy="73" rx="2" ry="3.5" fill="#D2B48C" transform="rotate(5 107 73)"/>
-    <ellipse cx="111" cy="73" rx="2" ry="3.5" fill="#D2B48C" transform="rotate(25 111 73)"/>
-    <ellipse cx="113" cy="76" rx="1.8" ry="3" fill="#D2B48C" transform="rotate(30 113 76)"/>
-    <!-- Straw from right sleeve -->
-    <line x1="107" y1="78" x2="118" y2="74" stroke="#DAA520" stroke-width="2" stroke-linecap="round"/>
-    <line x1="108" y1="80" x2="116" y2="82" stroke="#E8C84A" stroke-width="1.5" stroke-linecap="round"/>
-
-    <!-- Shirt body — blue chambray like the movie -->
-    <path d="M 38 75 L 36 102 Q 62 110 89 102 L 87 75 Z" fill="#4A7FAC"/>
-    <path d="M 38 75 L 36 102 Q 62 110 89 102 L 87 75 Z" fill="none" stroke="#3A6A8F" stroke-width="1"/>
-    <!-- Shirt patches -->
-    <rect x="44" y="84" width="10" height="8" rx="1" fill="#5B94BF" transform="rotate(-5 49 88)"/>
-    <rect x="70" y="88" width="8" height="10" rx="1" fill="#3D7099" transform="rotate(8 74 93)"/>
-    <!-- Rope belt -->
-    <path d="M 38 98 Q 62 104 87 98" fill="none" stroke="#C4A35A" stroke-width="2.5" stroke-linecap="round"/>
-    <path d="M 62 101 L 60 108 L 66 108 L 64 101" fill="#C4A35A"/>
-
-    <!-- Neck -->
-    <rect x="56" y="64" width="13" height="12" rx="3" fill="#D2B48C"/>
-
-    <!-- Head — burlap sack, tilted -->
-    <g transform="rotate(12 62 46)">
-      <circle cx="62" cy="46" r="22" fill="#D2B48C"/>
-      <circle cx="62" cy="46" r="22" fill="none" stroke="#B8976A" stroke-width="1.2"/>
-
-      <!-- Burlap texture lines -->
-      <line x1="44" y1="40" x2="80" y2="40" stroke="#C4A87A" stroke-width="0.5" opacity="0.4"/>
-      <line x1="44" y1="46" x2="80" y2="46" stroke="#C4A87A" stroke-width="0.5" opacity="0.4"/>
-      <line x1="44" y1="52" x2="80" y2="52" stroke="#C4A87A" stroke-width="0.5" opacity="0.4"/>
-
-      <!-- Patch (darker burlap square with cross-stitch) -->
-      <rect x="70" y="34" width="9" height="9" rx="1" fill="#B8976A" transform="rotate(18 74 38)"/>
-      <line x1="70" y1="34" x2="79" y2="43" stroke="#8B7355" stroke-width="0.8" transform="rotate(18 74 38)"/>
-      <line x1="79" y1="34" x2="70" y2="43" stroke="#8B7355" stroke-width="0.8" transform="rotate(18 74 38)"/>
-
-      <!-- Eyes — triangles like the movie -->
-      <polygon points="52,42 58,42 55,48" fill="#2C1810"/>
-      <polygon points="65,42 71,42 68,48" fill="#2C1810"/>
-
-      <!-- Nose — small triangle -->
-      <polygon points="60,48 64,48 62,52" fill="#A0845C"/>
-
-      <!-- Stitched smile — wide and friendly like the movie -->
-      <path d="M 50 54 Q 55 60 62 60 Q 69 60 74 54" fill="none" stroke="#2C1810" stroke-width="1.8" stroke-linecap="round"/>
-      <!-- Stitch marks on smile -->
-      <line x1="50" y1="52" x2="50" y2="56" stroke="#2C1810" stroke-width="1.2" stroke-linecap="round"/>
-      <line x1="55" y1="55" x2="55" y2="59" stroke="#2C1810" stroke-width="1.2" stroke-linecap="round"/>
-      <line x1="62" y1="58" x2="62" y2="62" stroke="#2C1810" stroke-width="1.2" stroke-linecap="round"/>
-      <line x1="69" y1="55" x2="69" y2="59" stroke="#2C1810" stroke-width="1.2" stroke-linecap="round"/>
-      <line x1="74" y1="52" x2="74" y2="56" stroke="#2C1810" stroke-width="1.2" stroke-linecap="round"/>
-    </g>
-
-    <!-- Hat — floppy pointed cone like the movie, tilted with head -->
-    <g transform="rotate(12 62 46)">
-      <!-- Hat brim — wide and floppy -->
-      <ellipse cx="62" cy="28" rx="30" ry="7" fill="#5C4033"/>
-      <ellipse cx="62" cy="28" rx="30" ry="7" fill="none" stroke="#4A3328" stroke-width="0.8"/>
-      <!-- Hat cone — tall, slightly bent -->
-      <path d="M 42 28 L 58 -2 Q 62 -6 66 -2 L 82 28 Z" fill="#5C4033"/>
-      <path d="M 42 28 L 58 -2 Q 62 -6 66 -2 L 82 28" fill="none" stroke="#4A3328" stroke-width="0.8"/>
-      <!-- Hat band -->
-      <path d="M 44 26 Q 62 20 80 26" fill="none" stroke="#8B6914" stroke-width="3" stroke-linecap="round"/>
-      <!-- Straw from hat -->
-      <line x1="48" y1="26" x2="38" y2="16" stroke="#E8C84A" stroke-width="2" stroke-linecap="round"/>
-      <line x1="76" y1="26" x2="86" y2="14" stroke="#DAA520" stroke-width="2" stroke-linecap="round"/>
-      <line x1="52" y1="24" x2="40" y2="20" stroke="#D4A017" stroke-width="1.5" stroke-linecap="round"/>
-      <line x1="74" y1="24" x2="84" y2="18" stroke="#E8C84A" stroke-width="1.5" stroke-linecap="round"/>
-    </g>
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">Scarecrow mark</title>
+  <desc id="desc">A weathered field hat with a wheat sprig above a straw collar and stake.</desc>
+  <g fill="#1a1913">
+    <path fill-rule="evenodd" d="M301 409 334 232c7-39 27-70 52-70 31 0 73 42 118 63 45 22 96 40 148 44 45 3 75-11 103-3 23 7 28 30 32 67l11 113c4 37-7 65-37 74-96 28-331 14-419-17-36-13-49-45-41-94Zm89-178 67 35-46 5 28 31-56-35Zm307 125 51-25-29 38 42 2-65 21ZM347 331l35 48-22-13-18-35Zm291 79 55 18-38 5ZM306 439c140 54 331 70 485 29l3 25c-158 42-353 26-493-29ZM301 476c144 55 339 70 496 27l4 21c-161 44-360 29-505-28Z"/>
+    <path d="M129 527c42-21 103-43 186-67 32-9 69-9 101 0 82 23 183 31 289 22 34-3 65 1 94 13l98 41c14 6 13 21-2 26l-72 22 37 18c11 6 8 18-4 21l-116 24 24 20c8 7 3 17-8 18l-132 9 15 24c5 9-3 17-13 15l-103-22-8 29c-3 10-15 12-22 4l-31-37-71 30c-8 3-17-2-16-11l4-35-117 10c-12 1-16-14-6-20l38-24-133-7c-13-1-16-17-5-23l47-25-82-19c-15-4-17-22-3-29Z"/>
+    <path d="M348 717 386 678l24 56 24-52 25 63 24-60 27 63 28-63 24 59 27-64 24 53 27-57 37 41-36 41-15-18-10 51-35-28-12 56-32-36-22 54-28-48-34 44-20-55-38 32-8-55-22 13-17-51Z"/>
+    <path d="M486 806h58v151h-58z"/>
+    <path d="M753 486c39-61 67-123 89-190l11 4c-21 72-49 137-88 196Z"/>
+    <path d="m824 340 9-48 32-37-1 45-26 41Zm24-51 13-39 34-26-9 38-29 31Zm-45 91 7-43 28-35-1 42-26 37Zm-22 39 4-40 24-35 1 39-21 36Zm56-79 37-27 39-4-29 25-43 15Zm-22 37 39-21 39 2-34 21-42 8Zm-21 39 37-15 35 7-34 16-40 1Zm-20 38 33-10 31 10-31 11-35-3Z"/>
+  </g>
+  <g fill="#f5ede0">
+    <path d="M306 439c140 54 331 70 485 29l3 25c-158 42-353 26-493-29Z"/>
+    <path d="M301 476c144 55 339 70 496 27l4 21c-161 44-360 29-505-28Z"/>
   </g>
 </svg>

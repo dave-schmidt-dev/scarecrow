@@ -72,7 +72,13 @@ async def test_sys_vad_submits_batch_when_audio_ready(
         await pilot.press("enter")
         await pilot.pause(delay=0.3)
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        # Clear any batch futures from prior VAD polls
+        # Startup VAD polling may leave a completed or in-flight sys future
+        # outside the shared set. Wait for it, then reap the source slot before
+        # clearing the remaining batch bookkeeping and submitting this batch.
+        prior_sys_future = app._batch._sys_future
+        if prior_sys_future is not None:
+            prior_sys_future.result(timeout=5)
+            assert app._batch._reap_source_future("sys")
         app._batch._batch_futures.clear()
         app._batch._soft_drain_sys(app._sys_capture, app._elapsed)
         assert len(app._batch._batch_futures) > 0

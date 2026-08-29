@@ -30,28 +30,53 @@ public enum ScarecrowDesign: Sendable {
     }
 
     public enum Colors: Sendable {
-        public static let backgroundHex = "#151716"
-        public static let cardHex = "#20231F"
-        public static let borderHex = "#394039"
-        public static let accentHex = "#D8B66A"
-        public static let successHex = "#6F8B62"
-        public static let textHex = "#E8ECE5"
-        public static let errorHex = "#C96B4B"
+        // Dark is the native product default. Keep these semantic names in one
+        // module so iOS and macOS cannot drift into separate palettes.
+        public static let backgroundHex = "#1a1511"
+        public static let surfaceHex = "#221c16"
+        public static let cardHex = surfaceHex
+        public static let primaryTextHex = "#f5ede0"
+        public static let secondaryTextHex = "#d2b48c"
+        public static let mutedTextHex = "#9c8468"
+        public static let borderHex = "#382d23"
+        public static let accentHex = "#daa520"
+        public static let accentStrongHex = "#e8c84a"
+        public static let accentInkHex = "#100d0a"
+        public static let recordingHex = "#d46a53"
+        public static let successHex = "#8cb055"
+        public static let warningHex = "#da9236"
+        public static let errorHex = "#e08872"
+        public static let infoHex = "#5b94bf"
+        public static let disabledForegroundHex = "#7a5c42"
+        public static let disabledBackgroundHex = "#2c241c"
+        public static let textHex = primaryTextHex
 
-        public static let backgroundRGB = (r: 21.0 / 255.0, g: 23.0 / 255.0, b: 22.0 / 255.0)
-        public static let cardRGB = (r: 32.0 / 255.0, g: 35.0 / 255.0, b: 31.0 / 255.0)
-        public static let borderRGB = (r: 57.0 / 255.0, g: 64.0 / 255.0, b: 57.0 / 255.0)
-        public static let accentRGB = (r: 216.0 / 255.0, g: 182.0 / 255.0, b: 106.0 / 255.0)
-        public static let successRGB = (r: 111.0 / 255.0, g: 139.0 / 255.0, b: 98.0 / 255.0)
-        public static let textRGB = (r: 232.0 / 255.0, g: 236.0 / 255.0, b: 229.0 / 255.0)
-        public static let errorRGB = (r: 201.0 / 255.0, g: 107.0 / 255.0, b: 75.0 / 255.0)
+        public static let backgroundRGB = (r: 0x1a / 255.0, g: 0x15 / 255.0, b: 0x11 / 255.0)
+        public static let surfaceRGB = (r: 0x22 / 255.0, g: 0x1c / 255.0, b: 0x16 / 255.0)
+        public static let cardRGB = surfaceRGB
+        public static let primaryTextRGB = (r: 0xf5 / 255.0, g: 0xed / 255.0, b: 0xe0 / 255.0)
+        public static let secondaryTextRGB = (r: 0xd2 / 255.0, g: 0xb4 / 255.0, b: 0x8c / 255.0)
+        public static let mutedTextRGB = (r: 0x9c / 255.0, g: 0x84 / 255.0, b: 0x68 / 255.0)
+        public static let borderRGB = (r: 0x38 / 255.0, g: 0x2d / 255.0, b: 0x23 / 255.0)
+        public static let accentRGB = (r: 0xda / 255.0, g: 0xa5 / 255.0, b: 0x20 / 255.0)
+        public static let accentStrongRGB = (r: 0xe8 / 255.0, g: 0xc8 / 255.0, b: 0x4a / 255.0)
+        public static let accentInkRGB = (r: 0x10 / 255.0, g: 0x0d / 255.0, b: 0x0a / 255.0)
+        public static let recordingRGB = (r: 0xd4 / 255.0, g: 0x6a / 255.0, b: 0x53 / 255.0)
+        public static let successRGB = (r: 0x8c / 255.0, g: 0xb0 / 255.0, b: 0x55 / 255.0)
+        public static let warningRGB = (r: 0xda / 255.0, g: 0x92 / 255.0, b: 0x36 / 255.0)
+        public static let errorRGB = (r: 0xe0 / 255.0, g: 0x88 / 255.0, b: 0x72 / 255.0)
+        public static let infoRGB = (r: 0x5b / 255.0, g: 0x94 / 255.0, b: 0xbf / 255.0)
+        public static let disabledForegroundRGB = (r: 0x7a / 255.0, g: 0x5c / 255.0, b: 0x42 / 255.0)
+        public static let disabledBackgroundRGB = (r: 0x2c / 255.0, g: 0x24 / 255.0, b: 0x1c / 255.0)
+        public static let textRGB = primaryTextRGB
     }
 
     public enum Metrics: Sendable {
-        public static let cardCornerRadius: Double = 18.0
-        public static let buttonCornerRadius: Double = 12.0
+        public static let cardCornerRadius: Double = 14.0
+        public static let buttonCornerRadius: Double = 4.0
         public static let standardPadding: Double = 16.0
         public static let ringLineWidth: Double = 16.0
+        public static let minimumHitTarget: Double = 44.0
     }
 
     /// The words used by both native shells for a signal's visible state.
@@ -113,8 +138,8 @@ public enum ScarecrowDesign: Sendable {
 
     #if canImport(SwiftUI)
     public enum Typography {
-        public static let display = Font.system(size: 32, weight: .semibold, design: .rounded)
-        public static let section = Font.system(size: 17, weight: .semibold, design: .rounded)
+        public static let display = Font.system(size: 32, weight: .semibold)
+        public static let section = Font.system(size: 17, weight: .semibold)
         public static let body = Font.system(size: 15, weight: .regular, design: .default)
         public static let eyebrow = Font.system(size: 11, weight: .bold, design: .monospaced)
         public static let metric = Font.system(size: 34, weight: .medium, design: .monospaced)
@@ -124,41 +149,96 @@ public enum ScarecrowDesign: Sendable {
 
 #if canImport(SwiftUI)
 public extension Color {
-    static let scarecrowSharedBackground = Color(
+    static let scarecrowBackground = Color(
         red: ScarecrowDesign.Colors.backgroundRGB.r,
         green: ScarecrowDesign.Colors.backgroundRGB.g,
         blue: ScarecrowDesign.Colors.backgroundRGB.b
     )
-    static let scarecrowSharedCard = Color(
-        red: ScarecrowDesign.Colors.cardRGB.r,
-        green: ScarecrowDesign.Colors.cardRGB.g,
-        blue: ScarecrowDesign.Colors.cardRGB.b
+    static let scarecrowSurface = Color(
+        red: ScarecrowDesign.Colors.surfaceRGB.r,
+        green: ScarecrowDesign.Colors.surfaceRGB.g,
+        blue: ScarecrowDesign.Colors.surfaceRGB.b
     )
-    static let scarecrowSharedBorder = Color(
+    static let scarecrowTextPrimary = Color(
+        red: ScarecrowDesign.Colors.primaryTextRGB.r,
+        green: ScarecrowDesign.Colors.primaryTextRGB.g,
+        blue: ScarecrowDesign.Colors.primaryTextRGB.b
+    )
+    static let scarecrowTextSecondary = Color(
+        red: ScarecrowDesign.Colors.secondaryTextRGB.r,
+        green: ScarecrowDesign.Colors.secondaryTextRGB.g,
+        blue: ScarecrowDesign.Colors.secondaryTextRGB.b
+    )
+    static let scarecrowTextMuted = Color(
+        red: ScarecrowDesign.Colors.mutedTextRGB.r,
+        green: ScarecrowDesign.Colors.mutedTextRGB.g,
+        blue: ScarecrowDesign.Colors.mutedTextRGB.b
+    )
+    static let scarecrowBorder = Color(
         red: ScarecrowDesign.Colors.borderRGB.r,
         green: ScarecrowDesign.Colors.borderRGB.g,
         blue: ScarecrowDesign.Colors.borderRGB.b
     )
-    static let scarecrowSharedAccent = Color(
+    static let scarecrowAccent = Color(
         red: ScarecrowDesign.Colors.accentRGB.r,
         green: ScarecrowDesign.Colors.accentRGB.g,
         blue: ScarecrowDesign.Colors.accentRGB.b
     )
-    static let scarecrowSharedSuccess = Color(
+    static let scarecrowAccentStrong = Color(
+        red: ScarecrowDesign.Colors.accentStrongRGB.r,
+        green: ScarecrowDesign.Colors.accentStrongRGB.g,
+        blue: ScarecrowDesign.Colors.accentStrongRGB.b
+    )
+    static let scarecrowAccentInk = Color(
+        red: ScarecrowDesign.Colors.accentInkRGB.r,
+        green: ScarecrowDesign.Colors.accentInkRGB.g,
+        blue: ScarecrowDesign.Colors.accentInkRGB.b
+    )
+    static let scarecrowRecording = Color(
+        red: ScarecrowDesign.Colors.recordingRGB.r,
+        green: ScarecrowDesign.Colors.recordingRGB.g,
+        blue: ScarecrowDesign.Colors.recordingRGB.b
+    )
+    static let scarecrowSuccess = Color(
         red: ScarecrowDesign.Colors.successRGB.r,
         green: ScarecrowDesign.Colors.successRGB.g,
         blue: ScarecrowDesign.Colors.successRGB.b
     )
-    static let scarecrowSharedText = Color(
-        red: ScarecrowDesign.Colors.textRGB.r,
-        green: ScarecrowDesign.Colors.textRGB.g,
-        blue: ScarecrowDesign.Colors.textRGB.b
+    static let scarecrowWarning = Color(
+        red: ScarecrowDesign.Colors.warningRGB.r,
+        green: ScarecrowDesign.Colors.warningRGB.g,
+        blue: ScarecrowDesign.Colors.warningRGB.b
     )
-    static let scarecrowSharedError = Color(
+    static let scarecrowError = Color(
         red: ScarecrowDesign.Colors.errorRGB.r,
         green: ScarecrowDesign.Colors.errorRGB.g,
         blue: ScarecrowDesign.Colors.errorRGB.b
     )
+    static let scarecrowInfo = Color(
+        red: ScarecrowDesign.Colors.infoRGB.r,
+        green: ScarecrowDesign.Colors.infoRGB.g,
+        blue: ScarecrowDesign.Colors.infoRGB.b
+    )
+    static let scarecrowDisabledForeground = Color(
+        red: ScarecrowDesign.Colors.disabledForegroundRGB.r,
+        green: ScarecrowDesign.Colors.disabledForegroundRGB.g,
+        blue: ScarecrowDesign.Colors.disabledForegroundRGB.b
+    )
+    static let scarecrowDisabledBackground = Color(
+        red: ScarecrowDesign.Colors.disabledBackgroundRGB.r,
+        green: ScarecrowDesign.Colors.disabledBackgroundRGB.g,
+        blue: ScarecrowDesign.Colors.disabledBackgroundRGB.b
+    )
+
+    // Compatibility aliases for the recovered native feature overlay. New UI
+    // should use the semantic names above.
+    static let scarecrowSharedBackground = scarecrowBackground
+    static let scarecrowSharedCard = scarecrowSurface
+    static let scarecrowSharedBorder = scarecrowBorder
+    static let scarecrowSharedAccent = scarecrowAccent
+    static let scarecrowSharedSuccess = scarecrowSuccess
+    static let scarecrowSharedText = scarecrowTextPrimary
+    static let scarecrowSharedError = scarecrowError
 }
 
 /// A small, platform-neutral mark for the app's field observer identity.
@@ -170,34 +250,9 @@ public struct ScarecrowMark: View {
     }
 
     public var body: some View {
-        ZStack {
-            Capsule()
-                .fill(Color.scarecrowSharedAccent)
-                .frame(width: size * 0.12, height: size * 0.78)
-                .offset(y: size * 0.1)
-            Capsule()
-                .fill(Color.scarecrowSharedText.opacity(0.85))
-                .frame(width: size * 0.72, height: size * 0.08)
-                .offset(y: size * 0.02)
-            Circle()
-                .fill(Color.scarecrowSharedCard)
-                .overlay(Circle().stroke(Color.scarecrowSharedAccent, lineWidth: 2))
-                .frame(width: size * 0.42, height: size * 0.42)
-                .offset(y: -size * 0.22)
-            Capsule()
-                .fill(Color.scarecrowSharedAccent)
-                .frame(width: size * 0.6, height: size * 0.08)
-                .rotationEffect(.degrees(-8))
-                .offset(x: -size * 0.08, y: -size * 0.43)
-            Circle()
-                .fill(Color.scarecrowSharedAccent)
-                .frame(width: size * 0.08, height: size * 0.08)
-                .offset(x: -size * 0.08, y: -size * 0.22)
-            Circle()
-                .fill(Color.scarecrowSharedAccent)
-                .frame(width: size * 0.08, height: size * 0.08)
-                .offset(x: size * 0.08, y: -size * 0.22)
-        }
+        Image("BrandMark", bundle: .main)
+            .resizable()
+            .scaledToFit()
         .frame(width: size, height: size)
         .accessibilityHidden(true)
     }
@@ -232,7 +287,7 @@ public struct ScarecrowFieldSignalRail: View {
                     .foregroundStyle(tint)
                 Text(detail)
                     .font(ScarecrowDesign.Typography.body)
-                    .foregroundStyle(Color.scarecrowSharedText.opacity(0.78))
+                    .foregroundStyle(Color.scarecrowTextSecondary)
             }
             Spacer(minLength: 0)
             Image(systemName: state.symbolName)
@@ -247,9 +302,12 @@ public struct ScarecrowFieldSignalRail: View {
 
     private var tint: Color {
         switch state {
-        case .idle: return .scarecrowSharedSuccess
-        case .recording, .paused, .processing, .pending: return .scarecrowSharedAccent
-        case .degraded, .interrupted, .error: return .scarecrowSharedError
+        case .idle: return .scarecrowSuccess
+        case .recording: return .scarecrowRecording
+        case .paused, .processing, .pending: return .scarecrowAccent
+        case .degraded: return .scarecrowWarning
+        case .interrupted: return .scarecrowInfo
+        case .error: return .scarecrowError
         }
     }
 }
@@ -266,10 +324,10 @@ public struct ScarecrowSessionCard<Content: View>: View {
         content
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(ScarecrowDesign.Metrics.standardPadding)
-            .background(Color.scarecrowSharedCard)
+            .background(Color.scarecrowSurface)
             .overlay(
                 RoundedRectangle(cornerRadius: CGFloat(ScarecrowDesign.Metrics.cardCornerRadius))
-                    .stroke(Color.scarecrowSharedBorder.opacity(0.7), lineWidth: 1)
+                    .stroke(Color.scarecrowBorder, lineWidth: 1)
             )
             .clipShape(RoundedRectangle(cornerRadius: CGFloat(ScarecrowDesign.Metrics.cardCornerRadius)))
     }
@@ -315,15 +373,20 @@ public struct ScarecrowRecordingRail<Leading: View, Trailing: View>: View {
                     Text(isRecording ? "Stop" : "Start")
                         .font(ScarecrowDesign.Typography.eyebrow)
                 }
-                .foregroundStyle(isRecording ? Color.scarecrowSharedBackground : Color.scarecrowSharedText)
+                .foregroundStyle(isEnabled
+                    ? (isRecording ? Color.scarecrowAccentInk : Color.scarecrowTextPrimary)
+                    : Color.scarecrowDisabledForeground)
                 .frame(width: 72, height: 72)
-                .background(isRecording ? Color.scarecrowSharedAccent : Color.scarecrowSharedCard)
+                .background(isEnabled
+                    ? (isRecording ? Color.scarecrowAccent : Color.scarecrowSurface)
+                    : Color.scarecrowDisabledBackground)
                 .clipShape(Circle())
-                .overlay(Circle().stroke(Color.scarecrowSharedAccent, lineWidth: 2))
+                .overlay(Circle().stroke(
+                    isEnabled ? Color.scarecrowAccent : Color.scarecrowDisabledForeground,
+                    lineWidth: 2))
             }
             .buttonStyle(.plain)
             .disabled(!isEnabled)
-            .opacity(isEnabled ? 1 : 0.45)
             .frame(minWidth: 72, minHeight: 72)
             .accessibilityIdentifier(accessibilityIdentifier)
             .accessibilityLabel(isRecording ? "Stop recording" : "Start recording")
@@ -333,10 +396,10 @@ public struct ScarecrowRecordingRail<Leading: View, Trailing: View>: View {
         }
         .padding(.horizontal, ScarecrowDesign.Metrics.standardPadding)
         .padding(.vertical, 10)
-        .background(.ultraThinMaterial)
+        .background(Color.scarecrowBackground)
         .overlay(alignment: .top) {
             Rectangle()
-                .fill(Color.scarecrowSharedBorder.opacity(0.7))
+                .fill(Color.scarecrowBorder)
                 .frame(height: 1)
         }
         .accessibilityElement(children: .contain)

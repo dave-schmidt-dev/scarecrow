@@ -300,6 +300,7 @@ public enum ScarecrowOutboxPackageState: String, Codable, CaseIterable, Sendable
 public struct ScarecrowOutboxRecord: Codable, Equatable, Sendable, Identifiable {
     public let id: String
     public let sessionID: String
+    public let originalSessionID: String?
     public let createdAt: Date
     public let audioFileName: String
     public let audioByteCount: Int64
@@ -317,6 +318,7 @@ public struct ScarecrowOutboxRecord: Codable, Equatable, Sendable, Identifiable 
     enum CodingKeys: String, CodingKey {
         case id
         case sessionID = "session_id"
+        case originalSessionID = "original_session_id"
         case createdAt = "created_at"
         case audioFileName = "audio_file_name"
         case audioByteCount = "audio_byte_count"
@@ -335,6 +337,7 @@ public struct ScarecrowOutboxRecord: Codable, Equatable, Sendable, Identifiable 
     public init(
         id: String? = nil,
         sessionID: String,
+        originalSessionID: String? = nil,
         createdAt: Date,
         audioFileName: String = "audio.wav",
         audioByteCount: Int64,
@@ -351,6 +354,7 @@ public struct ScarecrowOutboxRecord: Codable, Equatable, Sendable, Identifiable 
     ) {
         self.id = id ?? sessionID
         self.sessionID = sessionID
+        self.originalSessionID = originalSessionID
         self.createdAt = createdAt
         self.audioFileName = audioFileName
         self.audioByteCount = audioByteCount

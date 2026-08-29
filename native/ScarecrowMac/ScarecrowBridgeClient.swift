@@ -103,12 +103,106 @@ public protocol ScarecrowBridgeServing: AnyObject {
     func sendDecision(_ request: ScarecrowBridgeDecisionRequest, value: String, accepted: Bool) async throws
 }
 
+/// Main-actor heartbeat timer used by the bridge client. Keeping timer
+/// ownership explicit makes cancellation deterministic during reconnects and
+/// teardown, and keeps test coverage independent of a child process.
+@MainActor
+public final class ScarecrowBridgeHeartbeatScheduler {
+    private var task: Task<Void, Never>?
+    private var tick: (@MainActor () throws -> Void)?
+    private var failure: (@MainActor (Error) -> Void)?
+
+    public var isRunning: Bool { task != nil }
+
+    public init() {}
+
+    public func start(
+        interval: TimeInterval,
+        tick: @escaping @MainActor () throws -> Void,
+        onFailure: @escaping @MainActor (Error) -> Void = { _ in }
+    ) {
+        stop()
+        self.tick = tick
+        self.failure = onFailure
+        let interval = max(0.01, interval)
+        task = Task { [weak self] in
+            do {
+                while !Task.isCancelled {
+                    try await Task.sleep(for: .seconds(interval))
+                    guard let self, !Task.isCancelled else { return }
+                    try self.tick?()
+                }
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                let failure = self.failure
+                self.stop()
+                failure?(error)
+            }
+        }
+    }
+
+    public func stop() {
+        task?.cancel()
+        task = nil
+        tick = nil
+        failure = nil
+    }
+
+    deinit { task?.cancel() }
+}
+
+/// Tracks one outstanding heartbeat without depending on wall-clock sleeps.
+/// The bridge uses this to distinguish a live socket from a live recorder.
+@MainActor
+public final class ScarecrowBridgeHeartbeatMonitor {
+    private let timeout: TimeInterval
+    private var pendingRequest: (id: String, sentAt: Date)?
+
+    public var awaitingResponse: Bool { pendingRequest != nil }
+
+    public init(timeout: TimeInterval) {
+        self.timeout = max(0.01, timeout)
+    }
+
+    public func markSent(requestID: String, at date: Date) {
+        pendingRequest = (requestID, date)
+    }
+
+    @discardableResult
+    public func markPong(requestID: String, at date: Date) -> Bool {
+        guard pendingRequest?.id == requestID else { return false }
+        pendingRequest = nil
+        return true
+    }
+
+    public func hasTimedOut(at date: Date) -> Bool {
+        guard let pendingRequest else { return false }
+        return date.timeIntervalSince(pendingRequest.sentAt) >= timeout
+    }
+
+    public func reset() {
+        pendingRequest = nil
+    }
+}
+
 public enum ScarecrowBridgeFrameParser {
     public static let protocolName = "scarecrow.native.bridge"
     public static let version = 1
 
     public static func hello() throws -> Data {
         try encode(["protocol": protocolName, "type": "hello", "versions": [version]])
+    }
+
+    public static func heartbeat(requestID: String = UUID().uuidString) throws -> Data {
+        try encode(["protocol": protocolName, "version": version, "type": "heartbeat", "request_id": requestID])
+    }
+
+    public static func pongRequestID(from data: Data) throws -> String? {
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        guard object["type"] as? String == "pong" else { return nil }
+        return object["request_id"] as? String
     }
 
     public static func command(_ name: String, payload: [String: String], requestID: String) throws -> Data {
@@ -185,19 +279,35 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
     private let socketPath: String
     private let bridgeCommand: [String]
     private let maximumRestarts: Int
+    private let heartbeatInterval: TimeInterval
+    private let heartbeatMonitor: ScarecrowBridgeHeartbeatMonitor
     private var process: Process?
     private var socketHandle: FileHandle?
     private var readTask: Task<Void, Never>?
+    private let heartbeatScheduler = ScarecrowBridgeHeartbeatScheduler()
+    private var heartbeatFailure: ScarecrowBridgeClientError?
     private var stopped = false
 
     public init(
         socketPath: String,
         bridgeCommand: [String] = ScarecrowBridgeConfiguration.launcherCommand(),
-        maximumRestarts: Int = 3
+        maximumRestarts: Int = 3,
+        heartbeatInterval: TimeInterval = 10
     ) {
         self.socketPath = socketPath
         self.bridgeCommand = bridgeCommand
         self.maximumRestarts = max(0, maximumRestarts)
+        self.heartbeatInterval = max(1, heartbeatInterval)
+        self.heartbeatMonitor = ScarecrowBridgeHeartbeatMonitor(timeout: max(1, heartbeatInterval * 2))
+    }
+
+    deinit {
+        // The scheduler owns and cancels its task in deinit. Client deinit is
+        // nonisolated, so actor-isolated cleanup belongs to disconnect() and
+        // the scheduler's own teardown rather than an unsafe cross-actor call.
+        readTask?.cancel()
+        socketHandle?.closeFile()
+        if process?.isRunning == true { process?.terminate() }
     }
 
     public func connect() async {
@@ -210,21 +320,22 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
         stopped = true
         readTask?.cancel()
         readTask = nil
+        stopHeartbeat()
         socketHandle?.closeFile()
         socketHandle = nil
-        if process?.isRunning == true { process?.terminate() }
+        requestBridgeTermination()
         process = nil
         onConnectionState?(.disconnected)
     }
 
     public func send(command: String, payload: [String: String] = [:]) async throws {
         guard let socketHandle else { throw ScarecrowBridgeClientError.unavailable("Local recorder is disconnected.") }
-        try socketHandle.write(contentsOf: ScarecrowBridgeFrameParser.command(command, payload: payload, requestID: UUID().uuidString))
+        try write(ScarecrowBridgeFrameParser.command(command, payload: payload, requestID: UUID().uuidString), to: socketHandle)
     }
 
     public func sendDecision(_ request: ScarecrowBridgeDecisionRequest, value: String, accepted: Bool) async throws {
         guard let socketHandle else { throw ScarecrowBridgeClientError.unavailable("Local recorder is disconnected.") }
-        try socketHandle.write(contentsOf: ScarecrowBridgeFrameParser.decision(request, value: value, accepted: accepted))
+        try write(ScarecrowBridgeFrameParser.decision(request, value: value, accepted: accepted), to: socketHandle)
     }
 
     private func supervise() async {
@@ -235,16 +346,24 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
                 try launchBridge()
                 let handle = try await openSocket()
                 socketHandle = handle
-                try handle.write(contentsOf: ScarecrowBridgeFrameParser.hello())
+                try write(ScarecrowBridgeFrameParser.hello(), to: handle)
                 onConnectionState?(.connected)
+                startHeartbeat(for: handle)
                 try await readFrames(handle)
                 if stopped || Task.isCancelled { return }
                 throw ScarecrowBridgeClientError.unavailable("Local recorder stopped unexpectedly.")
             } catch {
+                let reportedError = heartbeatFailure ?? error
+                heartbeatFailure = nil
+                stopHeartbeat()
                 socketHandle?.closeFile()
                 socketHandle = nil
+                if let child = process {
+                    process = nil
+                    await Self.reapBridgeProcess(child)
+                }
                 if attempt == maximumRestarts {
-                    onConnectionState?(.degraded(error.localizedDescription))
+                    onConnectionState?(.degraded(reportedError.localizedDescription))
                     return
                 }
                 try? await Task.sleep(for: .milliseconds(200 * (attempt + 1)))
@@ -270,6 +389,62 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
         process = child
     }
 
+    private func requestBridgeTermination() {
+        guard let child = process, child.isRunning else { return }
+        process = nil
+        child.terminate()
+        // disconnect() is synchronous by protocol, so finish the bounded
+        // reap asynchronously without leaving the child attached to a future
+        // reconnect attempt.
+        Task { await Self.reapBridgeProcess(child) }
+    }
+
+    private static func reapBridgeProcess(_ process: Process) async {
+        guard process.isRunning else { return }
+        process.terminate()
+        for _ in 0..<20 {
+            guard process.isRunning else { return }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        if process.isRunning {
+            Darwin.kill(process.processIdentifier, SIGKILL)
+        }
+    }
+
+    private func startHeartbeat(for handle: FileHandle) {
+        stopHeartbeat()
+        heartbeatMonitor.reset()
+        heartbeatScheduler.start(interval: heartbeatInterval, tick: { [weak self, weak handle] in
+            guard let self, let handle, self.socketHandle === handle else {
+                self?.stopHeartbeat()
+                return
+            }
+            let now = Date()
+            if self.heartbeatMonitor.hasTimedOut(at: now) {
+                throw ScarecrowBridgeClientError.unavailable("Local recorder heartbeat timed out.")
+            }
+            guard !self.heartbeatMonitor.awaitingResponse else { return }
+            let requestID = UUID().uuidString
+            self.heartbeatMonitor.markSent(requestID: requestID, at: now)
+            try self.write(ScarecrowBridgeFrameParser.heartbeat(requestID: requestID), to: handle)
+        }, onFailure: { [weak self, weak handle] error in
+            guard let self, let handle else { return }
+            self.heartbeatFailure = .unavailable(error.localizedDescription)
+            self.stopHeartbeat()
+            handle.closeFile()
+        })
+    }
+
+    private func stopHeartbeat() {
+        heartbeatScheduler.stop()
+    }
+
+    private func write(_ data: Data, to handle: FileHandle) throws {
+        // All bridge writes are MainActor-isolated, including heartbeat writes,
+        // so a frame can never interleave with a command or decision.
+        try handle.write(contentsOf: data)
+    }
+
     private func openSocket() async throws -> FileHandle {
         for _ in 0..<40 {
             if let handle = Self.connectUnixSocket(path: socketPath) { return handle }
@@ -282,7 +457,13 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
         var buffer = Data()
         for try await byte in handle.bytes {
             if byte == 0x0A {
-                if !buffer.isEmpty, let event = try ScarecrowBridgeFrameParser.parse(buffer) { onEvent?(event) }
+                if !buffer.isEmpty {
+                    if let requestID = try ScarecrowBridgeFrameParser.pongRequestID(from: buffer) {
+                        heartbeatMonitor.markPong(requestID: requestID, at: Date())
+                    } else if let event = try ScarecrowBridgeFrameParser.parse(buffer) {
+                        onEvent?(event)
+                    }
+                }
                 buffer.removeAll(keepingCapacity: true)
             } else {
                 buffer.append(byte)

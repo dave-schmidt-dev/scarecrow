@@ -5,6 +5,340 @@ import XCTest
 @testable import ScarecrowShared
 
 final class ScarecrowSharedTests: XCTestCase {
+    func testDesignSystemUsesExactDarkSemanticTokens() {
+        XCTAssertEqual(ScarecrowDesign.Colors.backgroundHex, "#1a1511")
+        XCTAssertEqual(ScarecrowDesign.Colors.surfaceHex, "#221c16")
+        XCTAssertEqual(ScarecrowDesign.Colors.primaryTextHex, "#f5ede0")
+        XCTAssertEqual(ScarecrowDesign.Colors.secondaryTextHex, "#d2b48c")
+        XCTAssertEqual(ScarecrowDesign.Colors.mutedTextHex, "#9c8468")
+        XCTAssertEqual(ScarecrowDesign.Colors.accentHex, "#daa520")
+        XCTAssertEqual(ScarecrowDesign.Colors.accentStrongHex, "#e8c84a")
+        XCTAssertEqual(ScarecrowDesign.Colors.accentInkHex, "#100d0a")
+        XCTAssertEqual(ScarecrowDesign.Colors.recordingHex, "#d46a53")
+        XCTAssertEqual(ScarecrowDesign.Colors.successHex, "#8cb055")
+        XCTAssertEqual(ScarecrowDesign.Colors.warningHex, "#da9236")
+        XCTAssertEqual(ScarecrowDesign.Colors.errorHex, "#e08872")
+        XCTAssertEqual(ScarecrowDesign.Colors.infoHex, "#5b94bf")
+        XCTAssertEqual(ScarecrowDesign.Colors.borderHex, "#382d23")
+    }
+
+    func testDesignSystemNativeMetrics() {
+        XCTAssertEqual(ScarecrowDesign.Metrics.cardCornerRadius, 14)
+        XCTAssertEqual(ScarecrowDesign.Metrics.minimumHitTarget, 44)
+        XCTAssertGreaterThanOrEqual(ScarecrowDesign.Metrics.minimumHitTarget, 44)
+    }
+
+    func testNearbyFrameRoundTripAndLimits() throws {
+        let frame = try ScarecrowNearbyFrame(
+            kind: .audio,
+            sequence: 7,
+            payload: Data(repeating: 0x5a, count: 4096))
+        XCTAssertEqual(try ScarecrowNearbyFrameCodec.decode(ScarecrowNearbyFrameCodec.encode(frame)), frame)
+
+        XCTAssertThrowsError(try ScarecrowNearbyFrame(
+            kind: .audio,
+            sequence: 0,
+            payload: Data(repeating: 0, count: ScarecrowNearbyConstants.maximumFrameBytes + 1)))
+        var oversized = Data([0x00, 0x10, 0x00, 0x01])
+        oversized.append(0)
+        XCTAssertThrowsError(try ScarecrowNearbyFrameCodec.decode(oversized))
+    }
+
+    func testNearbyBinaryChunkFitsAfterJSONBase64Framing() throws {
+        let payload = Data(repeating: 0x5a, count: ScarecrowNearbyConstants.maximumPayloadBytes)
+        let frame = try ScarecrowNearbyFrame(kind: .audio, sequence: 16_383, payload: payload)
+        let encoded = try ScarecrowNearbyFrameCodec.encode(frame)
+
+        XCTAssertLessThanOrEqual(encoded.count - 4, ScarecrowNearbyConstants.maximumFrameBytes)
+        XCTAssertEqual(try ScarecrowNearbyFrameCodec.decode(encoded), frame)
+        XCTAssertThrowsError(try ScarecrowNearbyFrame(
+            kind: .audio,
+            sequence: 16_383,
+            payload: Data(repeating: 0, count: ScarecrowNearbyConstants.maximumPayloadBytes + 1)))
+    }
+
+    func testNearbySignedHelloRejectsIdentityRolePairNonceReplayAndTamper() throws {
+        let sessionID = "20000000-0000-4000-8000-000000000001"
+        let tamperedSessionID = "20000000-0000-4000-8000-000000000002"
+        let phone = ScarecrowInstallIdentity.make()
+        let mac = ScarecrowInstallIdentity.make()
+        let phonePair = try ScarecrowNearbyPairRecord(
+            pairID: "pair-1",
+            peerInstallID: mac.installID,
+            peerPublicIdentity: mac.publicKeyRaw,
+            psk: Data(repeating: 1, count: 32),
+            pskIdentity: Data(repeating: 2, count: 24))
+        let localNonce = Data(repeating: 3, count: 32)
+        let peerNonce = Data(repeating: 4, count: 32)
+        let hello = try ScarecrowNearbyHello.make(
+            role: .mac,
+            identity: mac,
+            pairID: "pair-1",
+            sessionID: sessionID,
+            nonce: peerNonce,
+            peerNonce: localNonce,
+            transcriptDigest: String(repeating: "a", count: 64))
+        var consumed = Set<Data>()
+        try hello.validate(
+            pair: phonePair,
+            expectedRole: .mac,
+            expectedSessionID: sessionID,
+            expectedPeerNonce: localNonce,
+            consumedNonces: &consumed)
+        XCTAssertThrowsError(try hello.validate(
+            pair: phonePair,
+            expectedRole: .mac,
+            expectedSessionID: sessionID,
+            expectedPeerNonce: localNonce,
+            consumedNonces: &consumed)) { XCTAssertEqual($0 as? ScarecrowNearbyError, .replay) }
+
+        var fresh = Set<Data>()
+        XCTAssertThrowsError(try hello.validate(
+            pair: phonePair,
+            expectedRole: .phone,
+            expectedSessionID: sessionID,
+            expectedPeerNonce: localNonce,
+            consumedNonces: &fresh)) { XCTAssertEqual($0 as? ScarecrowNearbyError, .wrongRole) }
+        XCTAssertThrowsError(try hello.validate(
+            pair: phonePair,
+            expectedRole: .mac,
+            expectedSessionID: sessionID,
+            expectedPeerNonce: Data(repeating: 8, count: 32),
+            consumedNonces: &fresh)) { XCTAssertEqual($0 as? ScarecrowNearbyError, .nonceMismatch) }
+
+        let wrongPair = try ScarecrowNearbyPairRecord(
+            pairID: "pair-2",
+            peerInstallID: mac.installID,
+            peerPublicIdentity: mac.publicKeyRaw,
+            psk: Data(repeating: 1, count: 32),
+            pskIdentity: Data(repeating: 2, count: 24))
+        XCTAssertThrowsError(try hello.validate(
+            pair: wrongPair,
+            expectedRole: .mac,
+            expectedSessionID: sessionID,
+            expectedPeerNonce: localNonce,
+            consumedNonces: &fresh)) { XCTAssertEqual($0 as? ScarecrowNearbyError, .wrongPair) }
+
+        let spoofed = try ScarecrowNearbyPairRecord(
+            pairID: "pair-1",
+            peerInstallID: mac.installID,
+            peerPublicIdentity: phone.publicKeyRaw,
+            psk: Data(repeating: 1, count: 32),
+            pskIdentity: Data(repeating: 2, count: 24))
+        XCTAssertThrowsError(try hello.validate(
+            pair: spoofed,
+            expectedRole: .mac,
+            expectedSessionID: sessionID,
+            expectedPeerNonce: localNonce,
+            consumedNonces: &fresh)) { XCTAssertEqual($0 as? ScarecrowNearbyError, .identityMismatch) }
+
+        let tampered = ScarecrowNearbyHello(
+            version: hello.version,
+            role: hello.role,
+            installID: hello.installID,
+            publicIdentity: hello.publicIdentity,
+            pairID: hello.pairID,
+            sessionID: tamperedSessionID,
+            nonce: hello.nonce,
+            peerNonce: hello.peerNonce,
+            transcriptDigest: hello.transcriptDigest,
+            signature: hello.signature)
+        XCTAssertThrowsError(try tampered.validate(
+            pair: phonePair,
+            expectedRole: .mac,
+            expectedSessionID: tamperedSessionID,
+            expectedPeerNonce: localNonce,
+            consumedNonces: &fresh)) { XCTAssertEqual($0 as? ScarecrowNearbyError, .signatureInvalid) }
+    }
+
+    func testNearbyPairingTranscriptIsRoleIndependentAndExpires() throws {
+        let phone = ScarecrowInstallIdentity.make()
+        let mac = ScarecrowInstallIdentity.make()
+        let deadline = Date().addingTimeInterval(60)
+        let phoneOffer = try ScarecrowNearbyPairingOffer(
+            role: .phone,
+            installID: phone.installID,
+            publicIdentity: phone.publicKeyRaw,
+            ephemeralPublicKey: P256.KeyAgreement.PrivateKey().publicKey.rawRepresentation,
+            nonce: Data(repeating: 1, count: 32),
+            expiresAt: deadline)
+        let macOffer = try ScarecrowNearbyPairingOffer(
+            role: .mac,
+            installID: mac.installID,
+            publicIdentity: mac.publicKeyRaw,
+            ephemeralPublicKey: P256.KeyAgreement.PrivateKey().publicKey.rawRepresentation,
+            nonce: Data(repeating: 2, count: 32),
+            expiresAt: deadline)
+        let first = try ScarecrowNearbyPairingTranscript.make(local: phoneOffer, peer: macOffer)
+        let second = try ScarecrowNearbyPairingTranscript.make(local: macOffer, peer: phoneOffer)
+        XCTAssertEqual(first, second)
+        XCTAssertEqual(first.shortCode.count, 8)
+        XCTAssertThrowsError(try ScarecrowNearbyPairingOffer(
+            role: .phone,
+            installID: phone.installID,
+            publicIdentity: phone.publicKeyRaw,
+            ephemeralPublicKey: Data(),
+            nonce: Data(repeating: 1, count: 32),
+            expiresAt: Date().addingTimeInterval(-1)))
+    }
+
+    func testNearbyPairingRequiresMatchingRoleBoundConfirmationHMACs() throws {
+        let phoneIdentity = ScarecrowInstallIdentity.make()
+        let macIdentity = ScarecrowInstallIdentity.make()
+        let phone = try ScarecrowNearbyPairingSession(role: .phone, identity: phoneIdentity)
+        let mac = try ScarecrowNearbyPairingSession(role: .mac, identity: macIdentity)
+        let phoneConfirmation = try phone.confirmation(for: mac.offer, role: .phone)
+        let macConfirmation = try mac.confirmation(for: phone.offer, role: .mac)
+        try mac.validateConfirmation(phoneConfirmation, from: phone.offer)
+        try phone.validateConfirmation(macConfirmation, from: mac.offer)
+
+        let mismatch = ScarecrowNearbyPairingConfirmation(
+            role: .phone,
+            transcriptDigest: phoneConfirmation.transcriptDigest,
+            authenticator: Data(repeating: 0, count: 32))
+        XCTAssertThrowsError(try mac.validateConfirmation(mismatch, from: phone.offer)) {
+            XCTAssertEqual($0 as? ScarecrowNearbyError, .pairingDenied)
+        }
+        XCTAssertThrowsError(try phone.confirmation(for: mac.offer, role: .mac)) {
+            XCTAssertEqual($0 as? ScarecrowNearbyError, .wrongRole)
+        }
+    }
+
+    func testNearbyPairingMaterialIsEncryptedAndCreatesPeerSpecificRecords() throws {
+        let phoneIdentity = ScarecrowInstallIdentity.make()
+        let macIdentity = ScarecrowInstallIdentity.make()
+        let phone = try ScarecrowNearbyPairingSession(role: .phone, identity: phoneIdentity)
+        let mac = try ScarecrowNearbyPairingSession(role: .mac, identity: macIdentity)
+        let transcript = try phone.transcript(with: mac.offer)
+        let material = try ScarecrowNearbyPairingMaterial.make(transcriptDigest: transcript.digest)
+        let sealed = try mac.sealMaterial(material, for: phone.offer)
+        XCTAssertFalse(sealed.contains(material.psk))
+        let opened = try phone.openMaterial(sealed, from: mac.offer)
+        XCTAssertEqual(opened, material)
+        XCTAssertEqual(try opened.pairRecord(for: mac.offer).peerInstallID, macIdentity.installID)
+
+        var tampered = sealed
+        tampered[tampered.startIndex] ^= 0xff
+        XCTAssertThrowsError(try phone.openMaterial(tampered, from: mac.offer))
+    }
+
+    func testNearbyPairSecretAndOpaqueIdentityAreFresh() throws {
+        let identity = ScarecrowInstallIdentity.make()
+        let first = try ScarecrowNearbyPairRecord.make(
+            peerInstallID: identity.installID,
+            peerPublicIdentity: identity.publicKeyRaw)
+        let second = try ScarecrowNearbyPairRecord.make(
+            peerInstallID: identity.installID,
+            peerPublicIdentity: identity.publicKeyRaw)
+        XCTAssertEqual(first.psk.count, 32)
+        XCTAssertNotEqual(first.psk, second.psk)
+        XCTAssertNotEqual(first.pskIdentity, second.pskIdentity)
+        XCTAssertFalse(String(decoding: first.pskIdentity, as: UTF8.self).contains(identity.installID))
+    }
+
+    func testNearbySenderSelectionRequiresExactlyOneCurrentPair() throws {
+        let identity = ScarecrowInstallIdentity.make()
+        let first = try ScarecrowNearbyPairRecord.make(
+            peerInstallID: identity.installID,
+            peerPublicIdentity: identity.publicKeyRaw)
+        let second = try ScarecrowNearbyPairRecord.make(
+            peerInstallID: identity.installID,
+            peerPublicIdentity: identity.publicKeyRaw)
+        XCTAssertNil(try ScarecrowNearbyPairSelection.select([]))
+        XCTAssertEqual(try ScarecrowNearbyPairSelection.select([first]), first)
+        XCTAssertThrowsError(try ScarecrowNearbyPairSelection.select([first, second]))
+    }
+
+    func testNearbySessionIDsRejectTraversalAbsoluteSeparatorsAndMalformedUUIDs() throws {
+        let valid = "00000000-0000-4000-8000-000000000001"
+        XCTAssertEqual(try ScarecrowCanonicalSessionID.validate(valid), valid)
+        for value in [
+            "..", "../escape", "/tmp/escape", "folder\\escape",
+            "folder/escape", "folder\u{2215}escape", "not-a-uuid",
+            "aaaaaaaa-0000-4000-8000-000000000001".uppercased(),
+        ] {
+            XCTAssertThrowsError(try ScarecrowCanonicalSessionID.validate(value), value)
+        }
+    }
+
+    func testNearbyHeaderRejectsMalformedAndAggregateOverLimitDeclarations() throws {
+        let record = ScarecrowOutboxRecord(
+            sessionID: "00000000-0000-4000-8000-000000000002",
+            createdAt: Date(timeIntervalSince1970: 1),
+            audioByteCount: 1,
+            audioSHA256: String(repeating: "a", count: 64),
+            eventsFileName: "events.jsonl",
+            eventsByteCount: 1,
+            eventsSHA256: String(repeating: "b", count: 64),
+            manifestDigest: String(repeating: "c", count: 64))
+        let valid = try ScarecrowNearbyPackageHeader(record: record)
+        try valid.validate()
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(valid)) as? [String: Any])
+        json["audioBytes"] = ScarecrowNearbyConstants.maximumAudioBytes + 1
+        let malformed = try JSONDecoder().decode(
+            ScarecrowNearbyPackageHeader.self,
+            from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertThrowsError(try malformed.validate())
+
+        json["audioBytes"] = ScarecrowNearbyConstants.maximumAudioBytes
+        json["eventsBytes"] = ScarecrowNearbyConstants.maximumEventsBytes
+        let aggregate = try JSONDecoder().decode(
+            ScarecrowNearbyPackageHeader.self,
+            from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertThrowsError(try aggregate.validate())
+    }
+
+    func testNearbyDeadlinesTransitionAndConnectionCapFailClosed() throws {
+        let start = Date(timeIntervalSince1970: 100)
+        var deadline = ScarecrowNearbyTransferDeadline(
+            now: start, handshakeInterval: 2, idleInterval: 3, overallInterval: 10)
+        XCTAssertEqual(try deadline.remaining(at: start.addingTimeInterval(1), handshake: true), 1)
+        XCTAssertThrowsError(try deadline.remaining(at: start.addingTimeInterval(2), handshake: true))
+        deadline.noteActivity(at: start.addingTimeInterval(4))
+        XCTAssertEqual(try deadline.remaining(at: start.addingTimeInterval(6), handshake: false), 1)
+        XCTAssertThrowsError(try deadline.remaining(at: start.addingTimeInterval(7), handshake: false))
+        XCTAssertThrowsError(try deadline.remaining(at: start.addingTimeInterval(10), handshake: false))
+
+        let limiter = ScarecrowNearbyConnectionLimiter(limit: 2)
+        let first = try limiter.acquire()
+        let second = try limiter.acquire()
+        XCTAssertEqual(limiter.activeCount, 2)
+        XCTAssertThrowsError(try limiter.acquire()) { XCTAssertEqual($0 as? ScarecrowNearbyError, .connectionLimit) }
+        limiter.release(first); limiter.release(second)
+        XCTAssertEqual(limiter.activeCount, 0)
+    }
+
+    func testNearbyServiceConstantsRemainExact() {
+        XCTAssertEqual(ScarecrowNearbyConstants.pairingServiceType, "_scarecrow-pair._tcp")
+        XCTAssertEqual(ScarecrowNearbyConstants.transferServiceType, "_scarecrow-xfer._tcp")
+        XCTAssertEqual(ScarecrowNearbyConstants.tlsVersionRaw, 0x0303)
+        XCTAssertEqual(ScarecrowNearbyConstants.tlsCipherRaw, 0xCCAC)
+    }
+
+    func testNearbyContactStorePersistsLastDirectContactWithoutCredentials() {
+        let suiteName = "ScarecrowNearbyContactStoreTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let pairID = "pair-contact-test"
+        let timestamp = Date(timeIntervalSince1970: 1_753_800_000)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertNil(ScarecrowNearbyContactStore.lastSeen(pairID: pairID, defaults: defaults))
+        ScarecrowNearbyContactStore.markSeen(pairID: pairID, at: timestamp, defaults: defaults)
+        XCTAssertEqual(ScarecrowNearbyContactStore.lastSeen(pairID: pairID, defaults: defaults), timestamp)
+        ScarecrowNearbyContactStore.remove(pairID: pairID, defaults: defaults)
+        XCTAssertNil(ScarecrowNearbyContactStore.lastSeen(pairID: pairID, defaults: defaults))
+    }
+
+    func testPairingParametersUsePeerToPeerAndAreFresh() {
+        let browserParameters = ScarecrowNearbyParameters.pairing()
+        let connectionParameters = ScarecrowNearbyParameters.pairing()
+        let transferParameters = ScarecrowNearbyParameters.transfer()
+
+        XCTAssertTrue(browserParameters.includePeerToPeer)
+        XCTAssertTrue(connectionParameters.includePeerToPeer)
+        XCTAssertTrue(transferParameters.includePeerToPeer)
+        XCTAssertFalse(browserParameters === connectionParameters)
+    }
     final class FakeCloudTransport: ScarecrowCloudTransport, @unchecked Sendable {
         var records: [CKRecord.ID: CKRecord] = [:]
         var saved: [CKRecord] = []

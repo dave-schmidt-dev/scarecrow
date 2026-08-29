@@ -25,16 +25,29 @@ final class ScarecrowiOSTests: XCTestCase {
         }
     }
 
-    func testAdaptiveNavigationExposesEveryNativeDestination() {
+    func testIOSRootNavigationExposesOnlyCaptureRecordingsAndSettings() {
+        XCTAssertEqual(
+            ScarecrowiOSRootDestination.allCases,
+            [.capture, .recordings, .settings])
+        XCTAssertEqual(
+            ScarecrowiOSRootDestination.allCases.map(\.sharedDestination),
+            [.capture, .recordings, .settings])
+        XCTAssertEqual(
+            ScarecrowiOSRootDestination.allCases.map(\.navigationIdentifier),
+            ["scarecrow.nav.capture", "scarecrow.nav.recordings", "scarecrow.nav.settings"])
+        XCTAssertEqual(
+            ScarecrowiOSRootDestination.allCases.map(\.pageIdentifier),
+            ["scarecrow.page.capture", "scarecrow.page.recordings", "scarecrow.page.settings"])
+        XCTAssertTrue(ScarecrowiOSRootDestination.allCases.allSatisfy { !$0.symbolName.isEmpty })
+        XCTAssertEqual(
+            ScarecrowiOSSettingsSurface.allCases.map(\.accessibilityIdentifier),
+            ["scarecrow.settings.access", "scarecrow.settings.nearbyTransfer"])
+    }
+
+    func testSharedDestinationMetadataDescribesAllCrossPlatformSurfaces() {
         XCTAssertEqual(
             ScarecrowDesign.Destination.allCases.map(\.title),
             ["Capture", "Recordings", "Inputs", "Connections", "Settings"])
-        XCTAssertEqual(
-            ScarecrowDesign.Destination.allCases.map(\.navigationIdentifier),
-            ["scarecrow.nav.capture", "scarecrow.nav.recordings", "scarecrow.nav.inputs", "scarecrow.nav.connections", "scarecrow.nav.settings"])
-        XCTAssertEqual(
-            ScarecrowDesign.Destination.allCases.map(\.pageIdentifier),
-            ["scarecrow.page.capture", "scarecrow.page.recordings", "scarecrow.page.inputs", "scarecrow.page.connections", "scarecrow.page.settings"])
         XCTAssertTrue(ScarecrowDesign.Destination.allCases.allSatisfy { !$0.symbolName.isEmpty })
     }
 
@@ -122,6 +135,9 @@ final class ScarecrowiOSTests: XCTestCase {
         }
 
         var behavior: Behavior
+        var packages: [ScarecrowOutboxRecord] = []
+        var catalogFailure: Error?
+        private(set) var persistedRetrySessionIDs: [String] = []
         private(set) var calls: [(sessionID: String, byteCount: Int64, digest: String, recorderWasClosed: Bool, events: ScarecrowEventsAsset?)] = []
         private(set) var progressPhases: [ScarecrowProgress.Phase] = []
 
@@ -143,7 +159,8 @@ final class ScarecrowiOSTests: XCTestCase {
             let phases = ScarecrowiOSTests.expectedProgressPhases
             for phase in phases {
                 progressPhases.append(phase)
-                let update = ScarecrowProgress(phase: phase, message: phase.rawValue, fraction: 0.5)
+                let message = phase == .complete ? "Transferred directly to the paired Mac" : phase.rawValue
+                let update = ScarecrowProgress(phase: phase, message: message, fraction: 0.5)
                 DispatchQueue.global(qos: .userInitiated).sync {
                     onProgress(update)
                 }
@@ -159,6 +176,25 @@ final class ScarecrowiOSTests: XCTestCase {
                 manifestDigest: actual,
                 chunkRecordName: "chunk-(sessionID)-(actual.prefix(16))-0",
                 manifestRecordName: "manifest-(sessionID)")
+        }
+
+        func recordingPackages() async throws -> [ScarecrowOutboxRecord] {
+            if let catalogFailure { throw catalogFailure }
+            return packages
+        }
+
+        func retryPersistedUpload(
+            sessionID: String,
+            onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
+        ) async throws -> ScarecrowUploadResult? {
+            persistedRetrySessionIDs.append(sessionID)
+            let result = ScarecrowUploadResult(
+                sessionID: sessionID,
+                manifestDigest: String(repeating: "c", count: 64),
+                chunkRecordName: "chunk-\(sessionID)",
+                manifestRecordName: "manifest-\(sessionID)")
+            onProgress(.init(phase: .complete, message: "Retry complete", fraction: 1))
+            return result
         }
     }
 
@@ -216,6 +252,7 @@ final class ScarecrowiOSTests: XCTestCase {
         XCTAssertEqual(model.captureState, .success(sessionID: "stable-session"))
         XCTAssertEqual(uploader.calls.count, 1)
         XCTAssertEqual(uploader.calls.first?.sessionID, "stable-session")
+        XCTAssertEqual(model.progress?.message, "Transferred directly to the paired Mac")
     }
 
     func testRetryUsesStableSessionIDAndSurfacesProgress() async {
@@ -304,6 +341,98 @@ final class ScarecrowiOSTests: XCTestCase {
         ])
         XCTAssertEqual(events.compactMap(\.speakerName), ["Alice", "Bob"])
         XCTAssertEqual(events.compactMap(\.lifecycleEvent), ["recording_started", "recording_stopped"])
+    }
+
+    func testDecibelMeterMakesSpeechVisibleWithoutInflatingSilence() {
+        XCTAssertEqual(ScarecrowAudioMeter.displayLevel(forLinearPeak: 0), 0)
+        XCTAssertEqual(ScarecrowAudioMeter.displayLevel(forLinearPeak: 0.001), 0, accuracy: 0.001)
+        XCTAssertEqual(ScarecrowAudioMeter.displayLevel(forLinearPeak: 0.05), 0.566, accuracy: 0.01)
+        XCTAssertEqual(ScarecrowAudioMeter.displayLevel(forLinearPeak: 0.10), 0.667, accuracy: 0.01)
+        XCTAssertEqual(ScarecrowAudioMeter.displayLevel(forLinearPeak: 1), 1, accuracy: 0.001)
+        XCTAssertEqual(ScarecrowAudioMeter.displayLevel(forLinearPeak: .nan), 0)
+    }
+
+    func testRecordingCatalogLoadsNewestFirstAndRefreshesCurrentState() async {
+        let uploader = Uploader(.succeed)
+        let older = ScarecrowOutboxRecord(
+            sessionID: "00000000-0000-4000-8000-000000000010",
+            createdAt: Date(timeIntervalSince1970: 10),
+            audioByteCount: 400,
+            audioSHA256: String(repeating: "a", count: 64),
+            state: .queued)
+        let newer = ScarecrowOutboxRecord(
+            sessionID: "00000000-0000-4000-8000-000000000011",
+            createdAt: Date(timeIntervalSince1970: 20),
+            audioByteCount: 800,
+            audioSHA256: String(repeating: "b", count: 64),
+            state: .acknowledged)
+        uploader.packages = [older, newer]
+        let (model, _, directory) = makeModel(uploader: uploader)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        await model.refreshRecordings()
+        XCTAssertEqual(model.recordings.map(\.sessionID), [newer.sessionID, older.sessionID])
+        XCTAssertEqual(model.recordings.first?.deliveryStatus, "Delivered to Mac")
+        XCTAssertEqual(model.recordings.last?.deliveryStatus, "Waiting to send")
+
+        var failed = older
+        failed.state = .failed
+        failed.lastError = "Offline"
+        uploader.packages = [failed]
+        await model.refreshRecordings()
+        XCTAssertEqual(model.recordings.map(\.state), [.failed])
+        XCTAssertEqual(model.recordings.first?.lastError, "Offline")
+    }
+
+    func testRetryUsesPersistedFailedCatalogRowAfterRelaunch() async {
+        let uploader = Uploader(.succeed)
+        let failed = ScarecrowOutboxRecord(
+            sessionID: "00000000-0000-4000-8000-000000000012",
+            createdAt: Date(timeIntervalSince1970: 30),
+            audioByteCount: 800,
+            audioSHA256: String(repeating: "b", count: 64),
+            state: .failed,
+            lastError: "Offline")
+        uploader.packages = [failed]
+        let (model, _, directory) = makeModel(uploader: uploader)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        await model.refreshRecordings()
+        await model.retryUpload()
+
+        XCTAssertEqual(uploader.persistedRetrySessionIDs, [failed.sessionID])
+        XCTAssertEqual(model.captureState, .success(sessionID: failed.sessionID))
+    }
+
+    func testRecordingCatalogFailureIsUnavailableRatherThanEmpty() async {
+        let uploader = Uploader(.succeed)
+        uploader.catalogFailure = ScarecrowOutboxError.storage("journal unreadable")
+        let (model, _, directory) = makeModel(uploader: uploader)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        await model.refreshRecordings()
+        XCTAssertEqual(
+            model.recordingCatalogState,
+            .unavailable("Recordings could not be loaded. Try again."))
+        XCTAssertTrue(model.recordings.isEmpty)
+
+        uploader.catalogFailure = nil
+        await model.refreshRecordings()
+        XCTAssertEqual(model.recordingCatalogState, .available)
+        XCTAssertTrue(model.recordings.isEmpty)
+    }
+
+    func testCompactAnnotationActionsExposeEveryFocusedEditor() {
+        XCTAssertEqual(ScarecrowAnnotationAction.allCases.map(\.title), ["Speaker", "Context", "Task", "Note"])
+        XCTAssertEqual(
+            ScarecrowAnnotationAction.allCases.map(\.accessibilityIdentifier),
+            [
+                "scarecrow.annotationAction.speaker",
+                "scarecrow.annotationAction.context",
+                "scarecrow.annotationAction.task",
+                "scarecrow.annotationAction.note",
+            ])
+        XCTAssertTrue(ScarecrowAnnotationAction.allCases.allSatisfy { !$0.symbolName.isEmpty })
     }
 
     private static var expectedProgressPhases: [ScarecrowProgress.Phase] {

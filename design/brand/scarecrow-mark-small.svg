@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="title desc">
+  <title id="title">Scarecrow small mark</title>
+  <desc id="desc">A simplified field hat, wheat sprig, and stake for small icon sizes.</desc>
+  <g fill="#d2b48c">
+    <path d="M33 58 38 27c1-7 5-11 10-8 13 9 25 13 42 13 6 0 9 4 10 11l2 19c-20 8-50 5-69-4Z"/>
+    <path d="M16 66c22-11 44-14 67-9l30 9c3 1 3 5 0 6l-31 8c-24 5-47 2-68-7-4-2-3-6 2-7Z"/>
+    <path d="M60 78h9v34h-9z"/>
+    <path d="M96 59c6-13 12-25 19-36l3 2c-6 12-12 24-19 36Z"/>
+    <path d="m108 37 2-10 8-8-2 10-7 9Zm-5 10 1-9 7-8-1 9-6 8Zm8-8 9-5 8 1-9 5-8 1Zm-5 10 9-4 8 2-9 4Z"/>
+  </g>
+  <path fill="#1a1511" d="M34 53c20 7 46 9 67 3l1 5c-22 6-49 4-69-3Z"/>
+</svg>

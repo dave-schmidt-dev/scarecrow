@@ -1,6 +1,7 @@
 import CloudKit
 import Combine
 import CryptoKit
+import Darwin
 import Foundation
 import Network
 import ScarecrowShared
@@ -137,6 +138,7 @@ public actor ScarecrowOutbox {
     private let cursorStore: any ScarecrowCursorStore
     private let connectivity: any ScarecrowConnectivityProviding
     private let zoneID: CKRecordZone.ID
+    private let nearbySender: (any ScarecrowNearbySending)?
     public let autoPublish: Bool
 
     private var records: [String: ScarecrowOutboxRecord] = [:]
@@ -145,6 +147,11 @@ public actor ScarecrowOutbox {
     private var statusObserver: (@Sendable (ScarecrowOutboxStatus) -> Void)?
     private var connectivityCancellable: AnyCancellable?
     private let uploader: ScarecrowSessionUploader
+    private var activeDeliveryLeases: Set<String> = []
+    private var packageDirectories: [String: URL] = [:]
+    // Test-only seam for simulating a process stop after the durable
+    // acknowledgement journal commit and before package-file deletion.
+    private var beforeAcknowledgedPackagePurge: (@Sendable (String) throws -> Void)?
 
     private var journalFileURL: URL {
         outboxDirectory.appendingPathComponent("outbox_journal.json")
@@ -155,6 +162,7 @@ public actor ScarecrowOutbox {
         transport: any ScarecrowCloudTransport,
         cursorStore: (any ScarecrowCursorStore)? = nil,
         connectivity: (any ScarecrowConnectivityProviding)? = nil,
+        nearbySender: (any ScarecrowNearbySending)? = nil,
         zoneID: CKRecordZone.ID = ScarecrowZoneConfig.defaultZoneID,
         autoPublish: Bool = true
     ) {
@@ -163,6 +171,7 @@ public actor ScarecrowOutbox {
         self.cursorStore = cursorStore ?? ScarecrowFileCursorStore(directoryURL: outboxDirectory)
         let resolvedConnectivity = connectivity ?? ScarecrowSimpleConnectivityProvider(isConnected: true)
         self.connectivity = resolvedConnectivity
+        self.nearbySender = nearbySender
         self.zoneID = zoneID
         self.autoPublish = autoPublish
         self.uploader = ScarecrowSessionUploader(database: transport)
@@ -170,6 +179,11 @@ public actor ScarecrowOutbox {
 
     public func setStatusObserver(_ observer: (@Sendable (ScarecrowOutboxStatus) -> Void)?) {
         self.statusObserver = observer
+    }
+
+    internal func setBeforeAcknowledgedPackagePurge(
+        _ hook: (@Sendable (String) throws -> Void)?) {
+        beforeAcknowledgedPackagePurge = hook
     }
 
     public func start() async throws {
@@ -197,6 +211,7 @@ public actor ScarecrowOutbox {
         eventsAsset: ScarecrowEventsAsset? = nil,
         eventsSourceURL: URL? = nil
     ) async throws -> ScarecrowOutboxRecord {
+        _ = try ScarecrowCanonicalSessionID.validate(sessionID)
         updateStatus(state: .journaling, message: "Journaling package \(sessionID)", activeSessionID: sessionID)
 
         try FileManager.default.createDirectory(at: outboxDirectory, withIntermediateDirectories: true)
@@ -290,6 +305,7 @@ public actor ScarecrowOutbox {
         )
 
         records[sessionID] = record
+        packageDirectories[sessionID] = packageDir
         try saveJournal()
         updateStatus(state: .idle, message: "Journaled package \(sessionID)")
 
@@ -302,11 +318,69 @@ public actor ScarecrowOutbox {
         sessionID: String,
         onProgress: (@Sendable (ScarecrowProgress) -> Void)? = nil
     ) async throws -> ScarecrowUploadResult {
+        try acquireDeliveryLease(sessionID)
+        defer { releaseDeliveryLease(sessionID) }
+        return try await publishCloudKit(sessionID: sessionID, onProgress: onProgress)
+    }
+
+    /// Attempts direct paired delivery first and falls back to CloudKit under
+    /// the same exclusive lease. Package bytes remain journaled until an exact
+    /// receipt validates, regardless of which transport returns it.
+    public func deliver(
+        sessionID: String,
+        onProgress: (@Sendable (ScarecrowProgress) -> Void)? = nil
+    ) async throws -> ScarecrowUploadResult {
+        try acquireDeliveryLease(sessionID)
+        defer { releaseDeliveryLease(sessionID) }
+        guard let record = records[sessionID] else {
+            throw ScarecrowOutboxError.packageNotFound(sessionID)
+        }
+        guard !record.isMarkedIncomplete else {
+            throw ScarecrowOutboxError.incompletePackage(sessionID)
+        }
+        let packageDirectory = try packageDirectory(for: sessionID)
+        if let nearbySender {
+            updateStatus(
+                state: .publishing,
+                message: "Trying the paired Mac directly",
+                activeSessionID: sessionID)
+            let envelope: ScarecrowNearbyReceiptEnvelope
+            do {
+                envelope = try await nearbySender.send(
+                    record: record,
+                    packageDirectory: packageDirectory,
+                    onProgress: { onProgress?($0) })
+            } catch let cancellation as CancellationError {
+                throw cancellation
+            } catch {
+                updateStatus(
+                    state: .retrying,
+                    message: "Direct transfer unavailable. Retaining bytes and using iCloud.",
+                    activeSessionID: sessionID)
+                return try await publishCloudKit(sessionID: sessionID, onProgress: onProgress)
+            }
+            // Receipt validation, durable acknowledgement, and purge form the
+            // direct-transfer commit. A failure after send returns a receipt
+            // must remain visible and must not be mistaken for a transport
+            // failure that can safely fall through to CloudKit.
+            try acceptExactReceipt(
+                envelope.receipt,
+                claimedDigest: envelope.receiptDigest,
+                for: record)
+            return uploadResult(for: record)
+        }
+        return try await publishCloudKit(sessionID: sessionID, onProgress: onProgress)
+    }
+
+    private func publishCloudKit(
+        sessionID: String,
+        onProgress: (@Sendable (ScarecrowProgress) -> Void)?
+    ) async throws -> ScarecrowUploadResult {
         guard let record = records[sessionID] else {
             throw ScarecrowOutboxError.packageNotFound(sessionID)
         }
 
-        let packageDir = outboxDirectory.appendingPathComponent(sessionID, isDirectory: true)
+        let packageDir = try packageDirectory(for: sessionID)
         let incompleteMarker = packageDir.appendingPathComponent("audio.wav.incomplete")
         let hasIncompleteFile = FileManager.default.fileExists(atPath: incompleteMarker.path) ||
             FileManager.default.fileExists(atPath: packageDir.appendingPathComponent(".incomplete").path)
@@ -423,7 +497,7 @@ public actor ScarecrowOutbox {
         var results: [ScarecrowUploadResult] = []
         for package in pending {
             do {
-                let result = try await publish(sessionID: package.sessionID, onProgress: onProgress)
+                let result = try await deliver(sessionID: package.sessionID, onProgress: onProgress)
                 results.append(result)
             } catch {
                 // Continue with remaining packages
@@ -473,44 +547,18 @@ public actor ScarecrowOutbox {
             throw ScarecrowOutboxError.receiptValidationFailed("SessionAck record is missing required fields")
         }
 
-        guard let outboxRecord = records[sessionID] else {
+        let matches = records.values.filter {
+            $0.sessionID == sessionID || $0.originalSessionID == sessionID
+        }
+        guard matches.count == 1, let outboxRecord = matches.first else {
             throw ScarecrowOutboxError.packageNotFound(sessionID)
         }
 
-        let receiptData = try Data(contentsOf: receiptFileURL)
-        let receipt = try PhoneImportReceipt.decodeCanonical(receiptData)
-        let actualReceiptDigest = try receipt.receiptDigest()
-
-        guard actualReceiptDigest == claimedReceiptDigest else {
-            throw ScarecrowOutboxError.receiptMismatch(
-                expected: claimedReceiptDigest,
-                actual: actualReceiptDigest
-            )
-        }
-
-        guard let expectedManifestDigest = outboxRecord.manifestDigest else {
-            throw ScarecrowOutboxError.receiptValidationFailed("Outbox record \(sessionID) has no manifest digest")
-        }
-
-        // Validate receipt fields against the journaled outbox package
-        try receipt.validate(
-            expectedSessionID: sessionID,
-            expectedManifestDigest: expectedManifestDigest,
-            expectedAudioSHA256: outboxRecord.audioSHA256,
-            expectedAudioByteCount: outboxRecord.audioByteCount,
-            expectedEventsSHA256: outboxRecord.eventsSHA256,
-            expectedEventsByteCount: outboxRecord.eventsByteCount
-        )
-
-        // Exact Mac receipt validated! Safely purge local unacknowledged bytes.
-        var updated = outboxRecord
-        updated.state = .acknowledged
-        updated.updatedAt = Date()
-        records[sessionID] = updated
-        try saveJournal()
-
-        try purgePackageFiles(for: sessionID)
-        updateStatus(state: .idle, message: "Acknowledged and purged package \(sessionID)")
+        try acceptExactReceipt(
+            Data(contentsOf: receiptFileURL),
+            claimedDigest: claimedReceiptDigest,
+            for: outboxRecord,
+            expectedSessionID: sessionID)
         return true
     }
 
@@ -587,9 +635,8 @@ public actor ScarecrowOutbox {
     // MARK: - Retention and Queries
 
     nonisolated public func hasRetainedBytes(for sessionID: String) -> Bool {
-        let packageDir = outboxDirectory.appendingPathComponent(sessionID, isDirectory: true)
-        let audioURL = packageDir.appendingPathComponent("audio.wav")
-        return FileManager.default.fileExists(atPath: audioURL.path)
+        guard let packageDir = safeDiscoveredPackageDirectories()[sessionID] else { return false }
+        return FileManager.default.fileExists(atPath: packageDir.appendingPathComponent("audio.wav").path)
     }
 
     public func package(for sessionID: String) -> ScarecrowOutboxRecord? {
@@ -609,14 +656,115 @@ public actor ScarecrowOutbox {
     // MARK: - Internal Helpers
 
     private func purgePackageFiles(for sessionID: String) throws {
-        let packageDir = outboxDirectory.appendingPathComponent(sessionID, isDirectory: true)
+        let packageDir = try packageDirectory(for: sessionID)
+        try beforeAcknowledgedPackagePurge?(sessionID)
         let audioURL = packageDir.appendingPathComponent("audio.wav")
         let eventsURL = packageDir.appendingPathComponent("events.jsonl")
         let manifestURL = packageDir.appendingPathComponent("manifest.json")
 
-        try? FileManager.default.removeItem(at: audioURL)
-        try? FileManager.default.removeItem(at: eventsURL)
-        try? FileManager.default.removeItem(at: manifestURL)
+        for fileURL in [audioURL, eventsURL, manifestURL] {
+            guard FileManager.default.fileExists(atPath: fileURL.path) else { continue }
+            do {
+                try FileManager.default.removeItem(at: fileURL)
+            } catch {
+                throw ScarecrowOutboxError.storage(
+                    "Could not purge acknowledged package \(sessionID): \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func acceptExactReceipt(
+        _ receiptData: Data,
+        claimedDigest: String,
+        for record: ScarecrowOutboxRecord,
+        expectedSessionID: String? = nil
+    ) throws {
+        _ = try PhoneImportReceipt.validateExact(
+            data: receiptData,
+            claimedDigest: claimedDigest,
+            record: record,
+            expectedSessionID: expectedSessionID)
+        var updated = record
+        updated.state = .acknowledged
+        updated.updatedAt = Date()
+        records[record.sessionID] = updated
+        try saveJournal()
+        try purgePackageFiles(for: record.sessionID)
+        updateStatus(state: .idle, message: "Acknowledged and purged package \(record.sessionID)")
+    }
+
+    private func uploadResult(for record: ScarecrowOutboxRecord) -> ScarecrowUploadResult {
+        let digest = record.manifestDigest ?? ""
+        return .init(
+            sessionID: record.sessionID,
+            manifestDigest: digest,
+            chunkRecordName: ScarecrowRecordNames.chunk(sessionID: record.sessionID, manifestDigest: digest),
+            manifestRecordName: ScarecrowRecordNames.manifest(sessionID: record.sessionID),
+            eventsRecordName: record.eventsFileName == nil ? nil : ScarecrowRecordNames.events(
+                sessionID: record.sessionID,
+                manifestDigest: digest))
+    }
+
+    private func acquireDeliveryLease(_ sessionID: String) throws {
+        guard activeDeliveryLeases.insert(sessionID).inserted else {
+            throw ScarecrowOutboxError.duplicatePublication(sessionID)
+        }
+    }
+
+    private func releaseDeliveryLease(_ sessionID: String) {
+        activeDeliveryLeases.remove(sessionID)
+    }
+
+    private func packageDirectory(for sessionID: String) throws -> URL {
+        guard let directory = packageDirectories[sessionID] else {
+            throw ScarecrowOutboxError.packageNotFound(sessionID)
+        }
+        return directory
+    }
+
+    private nonisolated func safeDiscoveredPackageDirectories() -> [String: URL] {
+        (try? discoveredPackageDirectories()) ?? [:]
+    }
+
+    private nonisolated func discoveredPackageDirectories() throws -> [String: URL] {
+        let root = outboxDirectory.standardizedFileURL
+        let entries = try FileManager.default.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.isSymbolicLinkKey, .isDirectoryKey],
+            options: [.skipsHiddenFiles])
+        var result: [String: URL] = [:]
+        for entry in entries {
+            let standardized = entry.standardizedFileURL
+            guard standardized.deletingLastPathComponent() == root,
+                  !entry.lastPathComponent.hasSuffix(".json") else { continue }
+            let values = try entry.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+            guard values.isSymbolicLink != true else { throw ScarecrowNearbyError.integrityMismatch }
+            guard values.isDirectory == true else { continue }
+            result[entry.lastPathComponent] = entry
+        }
+        return result
+    }
+
+    private nonisolated func isRegularFileWithoutFollowingSymlinks(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG
+    }
+
+    private nonisolated func isRecoverableLegacyDirectoryName(_ value: String) -> Bool {
+        guard !value.isEmpty, value != ".", value != "..", value.utf8.count <= 255 else { return false }
+        return value.unicodeScalars.allSatisfy { scalar in
+            scalar.isASCII && (
+                CharacterSet.alphanumerics.contains(scalar) ||
+                scalar == "-" || scalar == "_" || scalar == ".")
+        }
+    }
+
+    private nonisolated func migratedSessionID(for legacyID: String) -> String {
+        var bytes = Array(SHA256.hash(data: Data(legacyID.utf8)).prefix(16))
+        bytes[6] = (bytes[6] & 0x0f) | 0x50
+        bytes[8] = (bytes[8] & 0x3f) | 0x80
+        let hex = bytes.map { String(format: "%02x", $0) }.joined()
+        return "\(hex.prefix(8))-\(hex.dropFirst(8).prefix(4))-\(hex.dropFirst(12).prefix(4))-\(hex.dropFirst(16).prefix(4))-\(hex.dropFirst(20))"
     }
 
     private func updateRecordState(sessionID: String, state: ScarecrowOutboxPackageState, error: String?) {
@@ -654,30 +802,116 @@ public actor ScarecrowOutbox {
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(Array(records.values))
-        try data.write(to: journalFileURL, options: .atomic)
+        try durableAtomicWrite(data, to: journalFileURL)
+    }
+
+    /// Commits the journal contents before any acknowledged package bytes are
+    /// removed. `Data.write(options: .atomic)` provides replacement semantics,
+    /// but does not make the file or its directory durable across a sudden
+    /// power loss. Keep the temporary file private, sync it, replace the
+    /// journal, then sync the containing directory.
+    private func durableAtomicWrite(_ data: Data, to url: URL) throws {
+        let directory = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let temporaryURL = directory.appendingPathComponent(
+            ".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        let descriptor = open(temporaryURL.path, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)
+        guard descriptor >= 0 else {
+            throw ScarecrowOutboxError.storage(
+                "Could not create journal temporary file: \(String(cString: strerror(errno)))")
+        }
+        var descriptorIsOpen = true
+
+        do {
+            try data.withUnsafeBytes { bytes in
+                var offset = 0
+                while offset < bytes.count {
+                    let written = Darwin.write(
+                        descriptor,
+                        bytes.baseAddress!.advanced(by: offset),
+                        bytes.count - offset)
+                    guard written > 0 else {
+                        throw ScarecrowOutboxError.storage(
+                            "Could not write journal: \(String(cString: strerror(errno)))")
+                    }
+                    offset += written
+                }
+            }
+            guard fsync(descriptor) == 0 else {
+                throw ScarecrowOutboxError.storage(
+                    "Could not sync journal: \(String(cString: strerror(errno)))")
+            }
+            guard close(descriptor) == 0 else {
+                throw ScarecrowOutboxError.storage(
+                    "Could not close journal: \(String(cString: strerror(errno)))")
+            }
+            descriptorIsOpen = false
+            guard rename(temporaryURL.path, url.path) == 0 else {
+                throw ScarecrowOutboxError.storage(
+                    "Could not replace journal: \(String(cString: strerror(errno)))")
+            }
+            let directoryDescriptor = open(directory.path, O_RDONLY | O_DIRECTORY)
+            guard directoryDescriptor >= 0 else {
+                throw ScarecrowOutboxError.storage(
+                    "Could not open journal directory: \(String(cString: strerror(errno)))")
+            }
+            guard fsync(directoryDescriptor) == 0 else {
+                close(directoryDescriptor)
+                throw ScarecrowOutboxError.storage(
+                    "Could not sync journal directory: \(String(cString: strerror(errno)))")
+            }
+            guard close(directoryDescriptor) == 0 else {
+                throw ScarecrowOutboxError.storage(
+                    "Could not close journal directory: \(String(cString: strerror(errno)))")
+            }
+        } catch {
+            if descriptorIsOpen { close(descriptor) }
+            try? FileManager.default.removeItem(at: temporaryURL)
+            throw error
+        }
     }
 
     private func loadJournalAndDiscoverPackages() async throws {
-        if FileManager.default.fileExists(atPath: journalFileURL.path) {
-            let data = try Data(contentsOf: journalFileURL)
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            let loadedRecords = try decoder.decode([ScarecrowOutboxRecord].self, from: data)
-            for rec in loadedRecords {
-                records[rec.sessionID] = rec
+        records.removeAll()
+        packageDirectories.removeAll()
+        var aliases: [String: String] = [:]
+        let rawContents = try FileManager.default.contentsOfDirectory(
+            at: outboxDirectory,
+            includingPropertiesForKeys: [.isSymbolicLinkKey],
+            options: [.skipsHiddenFiles])
+        for item in rawContents where !item.lastPathComponent.hasSuffix(".json") {
+            if try item.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true {
+                throw ScarecrowNearbyError.integrityMismatch
             }
         }
+        var contents = Array(try discoveredPackageDirectories().values)
 
-        // Scan outbox directory for any folders not yet in journal or with updated .incomplete state
-        let contents = (try? FileManager.default.contentsOfDirectory(
-            at: outboxDirectory,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        )) ?? []
+        // Legacy builds used arbitrary session labels as directory names. Recover
+        // only directories obtained from the contained directory enumeration, then
+        // migrate them to a deterministic canonical UUID before any later lookup.
+        for item in contents {
+            let legacyID = item.lastPathComponent
+            if (try? ScarecrowCanonicalSessionID.validate(legacyID)) != nil { continue }
+            guard isRecoverableLegacyDirectoryName(legacyID) else {
+                throw ScarecrowNearbyError.invalidFrame("unsafe legacy session directory")
+            }
+            let canonicalID = migratedSessionID(for: legacyID)
+            let destination = outboxDirectory.appendingPathComponent(canonicalID, isDirectory: true)
+            guard destination.standardizedFileURL.deletingLastPathComponent() == outboxDirectory.standardizedFileURL,
+                  !FileManager.default.fileExists(atPath: destination.path) else {
+                throw ScarecrowOutboxError.corruptPackage("Legacy package migration collision")
+            }
+            try FileManager.default.moveItem(at: item, to: destination)
+            aliases[legacyID] = canonicalID
+        }
+        contents = Array(try discoveredPackageDirectories().values)
 
         for item in contents {
             let sessionID = item.lastPathComponent
-            if sessionID.hasSuffix(".json") { continue }
+            _ = try ScarecrowCanonicalSessionID.validate(sessionID)
+
+            let values = try item.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+            guard values.isSymbolicLink != true else { throw ScarecrowNearbyError.integrityMismatch }
 
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: item.path, isDirectory: &isDir), isDir.boolValue else {
@@ -690,7 +924,12 @@ public actor ScarecrowOutbox {
                 FileManager.default.fileExists(atPath: dotIncompleteMarker.path)
 
             let audioURL = item.appendingPathComponent("audio.wav")
-            guard FileManager.default.fileExists(atPath: audioURL.path) else { continue }
+            guard isRegularFileWithoutFollowingSymlinks(audioURL) else {
+                if FileManager.default.fileExists(atPath: audioURL.path) {
+                    throw ScarecrowNearbyError.integrityMismatch
+                }
+                continue
+            }
 
             if var existing = records[sessionID] {
                 if isIncomplete && !existing.isMarkedIncomplete {
@@ -708,6 +947,9 @@ public actor ScarecrowOutbox {
                 var eventsSHA256: String? = nil
                 let eventsURL = item.appendingPathComponent("events.jsonl")
                 if FileManager.default.fileExists(atPath: eventsURL.path) {
+                    guard isRegularFileWithoutFollowingSymlinks(eventsURL) else {
+                        throw ScarecrowNearbyError.integrityMismatch
+                    }
                     let eventsData = try Data(contentsOf: eventsURL, options: .mappedIfSafe)
                     eventsFileName = "events.jsonl"
                     eventsByteCount = Int64(eventsData.count)
@@ -717,6 +959,7 @@ public actor ScarecrowOutbox {
                 let record = ScarecrowOutboxRecord(
                     id: sessionID,
                     sessionID: sessionID,
+                    originalSessionID: aliases.first { $0.value == sessionID }?.key,
                     createdAt: Date(),
                     audioFileName: "audio.wav",
                     audioByteCount: Int64(audioData.count),
@@ -730,6 +973,74 @@ public actor ScarecrowOutbox {
                 )
                 records[sessionID] = record
             }
+        }
+
+        if FileManager.default.fileExists(atPath: journalFileURL.path) {
+            let data = try Data(contentsOf: journalFileURL)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let loadedRecords = try decoder.decode([ScarecrowOutboxRecord].self, from: data)
+            for loaded in loadedRecords {
+                let sessionID: String
+                let originalSessionID: String?
+                if let canonical = try? ScarecrowCanonicalSessionID.validate(loaded.sessionID) {
+                    sessionID = canonical
+                    originalSessionID = loaded.originalSessionID
+                } else {
+                    sessionID = aliases[loaded.sessionID] ?? migratedSessionID(for: loaded.sessionID)
+                    originalSessionID = loaded.originalSessionID ?? loaded.sessionID
+                }
+                guard var discovered = records[sessionID] else {
+                    // Exact receipts purge package bytes, but the journal row is
+                    // the durable recording catalog. Keep acknowledged history
+                    // across relaunch even though there is no audio to discover.
+                    if loaded.state == .acknowledged {
+                        records[sessionID] = ScarecrowOutboxRecord(
+                            id: sessionID,
+                            sessionID: sessionID,
+                            originalSessionID: originalSessionID,
+                            createdAt: loaded.createdAt,
+                            audioFileName: loaded.audioFileName,
+                            audioByteCount: loaded.audioByteCount,
+                            audioSHA256: loaded.audioSHA256,
+                            eventsFileName: loaded.eventsFileName,
+                            eventsByteCount: loaded.eventsByteCount,
+                            eventsSHA256: loaded.eventsSHA256,
+                            manifestDigest: loaded.manifestDigest,
+                            state: .acknowledged,
+                            lastError: nil,
+                            retryCount: loaded.retryCount,
+                            updatedAt: loaded.updatedAt,
+                            isMarkedIncomplete: false)
+                    }
+                    continue
+                }
+                discovered = ScarecrowOutboxRecord(
+                    id: sessionID,
+                    sessionID: sessionID,
+                    originalSessionID: originalSessionID ?? discovered.originalSessionID,
+                    createdAt: loaded.createdAt,
+                    audioFileName: discovered.audioFileName,
+                    audioByteCount: discovered.audioByteCount,
+                    audioSHA256: discovered.audioSHA256,
+                    eventsFileName: discovered.eventsFileName,
+                    eventsByteCount: discovered.eventsByteCount,
+                    eventsSHA256: discovered.eventsSHA256,
+                    manifestDigest: loaded.manifestDigest,
+                    state: loaded.state,
+                    lastError: loaded.lastError,
+                    retryCount: loaded.retryCount,
+                    updatedAt: loaded.updatedAt,
+                    isMarkedIncomplete: discovered.isMarkedIncomplete)
+                records[sessionID] = discovered
+            }
+        }
+        packageDirectories = try discoveredPackageDirectories()
+        // A process can stop after the acknowledgement journal is durably
+        // committed but before the package bytes are removed. Retry that
+        // cleanup on relaunch, and only for records already marked acknowledged.
+        for record in records.values where record.state == .acknowledged {
+            try? purgePackageFiles(for: record.sessionID)
         }
         try saveJournal()
     }

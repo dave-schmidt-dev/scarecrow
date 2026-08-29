@@ -76,11 +76,9 @@ def test_socket_bridge_handles_lifecycle_meters_transcripts_and_decision() -> No
         handshake_timeout=1.0,
         idle_timeout=2.0,
     )
+    server.start()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    deadline = time.monotonic() + 1.0
-    while not path.exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     client.settimeout(2.0)
     client.connect(str(path))
@@ -135,14 +133,60 @@ def test_socket_bridge_handles_lifecycle_meters_transcripts_and_decision() -> No
         path.unlink(missing_ok=True)
 
 
+def test_heartbeat_keeps_an_idle_connection_alive_without_weakening_timeout() -> None:
+    path = Path("/tmp") / f"scarecrow-test-{time.time_ns()}.sock"
+    server = NativeBridgeServer(path, handshake_timeout=1.0, idle_timeout=0.15)
+    server.start()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(1.0)
+    client.connect(str(path))
+    try:
+        client.sendall(
+            encode_frame(
+                {
+                    "protocol": BRIDGE_PROTOCOL,
+                    "versions": [BRIDGE_VERSION],
+                    "type": "hello",
+                }
+            )
+        )
+        assert recv_frame(client)["type"] == "hello_ack"
+        for index in range(4):
+            client.sendall(
+                encode_frame({"type": "heartbeat", "request_id": f"hb-{index}"})
+            )
+            pong = recv_frame(client)
+            assert pong["type"] == "pong"
+            time.sleep(0.05)
+        client.sendall(
+            encode_frame(
+                {
+                    "type": "command",
+                    "command": "status",
+                    "request_id": "status-after-heartbeat",
+                }
+            )
+        )
+        response = recv_until(
+            client,
+            lambda frame: frame.get("request_id") == "status-after-heartbeat",
+        )
+        assert response["type"] == "response"
+    finally:
+        client.close()
+        server.close()
+        thread.join(timeout=1.0)
+        path.unlink(missing_ok=True)
+
+
 def test_bridge_rejects_incompatible_hello() -> None:
     path = Path("/tmp") / f"scarecrow-test-{time.time_ns()}.sock"
     server = NativeBridgeServer(path, handshake_timeout=1.0)
+    server.start()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    deadline = time.monotonic() + 1.0
-    while not path.exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     client.settimeout(2.0)
     client.connect(str(path))

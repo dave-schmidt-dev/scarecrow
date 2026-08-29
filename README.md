@@ -459,35 +459,31 @@ python3 tests/test_native_mvp_contract.py
 
 The iOS app targets iOS 26 (the shared framework remains at iOS 17). Its foreground microphone engine keeps exactly one `AVAudioEngine` input tap. The render callback only copies PCM into a preallocated bounded handoff; a dedicated worker converts it to 16 kHz mono Int16, writes and durably closes the WAV, holds the level peak, and fans out frames to the on-device `SpeechAnalyzer`/`SpeechTranscriber` stream. Model-download progress and progressive time-indexed transcript replacements are surfaced by the engine.
 
-#### Local native alpha handoff — 2026-08-25
+#### Local native alpha handoff — 2026-08-28
 
-`6f2826c` is the current local-alpha baseline. The latest local evidence is the
-unsigned Mac gate (24 tests), iOS gate (24 tests), Python suite (89/89 files),
-and a successful Development-signed physical iPhone capture on 2026-08-28.
+The current native pass is local and unsigned for acceptance purposes. Automated
+evidence is 43 shared tests, 46 iOS tests, 39 Mac tests, and 90/90 Python test
+files through the repository runner. A Development-signed physical iPhone run
+also confirmed foreground capture and live transcription; it did not validate
+transfer, import, or CloudKit receipts.
 
-Tapping Start Recording crashed immediately because the dedicated audio-worker
-timer reached the `@MainActor` speech engine: a closure formed inside the engine
-inherits its isolation, so the first 10 ms tick tripped
-`dispatch_assert_queue`. The drain, conversion, WAV append, peak metering, and
-analyzer yield now live in the non-isolated `ScarecrowAudioWorker`, which owns
-the writer on its own serial queue; results re-enter the main actor only through
-`scarecrowOnMain`. The replacement build completed a 2026-08-28 physical run:
-157/157 tap buffers accepted, zero rejected, 251,146 samples written, live
-transcription visible, and full-screen presentation confirmed. This proves
-local foreground capture only; CloudKit, Mac import, and transcription receipt
-remain separate acceptance work.
+The native clients now use the reviewed adaptive shell. iPhone's root is Capture,
+Recordings, and Settings, with microphone/access and nearby pairing consolidated
+under Settings; Mac exposes Capture, Recordings, Inputs, and Settings. Capture is
+transcript-first, uses compact annotation actions, and keeps the fixed bottom
+center recording rail as the accessible Start/Stop control. Recordings expose a
+durable catalog and retry state. Nearby transfer uses authenticated paired-peer
+Bonjour with peer-to-peer links, exact durable receipts before purge, relaunch
+cleanup, and CloudKit fallback. The Mac bridge reports heartbeat liveness and a
+single degraded surface. Shared native UI tokens are the soil/straw dark scheme.
 
-Native UI also remains below the TUI's operational surface: both clients are
-single-scroll layouts, the Mac duplicates a degraded recorder condition, and
-the native apps do not yet expose complete recording, connection, input, or
-permission management. The reviewed design and fault evidence are in
-[`reports/2026-08-25-native-alpha-ux-mockups.html`](reports/2026-08-25-native-alpha-ux-mockups.html).
-Implement the adaptive Capture / Recordings / Inputs / Connections / Settings
-shell rather than shrinking the existing cards. Owner feedback from the
-physical run adds one explicit requirement: the recording rail's center circle
-is the primary Start/Stop control, because the current Stop button falls below
-the growing transcript and requires scrolling. The replacement build's
-full-screen presentation confirms the launch-screen metadata repair.
+The signed physical-device acceptance remains open for both clients, including
+screen-by-screen visual/accessibility review, reconnect/degraded states, a direct
+package larger than 1 MiB, and out-of-range CloudKit fallback. Signing,
+entitlements, Production, TestFlight, and physical-device acceptance remain
+separate owner gates. The approved field-hat mark now supplies the iPhone light,
+dark, and tinted icons, the complete Mac icon matrix, and the in-app brand mark.
+Editable masters and usage rules live in [`design/brand/`](design/brand/).
 
 Each capture creates a sibling `.wav.incomplete` marker before audio starts. The marker remains through interruption, route change, suspension, or crash, and is cleared only after the worker flushes, patches, synchronizes, and closes the WAV. Recovery offers explicit resume, finalize, or discard; no reader may consume an artifact while its marker exists.
 
@@ -635,7 +631,7 @@ scarecrow/
   transcriber.py        # VAD batching and speech-stack daemon client for transcription
   two_column_view.py    # time-bucketed two-column transcript view (pure Rich rendering, no Textual)
 assets/
-  scarecrow-icon.svg # app icon
+  scarecrow-icon.svg # generated compatibility copy of the brand mark
 scripts/
   setup.py                         # bootstrap: checks prereqs, installs deps, shows config + launch options
   resummarize.py                   # re-run diarization (--diarize) and/or summarization on an existing session

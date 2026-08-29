@@ -90,6 +90,77 @@ final class ScarecrowOutboxTests: XCTestCase {
         }
     }
 
+    final class PurgeCrashWindowProbe: @unchecked Sendable {
+        private let lock = NSLock()
+        private let journalURL: URL
+        private let audioURL: URL
+        private var didInterrupt = false
+        private(set) var journalState: ScarecrowOutboxPackageState?
+        private(set) var bytesWereRetained = false
+
+        init(journalURL: URL, audioURL: URL) {
+            self.journalURL = journalURL
+            self.audioURL = audioURL
+        }
+
+        func interruptBeforePurge(_ sessionID: String) throws {
+            let shouldInterrupt = lock.withLock {
+                guard !didInterrupt else { return false }
+                didInterrupt = true
+                return true
+            }
+            guard shouldInterrupt else { return }
+
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let records = try decoder.decode(
+                [ScarecrowOutboxRecord].self,
+                from: Data(contentsOf: journalURL))
+            let state = records.first { $0.sessionID == sessionID }?.state
+            let retained = FileManager.default.fileExists(atPath: audioURL.path)
+            lock.withLock {
+                journalState = state
+                bytesWereRetained = retained
+            }
+            throw ScarecrowOutboxError.storage("simulated stop before package purge")
+        }
+    }
+
+    final class MockNearbySender: ScarecrowNearbySending, @unchecked Sendable {
+        let shouldFail: Bool
+        let shouldCancel: Bool
+        private(set) var attempts = 0
+
+        init(shouldFail: Bool = false, shouldCancel: Bool = false) {
+            self.shouldFail = shouldFail
+            self.shouldCancel = shouldCancel
+        }
+
+        func send(
+            record: ScarecrowOutboxRecord,
+            packageDirectory: URL,
+            onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
+        ) async throws -> ScarecrowNearbyReceiptEnvelope {
+            attempts += 1
+            if shouldCancel { throw CancellationError() }
+            if shouldFail { throw ScarecrowNearbyError.timeout("receipt receive") }
+            let receipt = PhoneImportReceipt(
+                sessionID: record.sessionID,
+                manifestDigest: try XCTUnwrap(record.manifestDigest),
+                audioSHA256: record.audioSHA256,
+                eventsSHA256: record.eventsSHA256,
+                audioByteCount: record.audioByteCount,
+                eventsByteCount: record.eventsByteCount,
+                importedAt: Date(),
+                eventCounts: [:])
+            let data = try receipt.canonicalData()
+            return .init(
+                sessionID: record.sessionID,
+                receiptDigest: try receipt.receiptDigest(),
+                receipt: data)
+        }
+    }
+
     private func createTempDirectory() -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("scarecrow-outbox-tests-\(UUID().uuidString)", isDirectory: true)
@@ -102,6 +173,40 @@ final class ScarecrowOutboxTests: XCTestCase {
         data.append(contentsOf: Array(repeating: UInt8(42), count: max(0, byteCount - 4)))
         try data.write(to: url, options: .atomic)
         return data
+    }
+
+    func testNearbyClientDeadlinesClampIdleAndOverallAndExpirePairingApproval() async throws {
+        let now = Date(timeIntervalSince1970: 100)
+        XCTAssertEqual(
+            ScarecrowNearbyClientDeadline.interval(
+                expiresAt: now.addingTimeInterval(30), idle: 5, now: now),
+            5)
+        XCTAssertEqual(
+            ScarecrowNearbyClientDeadline.interval(
+                expiresAt: now.addingTimeInterval(3), idle: 5, now: now),
+            3)
+        XCTAssertEqual(
+            ScarecrowNearbyClientDeadline.interval(
+                expiresAt: now.addingTimeInterval(-1), idle: 5, now: now),
+            0)
+
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "scarecrow-pairing-timeout-\(UUID().uuidString)"))
+        let client = ScarecrowNearbyPairingClient(
+            keychain: ScarecrowNearbyKeychain(service: "com.zerodelta.scarecrow.tests", defaults: defaults))
+        let started = Date()
+        do {
+            _ = try await client.approve(
+                "123456",
+                approval: { _ in
+                    try? await Task.sleep(for: .seconds(2))
+                    return true
+                },
+                expiresAt: Date().addingTimeInterval(0.05))
+            XCTFail("pairing approval must obey the absolute post-discovery deadline")
+        } catch let error as ScarecrowNearbyError {
+            XCTAssertEqual(error, .pairingExpired)
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 0.5)
     }
 
     func testJournalClosedPackageAndAutoPublish() async throws {
@@ -129,27 +234,27 @@ final class ScarecrowOutboxTests: XCTestCase {
         try await outbox.start()
 
         let record = try await outbox.journalPackage(
-            sessionID: "sess-journal-01",
+            sessionID: "00000000-0000-4000-8000-000000000001",
             createdAt: Date(timeIntervalSince1970: 0),
             audioSourceURL: sourceAudioURL,
             eventsAsset: events
         )
 
-        XCTAssertEqual(record.sessionID, "sess-journal-01")
+        XCTAssertEqual(record.sessionID, "00000000-0000-4000-8000-000000000001")
         XCTAssertEqual(record.audioByteCount, Int64(audioData.count))
         XCTAssertEqual(record.audioSHA256, audioSHA)
         XCTAssertEqual(record.state, .queued)
         XCTAssertFalse(record.isMarkedIncomplete)
-        XCTAssertTrue(outbox.hasRetainedBytes(for: "sess-journal-01"))
+        XCTAssertTrue(outbox.hasRetainedBytes(for: "00000000-0000-4000-8000-000000000001"))
 
         // Now publish
         let progressPhases = SafeArray<ScarecrowProgress.Phase>()
-        let uploadResult = try await outbox.publish(sessionID: "sess-journal-01") { progress in
+        let uploadResult = try await outbox.publish(sessionID: "00000000-0000-4000-8000-000000000001") { progress in
             progressPhases.append(progress.phase)
         }
 
-        XCTAssertEqual(uploadResult.sessionID, "sess-journal-01")
-        XCTAssertEqual(uploadResult.manifestRecordName, "manifest-sess-journal-01")
+        XCTAssertEqual(uploadResult.sessionID, "00000000-0000-4000-8000-000000000001")
+        XCTAssertEqual(uploadResult.manifestRecordName, "manifest-00000000-0000-4000-8000-000000000001")
 
         // INV-10: Chunk & Events saved before Manifest
         XCTAssertEqual(
@@ -158,9 +263,233 @@ final class ScarecrowOutboxTests: XCTestCase {
         )
 
         // Verify package state is published and bytes are still retained
-        let updatedRecord = await outbox.package(for: "sess-journal-01")
+        let updatedRecord = await outbox.package(for: "00000000-0000-4000-8000-000000000001")
         XCTAssertEqual(updatedRecord?.state, .published)
-        XCTAssertTrue(outbox.hasRetainedBytes(for: "sess-journal-01"))
+        XCTAssertTrue(outbox.hasRetainedBytes(for: "00000000-0000-4000-8000-000000000001"))
+    }
+
+    func testDirectExactReceiptPurgesWithoutCloudKitPublication() async throws {
+        let root = createTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("direct.wav")
+        _ = try createSampleAudio(at: source)
+        let cloud = MockOutboxCloudTransport()
+        let nearby = MockNearbySender()
+        let outbox = ScarecrowOutbox(
+            outboxDirectory: root.appendingPathComponent("outbox"),
+            transport: cloud,
+            nearbySender: nearby,
+            autoPublish: false)
+        try await outbox.start()
+        _ = try await outbox.journalPackage(
+            sessionID: "00000000-0000-4000-8000-000000000002", createdAt: Date(), audioSourceURL: source)
+
+        _ = try await outbox.deliver(sessionID: "00000000-0000-4000-8000-000000000002")
+
+        XCTAssertEqual(nearby.attempts, 1)
+        XCTAssertTrue(cloud.saved.isEmpty)
+        XCTAssertFalse(outbox.hasRetainedBytes(for: "00000000-0000-4000-8000-000000000002"))
+        let exactPackage = await outbox.package(for: "00000000-0000-4000-8000-000000000002")
+        XCTAssertEqual(exactPackage?.state, .acknowledged)
+    }
+
+    func testAcknowledgementJournalIsDurableBeforePurgingPackageBytes() async throws {
+        let root = createTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("durable.wav")
+        _ = try createSampleAudio(at: source)
+        let outboxDirectory = root.appendingPathComponent("outbox")
+        let cloud = MockOutboxCloudTransport()
+        let outbox = ScarecrowOutbox(
+            outboxDirectory: outboxDirectory,
+            transport: cloud,
+            nearbySender: MockNearbySender(),
+            autoPublish: false)
+        try await outbox.start()
+        let sessionID = "00000000-0000-4000-8000-000000000013"
+        _ = try await outbox.journalPackage(
+            sessionID: sessionID, createdAt: Date(), audioSourceURL: source)
+
+        let probe = PurgeCrashWindowProbe(
+            journalURL: outboxDirectory.appendingPathComponent("outbox_journal.json"),
+            audioURL: outboxDirectory.appendingPathComponent(sessionID).appendingPathComponent("audio.wav"))
+        await outbox.setBeforeAcknowledgedPackagePurge(probe.interruptBeforePurge)
+        do {
+            _ = try await outbox.deliver(sessionID: sessionID)
+            XCTFail("post-acknowledgement purge errors must be surfaced")
+        } catch let error as ScarecrowOutboxError {
+            guard case .storage(let message) = error else {
+                return XCTFail("unexpected outbox error: \(error)")
+            }
+            XCTAssertEqual(message, "simulated stop before package purge")
+        }
+
+        // The injected stop occurs after saveJournal and before purgePackageFiles.
+        XCTAssertEqual(probe.journalState, .acknowledged)
+        XCTAssertTrue(probe.bytesWereRetained)
+        XCTAssertTrue(outbox.hasRetainedBytes(for: sessionID))
+        XCTAssertTrue(cloud.saved.isEmpty)
+
+        let journalData = try Data(contentsOf: outboxDirectory.appendingPathComponent("outbox_journal.json"))
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let records = try decoder.decode([ScarecrowOutboxRecord].self, from: journalData)
+        XCTAssertEqual(records.first(where: { $0.sessionID == sessionID })?.state, .acknowledged)
+
+        // Relaunch retries cleanup from the durable acknowledged state.
+        let relaunched = ScarecrowOutbox(
+            outboxDirectory: outboxDirectory,
+            transport: MockOutboxCloudTransport(),
+            autoPublish: false)
+        try await relaunched.start()
+        XCTAssertFalse(relaunched.hasRetainedBytes(for: sessionID))
+        let relaunchedPackage = await relaunched.package(for: sessionID)
+        XCTAssertEqual(relaunchedPackage?.state, .acknowledged)
+        let temporaryFiles = try FileManager.default.contentsOfDirectory(
+            at: outboxDirectory, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix(".outbox_journal.json.") }
+        XCTAssertTrue(temporaryFiles.isEmpty)
+    }
+
+    func testFailedPackageRemainsRetryableAfterRelaunch() async throws {
+        let root = createTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("relaunch-retry.wav")
+        _ = try createSampleAudio(at: source)
+        let outboxDirectory = root.appendingPathComponent("outbox")
+        let offline = ScarecrowSimpleConnectivityProvider(isConnected: false)
+        let first = ScarecrowOutbox(
+            outboxDirectory: outboxDirectory,
+            transport: MockOutboxCloudTransport(),
+            connectivity: offline,
+            autoPublish: false)
+        try await first.start()
+        let sessionID = "00000000-0000-4000-8000-000000000014"
+        _ = try await first.journalPackage(
+            sessionID: sessionID, createdAt: Date(), audioSourceURL: source)
+        do {
+            _ = try await first.publish(sessionID: sessionID)
+            XCTFail("offline publication must fail")
+        } catch ScarecrowOutboxError.offline {}
+
+        let cloud = MockOutboxCloudTransport()
+        let relaunched = ScarecrowOutbox(
+            outboxDirectory: outboxDirectory,
+            transport: cloud,
+            connectivity: ScarecrowSimpleConnectivityProvider(isConnected: true),
+            autoPublish: false)
+        try await relaunched.start()
+        let persisted = await relaunched.package(for: sessionID)
+        XCTAssertEqual(persisted?.state, .failed)
+        XCTAssertTrue(relaunched.hasRetainedBytes(for: sessionID))
+
+        _ = try await relaunched.deliver(sessionID: sessionID)
+        let retried = await relaunched.package(for: sessionID)
+        XCTAssertEqual(retried?.state, .published)
+    }
+
+    func testJournalRejectsTraversalAbsoluteSeparatorsAndMalformedUUIDBeforeFilesystemUse() async throws {
+        let root = createTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source.wav")
+        _ = try createSampleAudio(at: source)
+        let outbox = ScarecrowOutbox(
+            outboxDirectory: root.appendingPathComponent("outbox"),
+            transport: MockOutboxCloudTransport(),
+            autoPublish: false)
+        try await outbox.start()
+
+        for value in ["..", "../escape", "/tmp/escape", "folder/escape", "folder\\escape", "bad\u{2215}id", "bad"] {
+            do {
+                _ = try await outbox.journalPackage(
+                    sessionID: value, createdAt: Date(), audioSourceURL: source)
+                XCTFail("accepted unsafe session ID \(value)")
+            } catch {}
+        }
+        XCTAssertEqual(
+            try FileManager.default.contentsOfDirectory(
+                at: root.appendingPathComponent("outbox"),
+                includingPropertiesForKeys: nil).filter { $0.hasDirectoryPath }.count,
+            0)
+    }
+
+    func testRelaunchRejectsSymlinkSessionDirectory() async throws {
+        let root = createTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outboxDirectory = root.appendingPathComponent("outbox")
+        let target = root.appendingPathComponent("target")
+        try FileManager.default.createDirectory(at: outboxDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        try Data("audio".utf8).write(to: target.appendingPathComponent("audio.wav"))
+        try FileManager.default.createSymbolicLink(
+            at: outboxDirectory.appendingPathComponent("00000000-0000-4000-8000-00000000000a"),
+            withDestinationURL: target)
+        let outbox = ScarecrowOutbox(
+            outboxDirectory: outboxDirectory,
+            transport: MockOutboxCloudTransport(),
+            autoPublish: false)
+        do {
+            try await outbox.start()
+            XCTFail("symlink session directory must be rejected")
+        } catch {}
+    }
+
+    func testInterruptedDirectAttemptRetainsBytesAndFallsBackExactlyOnce() async throws {
+        let root = createTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("fallback.wav")
+        _ = try createSampleAudio(at: source)
+        let cloud = MockOutboxCloudTransport()
+        let nearby = MockNearbySender(shouldFail: true)
+        let outbox = ScarecrowOutbox(
+            outboxDirectory: root.appendingPathComponent("outbox"),
+            transport: cloud,
+            nearbySender: nearby,
+            autoPublish: false)
+        try await outbox.start()
+        _ = try await outbox.journalPackage(
+            sessionID: "00000000-0000-4000-8000-000000000003", createdAt: Date(), audioSourceURL: source)
+
+        _ = try await outbox.deliver(sessionID: "00000000-0000-4000-8000-000000000003")
+
+        XCTAssertEqual(nearby.attempts, 1)
+        XCTAssertEqual(cloud.saved.filter { $0.recordType == "SessionManifest" }.count, 1)
+        XCTAssertTrue(outbox.hasRetainedBytes(for: "00000000-0000-4000-8000-000000000003"))
+        let fallbackPackage = await outbox.package(for: "00000000-0000-4000-8000-000000000003")
+        XCTAssertEqual(fallbackPackage?.state, .published)
+
+        // A timeout releases the exclusive lease. Retrying remains direct-first,
+        // then returns the idempotent CloudKit identity without republishing.
+        _ = try await outbox.deliver(sessionID: "00000000-0000-4000-8000-000000000003")
+        XCTAssertEqual(nearby.attempts, 2)
+        XCTAssertEqual(cloud.saved.filter { $0.recordType == "SessionManifest" }.count, 1)
+    }
+
+    func testCancelledDirectAttemptDoesNotFallThroughToCloudKit() async throws {
+        let root = createTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("cancelled.wav")
+        _ = try createSampleAudio(at: source)
+        let cloud = MockOutboxCloudTransport()
+        let nearby = MockNearbySender(shouldCancel: true)
+        let outbox = ScarecrowOutbox(
+            outboxDirectory: root.appendingPathComponent("outbox"),
+            transport: cloud,
+            nearbySender: nearby,
+            autoPublish: false)
+        try await outbox.start()
+        let sessionID = "00000000-0000-4000-8000-00000000000c"
+        _ = try await outbox.journalPackage(
+            sessionID: sessionID, createdAt: Date(), audioSourceURL: source)
+
+        do {
+            _ = try await outbox.deliver(sessionID: sessionID)
+            XCTFail("cancellation must be rethrown")
+        } catch is CancellationError {}
+
+        XCTAssertEqual(nearby.attempts, 1)
+        XCTAssertTrue(cloud.saved.isEmpty)
+        XCTAssertTrue(outbox.hasRetainedBytes(for: sessionID))
     }
 
     func testRelaunchDiscoversUnacknowledgedPackagesAndPublishes() async throws {
@@ -180,30 +509,115 @@ final class ScarecrowOutboxTests: XCTestCase {
 
         let transport = MockOutboxCloudTransport()
         let connectivity = ScarecrowSimpleConnectivityProvider(isConnected: true)
+        let nearby = MockNearbySender(shouldFail: true)
 
         let outbox = ScarecrowOutbox(
             outboxDirectory: outboxDir,
             transport: transport,
             connectivity: connectivity,
+            nearbySender: nearby,
             autoPublish: false
         )
         try await outbox.start()
 
         let pendingBefore = await outbox.pendingPackages()
         XCTAssertEqual(pendingBefore.count, 2)
-        XCTAssertEqual(pendingBefore.map(\.sessionID).sorted(), ["relaunch-01", "relaunch-02"])
+        let migratedIDs = pendingBefore.map(\.sessionID).sorted()
+        for id in migratedIDs { XCTAssertNoThrow(try ScarecrowCanonicalSessionID.validate(id)) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outboxDir.appendingPathComponent("relaunch-01").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outboxDir.appendingPathComponent("relaunch-02").path))
 
         // Relaunch with auto-publish
         let relaunchResults = try await outbox.relaunch()
         XCTAssertEqual(relaunchResults.count, 2)
-        XCTAssertEqual(relaunchResults.map(\.sessionID).sorted(), ["relaunch-01", "relaunch-02"])
+        XCTAssertEqual(relaunchResults.map(\.sessionID).sorted(), migratedIDs)
+        XCTAssertEqual(nearby.attempts, 2)
 
         // Both published and bytes retained
-        for id in ["relaunch-01", "relaunch-02"] {
+        for id in migratedIDs {
             let pkg = await outbox.package(for: id)
             XCTAssertEqual(pkg?.state, .published)
             XCTAssertTrue(outbox.hasRetainedBytes(for: id))
         }
+    }
+
+    func testLegacyMigrationPersistsAliasAcrossRelaunchAndAcceptsOnlyExactLegacyAck() async throws {
+        let root = createTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outboxDirectory = root.appendingPathComponent("outbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: outboxDirectory, withIntermediateDirectories: true)
+
+        let legacyID = "legacy-published-session"
+        let legacyDirectory = outboxDirectory.appendingPathComponent(legacyID, isDirectory: true)
+        try FileManager.default.createDirectory(at: legacyDirectory, withIntermediateDirectories: false)
+        let audio = try createSampleAudio(at: legacyDirectory.appendingPathComponent("audio.wav"), byteCount: 700)
+        let audioSHA = SHA256.hash(data: audio).map { String(format: "%02x", $0) }.joined()
+        let manifestDigest = String(repeating: "d", count: 64)
+        let legacyRecord = ScarecrowOutboxRecord(
+            sessionID: legacyID,
+            createdAt: Date(timeIntervalSince1970: 100),
+            audioByteCount: Int64(audio.count),
+            audioSHA256: audioSHA,
+            manifestDigest: manifestDigest,
+            state: .published)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode([legacyRecord]).write(
+            to: outboxDirectory.appendingPathComponent("outbox_journal.json"),
+            options: .atomic)
+
+        let transport = MockOutboxCloudTransport()
+        let first = ScarecrowOutbox(
+            outboxDirectory: outboxDirectory,
+            transport: transport,
+            autoPublish: false)
+        try await first.start()
+        let firstCatalog = await first.allPackages()
+        let migrated = try XCTUnwrap(firstCatalog.first)
+        XCTAssertNoThrow(try ScarecrowCanonicalSessionID.validate(migrated.sessionID))
+        XCTAssertEqual(migrated.originalSessionID, legacyID)
+        XCTAssertEqual(migrated.manifestDigest, manifestDigest)
+
+        let relaunched = ScarecrowOutbox(
+            outboxDirectory: outboxDirectory,
+            transport: transport,
+            autoPublish: false)
+        try await relaunched.start()
+        let relaunchedCatalog = await relaunched.allPackages()
+        let durable = try XCTUnwrap(relaunchedCatalog.first)
+        XCTAssertEqual(durable.originalSessionID, legacyID)
+        XCTAssertEqual(durable.manifestDigest, manifestDigest)
+
+        let receipt = PhoneImportReceipt(
+            sessionID: legacyID,
+            manifestDigest: manifestDigest,
+            audioSHA256: audioSHA,
+            audioByteCount: Int64(audio.count),
+            importedAt: Date(),
+            eventCounts: [:])
+        let receiptURL = root.appendingPathComponent("legacy-receipt.json")
+        try receipt.canonicalData().write(to: receiptURL, options: .atomic)
+        let acknowledgement = CKRecord(
+            recordType: ScarecrowRecordType.sessionAck.rawValue,
+            recordID: .init(recordName: "ack-legacy", zoneID: ScarecrowZoneConfig.defaultZoneID))
+        acknowledgement["session_id"] = legacyID as CKRecordValue
+        acknowledgement["receipt_digest"] = try receipt.receiptDigest() as CKRecordValue
+        acknowledgement["receipt"] = CKAsset(fileURL: receiptURL)
+
+        let accepted = try await relaunched.processReceiptRecord(acknowledgement)
+        let acknowledged = await relaunched.package(for: durable.sessionID)
+        XCTAssertTrue(accepted)
+        XCTAssertEqual(acknowledged?.state, .acknowledged)
+        XCTAssertFalse(relaunched.hasRetainedBytes(for: durable.sessionID))
+
+        let unrelated = CKRecord(
+            recordType: ScarecrowRecordType.sessionAck.rawValue,
+            recordID: .init(recordName: "ack-unrelated", zoneID: ScarecrowZoneConfig.defaultZoneID))
+        unrelated["session_id"] = "unrelated-legacy-id" as CKRecordValue
+        unrelated["receipt_digest"] = try receipt.receiptDigest() as CKRecordValue
+        unrelated["receipt"] = CKAsset(fileURL: receiptURL)
+        await XCTAssertThrowsErrorAsync(try await relaunched.processReceiptRecord(unrelated))
     }
 
     func testConnectivityChangesTriggerVisibleRetries() async throws {
@@ -232,21 +646,21 @@ final class ScarecrowOutboxTests: XCTestCase {
 
         // Journal package while offline
         _ = try await outbox.journalPackage(
-            sessionID: "sess-conn-01",
+            sessionID: "00000000-0000-4000-8000-000000000004",
             createdAt: Date(),
             audioSourceURL: sourceAudioURL
         )
 
         // Attempt manual publish while offline throws offline error
         do {
-            _ = try await outbox.publish(sessionID: "sess-conn-01")
+            _ = try await outbox.publish(sessionID: "00000000-0000-4000-8000-000000000004")
             XCTFail("Expected offline error")
         } catch let error as ScarecrowOutboxError {
             XCTAssertEqual(error, .offline)
         }
 
         XCTAssertEqual(transport.saved.count, 0)
-        XCTAssertTrue(outbox.hasRetainedBytes(for: "sess-conn-01"))
+        XCTAssertTrue(outbox.hasRetainedBytes(for: "00000000-0000-4000-8000-000000000004"))
 
         // Connectivity restored!
         connectivity.setConnected(true)
@@ -255,7 +669,7 @@ final class ScarecrowOutboxTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(150))
 
         // Should now be published
-        let pkg = await outbox.package(for: "sess-conn-01")
+        let pkg = await outbox.package(for: "00000000-0000-4000-8000-000000000004")
         XCTAssertEqual(pkg?.state, .published)
         XCTAssertGreaterThanOrEqual(transport.saved.count, 2)
         XCTAssertTrue(statusHistory.values.contains(.retrying))
@@ -280,17 +694,17 @@ final class ScarecrowOutboxTests: XCTestCase {
         try await outbox.start()
 
         _ = try await outbox.journalPackage(
-            sessionID: "sess-receipt-01",
+            sessionID: "00000000-0000-4000-8000-000000000005",
             createdAt: Date(timeIntervalSince1970: 0),
             audioSourceURL: sourceAudioURL
         )
 
-        let uploadResult = try await outbox.publish(sessionID: "sess-receipt-01")
-        XCTAssertTrue(outbox.hasRetainedBytes(for: "sess-receipt-01"))
+        let uploadResult = try await outbox.publish(sessionID: "00000000-0000-4000-8000-000000000005")
+        XCTAssertTrue(outbox.hasRetainedBytes(for: "00000000-0000-4000-8000-000000000005"))
 
         // Create an invalid receipt (mismatched digest)
         let invalidReceipt = PhoneImportReceipt(
-            sessionID: "sess-receipt-01",
+            sessionID: "00000000-0000-4000-8000-000000000005",
             manifestDigest: String(repeating: "f", count: 64),
             audioSHA256: audioSHA,
             audioByteCount: Int64(audioData.count),
@@ -300,7 +714,7 @@ final class ScarecrowOutboxTests: XCTestCase {
         let invalidReceiptURL = rootDir.appendingPathComponent("bad_receipt.json")
         try invalidReceipt.canonicalData().write(to: invalidReceiptURL)
         let badAckRecord = try SessionAckRecord(
-            sessionID: "sess-receipt-01",
+            sessionID: "00000000-0000-4000-8000-000000000005",
             receiptDigest: try invalidReceipt.receiptDigest(),
             receipt: CKAsset(fileURL: invalidReceiptURL)
         ).record()
@@ -312,11 +726,11 @@ final class ScarecrowOutboxTests: XCTestCase {
         } catch {
             // Expected
         }
-        XCTAssertTrue(outbox.hasRetainedBytes(for: "sess-receipt-01"))
+        XCTAssertTrue(outbox.hasRetainedBytes(for: "00000000-0000-4000-8000-000000000005"))
 
         // Create an exact matching valid receipt
         let validReceipt = PhoneImportReceipt(
-            sessionID: "sess-receipt-01",
+            sessionID: "00000000-0000-4000-8000-000000000005",
             manifestDigest: uploadResult.manifestDigest,
             audioSHA256: audioSHA,
             audioByteCount: Int64(audioData.count),
@@ -326,7 +740,7 @@ final class ScarecrowOutboxTests: XCTestCase {
         let validReceiptURL = rootDir.appendingPathComponent("good_receipt.json")
         try validReceipt.canonicalData().write(to: validReceiptURL)
         let goodAckRecord = try SessionAckRecord(
-            sessionID: "sess-receipt-01",
+            sessionID: "00000000-0000-4000-8000-000000000005",
             receiptDigest: try validReceipt.receiptDigest(),
             receipt: CKAsset(fileURL: validReceiptURL)
         ).record()
@@ -335,9 +749,19 @@ final class ScarecrowOutboxTests: XCTestCase {
         XCTAssertTrue(accepted)
 
         // State is acknowledged and bytes are purged
-        let pkg = await outbox.package(for: "sess-receipt-01")
+        let pkg = await outbox.package(for: "00000000-0000-4000-8000-000000000005")
         XCTAssertEqual(pkg?.state, .acknowledged)
-        XCTAssertFalse(outbox.hasRetainedBytes(for: "sess-receipt-01"))
+        XCTAssertFalse(outbox.hasRetainedBytes(for: "00000000-0000-4000-8000-000000000005"))
+
+        let relaunched = ScarecrowOutbox(
+            outboxDirectory: outboxDir,
+            transport: transport,
+            autoPublish: false)
+        try await relaunched.start()
+        let catalog = await relaunched.allPackages()
+        XCTAssertEqual(catalog.map(\.sessionID), ["00000000-0000-4000-8000-000000000005"])
+        XCTAssertEqual(catalog.first?.state, .acknowledged)
+        XCTAssertEqual(catalog.first?.audioByteCount, Int64(audioData.count))
     }
 
     func testDuplicatePublicationReturnsSameIdentityAndNeverDeletesBytes() async throws {
@@ -358,24 +782,24 @@ final class ScarecrowOutboxTests: XCTestCase {
         try await outbox.start()
 
         _ = try await outbox.journalPackage(
-            sessionID: "sess-dup-01",
+            sessionID: "00000000-0000-4000-8000-000000000006",
             createdAt: Date(timeIntervalSince1970: 0),
             audioSourceURL: sourceAudioURL
         )
 
-        let firstResult = try await outbox.publish(sessionID: "sess-dup-01")
-        XCTAssertTrue(outbox.hasRetainedBytes(for: "sess-dup-01"))
+        let firstResult = try await outbox.publish(sessionID: "00000000-0000-4000-8000-000000000006")
+        XCTAssertTrue(outbox.hasRetainedBytes(for: "00000000-0000-4000-8000-000000000006"))
         let firstSavedCount = transport.saved.count
 
         // Second publish returns identical result and does not duplicate records or delete bytes
-        let secondResult = try await outbox.publish(sessionID: "sess-dup-01")
+        let secondResult = try await outbox.publish(sessionID: "00000000-0000-4000-8000-000000000006")
         XCTAssertEqual(firstResult, secondResult)
-        XCTAssertEqual(secondResult.sessionID, "sess-dup-01")
+        XCTAssertEqual(secondResult.sessionID, "00000000-0000-4000-8000-000000000006")
         XCTAssertEqual(secondResult.manifestDigest, firstResult.manifestDigest)
         XCTAssertEqual(secondResult.chunkRecordName, firstResult.chunkRecordName)
         XCTAssertEqual(secondResult.manifestRecordName, firstResult.manifestRecordName)
 
-        XCTAssertTrue(outbox.hasRetainedBytes(for: "sess-dup-01"))
+        XCTAssertTrue(outbox.hasRetainedBytes(for: "00000000-0000-4000-8000-000000000006"))
         XCTAssertEqual(transport.saved.count, firstSavedCount)
     }
 
@@ -434,17 +858,17 @@ final class ScarecrowOutboxTests: XCTestCase {
         try await outbox.start()
 
         let record = try await outbox.journalPackage(
-            sessionID: "sess-incomplete-01",
+            sessionID: "00000000-0000-4000-8000-000000000007",
             createdAt: Date(),
             audioSourceURL: sourceAudioURL
         )
 
         XCTAssertTrue(record.isMarkedIncomplete)
-        XCTAssertTrue(outbox.hasRetainedBytes(for: "sess-incomplete-01"))
+        XCTAssertTrue(outbox.hasRetainedBytes(for: "00000000-0000-4000-8000-000000000007"))
 
         // Attempting to publish must be rejected
         do {
-            _ = try await outbox.publish(sessionID: "sess-incomplete-01")
+            _ = try await outbox.publish(sessionID: "00000000-0000-4000-8000-000000000007")
             XCTFail("Expected incompletePackage error")
         } catch let error as ScarecrowOutboxError {
             guard case .incompletePackage = error else {
@@ -455,13 +879,13 @@ final class ScarecrowOutboxTests: XCTestCase {
         // Must NOT save any records to CloudKit
         XCTAssertEqual(transport.saved.count, 0)
         // Must retain all bytes on disk
-        XCTAssertTrue(outbox.hasRetainedBytes(for: "sess-incomplete-01"))
+        XCTAssertTrue(outbox.hasRetainedBytes(for: "00000000-0000-4000-8000-000000000007"))
 
         // Relaunch skips incomplete packages
         let relaunchResults = try await outbox.relaunch()
         XCTAssertEqual(relaunchResults.count, 0)
         XCTAssertEqual(transport.saved.count, 0)
-        XCTAssertTrue(outbox.hasRetainedBytes(for: "sess-incomplete-01"))
+        XCTAssertTrue(outbox.hasRetainedBytes(for: "00000000-0000-4000-8000-000000000007"))
     }
 
     func testZoneReceiptsPaginationAndTokenRecovery() async throws {
@@ -483,15 +907,15 @@ final class ScarecrowOutboxTests: XCTestCase {
         try await outbox.start()
 
         _ = try await outbox.journalPackage(
-            sessionID: "sess-zone-01",
+            sessionID: "00000000-0000-4000-8000-000000000008",
             createdAt: Date(timeIntervalSince1970: 0),
             audioSourceURL: sourceAudioURL
         )
-        let uploadResult = try await outbox.publish(sessionID: "sess-zone-01")
+        let uploadResult = try await outbox.publish(sessionID: "00000000-0000-4000-8000-000000000008")
 
         // Prepare valid ack record
         let receipt = PhoneImportReceipt(
-            sessionID: "sess-zone-01",
+            sessionID: "00000000-0000-4000-8000-000000000008",
             manifestDigest: uploadResult.manifestDigest,
             audioSHA256: audioSHA,
             audioByteCount: Int64(audioData.count),
@@ -501,13 +925,13 @@ final class ScarecrowOutboxTests: XCTestCase {
         let receiptURL = rootDir.appendingPathComponent("receipt_zone.json")
         try receipt.canonicalData().write(to: receiptURL)
         let ackRecord = try SessionAckRecord(
-            sessionID: "sess-zone-01",
+            sessionID: "00000000-0000-4000-8000-000000000008",
             receiptDigest: try receipt.receiptDigest(),
             receipt: CKAsset(fileURL: receiptURL)
         ).record()
 
         // Add a chunk record and manifest record to zone changes (which should be ignored by receipt consumer)
-        let dummyManifest = CKRecord(recordType: ScarecrowRecordType.sessionManifest.rawValue, recordID: .init(recordName: "manifest-sess-zone-01"))
+        let dummyManifest = CKRecord(recordType: ScarecrowRecordType.sessionManifest.rawValue, recordID: .init(recordName: "manifest-00000000-0000-4000-8000-000000000008"))
         transport.changePages = [
             ScarecrowZoneChangesResult(
                 changedRecords: [dummyManifest, ackRecord],
@@ -517,8 +941,8 @@ final class ScarecrowOutboxTests: XCTestCase {
         ]
 
         let acknowledged = try await outbox.fetchAndProcessZoneReceipts()
-        XCTAssertEqual(acknowledged, ["sess-zone-01"])
-        XCTAssertFalse(outbox.hasRetainedBytes(for: "sess-zone-01"))
+        XCTAssertEqual(acknowledged, ["00000000-0000-4000-8000-000000000008"])
+        XCTAssertFalse(outbox.hasRetainedBytes(for: "00000000-0000-4000-8000-000000000008"))
     }
 
     func testInvalidReceiptDoesNotAdvanceCursorAndCanBeRetried() async throws {
@@ -536,14 +960,14 @@ final class ScarecrowOutboxTests: XCTestCase {
             autoPublish: false)
         try await outbox.start()
         _ = try await outbox.journalPackage(
-            sessionID: "sess-retry-01",
+            sessionID: "00000000-0000-4000-8000-000000000009",
             createdAt: Date(timeIntervalSince1970: 0),
             audioSourceURL: sourceAudioURL)
-        let uploadResult = try await outbox.publish(sessionID: "sess-retry-01")
+        let uploadResult = try await outbox.publish(sessionID: "00000000-0000-4000-8000-000000000009")
 
         func ackRecord(audioSHA256: String, fileName: String) throws -> CKRecord {
             let receipt = PhoneImportReceipt(
-                sessionID: "sess-retry-01",
+                sessionID: "00000000-0000-4000-8000-000000000009",
                 manifestDigest: uploadResult.manifestDigest,
                 audioSHA256: audioSHA256,
                 audioByteCount: Int64(audioData.count),
@@ -552,7 +976,7 @@ final class ScarecrowOutboxTests: XCTestCase {
             let receiptURL = rootDir.appendingPathComponent(fileName)
             try receipt.canonicalData().write(to: receiptURL)
             return try SessionAckRecord(
-                sessionID: "sess-retry-01",
+                sessionID: "00000000-0000-4000-8000-000000000009",
                 receiptDigest: try receipt.receiptDigest(),
                 receipt: CKAsset(fileURL: receiptURL)).record()
         }
@@ -566,7 +990,7 @@ final class ScarecrowOutboxTests: XCTestCase {
         await XCTAssertThrowsErrorAsync(try await outbox.fetchAndProcessZoneReceipts())
         let failedCursor = try await cursorStore.loadToken(for: ScarecrowZoneConfig.defaultZoneID)
         XCTAssertNil(failedCursor)
-        XCTAssertTrue(outbox.hasRetainedBytes(for: "sess-retry-01"))
+        XCTAssertTrue(outbox.hasRetainedBytes(for: "00000000-0000-4000-8000-000000000009"))
 
         transport.changePagePointer = 0
         transport.changePages = [
@@ -577,9 +1001,9 @@ final class ScarecrowOutboxTests: XCTestCase {
         ]
         let acknowledged = try await outbox.fetchAndProcessZoneReceipts()
         let savedCursor = try await cursorStore.loadToken(for: ScarecrowZoneConfig.defaultZoneID)
-        XCTAssertEqual(acknowledged, ["sess-retry-01"])
+        XCTAssertEqual(acknowledged, ["00000000-0000-4000-8000-000000000009"])
         XCTAssertEqual(savedCursor?.stringValue, "saved-after-success")
-        XCTAssertFalse(outbox.hasRetainedBytes(for: "sess-retry-01"))
+        XCTAssertFalse(outbox.hasRetainedBytes(for: "00000000-0000-4000-8000-000000000009"))
     }
 }
 

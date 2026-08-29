@@ -4,6 +4,7 @@
 import hashlib
 import json
 import re
+import struct
 import subprocess
 from pathlib import Path
 
@@ -37,6 +38,13 @@ IOS_APP = ROOT / "native" / "ScarecrowiOS" / "ScarecrowiOS.swift"
 MAC_APP = ROOT / "native" / "ScarecrowMac" / "ScarecrowMac.swift"
 SHARED_LOG = SHARED_DIR / "ScarecrowLog.swift"
 SHARED_AUDIO_DIAGNOSTICS = SHARED_DIR / "ScarecrowAudioDiagnostics.swift"
+BRAND_SOURCE = ROOT / "design" / "brand" / "scarecrow-mark.svg"
+BRAND_SMALL_SOURCE = ROOT / "design" / "brand" / "scarecrow-mark-small.svg"
+BRAND_WORDMARK = ROOT / "design" / "brand" / "scarecrow-wordmark.svg"
+BRAND_GENERATOR = ROOT / "scripts" / "generate_brand_assets.sh"
+README_BRAND_ICON = ROOT / "assets" / "scarecrow-icon.svg"
+IOS_ASSETS = ROOT / "native" / "ScarecrowiOS" / "Assets.xcassets"
+MAC_ASSETS = ROOT / "native" / "ScarecrowMac" / "Assets.xcassets"
 
 
 def configuration_settings(project: str, identifier: str) -> str:
@@ -49,6 +57,82 @@ def configuration_settings(project: str, identifier: str) -> str:
     )
     assert match, f"Missing or malformed build configuration {identifier}"
     return match.group(1)
+
+
+def png_dimensions(path: Path) -> tuple[int, int]:
+    """Return PNG pixel dimensions without adding an image-library dependency."""
+    data = path.read_bytes()[:24]
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", f"Not a PNG: {path}"
+    assert data[12:16] == b"IHDR", f"Missing PNG IHDR: {path}"
+    return struct.unpack(">II", data[16:24])
+
+
+def png_color_type(path: Path) -> int:
+    """Return the PNG IHDR color type; 4 and 6 carry an alpha channel."""
+    data = path.read_bytes()[:26]
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", f"Not a PNG: {path}"
+    return data[25]
+
+
+def test_native_brand_assets_are_vector_owned_and_catalog_complete() -> None:
+    """Both clients must compile the same owned mark and complete app icons."""
+    source = BRAND_SOURCE.read_text()
+    small_source = BRAND_SMALL_SOURCE.read_text()
+    wordmark = BRAND_WORDMARK.read_text()
+    assert "<image" not in source, "The SVG master must not embed a raster crop."
+    banned_fragments = (
+        "<filter",
+        "<linearGradient",
+        "<radialGradient",
+        "<pattern",
+        "data:image/",
+    )
+    for banned in banned_fragments:
+        assert banned not in source
+        assert banned not in small_source
+    assert "wheat sprig" in source
+    assert "simplified field hat" in small_source
+    assert 'viewBox="0 0 2000 420"' in wordmark
+    assert "font-family=\"'Bodoni 72', Didot, serif\"" in wordmark
+    assert 'letter-spacing="32"' in wordmark
+    assert BRAND_GENERATOR.stat().st_mode & 0o111
+    assert README_BRAND_ICON.read_text() == source
+
+    project = PROJECT.read_text()
+    assert project.count("ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon") == 4
+
+    ios_icon_set = IOS_ASSETS / "AppIcon.appiconset"
+    ios_contents = json.loads((ios_icon_set / "Contents.json").read_text())
+    ios_files = {image["filename"] for image in ios_contents["images"]}
+    assert ios_files == {"AppIcon.png", "AppIcon-dark.png", "AppIcon-tinted.png"}
+    for filename in ios_files:
+        icon = ios_icon_set / filename
+        assert png_dimensions(icon) == (1024, 1024)
+        assert png_color_type(icon) not in {4, 6}, f"iOS app icon has alpha: {filename}"
+        payload = icon.read_bytes()
+        assert b"tIME" not in payload and b"date:" not in payload
+
+    mac_icon_set = MAC_ASSETS / "AppIcon.appiconset"
+    mac_contents = json.loads((mac_icon_set / "Contents.json").read_text())
+    for image in mac_contents["images"]:
+        point_size = int(image["size"].split("x", maxsplit=1)[0])
+        scale = int(image["scale"].removesuffix("x"))
+        expected = point_size * scale
+        icon = mac_icon_set / image["filename"]
+        assert png_dimensions(icon) == (expected, expected)
+        payload = icon.read_bytes()
+        assert b"tIME" not in payload and b"date:" not in payload
+
+    assert not (IOS_ASSETS / "BrandMark.imageset").exists()
+    brand_set = MAC_ASSETS / "BrandMark.imageset"
+    contents = json.loads((brand_set / "Contents.json").read_text())
+    assert contents["properties"]["preserves-vector-representation"] is True
+    assert (brand_set / "scarecrow-mark.svg").read_text() == source
+    assert "#d2b48c" in (brand_set / "scarecrow-mark-dark.svg").read_text()
+
+    generator = BRAND_GENERATOR.read_text()
+    assert 'small_mark="$repo_root/design/brand/scarecrow-mark-small.svg"' in generator
+    assert generator.count("-strip") >= 6
 
 
 def test_shared_contract_symbols() -> None:
@@ -503,15 +587,21 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     )
 
     assert "TabView(selection: $selection)" in ios
-    assert ".tag(ScarecrowiOSRoot.capture)" in ios
-    assert ".tag(ScarecrowiOSRoot.recordings)" in ios
-    assert ".tag(ScarecrowiOSRoot.more)" in ios
-    assert ios.count("NavigationLink {") == 3
-    assert '"scarecrow.nav.more"' in ios
-    assert '"scarecrow.page.more"' in ios
+    assert "ForEach(ScarecrowiOSRootDestination.allCases)" in ios
+    assert ".tag(destination)" in ios
+    assert "Label(destination.title, systemImage: destination.symbolName)" in ios
+    assert ".tag(ScarecrowiOSRoot.more)" not in ios
+    assert ios.count("NavigationLink {") == 0
+    assert '"scarecrow.nav.more"' not in ios
+    assert '"scarecrow.page.more"' not in ios
+    assert '"scarecrow.page.connections"' not in ios
     assert ".tag(ScarecrowDesign.Destination.inputs)" not in ios
     assert ".tag(ScarecrowDesign.Destination.connections)" not in ios
     assert ".tag(ScarecrowDesign.Destination.settings)" not in ios
+    assert 'Text("Nearby transfer")' in ios
+    assert 'Text("INPUTS")' in ios
+    assert 'Text("30 SEC MAX")' not in ios
+    assert '.navigationTitle("Capture")' not in ios
     assert ".safeAreaInset(edge: .bottom" in ios
     assert '"scarecrow.recordingRail"' in ios
     assert 'accessibilityIdentifier: "scarecrow.captureRing"' in ios
@@ -523,6 +613,76 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert "destination.navigationIdentifier" in mac
     assert "destination.pageIdentifier" in mac
     assert "detail: canonicalStatusDetail" in mac
+    assert "case .recordings: recordingsScreen" in mac
+    assert "case .recordings: destinationScreen" not in mac
+    assert "allCases.filter { $0 != .connections }" in mac
+    assert "private var connectionsScreen" not in mac
+    assert "private var nearbyTransferCard" in mac
+    assert "Paired iPhone" in mac
+    assert "Last direct contact" in mac
+    destination_label = "Label(destination.title, systemImage: destination.symbolName)"
+    assert mac.count(destination_label) == 1
+
+    bridge_path = ROOT / "native" / "ScarecrowMac" / "ScarecrowBridgeClient.swift"
+    bridge = bridge_path.read_text()
+    python_bridge = (ROOT / "scarecrow" / "native_bridge.py").read_text()
+    assert "heartbeatInterval" in bridge
+    assert "startHeartbeat(for:" in bridge
+    assert "stopHeartbeat()" in bridge
+    assert "reapBridgeProcess(child)" in bridge
+    assert "SIGKILL" in bridge
+    assert "waitUntilExit()" not in bridge
+    assert "DEFAULT_CLIENT_IDLE_TIMEOUT = 30.0" in python_bridge
+    assert 'accessibilityIdentifier("scarecrow.recordings.catalog")' in mac
+    assert 'accessibilityIdentifier("scarecrow.recordings.refresh")' in mac
+    assert "onRecordingCommitted" in mac
+    receiver_path = ROOT / "native" / "ScarecrowMac" / "ScarecrowNearbyReceiver.swift"
+    assert "onCommitted()" in receiver_path.read_text()
+
+
+def test_nearby_pairing_ui_and_bonjour_contract() -> None:
+    ios = IOS_APP.read_text()
+    mac = MAC_APP.read_text()
+    project = PROJECT.read_text()
+    mac_plist = (ROOT / "native" / "ScarecrowMac-Info.plist").read_text()
+    nearby = (SHARED_DIR / "ScarecrowNearbyProtocol.swift").read_text()
+    ios_sender_path = ROOT / "native" / "ScarecrowiOS" / "ScarecrowNearbySender.swift"
+    mac_receiver_path = (
+        ROOT / "native" / "ScarecrowMac" / "ScarecrowNearbyReceiver.swift"
+    )
+    ios_sender = ios_sender_path.read_text()
+    mac_receiver = mac_receiver_path.read_text()
+
+    for identifier in (
+        "scarecrow.pairing.start",
+        "scarecrow.pairingCode",
+        "scarecrow.pairing.confirm",
+        "scarecrow.pairing.status",
+    ):
+        assert identifier in ios
+        assert identifier in mac
+    for service in ("_scarecrow-pair._tcp", "_scarecrow-xfer._tcp"):
+        assert service in nearby
+        assert service in project
+        assert service in mac_plist
+    assert "INFOPLIST_KEY_NSLocalNetworkUsageDescription" in project
+    assert 'String(format: "%08u", value)' in nearby
+    assert "HMAC<SHA256>" in nearby
+    assert 'deleteAccounts(prefix: "pair.\\(currentGeneration()).")' in nearby
+    assert "public func selectedPair()" in nearby
+    assert "ScarecrowBonjourTransferDiscovery()" not in ios
+    assert "ScarecrowNearbyPairingClient" in ios_sender
+    assert "browser.start(queue: queue)" in ios_sender
+    assert ios_sender.count("ScarecrowNearbyParameters.pairing()") == 2
+    assert "NWListener(using: ScarecrowNearbyParameters.pairing())" in mac_receiver
+    assert "pairingInProgress" in mac_receiver
+    assert "activeConnections" in mac_receiver
+    assert "requireOpenWindow()" in mac_receiver
+    assert "scenePhase == .active" not in mac
+    assert "nearby.setForegroundEligible(phase == .active)" in mac
+    assert "nearby.forget(); nearby.startPairing()" in ios
+    assert "nearby.forget(); nearby.startPairing()" in mac
+    assert "Declare iOS Bonjour Services" in project
     assert "if let error = model.errorMessage" not in mac, (
         "A degraded bridge condition must not render a second error card."
     )
