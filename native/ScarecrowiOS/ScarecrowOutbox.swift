@@ -139,6 +139,7 @@ public actor ScarecrowOutbox {
     private let connectivity: any ScarecrowConnectivityProviding
     private let zoneID: CKRecordZone.ID
     private let nearbySender: (any ScarecrowNearbySending)?
+    private let recordingLibrary: ScarecrowRecordingLibrary?
     public let autoPublish: Bool
 
     private var records: [String: ScarecrowOutboxRecord] = [:]
@@ -163,6 +164,7 @@ public actor ScarecrowOutbox {
         cursorStore: (any ScarecrowCursorStore)? = nil,
         connectivity: (any ScarecrowConnectivityProviding)? = nil,
         nearbySender: (any ScarecrowNearbySending)? = nil,
+        recordingLibrary: ScarecrowRecordingLibrary? = nil,
         zoneID: CKRecordZone.ID = ScarecrowZoneConfig.defaultZoneID,
         autoPublish: Bool = true
     ) {
@@ -172,6 +174,7 @@ public actor ScarecrowOutbox {
         let resolvedConnectivity = connectivity ?? ScarecrowSimpleConnectivityProvider(isConnected: true)
         self.connectivity = resolvedConnectivity
         self.nearbySender = nearbySender
+        self.recordingLibrary = recordingLibrary
         self.zoneID = zoneID
         self.autoPublish = autoPublish
         self.uploader = ScarecrowSessionUploader(database: transport)
@@ -213,6 +216,16 @@ public actor ScarecrowOutbox {
     ) async throws -> ScarecrowOutboxRecord {
         _ = try ScarecrowCanonicalSessionID.validate(sessionID)
         updateStatus(state: .journaling, message: "Journaling package \(sessionID)", activeSessionID: sessionID)
+
+        // The durable library owns the user-visible asset. Commit it before
+        // creating transport staging so delivery cleanup can never remove the
+        // only local copy.
+        if let recordingLibrary {
+            _ = try await recordingLibrary.commitLocalRecording(
+                sessionID: sessionID,
+                createdAt: createdAt,
+                audioSourceURL: audioSourceURL)
+        }
 
         try FileManager.default.createDirectory(at: outboxDirectory, withIntermediateDirectories: true)
         let packageDir = outboxDirectory.appendingPathComponent(sessionID, isDirectory: true)
@@ -363,7 +376,7 @@ public actor ScarecrowOutbox {
             // direct-transfer commit. A failure after send returns a receipt
             // must remain visible and must not be mistaken for a transport
             // failure that can safely fall through to CloudKit.
-            try acceptExactReceipt(
+            try await acceptExactReceipt(
                 envelope.receipt,
                 claimedDigest: envelope.receiptDigest,
                 for: record)
@@ -439,6 +452,7 @@ public actor ScarecrowOutbox {
         }
 
         updateRecordState(sessionID: sessionID, state: .publishing, error: nil)
+        try? await recordingLibrary?.updateTransfer(sessionID: sessionID, state: .sending)
         updateStatus(state: .publishing, message: "Publishing package \(sessionID)", activeSessionID: sessionID)
 
         do {
@@ -465,6 +479,7 @@ public actor ScarecrowOutbox {
             updated.updatedAt = Date()
             records[sessionID] = updated
             try saveJournal()
+            try? await recordingLibrary?.updateTransfer(sessionID: sessionID, state: .awaitingReceipt)
 
             updateStatus(state: .idle, message: "Published package \(sessionID)")
             return result
@@ -476,6 +491,10 @@ public actor ScarecrowOutbox {
             updated.updatedAt = Date()
             records[sessionID] = updated
             try? saveJournal()
+            try? await recordingLibrary?.updateTransfer(
+                sessionID: sessionID,
+                state: .needsRetry,
+                error: error.localizedDescription)
 
             updateStatus(state: .error, message: "Failed to publish \(sessionID): \(error.localizedDescription)")
             throw error
@@ -554,7 +573,7 @@ public actor ScarecrowOutbox {
             throw ScarecrowOutboxError.packageNotFound(sessionID)
         }
 
-        try acceptExactReceipt(
+        try await acceptExactReceipt(
             Data(contentsOf: receiptFileURL),
             claimedDigest: claimedReceiptDigest,
             for: outboxRecord,
@@ -678,7 +697,7 @@ public actor ScarecrowOutbox {
         claimedDigest: String,
         for record: ScarecrowOutboxRecord,
         expectedSessionID: String? = nil
-    ) throws {
+    ) async throws {
         _ = try PhoneImportReceipt.validateExact(
             data: receiptData,
             claimedDigest: claimedDigest,
@@ -689,6 +708,7 @@ public actor ScarecrowOutbox {
         updated.updatedAt = Date()
         records[record.sessionID] = updated
         try saveJournal()
+        try await recordingLibrary?.acknowledgeMacPresence(sessionID: record.sessionID)
         try purgePackageFiles(for: record.sessionID)
         updateStatus(state: .idle, message: "Acknowledged and purged package \(record.sessionID)")
     }
@@ -1040,7 +1060,10 @@ public actor ScarecrowOutbox {
         // committed but before the package bytes are removed. Retry that
         // cleanup on relaunch, and only for records already marked acknowledged.
         for record in records.values where record.state == .acknowledged {
-            try? purgePackageFiles(for: record.sessionID)
+            if let recordingLibrary {
+                try await recordingLibrary.acknowledgeMacPresence(sessionID: record.sessionID)
+            }
+            try purgePackageFiles(for: record.sessionID)
         }
         try saveJournal()
     }

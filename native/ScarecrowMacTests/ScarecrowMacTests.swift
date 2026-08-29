@@ -197,6 +197,152 @@ final class ScarecrowMacTests: XCTestCase {
             try ScarecrowSpeechDaemonProtocol.transcript(frameType: 2, payload: payload),
             "hello")
     }
+
+    func testRecordingMetadataUsesSessionSidecarWithoutMovingCanonicalAssets() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sessionID = "2026-08-29_11-00-00"
+        let session = root.appendingPathComponent(sessionID, isDirectory: true)
+        try FileManager.default.createDirectory(at: session, withIntermediateDirectories: true)
+        try Data([1, 2, 3]).write(to: session.appendingPathComponent("audio.wav"))
+        try Data("{}\n".utf8).write(to: session.appendingPathComponent("transcript.jsonl"))
+        let manifestURL = session.appendingPathComponent("manifest.json")
+        let manifest = Data("immutable-manifest".utf8)
+        try manifest.write(to: manifestURL)
+
+        let store = ScarecrowMacRecordingMetadataStore(recordingsDirectory: root)
+        try store.update(sessionID: sessionID, displayTitle: "  Weekly review  ", details: " Decisions ")
+        let row = try XCTUnwrap(ScarecrowMacRecordingCatalog(recordingsDirectory: root).load().first)
+
+        XCTAssertEqual(row.id, sessionID)
+        XCTAssertEqual(row.canonicalDirectoryName, sessionID)
+        XCTAssertEqual(row.name, "Weekly review")
+        XCTAssertEqual(row.details, "Decisions")
+        XCTAssertEqual(row.location, .mac)
+        XCTAssertNil(row.transferBadge)
+        XCTAssertEqual(row.enabledActions, Set(ScarecrowMacRecordingRow.Action.allCases))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: session.path))
+        XCTAssertEqual(try Data(contentsOf: manifestURL), manifest)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(
+            ScarecrowMacRecordingMetadataStore.sidecarName).path))
+    }
+
+    func testRecordingResolverSeparatesLocationTransferAndActionGuards() {
+        let received = ScarecrowMacRecordingResolver.resolve(
+            hasValidatedMacAsset: true,
+            hasVerifiedIPhoneAsset: false,
+            isComplete: true,
+            isQuarantined: false,
+            transferBadge: .received)
+        XCTAssertEqual(received.location, .mac)
+        XCTAssertEqual(received.transferBadge, .received)
+        XCTAssertEqual(received.enabledActions, Set(ScarecrowMacRecordingRow.Action.allCases))
+
+        let both = ScarecrowMacRecordingResolver.resolve(
+            hasValidatedMacAsset: true,
+            hasVerifiedIPhoneAsset: true,
+            isComplete: true,
+            isQuarantined: false,
+            transferBadge: .received)
+        XCTAssertEqual(both.location, .both)
+
+        for guarded in [
+            ScarecrowMacRecordingResolver.resolve(
+                hasValidatedMacAsset: false, hasVerifiedIPhoneAsset: false,
+                isComplete: true, isQuarantined: false, transferBadge: nil),
+            ScarecrowMacRecordingResolver.resolve(
+                hasValidatedMacAsset: true, hasVerifiedIPhoneAsset: false,
+                isComplete: false, isQuarantined: false, transferBadge: nil),
+            ScarecrowMacRecordingResolver.resolve(
+                hasValidatedMacAsset: true, hasVerifiedIPhoneAsset: false,
+                isComplete: true, isQuarantined: true, transferBadge: nil),
+        ] {
+            XCTAssertTrue(guarded.enabledActions.isEmpty)
+        }
+    }
+
+    func testCatalogRejectsSameSizeTamperingOfImportedAudio() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let audio = Data("original-audio".utf8)
+        let digest = SHA256.hash(data: audio).map { String(format: "%02x", $0) }.joined()
+        let made = try SessionManifestDocument.make(
+            sessionID: "10000000-0000-4000-8000-0000000000aa",
+            chunkSHA256: digest,
+            chunkBytes: Int64(audio.count),
+            createdAt: Date(timeIntervalSince1970: 1_777_000_400))
+        let committed = try await ScarecrowMacCanonicalCommitter(recordingsDirectory: root).commit(
+            .init(
+                document: made.document,
+                manifestDigest: made.manifestDigest,
+                audioData: audio,
+                eventsData: nil),
+            onProgress: { _ in })
+        let directory = try XCTUnwrap(committed.receiptURL?.deletingLastPathComponent())
+        let audioURL = directory.appendingPathComponent("audio.wav")
+
+        XCTAssertEqual(try ScarecrowMacRecordingCatalog(recordingsDirectory: root).load().count, 1)
+        try Data("tampered-audio".utf8).write(to: audioURL, options: .atomic)
+        XCTAssertEqual(try Data(contentsOf: audioURL).count, audio.count)
+        XCTAssertTrue(try ScarecrowMacRecordingCatalog(recordingsDirectory: root).load().isEmpty)
+    }
+
+    func testShareExporterSanitizesCopyAndRejectsOutsideOrGuardedAssets() throws {
+        let root = try temporaryDirectory()
+        let exports = try temporaryDirectory()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: exports)
+        }
+        let session = root.appendingPathComponent("2026-08-29_11-30-00", isDirectory: true)
+        try FileManager.default.createDirectory(at: session, withIntermediateDirectories: true)
+        let audio = session.appendingPathComponent("audio.wav")
+        let bytes = Data([9, 8, 7, 6])
+        try bytes.write(to: audio)
+        let row = ScarecrowMacRecordingRow(
+            id: "2026-08-29_11-30-00",
+            canonicalDirectoryName: "2026-08-29_11-30-00",
+            displayTitle: "../Quarterly / Review",
+            recordedAt: Date(timeIntervalSince1970: 1),
+            source: .local,
+            byteCount: Int64(bytes.count),
+            location: .mac,
+            transferBadge: nil,
+            enabledActions: Set(ScarecrowMacRecordingRow.Action.allCases),
+            audioURL: audio)
+        let exporter = ScarecrowMacShareExporter(recordingsDirectory: root, exportDirectory: exports)
+        let exported = try exporter.export(row)
+        XCTAssertEqual(try Data(contentsOf: exported), bytes)
+        XCTAssertFalse(exported.lastPathComponent.contains(".."))
+        XCTAssertEqual(try Data(contentsOf: audio), bytes)
+
+        let guarded = ScarecrowMacRecordingRow(
+            id: row.id,
+            canonicalDirectoryName: row.canonicalDirectoryName,
+            recordedAt: row.recordedAt,
+            source: row.source,
+            byteCount: row.byteCount,
+            location: row.location,
+            transferBadge: row.transferBadge,
+            enabledActions: [],
+            audioURL: row.audioURL)
+        XCTAssertThrowsError(try exporter.export(guarded))
+
+        let outside = root.deletingLastPathComponent().appendingPathComponent("outside-\(UUID().uuidString).wav")
+        try bytes.write(to: outside)
+        defer { try? FileManager.default.removeItem(at: outside) }
+        let escaped = ScarecrowMacRecordingRow(
+            id: row.id,
+            canonicalDirectoryName: row.canonicalDirectoryName,
+            recordedAt: row.recordedAt,
+            source: row.source,
+            byteCount: row.byteCount,
+            location: row.location,
+            transferBadge: row.transferBadge,
+            enabledActions: [.shareAudio],
+            audioURL: outside)
+        XCTAssertThrowsError(try exporter.export(escaped))
+    }
 }
 
 @MainActor

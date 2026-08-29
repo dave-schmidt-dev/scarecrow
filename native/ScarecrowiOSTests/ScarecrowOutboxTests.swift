@@ -268,6 +268,40 @@ final class ScarecrowOutboxTests: XCTestCase {
         XCTAssertTrue(outbox.hasRetainedBytes(for: "00000000-0000-4000-8000-000000000001"))
     }
 
+    func testExactNearbyAcknowledgementPurgesOnlyOutboxStaging() async throws {
+        let root = createTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source.wav")
+        let expected = try createSampleAudio(at: source)
+        let outboxDirectory = root.appendingPathComponent("outbox", isDirectory: true)
+        let library = ScarecrowRecordingLibrary(
+            libraryDirectory: root.appendingPathComponent("library", isDirectory: true))
+        try await library.start()
+        let outbox = ScarecrowOutbox(
+            outboxDirectory: outboxDirectory,
+            transport: MockOutboxCloudTransport(),
+            nearbySender: MockNearbySender(),
+            recordingLibrary: library,
+            autoPublish: false)
+        try await outbox.start()
+        let sessionID = "00000000-0000-4000-8000-000000000099"
+
+        _ = try await outbox.journalPackage(
+            sessionID: sessionID,
+            createdAt: Date(timeIntervalSince1970: 1),
+            audioSourceURL: source)
+        _ = try await outbox.deliver(sessionID: sessionID)
+
+        XCTAssertFalse(outbox.hasRetainedBytes(for: sessionID), "exact receipt should purge staging")
+        let libraryValue = await library.record(for: sessionID)
+        let libraryRecord = try XCTUnwrap(libraryValue)
+        XCTAssertEqual(libraryRecord.transferState, .sent)
+        XCTAssertTrue(libraryRecord.hasVerifiedIPhoneAsset)
+        XCTAssertTrue(libraryRecord.hasVerifiedMacAsset)
+        let libraryAsset = try await library.validatedAssetURL(for: sessionID)
+        XCTAssertEqual(try Data(contentsOf: libraryAsset), expected)
+    }
+
     func testDirectExactReceiptPurgesWithoutCloudKitPublication() async throws {
         let root = createTempDirectory()
         defer { try? FileManager.default.removeItem(at: root) }

@@ -5,6 +5,7 @@ import CryptoKit
 import Foundation
 import ScarecrowShared
 import SwiftUI
+import UIKit
 
 public enum ScarecrowiOSAccountState: Equatable, Sendable {
     case checking
@@ -148,6 +149,27 @@ public protocol ScarecrowiOSUploadProviding: AnyObject, Sendable {
     func recordingPackages() async throws -> [ScarecrowOutboxRecord]
 
     @MainActor
+    func recordingLibraryRecords() async throws -> [ScarecrowRecordingLibraryRecord]?
+
+    @MainActor
+    func commitRecordingToLibrary(
+        sessionID: String,
+        createdAt: Date,
+        audioURL: URL,
+        displayTitle: String?,
+        details: String?
+    ) async throws
+
+    @MainActor
+    func renameRecording(sessionID: String, title: String?) async throws
+
+    @MainActor
+    func editRecordingDetails(sessionID: String, details: String?) async throws
+
+    @MainActor
+    func recordingAssetURL(sessionID: String) async throws -> URL
+
+    @MainActor
     func retryPersistedUpload(
         sessionID: String,
         onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
@@ -160,6 +182,29 @@ public extension ScarecrowiOSUploadProviding {
 
     @MainActor
     func recordingPackages() async throws -> [ScarecrowOutboxRecord] { [] }
+
+    @MainActor
+    func recordingLibraryRecords() async throws -> [ScarecrowRecordingLibraryRecord]? { nil }
+
+    @MainActor
+    func commitRecordingToLibrary(
+        sessionID: String,
+        createdAt: Date,
+        audioURL: URL,
+        displayTitle: String?,
+        details: String?
+    ) async throws {}
+
+    @MainActor
+    func renameRecording(sessionID: String, title: String?) async throws {}
+
+    @MainActor
+    func editRecordingDetails(sessionID: String, details: String?) async throws {}
+
+    @MainActor
+    func recordingAssetURL(sessionID: String) async throws -> URL {
+        throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID)
+    }
 
     @MainActor
     func retryPersistedUpload(
@@ -181,6 +226,11 @@ public struct ScarecrowRecordingCatalogItem: Equatable, Identifiable, Sendable {
     public let audioByteCount: Int64
     public let state: ScarecrowOutboxPackageState
     public let lastError: String?
+    public let displayTitle: String?
+    public let details: String?
+    public let location: ScarecrowRecordingLocation
+    public let transferBadge: ScarecrowRecordingTransferBadge
+    public let enabledActions: Set<ScarecrowRecordingAction>
 
     public init(record: ScarecrowOutboxRecord) {
         id = record.id
@@ -189,6 +239,32 @@ public struct ScarecrowRecordingCatalogItem: Equatable, Identifiable, Sendable {
         audioByteCount = record.audioByteCount
         state = record.state
         lastError = record.lastError
+        displayTitle = nil
+        details = nil
+        location = record.state == .acknowledged ? .mac : .iPhone
+        transferBadge = record.state == .failed ? .needsRetry : (record.state == .publishing ? .sending : (record.state == .queued || record.state == .staging ? .waiting : .sent))
+        enabledActions = record.isMarkedIncomplete ? [] : (record.state == .failed ? [.rename, .editDetails, .shareAudio, .retryToMac] : [.rename, .editDetails, .shareAudio])
+    }
+
+    public init(record: ScarecrowRecordingLibraryRecord) {
+        let resolved = ScarecrowRecordingResolver.resolve(record)
+        id = record.id
+        sessionID = record.sessionID
+        createdAt = record.createdAt
+        audioByteCount = record.audioByteCount
+        state = switch record.transferState {
+        case .waiting: .queued
+        case .sending: .publishing
+        case .awaitingReceipt: .published
+        case .sent: record.hasVerifiedMacAsset ? .acknowledged : .published
+        case .needsRetry: .failed
+        }
+        lastError = record.lastTransferError
+        displayTitle = record.displayTitle
+        details = record.details
+        location = resolved.location
+        transferBadge = resolved.transferBadge
+        enabledActions = resolved.enabledActions
     }
 
     public var deliveryStatus: String {
@@ -329,9 +405,14 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     public func refreshRecordings() async {
         recordingCatalogState = .loading
         do {
-            recordings = try await uploader.recordingPackages()
-                .map(ScarecrowRecordingCatalogItem.init(record:))
-                .sorted { $0.createdAt > $1.createdAt }
+            if let libraryRecords = try await uploader.recordingLibraryRecords() {
+                recordings = libraryRecords.map(ScarecrowRecordingCatalogItem.init(record:))
+                    .sorted { $0.createdAt > $1.createdAt }
+            } else {
+                recordings = try await uploader.recordingPackages()
+                    .map(ScarecrowRecordingCatalogItem.init(record:))
+                    .sorted { $0.createdAt > $1.createdAt }
+            }
             recordingCatalogState = .available
         } catch {
             recordings = []
@@ -438,6 +519,14 @@ public final class ScarecrowiOSViewModel: ObservableObject {
             let byteCount = Int64(audioData.count)
             let digest = SHA256.hash(data: audioData).map { String(format: "%02x", $0) }.joined()
             let sessionID = recordingURL.deletingPathExtension().lastPathComponent.replacingOccurrences(of: "scarecrow-", with: "", options: .anchored)
+            // The library commit is the durable close boundary. Delivery cannot
+            // begin until the independent local asset and row are persisted.
+            try await uploader.commitRecordingToLibrary(
+                sessionID: sessionID,
+                createdAt: startedAt,
+                audioURL: recordingURL,
+                displayTitle: recordingName,
+                details: annotationNotes)
             let pending = PendingUpload(
                 sessionID: sessionID,
                 createdAt: startedAt,
@@ -482,7 +571,10 @@ public final class ScarecrowiOSViewModel: ObservableObject {
             return
         }
         await refreshRecordings()
-        guard recordings.contains(where: { $0.sessionID == sessionID && $0.state == .failed }) else {
+        guard recordings.contains(where: {
+            $0.sessionID == sessionID &&
+                ($0.enabledActions.contains(.retryToMac) || $0.enabledActions.contains(.sendToMac))
+        }) else {
             return
         }
         await retryPersistedUpload(sessionID: sessionID)
@@ -514,6 +606,28 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         } catch {
             showFailure("Upload failed: \(error.localizedDescription)", retry: true)
         }
+    }
+
+    public func renameRecording(sessionID: String, title: String?) async {
+        do {
+            try await uploader.renameRecording(sessionID: sessionID, title: title)
+            await refreshRecordings()
+        } catch {
+            recordingCatalogState = .unavailable("Recording title could not be saved.")
+        }
+    }
+
+    public func editRecordingDetails(sessionID: String, details: String?) async {
+        do {
+            try await uploader.editRecordingDetails(sessionID: sessionID, details: details)
+            await refreshRecordings()
+        } catch {
+            recordingCatalogState = .unavailable("Recording details could not be saved.")
+        }
+    }
+
+    public func recordingAssetURL(sessionID: String) async throws -> URL {
+        try await uploader.recordingAssetURL(sessionID: sessionID)
     }
 
     /// Test seam for the fixed 30-second limit; the production timer calls the same path.
@@ -721,6 +835,7 @@ public final class LiveScarecrowiOSAudioRecorderProvider: ScarecrowiOSAudioRecor
 @MainActor
 public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUploadProviding {
     private let outbox: ScarecrowOutbox
+    private let recordingLibrary: ScarecrowRecordingLibrary
     private var isPrepared = false
 
     public init(
@@ -729,18 +844,25 @@ public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUp
     ) {
         let applicationSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
+        let scarecrowDirectory = applicationSupport.appendingPathComponent("Scarecrow", isDirectory: true)
+        let resolvedOutboxDirectory = outboxDirectory ?? scarecrowDirectory
+            .appendingPathComponent("Outbox", isDirectory: true)
         let keychain = ScarecrowNearbyKeychain(service: "com.zerodelta.scarecrow.ios.nearby")
+        recordingLibrary = ScarecrowRecordingLibrary(
+            libraryDirectory: resolvedOutboxDirectory.deletingLastPathComponent()
+                .appendingPathComponent("RecordingLibrary", isDirectory: true),
+            migratingOutboxDirectory: resolvedOutboxDirectory)
         outbox = ScarecrowOutbox(
-            outboxDirectory: outboxDirectory ?? applicationSupport
-                .appendingPathComponent("Scarecrow", isDirectory: true)
-                .appendingPathComponent("Outbox", isDirectory: true),
+            outboxDirectory: resolvedOutboxDirectory,
             transport: ScarecrowCloudKitDatabase(database: container.privateCloudDatabase),
             connectivity: ScarecrowNetworkConnectivityProvider(),
-            nearbySender: ScarecrowKeychainNearbySender(keychain: keychain))
+            nearbySender: ScarecrowKeychainNearbySender(keychain: keychain),
+            recordingLibrary: recordingLibrary)
     }
 
     public func prepare() async throws {
         guard !isPrepared else { return }
+        try await recordingLibrary.start()
         try await outbox.start()
         isPrepared = true
     }
@@ -767,6 +889,39 @@ public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUp
     public func recordingPackages() async throws -> [ScarecrowOutboxRecord] {
         try await prepare()
         return await outbox.allPackages()
+    }
+
+    public func recordingLibraryRecords() async throws -> [ScarecrowRecordingLibraryRecord]? {
+        try await prepare()
+        return await recordingLibrary.allRecords()
+    }
+
+    public func commitRecordingToLibrary(
+        sessionID: String,
+        createdAt: Date,
+        audioURL: URL,
+        displayTitle: String?,
+        details: String?
+    ) async throws {
+        try await prepare()
+        _ = try await recordingLibrary.commitLocalRecording(
+            sessionID: sessionID,
+            createdAt: createdAt,
+            audioSourceURL: audioURL,
+            displayTitle: displayTitle,
+            details: details)
+    }
+
+    public func renameRecording(sessionID: String, title: String?) async throws {
+        try await recordingLibrary.rename(sessionID: sessionID, to: title)
+    }
+
+    public func editRecordingDetails(sessionID: String, details: String?) async throws {
+        try await recordingLibrary.editDetails(sessionID: sessionID, details: details)
+    }
+
+    public func recordingAssetURL(sessionID: String) async throws -> URL {
+        try await recordingLibrary.validatedAssetURL(for: sessionID)
     }
 
     public func retryPersistedUpload(
@@ -814,10 +969,21 @@ public enum ScarecrowiOSSettingsSurface: String, CaseIterable, Identifiable, Sen
 }
 
 public struct ScarecrowiOSContentView: View {
+    private struct SharePayload: Identifiable {
+        let id = UUID()
+        let url: URL
+    }
+
     @ObservedObject private var model: ScarecrowiOSViewModel
     @StateObject private var nearby: ScarecrowiOSNearbyViewModel
     @State private var selection: ScarecrowiOSRootDestination = .capture
     @State private var activeAnnotationEditor: ScarecrowAnnotationAction?
+    @State private var renameTarget: ScarecrowRecordingCatalogItem?
+    @State private var detailsTarget: ScarecrowRecordingCatalogItem?
+    @State private var editDraft = ""
+    @State private var sharedAudio: SharePayload?
+    @State private var shareError: String?
+    private let shareExporter = ScarecrowShareExporter()
 
     public init(model: ScarecrowiOSViewModel) {
         self.model = model
@@ -846,6 +1012,31 @@ public struct ScarecrowiOSContentView: View {
         }
         .sheet(item: $activeAnnotationEditor) { action in
             annotationEditor(for: action)
+        }
+        .sheet(item: $renameTarget) { recording in
+            recordingMetadataEditor(
+                title: "Rename Recording",
+                prompt: "Recording name",
+                recording: recording,
+                save: { await model.renameRecording(sessionID: recording.sessionID, title: editDraft) })
+        }
+        .sheet(item: $detailsTarget) { recording in
+            recordingMetadataEditor(
+                title: "Edit Details",
+                prompt: "Recording details",
+                recording: recording,
+                save: { await model.editRecordingDetails(sessionID: recording.sessionID, details: editDraft) })
+        }
+        .sheet(item: $sharedAudio) { payload in
+            ScarecrowSystemShareSheet(items: [payload.url])
+        }
+        .alert("Audio could not be shared", isPresented: Binding(
+            get: { shareError != nil },
+            set: { if !$0 { shareError = nil } }
+        )) {
+            Button("OK", role: .cancel) { shareError = nil }
+        } message: {
+            Text(shareError ?? "The local recording is unavailable.")
         }
     }
 
@@ -1201,18 +1392,34 @@ public struct ScarecrowiOSContentView: View {
     private func recordingRow(_ recording: ScarecrowRecordingCatalogItem) -> some View {
         ScarecrowSessionCard {
             HStack(alignment: .top, spacing: 12) {
-                Image(systemName: recording.state == .acknowledged ? "checkmark.circle.fill" : "waveform")
+                Image(systemName: recording.location == .both || recording.location == .mac ? "checkmark.circle.fill" : "waveform")
                     .foregroundStyle(Color.scarecrowAccent)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(recording.createdAt.formatted(date: .abbreviated, time: .shortened))
+                    Text(recording.displayTitle ?? recording.createdAt.formatted(date: .abbreviated, time: .shortened))
                         .font(ScarecrowDesign.Typography.section)
                         .foregroundStyle(Color.scarecrowTextPrimary)
+                    if recording.displayTitle != nil {
+                        Text(recording.createdAt.formatted(date: .abbreviated, time: .shortened))
+                            .font(.caption)
+                            .foregroundStyle(Color.scarecrowTextMuted)
+                    }
                     Text(ByteCountFormatter.string(fromByteCount: recording.audioByteCount, countStyle: .file))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(Color.scarecrowTextMuted)
-                    Text(recording.deliveryStatus)
-                        .font(ScarecrowDesign.Typography.body)
-                        .foregroundStyle(recording.state == .failed ? Color.scarecrowError : Color.scarecrowAccent)
+                    HStack(spacing: 8) {
+                        Label(recording.location.rawValue, systemImage: "internaldrive")
+                            .accessibilityIdentifier("scarecrow.recording.location.\(recording.sessionID)")
+                        Text(recording.transferBadge.rawValue)
+                            .foregroundStyle(recording.state == .failed ? Color.scarecrowError : Color.scarecrowAccent)
+                            .accessibilityIdentifier("scarecrow.recording.transfer.\(recording.sessionID)")
+                    }
+                    .font(ScarecrowDesign.Typography.body)
+                    if let details = recording.details {
+                        Text(details)
+                            .font(.caption)
+                            .foregroundStyle(Color.scarecrowTextSecondary)
+                            .lineLimit(2)
+                    }
                     if recording.state == .failed, let lastError = recording.lastError {
                         Text(lastError)
                             .font(.caption)
@@ -1231,8 +1438,101 @@ public struct ScarecrowiOSContentView: View {
                 Spacer(minLength: 0)
             }
         }
-        .accessibilityElement(children: .combine)
+        .contextMenu {
+            if recording.enabledActions.contains(.rename) {
+                Button("Rename", systemImage: "pencil") {
+                    editDraft = recording.displayTitle ?? ""
+                    renameTarget = recording
+                }
+            }
+            if recording.enabledActions.contains(.editDetails) {
+                Button("Edit Details", systemImage: "note.text") {
+                    editDraft = recording.details ?? ""
+                    detailsTarget = recording
+                }
+            }
+            if recording.enabledActions.contains(.shareAudio) {
+                Button("Share Audio", systemImage: "square.and.arrow.up") {
+                    share(recording)
+                }
+            }
+            if recording.enabledActions.contains(.sendToMac) {
+                Button("Send to Mac", systemImage: "arrow.up.circle") {
+                    Task { await model.retryUpload(sessionID: recording.sessionID) }
+                }
+            }
+            if recording.enabledActions.contains(.retryToMac) {
+                Button("Retry to Mac", systemImage: "arrow.clockwise") {
+                    Task { await model.retryUpload(sessionID: recording.sessionID) }
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("scarecrow.recording.\(recording.sessionID)")
+    }
+
+    private func share(_ recording: ScarecrowRecordingCatalogItem) {
+        Task {
+            do {
+                let sourceURL = try await model.recordingAssetURL(sessionID: recording.sessionID)
+                let record = try await modelRecording(recording)
+                sharedAudio = SharePayload(url: try await shareExporter.export(record: record, sourceURL: sourceURL))
+            } catch {
+                shareError = error.localizedDescription
+            }
+        }
+    }
+
+    private func modelRecording(_ item: ScarecrowRecordingCatalogItem) async throws -> ScarecrowRecordingLibraryRecord {
+        let transferState: ScarecrowRecordingTransferState = switch item.transferBadge {
+        case .waiting: .waiting
+        case .sending: .sending
+        case .sent: .sent
+        case .needsRetry: .needsRetry
+        }
+        return ScarecrowRecordingLibraryRecord(
+            sessionID: item.sessionID,
+            createdAt: item.createdAt,
+            audioByteCount: item.audioByteCount,
+            audioSHA256: "validated-by-library",
+            displayTitle: item.displayTitle,
+            details: item.details,
+            hasVerifiedIPhoneAsset: item.location == .iPhone || item.location == .both,
+            hasVerifiedMacAsset: item.location == .mac || item.location == .both,
+            transferState: transferState)
+    }
+
+    private func recordingMetadataEditor(
+        title: String,
+        prompt: String,
+        recording: ScarecrowRecordingCatalogItem,
+        save: @escaping () async -> Void
+    ) -> some View {
+        NavigationStack {
+            Form {
+                TextEditor(text: $editDraft)
+                    .frame(minHeight: 160)
+                    .accessibilityLabel(prompt)
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { renameTarget = nil; detailsTarget = nil }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        Task {
+                            await save()
+                            renameTarget = nil
+                            detailsTarget = nil
+                        }
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .accessibilityIdentifier("scarecrow.recording.metadata.\(recording.sessionID)")
     }
 
     private var settingsScreen: some View {
@@ -1345,6 +1645,16 @@ extension ScarecrowiOSViewModel {
         errorMessage = nil
         canRetry = false
     }
+}
+
+private struct ScarecrowSystemShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
 @main

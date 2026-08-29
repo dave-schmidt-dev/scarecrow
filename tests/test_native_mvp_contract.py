@@ -35,7 +35,13 @@ IOS_SPEECH_ENGINE_TESTS = (
 )
 IOS_AUDIO_WORKER = ROOT / "native" / "ScarecrowiOS" / "ScarecrowAudioWorker.swift"
 IOS_APP = ROOT / "native" / "ScarecrowiOS" / "ScarecrowiOS.swift"
+IOS_RECORDING_LIBRARY = (
+    ROOT / "native" / "ScarecrowiOS" / "ScarecrowRecordingLibrary.swift"
+)
+IOS_SHARE_EXPORTER = ROOT / "native" / "ScarecrowiOS" / "ScarecrowShareExporter.swift"
+IOS_OUTBOX = ROOT / "native" / "ScarecrowiOS" / "ScarecrowOutbox.swift"
 MAC_APP = ROOT / "native" / "ScarecrowMac" / "ScarecrowMac.swift"
+MAC_SHARE_EXPORTER = ROOT / "native" / "ScarecrowMac" / "ScarecrowShareExporter.swift"
 SHARED_LOG = SHARED_DIR / "ScarecrowLog.swift"
 SHARED_AUDIO_DIAGNOSTICS = SHARED_DIR / "ScarecrowAudioDiagnostics.swift"
 BRAND_SOURCE = ROOT / "design" / "brand" / "scarecrow-mark.svg"
@@ -480,6 +486,78 @@ def test_ios_26_speech_engine_contract_isolated_from_shared_floor() -> None:
         "testACaptureThatWroteNoSamplesFailsInsteadOfShippingAnEmptyWAV",
     ):
         assert test_name in tests
+
+
+def test_ios_recording_library_is_durable_and_independent_from_staging() -> None:
+    library = IOS_RECORDING_LIBRARY.read_text()
+    outbox = IOS_OUTBOX.read_text()
+    app = IOS_APP.read_text()
+    exporter = IOS_SHARE_EXPORTER.read_text()
+
+    assert "public actor ScarecrowRecordingLibrary" in library
+    assert "public let sessionID: String" in library
+    assert "public var displayTitle: String?" in library
+    assert "public var details: String?" in library
+    assert "hasVerifiedIPhoneAsset" in library
+    assert "hasVerifiedMacAsset" in library
+    assert "ScarecrowRecordingResolver" in library
+    for badge in (
+        "case iPhone",
+        'case mac = "Mac"',
+        'case both = "Both"',
+        'case waiting = "Waiting"',
+        'case needsRetry = "Needs retry"',
+    ):
+        assert badge in library
+
+    commit = outbox.index("commitLocalRecording")
+    stage = outbox.index("let packageDir = outboxDirectory")
+    assert commit < stage, "library asset must commit before transport staging"
+    acknowledge = outbox.index("acknowledgeMacPresence")
+    purge = outbox.index("try purgePackageFiles", acknowledge)
+    assert acknowledge < purge, (
+        "library acknowledgement must commit before staging purge"
+    )
+    assert "migrateOutboxJournal" in library
+    assert 'case awaitingReceipt = "awaiting_receipt"' in library
+    assert 'guard record.audioFileName == "audio.wav"' in library
+    assert "case .published: return .awaitingReceipt" in library
+    assert "Data(contentsOf: sourceURL" in exporter
+    assert "UIActivityViewController" in app
+    assert ".contextMenu {" in app
+    for action in (
+        'Button("Rename"',
+        'Button("Edit Details"',
+        'Button("Share Audio"',
+        'Button("Send to Mac"',
+        'Button("Retry to Mac"',
+    ):
+        assert action in app
+    assert "func delete" not in library
+
+
+def test_mac_recording_library_identity_and_non_destructive_actions() -> None:
+    app = MAC_APP.read_text()
+    exporter = MAC_SHARE_EXPORTER.read_text()
+
+    assert "public struct ScarecrowMacRecordingMetadataStore" in app
+    assert 'sidecarName = ".recording-library-metadata.json"' in app
+    assert "public enum ScarecrowMacRecordingResolver" in app
+    assert "id: indexed.sessionID" in app
+    assert "hasValidatedMacAsset && isComplete && !isQuarantined" in app
+    assert "fileSHA256(audioURL) == receipt.audioSHA256" in app
+    assert "fileSHA256(transcriptURL)" in app
+    assert 'case mac = "Mac"' in app
+    assert 'case both = "Both"' in app
+    assert 'case received = "Received"' in app
+    assert ".contextMenu {" in app
+    for action in ('Button("Rename"', 'Button("Edit Details"', 'Button("Share Audio"'):
+        assert action in app
+    assert 'Button("Retry' not in app
+    assert 'Button("Send to iPhone' not in app
+    assert "resolvingSymlinksInPath" in exporter
+    assert "source.path.hasPrefix(rootPrefix)" in exporter
+    assert "Data(contentsOf: source" in exporter
 
 
 def test_the_tap_handoff_is_sized_from_the_live_session() -> None:

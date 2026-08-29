@@ -846,18 +846,155 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
 public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
     public enum Source: String, Sendable { case local = "Mac", phone = "iPhone" }
 
+    public enum Location: String, Sendable {
+        case mac = "Mac"
+        case both = "Both"
+    }
+
+    public enum TransferBadge: String, Sendable {
+        case received = "Received"
+    }
+
+    public enum Action: String, CaseIterable, Sendable {
+        case rename
+        case editDetails
+        case shareAudio
+    }
+
     public let id: String
-    public let name: String
+    public let canonicalDirectoryName: String
+    public let displayTitle: String?
+    public let details: String?
     public let recordedAt: Date
     public let source: Source
     public let byteCount: Int64?
+    public let location: Location
+    public let transferBadge: TransferBadge?
+    public let enabledActions: Set<Action>
+    public let audioURL: URL
 
-    public init(id: String, name: String, recordedAt: Date, source: Source, byteCount: Int64?) {
+    public var name: String { displayTitle ?? canonicalDirectoryName }
+
+    public init(
+        id: String,
+        canonicalDirectoryName: String,
+        displayTitle: String? = nil,
+        details: String? = nil,
+        recordedAt: Date,
+        source: Source,
+        byteCount: Int64?,
+        location: Location,
+        transferBadge: TransferBadge?,
+        enabledActions: Set<Action>,
+        audioURL: URL
+    ) {
         self.id = id
-        self.name = name
+        self.canonicalDirectoryName = canonicalDirectoryName
+        self.displayTitle = displayTitle
+        self.details = details
         self.recordedAt = recordedAt
         self.source = source
         self.byteCount = byteCount
+        self.location = location
+        self.transferBadge = transferBadge
+        self.enabledActions = enabledActions
+        self.audioURL = audioURL
+    }
+}
+
+public struct ScarecrowMacRecordingResolvedState: Equatable, Sendable {
+    public let location: ScarecrowMacRecordingRow.Location
+    public let transferBadge: ScarecrowMacRecordingRow.TransferBadge?
+    public let enabledActions: Set<ScarecrowMacRecordingRow.Action>
+}
+
+public enum ScarecrowMacRecordingResolver {
+    public static func resolve(
+        hasValidatedMacAsset: Bool,
+        hasVerifiedIPhoneAsset: Bool,
+        isComplete: Bool,
+        isQuarantined: Bool,
+        transferBadge: ScarecrowMacRecordingRow.TransferBadge?
+    ) -> ScarecrowMacRecordingResolvedState {
+        let location: ScarecrowMacRecordingRow.Location = hasVerifiedIPhoneAsset ? .both : .mac
+        let enabledActions: Set<ScarecrowMacRecordingRow.Action> =
+            hasValidatedMacAsset && isComplete && !isQuarantined
+            ? Set(ScarecrowMacRecordingRow.Action.allCases)
+            : []
+        return .init(location: location, transferBadge: transferBadge, enabledActions: enabledActions)
+    }
+}
+
+public struct ScarecrowMacRecordingMetadata: Codable, Equatable, Sendable {
+    public var displayTitle: String?
+    public var details: String?
+
+    public init(displayTitle: String? = nil, details: String? = nil) {
+        self.displayTitle = Self.normalized(displayTitle)
+        self.details = Self.normalized(details)
+    }
+
+    private static func normalized(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : String(trimmed.prefix(2_000))
+    }
+}
+
+/// Mutable user metadata keyed by immutable recording session identity.
+/// This root sidecar is deliberately outside canonical recording directories.
+public struct ScarecrowMacRecordingMetadataStore: Sendable {
+    public static let sidecarName = ".recording-library-metadata.json"
+    public let recordingsDirectory: URL
+
+    public init(recordingsDirectory: URL) { self.recordingsDirectory = recordingsDirectory }
+
+    public func load() throws -> [String: ScarecrowMacRecordingMetadata] {
+        let url = recordingsDirectory.appendingPathComponent(Self.sidecarName)
+        guard Self.isRegularFile(url) else { return [:] }
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        guard data.count <= 4 * 1_024 * 1_024 else {
+            throw ScarecrowCloudError.invalidRecord("recording metadata sidecar is too large")
+        }
+        return try JSONDecoder().decode([String: ScarecrowMacRecordingMetadata].self, from: data)
+    }
+
+    public func update(sessionID: String, displayTitle: String?, details: String?) throws {
+        guard ScarecrowMacCoordinator.isValidSessionID(sessionID) else {
+            throw ScarecrowMacError.invalidSessionID
+        }
+        try FileManager.default.createDirectory(at: recordingsDirectory, withIntermediateDirectories: true)
+        var records = try load()
+        let metadata = ScarecrowMacRecordingMetadata(displayTitle: displayTitle, details: details)
+        if metadata.displayTitle == nil && metadata.details == nil {
+            records.removeValue(forKey: sessionID)
+        } else {
+            records[sessionID] = metadata
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(records)
+        let target = recordingsDirectory.appendingPathComponent(Self.sidecarName)
+        let temporary = recordingsDirectory.appendingPathComponent(".recording-metadata-\(UUID().uuidString).tmp")
+        try data.write(to: temporary, options: .withoutOverwriting)
+        let descriptor = open(temporary.path, O_RDONLY)
+        guard descriptor >= 0 else { throw ScarecrowMacError.stagingFailed("could not open recording metadata") }
+        defer { close(descriptor) }
+        guard fsync(descriptor) == 0 else { throw ScarecrowMacError.stagingFailed("could not sync recording metadata") }
+        if FileManager.default.fileExists(atPath: target.path) {
+            _ = try FileManager.default.replaceItemAt(target, withItemAt: temporary)
+        } else {
+            try FileManager.default.moveItem(at: temporary, to: target)
+        }
+        let directoryDescriptor = open(recordingsDirectory.path, O_RDONLY)
+        guard directoryDescriptor >= 0 else { throw ScarecrowMacError.stagingFailed("could not open recordings directory") }
+        defer { close(directoryDescriptor) }
+        guard fsync(directoryDescriptor) == 0 else { throw ScarecrowMacError.stagingFailed("could not sync recordings directory") }
+    }
+
+    private static func isRegularFile(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG
     }
 }
 
@@ -926,6 +1063,7 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
 
     public func load() throws -> [ScarecrowMacRecordingRow] {
         guard isDirectory(recordingsDirectory) else { return [] }
+        let metadata = try ScarecrowMacRecordingMetadataStore(recordingsDirectory: recordingsDirectory).load()
         let indexedPhoneDirectories = try phoneDirectories()
         let candidates = try FileManager.default.contentsOfDirectory(
             at: recordingsDirectory,
@@ -935,9 +1073,9 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
         return candidates.compactMap { directory in
             guard !directory.lastPathComponent.hasPrefix("."), isDirectory(directory) else { return nil }
             if let indexed = indexedPhoneDirectories[directory.lastPathComponent] {
-                return phoneRow(directory, indexed: indexed)
+                return phoneRow(directory, indexed: indexed, metadata: metadata[indexed.sessionID])
             }
-            return localRow(directory)
+            return localRow(directory, metadata: metadata[directory.lastPathComponent])
         }.sorted { left, right in
             if left.recordedAt != right.recordedAt { return left.recordedAt > right.recordedAt }
             return left.name < right.name
@@ -968,7 +1106,11 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
         }
     }
 
-    private func phoneRow(_ directory: URL, indexed: IndexedPhoneRecording) -> ScarecrowMacRecordingRow? {
+    private func phoneRow(
+        _ directory: URL,
+        indexed: IndexedPhoneRecording,
+        metadata: ScarecrowMacRecordingMetadata?
+    ) -> ScarecrowMacRecordingRow? {
         let receiptURL = directory.appendingPathComponent("phone_import.json")
         let audioURL = directory.appendingPathComponent("audio.wav")
         let transcriptURL = directory.appendingPathComponent("transcript.jsonl")
@@ -984,18 +1126,35 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
               receipt.eventsSHA256 == indexed.entry.eventsSHA256,
               receipt.eventsByteCount == indexed.entry.eventsBytes,
               regularFileByteCount(audioURL) == receipt.audioByteCount,
-              regularFileByteCount(transcriptURL) == (receipt.eventsByteCount ?? 0) else { return nil }
+              regularFileByteCount(transcriptURL) == (receipt.eventsByteCount ?? 0),
+              fileSHA256(audioURL) == receipt.audioSHA256,
+              receipt.eventsSHA256.map({ fileSHA256(transcriptURL) == $0 }) ?? true else { return nil }
         let byteCount = safeDirectoryByteCount(directory)
+        let resolved = ScarecrowMacRecordingResolver.resolve(
+            hasValidatedMacAsset: true,
+            hasVerifiedIPhoneAsset: false,
+            isComplete: true,
+            isQuarantined: false,
+            transferBadge: .received)
         return .init(
-            id: directory.lastPathComponent,
-            name: directory.lastPathComponent,
+            id: indexed.sessionID,
+            canonicalDirectoryName: directory.lastPathComponent,
+            displayTitle: metadata?.displayTitle,
+            details: metadata?.details,
             recordedAt: receipt.importedAt,
             source: .phone,
-            byteCount: byteCount
+            byteCount: byteCount,
+            location: resolved.location,
+            transferBadge: resolved.transferBadge,
+            enabledActions: resolved.enabledActions,
+            audioURL: audioURL
         )
     }
 
-    private func localRow(_ directory: URL) -> ScarecrowMacRecordingRow? {
+    private func localRow(
+        _ directory: URL,
+        metadata: ScarecrowMacRecordingMetadata?
+    ) -> ScarecrowMacRecordingRow? {
         let name = directory.lastPathComponent
         guard !name.hasSuffix("_phone"),
               let recordedAt = timestamp(from: name),
@@ -1005,7 +1164,7 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
             at: directory,
             includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles]
-        ), files.contains(where: { file in
+        ), let audioURL = files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }).first(where: { file in
             let filename = file.lastPathComponent.lowercased()
             return isRegularFile(file)
                 && filename.hasPrefix("audio")
@@ -1013,12 +1172,24 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
                 && !filename.hasSuffix(".incomplete")
                 && !filename.hasSuffix(".partial")
         }), !files.contains(where: { $0.lastPathComponent.hasSuffix(".incomplete") }) else { return nil }
+        let resolved = ScarecrowMacRecordingResolver.resolve(
+            hasValidatedMacAsset: true,
+            hasVerifiedIPhoneAsset: false,
+            isComplete: true,
+            isQuarantined: false,
+            transferBadge: nil)
         return .init(
             id: name,
-            name: name,
+            canonicalDirectoryName: name,
+            displayTitle: metadata?.displayTitle,
+            details: metadata?.details,
             recordedAt: recordedAt,
             source: .local,
-            byteCount: safeDirectoryByteCount(directory)
+            byteCount: safeDirectoryByteCount(directory),
+            location: resolved.location,
+            transferBadge: resolved.transferBadge,
+            enabledActions: resolved.enabledActions,
+            audioURL: audioURL
         )
     }
 
@@ -1063,6 +1234,20 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
               info.st_size >= 0 else { return nil }
         return info.st_size
     }
+
+    private func fileSHA256(_ url: URL) -> String? {
+        guard isRegularFile(url), let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        do {
+            while let data = try handle.read(upToCount: 1_024 * 1_024), !data.isEmpty {
+                hasher.update(data: data)
+            }
+            return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        } catch {
+            return nil
+        }
+    }
 }
 
 @MainActor
@@ -1071,9 +1256,11 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
     @Published public private(set) var isRefreshing = false
     @Published public private(set) var errorMessage: String?
     private let catalog: ScarecrowMacRecordingCatalog
+    private let metadataStore: ScarecrowMacRecordingMetadataStore
 
     public init(recordingsDirectory: URL) {
         self.catalog = ScarecrowMacRecordingCatalog(recordingsDirectory: recordingsDirectory)
+        self.metadataStore = ScarecrowMacRecordingMetadataStore(recordingsDirectory: recordingsDirectory)
     }
 
     public func refresh() {
@@ -1089,6 +1276,28 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
             isRefreshing = false
         }
     }
+
+    public func updateMetadata(sessionID: String, displayTitle: String?, details: String?) {
+        errorMessage = nil
+        let store = metadataStore
+        Task {
+            do {
+                try await Task.detached {
+                    try store.update(sessionID: sessionID, displayTitle: displayTitle, details: details)
+                }.value
+                refresh()
+            } catch {
+                errorMessage = "Recording details could not be saved."
+            }
+        }
+    }
+
+    public func reportActionError(_ message: String) { errorMessage = message }
+}
+
+private struct ScarecrowMacSharePayload: Identifiable {
+    let id = UUID()
+    let url: URL
 }
 
 @MainActor
@@ -1221,12 +1430,18 @@ public struct ScarecrowMacContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var confirmsDiscard = false
     @State private var selection: ScarecrowDesign.Destination? = .capture
+    @State private var renameTarget: ScarecrowMacRecordingRow?
+    @State private var detailsTarget: ScarecrowMacRecordingRow?
+    @State private var editDraft = ""
+    @State private var sharedAudio: ScarecrowMacSharePayload?
+    private let recordingsDirectory: URL
 
     public init(model: ScarecrowLocalRecorderViewModel, recordingsDirectory: URL? = nil) {
         self.model = model
         let directory = recordingsDirectory
             ?? URL(fileURLWithPath: ProcessInfo.processInfo.environment["SCARECROW_DEFAULT_RECORDINGS_DIR"]
                 ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("recordings").path)
+        self.recordingsDirectory = directory
         let recordingsModel = ScarecrowMacRecordingsViewModel(recordingsDirectory: directory)
         _recordings = StateObject(wrappedValue: recordingsModel)
         _nearby = StateObject(wrappedValue: ScarecrowMacNearbyViewModel(
@@ -1268,6 +1483,47 @@ public struct ScarecrowMacContentView: View {
             Button("Discard Recording", role: .destructive) { model.discard() }
         } message: {
             Text("The local session will be moved to Scarecrow’s discarded recordings and cannot be resumed.")
+        }
+        .alert("Rename Recording", isPresented: Binding(
+            get: { renameTarget != nil },
+            set: { if !$0 { renameTarget = nil } }
+        )) {
+            TextField("Recording title", text: $editDraft)
+            Button("Cancel", role: .cancel) { renameTarget = nil }
+            Button("Save") {
+                if let row = renameTarget {
+                    recordings.updateMetadata(
+                        sessionID: row.id,
+                        displayTitle: editDraft,
+                        details: row.details)
+                }
+                renameTarget = nil
+            }
+        }
+        .alert("Edit Details", isPresented: Binding(
+            get: { detailsTarget != nil },
+            set: { if !$0 { detailsTarget = nil } }
+        )) {
+            TextField("Recording details", text: $editDraft)
+            Button("Cancel", role: .cancel) { detailsTarget = nil }
+            Button("Save") {
+                if let row = detailsTarget {
+                    recordings.updateMetadata(
+                        sessionID: row.id,
+                        displayTitle: row.displayTitle,
+                        details: editDraft)
+                }
+                detailsTarget = nil
+            }
+        }
+        .sheet(item: $sharedAudio) { payload in
+            VStack(spacing: 16) {
+                Text("Share Audio").font(.headline)
+                ShareLink(item: payload.url) { Label("Open Share Sheet", systemImage: "square.and.arrow.up") }
+                    .buttonStyle(.borderedProminent)
+                Button("Done") { sharedAudio = nil }
+            }
+            .padding(24)
         }
     }
 
@@ -1357,10 +1613,21 @@ public struct ScarecrowMacContentView: View {
                                     Text(row.name).font(.headline)
                                     Text(row.recordedAt.formatted(date: .abbreviated, time: .shortened))
                                         .foregroundStyle(Color.scarecrowTextSecondary)
+                                    if let details = row.details {
+                                        Text(details)
+                                            .font(.caption)
+                                            .foregroundStyle(Color.scarecrowTextSecondary)
+                                    }
                                 }
                                 Spacer()
                                 VStack(alignment: .trailing, spacing: 5) {
-                                    Text(row.source.rawValue)
+                                    Text(row.location.rawValue)
+                                        .accessibilityIdentifier("scarecrow.recording.location.\(row.id)")
+                                    if let transferBadge = row.transferBadge {
+                                        Text(transferBadge.rawValue)
+                                            .foregroundStyle(Color.scarecrowTextSecondary)
+                                            .accessibilityIdentifier("scarecrow.recording.transfer.\(row.id)")
+                                    }
                                     if let bytes = row.byteCount {
                                         Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
                                             .foregroundStyle(Color.scarecrowTextSecondary)
@@ -1368,12 +1635,43 @@ public struct ScarecrowMacContentView: View {
                                 }
                             }
                         }
+                        .contextMenu {
+                            if row.enabledActions.contains(.rename) {
+                                Button("Rename") {
+                                    editDraft = row.displayTitle ?? ""
+                                    renameTarget = row
+                                }
+                            }
+                            if row.enabledActions.contains(.editDetails) {
+                                Button("Edit Details") {
+                                    editDraft = row.details ?? ""
+                                    detailsTarget = row
+                                }
+                            }
+                            if row.enabledActions.contains(.shareAudio) {
+                                Button("Share Audio", systemImage: "square.and.arrow.up") { share(row) }
+                            }
+                        }
+                        .accessibilityIdentifier("scarecrow.recording.\(row.id)")
                     }
                 }
                 .accessibilityIdentifier("scarecrow.recordings.catalog")
             }
         }
         .task { recordings.refresh() }
+    }
+
+    private func share(_ row: ScarecrowMacRecordingRow) {
+        let exporter = ScarecrowMacShareExporter(recordingsDirectory: recordingsDirectory)
+        Task {
+            do {
+                sharedAudio = ScarecrowMacSharePayload(url: try await Task.detached {
+                    try exporter.export(row)
+                }.value)
+            } catch {
+                recordings.reportActionError("Recording audio could not be shared.")
+            }
+        }
     }
 
     private var nearbyTransferCard: some View {
