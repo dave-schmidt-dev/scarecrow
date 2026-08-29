@@ -2,7 +2,7 @@ import CloudKit
 import CryptoKit
 import Foundation
 import XCTest
-import ScarecrowMac
+@_spi(Testing) import ScarecrowMac
 import ScarecrowShared
 
 @MainActor
@@ -337,6 +337,73 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertNil(model.peerInstallID)
     }
 
+    func testLibraryLocationResolutionPrioritizesEnvironmentAndPersistsStandardLocalPath() throws {
+        let home = URL(fileURLWithPath: "/Users/tester")
+        XCTAssertEqual(
+            ScarecrowMacLibraryLocation.resolve(
+                environment: ["SCARECROW_DEFAULT_RECORDINGS_DIR": "/tmp/env/../override"],
+                savedPath: "/tmp/saved",
+                homeDirectory: home).path,
+            "/tmp/override")
+        XCTAssertEqual(
+            ScarecrowMacLibraryLocation.resolve(environment: [:], savedPath: "/tmp/saved/../library", homeDirectory: home).path,
+            "/tmp/library")
+        XCTAssertEqual(
+            ScarecrowMacLibraryLocation.resolve(environment: [:], savedPath: nil, homeDirectory: home).path,
+            "/Users/tester/recordings")
+        XCTAssertTrue(ScarecrowMacLibraryLocation.hasEnvironmentOverride(
+            environment: ["SCARECROW_DEFAULT_RECORDINGS_DIR": "/tmp/override"]))
+        XCTAssertFalse(ScarecrowMacLibraryLocation.hasEnvironmentOverride(environment: [:]))
+
+        let root = try temporaryDirectory()
+        let suiteName = "scarecrow.tests.library-location.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let persisted = try ScarecrowMacLibraryLocation.validateAndPersist(
+            root.appendingPathComponent("nested/../library"), defaults: defaults)
+        XCTAssertEqual(persisted.path, root.appendingPathComponent("library").path)
+        XCTAssertEqual(defaults.string(forKey: ScarecrowMacLibraryLocation.userDefaultsKey), persisted.path)
+    }
+
+    func testFolderChangeIsDisabledWhileRecorderHasActiveWorkAndReconnectsWhenIdle() async {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        for state in [ScarecrowBridgeRuntimeState.recording, .paused, .processing] {
+            bridge.emit(.init(name: "status", state: state, text: nil, source: nil, micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+            XCTAssertFalse(model.canChangeRecordingsDirectory)
+        }
+        bridge.emit(.init(name: "status", state: .idle, text: nil, source: nil, micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+        XCTAssertTrue(model.canChangeRecordingsDirectory)
+        let directory = URL(fileURLWithPath: "/tmp/recordings/../new-library")
+        await model.reconfigure(recordingsDirectory: directory)
+        XCTAssertEqual(bridge.reconfiguredDirectories, ["/tmp/new-library"])
+    }
+
+    func testCatalogAndNearbyModelsReconfigureTheirRecordingRoot() {
+        let first = URL(fileURLWithPath: "/tmp/recordings")
+        let selected = URL(fileURLWithPath: "/tmp/recordings/../new-library")
+        let catalog = ScarecrowMacRecordingsViewModel(recordingsDirectory: first)
+        catalog.reconfigure(recordingsDirectory: selected)
+        XCTAssertEqual(catalog.recordingsDirectory.path, "/tmp/new-library")
+
+        let keychain = ScarecrowNearbyKeychain(service: "com.zerodelta.scarecrow.tests.\(UUID().uuidString)")
+        let nearby = ScarecrowMacNearbyViewModel(keychain: keychain, recordingsDirectory: first)
+        nearby.reconfigure(recordingsDirectory: selected)
+        XCTAssertEqual(nearby.recordingsDirectory.path, "/tmp/new-library")
+
+        nearby.receiveReceiverStatus("Receiving direct recording")
+        XCTAssertTrue(nearby.isTransferActive)
+        XCTAssertFalse(nearby.reconfigure(recordingsDirectory: first))
+        XCTAssertEqual(nearby.recordingsDirectory.path, "/tmp/new-library")
+        nearby.receiveReceiverStatus("Direct recording committed")
+        XCTAssertFalse(nearby.isTransferActive)
+        XCTAssertTrue(nearby.reconfigure(recordingsDirectory: first))
+        XCTAssertEqual(nearby.recordingsDirectory.path, "/tmp/recordings")
+    }
+
     func testCatalogRejectsSameSizeTamperingOfImportedAudio() async throws {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -430,10 +497,14 @@ private final class FakeBridge: ScarecrowBridgeServing {
     var commands: [SentCommand] = []
     var decisions: [SentDecision] = []
     var connectionCalls: [String] = []
+    var reconfiguredDirectories: [String] = []
     var commandError: Error?
 
     func connect() async { connectionCalls.append("connect") }
     func disconnect() { connectionCalls.append("disconnect") }
+    func reconfigure(recordingsDirectory: URL) async {
+        reconfiguredDirectories.append(recordingsDirectory.standardizedFileURL.path)
+    }
     func send(command: String, payload: [String: String]) async throws {
         commands.append(.init(name: command, payload: payload))
         if let commandError { throw commandError }

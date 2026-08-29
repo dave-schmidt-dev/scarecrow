@@ -727,6 +727,36 @@ def test_mac_recording_library_identity_and_non_destructive_actions() -> None:
     assert "Data(contentsOf: source" in exporter
 
 
+def test_mac_library_location_picker_and_reconfiguration_contract() -> None:
+    app = MAC_APP.read_text()
+    bridge = (
+        ROOT / "native" / "ScarecrowMac" / "ScarecrowBridgeClient.swift"
+    ).read_text()
+
+    assert "public enum ScarecrowMacLibraryLocation" in app
+    assert 'userDefaultsKey = "ScarecrowMacRecordingsDirectory"' in app
+    assert 'environment["SCARECROW_DEFAULT_RECORDINGS_DIR"]' in app
+    assert "defaults.set(standardized.path, forKey: userDefaultsKey)" in app
+    assert "private var refreshGeneration = 0" in app
+    assert "guard generation == refreshGeneration else { return }" in app
+    assert "ScarecrowMacLibraryLocation.hasEnvironmentOverride()" in app
+    assert 'Button("Choose Folder…")' in app
+    assert "panel.canChooseDirectories = true" in app
+    assert "panel.canChooseFiles = false" in app
+    assert "panel.allowsMultipleSelection = false" in app
+    assert "panel.canCreateDirectories = true" in app
+    assert "panel.directoryURL = recordingsDirectory" in app
+    assert "Existing recordings remain in the old folder." in app
+    assert "nearby.isTransferActive" in app
+    assert "Wait for the current phone transfer to finish" in app
+    assert "recordings.reconfigure(recordingsDirectory: directory)" in app
+    assert "nearby.reconfigure(recordingsDirectory: directory)" in app
+    assert "await model.reconfigure(recordingsDirectory: directory)" in app
+    assert "func reconfigure(recordingsDirectory: URL) async" in bridge
+    assert "child.environment = bridgeEnvironment" in bridge
+    assert "SCARECROW_DEFAULT_RECORDINGS_DIR" in bridge
+
+
 def test_the_tap_handoff_is_sized_from_the_live_session() -> None:
     """The empty-capture defect and its two-part repair.
 

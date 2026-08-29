@@ -148,4 +148,13 @@ final class ScarecrowBridgeClientTests: XCTestCase {
             ScarecrowBridgeConfiguration.socketPath(environment: [:], applicationSupport: URL(fileURLWithPath: "/support")),
             "/support/Scarecrow/Runtime/native-bridge.sock")
     }
+
+    func testBridgeEnvironmentInjectsRecordingFolderWithoutDiscardingLauncherValues() {
+        let environment = ScarecrowBridgeConfiguration.environment(
+            byInjectingRecordingsDirectory: URL(fileURLWithPath: "/tmp/recordings/../new-library"),
+            into: ["PATH": "/usr/bin", "SCARECROW_BRIDGE_SOCKET": "/tmp/bridge.sock"])
+        XCTAssertEqual(environment["SCARECROW_DEFAULT_RECORDINGS_DIR"], "/tmp/new-library")
+        XCTAssertEqual(environment["PATH"], "/usr/bin")
+        XCTAssertEqual(environment["SCARECROW_BRIDGE_SOCKET"], "/tmp/bridge.sock")
+    }
 }

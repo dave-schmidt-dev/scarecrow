@@ -1,3 +1,4 @@
+import AppKit
 import CloudKit
 import CryptoKit
 import Darwin
@@ -47,6 +48,63 @@ public enum ScarecrowMacError: Error, Equatable, LocalizedError, Sendable {
         case .timeout(let operation): return "\(operation) timed out."
         case .speechStack(let message): return "Speech stack failed: \(message)"
         }
+    }
+}
+
+public enum ScarecrowMacLibraryLocationError: Error, Equatable, LocalizedError, Sendable {
+    case notLocalDirectory
+
+    public var errorDescription: String? {
+        "Choose a local folder for the recording library."
+    }
+}
+
+/// Resolves and persists the Mac-only recording-library location. This never
+/// migrates, copies, or deletes recordings; it only selects the root used by
+/// future local recorder and transfer work.
+public enum ScarecrowMacLibraryLocation {
+    public static let userDefaultsKey = "ScarecrowMacRecordingsDirectory"
+
+    public static func resolve(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        savedPath: String? = UserDefaults.standard.string(forKey: userDefaultsKey),
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        let selectedPath = environment["SCARECROW_DEFAULT_RECORDINGS_DIR"]
+            .flatMap(Self.nonEmptyPath)
+            ?? savedPath.flatMap(Self.nonEmptyPath)
+        return (selectedPath.map { URL(fileURLWithPath: $0) }
+            ?? homeDirectory.appendingPathComponent("recordings", isDirectory: true))
+            .standardizedFileURL
+    }
+
+    public static func hasEnvironmentOverride(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        environment["SCARECROW_DEFAULT_RECORDINGS_DIR"].flatMap(Self.nonEmptyPath) != nil
+    }
+
+    @discardableResult
+    public static func validateAndPersist(
+        _ directory: URL,
+        fileManager: FileManager = .default,
+        defaults: UserDefaults = .standard
+    ) throws -> URL {
+        guard directory.isFileURL else { throw ScarecrowMacLibraryLocationError.notLocalDirectory }
+        let standardized = directory.standardizedFileURL
+        var isDirectory: ObjCBool = false
+        if fileManager.fileExists(atPath: standardized.path, isDirectory: &isDirectory) {
+            guard isDirectory.boolValue else { throw ScarecrowMacLibraryLocationError.notLocalDirectory }
+        } else {
+            try fileManager.createDirectory(at: standardized, withIntermediateDirectories: true)
+        }
+        defaults.set(standardized.path, forKey: userDefaultsKey)
+        return standardized
+    }
+
+    private static func nonEmptyPath(_ path: String) -> String? {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 }
 
@@ -758,6 +816,9 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     public var canPause: Bool { runtimeState == .recording }
     public var canResume: Bool { runtimeState == .paused }
     public var canStop: Bool { runtimeState == .recording || runtimeState == .paused }
+    public var canChangeRecordingsDirectory: Bool {
+        ![.recording, .paused, .processing].contains(runtimeState)
+    }
     public var showsConnectionProgress: Bool {
         if isRetrying { return true }
         switch connectionState {
@@ -768,6 +829,11 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
 
     public func connect() async { await bridge.connect() }
     public func disconnect() { bridge.disconnect() }
+    public func reconfigure(recordingsDirectory: URL) async {
+        guard canChangeRecordingsDirectory else { return }
+        status = "Switching recording folder…"
+        await bridge.reconfigure(recordingsDirectory: recordingsDirectory.standardizedFileURL)
+    }
     public func retryConnection() {
         isRetrying = true
         status = "Reconnecting local recorder…"
@@ -1341,25 +1407,42 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
     @Published public private(set) var rows: [ScarecrowMacRecordingRow] = []
     @Published public private(set) var isRefreshing = false
     @Published public private(set) var errorMessage: String?
-    private let catalog: ScarecrowMacRecordingCatalog
-    private let metadataStore: ScarecrowMacRecordingMetadataStore
+    @Published public private(set) var recordingsDirectory: URL
+    private var catalog: ScarecrowMacRecordingCatalog
+    private var metadataStore: ScarecrowMacRecordingMetadataStore
+    private var refreshGeneration = 0
 
     public init(recordingsDirectory: URL) {
-        self.catalog = ScarecrowMacRecordingCatalog(recordingsDirectory: recordingsDirectory)
-        self.metadataStore = ScarecrowMacRecordingMetadataStore(recordingsDirectory: recordingsDirectory)
+        let standardized = recordingsDirectory.standardizedFileURL
+        self.recordingsDirectory = standardized
+        self.catalog = ScarecrowMacRecordingCatalog(recordingsDirectory: standardized)
+        self.metadataStore = ScarecrowMacRecordingMetadataStore(recordingsDirectory: standardized)
+    }
+
+    public func reconfigure(recordingsDirectory: URL) {
+        let standardized = recordingsDirectory.standardizedFileURL
+        self.recordingsDirectory = standardized
+        catalog = ScarecrowMacRecordingCatalog(recordingsDirectory: standardized)
+        metadataStore = ScarecrowMacRecordingMetadataStore(recordingsDirectory: standardized)
+        refresh()
     }
 
     public func refresh() {
+        refreshGeneration += 1
+        let generation = refreshGeneration
         isRefreshing = true
         errorMessage = nil
         let catalog = catalog
         Task {
             do {
-                rows = try await Task.detached { try catalog.load() }.value
+                let loadedRows = try await Task.detached { try catalog.load() }.value
+                guard generation == refreshGeneration else { return }
+                rows = loadedRows
             } catch {
+                guard generation == refreshGeneration else { return }
                 errorMessage = "Recordings could not be refreshed."
             }
-            isRefreshing = false
+            if generation == refreshGeneration { isRefreshing = false }
         }
     }
 
@@ -1420,9 +1503,10 @@ public final class ScarecrowMacNearbyViewModel: ObservableObject {
     @Published public private(set) var pairedAt: Date?
     @Published public private(set) var lastSeenAt: Date?
     @Published public private(set) var peerInstallID: String?
+    @Published public private(set) var isTransferActive = false
     private let keychain: ScarecrowNearbyKeychain
     private let pairingServer: ScarecrowNearbyPairingServer
-    private let recordingsDirectory: URL
+    @Published public private(set) var recordingsDirectory: URL
     private let onRecordingCommitted: @MainActor @Sendable () -> Void
     private var receiver: ScarecrowNearbyReceiver?
     private var approval: CheckedContinuation<Bool, Never>?
@@ -1435,9 +1519,7 @@ public final class ScarecrowMacNearbyViewModel: ObservableObject {
     ) {
         self.keychain = keychain
         self.pairingServer = ScarecrowNearbyPairingServer(keychain: keychain)
-        self.recordingsDirectory = recordingsDirectory
-            ?? URL(fileURLWithPath: ProcessInfo.processInfo.environment["SCARECROW_DEFAULT_RECORDINGS_DIR"]
-                ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("recordings").path)
+        self.recordingsDirectory = (recordingsDirectory ?? ScarecrowMacLibraryLocation.resolve()).standardizedFileURL
         self.onRecordingCommitted = onRecordingCommitted
         refreshPairState()
     }
@@ -1492,6 +1574,33 @@ public final class ScarecrowMacNearbyViewModel: ObservableObject {
         refreshPairState()
     }
 
+    @discardableResult
+    public func reconfigure(recordingsDirectory: URL) -> Bool {
+        guard !isTransferActive else {
+            status = "Wait for the current direct transfer to finish before changing folders."
+            return false
+        }
+        self.recordingsDirectory = recordingsDirectory.standardizedFileURL
+        reconcileTransferListener()
+        return true
+    }
+
+    @_spi(Testing) public func receiveReceiverStatus(_ message: String) {
+        switch message {
+        case "Authenticating paired iPhone", "Receiving direct recording":
+            isTransferActive = true
+        case "Ready for direct transfers from the paired iPhone",
+             "Direct recording committed",
+             "Direct transfer failed; iCloud retry remains available",
+             "Direct transfer listener stopped",
+             "Direct transfers paused":
+            isTransferActive = false
+        default:
+            break
+        }
+        status = message
+    }
+
     private func refreshPairState() {
         if let pair = try? keychain.selectedPair() {
             applyPair(pair)
@@ -1523,7 +1632,9 @@ public final class ScarecrowMacNearbyViewModel: ObservableObject {
                 pair: pair,
                 identity: try keychain.loadOrCreateIdentity(),
                 committer: ScarecrowMacCanonicalCommitter(recordingsDirectory: recordingsDirectory),
-                onStatus: { [weak self] message in Task { @MainActor in self?.status = message } },
+                onStatus: { [weak self] message in
+                    Task { @MainActor in self?.receiveReceiverStatus(message) }
+                },
                 onCommitted: { [weak self] in
                     Task { @MainActor in self?.onRecordingCommitted() }
                 })
@@ -1548,14 +1659,14 @@ public struct ScarecrowMacContentView: View {
     @State private var editDraft = ""
     @State private var sharedAudio: ScarecrowMacSharePayload?
     @State private var annotationEditor: ScarecrowMacAnnotationEditor?
-    private let recordingsDirectory: URL
+    @State private var recordingsDirectory: URL
+    @State private var shareExporter: ScarecrowMacShareExporter
 
     public init(model: ScarecrowLocalRecorderViewModel, recordingsDirectory: URL? = nil) {
         self.model = model
-        let directory = recordingsDirectory
-            ?? URL(fileURLWithPath: ProcessInfo.processInfo.environment["SCARECROW_DEFAULT_RECORDINGS_DIR"]
-                ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("recordings").path)
-        self.recordingsDirectory = directory
+        let directory = (recordingsDirectory ?? ScarecrowMacLibraryLocation.resolve()).standardizedFileURL
+        _recordingsDirectory = State(initialValue: directory)
+        _shareExporter = State(initialValue: ScarecrowMacShareExporter(recordingsDirectory: directory))
         let recordingsModel = ScarecrowMacRecordingsViewModel(recordingsDirectory: directory)
         _recordings = StateObject(wrappedValue: recordingsModel)
         _nearby = StateObject(wrappedValue: ScarecrowMacNearbyViewModel(
@@ -1782,7 +1893,7 @@ public struct ScarecrowMacContentView: View {
     }
 
     private func share(_ row: ScarecrowMacRecordingRow) {
-        let exporter = ScarecrowMacShareExporter(recordingsDirectory: recordingsDirectory)
+        let exporter = shareExporter
         Task {
             do {
                 sharedAudio = ScarecrowMacSharePayload(url: try await Task.detached {
@@ -1861,32 +1972,77 @@ public struct ScarecrowMacContentView: View {
     }
 
     private var localLibrarySummary: some View {
-        Group {
-            if recordings.isRefreshing {
-                ScarecrowSessionCard {
+        let summary = ScarecrowMacLibrarySummary(
+            rows: recordings.rows,
+            recordingsDirectory: recordingsDirectory)
+        return ScarecrowSessionCard {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Local library")
+                    .font(ScarecrowDesign.Typography.section)
+                    .foregroundStyle(Color.scarecrowAccent)
+                if recordings.isRefreshing {
                     ProgressView("Loading local library…")
                         .accessibilityIdentifier("scarecrow.settings.library-loading")
-                }
-            } else {
-                let summary = ScarecrowMacLibrarySummary(
-                    rows: recordings.rows,
-                    recordingsDirectory: recordingsDirectory)
-                ScarecrowSessionCard {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Local library")
-                            .font(ScarecrowDesign.Typography.section)
-                            .foregroundStyle(Color.scarecrowAccent)
+                } else {
                         LabeledContent("Recordings", value: summary.recordingCount.formatted())
                         LabeledContent("Local audio", value: libraryByteSummary(summary))
-                        LabeledContent("Folder") {
-                            Text(summary.recordingsDirectory.path)
-                                .textSelection(.enabled)
-                                .multilineTextAlignment(.trailing)
-                        }
-                    }
-                    .accessibilityIdentifier("scarecrow.settings.library-summary")
                 }
+                LabeledContent("Folder") {
+                    Text(summary.recordingsDirectory.path)
+                        .textSelection(.enabled)
+                        .multilineTextAlignment(.trailing)
+                }
+                Button("Choose Folder…") { chooseRecordingsDirectory() }
+                    .disabled(
+                        !model.canChangeRecordingsDirectory
+                            || nearby.isTransferActive
+                            || ScarecrowMacLibraryLocation.hasEnvironmentOverride()
+                    )
+                    .accessibilityIdentifier("scarecrow.settings.library-choose-folder")
+                if ScarecrowMacLibraryLocation.hasEnvironmentOverride() {
+                    Text("This launch’s folder is set by SCARECROW_DEFAULT_RECORDINGS_DIR.")
+                        .font(.caption)
+                        .foregroundStyle(Color.scarecrowTextSecondary)
+                } else if nearby.isTransferActive {
+                    Text("Wait for the current phone transfer to finish before changing folders.")
+                        .font(.caption)
+                        .foregroundStyle(Color.scarecrowTextSecondary)
+                }
+                Text("Existing recordings remain in the old folder.")
+                    .font(.caption)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
             }
+            .accessibilityIdentifier("scarecrow.settings.library-summary")
+        }
+    }
+
+    private func chooseRecordingsDirectory() {
+        guard model.canChangeRecordingsDirectory,
+              !nearby.isTransferActive,
+              !ScarecrowMacLibraryLocation.hasEnvironmentOverride() else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Choose Recording Folder"
+        panel.prompt = "Choose Folder"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = recordingsDirectory
+        guard panel.runModal() == .OK, let selected = panel.url else { return }
+        guard !nearby.isTransferActive else {
+            nearby.receiveReceiverStatus(
+                "Wait for the current direct transfer to finish before changing folders.")
+            return
+        }
+        do {
+            let directory = try ScarecrowMacLibraryLocation.validateAndPersist(selected)
+            recordingsDirectory = directory
+            shareExporter = ScarecrowMacShareExporter(recordingsDirectory: directory)
+            recordings.reconfigure(recordingsDirectory: directory)
+            guard nearby.reconfigure(recordingsDirectory: directory) else { return }
+            Task { await model.reconfigure(recordingsDirectory: directory) }
+        } catch {
+            recordings.reportActionError(error.localizedDescription)
         }
     }
 
@@ -2108,7 +2264,12 @@ struct ScarecrowMacApp: App {
     }
 
     private func makeModel() -> ScarecrowLocalRecorderViewModel {
+        let recordingsDirectory = ScarecrowMacLibraryLocation.resolve()
         return ScarecrowLocalRecorderViewModel(
-            bridge: ScarecrowBridgeClient(socketPath: ScarecrowBridgeConfiguration.socketPath()))
+            bridge: ScarecrowBridgeClient(
+                socketPath: ScarecrowBridgeConfiguration.socketPath(),
+                environment: ScarecrowBridgeConfiguration.environment(
+                    byInjectingRecordingsDirectory: recordingsDirectory,
+                    into: ProcessInfo.processInfo.environment)))
     }
 }

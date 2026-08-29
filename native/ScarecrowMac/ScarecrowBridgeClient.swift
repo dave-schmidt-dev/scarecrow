@@ -90,6 +90,17 @@ public enum ScarecrowBridgeConfiguration {
         if let stamped = infoLauncher, !stamped.isEmpty { return [stamped] }
         return []
     }
+
+    /// Preserve the launcher's ambient environment while supplying the active
+    /// local recording root to the Python bridge.
+    public static func environment(
+        byInjectingRecordingsDirectory recordingsDirectory: URL,
+        into environment: [String: String]
+    ) -> [String: String] {
+        var result = environment
+        result["SCARECROW_DEFAULT_RECORDINGS_DIR"] = recordingsDirectory.standardizedFileURL.path
+        return result
+    }
 }
 
 /// Test seam and presentation-facing contract for the local recorder bridge.
@@ -99,6 +110,7 @@ public protocol ScarecrowBridgeServing: AnyObject {
     var onConnectionState: ((ScarecrowBridgeConnectionState) -> Void)? { get set }
     func connect() async
     func disconnect()
+    func reconfigure(recordingsDirectory: URL) async
     func send(command: String, payload: [String: String]) async throws
     func sendDecision(_ request: ScarecrowBridgeDecisionRequest, value: String, accepted: Bool) async throws
 }
@@ -278,6 +290,7 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
 
     private let socketPath: String
     private let bridgeCommand: [String]
+    private var bridgeEnvironment: [String: String]
     private let maximumRestarts: Int
     private let heartbeatInterval: TimeInterval
     private let heartbeatMonitor: ScarecrowBridgeHeartbeatMonitor
@@ -291,11 +304,13 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
     public init(
         socketPath: String,
         bridgeCommand: [String] = ScarecrowBridgeConfiguration.launcherCommand(),
+        environment: [String: String] = ProcessInfo.processInfo.environment,
         maximumRestarts: Int = 3,
         heartbeatInterval: TimeInterval = 10
     ) {
         self.socketPath = socketPath
         self.bridgeCommand = bridgeCommand
+        self.bridgeEnvironment = environment
         self.maximumRestarts = max(0, maximumRestarts)
         self.heartbeatInterval = max(1, heartbeatInterval)
         self.heartbeatMonitor = ScarecrowBridgeHeartbeatMonitor(timeout: max(1, heartbeatInterval * 2))
@@ -326,6 +341,14 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
         requestBridgeTermination()
         process = nil
         onConnectionState?(.disconnected)
+    }
+
+    public func reconfigure(recordingsDirectory: URL) async {
+        bridgeEnvironment = ScarecrowBridgeConfiguration.environment(
+            byInjectingRecordingsDirectory: recordingsDirectory,
+            into: bridgeEnvironment)
+        disconnect()
+        await connect()
     }
 
     public func send(command: String, payload: [String: String] = [:]) async throws {
@@ -382,6 +405,7 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
         let child = Process()
         child.executableURL = URL(fileURLWithPath: executable)
         child.arguments = Array(bridgeCommand.dropFirst()) + ["--socket", socketPath]
+        child.environment = bridgeEnvironment
         child.standardInput = FileHandle.nullDevice
         child.standardOutput = FileHandle.nullDevice
         child.standardError = FileHandle.nullDevice
