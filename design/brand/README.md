@@ -1,14 +1,15 @@
 # Scarecrow brand assets
 
-The production mark is the asymmetric field hat, wheat sprig, straw collar, and
-single stake in `scarecrow-mark.svg`. `scarecrow-mark-small.svg` is the simplified
-16–32 px glyph. `scarecrow-wordmark.svg` is the editable horizontal lockup and
-uses Bodoni 72 capitals with `32` SVG-unit tracking.
+The approved launcher artwork is `scarecrow-app-icon.png`: the textured tan field
+hat, wheat sprig, straw collar, and single stake on field green. It is the source
+for every iOS and macOS launcher-icon size. `scarecrow-mark.svg` remains the flat
+UI mark, while `scarecrow-wordmark.svg` is the editable horizontal lockup.
 
 ## Rules
 
 - Keep the wheat sprig on the viewer's right.
-- Do not add texture, shadows, gradients, circles, microphones, or faces.
+- Do not replace the launcher artwork with a simplified geometric redraw.
+- The launcher artwork keeps its restrained paper texture; UI marks stay flat.
 - Use the mark alone below 96 px; use the horizontal lockup only when its word is
   at least 120 px wide.
 - Light: soil ink `#1a1913` on field paper `#f5ede0`.

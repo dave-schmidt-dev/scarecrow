@@ -45,7 +45,7 @@ MAC_SHARE_EXPORTER = ROOT / "native" / "ScarecrowMac" / "ScarecrowShareExporter.
 SHARED_LOG = SHARED_DIR / "ScarecrowLog.swift"
 SHARED_AUDIO_DIAGNOSTICS = SHARED_DIR / "ScarecrowAudioDiagnostics.swift"
 BRAND_SOURCE = ROOT / "design" / "brand" / "scarecrow-mark.svg"
-BRAND_SMALL_SOURCE = ROOT / "design" / "brand" / "scarecrow-mark-small.svg"
+BRAND_APP_ICON = ROOT / "design" / "brand" / "scarecrow-app-icon.png"
 BRAND_WORDMARK = ROOT / "design" / "brand" / "scarecrow-wordmark.svg"
 BRAND_GENERATOR = ROOT / "scripts" / "generate_brand_assets.sh"
 README_BRAND_ICON = ROOT / "assets" / "scarecrow-icon.svg"
@@ -80,10 +80,9 @@ def png_color_type(path: Path) -> int:
     return data[25]
 
 
-def test_native_brand_assets_are_vector_owned_and_catalog_complete() -> None:
-    """Both clients must compile the same owned mark and complete app icons."""
+def test_native_brand_assets_are_owned_and_catalog_complete() -> None:
+    """Both clients must compile the approved launcher art and owned UI mark."""
     source = BRAND_SOURCE.read_text()
-    small_source = BRAND_SMALL_SOURCE.read_text()
     wordmark = BRAND_WORDMARK.read_text()
     assert "<image" not in source, "The SVG master must not embed a raster crop."
     banned_fragments = (
@@ -95,9 +94,9 @@ def test_native_brand_assets_are_vector_owned_and_catalog_complete() -> None:
     )
     for banned in banned_fragments:
         assert banned not in source
-        assert banned not in small_source
     assert "wheat sprig" in source
-    assert "simplified field hat" in small_source
+    assert png_dimensions(BRAND_APP_ICON)[0] >= 1024
+    assert png_dimensions(BRAND_APP_ICON)[0] == png_dimensions(BRAND_APP_ICON)[1]
     assert 'viewBox="0 0 2000 420"' in wordmark
     assert "font-family=\"'Bodoni 72', Didot, serif\"" in wordmark
     assert 'letter-spacing="32"' in wordmark
@@ -137,8 +136,11 @@ def test_native_brand_assets_are_vector_owned_and_catalog_complete() -> None:
     assert "#d2b48c" in (brand_set / "scarecrow-mark-dark.svg").read_text()
 
     generator = BRAND_GENERATOR.read_text()
-    assert 'small_mark="$repo_root/design/brand/scarecrow-mark-small.svg"' in generator
-    assert generator.count("-strip") >= 6
+    assert 'app_icon="$repo_root/design/brand/scarecrow-app-icon.png"' in generator
+    assert 'cp "$brand_tmp/app-master.png"' in generator
+    assert "mac-small-master" not in generator
+    assert generator.count("-strip") >= 3
+    assert "for size in 16 32 64 128 256 512 1024" in generator
 
 
 def test_shared_contract_symbols() -> None:
