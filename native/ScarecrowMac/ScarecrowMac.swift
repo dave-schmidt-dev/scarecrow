@@ -1237,7 +1237,7 @@ public struct ScarecrowMacContentView: View {
 
     public var body: some View {
         NavigationSplitView {
-            List(ScarecrowDesign.Destination.allCases.filter { $0 != .connections }, selection: $selection) { destination in
+            List(ScarecrowDesign.Destination.allCases.filter { $0 != .inputs && $0 != .connections }, selection: $selection) { destination in
                 Label(destination.title, systemImage: destination.symbolName)
                     .tag(destination)
                     .accessibilityIdentifier(destination.navigationIdentifier)
@@ -1248,7 +1248,7 @@ public struct ScarecrowMacContentView: View {
                 switch selection ?? .capture {
                 case .capture: captureScreen
                 case .recordings: recordingsScreen
-                case .inputs: inputsScreen
+                case .inputs: settingsScreen
                 case .connections: settingsScreen
                 case .settings: settingsScreen
                 }
@@ -1276,7 +1276,7 @@ public struct ScarecrowMacContentView: View {
             Color.scarecrowBackground.ignoresSafeArea()
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    header
+                    meters
                     ScarecrowFieldSignalRail(state: fieldSignalState, detail: canonicalStatusDetail)
                         .accessibilityIdentifier("canonical-recorder-status")
                     controls
@@ -1312,9 +1312,7 @@ public struct ScarecrowMacContentView: View {
                     .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
                     .accessibilityIdentifier("resume")
             } else {
-                Text("FIELD SIGNAL")
-                    .font(ScarecrowDesign.Typography.eyebrow)
-                    .foregroundStyle(Color.scarecrowAccent)
+                Spacer(minLength: 0)
             }
         } trailing: {
             Button("Discard", role: .destructive) { confirmsDiscard = true }
@@ -1325,17 +1323,6 @@ public struct ScarecrowMacContentView: View {
         }
         .background(Color.scarecrowBackground)
         .accessibilityIdentifier("recording-rail")
-    }
-
-    private var inputsScreen: some View {
-        destinationContainer(.inputs) {
-            meters
-            ScarecrowSessionCard {
-                Text("Microphone and system-audio levels are reported by the local recorder bridge. System-owned permissions must be granted in macOS Settings.")
-                    .font(ScarecrowDesign.Typography.body)
-                    .foregroundStyle(Color.scarecrowTextSecondary)
-            }
-        }
     }
 
     private var recordingsScreen: some View {
@@ -1452,9 +1439,45 @@ public struct ScarecrowMacContentView: View {
 
     private var settingsScreen: some View {
         destinationContainer(.settings) {
+            recorderStatusCard
             nearbyTransferCard
         }
         .onAppear { nearby.refresh() }
+    }
+
+    private var recorderStatusCard: some View {
+        ScarecrowSessionCard {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Recorder status")
+                        .font(ScarecrowDesign.Typography.section)
+                        .foregroundStyle(Color.scarecrowAccent)
+                    Spacer()
+                    Text(bridgeStatusLabel)
+                        .font(.caption)
+                        .foregroundStyle(Color.scarecrowTextSecondary)
+                }
+                Text(model.status)
+                    .foregroundStyle(Color.scarecrowTextPrimary)
+                    .accessibilityIdentifier("scarecrow.recorder.status")
+                if let recorderError = model.errorMessage {
+                    Text(recorderError)
+                        .font(.caption)
+                        .foregroundStyle(Color.scarecrowError)
+                        .accessibilityIdentifier("scarecrow.recorder.error")
+                }
+            }
+        }
+    }
+
+    private var bridgeStatusLabel: String {
+        switch model.connectionState {
+        case .disconnected: return "Disconnected"
+        case .connecting: return "Connecting"
+        case .connected: return "Connected"
+        case .restarting: return "Reconnecting"
+        case .degraded: return "Unavailable"
+        }
     }
 
     private func destinationContainer<Content: View>(
@@ -1474,19 +1497,6 @@ public struct ScarecrowMacContentView: View {
 
     private var canonicalStatusDetail: String {
         model.errorMessage ?? model.status
-    }
-
-    private var header: some View {
-        HStack(spacing: 12) {
-            ScarecrowMark(size: 46)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("FIELD SIGNAL").font(ScarecrowDesign.Typography.eyebrow).foregroundStyle(Color.scarecrowAccent)
-                Text("Scarecrow Mac").font(ScarecrowDesign.Typography.display).foregroundStyle(Color.scarecrowTextPrimary)
-                Text("Local microphone and system-audio recorder").foregroundStyle(Color.scarecrowTextSecondary)
-            }
-            Spacer()
-            Text(formatElapsed(model.elapsed)).font(ScarecrowDesign.Typography.metric).foregroundStyle(Color.scarecrowAccent)
-        }
     }
 
     private var meters: some View {

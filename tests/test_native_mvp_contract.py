@@ -650,8 +650,35 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert "detail: canonicalStatusDetail" in mac
     assert "case .recordings: recordingsScreen" in mac
     assert "case .recordings: destinationScreen" not in mac
-    assert "allCases.filter { $0 != .connections }" in mac
+    assert "allCases.filter { $0 != .inputs && $0 != .connections }" in mac
     assert "private var connectionsScreen" not in mac
+    assert "private var inputsScreen" not in mac
+    assert "private var header" not in mac
+    content_view = mac[
+        mac.index("public struct ScarecrowMacContentView") : mac.index(
+            "@main\nstruct ScarecrowMacApp"
+        )
+    ]
+    for banned_copy in (
+        'Text("FIELD SIGNAL")',
+        'Text("Scarecrow Mac")',
+        'Text("Local microphone and system-audio recorder")',
+    ):
+        assert banned_copy not in content_view
+    capture_screen = content_view[
+        content_view.index("private var captureScreen") : content_view.index(
+            "private var recordingRail"
+        )
+    ]
+    assert capture_screen.index("meters") < capture_screen.index(
+        "ScarecrowFieldSignalRail"
+    )
+    assert "private var recorderStatusCard" in content_view
+    settings_screen = content_view[content_view.index("private var settingsScreen") :]
+    assert "recorderStatusCard" in settings_screen
+    assert "model.status" in content_view
+    assert "model.errorMessage" in content_view
+    assert "model.connectionState" in content_view
     assert "private var nearbyTransferCard" in mac
     assert "Paired iPhone" in mac
     assert "Last direct contact" in mac
@@ -718,7 +745,12 @@ def test_nearby_pairing_ui_and_bonjour_contract() -> None:
     assert "nearby.forget(); nearby.startPairing()" in ios
     assert "nearby.forget(); nearby.startPairing()" in mac
     assert "Declare iOS Bonjour Services" in project
-    assert "if let error = model.errorMessage" not in mac, (
+    nearby_card = mac[
+        mac.index("private var nearbyTransferCard") : mac.index(
+            "private var deviceDetails"
+        )
+    ]
+    assert "if let error = model.errorMessage" not in nearby_card, (
         "A degraded bridge condition must not render a second error card."
     )
 

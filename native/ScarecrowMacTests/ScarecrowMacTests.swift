@@ -87,6 +87,11 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertTrue(ScarecrowDesign.Destination.allCases.allSatisfy { !$0.symbolName.isEmpty })
     }
 
+    func testMacShellDestinationsExcludeInputsAndConnections() {
+        let destinations = ScarecrowDesign.Destination.allCases.filter { $0 != .inputs && $0 != .connections }
+        XCTAssertEqual(destinations.map(\.title), ["Capture", "Recordings", "Settings"])
+    }
+
     func testExactManifestThenChunkFetchAndTranscript() async throws {
         let fixture = try Fixture()
         let database = FakeDatabase(records: fixture.records)
