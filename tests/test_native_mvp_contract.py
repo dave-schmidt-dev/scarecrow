@@ -626,6 +626,20 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
         "The full-viewport frame must contain Capture's background, or an empty "
         "captureCard can still leave a collapsed background strip."
     )
+    assert ".safeAreaInset(edge: .bottom, spacing: 0) { captureRail }" in capture_root
+    capture_rail = ios[
+        ios.index("private var captureRail") : ios.index("private var recordingRail")
+    ]
+    assert capture_rail.count("annotationActionRow") == 1
+    assert capture_rail.index("annotationActionRow") < capture_rail.index(
+        "recordingRail"
+    )
+    capture_card = ios[
+        ios.index("private var captureCard") : ios.index(
+            "private var audioMeterDisplay"
+        )
+    ]
+    assert "annotationActionRow" not in capture_card
 
     assert "NavigationSplitView" in mac
     assert ".safeAreaInset(edge: .bottom" in mac

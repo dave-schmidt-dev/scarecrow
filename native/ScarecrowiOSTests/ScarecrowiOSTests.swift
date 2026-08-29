@@ -67,9 +67,13 @@ final class ScarecrowiOSTests: XCTestCase {
     final class Recorder: ScarecrowiOSAudioRecording {
         private(set) var isRecording = false
         private let url: URL
+        private let writesAudio: Bool
         private(set) var stopCount = 0
 
-        init(url: URL) { self.url = url }
+        init(url: URL, writesAudio: Bool = true) {
+            self.url = url
+            self.writesAudio = writesAudio
+        }
 
         func start() throws {
             isRecording = true
@@ -79,7 +83,9 @@ final class ScarecrowiOSTests: XCTestCase {
             guard isRecording else { return }
             isRecording = false
             stopCount += 1
-            try? Data([82, 73, 70, 70, 1, 2, 3, 4]).write(to: url, options: .atomic)
+            if writesAudio {
+                try? Data([82, 73, 70, 70, 1, 2, 3, 4]).write(to: url, options: .atomic)
+            }
         }
     }
 
@@ -121,8 +127,14 @@ final class ScarecrowiOSTests: XCTestCase {
 
     final class RecorderFactory: ScarecrowiOSAudioRecorderProviding {
         private(set) var lastRecorder: Recorder?
+        private let writesAudio: Bool
+
+        init(writesAudio: Bool = true) {
+            self.writesAudio = writesAudio
+        }
+
         func makeRecorder(at url: URL) throws -> any ScarecrowiOSAudioRecording {
-            let recorder = Recorder(url: url)
+            let recorder = Recorder(url: url, writesAudio: writesAudio)
             lastRecorder = recorder
             return recorder
         }
@@ -323,12 +335,17 @@ final class ScarecrowiOSTests: XCTestCase {
         let (model, _, directory) = makeModel(uploader: uploader)
         defer { try? FileManager.default.removeItem(at: directory) }
         await model.refreshPreflight()
-        model.startRecording()
         model.recordingName = "Field interview"
         model.annotationNotes = "Follow up tomorrow"
         model.annotationContext = "Client site"
         model.annotationTasks = "Send summary\n\nArchive audio"
         model.annotationSpeakerHints = "Alice\nBob"
+        model.startRecording()
+        XCTAssertEqual(model.recordingName, "Field interview")
+        XCTAssertEqual(model.annotationNotes, "Follow up tomorrow")
+        XCTAssertEqual(model.annotationContext, "Client site")
+        XCTAssertEqual(model.annotationTasks, "Send summary\n\nArchive audio")
+        XCTAssertEqual(model.annotationSpeakerHints, "Alice\nBob")
 
         await model.stopRecordingAndUpload()
 
@@ -341,6 +358,73 @@ final class ScarecrowiOSTests: XCTestCase {
         ])
         XCTAssertEqual(events.compactMap(\.speakerName), ["Alice", "Bob"])
         XCTAssertEqual(events.compactMap(\.lifecycleEvent), ["recording_started", "recording_stopped"])
+        XCTAssertEqual(model.recordingName, "")
+        XCTAssertEqual(model.annotationNotes, "")
+        XCTAssertEqual(model.annotationContext, "")
+        XCTAssertEqual(model.annotationTasks, "")
+        XCTAssertEqual(model.annotationSpeakerHints, "")
+    }
+
+    func testAnnotationDraftsAreRetainedAfterUploadFailure() async {
+        let uploadFailure = Uploader(.failOnce)
+        let (uploadModel, _, uploadDirectory) = makeModel(uploader: uploadFailure)
+        defer { try? FileManager.default.removeItem(at: uploadDirectory) }
+        await uploadModel.refreshPreflight()
+        populateDrafts(on: uploadModel)
+        uploadModel.startRecording()
+        await uploadModel.stopRecordingAndUpload()
+        assertDraftsAreRetained(on: uploadModel)
+    }
+
+    func testAnnotationDraftsAreRetainedAfterPreparationFailure() async {
+        let preparationFailure = Uploader(.succeed)
+        let emptyRecorderFactory = RecorderFactory(writesAudio: false)
+        let (preparationModel, _, preparationDirectory) = makeModel(
+            uploader: preparationFailure,
+            factory: emptyRecorderFactory)
+        defer { try? FileManager.default.removeItem(at: preparationDirectory) }
+        await preparationModel.refreshPreflight()
+        populateDrafts(on: preparationModel)
+        preparationModel.startRecording()
+        await preparationModel.stopRecordingAndUpload()
+        assertDraftsAreRetained(on: preparationModel)
+    }
+
+    func testRetryingPersistedUploadDoesNotClearUnrelatedAnnotationDrafts() async {
+        let uploader = Uploader(.succeed)
+        let failed = ScarecrowOutboxRecord(
+            sessionID: "00000000-0000-4000-8000-000000000099",
+            createdAt: Date(timeIntervalSince1970: 30),
+            audioByteCount: 800,
+            audioSHA256: String(repeating: "b", count: 64),
+            state: .failed,
+            lastError: "Offline")
+        uploader.packages = [failed]
+        let (model, _, directory) = makeModel(uploader: uploader)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await model.refreshPreflight()
+        populateDrafts(on: model)
+
+        await model.retryUpload(sessionID: failed.sessionID)
+
+        XCTAssertEqual(uploader.persistedRetrySessionIDs, [failed.sessionID])
+        assertDraftsAreRetained(on: model)
+    }
+
+    private func populateDrafts(on model: ScarecrowiOSViewModel) {
+        model.recordingName = "Field interview"
+        model.annotationNotes = "Follow up tomorrow"
+        model.annotationContext = "Client site"
+        model.annotationTasks = "Send summary\n\nArchive audio"
+        model.annotationSpeakerHints = "Alice\nBob"
+    }
+
+    private func assertDraftsAreRetained(on model: ScarecrowiOSViewModel) {
+        XCTAssertEqual(model.recordingName, "Field interview")
+        XCTAssertEqual(model.annotationNotes, "Follow up tomorrow")
+        XCTAssertEqual(model.annotationContext, "Client site")
+        XCTAssertEqual(model.annotationTasks, "Send summary\n\nArchive audio")
+        XCTAssertEqual(model.annotationSpeakerHints, "Alice\nBob")
     }
 
     func testDecibelMeterMakesSpeechVisibleWithoutInflatingSilence() {

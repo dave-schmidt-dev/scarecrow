@@ -364,11 +364,6 @@ public final class ScarecrowiOSViewModel: ObservableObject {
             canRetry = false
             isRecordingPaused = false
             liveTranscripts = []
-            annotationNotes = ""
-            annotationContext = ""
-            annotationTasks = ""
-            annotationSpeakerHints = ""
-            recordingName = ""
             captureState = .recording
             scheduleElapsedTicker()
             scheduleHardStop()
@@ -591,6 +586,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
             }
             captureState = .success(sessionID: result.sessionID)
             pendingUpload = nil
+            clearAnnotationDrafts()
             await refreshRecordings()
         } catch {
             progressStream.continuation.finish()
@@ -619,6 +615,14 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         }
         events.append(.lifecycle(event: "recording_stopped", timestamp: stoppedAt))
         return ScarecrowEventsAsset(events: events)
+    }
+
+    private func clearAnnotationDrafts() {
+        annotationNotes = ""
+        annotationContext = ""
+        annotationTasks = ""
+        annotationSpeakerHints = ""
+        recordingName = ""
     }
 
     private func nonemptyLines(_ value: String) -> [String] {
@@ -875,7 +879,7 @@ public struct ScarecrowiOSContentView: View {
                     // the Capture tab cannot collapse to the card's intrinsic size.
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .background(Color.scarecrowBackground.ignoresSafeArea())
-                    .safeAreaInset(edge: .bottom, spacing: 0) { recordingRail }
+                    .safeAreaInset(edge: .bottom, spacing: 0) { captureRail }
                 }
             case .recordings:
                 recordingsScreen
@@ -884,6 +888,17 @@ public struct ScarecrowiOSContentView: View {
             }
         }
         .accessibilityIdentifier(destination.pageIdentifier)
+    }
+
+    private var captureRail: some View {
+        VStack(spacing: 0) {
+            annotationActionRow
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+            recordingRail
+        }
+        .background(Color.scarecrowBackground)
+        .accessibilityIdentifier("scarecrow.captureRail")
     }
 
     private var recordingRail: some View {
@@ -961,7 +976,6 @@ public struct ScarecrowiOSContentView: View {
             ScarecrowSessionCard {
                 VStack(alignment: .leading, spacing: 14) {
                     liveTranscriptDisplay
-                    annotationActionRow
                     audioMeterDisplay
                     if model.isRecordingPaused {
                         Text("Recording is paused.")
