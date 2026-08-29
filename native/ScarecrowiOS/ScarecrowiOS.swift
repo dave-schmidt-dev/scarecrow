@@ -309,8 +309,6 @@ public enum ScarecrowAnnotationAction: String, CaseIterable, Identifiable, Senda
 
 @MainActor
 public final class ScarecrowiOSViewModel: ObservableObject {
-    public static let maximumRecordingSeconds: TimeInterval = 30
-
     @Published public private(set) var accountState: ScarecrowiOSAccountState = .checking
     @Published public private(set) var microphoneState: ScarecrowiOSMicrophoneState = .unknown
     @Published public private(set) var captureState: ScarecrowiOSCaptureState = .idle
@@ -339,9 +337,10 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     private var recorder: (any ScarecrowiOSAudioRecording)?
     private var recordingURL: URL?
     private var pendingUpload: PendingUpload?
-    private var hardStopTask: Task<Void, Never>?
     private var elapsedTickerTask: Task<Void, Never>?
     private var recordingStartedAt: Date?
+    private var activeSegmentStartedAt: Date?
+    private var accumulatedActiveSeconds: TimeInterval = 0
 
     private struct PendingUpload {
         let sessionID: String
@@ -439,7 +438,10 @@ public final class ScarecrowiOSViewModel: ObservableObject {
             try newRecorder.start()
             recorder = newRecorder
             recordingURL = url
-            recordingStartedAt = dateProvider()
+            let startedAt = dateProvider()
+            recordingStartedAt = startedAt
+            activeSegmentStartedAt = startedAt
+            accumulatedActiveSeconds = 0
             elapsedSeconds = 0
             errorMessage = nil
             canRetry = false
@@ -447,7 +449,6 @@ public final class ScarecrowiOSViewModel: ObservableObject {
             liveTranscripts = []
             captureState = .recording
             scheduleElapsedTicker()
-            scheduleHardStop()
             if let castRecorder = newRecorder as? any ScarecrowiOSLiveAudioRecording {
                 observeSpeechEngine(castRecorder)
             }
@@ -461,8 +462,10 @@ public final class ScarecrowiOSViewModel: ObservableObject {
               !isRecordingPaused,
               let recorder = recorder as? any ScarecrowiOSLiveAudioRecording else { return }
         recorder.pause()
+        accumulatedActiveSeconds = activeElapsedSeconds(at: dateProvider())
+        activeSegmentStartedAt = nil
+        elapsedSeconds = accumulatedActiveSeconds
         isRecordingPaused = true
-        hardStopTask?.cancel()
         elapsedTickerTask?.cancel()
     }
 
@@ -472,9 +475,9 @@ public final class ScarecrowiOSViewModel: ObservableObject {
               let recorder = recorder as? any ScarecrowiOSLiveAudioRecording else { return }
         do {
             try recorder.resume()
+            activeSegmentStartedAt = dateProvider()
             isRecordingPaused = false
             scheduleElapsedTicker()
-            scheduleHardStop()
         } catch {
             showFailure("Could not resume recording: \(error.localizedDescription)", retry: false)
         }
@@ -497,8 +500,6 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         guard captureState == .recording, let recorder, let recordingURL, let startedAt = recordingStartedAt else {
             return
         }
-        hardStopTask?.cancel()
-        hardStopTask = nil
         elapsedTickerTask?.cancel()
         elapsedTickerTask = nil
 
@@ -509,7 +510,9 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         recordingStartedAt = nil
         isRecordingPaused = false
         let stoppedAt = dateProvider()
-        elapsedSeconds = min(stoppedAt.timeIntervalSince(startedAt), Self.maximumRecordingSeconds)
+        elapsedSeconds = activeElapsedSeconds(at: stoppedAt)
+        accumulatedActiveSeconds = elapsedSeconds
+        activeSegmentStartedAt = nil
 
         do {
             let audioData = try Data(contentsOf: recordingURL, options: .mappedIfSafe)
@@ -630,25 +633,6 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         try await uploader.recordingAssetURL(sessionID: sessionID)
     }
 
-    /// Test seam for the fixed 30-second limit; the production timer calls the same path.
-    public func hardStopNowForTesting() async {
-        guard captureState == .recording else { return }
-        await stopRecordingAndUpload()
-    }
-
-    private func scheduleHardStop() {
-        hardStopTask?.cancel()
-        hardStopTask = Task { [weak self] in
-            do {
-                try await Task.sleep(for: .seconds(Self.maximumRecordingSeconds))
-                guard !Task.isCancelled else { return }
-                await self?.hardStopNowForTesting()
-            } catch {
-                return
-            }
-        }
-    }
-
     private func scheduleElapsedTicker() {
         elapsedTickerTask?.cancel()
         elapsedTickerTask = Task { [weak self] in
@@ -665,10 +649,13 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     }
 
     private func updateElapsedTime() {
-        guard captureState == .recording, let startedAt = recordingStartedAt else { return }
-        elapsedSeconds = min(
-            max(0, dateProvider().timeIntervalSince(startedAt)),
-            Self.maximumRecordingSeconds)
+        guard captureState == .recording else { return }
+        elapsedSeconds = activeElapsedSeconds(at: dateProvider())
+    }
+
+    private func activeElapsedSeconds(at date: Date) -> TimeInterval {
+        guard let activeSegmentStartedAt else { return accumulatedActiveSeconds }
+        return accumulatedActiveSeconds + max(0, date.timeIntervalSince(activeSegmentStartedAt))
     }
 
     private func upload(_ pending: PendingUpload) async {
@@ -1025,6 +1012,7 @@ public struct ScarecrowiOSContentView: View {
                 title: "Edit Details",
                 prompt: "Recording details",
                 recording: recording,
+                showsDetailsContext: true,
                 save: { await model.editRecordingDetails(sessionID: recording.sessionID, details: editDraft) })
         }
         .sheet(item: $sharedAudio) { payload in
@@ -1263,9 +1251,14 @@ public struct ScarecrowiOSContentView: View {
                 Button {
                     activeAnnotationEditor = action
                 } label: {
-                    Label(action.title, systemImage: action.symbolName)
-                        .labelStyle(.iconOnly)
-                        .frame(maxWidth: .infinity, minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+                    VStack(spacing: 2) {
+                        Image(systemName: action.symbolName)
+                        Text(action.title)
+                            .font(.caption2)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: ScarecrowDesign.Metrics.minimumHitTarget)
                 }
                 .buttonStyle(.bordered)
                 .tint(Color.scarecrowAccent)
@@ -1506,13 +1499,39 @@ public struct ScarecrowiOSContentView: View {
         title: String,
         prompt: String,
         recording: ScarecrowRecordingCatalogItem,
+        showsDetailsContext: Bool = false,
         save: @escaping () async -> Void
     ) -> some View {
         NavigationStack {
             Form {
-                TextEditor(text: $editDraft)
-                    .frame(minHeight: 160)
-                    .accessibilityLabel(prompt)
+                if showsDetailsContext {
+                    Section("Selected recording") {
+                        Text(recording.displayTitle ?? "Untitled recording")
+                            .font(.headline)
+                        LabeledContent(
+                            "Recorded",
+                            value: recording.createdAt.formatted(date: .abbreviated, time: .shortened))
+                        LabeledContent("Location", value: recording.location.rawValue)
+                    }
+                    Section("Details") {
+                        ZStack(alignment: .topLeading) {
+                            if editDraft.isEmpty {
+                                Text("Add context, topics, or follow-up notes for this recording.")
+                                    .foregroundStyle(Color.scarecrowTextSecondary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 8)
+                                    .allowsHitTesting(false)
+                            }
+                            TextEditor(text: $editDraft)
+                                .frame(minHeight: 160)
+                                .accessibilityLabel(prompt)
+                        }
+                    }
+                } else {
+                    TextEditor(text: $editDraft)
+                        .frame(minHeight: 160)
+                        .accessibilityLabel(prompt)
+                }
             }
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)

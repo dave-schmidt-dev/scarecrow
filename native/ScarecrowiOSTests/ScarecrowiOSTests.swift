@@ -251,14 +251,14 @@ final class ScarecrowiOSTests: XCTestCase {
         XCTAssertEqual(model.captureState, .failure(message: "Microphone access is required. Use Allow Microphone, then try again."))
     }
 
-    func testHardStopClosesBeforeHashAndUpload() async {
+    func testExplicitStopClosesBeforeHashAndUpload() async {
         let uploader = Uploader(.succeed)
         let (model, factory, directory) = makeModel(uploader: uploader)
         defer { try? FileManager.default.removeItem(at: directory) }
         await model.refreshPreflight()
         model.startRecording()
         XCTAssertEqual(model.captureState, .recording)
-        await model.hardStopNowForTesting()
+        await model.stopRecordingAndUpload()
         XCTAssertEqual(factory.lastRecorder?.stopCount, 1)
         XCTAssertFalse(factory.lastRecorder?.isRecording ?? true)
         XCTAssertEqual(model.captureState, .success(sessionID: "stable-session"))
@@ -292,8 +292,45 @@ final class ScarecrowiOSTests: XCTestCase {
         now = now.addingTimeInterval(1.5)
         try await Task.sleep(for: .milliseconds(250))
         XCTAssertGreaterThanOrEqual(model.elapsedSeconds, 1.0)
-        XCTAssertLessThanOrEqual(model.elapsedSeconds, ScarecrowiOSViewModel.maximumRecordingSeconds)
         await model.stopRecordingAndUpload()
+    }
+
+    func testRecordingRemainsActiveBeyondThirtySeconds() async throws {
+        var now = Date(timeIntervalSince1970: 100)
+        let uploader = Uploader(.succeed)
+        let (model, factory, directory) = makeModel(uploader: uploader, dateProvider: { now })
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await model.refreshPreflight()
+        model.startRecording()
+
+        now = now.addingTimeInterval(31.5)
+        try await Task.sleep(for: .milliseconds(250))
+
+        XCTAssertGreaterThan(model.elapsedSeconds, 30)
+        XCTAssertEqual(model.captureState, .recording)
+        XCTAssertEqual(factory.lastRecorder?.stopCount, 0)
+        XCTAssertTrue(uploader.calls.isEmpty)
+        await model.stopRecordingAndUpload()
+    }
+
+    func testExplicitStopAfterThirtySecondsCompletesUploadWithoutCancellation() async throws {
+        var now = Date(timeIntervalSince1970: 100)
+        let uploader = Uploader(.succeed)
+        let (model, factory, directory) = makeModel(uploader: uploader, dateProvider: { now })
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await model.refreshPreflight()
+        model.startRecording()
+        now = now.addingTimeInterval(31.5)
+        try await Task.sleep(for: .milliseconds(250))
+
+        XCTAssertGreaterThan(model.elapsedSeconds, 30)
+        await model.stopRecordingAndUpload()
+
+        XCTAssertGreaterThan(model.elapsedSeconds, 30)
+        XCTAssertEqual(factory.lastRecorder?.stopCount, 1)
+        XCTAssertEqual(model.captureState, .success(sessionID: "stable-session"))
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(uploader.calls.count, 1)
     }
 
     func testPauseResumeAndLocalLiveSignalsUseRecorderProtocol() async throws {
@@ -328,6 +365,41 @@ final class ScarecrowiOSTests: XCTestCase {
         XCTAssertFalse(model.isRecordingPaused)
         XCTAssertFalse(recorder.isPaused)
         await model.stopRecordingAndUpload()
+    }
+
+    func testElapsedTimeExcludesPauseAndResumesFromAccumulatedDuration() async throws {
+        var now = Date(timeIntervalSince1970: 100)
+        let uploader = Uploader(.succeed)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scarecrow-ios-pause-time-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let factory = RecorderWithPauseFactory()
+        let model = ScarecrowiOSViewModel(
+            account: Account(.available),
+            microphone: Microphone(.authorized),
+            recorderFactory: factory,
+            uploader: uploader,
+            fileDirectory: directory,
+            sessionIDProvider: { "pause-time-session" },
+            dateProvider: { now })
+
+        await model.refreshPreflight()
+        model.startRecording()
+        now = now.addingTimeInterval(10.5)
+        model.pauseRecording()
+        XCTAssertEqual(model.elapsedSeconds, 10.5, accuracy: 0.001)
+
+        now = now.addingTimeInterval(20)
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(model.elapsedSeconds, 10.5, accuracy: 0.001)
+
+        model.resumeRecording()
+        now = now.addingTimeInterval(4.25)
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(model.elapsedSeconds, 14.75, accuracy: 0.001)
+        await model.stopRecordingAndUpload()
+        XCTAssertEqual(model.captureState, .success(sessionID: "pause-time-session"))
     }
 
     func testAnnotationsAreAttachedToAutomaticUpload() async throws {

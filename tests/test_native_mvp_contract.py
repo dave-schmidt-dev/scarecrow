@@ -538,6 +538,62 @@ def test_ios_recording_library_is_durable_and_independent_from_staging() -> None
     assert "func delete" not in library
 
 
+def test_ios_recording_has_no_hidden_cap_and_compact_editors_are_informative() -> None:
+    app = IOS_APP.read_text()
+    tests = (
+        ROOT / "native" / "ScarecrowiOSTests" / "ScarecrowiOSTests.swift"
+    ).read_text()
+
+    for removed_cap in (
+        "maximumRecordingSeconds",
+        "scheduleHardStop",
+        "hardStopTask",
+        "hardStopNowForTesting",
+    ):
+        assert removed_cap not in app
+    assert "testRecordingRemainsActiveBeyondThirtySeconds" in tests
+    assert (
+        "testExplicitStopAfterThirtySecondsCompletesUploadWithoutCancellation" in tests
+    )
+    assert "testElapsedTimeExcludesPauseAndResumesFromAccumulatedDuration" in tests
+    assert "private var activeSegmentStartedAt: Date?" in app
+    assert "private var accumulatedActiveSeconds: TimeInterval = 0" in app
+    assert "private func activeElapsedSeconds(at date: Date)" in app
+
+    annotation_row = app[
+        app.index("private var annotationActionRow") : app.index(
+            "private func annotationEditor"
+        )
+    ]
+    assert ".labelStyle(.iconOnly)" not in annotation_row
+    assert "Image(systemName: action.symbolName)" in annotation_row
+    assert "Text(action.title)" in annotation_row
+    assert ".frame(height: ScarecrowDesign.Metrics.minimumHitTarget)" in annotation_row
+
+    metadata_editor = app[
+        app.index("private func recordingMetadataEditor") : app.index(
+            "private var settingsScreen"
+        )
+    ]
+    for required_copy in (
+        'Section("Selected recording")',
+        'Section("Details")',
+        'Text("Add context, topics, or follow-up notes for this recording.")',
+        'Button("Cancel")',
+        'Button("Save")',
+    ):
+        assert required_copy in metadata_editor
+    assert "recording.displayTitle" in metadata_editor
+    assert "recording.createdAt.formatted" in metadata_editor
+    assert "recording.location.rawValue" in metadata_editor
+    selected_context = metadata_editor[
+        metadata_editor.index('Section("Selected recording")') : metadata_editor.index(
+            'Section("Details")'
+        )
+    ]
+    assert "recording.sessionID" not in selected_context
+
+
 def test_mac_recording_library_identity_and_non_destructive_actions() -> None:
     app = MAC_APP.read_text()
     exporter = MAC_SHARE_EXPORTER.read_text()
