@@ -735,11 +735,15 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public private(set) var elapsed = 0.0
     @Published public private(set) var pendingDecision: ScarecrowBridgeDecisionRequest?
     @Published public private(set) var errorMessage: String?
+    @Published public private(set) var annotationNotice: String?
+    @Published public private(set) var annotationNoticeIsError = false
+    @Published public private(set) var isRetrying = false
 
     @Published public var sessionName = ""
     @Published public var contextText = ""
     @Published public var taskText = ""
     @Published public var speakerHints = ""
+    @Published public var noteText = ""
     @Published public var decisionText = ""
 
     private let bridge: any ScarecrowBridgeServing
@@ -754,9 +758,22 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     public var canPause: Bool { runtimeState == .recording }
     public var canResume: Bool { runtimeState == .paused }
     public var canStop: Bool { runtimeState == .recording || runtimeState == .paused }
+    public var showsConnectionProgress: Bool {
+        if isRetrying { return true }
+        switch connectionState {
+        case .connecting, .restarting: return true
+        default: return false
+        }
+    }
 
     public func connect() async { await bridge.connect() }
     public func disconnect() { bridge.disconnect() }
+    public func retryConnection() {
+        isRetrying = true
+        status = "Reconnecting local recorder…"
+        bridge.disconnect()
+        Task { await bridge.connect() }
+    }
 
     public func start() { command("start", payload: sessionName.isEmpty ? [:] : ["session_name": sessionName]) }
     public func pause() { command("pause") }
@@ -764,13 +781,15 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     public func stop() { command("stop") }
     public func discard() { command("discard") }
 
-    public func submitContext() { submit("context", text: &contextText) }
-    public func submitTask() { submit("task", text: &taskText) }
-    public func submitSpeakerHints() { submit("speaker", text: &speakerHints) }
+    public func submitContext() { submitAnnotation(.context) }
+    public func submitTask() { submitAnnotation(.task) }
+    public func submitSpeakerHints() { submitAnnotation(.speakers) }
+    public func submitNote() { submitAnnotation(.notes) }
     public func submitName() {
         guard runtimeState == .recording || runtimeState == .paused else { return }
-        var value = sessionName
-        submit("name", text: &value)
+        let value = sessionName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return }
+        command("name", payload: ["text": value])
     }
 
     public func resolveDecision(accepted: Bool) {
@@ -785,11 +804,55 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         }
     }
 
-    private func submit(_ command: String, text: inout String) {
-        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    private enum AnnotationKind {
+        case context, task, speakers, notes
+
+        var command: String {
+            switch self {
+            case .context: return "context"
+            case .task: return "task"
+            case .speakers: return "speaker"
+            case .notes: return "note"
+            }
+        }
+        var label: String {
+            switch self {
+            case .context: return "Context"
+            case .task: return "Task"
+            case .speakers: return "Speakers"
+            case .notes: return "Notes"
+            }
+        }
+    }
+
+    private func submitAnnotation(_ kind: AnnotationKind) {
+        let draft: String
+        switch kind {
+        case .context: draft = contextText
+        case .task: draft = taskText
+        case .speakers: draft = speakerHints
+        case .notes: draft = noteText
+        }
+        let value = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return }
-        text = ""
-        self.command(command, payload: ["text": value])
+        annotationNotice = nil
+        Task {
+            do {
+                try await bridge.send(command: kind.command, payload: ["text": value])
+                switch kind {
+                case .context: if contextText == draft { contextText = "" }
+                case .task: if taskText == draft { taskText = "" }
+                case .speakers: if speakerHints == draft { speakerHints = "" }
+                case .notes: if noteText == draft { noteText = "" }
+                }
+                annotationNoticeIsError = false
+                annotationNotice = "\(kind.label) saved."
+            } catch {
+                annotationNoticeIsError = true
+                annotationNotice = "Couldn’t save \(kind.label.lowercased()). Check the recorder and try Save again."
+                record(error)
+            }
+        }
     }
 
     private func command(_ name: String, payload: [String: String] = [:]) {
@@ -803,19 +866,23 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         connectionState = connection
         switch connection {
         case .disconnected:
-            status = "Local recorder disconnected"
+            if !isRetrying { status = "Local recorder disconnected" }
             errorMessage = nil
         case .connecting:
             status = "Starting local recorder…"
+            isRetrying = true
             errorMessage = nil
         case .connected:
             status = "Local recorder ready"
+            isRetrying = false
             errorMessage = nil
         case .restarting(let attempt):
             status = "Recorder interrupted — restart \(attempt) of 3"
+            isRetrying = true
             errorMessage = nil
         case .degraded(let reason):
             status = "Recorder unavailable"
+            isRetrying = false
             errorMessage = reason
         }
     }
@@ -906,6 +973,25 @@ public struct ScarecrowMacRecordingResolvedState: Equatable, Sendable {
     public let location: ScarecrowMacRecordingRow.Location
     public let transferBadge: ScarecrowMacRecordingRow.TransferBadge?
     public let enabledActions: Set<ScarecrowMacRecordingRow.Action>
+}
+
+public struct ScarecrowMacLibrarySummary: Equatable, Sendable {
+    public let recordingCount: Int
+    public let totalLocalBytes: Int64
+    public let unknownSizeCount: Int
+    public let recordingsDirectory: URL
+
+    public init(rows: [ScarecrowMacRecordingRow], recordingsDirectory: URL) {
+        recordingCount = rows.count
+        totalLocalBytes = rows.reduce(into: Int64(0)) { total, row in
+            guard let bytes = row.byteCount, bytes > 0, total <= Int64.max - bytes else { return }
+            total += bytes
+        }
+        unknownSizeCount = rows.reduce(into: 0) { count, row in
+            if (row.byteCount ?? 0) <= 0 { count += 1 }
+        }
+        self.recordingsDirectory = recordingsDirectory.standardizedFileURL
+    }
 }
 
 public enum ScarecrowMacRecordingResolver {
@@ -1300,12 +1386,37 @@ private struct ScarecrowMacSharePayload: Identifiable {
     let url: URL
 }
 
+private enum ScarecrowMacAnnotationEditor: String, CaseIterable, Identifiable {
+    case context
+    case task
+    case speakers
+    case notes
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .context: return "Context"
+        case .task: return "Task"
+        case .speakers: return "Speakers"
+        case .notes: return "Notes"
+        }
+    }
+    var symbolName: String {
+        switch self {
+        case .context: return "text.bubble"
+        case .task: return "checkmark.circle"
+        case .speakers: return "person.2"
+        case .notes: return "note.text"
+        }
+    }
+}
+
 @MainActor
 public final class ScarecrowMacNearbyViewModel: ObservableObject {
     public enum State: Equatable { case notPaired, pairing, confirming(String), paired, deniedOrUnavailable(String) }
 
     @Published public private(set) var state: State = .notPaired
-    @Published public private(set) var status = "No iPhone paired"
+    @Published public private(set) var status = "No iPhone paired."
     @Published public private(set) var pairedAt: Date?
     @Published public private(set) var lastSeenAt: Date?
     @Published public private(set) var peerInstallID: String?
@@ -1386,9 +1497,11 @@ public final class ScarecrowMacNearbyViewModel: ObservableObject {
             applyPair(pair)
             status = "Paired. Direct listener starts only while Scarecrow is active."
         } else {
+            state = .notPaired
             pairedAt = nil
             lastSeenAt = nil
             peerInstallID = nil
+            status = "No iPhone paired."
         }
     }
 
@@ -1434,6 +1547,7 @@ public struct ScarecrowMacContentView: View {
     @State private var detailsTarget: ScarecrowMacRecordingRow?
     @State private var editDraft = ""
     @State private var sharedAudio: ScarecrowMacSharePayload?
+    @State private var annotationEditor: ScarecrowMacAnnotationEditor?
     private let recordingsDirectory: URL
 
     public init(model: ScarecrowLocalRecorderViewModel, recordingsDirectory: URL? = nil) {
@@ -1525,23 +1639,29 @@ public struct ScarecrowMacContentView: View {
             }
             .padding(24)
         }
+        .sheet(item: $annotationEditor) { editor in
+            annotationEditorSheet(editor)
+        }
     }
 
     private var captureScreen: some View {
         ZStack {
             Color.scarecrowBackground.ignoresSafeArea()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    meters
-                    ScarecrowFieldSignalRail(state: fieldSignalState, detail: canonicalStatusDetail)
-                        .accessibilityIdentifier("canonical-recorder-status")
-                    controls
-                    annotations
-                    transcript
-                    if let request = model.pendingDecision { decisionCard(request) }
+            VStack(alignment: .leading, spacing: 12) {
+                captureUtilityStrip
+                if case .degraded = model.connectionState {
+                    recorderRecovery
+                } else if model.showsConnectionProgress {
+                    recorderConnectionStatus
                 }
-                .padding(24)
+                if let notice = model.annotationNotice {
+                    annotationStatusNotice(notice, isError: model.annotationNoticeIsError)
+                }
+                transcript
+                    .frame(maxHeight: .infinity)
+                if let request = model.pendingDecision { decisionCard(request) }
             }
+            .padding(24)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 recordingRail
             }
@@ -1737,45 +1857,92 @@ public struct ScarecrowMacContentView: View {
 
     private var settingsScreen: some View {
         destinationContainer(.settings) {
-            recorderStatusCard
             nearbyTransferCard
+            localLibrarySummary
         }
-        .onAppear { nearby.refresh() }
+        .onAppear {
+            nearby.refresh()
+            recordings.refresh()
+        }
     }
 
-    private var recorderStatusCard: some View {
-        ScarecrowSessionCard {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Recorder status")
-                        .font(ScarecrowDesign.Typography.section)
-                        .foregroundStyle(Color.scarecrowAccent)
-                    Spacer()
-                    Text(bridgeStatusLabel)
-                        .font(.caption)
-                        .foregroundStyle(Color.scarecrowTextSecondary)
+    private var localLibrarySummary: some View {
+        Group {
+            if recordings.isRefreshing {
+                ScarecrowSessionCard {
+                    ProgressView("Loading local library…")
+                        .accessibilityIdentifier("scarecrow.settings.library-loading")
                 }
-                Text(model.status)
-                    .foregroundStyle(Color.scarecrowTextPrimary)
-                    .accessibilityIdentifier("scarecrow.recorder.status")
-                if let recorderError = model.errorMessage {
-                    Text(recorderError)
-                        .font(.caption)
-                        .foregroundStyle(Color.scarecrowError)
-                        .accessibilityIdentifier("scarecrow.recorder.error")
+            } else {
+                let summary = ScarecrowMacLibrarySummary(
+                    rows: recordings.rows,
+                    recordingsDirectory: recordingsDirectory)
+                ScarecrowSessionCard {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Local library")
+                            .font(ScarecrowDesign.Typography.section)
+                            .foregroundStyle(Color.scarecrowAccent)
+                        LabeledContent("Recordings", value: summary.recordingCount.formatted())
+                        LabeledContent("Local audio", value: libraryByteSummary(summary))
+                        LabeledContent("Folder") {
+                            Text(summary.recordingsDirectory.path)
+                                .textSelection(.enabled)
+                                .multilineTextAlignment(.trailing)
+                        }
+                    }
+                    .accessibilityIdentifier("scarecrow.settings.library-summary")
                 }
             }
         }
     }
 
-    private var bridgeStatusLabel: String {
-        switch model.connectionState {
-        case .disconnected: return "Disconnected"
-        case .connecting: return "Connecting"
-        case .connected: return "Connected"
-        case .restarting: return "Reconnecting"
-        case .degraded: return "Unavailable"
+    private func libraryByteSummary(_ summary: ScarecrowMacLibrarySummary) -> String {
+        let known = ByteCountFormatter.string(fromByteCount: summary.totalLocalBytes, countStyle: .file)
+        guard summary.unknownSizeCount > 0 else { return known }
+        return "\(known) + \(summary.unknownSizeCount) unknown"
+    }
+
+    private var recorderRecovery: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(Color.scarecrowError)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Local recorder isn’t available")
+                    .font(.headline)
+                Text(model.errorMessage ?? "Scarecrow could not connect to the recorder.")
+                    .font(.caption)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+            }
+            Spacer()
+            Button("Retry") { model.retryConnection() }
+                .buttonStyle(.borderedProminent)
         }
+        .padding(12)
+        .background(Color.scarecrowSurface, in: RoundedRectangle(cornerRadius: 10))
+        .accessibilityIdentifier("scarecrow.recorder.recovery")
+    }
+
+    private var recorderConnectionStatus: some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text(model.status)
+                .font(.caption)
+                .foregroundStyle(Color.scarecrowTextSecondary)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.scarecrowSurface, in: Capsule())
+        .accessibilityIdentifier("scarecrow.recorder.reconnecting")
+    }
+
+    private func annotationStatusNotice(_ notice: String, isError: Bool) -> some View {
+        Label(notice, systemImage: isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+            .font(.caption)
+            .foregroundStyle(isError ? Color.scarecrowError : Color.scarecrowSuccess)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.scarecrowSurface, in: Capsule())
+            .accessibilityIdentifier("scarecrow.annotation.notice")
     }
 
     private func destinationContainer<Content: View>(
@@ -1793,49 +1960,65 @@ public struct ScarecrowMacContentView: View {
         .accessibilityIdentifier(destination.pageIdentifier)
     }
 
-    private var canonicalStatusDetail: String {
-        model.errorMessage ?? model.status
-    }
-
-    private var meters: some View {
-        ScarecrowSessionCard {
-            VStack(spacing: 12) {
-                levelRow("MIC", value: model.micLevel, identifier: "meter-mic")
-                levelRow("SYSTEM", value: model.systemLevel, identifier: "meter-system")
-            }
-        }
-    }
-
-    private var controls: some View {
-        ScarecrowSessionCard {
+    private var captureUtilityStrip: some View {
+        HStack(spacing: 8) {
+            levelGauge("Mic", value: model.micLevel, identifier: "meter-mic")
+            levelGauge("System", value: model.systemLevel, identifier: "meter-system")
+            Divider().frame(height: 48)
             TextField("Session name (optional)", text: $model.sessionName)
                 .textFieldStyle(.roundedBorder)
+                .frame(minWidth: 80, idealWidth: 120, maxWidth: 160)
                 .accessibilityIdentifier("session-name")
-        }
-    }
-
-    private var annotations: some View {
-        ScarecrowSessionCard {
-            VStack(spacing: 10) {
-                inputRow("Context", text: $model.contextText, action: model.submitContext)
-                inputRow("Task", text: $model.taskText, action: model.submitTask)
-                inputRow("Speaker hints", text: $model.speakerHints, action: model.submitSpeakerHints)
+            Spacer(minLength: 0)
+            ForEach(ScarecrowMacAnnotationEditor.allCases) { editor in
+                Button {
+                    annotationEditor = editor
+                } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: editor.symbolName)
+                        Text(editor.title).font(.caption2)
+                    }
+                    .frame(
+                        minWidth: ScarecrowDesign.Metrics.minimumHitTarget,
+                        minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(editor.title)
+                .accessibilityIdentifier("annotation-\(editor.rawValue)")
             }
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color.scarecrowSurface, in: RoundedRectangle(cornerRadius: 12))
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var transcript: some View {
         ScarecrowSessionCard {
             VStack(alignment: .leading, spacing: 8) {
                 Text("LIVE TRANSCRIPT").font(ScarecrowDesign.Typography.eyebrow).foregroundStyle(Color.scarecrowAccent)
-                Text(model.transcriptLines.isEmpty ? "Transcript will appear while this Mac records." : model.transcriptLines.joined(separator: "\n\n"))
-                    .font(ScarecrowDesign.Typography.body)
-                    .foregroundStyle(Color.scarecrowTextPrimary)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, minHeight: 150, alignment: .topLeading)
-                    .accessibilityIdentifier("live-transcript")
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(model.transcriptLines.isEmpty ? "Transcript will appear while this Mac records." : model.transcriptLines.joined(separator: "\n\n"))
+                                .font(ScarecrowDesign.Typography.body)
+                                .foregroundStyle(Color.scarecrowTextPrimary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .topLeading)
+                                .accessibilityIdentifier("live-transcript")
+                            Color.clear
+                                .frame(height: 1)
+                                .id("scarecrow.mac.liveTranscript.bottom")
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .onChange(of: model.transcriptLines.count) { _, _ in
+                        proxy.scrollTo("scarecrow.mac.liveTranscript.bottom", anchor: .bottom)
+                    }
+                }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func decisionCard(_ request: ScarecrowBridgeDecisionRequest) -> some View {
@@ -1852,34 +2035,61 @@ public struct ScarecrowMacContentView: View {
         }
     }
 
-    private func levelRow(_ label: String, value: Double, identifier: String) -> some View {
-        HStack {
-            Text(label).font(ScarecrowDesign.Typography.eyebrow).frame(width: 70, alignment: .leading)
-            ProgressView(value: value).tint(value > 0.85 ? Color.scarecrowError : Color.scarecrowSuccess)
-            Text("\(Int(value * 100))%").font(.caption.monospacedDigit()).frame(width: 40, alignment: .trailing)
-        }.accessibilityIdentifier(identifier)
+    private func levelGauge(_ label: String, value: Double, identifier: String) -> some View {
+        VStack(spacing: 3) {
+            GeometryReader { geometry in
+                ZStack(alignment: .bottom) {
+                    Capsule().fill(Color.scarecrowTextSecondary.opacity(0.22))
+                    Capsule()
+                        .fill(value > 0.85 ? Color.scarecrowError : Color.scarecrowSuccess)
+                        .frame(height: geometry.size.height * min(max(value, 0), 1))
+                }
+            }
+            .frame(width: 10, height: 42)
+            Text(label).font(.caption2)
+        }
+        .frame(width: 42)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityValue("\(Int(min(max(value, 0), 1) * 100)) percent")
+        .accessibilityIdentifier(identifier)
     }
 
-    private func inputRow(_ label: String, text: Binding<String>, action: @escaping () -> Void) -> some View {
-        HStack {
-            TextField(label, text: text).textFieldStyle(.roundedBorder)
-            Button("Add") { action() }.buttonStyle(.bordered)
+    private func annotationEditorSheet(_ editor: ScarecrowMacAnnotationEditor) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label(editor.title, systemImage: editor.symbolName)
+                .font(.headline)
+            TextEditor(text: annotationBinding(for: editor))
+                .frame(minWidth: 360, minHeight: 150)
+                .accessibilityLabel("\(editor.title) editor")
+            HStack {
+                Spacer()
+                Button("Cancel") { annotationEditor = nil }
+                Button("Save") {
+                    submitAnnotation(editor)
+                    annotationEditor = nil
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(20)
+    }
+
+    private func annotationBinding(for editor: ScarecrowMacAnnotationEditor) -> Binding<String> {
+        switch editor {
+        case .context: return $model.contextText
+        case .task: return $model.taskText
+        case .speakers: return $model.speakerHints
+        case .notes: return $model.noteText
         }
     }
 
-    private var fieldSignalState: ScarecrowDesign.FieldSignalState {
-        switch model.connectionState {
-        case .connecting, .restarting: return .interrupted
-        case .degraded: return .degraded
-        case .disconnected: return .pending
-        case .connected:
-            switch model.runtimeState {
-            case .idle, .stopped, .discarded: return .idle
-            case .recording: return .recording
-            case .paused: return .paused
-            case .processing: return .processing
-            case .error: return .error
-            }
+    private func submitAnnotation(_ editor: ScarecrowMacAnnotationEditor) {
+        switch editor {
+        case .context: model.submitContext()
+        case .task: model.submitTask()
+        case .speakers: model.submitSpeakerHints()
+        case .notes: model.submitNote()
         }
     }
 

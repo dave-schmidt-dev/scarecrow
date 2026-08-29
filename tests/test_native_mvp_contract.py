@@ -51,6 +51,19 @@ BRAND_GENERATOR = ROOT / "scripts" / "generate_brand_assets.sh"
 README_BRAND_ICON = ROOT / "assets" / "scarecrow-icon.svg"
 IOS_ASSETS = ROOT / "native" / "ScarecrowiOS" / "Assets.xcassets"
 MAC_ASSETS = ROOT / "native" / "ScarecrowMac" / "Assets.xcassets"
+IOS_APP_ICON = IOS_ASSETS / "AppIcon.appiconset" / "AppIcon.png"
+MAC_APP_ICON_RESIZES = {
+    "icon_16x16.png": 16,
+    "icon_16x16@2x.png": 32,
+    "icon_32x32.png": 32,
+    "icon_32x32@2x.png": 64,
+    "icon_128x128.png": 128,
+    "icon_128x128@2x.png": 256,
+    "icon_256x256.png": 256,
+    "icon_256x256@2x.png": 512,
+    "icon_512x512.png": 512,
+    "icon_512x512@2x.png": 1024,
+}
 
 
 def configuration_settings(project: str, identifier: str) -> str:
@@ -78,6 +91,27 @@ def png_color_type(path: Path) -> int:
     data = path.read_bytes()[:26]
     assert data[:8] == b"\x89PNG\r\n\x1a\n", f"Not a PNG: {path}"
     return data[25]
+
+
+def deterministic_icon_resize(source: Path, size: int) -> bytes:
+    """Return the canonical ImageMagick PNG resize for an app-icon slot."""
+    result = subprocess.run(
+        [
+            "magick",
+            str(source),
+            "-filter",
+            "Lanczos",
+            "-resize",
+            f"{size}x{size}!",
+            "-strip",
+            "-define",
+            "png:exclude-chunk=date,time",
+            "png:-",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return result.stdout
 
 
 def test_native_brand_assets_are_owned_and_catalog_complete() -> None:
@@ -119,12 +153,17 @@ def test_native_brand_assets_are_owned_and_catalog_complete() -> None:
 
     mac_icon_set = MAC_ASSETS / "AppIcon.appiconset"
     mac_contents = json.loads((mac_icon_set / "Contents.json").read_text())
+    assert {image["filename"] for image in mac_contents["images"]} == set(
+        MAC_APP_ICON_RESIZES
+    )
     for image in mac_contents["images"]:
         point_size = int(image["size"].split("x", maxsplit=1)[0])
         scale = int(image["scale"].removesuffix("x"))
         expected = point_size * scale
         icon = mac_icon_set / image["filename"]
         assert png_dimensions(icon) == (expected, expected)
+        assert expected == MAC_APP_ICON_RESIZES[image["filename"]]
+        assert icon.read_bytes() == deterministic_icon_resize(IOS_APP_ICON, expected)
         payload = icon.read_bytes()
         assert b"tIME" not in payload and b"date:" not in payload
 
@@ -678,7 +717,10 @@ def test_mac_recording_library_identity_and_non_destructive_actions() -> None:
     assert ".contextMenu {" in app
     for action in ('Button("Rename"', 'Button("Edit Details"', 'Button("Share Audio"'):
         assert action in app
-    assert 'Button("Retry' not in app
+    recording_actions = app[
+        app.index("private var recordingsScreen") : app.index("private func share")
+    ]
+    assert 'Button("Retry' not in recording_actions
     assert 'Button("Send to iPhone' not in app
     assert "resolvingSymlinksInPath" in exporter
     assert "source.path.hasPrefix(rootPrefix)" in exporter
@@ -850,7 +892,6 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert 'accessibilityIdentifier: "scarecrow.captureRing"' in mac
     assert "destination.navigationIdentifier" in mac
     assert "destination.pageIdentifier" in mac
-    assert "detail: canonicalStatusDetail" in mac
     assert "case .recordings: recordingsScreen" in mac
     assert "case .recordings: destinationScreen" not in mac
     assert "allCases.filter { $0 != .inputs && $0 != .connections }" in mac
@@ -873,13 +914,27 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
             "private var recordingRail"
         )
     ]
-    assert capture_screen.index("meters") < capture_screen.index(
-        "ScarecrowFieldSignalRail"
+    assert "ScrollView" not in capture_screen
+    assert "captureUtilityStrip" in capture_screen
+    assert "if case .degraded = model.connectionState" in capture_screen
+    assert capture_screen.count("recorderRecovery") == 1
+    assert "model.showsConnectionProgress" in capture_screen
+    assert "recorderConnectionStatus" in capture_screen
+    assert "model.annotationNotice" in capture_screen
+    assert "annotationStatusNotice" in capture_screen
+    assert ".frame(maxHeight: .infinity)" in capture_screen
+    assert capture_screen.index("captureUtilityStrip") < capture_screen.index(
+        "transcript"
     )
-    assert "private var recorderStatusCard" in content_view
-    settings_screen = content_view[content_view.index("private var settingsScreen") :]
-    assert "recorderStatusCard" in settings_screen
-    assert "model.status" in content_view
+    assert "private var recorderStatusCard" not in content_view
+    settings_screen = content_view[
+        content_view.index("private var settingsScreen") : content_view.index(
+            "private var localLibrarySummary"
+        )
+    ]
+    assert "recorderRecovery" not in settings_screen
+    assert "model.errorMessage" not in settings_screen
+    assert "localLibrarySummary" in settings_screen
     assert "model.errorMessage" in content_view
     assert "model.connectionState" in content_view
     assert "private var nearbyTransferCard" in mac
@@ -887,6 +942,95 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert "Last direct contact" in mac
     destination_label = "Label(destination.title, systemImage: destination.symbolName)"
     assert mac.count(destination_label) == 1
+
+    transcript_view = content_view[
+        content_view.index("private var transcript") : content_view.index(
+            "private func decisionCard"
+        )
+    ]
+    assert "ScrollViewReader" in transcript_view
+    assert "ScrollView" in transcript_view
+    assert '.id("scarecrow.mac.liveTranscript.bottom")' in transcript_view
+    assert ".onChange(of: model.transcriptLines.count)" in transcript_view
+    assert (
+        'proxy.scrollTo("scarecrow.mac.liveTranscript.bottom", anchor: .bottom)'
+        in transcript_view
+    )
+    assert transcript_view.count("maxHeight: .infinity") >= 2
+
+    utility_strip = content_view[
+        content_view.index("private var captureUtilityStrip") : content_view.index(
+            "private var transcript"
+        )
+    ]
+    assert utility_strip.count("levelGauge(") == 2
+    assert 'levelGauge("Mic"' in utility_strip
+    assert 'levelGauge("System"' in utility_strip
+    assert ".frame(minWidth: 80, idealWidth: 120, maxWidth: 160)" in utility_strip
+    assert "HStack(spacing: 8)" in utility_strip
+    assert "ScarecrowDesign.Metrics.minimumHitTarget" in utility_strip
+    assert "minHeight: 42" not in utility_strip
+    assert "ProgressView" not in utility_strip
+    for annotation in ("context", "task", "speakers", "notes"):
+        assert f"case {annotation}" in mac
+        assert '"annotation-\\(editor.rawValue)"' in utility_strip
+    level_gauge = content_view[
+        content_view.index("private func levelGauge") : content_view.index(
+            "private func annotationEditorSheet"
+        )
+    ]
+    assert ".frame(width: 10, height: 42)" in level_gauge
+    assert ".accessibilityLabel(label)" in level_gauge
+    assert ".accessibilityValue(" in level_gauge
+
+    editor = content_view[
+        content_view.index("private func annotationEditorSheet") : content_view.index(
+            "private func formatElapsed"
+        )
+    ]
+    for required in ('Button("Cancel")', 'Button("Save")', "TextEditor"):
+        assert required in editor
+    for command in (
+        "model.submitContext()",
+        "model.submitTask()",
+        "model.submitSpeakerHints()",
+        "model.submitNote()",
+    ):
+        assert command in editor
+
+    recovery = content_view[
+        content_view.index("private var recorderRecovery") : content_view.index(
+            "private func destinationContainer"
+        )
+    ]
+    assert 'Button("Retry") { model.retryConnection() }' in recovery
+
+    summary = content_view[
+        content_view.index("private var localLibrarySummary") : content_view.index(
+            "private var recorderRecovery"
+        )
+    ]
+    for fact in (
+        "summary.recordingCount",
+        "summary.totalLocalBytes",
+        "summary.unknownSizeCount",
+        "summary.recordingsDirectory.path",
+    ):
+        assert fact in summary
+    assert 'ProgressView("Loading local library…")' in summary
+    assert 'return "\\(known) + \\(summary.unknownSizeCount) unknown"' in summary
+    assert 'status = "No iPhone paired."' in mac
+    assert "Paired iPhone" in mac
+    assert "Paired \\(" in mac
+    assert "Last direct contact" in mac
+
+    for source in (mac, ios):
+        assert ".contextMenu {" in source
+        assert 'Button("Share Audio"' in source
+
+    native_runtime = (ROOT / "scarecrow" / "native_runtime.py").read_text()
+    assert 'NOTE = "note"' in native_runtime
+    assert "CommandName.NOTE" in native_runtime
 
     bridge_path = ROOT / "native" / "ScarecrowMac" / "ScarecrowBridgeClient.swift"
     bridge = bridge_path.read_text()

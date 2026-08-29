@@ -29,7 +29,51 @@ final class ScarecrowMacTests: XCTestCase {
         model.contextText = "Acme is spelled ACME"
         model.submitContext()
         await Task.yield()
+        model.taskText = "Send the recap"
+        model.submitTask()
+        await Task.yield()
+        model.speakerHints = "mic:Dave sys:Alex"
+        model.submitSpeakerHints()
+        await Task.yield()
+        model.noteText = "Decision moved to Friday"
+        model.submitNote()
+        await Task.yield()
         XCTAssertTrue(bridge.commands.contains { $0.name == "context" && $0.payload["text"] == "Acme is spelled ACME" })
+        XCTAssertTrue(bridge.commands.contains { $0.name == "task" && $0.payload["text"] == "Send the recap" })
+        XCTAssertTrue(bridge.commands.contains { $0.name == "speaker" && $0.payload["text"] == "mic:Dave sys:Alex" })
+        XCTAssertTrue(bridge.commands.contains { $0.name == "note" && $0.payload["text"] == "Decision moved to Friday" })
+        XCTAssertEqual(model.contextText, "")
+        XCTAssertEqual(model.taskText, "")
+        XCTAssertEqual(model.speakerHints, "")
+        XCTAssertEqual(model.noteText, "")
+        XCTAssertEqual(model.annotationNotice, "Notes saved.")
+        XCTAssertFalse(model.annotationNoticeIsError)
+    }
+
+    func testFailedAnnotationSendPreservesDraftAndShowsActionableNotice() async {
+        let bridge = FakeBridge()
+        bridge.commandError = ScarecrowBridgeClientError.commandFailed("socket closed")
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        bridge.emitConnection(.connected)
+        model.noteText = "Keep this draft"
+        model.submitNote()
+        await Task.yield()
+        XCTAssertEqual(model.noteText, "Keep this draft")
+        XCTAssertEqual(
+            model.annotationNotice,
+            "Couldn’t save notes. Check the recorder and try Save again.")
+        XCTAssertTrue(model.annotationNoticeIsError)
+        XCTAssertEqual(model.connectionState, .connected)
+    }
+
+    func testRetryConnectionDisconnectsBeforeConnecting() async {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        model.retryConnection()
+        await Task.yield()
+        XCTAssertEqual(bridge.connectionCalls, ["disconnect", "connect"])
+        XCTAssertTrue(model.isRetrying)
+        XCTAssertTrue(model.showsConnectionProgress)
     }
 
     func testDecisionAndDegradedStateStayVisible() async {
@@ -261,6 +305,38 @@ final class ScarecrowMacTests: XCTestCase {
         }
     }
 
+    func testLibrarySummaryAggregatesKnownPositiveBytesDeterministically() {
+        let directory = URL(fileURLWithPath: "/tmp/recordings/../recordings")
+        func row(id: String, bytes: Int64?) -> ScarecrowMacRecordingRow {
+            ScarecrowMacRecordingRow(
+                id: id,
+                canonicalDirectoryName: id,
+                recordedAt: Date(timeIntervalSince1970: 1),
+                source: .local,
+                byteCount: bytes,
+                location: .mac,
+                transferBadge: nil,
+                enabledActions: [],
+                audioURL: directory.appendingPathComponent("\(id).wav"))
+        }
+        let summary = ScarecrowMacLibrarySummary(
+            rows: [row(id: "one", bytes: 10), row(id: "two", bytes: nil), row(id: "three", bytes: -5), row(id: "four", bytes: 32)],
+            recordingsDirectory: directory)
+        XCTAssertEqual(summary.recordingCount, 4)
+        XCTAssertEqual(summary.totalLocalBytes, 42)
+        XCTAssertEqual(summary.unknownSizeCount, 2)
+        XCTAssertEqual(summary.recordingsDirectory.path, "/tmp/recordings")
+    }
+
+    func testNearbyRefreshRestoresExplicitUnpairedStateAndStatus() {
+        let keychain = ScarecrowNearbyKeychain(service: "com.zerodelta.scarecrow.tests.\(UUID().uuidString)")
+        let model = ScarecrowMacNearbyViewModel(keychain: keychain)
+        model.refresh()
+        XCTAssertEqual(model.state, .notPaired)
+        XCTAssertEqual(model.status, "No iPhone paired.")
+        XCTAssertNil(model.peerInstallID)
+    }
+
     func testCatalogRejectsSameSizeTamperingOfImportedAudio() async throws {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -353,10 +429,15 @@ private final class FakeBridge: ScarecrowBridgeServing {
     var onConnectionState: ((ScarecrowBridgeConnectionState) -> Void)?
     var commands: [SentCommand] = []
     var decisions: [SentDecision] = []
+    var connectionCalls: [String] = []
+    var commandError: Error?
 
-    func connect() async {}
-    func disconnect() {}
-    func send(command: String, payload: [String: String]) async throws { commands.append(.init(name: command, payload: payload)) }
+    func connect() async { connectionCalls.append("connect") }
+    func disconnect() { connectionCalls.append("disconnect") }
+    func send(command: String, payload: [String: String]) async throws {
+        commands.append(.init(name: command, payload: payload))
+        if let commandError { throw commandError }
+    }
     func sendDecision(_ request: ScarecrowBridgeDecisionRequest, value: String, accepted: Bool) async throws {
         decisions.append(.init(request: request, value: value, accepted: accepted))
     }
