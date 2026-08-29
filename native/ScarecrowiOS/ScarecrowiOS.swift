@@ -242,7 +242,13 @@ public struct ScarecrowRecordingCatalogItem: Equatable, Identifiable, Sendable {
         displayTitle = nil
         details = nil
         location = record.state == .acknowledged ? .mac : .iPhone
-        transferBadge = record.state == .failed ? .needsRetry : (record.state == .publishing ? .sending : (record.state == .queued || record.state == .staging ? .waiting : .sent))
+        transferBadge = switch record.state {
+        case .queued, .staging: .readyToSend
+        case .publishing: .sending
+        case .published: .waitingForMac
+        case .acknowledged: .onMac
+        case .failed: .needsRetry
+        }
         enabledActions = record.isMarkedIncomplete ? [] : (record.state == .failed ? [.rename, .editDetails, .shareAudio, .retryToMac] : [.rename, .editDetails, .shareAudio])
     }
 
@@ -307,6 +313,55 @@ public enum ScarecrowAnnotationAction: String, CaseIterable, Identifiable, Senda
     }
 }
 
+public enum ScarecrowSpokenAnnotationName: String, CaseIterable, Equatable, Sendable {
+    case speakers
+    case context
+    case task
+    case note
+    case title
+
+    public var confirmationName: String { rawValue }
+}
+
+public struct ScarecrowSpokenAnnotationCommand: Equatable, Sendable {
+    public let name: ScarecrowSpokenAnnotationName
+    public let value: String
+
+    /// Recognizes only `Scarecrow <name> <value>`. Speech punctuation around
+    /// the wake word and command is ignored, matching is case-insensitive, and
+    /// repeated whitespace is collapsed into one deterministic value.
+    public static func parse(_ text: String) -> Self? {
+        let words = text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard words.count >= 3,
+              commandToken(words[0]).localizedCaseInsensitiveCompare("Scarecrow") == .orderedSame,
+              let name = ScarecrowSpokenAnnotationName.allCases.first(where: {
+                  $0.rawValue.localizedCaseInsensitiveCompare(commandToken(words[1])) == .orderedSame
+              }) else { return nil }
+        return .init(name: name, value: words.dropFirst(2).joined(separator: " "))
+    }
+
+    /// Returns true only while a transcript is a complete command or an
+    /// unambiguous prefix of one, so volatile control fragments stay hidden.
+    public static func isCommandOrPrefix(_ text: String) -> Bool {
+        let words = text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard let first = words.first,
+              commandToken(first).localizedCaseInsensitiveCompare("Scarecrow") == .orderedSame else {
+            return false
+        }
+        guard words.count >= 2 else { return true }
+        let candidate = commandToken(words[1]).lowercased()
+        guard !candidate.isEmpty,
+              ScarecrowSpokenAnnotationName.allCases.contains(where: {
+                  $0.rawValue.hasPrefix(candidate)
+              }) else { return false }
+        return words.count == 2 || parse(text) != nil
+    }
+
+    private static func commandToken(_ token: String) -> String {
+        token.trimmingCharacters(in: .punctuationCharacters)
+    }
+}
+
 @MainActor
 public final class ScarecrowiOSViewModel: ObservableObject {
     @Published public private(set) var accountState: ScarecrowiOSAccountState = .checking
@@ -321,6 +376,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     @Published public private(set) var recordings: [ScarecrowRecordingCatalogItem] = []
     @Published public private(set) var recordingCatalogState: ScarecrowRecordingCatalogState = .loading
     @Published public private(set) var isRecordingPaused = false
+    @Published public private(set) var lastSpokenCommandConfirmation: String?
     @Published public var annotationNotes: String = ""
     @Published public var annotationContext: String = ""
     @Published public var annotationTasks: String = ""
@@ -341,6 +397,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     private var recordingStartedAt: Date?
     private var activeSegmentStartedAt: Date?
     private var accumulatedActiveSeconds: TimeInterval = 0
+    private var appliedSpokenCommandTranscriptIDs: Set<String> = []
 
     private struct PendingUpload {
         let sessionID: String
@@ -447,6 +504,8 @@ public final class ScarecrowiOSViewModel: ObservableObject {
             canRetry = false
             isRecordingPaused = false
             liveTranscripts = []
+            lastSpokenCommandConfirmation = nil
+            appliedSpokenCommandTranscriptIDs = []
             captureState = .recording
             scheduleElapsedTicker()
             if let castRecorder = newRecorder as? any ScarecrowiOSLiveAudioRecording {
@@ -486,7 +545,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     private func observeSpeechEngine(_ recorder: any ScarecrowiOSLiveAudioRecording) {
         recorder.onTranscripts = { [weak self] transcripts in
             DispatchQueue.main.async {
-                self?.liveTranscripts = transcripts
+                self?.receiveTranscripts(transcripts)
             }
         }
         recorder.onPeak = { [weak self] peak in
@@ -494,6 +553,42 @@ public final class ScarecrowiOSViewModel: ObservableObject {
                 self?.audioLevelMeter = peak
             }
         }
+    }
+
+    public var liveTranscriptDisplayText: String {
+        liveTranscripts
+            .filter { transcript in
+                let isCompleteCommand = ScarecrowSpokenAnnotationCommand.parse(transcript.text) != nil
+                let isVolatileCommandPrefix = !transcript.isFinal &&
+                    ScarecrowSpokenAnnotationCommand.isCommandOrPrefix(transcript.text)
+                return !isCompleteCommand && !isVolatileCommandPrefix
+            }
+            .map(\.text)
+            .joined(separator: " ")
+    }
+
+    /// Applies commands only after Speech marks an utterance final. Speaker
+    /// hints and tasks append as lines; context, note, and title replace their
+    /// draft. A finalized time range is applied at most once.
+    public func receiveTranscripts(_ transcripts: [ScarecrowSpeechTranscript]) {
+        liveTranscripts = transcripts
+        for transcript in transcripts where transcript.isFinal {
+            guard !appliedSpokenCommandTranscriptIDs.contains(transcript.id),
+                  let command = ScarecrowSpokenAnnotationCommand.parse(transcript.text) else { continue }
+            appliedSpokenCommandTranscriptIDs.insert(transcript.id)
+            switch command.name {
+            case .speakers: appendAnnotationLine(command.value, to: &annotationSpeakerHints)
+            case .context: annotationContext = command.value
+            case .task: appendAnnotationLine(command.value, to: &annotationTasks)
+            case .note: annotationNotes = command.value
+            case .title: recordingName = command.value
+            }
+            lastSpokenCommandConfirmation = "Captured \(command.name.confirmationName)"
+        }
+    }
+
+    private func appendAnnotationLine(_ value: String, to draft: inout String) {
+        draft = draft.isEmpty ? value : "\(draft)\n\(value)"
     }
 
     public func stopRecordingAndUpload() async {
@@ -724,6 +819,8 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         annotationTasks = ""
         annotationSpeakerHints = ""
         recordingName = ""
+        lastSpokenCommandConfirmation = nil
+        appliedSpokenCommandTranscriptIDs = []
     }
 
     private func nonemptyLines(_ value: String) -> [String] {
@@ -1034,25 +1131,35 @@ public struct ScarecrowiOSContentView: View {
             switch destination {
             case .capture:
                 NavigationStack {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 20) {
-                            captureCard
-                            if model.errorMessage != nil, model.canRetry {
-                                ScarecrowSessionCard {
-                                    VStack(alignment: .leading, spacing: 10) {
-                                        Button("Try again") {
-                                            Task { await model.retryUpload() }
+                    Group {
+                        if model.captureState == .recording || model.isRecordingPaused {
+                            VStack(alignment: .leading) {
+                                captureCard
+                            }
+                            .padding()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        } else {
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 20) {
+                                    captureCard
+                                    if model.errorMessage != nil, model.canRetry {
+                                        ScarecrowSessionCard {
+                                            VStack(alignment: .leading, spacing: 10) {
+                                                Button("Try again") {
+                                                    Task { await model.retryUpload() }
+                                                }
+                                                .buttonStyle(.borderedProminent)
+                                                .tint(Color.scarecrowAccent)
+                                                .accessibilityIdentifier("scarecrow.retry")
+                                            }
                                         }
-                                        .buttonStyle(.borderedProminent)
-                                        .tint(Color.scarecrowAccent)
-                                        .accessibilityIdentifier("scarecrow.retry")
                                     }
                                 }
+                                .padding()
                             }
+                            .scrollIndicators(.hidden)
                         }
-                        .padding()
                     }
-                    .scrollIndicators(.hidden)
                     // `captureCard` is intentionally empty while idle or after a
                     // successful delivery. Keep that empty viewport full-width so
                     // the Capture tab cannot collapse to the card's intrinsic size.
@@ -1162,7 +1269,9 @@ public struct ScarecrowiOSContentView: View {
                             .foregroundStyle(Color.scarecrowTextSecondary)
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         } else if model.captureState == .uploading {
             ScarecrowSessionCard {
                 VStack(alignment: .leading, spacing: 10) {
@@ -1231,18 +1340,34 @@ public struct ScarecrowiOSContentView: View {
                 .font(ScarecrowDesign.Typography.eyebrow)
                 .tracking(1.1)
                 .foregroundStyle(Color.scarecrowTextMuted)
-            let displayText = model.liveTranscripts
-                .map { $0.text }
-                .joined(separator: " ")
-            Text(displayText.isEmpty ? "Listening..." : displayText)
-                .font(.title3)
-                .foregroundStyle(Color.scarecrowTextPrimary)
-                .frame(maxWidth: .infinity, minHeight: 180, alignment: .topLeading)
-                .padding(12)
-                .background(Color.scarecrowBackground)
-                .cornerRadius(6)
-                .accessibilityIdentifier("scarecrow.liveTranscript")
+            ScrollViewReader { transcriptProxy in
+                ScrollView {
+                    Text(model.liveTranscriptDisplayText.isEmpty ? "Listening..." : model.liveTranscriptDisplayText)
+                        .font(.title3)
+                        .foregroundStyle(Color.scarecrowTextPrimary)
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                        .padding(12)
+                    Color.clear
+                        .frame(height: 1)
+                        .id("scarecrow.liveTranscript.bottom")
+                }
+                .onChange(of: model.liveTranscriptDisplayText) {
+                    transcriptProxy.scrollTo("scarecrow.liveTranscript.bottom", anchor: .bottom)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .layoutPriority(1)
+            .background(Color.scarecrowBackground)
+            .cornerRadius(6)
+            .accessibilityIdentifier("scarecrow.liveTranscript")
+            if let confirmation = model.lastSpokenCommandConfirmation {
+                Label(confirmation, systemImage: "checkmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                    .accessibilityIdentifier("scarecrow.lastSpokenCommand")
+            }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     private var annotationActionRow: some View {
@@ -1275,10 +1400,6 @@ public struct ScarecrowiOSContentView: View {
             Form {
                 switch action {
                 case .speaker:
-                    Section("Recording") {
-                        TextField("Recording name", text: $model.recordingName)
-                            .accessibilityIdentifier("scarecrow.recordingName")
-                    }
                     Section("Speaker hints") {
                         TextEditor(text: $model.annotationSpeakerHints)
                             .frame(minHeight: 140)
@@ -1478,9 +1599,10 @@ public struct ScarecrowiOSContentView: View {
 
     private func modelRecording(_ item: ScarecrowRecordingCatalogItem) async throws -> ScarecrowRecordingLibraryRecord {
         let transferState: ScarecrowRecordingTransferState = switch item.transferBadge {
-        case .waiting: .waiting
+        case .readyToSend: .waiting
         case .sending: .sending
-        case .sent: .sent
+        case .waitingForMac: .awaitingReceipt
+        case .onMac: .sent
         case .needsRetry: .needsRetry
         }
         return ScarecrowRecordingLibraryRecord(

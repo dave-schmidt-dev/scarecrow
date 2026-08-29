@@ -35,9 +35,10 @@ public enum ScarecrowRecordingLocation: String, Equatable, Sendable {
 }
 
 public enum ScarecrowRecordingTransferBadge: String, Equatable, Sendable {
-    case waiting = "Waiting"
+    case readyToSend = "Ready to send"
     case sending = "Sending"
-    case sent = "Sent"
+    case waitingForMac = "Waiting for Mac"
+    case onMac = "On Mac"
     case needsRetry = "Needs retry"
 }
 
@@ -132,10 +133,10 @@ public enum ScarecrowRecordingResolver {
 
         let transferBadge: ScarecrowRecordingTransferBadge
         switch record.transferState {
-        case .waiting: transferBadge = .waiting
+        case .waiting: transferBadge = .readyToSend
         case .sending: transferBadge = .sending
-        case .awaitingReceipt: transferBadge = .waiting
-        case .sent: transferBadge = .sent
+        case .awaitingReceipt: transferBadge = .waitingForMac
+        case .sent: transferBadge = record.hasVerifiedMacAsset ? .onMac : .waitingForMac
         case .needsRetry: transferBadge = .needsRetry
         }
 

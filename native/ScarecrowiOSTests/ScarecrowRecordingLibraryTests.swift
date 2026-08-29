@@ -39,18 +39,31 @@ final class ScarecrowRecordingLibraryTests: XCTestCase {
     }
 
     func testResolverKeepsLocationAndTransferIndependent() {
-        XCTAssertEqual(ScarecrowRecordingResolver.resolve(record(iPhone: true, mac: false, transfer: .waiting)).location, .iPhone)
-        XCTAssertEqual(ScarecrowRecordingResolver.resolve(record(iPhone: false, mac: true, transfer: .sent)).location, .mac)
-        XCTAssertEqual(ScarecrowRecordingResolver.resolve(record(iPhone: true, mac: true, transfer: .needsRetry)).location, .both)
-        XCTAssertEqual(
-            ScarecrowRecordingResolver.resolve(record(iPhone: true, mac: true, transfer: .needsRetry)).transferBadge,
-            .needsRetry)
-        XCTAssertEqual(
-            ScarecrowRecordingResolver.resolve(record(iPhone: true, mac: false, transfer: .waiting)).transferBadge,
-            .waiting)
-        let awaitingReceipt = ScarecrowRecordingResolver.resolve(
-            record(iPhone: true, mac: false, transfer: .awaitingReceipt))
-        XCTAssertEqual(awaitingReceipt.transferBadge, .waiting)
+        for (iPhone, mac, expected) in [
+            (true, false, ScarecrowRecordingLocation.iPhone),
+            (false, true, .mac),
+            (true, true, .both),
+        ] {
+            XCTAssertEqual(
+                ScarecrowRecordingResolver.resolve(record(iPhone: iPhone, mac: mac, transfer: .needsRetry)).location,
+                expected)
+        }
+        for (transfer, expected) in [
+            (ScarecrowRecordingTransferState.waiting, ScarecrowRecordingTransferBadge.readyToSend),
+            (.sending, .sending),
+            (.awaitingReceipt, .waitingForMac),
+            (.sent, .onMac),
+            (.needsRetry, .needsRetry),
+        ] {
+            XCTAssertEqual(
+                ScarecrowRecordingResolver.resolve(record(iPhone: true, mac: transfer == .sent, transfer: transfer)).transferBadge,
+                expected)
+        }
+        let unverifiedSent = ScarecrowRecordingResolver.resolve(
+            record(iPhone: true, mac: false, transfer: .sent))
+        XCTAssertEqual(unverifiedSent.location, .iPhone)
+        XCTAssertEqual(unverifiedSent.transferBadge, .waitingForMac)
+        let awaitingReceipt = ScarecrowRecordingResolver.resolve(record(iPhone: true, mac: false, transfer: .awaitingReceipt))
         XCTAssertFalse(awaitingReceipt.enabledActions.contains(.sendToMac))
         XCTAssertFalse(awaitingReceipt.enabledActions.contains(.retryToMac))
     }
@@ -171,7 +184,7 @@ final class ScarecrowRecordingLibraryTests: XCTestCase {
         XCTAssertEqual(migrated?.transferState, .awaitingReceipt)
         XCTAssertFalse(migrated?.hasVerifiedMacAsset ?? true)
         let resolved = ScarecrowRecordingResolver.resolve(try XCTUnwrap(migrated))
-        XCTAssertEqual(resolved.transferBadge, .waiting)
+        XCTAssertEqual(resolved.transferBadge, .waitingForMac)
         XCTAssertFalse(resolved.enabledActions.contains(.sendToMac))
         XCTAssertFalse(resolved.enabledActions.contains(.retryToMac))
     }

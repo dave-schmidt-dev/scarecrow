@@ -402,6 +402,60 @@ final class ScarecrowiOSTests: XCTestCase {
         XCTAssertEqual(model.captureState, .success(sessionID: "pause-time-session"))
     }
 
+    func testFinalSpokenCommandsApplyOnceAndAreHiddenFromDisplay() async throws {
+        let (model, _, directory) = makeModel(uploader: Uploader(.succeed))
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await model.refreshPreflight()
+        model.startRecording()
+
+        let commands = [
+            ("Scarecrow speakers: Dave and Sean", 1.0),
+            ("Scarecrow, context: this is a client call", 2.0),
+            ("Scarecrow task: Send summary", 3.0),
+            ("Scarecrow note: Follow up", 4.0),
+            ("Scarecrow title: Field interview", 5.0),
+        ]
+        for (text, start) in commands {
+            let volatile = ScarecrowSpeechTranscript(
+                text: text, startSeconds: start, endSeconds: start + 0.5, isFinal: false)
+            let final = ScarecrowSpeechTranscript(
+                text: text, startSeconds: start, endSeconds: start + 0.5, isFinal: true)
+            model.receiveTranscripts([volatile])
+            model.receiveTranscripts([final])
+            model.receiveTranscripts([final])
+        }
+
+        XCTAssertEqual(model.annotationSpeakerHints, "Dave and Sean")
+        XCTAssertEqual(model.annotationContext, "this is a client call")
+        XCTAssertEqual(model.annotationTasks, "Send summary")
+        XCTAssertEqual(model.annotationNotes, "Follow up")
+        XCTAssertEqual(model.recordingName, "Field interview")
+        XCTAssertEqual(model.liveTranscriptDisplayText, "")
+        XCTAssertEqual(model.lastSpokenCommandConfirmation, "Captured title")
+
+        for fragment in ["Scarecrow,", "Scarecrow, con", "Scarecrow context:"] {
+            model.receiveTranscripts([
+                .init(text: fragment, startSeconds: 5.5, endSeconds: 5.75, isFinal: false),
+            ])
+            XCTAssertEqual(model.liveTranscriptDisplayText, "")
+        }
+        model.receiveTranscripts([
+            .init(text: "Scarecrow stood in the field", startSeconds: 5.5, endSeconds: 5.75, isFinal: false),
+        ])
+        XCTAssertEqual(model.liveTranscriptDisplayText, "Scarecrow stood in the field")
+        model.receiveTranscripts([
+            .init(text: "Scarecrow task", startSeconds: 5.5, endSeconds: 5.75, isFinal: true),
+        ])
+        XCTAssertEqual(model.liveTranscriptDisplayText, "Scarecrow task")
+
+        model.receiveTranscripts([
+            .init(text: "ordinary spoken words", startSeconds: 6, endSeconds: 7, isFinal: true),
+            .init(text: "Scarecrow note hidden control", startSeconds: 7, endSeconds: 8, isFinal: true),
+        ])
+        XCTAssertEqual(model.liveTranscriptDisplayText, "ordinary spoken words")
+        XCTAssertEqual(model.annotationNotes, "hidden control")
+    }
+
     func testAnnotationsAreAttachedToAutomaticUpload() async throws {
         let uploader = Uploader(.succeed)
         let (model, _, directory) = makeModel(uploader: uploader)

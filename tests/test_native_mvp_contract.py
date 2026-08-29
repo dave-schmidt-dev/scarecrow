@@ -507,7 +507,10 @@ def test_ios_recording_library_is_durable_and_independent_from_staging() -> None
         "case iPhone",
         'case mac = "Mac"',
         'case both = "Both"',
-        'case waiting = "Waiting"',
+        'case readyToSend = "Ready to send"',
+        'case sending = "Sending"',
+        'case waitingForMac = "Waiting for Mac"',
+        'case onMac = "On Mac"',
         'case needsRetry = "Needs retry"',
     ):
         assert badge in library
@@ -592,6 +595,70 @@ def test_ios_recording_has_no_hidden_cap_and_compact_editors_are_informative() -
         )
     ]
     assert "recording.sessionID" not in selected_context
+
+
+def test_ios_spoken_annotations_and_bounded_transcript_contract() -> None:
+    app = IOS_APP.read_text()
+    tests = (
+        ROOT / "native" / "ScarecrowiOSTests" / "ScarecrowiOSTests.swift"
+    ).read_text()
+
+    editor_start = app.index("private func annotationEditor")
+    speaker_editor = app[
+        app.index("case .speaker:", editor_start) : app.index(
+            "case .context:", editor_start
+        )
+    ]
+    assert 'Section("Speaker hints")' in speaker_editor
+    assert "Recording name" not in speaker_editor
+    assert "ScarecrowSpokenAnnotationCommand.parse" in app
+    assert "for transcript in transcripts where transcript.isFinal" in app
+    assert "appliedSpokenCommandTranscriptIDs" in app
+    assert "commandToken(words[0])" in app
+    assert "isCommandOrPrefix" in app
+    assert (
+        "let isCompleteCommand = "
+        "ScarecrowSpokenAnnotationCommand.parse(transcript.text) != nil" in app
+    )
+    assert "let isVolatileCommandPrefix = !transcript.isFinal" in app
+    assert "return !isCompleteCommand && !isVolatileCommandPrefix" in app
+    assert 'lastSpokenCommandConfirmation = "Captured' in app
+    transcript_view = app[
+        app.index("private var liveTranscriptDisplay") : app.index(
+            "private var annotationActionRow"
+        )
+    ]
+    assert "ScrollView" in transcript_view
+    assert "ScrollViewReader" in transcript_view
+    assert '.id("scarecrow.liveTranscript.bottom")' in transcript_view
+    assert ".onChange(of: model.liveTranscriptDisplayText)" in transcript_view
+    assert (
+        'scrollTo("scarecrow.liveTranscript.bottom", anchor: .bottom)'
+        in transcript_view
+    )
+    assert "maxHeight: 240" not in transcript_view
+    assert ".frame(maxWidth: .infinity, maxHeight: .infinity" in transcript_view
+    assert ".layoutPriority(1)" in transcript_view
+    assert "model.liveTranscripts" not in transcript_view
+    capture_root = app[
+        app.index("private func rootView") : app.index("private var captureRail")
+    ]
+    recording_branch = capture_root[
+        capture_root.index(
+            "if model.captureState == .recording || model.isRecordingPaused"
+        ) : capture_root.index("} else {")
+    ]
+    assert "ScrollView" not in recording_branch
+    assert "captureCard" in recording_branch
+    assert "maxHeight: .infinity" in recording_branch
+    assert '"Scarecrow, context: this is a client call"' in tests
+    assert '"Scarecrow speakers: Dave and Sean"' in tests
+    assert '"Scarecrow stood in the field"' in tests
+    assert (
+        '.init(text: "Scarecrow task", startSeconds: 5.5, endSeconds: 5.75, '
+        "isFinal: true)" in tests
+    )
+    assert "testFinalSpokenCommandsApplyOnceAndAreHiddenFromDisplay" in tests
 
 
 def test_mac_recording_library_identity_and_non_destructive_actions() -> None:
