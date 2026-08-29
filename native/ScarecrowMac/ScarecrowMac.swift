@@ -1835,9 +1835,7 @@ public struct ScarecrowMacContentView: View {
 
     private var deviceDetails: some View {
         VStack(alignment: .leading, spacing: 5) {
-            if let peerInstallID = nearby.peerInstallID {
-                Text("Paired iPhone · \(shortInstallID(peerInstallID))")
-            }
+            Text("Paired iPhone")
             if let pairedAt = nearby.pairedAt {
                 Text("Paired \(pairedAt.formatted(date: .abbreviated, time: .shortened))")
             }
@@ -1849,10 +1847,6 @@ public struct ScarecrowMacContentView: View {
         }
         .font(.caption)
         .foregroundStyle(Color.scarecrowTextSecondary)
-    }
-
-    private func shortInstallID(_ value: String) -> String {
-        String(value.prefix(8)).uppercased()
     }
 
     private var settingsScreen: some View {

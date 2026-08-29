@@ -1102,6 +1102,48 @@ def test_nearby_pairing_ui_and_bonjour_contract() -> None:
     )
 
 
+def test_public_app_and_paired_device_names_hide_internal_identifiers() -> None:
+    """User-facing labels stay stable while pairing identifiers stay internal."""
+    mac = MAC_APP.read_text()
+    ios = IOS_APP.read_text()
+    project = PROJECT.read_text()
+    mac_plist = (ROOT / "native" / "ScarecrowMac-Info.plist").read_text()
+
+    for key in ("CFBundleName", "CFBundleDisplayName"):
+        assert f"<key>{key}</key>\n\t<string>Scarecrow</string>" in mac_plist
+    assert (
+        "<key>CFBundleExecutable</key>\n\t<string>$(EXECUTABLE_NAME)</string>"
+        in mac_plist
+    )
+
+    for identifier in ("A00000000000000000000095", "A00000000000000000000096"):
+        settings = configuration_settings(project, identifier)
+        assert "INFOPLIST_KEY_CFBundleDisplayName = Scarecrow;" in settings
+        assert 'PRODUCT_NAME = "$(TARGET_NAME)";' in settings
+        assert "PRODUCT_MODULE_NAME = ScarecrowiOS;" in settings
+        assert "PRODUCT_BUNDLE_IDENTIFIER = com.zerodelta.scarecrow.ios;" in settings
+    assert (
+        'TEST_HOST = "$(BUILT_PRODUCTS_DIR)/ScarecrowiOS.app/ScarecrowiOS";' in project
+    )
+    assert (
+        'TEST_HOST = "$(BUILT_PRODUCTS_DIR)/ScarecrowMac.app/Contents/MacOS/'
+        'ScarecrowMac";' in project
+    )
+
+    mac_card = mac[
+        mac.index("private var deviceDetails") : mac.index("private var settingsScreen")
+    ]
+    ios_card = ios[
+        ios.index("private var nearbyTransferCard") : ios.index(
+            "private struct ScarecrowAccessRow"
+        )
+    ]
+    for label, card in (("Paired iPhone", mac_card), ("Paired Mac", ios_card)):
+        assert f'Text("{label}")' in card
+        assert "peerInstallID" not in card
+        assert ".prefix(" not in card
+
+
 def test_gate_has_finite_timeout_and_project_argument() -> None:
     source = GATE.read_text()
     assert "timeout=" in source and "TimeoutExpired" in source

@@ -1704,9 +1704,7 @@ public struct ScarecrowiOSContentView: View {
                     .accessibilityIdentifier("scarecrow.pairing.status")
                 if nearby.state == .paired {
                     VStack(alignment: .leading, spacing: 5) {
-                        if let peerInstallID = nearby.peerInstallID {
-                            Text("Paired Mac · \(String(peerInstallID.prefix(8)).uppercased())")
-                        }
+                        Text("Paired Mac")
                         if let pairedAt = nearby.pairedAt {
                             Text("Paired \(pairedAt.formatted(date: .abbreviated, time: .shortened))")
                         }
