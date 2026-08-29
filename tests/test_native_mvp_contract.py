@@ -11,6 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SHARED_DIR = ROOT / "native" / "ScarecrowShared"
 SHARED = SHARED_DIR / "ScarecrowShared.swift"
+SHARED_NEARBY = SHARED_DIR / "ScarecrowNearbyProtocol.swift"
 DOMAIN = SHARED_DIR / "ScarecrowDomain.swift"
 DESIGN = SHARED_DIR / "ScarecrowDesign.swift"
 SHARED_TESTS = ROOT / "native" / "ScarecrowSharedTests" / "ScarecrowSharedTests.swift"
@@ -35,12 +36,14 @@ IOS_SPEECH_ENGINE_TESTS = (
 )
 IOS_AUDIO_WORKER = ROOT / "native" / "ScarecrowiOS" / "ScarecrowAudioWorker.swift"
 IOS_APP = ROOT / "native" / "ScarecrowiOS" / "ScarecrowiOS.swift"
+IOS_NEARBY_SENDER = ROOT / "native" / "ScarecrowiOS" / "ScarecrowNearbySender.swift"
 IOS_RECORDING_LIBRARY = (
     ROOT / "native" / "ScarecrowiOS" / "ScarecrowRecordingLibrary.swift"
 )
 IOS_SHARE_EXPORTER = ROOT / "native" / "ScarecrowiOS" / "ScarecrowShareExporter.swift"
 IOS_OUTBOX = ROOT / "native" / "ScarecrowiOS" / "ScarecrowOutbox.swift"
 MAC_APP = ROOT / "native" / "ScarecrowMac" / "ScarecrowMac.swift"
+MAC_NEARBY_RECEIVER = ROOT / "native" / "ScarecrowMac" / "ScarecrowNearbyReceiver.swift"
 MAC_SHARE_EXPORTER = ROOT / "native" / "ScarecrowMac" / "ScarecrowShareExporter.swift"
 SHARED_LOG = SHARED_DIR / "ScarecrowLog.swift"
 SHARED_AUDIO_DIAGNOSTICS = SHARED_DIR / "ScarecrowAudioDiagnostics.swift"
@@ -636,6 +639,82 @@ def test_ios_recording_has_no_hidden_cap_and_compact_editors_are_informative() -
     assert "recording.sessionID" not in selected_context
 
 
+def test_ios_idle_capture_guide_contract() -> None:
+    app = IOS_APP.read_text()
+
+    capture_card = app[
+        app.index("private var captureCard") : app.index(
+            "private var audioMeterDisplay"
+        )
+    ]
+    assert "if model.captureState == .idle {" in capture_card
+    assert "idleCaptureGuide" in capture_card
+    assert (
+        "} else if model.captureState == .recording || model.isRecordingPaused {"
+        in capture_card
+    )
+
+    idle_guide = app[
+        app.index("private var idleCaptureGuide") : app.index(
+            "private var audioMeterDisplay"
+        )
+    ]
+    assert 'Text("Tap Start to begin a recording.")' in idle_guide
+    assert (
+        'Text("Use Speakers, Context, Tasks, and Notes to keep key details '
+        'with the recording.")' in idle_guide
+    )
+    assert "ScarecrowSessionCard" not in idle_guide
+    assert ".foregroundStyle(Color.scarecrowTextMuted)" in idle_guide
+    assert '"scarecrow.idleCaptureGuide"' in idle_guide
+
+
+def test_ios_local_display_name_draft_survives_mid_edit_and_commits_normalized() -> (
+    None
+):
+    app = IOS_APP.read_text()
+
+    nearby_model = app[
+        app.index("public final class ScarecrowiOSNearbyViewModel") : app.index(
+            "public protocol ScarecrowiOSAccountProviding"
+        )
+    ]
+    assert (
+        "@Published public private(set) var localDisplayNameDraft: String"
+        in nearby_model
+    )
+    raw_draft_update = nearby_model[
+        nearby_model.index(
+            "public func updateLocalDisplayNameDraft"
+        ) : nearby_model.index("public func commitLocalDisplayNameDraft")
+    ]
+    assert "localDisplayNameDraft = value" in raw_draft_update
+    commit_draft = nearby_model[
+        nearby_model.index(
+            "public func commitLocalDisplayNameDraft"
+        ) : nearby_model.index("public func setLocalDisplayName")
+    ]
+    assert "setLocalDisplayName(localDisplayNameDraft)" in commit_draft
+    assert "localDisplayNameDraft = localDisplayName" in nearby_model
+    assert (
+        "commitLocalDisplayNameDraft()"
+        in nearby_model[
+            nearby_model.index("public func startPairing") : nearby_model.index(
+                "public func confirm"
+            )
+        ]
+    )
+
+    nearby_card = app[
+        app.index("private var nearbyTransferCard") : app.index(
+            "private struct ScarecrowAccessRow"
+        )
+    ]
+    assert "get: { nearby.localDisplayNameDraft }" in nearby_card
+    assert "set: { nearby.updateLocalDisplayNameDraft($0) }" in nearby_card
+    assert ".onSubmit { nearby.commitLocalDisplayNameDraft() }" in nearby_card
+
+
 def test_ios_spoken_annotations_and_bounded_transcript_contract() -> None:
     app = IOS_APP.read_text()
     tests = (
@@ -873,8 +952,8 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert ".tag(ScarecrowDesign.Destination.inputs)" not in ios
     assert ".tag(ScarecrowDesign.Destination.connections)" not in ios
     assert ".tag(ScarecrowDesign.Destination.settings)" not in ios
-    assert 'Text("Nearby transfer")' in ios
-    assert 'Text("INPUTS")' in ios
+    assert 'settingsCardTitle("Nearby transfer", systemImage:' in ios
+    assert 'settingsCardTitle("Access", systemImage: "checkmark.shield")' in ios
     assert 'Text("30 SEC MAX")' not in ios
     assert '.navigationTitle("Capture")' not in ios
     assert ".safeAreaInset(edge: .bottom" in ios
@@ -933,6 +1012,10 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
             "@main\nstruct ScarecrowMacApp"
         )
     ]
+    app = mac[mac.index("@main\nstruct ScarecrowMacApp") :]
+    assert "@StateObject private var recorder" in app
+    assert "ScarecrowMacContentView(model: recorder)" in app
+    assert "makeModel()" not in app
     for banned_copy in (
         'Text("FIELD SIGNAL")',
         'Text("Scarecrow Mac")',
@@ -1051,7 +1134,7 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert 'return "\\(known) + \\(summary.unknownSizeCount) unknown"' in summary
     assert 'status = "No iPhone paired."' in mac
     assert "Paired iPhone" in mac
-    assert "Paired \\(" in mac
+    assert '"Paired"' in mac
     assert "Last direct contact" in mac
 
     for source in (mac, ios):
@@ -1168,10 +1251,94 @@ def test_public_app_and_paired_device_names_hide_internal_identifiers() -> None:
             "private struct ScarecrowAccessRow"
         )
     ]
-    for label, card in (("Paired iPhone", mac_card), ("Paired Mac", ios_card)):
-        assert f'Text("{label}")' in card
+    for label, peer_name, card in (
+        ("Paired iPhone", "nearby.peerDisplayName", mac_card),
+        ("Paired Mac", "nearby.peerDisplayName", ios_card),
+    ):
+        assert f'LabeledContent("Device", value: {peer_name} ?? "{label}")' in card
         assert "peerInstallID" not in card
         assert ".prefix(" not in card
+
+    shared = SHARED_NEARBY.read_text()
+    assert "public static let protocolVersion = 1" in shared
+    assert "public static let pairingProtocolVersion = 2" in shared
+    assert 'invalidFrame("pairing protocol version")' in shared
+    assert "peerDisplayName: peer.displayName" in shared
+    assert "String(normalized.prefix(80))" in shared
+    assert "UIDevice.current.name" not in IOS_NEARBY_SENDER.read_text()
+    assert "UIDevice.current.name" in ios
+    assert 'Text("This iPhone name")' in ios
+    assert 'Text("Shown on your Mac")' in ios
+    assert 'Text("Re-pair updates the name on your Mac.")' in ios
+    mac_receiver = MAC_NEARBY_RECEIVER.read_text()
+    assert "Host.current().localizedName" in mac_receiver
+    assert "ProcessInfo.processInfo.hostName" in mac_receiver
+
+
+def test_settings_cards_share_visual_hierarchy_and_keep_platform_content() -> None:
+    mac = MAC_APP.read_text()
+    ios = IOS_APP.read_text()
+
+    for source, peer, details_end in (
+        (mac, "iPhone", "private var settingsScreen"),
+        (ios, "Mac", "private func settingsCardTitle"),
+    ):
+        card = source[
+            source.index("private var nearbyTransferCard") : source.index(
+                "private var deviceDetails"
+            )
+        ]
+        assert (
+            'settingsCardTitle("Nearby transfer", systemImage: '
+            '"arrow.left.arrow.right.circle")'
+        ) in card
+        assert "ScarecrowDesign.Typography.body" in card
+        assert "if nearby.state == .paired {\n                    deviceDetails" in card
+        assert "Text(nearby.status)" in card
+        assert card.index("deviceDetails") < card.index("Text(nearby.status)")
+        assert card.index("Text(nearby.status)") < card.index("if case .confirming")
+        assert 'Button("Confirm")' in card
+        assert 'Button("Doesn\u2019t Match", role: .destructive)' in card
+        assert 'Button("Re-pair")' in card
+        assert f'Button("Forget {peer}", role: .destructive)' in card
+        assert card.index('Button("Re-pair")') < card.index(f'Button("Forget {peer}"')
+        assert ".buttonStyle(.borderedProminent)" in card
+        assert ".buttonStyle(.bordered)" in card
+
+        details = source[
+            source.index("private var deviceDetails") : source.index(details_end)
+        ]
+        for label in ("Device", "Paired", "Last direct contact"):
+            assert f'"{label}"' in details
+        assert details.count("LabeledContent") >= 4
+
+        title_helper = source[source.index("private func settingsCardTitle") :]
+        assert "Image(systemName: systemImage)" in title_helper
+        assert ".foregroundStyle(Color.scarecrowAccent)" in title_helper
+        assert "ScarecrowDesign.Typography.section" in title_helper
+        assert ".foregroundStyle(Color.scarecrowTextPrimary)" in title_helper
+
+    access_card = ios[
+        ios.index("private var accessCard") : ios.index("private var captureCard")
+    ]
+    assert 'settingsCardTitle("Access", systemImage: "checkmark.shield")' in access_card
+    assert "ScarecrowAccessRow(" in access_card
+    assert 'Button("Allow Microphone")' in access_card
+    assert 'Text("This iPhone name")' in ios
+
+    library_card = mac[
+        mac.index("private var localLibrarySummary") : mac.index(
+            "private func settingsCardTitle"
+        )
+    ]
+    assert (
+        'settingsCardTitle("Local library", systemImage: "externaldrive")'
+        in library_card
+    )
+    assert 'LabeledContent("Recordings"' in library_card
+    assert 'LabeledContent("Local audio"' in library_card
+    assert 'LabeledContent("Folder")' in library_card
+    assert 'Button("Choose Folder…")' in library_card
 
 
 def test_gate_has_finite_timeout_and_project_argument() -> None:

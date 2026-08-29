@@ -29,6 +29,7 @@ public enum ScarecrowiOSCaptureState: Equatable, Sendable {
 
 @MainActor
 public final class ScarecrowiOSNearbyViewModel: ObservableObject {
+    public static let localDisplayNameDefaultsKey = "ScarecrowNearby.localDisplayName"
     public enum State: Equatable {
         case notPaired, discovering, confirming(String), paired, deniedOrUnavailable(String)
     }
@@ -38,39 +39,81 @@ public final class ScarecrowiOSNearbyViewModel: ObservableObject {
     @Published public private(set) var pairedAt: Date?
     @Published public private(set) var lastSeenAt: Date?
     @Published public private(set) var peerInstallID: String?
+    @Published public private(set) var peerDisplayName: String?
+    @Published public private(set) var localDisplayName: String
+    @Published public private(set) var localDisplayNameDraft: String
     private let keychain: ScarecrowNearbyKeychain
-    private let client: ScarecrowNearbyPairingClient
+    private let client: any ScarecrowNearbyPairing
+    private let defaults: UserDefaults
+    private let fallbackDisplayName: String
     private var approval: CheckedContinuation<Bool, Never>?
 
-    public init(keychain: ScarecrowNearbyKeychain = .init(service: "com.zerodelta.scarecrow.ios.nearby")) {
+    public init(
+        keychain: ScarecrowNearbyKeychain = .init(service: "com.zerodelta.scarecrow.ios.nearby"),
+        defaults: UserDefaults = .standard,
+        client: (any ScarecrowNearbyPairing)? = nil,
+        defaultDisplayName: String? = nil
+    ) {
         self.keychain = keychain
-        self.client = ScarecrowNearbyPairingClient(keychain: keychain)
+        self.client = client ?? ScarecrowNearbyPairingClient(keychain: keychain)
+        self.defaults = defaults
+        self.fallbackDisplayName = ScarecrowNearbyPairingOffer.normalizedDisplayName(
+            defaultDisplayName ?? UIDevice.current.name) ?? "iPhone"
+        let savedDisplayName = ScarecrowNearbyPairingOffer.normalizedDisplayName(
+            defaults.string(forKey: Self.localDisplayNameDefaultsKey)) ?? fallbackDisplayName
+        self.localDisplayName = savedDisplayName
+        self.localDisplayNameDraft = savedDisplayName
+        defaults.set(savedDisplayName, forKey: Self.localDisplayNameDefaultsKey)
         refresh()
+    }
+
+    public func updateLocalDisplayNameDraft(_ value: String) {
+        localDisplayNameDraft = value
+    }
+
+    public func commitLocalDisplayNameDraft() {
+        setLocalDisplayName(localDisplayNameDraft)
+    }
+
+    public func setLocalDisplayName(_ value: String) {
+        localDisplayName = ScarecrowNearbyPairingOffer.normalizedDisplayName(value) ?? fallbackDisplayName
+        localDisplayNameDraft = localDisplayName
+        defaults.set(localDisplayName, forKey: Self.localDisplayNameDefaultsKey)
     }
 
     public func refresh() {
         if let pair = try? keychain.selectedPair() {
-            state = .paired
-            pairedAt = pair.pairedAt
-            lastSeenAt = ScarecrowNearbyContactStore.lastSeen(pairID: pair.pairID)
-            peerInstallID = pair.peerInstallID
+            applyPair(pair)
             status = "Paired. Direct transfer is preferred; iCloud remains the interruption fallback."
         } else {
             state = .notPaired
             pairedAt = nil
             lastSeenAt = nil
             peerInstallID = nil
+            peerDisplayName = nil
             status = "No Mac paired"
         }
     }
 
+    @_spi(Testing) public func applyPair(_ pair: ScarecrowNearbyPairRecord) {
+        state = .paired
+        pairedAt = pair.pairedAt
+        lastSeenAt = ScarecrowNearbyContactStore.lastSeen(pairID: pair.pairID)
+        peerInstallID = pair.peerInstallID
+        peerDisplayName = pair.peerDisplayName
+    }
+
     public func startPairing() {
+        commitLocalDisplayNameDraft()
         approval?.resume(returning: false); approval = nil
         state = .discovering
         status = "Discovering a Mac in pairing mode"
         Task {
             do {
-                _ = try await client.pair(onStatus: { [weak self] message in self?.status = message }) { [weak self] code in
+                _ = try await client.pair(
+                    displayName: localDisplayName,
+                    timeout: ScarecrowNearbyConstants.pairingWindow,
+                    onStatus: { [weak self] message in self?.status = message }) { [weak self] code in
                     guard let self else { return false }
                     self.state = .confirming(code)
                     return await withCheckedContinuation { self.approval = $0 }
@@ -93,6 +136,7 @@ public final class ScarecrowiOSNearbyViewModel: ObservableObject {
         pairedAt = nil
         lastSeenAt = nil
         peerInstallID = nil
+        peerDisplayName = nil
         status = "Pair forgotten. Direct transfer credentials were removed."
     }
 }
@@ -1160,9 +1204,8 @@ public struct ScarecrowiOSContentView: View {
                             .scrollIndicators(.hidden)
                         }
                     }
-                    // `captureCard` is intentionally empty while idle or after a
-                    // successful delivery. Keep that empty viewport full-width so
-                    // the Capture tab cannot collapse to the card's intrinsic size.
+                    // Keep the Capture viewport full-width, including after a
+                    // successful delivery when `captureCard` is intentionally empty.
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .background(Color.scarecrowBackground.ignoresSafeArea())
                     .safeAreaInset(edge: .bottom, spacing: 0) { captureRail }
@@ -1229,10 +1272,10 @@ public struct ScarecrowiOSContentView: View {
     private var accessCard: some View {
         ScarecrowSessionCard {
             VStack(alignment: .leading, spacing: 12) {
-                Text("INPUTS")
-                    .font(ScarecrowDesign.Typography.eyebrow)
-                    .tracking(1.2)
-                    .foregroundStyle(Color.scarecrowTextMuted)
+                settingsCardTitle("Access", systemImage: "checkmark.shield")
+                Text("Review the services Scarecrow uses for recording and fallback delivery.")
+                    .font(ScarecrowDesign.Typography.body)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
                 ScarecrowAccessRow(
                     label: model.accountState == .available ? "READY" : "NEEDS ACTION",
                     detail: model.accountState == .available ? "iCloud is ready" : "Sign in to iCloud to continue",
@@ -1258,7 +1301,9 @@ public struct ScarecrowiOSContentView: View {
 
     @ViewBuilder
     private var captureCard: some View {
-        if model.captureState == .recording || model.isRecordingPaused {
+        if model.captureState == .idle {
+            idleCaptureGuide
+        } else if model.captureState == .recording || model.isRecordingPaused {
             ScarecrowSessionCard {
                 VStack(alignment: .leading, spacing: 14) {
                     liveTranscriptDisplay
@@ -1306,6 +1351,20 @@ public struct ScarecrowiOSContentView: View {
                 }
             }
         }
+    }
+
+    private var idleCaptureGuide: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text("Tap Start to begin a recording.")
+                .font(.caption)
+                .foregroundStyle(Color.scarecrowTextSecondary)
+            Text("Use Speakers, Context, Tasks, and Notes to keep key details with the recording.")
+                .font(.caption)
+                .foregroundStyle(Color.scarecrowTextMuted)
+        }
+        .padding(.top, 6)
+        .padding(.horizontal, 2)
+        .accessibilityIdentifier("scarecrow.idleCaptureGuide")
     }
 
     private var audioMeterDisplay: some View {
@@ -1694,34 +1753,43 @@ public struct ScarecrowiOSContentView: View {
     private var nearbyTransferCard: some View {
         ScarecrowSessionCard {
             VStack(alignment: .leading, spacing: 12) {
-                Text("Nearby transfer")
-                    .font(ScarecrowDesign.Typography.section)
-                    .foregroundStyle(Color.scarecrowAccent)
+                settingsCardTitle("Nearby transfer", systemImage: "arrow.left.arrow.right.circle")
                 Text("When the paired Mac is reachable, recordings transfer directly over a protected local or peer-to-peer connection. If it is unavailable, Scarecrow sends the recording through iCloud automatically.")
                     .font(ScarecrowDesign.Typography.body)
                     .foregroundStyle(Color.scarecrowTextSecondary)
-                Text(nearby.status)
-                    .accessibilityIdentifier("scarecrow.pairing.status")
-                if nearby.state == .paired {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("Paired Mac")
-                        if let pairedAt = nearby.pairedAt {
-                            Text("Paired \(pairedAt.formatted(date: .abbreviated, time: .shortened))")
-                        }
-                        if let lastSeenAt = nearby.lastSeenAt {
-                            Text("Last direct contact \(lastSeenAt.formatted(date: .abbreviated, time: .shortened))")
-                        } else {
-                            Text("Last direct contact: none yet")
-                        }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("This iPhone name").font(.caption.weight(.semibold))
+                    TextField(
+                        "This iPhone name",
+                        text: Binding(
+                            get: { nearby.localDisplayNameDraft },
+                            set: { nearby.updateLocalDisplayNameDraft($0) }))
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { nearby.commitLocalDisplayNameDraft() }
+                        .accessibilityIdentifier("scarecrow.pairing.localDisplayName")
+                    Text("Shown on your Mac")
+                        .font(.caption)
+                        .foregroundStyle(Color.scarecrowTextSecondary)
+                    if nearby.state == .paired {
+                        Text("Re-pair updates the name on your Mac.")
+                            .font(.caption)
+                            .foregroundStyle(Color.scarecrowTextMuted)
                     }
+                }
+                if nearby.state == .paired {
+                    deviceDetails
+                }
+                Text(nearby.status)
                     .font(.caption)
                     .foregroundStyle(Color.scarecrowTextSecondary)
-                }
+                    .accessibilityIdentifier("scarecrow.pairing.status")
                 if case .confirming(let code) = nearby.state {
                     Text(code)
                         .font(.title.monospacedDigit().weight(.bold))
                         .accessibilityIdentifier("scarecrow.pairingCode")
                     Text("Confirm only if the same 8-digit code is visible on the Mac.")
+                        .font(.caption)
+                        .foregroundStyle(Color.scarecrowTextSecondary)
                     HStack {
                         Button("Confirm") { nearby.confirm() }
                             .buttonStyle(.borderedProminent)
@@ -1731,8 +1799,8 @@ public struct ScarecrowiOSContentView: View {
                     }
                 } else if nearby.state == .paired {
                     HStack {
-                        Button("Forget Mac", role: .destructive) { nearby.forget() }
                         Button("Re-pair") { nearby.forget(); nearby.startPairing() }
+                        Button("Forget Mac", role: .destructive) { nearby.forget() }
                     }
                     .buttonStyle(.bordered)
                 } else {
@@ -1744,6 +1812,38 @@ public struct ScarecrowiOSContentView: View {
             }
         }
         .accessibilityIdentifier(ScarecrowiOSSettingsSurface.nearbyTransfer.accessibilityIdentifier)
+    }
+
+    private var deviceDetails: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            LabeledContent("Device", value: nearby.peerDisplayName ?? "Paired Mac")
+            if let pairedAt = nearby.pairedAt {
+                LabeledContent(
+                    "Paired",
+                    value: pairedAt.formatted(date: .abbreviated, time: .shortened))
+            }
+            if let lastSeenAt = nearby.lastSeenAt {
+                LabeledContent(
+                    "Last direct contact",
+                    value: lastSeenAt.formatted(date: .abbreviated, time: .shortened))
+            } else {
+                LabeledContent("Last direct contact", value: "None yet")
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(Color.scarecrowTextSecondary)
+    }
+
+    private func settingsCardTitle(_ title: String, systemImage: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: systemImage)
+                .foregroundStyle(Color.scarecrowAccent)
+                .accessibilityHidden(true)
+            Text(title)
+                .font(ScarecrowDesign.Typography.section)
+                .foregroundStyle(Color.scarecrowTextPrimary)
+        }
+        .accessibilityElement(children: .combine)
     }
 
 }

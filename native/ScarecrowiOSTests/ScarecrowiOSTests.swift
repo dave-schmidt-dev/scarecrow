@@ -1,11 +1,101 @@
 import CryptoKit
 import Foundation
-@testable import ScarecrowShared
+@testable @_spi(Testing) import ScarecrowShared
 import XCTest
-import ScarecrowiOS
+@_spi(Testing) import ScarecrowiOS
 
 @MainActor
 final class ScarecrowiOSTests: XCTestCase {
+    final class PairingClient: ScarecrowNearbyPairing, @unchecked Sendable {
+        let pair: ScarecrowNearbyPairRecord
+        var receivedDisplayName: String?
+
+        init(pair: ScarecrowNearbyPairRecord) { self.pair = pair }
+
+        func pair(
+            displayName: String?,
+            timeout: TimeInterval,
+            onStatus: @MainActor @Sendable @escaping (String) -> Void,
+            approval: @MainActor @Sendable @escaping (String) async -> Bool
+        ) async throws -> ScarecrowNearbyPairRecord {
+            receivedDisplayName = displayName
+            return pair
+        }
+    }
+
+    func testNearbyRefreshExposesStoredPeerNameAndLegacyFallbackState() throws {
+        let namedSuite = "scarecrow-ios-named-pair-\(UUID().uuidString)"
+        let namedDefaults = try XCTUnwrap(UserDefaults(suiteName: namedSuite))
+        defer { namedDefaults.removePersistentDomain(forName: namedSuite) }
+        let namedKeychain = ScarecrowNearbyKeychain(
+            service: "com.zerodelta.scarecrow.tests.\(UUID().uuidString)",
+            defaults: namedDefaults,
+            useVolatileStore: true)
+        let identity = ScarecrowInstallIdentity.make()
+        let namedPair = try ScarecrowNearbyPairRecord.make(
+            peerInstallID: identity.installID,
+            peerDisplayName: "Studio Mac",
+            peerPublicIdentity: identity.publicKeyRaw)
+        try namedKeychain.savePair(namedPair)
+        defer { try? namedKeychain.removePair(namedPair.pairID) }
+        XCTAssertEqual(try namedKeychain.selectedPair(), namedPair)
+        let namedModel = ScarecrowiOSNearbyViewModel(
+            keychain: namedKeychain, defaults: namedDefaults, defaultDisplayName: "iPhone")
+        XCTAssertEqual(namedModel.peerDisplayName, "Studio Mac")
+        XCTAssertEqual(namedModel.peerInstallID, identity.installID)
+
+        let legacySuite = "scarecrow-ios-legacy-pair-\(UUID().uuidString)"
+        let legacyDefaults = try XCTUnwrap(UserDefaults(suiteName: legacySuite))
+        defer { legacyDefaults.removePersistentDomain(forName: legacySuite) }
+        let legacyKeychain = ScarecrowNearbyKeychain(
+            service: "com.zerodelta.scarecrow.tests.\(UUID().uuidString)",
+            defaults: legacyDefaults,
+            useVolatileStore: true)
+        let legacyPair = try ScarecrowNearbyPairRecord.make(
+            peerInstallID: identity.installID,
+            peerPublicIdentity: identity.publicKeyRaw)
+        try legacyKeychain.savePair(legacyPair)
+        defer { try? legacyKeychain.removePair(legacyPair.pairID) }
+        let legacyModel = ScarecrowiOSNearbyViewModel(
+            keychain: legacyKeychain, defaults: legacyDefaults, defaultDisplayName: "iPhone")
+        XCTAssertNil(legacyModel.peerDisplayName)
+    }
+
+    func testLocalDisplayNamePersistsAndIsForwardedToPairing() async throws {
+        let suiteName = "scarecrow-ios-local-name-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let keychain = ScarecrowNearbyKeychain(
+            service: "com.zerodelta.scarecrow.tests.\(UUID().uuidString)",
+            defaults: defaults,
+            useVolatileStore: true)
+        let identity = ScarecrowInstallIdentity.make()
+        let pair = try ScarecrowNearbyPairRecord.make(
+            peerInstallID: identity.installID,
+            peerPublicIdentity: identity.publicKeyRaw)
+        let client = PairingClient(pair: pair)
+        let model = ScarecrowiOSNearbyViewModel(
+            keychain: keychain,
+            defaults: defaults,
+            client: client,
+            defaultDisplayName: "iPhone")
+        model.setLocalDisplayName("  Dave\u{202E}’s iPhone  ")
+        XCTAssertEqual(model.localDisplayName, "Dave’s iPhone")
+        XCTAssertEqual(
+            defaults.string(forKey: ScarecrowiOSNearbyViewModel.localDisplayNameDefaultsKey),
+            "Dave’s iPhone")
+
+        let restored = ScarecrowiOSNearbyViewModel(
+            keychain: keychain,
+            defaults: defaults,
+            client: client,
+            defaultDisplayName: "Generic iPhone")
+        XCTAssertEqual(restored.localDisplayName, "Dave’s iPhone")
+        restored.startPairing()
+        for _ in 0..<20 where client.receivedDisplayName == nil { await Task.yield() }
+        XCTAssertEqual(client.receivedDisplayName, "Dave’s iPhone")
+    }
+
     func testFieldSignalVisibleFixturesCoverEveryRequiredState() {
         let expected: [ScarecrowDesign.FieldSignalState] = [
             .idle, .recording, .paused, .processing,

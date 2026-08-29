@@ -1503,6 +1503,7 @@ public final class ScarecrowMacNearbyViewModel: ObservableObject {
     @Published public private(set) var pairedAt: Date?
     @Published public private(set) var lastSeenAt: Date?
     @Published public private(set) var peerInstallID: String?
+    @Published public private(set) var peerDisplayName: String?
     @Published public private(set) var isTransferActive = false
     private let keychain: ScarecrowNearbyKeychain
     private let pairingServer: ScarecrowNearbyPairingServer
@@ -1567,6 +1568,7 @@ public final class ScarecrowMacNearbyViewModel: ObservableObject {
         pairedAt = nil
         lastSeenAt = nil
         peerInstallID = nil
+        peerDisplayName = nil
         status = "Pair forgotten. Nearby credentials were removed."
     }
 
@@ -1610,15 +1612,17 @@ public final class ScarecrowMacNearbyViewModel: ObservableObject {
             pairedAt = nil
             lastSeenAt = nil
             peerInstallID = nil
+            peerDisplayName = nil
             status = "No iPhone paired."
         }
     }
 
-    private func applyPair(_ pair: ScarecrowNearbyPairRecord) {
+    @_spi(Testing) public func applyPair(_ pair: ScarecrowNearbyPairRecord) {
         state = .paired
         pairedAt = pair.pairedAt
         lastSeenAt = ScarecrowNearbyContactStore.lastSeen(pairID: pair.pairID)
         peerInstallID = pair.peerInstallID
+        peerDisplayName = pair.peerDisplayName
     }
 
     private func reconcileTransferListener() {
@@ -1908,52 +1912,61 @@ public struct ScarecrowMacContentView: View {
     private var nearbyTransferCard: some View {
         ScarecrowSessionCard {
             VStack(alignment: .leading, spacing: 12) {
-                    Text("Nearby transfer")
-                        .font(ScarecrowDesign.Typography.section)
-                        .foregroundStyle(Color.scarecrowAccent)
-                    Text("When the paired iPhone is reachable, recordings transfer directly over a protected local or peer-to-peer connection. If it is unavailable, Scarecrow sends the recording through iCloud automatically.")
-                        .font(ScarecrowDesign.Typography.body)
+                settingsCardTitle("Nearby transfer", systemImage: "arrow.left.arrow.right.circle")
+                Text("When the paired iPhone is reachable, recordings transfer directly over a protected local or peer-to-peer connection. If it is unavailable, Scarecrow sends the recording through iCloud automatically.")
+                    .font(ScarecrowDesign.Typography.body)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                if nearby.state == .paired {
+                    deviceDetails
+                }
+                Text(nearby.status)
+                    .font(.caption)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                    .accessibilityIdentifier("scarecrow.pairing.status")
+                if case .confirming(let code) = nearby.state {
+                    Text(code)
+                        .font(.title.monospacedDigit().weight(.bold))
+                        .accessibilityIdentifier("scarecrow.pairingCode")
+                    Text("Confirm only if this exact 8-digit code is visible on the iPhone.")
+                        .font(.caption)
                         .foregroundStyle(Color.scarecrowTextSecondary)
-                    Text(nearby.status).accessibilityIdentifier("scarecrow.pairing.status")
-                    if nearby.state == .paired {
-                        deviceDetails
-                    }
-                    if case .confirming(let code) = nearby.state {
-                        Text(code)
-                            .font(.title.monospacedDigit().weight(.bold))
-                            .accessibilityIdentifier("scarecrow.pairingCode")
-                        Text("Confirm only if this exact 8-digit code is visible on the iPhone.")
-                        HStack {
-                            Button("Confirm") { nearby.confirm() }
-                                .buttonStyle(.borderedProminent)
-                                .accessibilityIdentifier("scarecrow.pairing.confirm")
-                            Button("Doesn’t Match", role: .destructive) { nearby.deny() }
-                        }
-                    } else if nearby.state == .paired {
-                        HStack {
-                            Button("Forget iPhone", role: .destructive) { nearby.forget() }
-                            Button("Re-pair") { nearby.forget(); nearby.startPairing() }
-                        }
-                    } else {
-                        Button("Pair an iPhone") { nearby.startPairing() }
-                            .disabled(nearby.state == .pairing)
+                    HStack {
+                        Button("Confirm") { nearby.confirm() }
                             .buttonStyle(.borderedProminent)
-                            .accessibilityIdentifier("scarecrow.pairing.start")
+                            .accessibilityIdentifier("scarecrow.pairing.confirm")
+                        Button("Doesn’t Match", role: .destructive) { nearby.deny() }
+                            .buttonStyle(.bordered)
                     }
+                } else if nearby.state == .paired {
+                    HStack {
+                        Button("Re-pair") { nearby.forget(); nearby.startPairing() }
+                        Button("Forget iPhone", role: .destructive) { nearby.forget() }
+                    }
+                    .buttonStyle(.bordered)
+                } else {
+                    Button("Pair an iPhone") { nearby.startPairing() }
+                        .disabled(nearby.state == .pairing)
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("scarecrow.pairing.start")
+                }
             }
         }
     }
 
     private var deviceDetails: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text("Paired iPhone")
+        VStack(alignment: .leading, spacing: 7) {
+            LabeledContent("Device", value: nearby.peerDisplayName ?? "Paired iPhone")
             if let pairedAt = nearby.pairedAt {
-                Text("Paired \(pairedAt.formatted(date: .abbreviated, time: .shortened))")
+                LabeledContent(
+                    "Paired",
+                    value: pairedAt.formatted(date: .abbreviated, time: .shortened))
             }
             if let lastSeenAt = nearby.lastSeenAt {
-                Text("Last direct contact \(lastSeenAt.formatted(date: .abbreviated, time: .shortened))")
+                LabeledContent(
+                    "Last direct contact",
+                    value: lastSeenAt.formatted(date: .abbreviated, time: .shortened))
             } else {
-                Text("Last direct contact: none yet")
+                LabeledContent("Last direct contact", value: "None yet")
             }
         }
         .font(.caption)
@@ -1977,9 +1990,10 @@ public struct ScarecrowMacContentView: View {
             recordingsDirectory: recordingsDirectory)
         return ScarecrowSessionCard {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Local library")
-                    .font(ScarecrowDesign.Typography.section)
-                    .foregroundStyle(Color.scarecrowAccent)
+                settingsCardTitle("Local library", systemImage: "externaldrive")
+                Text("Review the local recording library and choose where new recordings are stored.")
+                    .font(ScarecrowDesign.Typography.body)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
                 if recordings.isRefreshing {
                     ProgressView("Loading local library…")
                         .accessibilityIdentifier("scarecrow.settings.library-loading")
@@ -2014,6 +2028,18 @@ public struct ScarecrowMacContentView: View {
             }
             .accessibilityIdentifier("scarecrow.settings.library-summary")
         }
+    }
+
+    private func settingsCardTitle(_ title: String, systemImage: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: systemImage)
+                .foregroundStyle(Color.scarecrowAccent)
+                .accessibilityHidden(true)
+            Text(title)
+                .font(ScarecrowDesign.Typography.section)
+                .foregroundStyle(Color.scarecrowTextPrimary)
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private func chooseRecordingsDirectory() {
@@ -2250,7 +2276,18 @@ public struct ScarecrowMacContentView: View {
 
 @main
 struct ScarecrowMacApp: App {
-    init() { ScarecrowLog.bootstrapForApp("mac") }
+    @StateObject private var recorder: ScarecrowLocalRecorderViewModel
+
+    init() {
+        ScarecrowLog.bootstrapForApp("mac")
+        let recordingsDirectory = ScarecrowMacLibraryLocation.resolve()
+        _recorder = StateObject(wrappedValue: ScarecrowLocalRecorderViewModel(
+            bridge: ScarecrowBridgeClient(
+                socketPath: ScarecrowBridgeConfiguration.socketPath(),
+                environment: ScarecrowBridgeConfiguration.environment(
+                    byInjectingRecordingsDirectory: recordingsDirectory,
+                    into: ProcessInfo.processInfo.environment))))
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -2258,18 +2295,8 @@ struct ScarecrowMacApp: App {
                 Text("Scarecrow Mac test host")
                     .accessibilityIdentifier("mac-test-host")
             } else {
-                ScarecrowMacContentView(model: makeModel())
+                ScarecrowMacContentView(model: recorder)
             }
         }
-    }
-
-    private func makeModel() -> ScarecrowLocalRecorderViewModel {
-        let recordingsDirectory = ScarecrowMacLibraryLocation.resolve()
-        return ScarecrowLocalRecorderViewModel(
-            bridge: ScarecrowBridgeClient(
-                socketPath: ScarecrowBridgeConfiguration.socketPath(),
-                environment: ScarecrowBridgeConfiguration.environment(
-                    byInjectingRecordingsDirectory: recordingsDirectory,
-                    into: ProcessInfo.processInfo.environment)))
     }
 }

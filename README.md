@@ -462,14 +462,15 @@ The iOS app targets iOS 26 (the shared framework remains at iOS 17). Its foregro
 #### Local native alpha handoff — 2026-08-28
 
 The current native pass is local and unsigned for acceptance purposes. Automated
-evidence is 43 shared tests, 46 iOS tests, 39 Mac tests, and 90/90 Python test
+evidence is 46 shared tests, 63 iOS tests, 53 Mac tests, and 90/90 Python test
 files through the repository runner. A Development-signed physical iPhone run
 also confirmed foreground capture and live transcription; it did not validate
 transfer, import, or CloudKit receipts.
 
-The native clients now use the reviewed adaptive shell. iPhone's root is Capture,
-Recordings, and Settings, with microphone/access and nearby pairing consolidated
-under Settings; Mac exposes Capture, Recordings, Inputs, and Settings. Capture is
+The native clients now use the reviewed adaptive shell. Both clients expose
+Capture, Recordings, and Settings, with microphone/access and nearby pairing
+consolidated under Settings on iPhone and local-library controls under Settings
+on Mac. Capture is
 transcript-first, uses compact annotation actions, and keeps the fixed bottom
 center recording rail as the accessible Start/Stop control. Recordings expose a
 durable catalog and retry state. Nearby transfer uses authenticated paired-peer

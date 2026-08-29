@@ -32,7 +32,16 @@ public protocol ScarecrowNearbyEndpointDiscovering: Sendable {
 
 /// User-started Bonjour pairing client. Constructing this type does not browse;
 /// the Local Network prompt can only be reached from `pair`, after the UI tap.
-public final class ScarecrowNearbyPairingClient: @unchecked Sendable {
+public protocol ScarecrowNearbyPairing: Sendable {
+    func pair(
+        displayName: String?,
+        timeout: TimeInterval,
+        onStatus: @MainActor @Sendable @escaping (String) -> Void,
+        approval: @MainActor @Sendable @escaping (String) async -> Bool
+    ) async throws -> ScarecrowNearbyPairRecord
+}
+
+public final class ScarecrowNearbyPairingClient: ScarecrowNearbyPairing, @unchecked Sendable {
     public typealias Approval = @MainActor @Sendable (String) async -> Bool
 
     private let keychain: ScarecrowNearbyKeychain
@@ -41,6 +50,7 @@ public final class ScarecrowNearbyPairingClient: @unchecked Sendable {
     public init(keychain: ScarecrowNearbyKeychain) { self.keychain = keychain }
 
     public func pair(
+        displayName: String?,
         timeout: TimeInterval = ScarecrowNearbyConstants.pairingWindow,
         onStatus: @MainActor @Sendable @escaping (String) -> Void,
         approval: @escaping Approval
@@ -53,7 +63,10 @@ public final class ScarecrowNearbyPairingClient: @unchecked Sendable {
         try await ready(connection, expiresAt: expiresAt)
 
         let identity = try keychain.loadOrCreateIdentity()
-        let session = try ScarecrowNearbyPairingSession(role: .phone, identity: identity)
+        let session = try ScarecrowNearbyPairingSession(
+            role: .phone,
+            identity: identity,
+            displayName: displayName)
         try await send(.init(kind: .pairingOffer, sequence: 0, payload: try encode(session.offer)), on: connection, expiresAt: expiresAt)
         let offerFrame = try await receive(on: connection, expiresAt: expiresAt)
         guard offerFrame.kind == .pairingOffer, offerFrame.sequence == 0 else {

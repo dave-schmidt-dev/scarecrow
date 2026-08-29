@@ -57,10 +57,12 @@ final class ScarecrowBridgeClientTests: XCTestCase {
         let failure = XCTestExpectation(description: "heartbeat timeout")
         let monitor = ScarecrowBridgeHeartbeatMonitor(timeout: 0.025)
         var tickCount = 0
+        var logicalNow = Date(timeIntervalSince1970: 0)
 
         scheduler.start(interval: 0.01, tick: {
             tickCount += 1
-            let now = Date()
+            logicalNow = logicalNow.addingTimeInterval(0.01)
+            let now = logicalNow
             if monitor.hasTimedOut(at: now) {
                 throw ScarecrowBridgeClientError.unavailable("heartbeat timeout")
             }

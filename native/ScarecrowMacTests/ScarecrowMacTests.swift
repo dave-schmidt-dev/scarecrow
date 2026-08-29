@@ -3,7 +3,7 @@ import CryptoKit
 import Foundation
 import XCTest
 @_spi(Testing) import ScarecrowMac
-import ScarecrowShared
+@_spi(Testing) import ScarecrowShared
 
 @MainActor
 final class ScarecrowMacTests: XCTestCase {
@@ -335,6 +335,28 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(model.state, .notPaired)
         XCTAssertEqual(model.status, "No iPhone paired.")
         XCTAssertNil(model.peerInstallID)
+        XCTAssertNil(model.peerDisplayName)
+    }
+
+    func testNearbyRefreshExposesStoredPeerNameWithoutReplacingIdentity() throws {
+        let suiteName = "scarecrow-mac-pair-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let keychain = ScarecrowNearbyKeychain(
+            service: "com.zerodelta.scarecrow.tests.\(UUID().uuidString)",
+            defaults: defaults,
+            useVolatileStore: true)
+        let identity = ScarecrowInstallIdentity.make()
+        let pair = try ScarecrowNearbyPairRecord.make(
+            peerInstallID: identity.installID,
+            peerDisplayName: "Dave’s iPhone",
+            peerPublicIdentity: identity.publicKeyRaw)
+        try keychain.savePair(pair)
+        defer { try? keychain.removePair(pair.pairID) }
+        XCTAssertEqual(try keychain.selectedPair(), pair)
+        let model = ScarecrowMacNearbyViewModel(keychain: keychain)
+        XCTAssertEqual(model.peerDisplayName, "Dave’s iPhone")
+        XCTAssertEqual(model.peerInstallID, identity.installID)
     }
 
     func testLibraryLocationResolutionPrioritizesEnvironmentAndPersistsStandardLocalPath() throws {

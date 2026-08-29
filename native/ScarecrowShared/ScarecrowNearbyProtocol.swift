@@ -49,6 +49,7 @@ public enum ScarecrowNearbyError: Error, Equatable, LocalizedError, Sendable {
 
 public enum ScarecrowNearbyConstants {
     public static let protocolVersion = 1
+    public static let pairingProtocolVersion = 2
     public static let maximumFrameBytes = 1_048_576
     /// `Data` is base64 encoded by JSONEncoder, so the binary payload must be
     /// smaller than the wire-frame limit. This leaves room for the frame
@@ -290,6 +291,7 @@ public enum ScarecrowNearbyFrameCodec {
 public struct ScarecrowNearbyPairRecord: Codable, Equatable, Sendable {
     public let pairID: String
     public let peerInstallID: String
+    public let peerDisplayName: String?
     public let peerPublicIdentity: Data
     public let psk: Data
     public let pskIdentity: Data
@@ -299,6 +301,7 @@ public struct ScarecrowNearbyPairRecord: Codable, Equatable, Sendable {
     public init(
         pairID: String,
         peerInstallID: String,
+        peerDisplayName: String? = nil,
         peerPublicIdentity: Data,
         psk: Data,
         pskIdentity: Data,
@@ -315,6 +318,7 @@ public struct ScarecrowNearbyPairRecord: Codable, Equatable, Sendable {
         }
         self.pairID = pairID
         self.peerInstallID = peerInstallID
+        self.peerDisplayName = ScarecrowNearbyPairingOffer.normalizedDisplayName(peerDisplayName)
         self.peerPublicIdentity = peerPublicIdentity
         self.psk = psk
         self.pskIdentity = pskIdentity
@@ -325,12 +329,14 @@ public struct ScarecrowNearbyPairRecord: Codable, Equatable, Sendable {
     public static func make(
         pairID: String = UUID().uuidString.lowercased(),
         peerInstallID: String,
+        peerDisplayName: String? = nil,
         peerPublicIdentity: Data,
         pairingTranscriptDigest: String = String(repeating: "0", count: 64)
     ) throws -> Self {
         try .init(
             pairID: pairID,
             peerInstallID: peerInstallID,
+            peerDisplayName: peerDisplayName,
             peerPublicIdentity: peerPublicIdentity,
             psk: ScarecrowSecureRandom.data(count: 32),
             pskIdentity: ScarecrowSecureRandom.data(count: 24),
@@ -533,6 +539,7 @@ public struct ScarecrowNearbyPairingOffer: Codable, Equatable, Sendable {
     public let version: Int
     public let role: ScarecrowNearbyRole
     public let installID: String
+    public let displayName: String?
     public let publicIdentity: Data
     public let ephemeralPublicKey: Data
     public let nonce: Data
@@ -541,6 +548,7 @@ public struct ScarecrowNearbyPairingOffer: Codable, Equatable, Sendable {
     public init(
         role: ScarecrowNearbyRole,
         installID: String,
+        displayName: String? = nil,
         publicIdentity: Data,
         ephemeralPublicKey: Data,
         nonce: Data,
@@ -552,13 +560,35 @@ public struct ScarecrowNearbyPairingOffer: Codable, Equatable, Sendable {
             ephemeralPublicKey: ephemeralPublicKey) else {
             throw ScarecrowNearbyError.identityMismatch
         }
-        self.version = ScarecrowNearbyConstants.protocolVersion
+        self.version = ScarecrowNearbyConstants.pairingProtocolVersion
         self.role = role
         self.installID = installID
+        self.displayName = Self.normalizedDisplayName(displayName)
         self.publicIdentity = publicIdentity
         self.ephemeralPublicKey = ephemeralPublicKey
         self.nonce = nonce
         self.expiresAt = expiresAt
+    }
+
+    public static func normalizedDisplayName(_ value: String?) -> String? {
+        let filtered = value?.unicodeScalars.filter { scalar in
+            !isControlScalar(scalar.value) && !isBidiFormattingScalar(scalar.value)
+        }
+        guard let filtered,
+              let normalized = String(String.UnicodeScalarView(filtered))
+                .trimmingCharacters(in: .whitespacesAndNewlines) as String?,
+              !normalized.isEmpty else { return nil }
+        return String(normalized.prefix(80))
+    }
+
+    private static func isControlScalar(_ value: UInt32) -> Bool {
+        value <= 0x001F || (0x007F...0x009F).contains(value)
+    }
+
+    private static func isBidiFormattingScalar(_ value: UInt32) -> Bool {
+        value == 0x061C || value == 0x200E || value == 0x200F
+            || (0x202A...0x202E).contains(value)
+            || (0x2066...0x2069).contains(value)
     }
 
     private static func versionOrIdentityIsValid(publicIdentity: Data, ephemeralPublicKey: Data) -> Bool {
@@ -576,6 +606,10 @@ public struct ScarecrowNearbyPairingTranscript: Equatable, Sendable {
     public let shortCode: String
 
     public static func make(local: ScarecrowNearbyPairingOffer, peer: ScarecrowNearbyPairingOffer) throws -> Self {
+        guard local.version == ScarecrowNearbyConstants.pairingProtocolVersion,
+              peer.version == ScarecrowNearbyConstants.pairingProtocolVersion else {
+            throw ScarecrowNearbyError.invalidFrame("pairing protocol version")
+        }
         guard local.expiresAt > Date(), peer.expiresAt > Date(), local.role != peer.role else {
             throw ScarecrowNearbyError.pairingExpired
         }
@@ -584,7 +618,7 @@ public struct ScarecrowNearbyPairingTranscript: Equatable, Sendable {
         let first = try encoder.encode(local)
         let second = try encoder.encode(peer)
         let ordered = [first, second].sorted { $0.lexicographicallyPrecedes($1) }
-        var transcript = Data("scarecrow-pair-v1".utf8)
+        var transcript = Data("scarecrow-pair-v2".utf8)
         ordered.forEach { transcript.append($0) }
         let digestBytes = Data(SHA256.hash(data: transcript))
         let digest = digestBytes.map { String(format: "%02x", $0) }.joined()
@@ -635,6 +669,7 @@ public struct ScarecrowNearbyPairingMaterial: Codable, Equatable, Sendable {
         try .init(
             pairID: pairID,
             peerInstallID: peer.installID,
+            peerDisplayName: peer.displayName,
             peerPublicIdentity: peer.publicIdentity,
             psk: psk,
             pskIdentity: pskIdentity,
@@ -650,6 +685,7 @@ public struct ScarecrowNearbyPairingSession: Sendable {
     public init(
         role: ScarecrowNearbyRole,
         identity: ScarecrowInstallIdentity,
+        displayName: String? = nil,
         now: Date = Date(),
         duration: TimeInterval = ScarecrowNearbyConstants.pairingWindow
     ) throws {
@@ -658,6 +694,7 @@ public struct ScarecrowNearbyPairingSession: Sendable {
         self.offer = try .init(
             role: role,
             installID: identity.installID,
+            displayName: displayName,
             publicIdentity: identity.publicKeyRaw,
             ephemeralPublicKey: key.publicKey.rawRepresentation,
             nonce: ScarecrowSecureRandom.data(count: 32),
@@ -785,11 +822,28 @@ public final class ScarecrowNearbyKeychain: @unchecked Sendable {
     private let defaults: UserDefaults
     private let generationKey: String
     private let lifecycleLock = NSRecursiveLock()
+    private var volatileItems: [String: Data]?
 
-    public init(service: String, defaults: UserDefaults = .standard) {
+    private init(service: String, defaults: UserDefaults, volatileItems: [String: Data]?) {
         self.service = service
         self.defaults = defaults
         self.generationKey = "\(service).install-generation"
+        self.volatileItems = volatileItems
+    }
+
+    public convenience init(service: String, defaults: UserDefaults = .standard) {
+        self.init(service: service, defaults: defaults, volatileItems: nil)
+    }
+
+    @_spi(Testing) public convenience init(
+        service: String,
+        defaults: UserDefaults,
+        useVolatileStore: Bool
+    ) {
+        self.init(
+            service: service,
+            defaults: defaults,
+            volatileItems: useVolatileStore ? [:] : nil)
     }
 
     public func loadOrCreateIdentity() throws -> ScarecrowInstallIdentity {
@@ -858,6 +912,10 @@ public final class ScarecrowNearbyKeychain: @unchecked Sendable {
     }
 
     private func write(_ data: Data, account: String) throws {
+        if volatileItems != nil {
+            volatileItems?[account] = data
+            return
+        }
         try delete(account: account, allowMissing: true)
         var query = baseQuery(account: account)
         query[kSecValueData] = data
@@ -867,6 +925,7 @@ public final class ScarecrowNearbyKeychain: @unchecked Sendable {
     }
 
     private func read(account: String) throws -> Data? {
+        if let volatileItems { return volatileItems[account] }
         var query = baseQuery(account: account)
         query[kSecReturnData] = kCFBooleanTrue
         query[kSecMatchLimit] = kSecMatchLimitOne
@@ -880,6 +939,7 @@ public final class ScarecrowNearbyKeychain: @unchecked Sendable {
     }
 
     private func accounts(prefix: String) throws -> [String] {
+        if let volatileItems { return volatileItems.keys.filter { $0.hasPrefix(prefix) } }
         var query = baseQuery()
         query[kSecReturnAttributes] = kCFBooleanTrue
         query[kSecMatchLimit] = kSecMatchLimitAll
@@ -896,6 +956,11 @@ public final class ScarecrowNearbyKeychain: @unchecked Sendable {
     }
 
     private func delete(account: String, allowMissing: Bool = false) throws {
+        if volatileItems != nil {
+            let removed = volatileItems?.removeValue(forKey: account)
+            guard removed != nil || allowMissing else { throw ScarecrowNearbyError.keychain(errSecItemNotFound) }
+            return
+        }
         let status = SecItemDelete(baseQuery(account: account) as CFDictionary)
         guard status == errSecSuccess || (allowMissing && status == errSecItemNotFound) else {
             throw ScarecrowNearbyError.keychain(status)

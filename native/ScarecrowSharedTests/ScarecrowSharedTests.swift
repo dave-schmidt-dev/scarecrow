@@ -78,6 +78,7 @@ final class ScarecrowSharedTests: XCTestCase {
             nonce: peerNonce,
             peerNonce: localNonce,
             transcriptDigest: String(repeating: "a", count: 64))
+        XCTAssertEqual(hello.version, 1)
         var consumed = Set<Data>()
         try hello.validate(
             pair: phonePair,
@@ -182,11 +183,90 @@ final class ScarecrowSharedTests: XCTestCase {
             expiresAt: Date().addingTimeInterval(-1)))
     }
 
+    func testNearbyPairingDisplayNamesAreNormalizedBoundedAndLegacyCompatible() throws {
+        let identity = ScarecrowInstallIdentity.make()
+        let longName = String(repeating: "👨‍👩‍👧‍👦", count: 90)
+        let offer = try ScarecrowNearbyPairingOffer(
+            role: .phone,
+            installID: identity.installID,
+            displayName: " \n\(longName)\t ",
+            publicIdentity: identity.publicKeyRaw,
+            ephemeralPublicKey: P256.KeyAgreement.PrivateKey().publicKey.rawRepresentation,
+            nonce: Data(repeating: 1, count: 32),
+            expiresAt: Date().addingTimeInterval(60))
+        XCTAssertEqual(offer.displayName, String(longName.prefix(80)))
+        XCTAssertEqual(offer.displayName?.count, 80)
+        XCTAssertNil(ScarecrowNearbyPairingOffer.normalizedDisplayName(" \n\t "))
+        XCTAssertEqual(
+            ScarecrowNearbyPairingOffer.normalizedDisplayName(
+                "  Dave\u{0007}\u{202E}’s\u{2066} iPhone  "),
+            "Dave’s iPhone")
+
+        let legacy = try ScarecrowNearbyPairRecord.make(
+            peerInstallID: identity.installID,
+            peerPublicIdentity: identity.publicKeyRaw)
+        let decoded = try JSONDecoder().decode(
+            ScarecrowNearbyPairRecord.self,
+            from: JSONEncoder().encode(legacy))
+        XCTAssertNil(decoded.peerDisplayName)
+    }
+
+    func testNearbyPairingDisplayNameIsAuthenticatedByTranscript() throws {
+        let phoneIdentity = ScarecrowInstallIdentity.make()
+        let macIdentity = ScarecrowInstallIdentity.make()
+        let phone = try ScarecrowNearbyPairingSession(
+            role: .phone, identity: phoneIdentity, displayName: "Dave’s iPhone")
+        let mac = try ScarecrowNearbyPairingSession(
+            role: .mac, identity: macIdentity, displayName: "Studio Mac")
+        let confirmation = try phone.confirmation(for: mac.offer, role: .phone)
+        let tampered = try ScarecrowNearbyPairingOffer(
+            role: phone.offer.role,
+            installID: phone.offer.installID,
+            displayName: "Different iPhone",
+            publicIdentity: phone.offer.publicIdentity,
+            ephemeralPublicKey: phone.offer.ephemeralPublicKey,
+            nonce: phone.offer.nonce,
+            expiresAt: phone.offer.expiresAt)
+        XCTAssertThrowsError(try mac.validateConfirmation(confirmation, from: tampered)) {
+            XCTAssertEqual($0 as? ScarecrowNearbyError, .identityMismatch)
+        }
+    }
+
+    func testNearbyPairingRejectsMixedProtocolVersionsExplicitly() throws {
+        let phoneIdentity = ScarecrowInstallIdentity.make()
+        let macIdentity = ScarecrowInstallIdentity.make()
+        let phone = try ScarecrowNearbyPairingSession(
+            role: .phone, identity: phoneIdentity, displayName: "Dave’s iPhone")
+        let mac = try ScarecrowNearbyPairingSession(
+            role: .mac, identity: macIdentity, displayName: "Studio Mac")
+        var legacyJSON = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(phone.offer)) as? [String: Any])
+        legacyJSON["version"] = 1
+        let legacyOffer = try JSONDecoder().decode(
+            ScarecrowNearbyPairingOffer.self,
+            from: JSONSerialization.data(withJSONObject: legacyJSON))
+
+        XCTAssertThrowsError(
+            try ScarecrowNearbyPairingTranscript.make(local: legacyOffer, peer: mac.offer)
+        ) {
+            XCTAssertEqual(
+                $0 as? ScarecrowNearbyError,
+                .invalidFrame("pairing protocol version"))
+        }
+        let frame = try ScarecrowNearbyFrame(kind: .pairingOffer, sequence: 0, payload: Data())
+        XCTAssertEqual(frame.version, 1)
+        XCTAssertEqual(ScarecrowNearbyConstants.protocolVersion, 1)
+        XCTAssertEqual(ScarecrowNearbyConstants.pairingProtocolVersion, 2)
+        XCTAssertEqual(phone.offer.version, 2)
+    }
+
     func testNearbyPairingRequiresMatchingRoleBoundConfirmationHMACs() throws {
         let phoneIdentity = ScarecrowInstallIdentity.make()
         let macIdentity = ScarecrowInstallIdentity.make()
-        let phone = try ScarecrowNearbyPairingSession(role: .phone, identity: phoneIdentity)
-        let mac = try ScarecrowNearbyPairingSession(role: .mac, identity: macIdentity)
+        let phone = try ScarecrowNearbyPairingSession(
+            role: .phone, identity: phoneIdentity, displayName: "Dave’s iPhone")
+        let mac = try ScarecrowNearbyPairingSession(
+            role: .mac, identity: macIdentity, displayName: "Studio Mac")
         let phoneConfirmation = try phone.confirmation(for: mac.offer, role: .phone)
         let macConfirmation = try mac.confirmation(for: phone.offer, role: .mac)
         try mac.validateConfirmation(phoneConfirmation, from: phone.offer)
@@ -207,15 +287,19 @@ final class ScarecrowSharedTests: XCTestCase {
     func testNearbyPairingMaterialIsEncryptedAndCreatesPeerSpecificRecords() throws {
         let phoneIdentity = ScarecrowInstallIdentity.make()
         let macIdentity = ScarecrowInstallIdentity.make()
-        let phone = try ScarecrowNearbyPairingSession(role: .phone, identity: phoneIdentity)
-        let mac = try ScarecrowNearbyPairingSession(role: .mac, identity: macIdentity)
+        let phone = try ScarecrowNearbyPairingSession(
+            role: .phone, identity: phoneIdentity, displayName: "Dave’s iPhone")
+        let mac = try ScarecrowNearbyPairingSession(
+            role: .mac, identity: macIdentity, displayName: "Studio Mac")
         let transcript = try phone.transcript(with: mac.offer)
         let material = try ScarecrowNearbyPairingMaterial.make(transcriptDigest: transcript.digest)
         let sealed = try mac.sealMaterial(material, for: phone.offer)
         XCTAssertFalse(sealed.contains(material.psk))
         let opened = try phone.openMaterial(sealed, from: mac.offer)
         XCTAssertEqual(opened, material)
-        XCTAssertEqual(try opened.pairRecord(for: mac.offer).peerInstallID, macIdentity.installID)
+        let pair = try opened.pairRecord(for: mac.offer)
+        XCTAssertEqual(pair.peerInstallID, macIdentity.installID)
+        XCTAssertEqual(pair.peerDisplayName, "Studio Mac")
 
         var tampered = sealed
         tampered[tampered.startIndex] ^= 0xff

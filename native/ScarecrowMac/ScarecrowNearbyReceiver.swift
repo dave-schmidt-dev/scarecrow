@@ -99,7 +99,13 @@ public final class ScarecrowNearbyPairingServer: @unchecked Sendable {
             let phone = try JSONDecoder().decode(ScarecrowNearbyPairingOffer.self, from: phoneFrame.payload)
             guard phone.role == .phone else { throw ScarecrowNearbyError.wrongRole }
             let identity = try keychain.loadOrCreateIdentity()
-            let session = try ScarecrowNearbyPairingSession(role: .mac, identity: identity)
+            let localDisplayName = ScarecrowNearbyPairingOffer.normalizedDisplayName(
+                Host.current().localizedName)
+                ?? ScarecrowNearbyPairingOffer.normalizedDisplayName(ProcessInfo.processInfo.hostName)
+            let session = try ScarecrowNearbyPairingSession(
+                role: .mac,
+                identity: identity,
+                displayName: localDisplayName)
             let transcript = try session.transcript(with: phone)
             try await send(.init(kind: .pairingOffer, sequence: 0, payload: try encode(session.offer)), on: connection)
             await onStatus("Confirm this code on iPhone")
