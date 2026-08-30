@@ -1118,12 +1118,17 @@ public struct ScarecrowiOSContentView: View {
     @State private var editDraft = ""
     @State private var sharedAudio: SharePayload?
     @State private var shareError: String?
+    @State private var isStartControlExpanded: Bool
+    @State private var isStartControlCollapsePending = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .largeTitle) private var idleGuidanceBaseSize: CGFloat = 56
+    private static let startControlCollapseDelayNanoseconds: UInt64 = 120_000_000
     private let shareExporter = ScarecrowShareExporter()
 
     public init(model: ScarecrowiOSViewModel) {
         self.model = model
         _nearby = StateObject(wrappedValue: ScarecrowiOSNearbyViewModel())
+        _isStartControlExpanded = State(initialValue: Self.showsIdleCaptureGuide(for: model.captureState))
     }
 
     public var body: some View {
@@ -1140,6 +1145,9 @@ public struct ScarecrowiOSContentView: View {
         .tint(Color.scarecrowAccent)
         .preferredColorScheme(.dark)
         .onChange(of: model.captureState) { _, state in
+            if state == .idle, !isStartControlCollapsePending {
+                isStartControlExpanded = true
+            }
             if case .success = state {
                 // Nearby delivery records contact freshness in shared defaults.
                 // Refresh the settings model as soon as delivery completes.
@@ -1244,8 +1252,9 @@ public struct ScarecrowiOSContentView: View {
     private var recordingRail: some View {
         ScarecrowRecordingRail(
             isRecording: model.captureState == .recording,
-            isIdle: Self.showsIdleCaptureGuide(for: model.captureState),
-            isEnabled: model.captureState == .recording || model.isReadyToRecord || isSuccessful,
+            isExpanded: isStartControlExpanded,
+            isEnabled: (model.captureState == .recording || model.isReadyToRecord || isSuccessful)
+                && !isStartControlCollapsePending,
             elapsed: timerText,
             accessibilityIdentifier: "scarecrow.captureRing",
             action: primaryCaptureAction
@@ -1276,8 +1285,28 @@ public struct ScarecrowiOSContentView: View {
         if model.captureState == .recording {
             Task { await model.stopRecordingAndUpload() }
         } else {
+            guard !isStartControlCollapsePending else { return }
             if isSuccessful { model.refreshForNewCapture() }
-            model.startRecording()
+            isStartControlCollapsePending = true
+            var transaction = Transaction()
+            transaction.animation = reduceMotion
+                ? nil
+                : .spring(response: 0.35, dampingFraction: 0.78)
+            withTransaction(transaction) {
+                isStartControlExpanded = false
+            }
+
+            Task { @MainActor in
+                if !reduceMotion {
+                    try? await Task.sleep(nanoseconds: Self.startControlCollapseDelayNanoseconds)
+                }
+                guard isStartControlCollapsePending, model.captureState == .idle else {
+                    isStartControlCollapsePending = false
+                    return
+                }
+                model.startRecording()
+                isStartControlCollapsePending = false
+            }
         }
     }
 

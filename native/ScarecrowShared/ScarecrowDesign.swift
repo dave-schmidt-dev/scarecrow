@@ -104,7 +104,7 @@ public enum ScarecrowDesign: Sendable {
         public static let standardPadding: Double = 16.0
         public static let ringLineWidth: Double = 16.0
         public static let minimumHitTarget: Double = 44.0
-        public static let idleCaptureControlDiameter: Double = 112.0
+        public static let idleCaptureControlDiameter: Double = 152.0
         public static let recordingCaptureControlDiameter: Double = 72.0
     }
 
@@ -366,7 +366,7 @@ public struct ScarecrowSessionCard<Content: View>: View {
 /// action while scrollable transcript content grows behind it.
 public struct ScarecrowRecordingRail<Leading: View, Trailing: View>: View {
     public let isRecording: Bool
-    public let isIdle: Bool
+    public let isExpanded: Bool
     public let isEnabled: Bool
     public let elapsed: String
     public let accessibilityIdentifier: String
@@ -376,7 +376,7 @@ public struct ScarecrowRecordingRail<Leading: View, Trailing: View>: View {
 
     public init(
         isRecording: Bool,
-        isIdle: Bool = false,
+        isExpanded: Bool = false,
         isEnabled: Bool = true,
         elapsed: String,
         accessibilityIdentifier: String,
@@ -385,7 +385,7 @@ public struct ScarecrowRecordingRail<Leading: View, Trailing: View>: View {
         @ViewBuilder trailing: () -> Trailing
     ) {
         self.isRecording = isRecording
-        self.isIdle = isIdle
+        self.isExpanded = isExpanded
         self.isEnabled = isEnabled
         self.elapsed = elapsed
         self.accessibilityIdentifier = accessibilityIdentifier
@@ -394,12 +394,10 @@ public struct ScarecrowRecordingRail<Leading: View, Trailing: View>: View {
         self.trailing = trailing()
     }
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     public var body: some View {
-        let controlDiameter = isRecording || !isIdle
-            ? ScarecrowDesign.Metrics.recordingCaptureControlDiameter
-            : ScarecrowDesign.Metrics.idleCaptureControlDiameter
+        let controlDiameter = isExpanded && !isRecording
+            ? ScarecrowDesign.Metrics.idleCaptureControlDiameter
+            : ScarecrowDesign.Metrics.recordingCaptureControlDiameter
         HStack(spacing: 18) {
             leading
                 .frame(maxWidth: .infinity, alignment: .trailing)
@@ -425,9 +423,6 @@ public struct ScarecrowRecordingRail<Leading: View, Trailing: View>: View {
             .buttonStyle(.plain)
             .disabled(!isEnabled)
             .frame(minWidth: controlDiameter, minHeight: controlDiameter)
-            .animation(
-                reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.78),
-                value: controlDiameter)
             .accessibilityIdentifier(accessibilityIdentifier)
             .accessibilityLabel(isRecording ? "Stop recording" : "Start recording")
             .accessibilityHint(isRecording ? "Stops and processes the current recording" : "Starts a new recording")

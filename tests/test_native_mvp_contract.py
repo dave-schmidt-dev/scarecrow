@@ -670,10 +670,27 @@ def test_ios_idle_capture_guide_contract() -> None:
     assert '"scarecrow.idleCaptureGuide"' in idle_guide
 
     design = DESIGN.read_text()
-    assert "idleCaptureControlDiameter: Double = 112.0" in design
+    assert "idleCaptureControlDiameter: Double = 152.0" in design
     assert "recordingCaptureControlDiameter: Double = 72.0" in design
-    assert "reduceMotion ? nil : .spring" in design
-    assert "value: controlDiameter" in design
+    assert "public let isExpanded: Bool" in design
+    assert "isExpanded && !isRecording" in design
+    assert ".animation(" not in design
+
+    action = app[
+        app.index("private func primaryCaptureAction()") : app.index(
+            "private var accessCard"
+        )
+    ]
+    assert "@State private var isStartControlExpanded: Bool" in app
+    assert "@Environment(\\.accessibilityReduceMotion) private var reduceMotion" in app
+    assert "isExpanded: isStartControlExpanded" in app
+    assert "withTransaction(transaction)" in action
+    assert "transaction.animation = reduceMotion" in action
+    assert "if !reduceMotion" in action
+    assert action.count("model.startRecording()") == 1
+    assert action.index("isStartControlExpanded = false") < action.index(
+        "model.startRecording()"
+    )
 
 
 def test_ios_local_display_name_draft_survives_mid_edit_and_commits_normalized() -> (
@@ -942,7 +959,7 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     )
     assert "public struct ScarecrowRecordingRail" in design
     assert "recordingCaptureControlDiameter: Double = 72.0" in design
-    assert "idleCaptureControlDiameter: Double = 112.0" in design
+    assert "idleCaptureControlDiameter: Double = 152.0" in design
     assert ".frame(width: controlDiameter, height: controlDiameter)" in design
     assert (
         '.accessibilityLabel(isRecording ? "Stop recording" : "Start recording")'

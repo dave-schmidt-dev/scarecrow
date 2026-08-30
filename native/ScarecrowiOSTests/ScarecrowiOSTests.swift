@@ -167,6 +167,30 @@ final class ScarecrowiOSTests: XCTestCase {
         XCTAssertTrue(source.contains(".frame(maxWidth: .infinity, maxHeight: .infinity)"))
     }
 
+    func testStartControlCollapsesBeforeSingleRecorderStartAndHonorsReduceMotion() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("ScarecrowiOS/ScarecrowiOS.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let action = try XCTUnwrap(source.range(of: "private func primaryCaptureAction()"))
+        let actionSource = String(source[action.lowerBound...])
+            .components(separatedBy: "\n    private var accessCard")[0]
+
+        XCTAssertTrue(source.contains("@State private var isStartControlExpanded: Bool"))
+        XCTAssertTrue(source.contains("@Environment(\\.accessibilityReduceMotion) private var reduceMotion"))
+        XCTAssertTrue(source.contains("isExpanded: isStartControlExpanded"))
+        XCTAssertTrue(source.contains("if state == .idle, !isStartControlCollapsePending"))
+        XCTAssertTrue(actionSource.contains("withTransaction(transaction)"))
+        XCTAssertTrue(actionSource.contains("transaction.animation = reduceMotion"))
+        XCTAssertTrue(actionSource.contains("if !reduceMotion"))
+        XCTAssertTrue(actionSource.contains("Task.sleep(nanoseconds: Self.startControlCollapseDelayNanoseconds)"))
+        XCTAssertEqual(actionSource.components(separatedBy: "model.startRecording()").count - 1, 1)
+        XCTAssertLessThan(
+            try XCTUnwrap(actionSource.range(of: "isStartControlExpanded = false")).lowerBound,
+            try XCTUnwrap(actionSource.range(of: "model.startRecording()")).lowerBound)
+    }
+
     final class Account: ScarecrowiOSAccountProviding {
         var state: ScarecrowiOSAccountState
         init(_ state: ScarecrowiOSAccountState) { self.state = state }
