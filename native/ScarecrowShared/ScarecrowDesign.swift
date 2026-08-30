@@ -5,6 +5,33 @@ import SwiftUI
 
 /// Scarecrow design tokens and palette shared across iOS and macOS platforms.
 public enum ScarecrowDesign: Sendable {
+    /// The ordered Settings composition shared by both native apps.
+    public enum SettingsCard: CaseIterable, Identifiable, Sendable {
+        case deviceAndTransfer
+        case recordings
+        case access
+
+        public var id: String { title }
+
+        public var title: String {
+            switch self {
+            case .deviceAndTransfer: return "Device & transfer"
+            case .recordings: return "Recordings"
+            case .access: return "Access"
+            }
+        }
+
+        public var symbolName: String {
+            switch self {
+            case .deviceAndTransfer: return "arrow.left.arrow.right.circle"
+            case .recordings: return "tray.full"
+            case .access: return "checkmark.shield"
+            }
+        }
+    }
+
+    public static let settingsCards = SettingsCard.allCases
+
     /// The shared information architecture for both native shells.
     public enum Destination: String, CaseIterable, Identifiable, Sendable {
         case capture
@@ -77,6 +104,8 @@ public enum ScarecrowDesign: Sendable {
         public static let standardPadding: Double = 16.0
         public static let ringLineWidth: Double = 16.0
         public static let minimumHitTarget: Double = 44.0
+        public static let idleCaptureControlDiameter: Double = 112.0
+        public static let recordingCaptureControlDiameter: Double = 72.0
     }
 
     /// The words used by both native shells for a signal's visible state.
@@ -337,6 +366,7 @@ public struct ScarecrowSessionCard<Content: View>: View {
 /// action while scrollable transcript content grows behind it.
 public struct ScarecrowRecordingRail<Leading: View, Trailing: View>: View {
     public let isRecording: Bool
+    public let isIdle: Bool
     public let isEnabled: Bool
     public let elapsed: String
     public let accessibilityIdentifier: String
@@ -346,6 +376,7 @@ public struct ScarecrowRecordingRail<Leading: View, Trailing: View>: View {
 
     public init(
         isRecording: Bool,
+        isIdle: Bool = false,
         isEnabled: Bool = true,
         elapsed: String,
         accessibilityIdentifier: String,
@@ -354,6 +385,7 @@ public struct ScarecrowRecordingRail<Leading: View, Trailing: View>: View {
         @ViewBuilder trailing: () -> Trailing
     ) {
         self.isRecording = isRecording
+        self.isIdle = isIdle
         self.isEnabled = isEnabled
         self.elapsed = elapsed
         self.accessibilityIdentifier = accessibilityIdentifier
@@ -362,7 +394,12 @@ public struct ScarecrowRecordingRail<Leading: View, Trailing: View>: View {
         self.trailing = trailing()
     }
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     public var body: some View {
+        let controlDiameter = isRecording || !isIdle
+            ? ScarecrowDesign.Metrics.recordingCaptureControlDiameter
+            : ScarecrowDesign.Metrics.idleCaptureControlDiameter
         HStack(spacing: 18) {
             leading
                 .frame(maxWidth: .infinity, alignment: .trailing)
@@ -376,7 +413,7 @@ public struct ScarecrowRecordingRail<Leading: View, Trailing: View>: View {
                 .foregroundStyle(isEnabled
                     ? (isRecording ? Color.scarecrowAccentInk : Color.scarecrowTextPrimary)
                     : Color.scarecrowDisabledForeground)
-                .frame(width: 72, height: 72)
+                .frame(width: controlDiameter, height: controlDiameter)
                 .background(isEnabled
                     ? (isRecording ? Color.scarecrowAccent : Color.scarecrowSurface)
                     : Color.scarecrowDisabledBackground)
@@ -387,7 +424,10 @@ public struct ScarecrowRecordingRail<Leading: View, Trailing: View>: View {
             }
             .buttonStyle(.plain)
             .disabled(!isEnabled)
-            .frame(minWidth: 72, minHeight: 72)
+            .frame(minWidth: controlDiameter, minHeight: controlDiameter)
+            .animation(
+                reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.78),
+                value: controlDiameter)
             .accessibilityIdentifier(accessibilityIdentifier)
             .accessibilityLabel(isRecording ? "Stop recording" : "Start recording")
             .accessibilityHint(isRecording ? "Stops and processes the current recording" : "Starts a new recording")

@@ -1097,6 +1097,13 @@ public enum ScarecrowiOSSettingsSurface: String, CaseIterable, Identifiable, Sen
 }
 
 public struct ScarecrowiOSContentView: View {
+    /// Exposed for contract tests so both native shells keep one Settings order.
+    public static let settingsCards = ScarecrowDesign.settingsCards
+
+    public static func showsIdleCaptureGuide(for state: ScarecrowiOSCaptureState) -> Bool {
+        state == .idle
+    }
+
     private struct SharePayload: Identifiable {
         let id = UUID()
         let url: URL
@@ -1111,6 +1118,7 @@ public struct ScarecrowiOSContentView: View {
     @State private var editDraft = ""
     @State private var sharedAudio: SharePayload?
     @State private var shareError: String?
+    @ScaledMetric(relativeTo: .largeTitle) private var idleGuidanceBaseSize: CGFloat = 56
     private let shareExporter = ScarecrowShareExporter()
 
     public init(model: ScarecrowiOSViewModel) {
@@ -1176,7 +1184,10 @@ public struct ScarecrowiOSContentView: View {
             case .capture:
                 NavigationStack {
                     Group {
-                        if model.captureState == .recording || model.isRecordingPaused {
+                        if Self.showsIdleCaptureGuide(for: model.captureState) {
+                            idleCaptureGuide
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else if model.captureState == .recording || model.isRecordingPaused {
                             VStack(alignment: .leading) {
                                 captureCard
                             }
@@ -1233,6 +1244,7 @@ public struct ScarecrowiOSContentView: View {
     private var recordingRail: some View {
         ScarecrowRecordingRail(
             isRecording: model.captureState == .recording,
+            isIdle: Self.showsIdleCaptureGuide(for: model.captureState),
             isEnabled: model.captureState == .recording || model.isReadyToRecord || isSuccessful,
             elapsed: timerText,
             accessibilityIdentifier: "scarecrow.captureRing",
@@ -1272,7 +1284,7 @@ public struct ScarecrowiOSContentView: View {
     private var accessCard: some View {
         ScarecrowSessionCard {
             VStack(alignment: .leading, spacing: 12) {
-                settingsCardTitle("Access", systemImage: "checkmark.shield")
+                settingsCardTitle(.access)
                 Text("Review the services Scarecrow uses for recording and fallback delivery.")
                     .font(ScarecrowDesign.Typography.body)
                     .foregroundStyle(Color.scarecrowTextSecondary)
@@ -1301,9 +1313,7 @@ public struct ScarecrowiOSContentView: View {
 
     @ViewBuilder
     private var captureCard: some View {
-        if model.captureState == .idle {
-            idleCaptureGuide
-        } else if model.captureState == .recording || model.isRecordingPaused {
+        if model.captureState == .recording || model.isRecordingPaused {
             ScarecrowSessionCard {
                 VStack(alignment: .leading, spacing: 14) {
                     liveTranscriptDisplay
@@ -1354,16 +1364,29 @@ public struct ScarecrowiOSContentView: View {
     }
 
     private var idleCaptureGuide: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text("Tap Start to begin a recording.")
-                .font(.caption)
-                .foregroundStyle(Color.scarecrowTextSecondary)
-            Text("Use Speakers, Context, Tasks, and Notes to keep key details with the recording.")
-                .font(.caption)
-                .foregroundStyle(Color.scarecrowTextMuted)
+        GeometryReader { geometry in
+            let responsiveSize = min(
+                max(geometry.size.width * 0.16, idleGuidanceBaseSize),
+                idleGuidanceBaseSize * 1.4)
+            VStack(alignment: .leading, spacing: max(18, geometry.size.height * 0.035)) {
+                Spacer(minLength: 0)
+                Text("Ready when you are.")
+                    .font(.system(size: responsiveSize, weight: .bold, design: .rounded))
+                    .minimumScaleFactor(0.72)
+                    .lineLimit(3)
+                    .foregroundStyle(Color.scarecrowTextPrimary)
+                Text("Tap Start to begin a recording.")
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                Text("Use Speakers, Context, Tasks, and Notes to keep key details with the recording.")
+                    .font(ScarecrowDesign.Typography.body)
+                    .foregroundStyle(Color.scarecrowTextMuted)
+                Spacer(minLength: 0)
+            }
+            .padding(ScarecrowDesign.Metrics.standardPadding)
+            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
         }
-        .padding(.top, 6)
-        .padding(.horizontal, 2)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityIdentifier("scarecrow.idleCaptureGuide")
     }
 
@@ -1739,8 +1762,9 @@ public struct ScarecrowiOSContentView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    accessCard
-                    nearbyTransferCard
+                    ForEach(Self.settingsCards) { card in
+                        settingsCard(for: card)
+                    }
                 }
                 .padding()
             }
@@ -1750,11 +1774,23 @@ public struct ScarecrowiOSContentView: View {
         .accessibilityIdentifier(ScarecrowDesign.Destination.settings.pageIdentifier)
     }
 
-    private var nearbyTransferCard: some View {
+    @ViewBuilder
+    private func settingsCard(for card: ScarecrowDesign.SettingsCard) -> some View {
+        switch card {
+        case .deviceAndTransfer:
+            deviceAndTransferCard
+        case .recordings:
+            recordingsSettingsCard
+        case .access:
+            accessCard
+        }
+    }
+
+    private var deviceAndTransferCard: some View {
         ScarecrowSessionCard {
             VStack(alignment: .leading, spacing: 12) {
-                settingsCardTitle("Nearby transfer", systemImage: "arrow.left.arrow.right.circle")
-                Text("When the paired Mac is reachable, recordings transfer directly over a protected local or peer-to-peer connection. If it is unavailable, Scarecrow sends the recording through iCloud automatically.")
+                settingsCardTitle(.deviceAndTransfer)
+                Text("Direct transfer goes to your paired Mac first; iCloud takes over only when it is unavailable.")
                     .font(ScarecrowDesign.Typography.body)
                     .foregroundStyle(Color.scarecrowTextSecondary)
                 VStack(alignment: .leading, spacing: 4) {
@@ -1776,13 +1812,7 @@ public struct ScarecrowiOSContentView: View {
                             .foregroundStyle(Color.scarecrowTextMuted)
                     }
                 }
-                if nearby.state == .paired {
-                    deviceDetails
-                }
-                Text(nearby.status)
-                    .font(.caption)
-                    .foregroundStyle(Color.scarecrowTextSecondary)
-                    .accessibilityIdentifier("scarecrow.pairing.status")
+                deviceDetails
                 if case .confirming(let code) = nearby.state {
                     Text(code)
                         .font(.title.monospacedDigit().weight(.bold))
@@ -1814,13 +1844,57 @@ public struct ScarecrowiOSContentView: View {
         .accessibilityIdentifier(ScarecrowiOSSettingsSurface.nearbyTransfer.accessibilityIdentifier)
     }
 
+    private var recordingsSettingsCard: some View {
+        ScarecrowSessionCard {
+            VStack(alignment: .leading, spacing: 12) {
+                settingsCardTitle(.recordings)
+                LabeledContent("Local recordings", value: localRecordings.count.formatted())
+                LabeledContent(
+                    "Local audio",
+                    value: ByteCountFormatter.string(
+                        fromByteCount: localAudioByteCount,
+                        countStyle: .file))
+                Text(recordingStorageDetail)
+                    .font(ScarecrowDesign.Typography.body)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+            }
+            .font(.caption)
+        }
+        .accessibilityIdentifier("scarecrow.settings.recordings")
+    }
+
+    private var localRecordings: [ScarecrowRecordingCatalogItem] {
+        model.recordings.filter { $0.location == .iPhone || $0.location == .both }
+    }
+
+    private var localAudioByteCount: Int64 {
+        localRecordings.reduce(0) { $0 + $1.audioByteCount }
+    }
+
+    private var recordingStorageDetail: String {
+        switch model.recordingCatalogState {
+        case .loading:
+            return "Checking local recording storage."
+        case .unavailable:
+            return "Local storage details will appear when the recording catalog is available."
+        case .available where localRecordings.isEmpty:
+            return "New recordings stay on this iPhone until transfer to your Mac is confirmed."
+        case .available:
+            return "\(localRecordings.count) recording\(localRecordings.count == 1 ? "" : "s") remain on this iPhone until transfer is confirmed."
+        }
+    }
+
     private var deviceDetails: some View {
         VStack(alignment: .leading, spacing: 7) {
-            LabeledContent("Device", value: nearby.peerDisplayName ?? "Paired Mac")
+            LabeledContent("Paired Mac", value: nearby.peerDisplayName ?? "Not paired")
+            LabeledContent("Connection", value: nearby.status)
+                .accessibilityIdentifier("scarecrow.pairing.status")
             if let pairedAt = nearby.pairedAt {
                 LabeledContent(
                     "Paired",
                     value: pairedAt.formatted(date: .abbreviated, time: .shortened))
+            } else {
+                LabeledContent("Paired", value: "Not paired")
             }
             if let lastSeenAt = nearby.lastSeenAt {
                 LabeledContent(
@@ -1834,12 +1908,12 @@ public struct ScarecrowiOSContentView: View {
         .foregroundStyle(Color.scarecrowTextSecondary)
     }
 
-    private func settingsCardTitle(_ title: String, systemImage: String) -> some View {
+    private func settingsCardTitle(_ card: ScarecrowDesign.SettingsCard) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: systemImage)
+            Image(systemName: card.symbolName)
                 .foregroundStyle(Color.scarecrowAccent)
                 .accessibilityHidden(true)
-            Text(title)
+            Text(card.title)
                 .font(ScarecrowDesign.Typography.section)
                 .foregroundStyle(Color.scarecrowTextPrimary)
         }

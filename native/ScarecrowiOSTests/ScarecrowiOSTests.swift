@@ -141,6 +141,32 @@ final class ScarecrowiOSTests: XCTestCase {
         XCTAssertTrue(ScarecrowDesign.Destination.allCases.allSatisfy { !$0.symbolName.isEmpty })
     }
 
+    func testIOSSettingsRendersTheSharedThreeCardContractInOrder() {
+        XCTAssertEqual(
+            ScarecrowiOSContentView.settingsCards.map(\.title),
+            ["Device & transfer", "Recordings", "Access"])
+        XCTAssertEqual(ScarecrowiOSContentView.settingsCards.count, 3)
+    }
+
+    func testIdleCaptureGuideLeavesTheViewportWhenCaptureStarts() {
+        XCTAssertTrue(ScarecrowiOSContentView.showsIdleCaptureGuide(for: .idle))
+        XCTAssertFalse(ScarecrowiOSContentView.showsIdleCaptureGuide(for: .recording))
+        XCTAssertFalse(ScarecrowiOSContentView.showsIdleCaptureGuide(for: .uploading))
+    }
+
+    func testIdleCaptureGuideUsesViewportFillingResponsiveLargeType() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("ScarecrowiOS/ScarecrowiOS.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains("@ScaledMetric(relativeTo: .largeTitle)"))
+        XCTAssertTrue(source.contains("GeometryReader { geometry in"))
+        XCTAssertTrue(source.contains("geometry.size.width * 0.16"))
+        XCTAssertTrue(source.contains(".frame(maxWidth: .infinity, maxHeight: .infinity)"))
+    }
+
     final class Account: ScarecrowiOSAccountProviding {
         var state: ScarecrowiOSAccountState
         init(_ state: ScarecrowiOSAccountState) { self.state = state }

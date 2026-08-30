@@ -1651,7 +1651,40 @@ public final class ScarecrowMacNearbyViewModel: ObservableObject {
     }
 }
 
+private struct ScarecrowMacAccessRow: View {
+    let label: String
+    let detail: String
+    let symbolName: String
+    let identifier: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: symbolName)
+                .foregroundStyle(Color.scarecrowAccent)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label)
+                    .font(ScarecrowDesign.Typography.eyebrow)
+                    .tracking(1.1)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                Text(detail)
+                    .font(ScarecrowDesign.Typography.body)
+                    .foregroundStyle(Color.scarecrowTextPrimary)
+            }
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier(identifier)
+        .accessibilityLabel(label)
+        .accessibilityValue(detail)
+    }
+}
+
 public struct ScarecrowMacContentView: View {
+    /// Exposed for contract tests so both native shells keep one Settings order.
+    public static let settingsCards = ScarecrowDesign.settingsCards
+    public static let settingsContentMaxWidth: CGFloat = 660
+
     @ObservedObject private var model: ScarecrowLocalRecorderViewModel
     @StateObject private var nearby: ScarecrowMacNearbyViewModel
     @StateObject private var recordings: ScarecrowMacRecordingsViewModel
@@ -1909,20 +1942,14 @@ public struct ScarecrowMacContentView: View {
         }
     }
 
-    private var nearbyTransferCard: some View {
+    private var deviceAndTransferCard: some View {
         ScarecrowSessionCard {
             VStack(alignment: .leading, spacing: 12) {
-                settingsCardTitle("Nearby transfer", systemImage: "arrow.left.arrow.right.circle")
-                Text("When the paired iPhone is reachable, recordings transfer directly over a protected local or peer-to-peer connection. If it is unavailable, Scarecrow sends the recording through iCloud automatically.")
+                settingsCardTitle(.deviceAndTransfer)
+                Text("Direct transfer goes to your paired iPhone first; iCloud takes over only when it is unavailable.")
                     .font(ScarecrowDesign.Typography.body)
                     .foregroundStyle(Color.scarecrowTextSecondary)
-                if nearby.state == .paired {
-                    deviceDetails
-                }
-                Text(nearby.status)
-                    .font(.caption)
-                    .foregroundStyle(Color.scarecrowTextSecondary)
-                    .accessibilityIdentifier("scarecrow.pairing.status")
+                deviceDetails
                 if case .confirming(let code) = nearby.state {
                     Text(code)
                         .font(.title.monospacedDigit().weight(.bold))
@@ -1951,15 +1978,21 @@ public struct ScarecrowMacContentView: View {
                 }
             }
         }
+        .accessibilityIdentifier("scarecrow.settings.deviceAndTransfer")
     }
 
     private var deviceDetails: some View {
         VStack(alignment: .leading, spacing: 7) {
-            LabeledContent("Device", value: nearby.peerDisplayName ?? "Paired iPhone")
+            LabeledContent("This Mac", value: ProcessInfo.processInfo.hostName)
+            LabeledContent("Paired iPhone", value: nearby.peerDisplayName ?? "Not paired")
+            LabeledContent("Connection", value: nearby.status)
+                .accessibilityIdentifier("scarecrow.pairing.status")
             if let pairedAt = nearby.pairedAt {
                 LabeledContent(
                     "Paired",
                     value: pairedAt.formatted(date: .abbreviated, time: .shortened))
+            } else {
+                LabeledContent("Paired", value: "Not paired")
             }
             if let lastSeenAt = nearby.lastSeenAt {
                 LabeledContent(
@@ -1974,32 +2007,48 @@ public struct ScarecrowMacContentView: View {
     }
 
     private var settingsScreen: some View {
-        destinationContainer(.settings) {
-            nearbyTransferCard
-            localLibrarySummary
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                ForEach(Self.settingsCards) { card in
+                    settingsCard(for: card)
+                }
+            }
+            .frame(maxWidth: Self.settingsContentMaxWidth, alignment: .leading)
+            .frame(maxWidth: .infinity)
+            .padding(24)
         }
+        .accessibilityIdentifier(ScarecrowDesign.Destination.settings.pageIdentifier)
         .onAppear {
             nearby.refresh()
             recordings.refresh()
         }
     }
 
-    private var localLibrarySummary: some View {
+    @ViewBuilder
+    private func settingsCard(for card: ScarecrowDesign.SettingsCard) -> some View {
+        switch card {
+        case .deviceAndTransfer:
+            deviceAndTransferCard
+        case .recordings:
+            recordingsSettingsCard
+        case .access:
+            accessCard
+        }
+    }
+
+    private var recordingsSettingsCard: some View {
         let summary = ScarecrowMacLibrarySummary(
             rows: recordings.rows,
             recordingsDirectory: recordingsDirectory)
         return ScarecrowSessionCard {
-            VStack(alignment: .leading, spacing: 10) {
-                settingsCardTitle("Local library", systemImage: "externaldrive")
-                Text("Review the local recording library and choose where new recordings are stored.")
-                    .font(ScarecrowDesign.Typography.body)
-                    .foregroundStyle(Color.scarecrowTextSecondary)
+            VStack(alignment: .leading, spacing: 12) {
+                settingsCardTitle(.recordings)
                 if recordings.isRefreshing {
                     ProgressView("Loading local library…")
                         .accessibilityIdentifier("scarecrow.settings.library-loading")
                 } else {
-                        LabeledContent("Recordings", value: summary.recordingCount.formatted())
-                        LabeledContent("Local audio", value: libraryByteSummary(summary))
+                    LabeledContent("Local recordings", value: summary.recordingCount.formatted())
+                    LabeledContent("Local audio", value: libraryByteSummary(summary))
                 }
                 LabeledContent("Folder") {
                     Text(summary.recordingsDirectory.path)
@@ -2007,6 +2056,8 @@ public struct ScarecrowMacContentView: View {
                         .multilineTextAlignment(.trailing)
                 }
                 Button("Choose Folder…") { chooseRecordingsDirectory() }
+                    .buttonStyle(.bordered)
+                    .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
                     .disabled(
                         !model.canChangeRecordingsDirectory
                             || nearby.isTransferActive
@@ -2022,20 +2073,87 @@ public struct ScarecrowMacContentView: View {
                         .font(.caption)
                         .foregroundStyle(Color.scarecrowTextSecondary)
                 }
-                Text("Existing recordings remain in the old folder.")
+                Text("Recordings stay in their current folder until you move or delete them; choosing a new folder does not move existing recordings.")
                     .font(.caption)
                     .foregroundStyle(Color.scarecrowTextSecondary)
             }
+            .font(.caption)
             .accessibilityIdentifier("scarecrow.settings.library-summary")
+        }
+        .accessibilityIdentifier("scarecrow.settings.recordings")
+    }
+
+    private var accessCard: some View {
+        ScarecrowSessionCard {
+            VStack(alignment: .leading, spacing: 12) {
+                settingsCardTitle(.access)
+                Text("Review the local recorder and capture input Scarecrow uses on this Mac.")
+                    .font(ScarecrowDesign.Typography.body)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                ScarecrowMacAccessRow(
+                    label: recorderAccess.label,
+                    detail: recorderAccess.detail,
+                    symbolName: recorderAccess.symbolName,
+                    identifier: "scarecrow.recorderStatus")
+                ScarecrowMacAccessRow(
+                    label: captureAccess.label,
+                    detail: captureAccess.detail,
+                    symbolName: captureAccess.symbolName,
+                    identifier: "scarecrow.captureInputStatus")
+                if case .degraded = model.connectionState {
+                    retryRecorderButton
+                } else if model.connectionState == .disconnected {
+                    retryRecorderButton
+                }
+            }
+        }
+        .accessibilityIdentifier("scarecrow.settings.access")
+    }
+
+    private var retryRecorderButton: some View {
+        Button("Retry Recorder") { model.retryConnection() }
+            .buttonStyle(.bordered)
+            .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+            .accessibilityIdentifier("scarecrow.settings.retryRecorder")
+    }
+
+    private var recorderAccess: (label: String, detail: String, symbolName: String) {
+        switch model.connectionState {
+        case .connected:
+            return ("READY", model.status, "checkmark.circle")
+        case .connecting, .restarting:
+            return ("CONNECTING", model.status, "arrow.triangle.2.circlepath")
+        case .disconnected:
+            return ("NEEDS ACTION", model.status, "bolt.horizontal.circle")
+        case .degraded:
+            return ("NEEDS ACTION", model.errorMessage ?? model.status, "exclamationmark.triangle")
         }
     }
 
-    private func settingsCardTitle(_ title: String, systemImage: String) -> some View {
+    private var captureAccess: (label: String, detail: String, symbolName: String) {
+        guard model.connectionState == .connected else {
+            return ("UNAVAILABLE", "Capture input becomes available when the local recorder connects.", "mic.slash")
+        }
+        switch model.runtimeState {
+        case .recording:
+            return ("ACTIVE", "Microphone and system audio capture are active.", "waveform.circle.fill")
+        case .paused:
+            return ("PAUSED", "Capture input is paused.", "pause.circle")
+        case .processing:
+            return ("PROCESSING", "Capture input is finishing the current recording.", "arrow.triangle.2.circlepath")
+        case .error:
+            return ("NEEDS ACTION", model.errorMessage ?? "Capture input needs attention.", "exclamationmark.triangle")
+        case .idle, .stopped, .discarded:
+            return ("READY", "Microphone and system audio capture are ready.", "checkmark.circle")
+        }
+    }
+
+    private func settingsCardTitle(_ card: ScarecrowDesign.SettingsCard) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: systemImage)
+            Image(systemName: card.symbolName)
                 .foregroundStyle(Color.scarecrowAccent)
                 .accessibilityHidden(true)
-            Text(title)
+            Text(card.title)
                 .font(ScarecrowDesign.Typography.section)
                 .foregroundStyle(Color.scarecrowTextPrimary)
         }

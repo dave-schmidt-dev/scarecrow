@@ -26,6 +26,29 @@ final class ScarecrowSharedTests: XCTestCase {
         XCTAssertEqual(ScarecrowDesign.Metrics.cardCornerRadius, 14)
         XCTAssertEqual(ScarecrowDesign.Metrics.minimumHitTarget, 44)
         XCTAssertGreaterThanOrEqual(ScarecrowDesign.Metrics.minimumHitTarget, 44)
+        XCTAssertEqual(ScarecrowDesign.Metrics.recordingCaptureControlDiameter, 72)
+        XCTAssertGreaterThan(
+            ScarecrowDesign.Metrics.idleCaptureControlDiameter,
+            ScarecrowDesign.Metrics.recordingCaptureControlDiameter)
+    }
+
+    func testSettingsCardContractHasExactlyThreeOrderedCards() {
+        XCTAssertEqual(
+            ScarecrowDesign.settingsCards.map(\.title),
+            ["Device & transfer", "Recordings", "Access"])
+        XCTAssertEqual(ScarecrowDesign.settingsCards.count, 3)
+    }
+
+    func testRecordingControlUsesSpringUnlessReduceMotionIsEnabled() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("ScarecrowShared/ScarecrowDesign.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains("@Environment(\\.accessibilityReduceMotion) private var reduceMotion"))
+        XCTAssertTrue(source.contains("reduceMotion ? nil : .spring"))
+        XCTAssertTrue(source.contains("value: controlDiameter"))
     }
 
     func testNearbyFrameRoundTripAndLimits() throws {

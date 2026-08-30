@@ -136,6 +136,15 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(destinations.map(\.title), ["Capture", "Recordings", "Settings"])
     }
 
+    func testMacSettingsUseSharedThreeCardOrderAndPhoneLikeContentWidth() {
+        XCTAssertEqual(
+            ScarecrowMacContentView.settingsCards.map(\.title),
+            ["Device & transfer", "Recordings", "Access"])
+        XCTAssertEqual(ScarecrowMacContentView.settingsCards.count, 3)
+        XCTAssertGreaterThanOrEqual(ScarecrowMacContentView.settingsContentMaxWidth, 620)
+        XCTAssertLessThanOrEqual(ScarecrowMacContentView.settingsContentMaxWidth, 680)
+    }
+
     func testExactManifestThenChunkFetchAndTranscript() async throws {
         let fixture = try Fixture()
         let database = FakeDatabase(records: fixture.records)

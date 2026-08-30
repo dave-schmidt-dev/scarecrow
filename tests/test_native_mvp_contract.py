@@ -642,31 +642,38 @@ def test_ios_recording_has_no_hidden_cap_and_compact_editors_are_informative() -
 def test_ios_idle_capture_guide_contract() -> None:
     app = IOS_APP.read_text()
 
-    capture_card = app[
-        app.index("private var captureCard") : app.index(
-            "private var audioMeterDisplay"
+    capture_root = app[
+        app.index("private func rootView(for destination:") : app.index(
+            "private var captureRail"
         )
     ]
-    assert "if model.captureState == .idle {" in capture_card
-    assert "idleCaptureGuide" in capture_card
-    assert (
-        "} else if model.captureState == .recording || model.isRecordingPaused {"
-        in capture_card
-    )
+    assert "if Self.showsIdleCaptureGuide(for: model.captureState)" in capture_root
+    assert "idleCaptureGuide" in capture_root
+    assert ".frame(maxWidth: .infinity, maxHeight: .infinity)" in capture_root
 
     idle_guide = app[
         app.index("private var idleCaptureGuide") : app.index(
             "private var audioMeterDisplay"
         )
     ]
+    assert 'Text("Ready when you are.")' in idle_guide
     assert 'Text("Tap Start to begin a recording.")' in idle_guide
     assert (
         'Text("Use Speakers, Context, Tasks, and Notes to keep key details '
         'with the recording.")' in idle_guide
     )
+    assert "GeometryReader { geometry in" in idle_guide
+    assert "geometry.size.width * 0.16" in idle_guide
+    assert "@ScaledMetric(relativeTo: .largeTitle)" in app
     assert "ScarecrowSessionCard" not in idle_guide
     assert ".foregroundStyle(Color.scarecrowTextMuted)" in idle_guide
     assert '"scarecrow.idleCaptureGuide"' in idle_guide
+
+    design = DESIGN.read_text()
+    assert "idleCaptureControlDiameter: Double = 112.0" in design
+    assert "recordingCaptureControlDiameter: Double = 72.0" in design
+    assert "reduceMotion ? nil : .spring" in design
+    assert "value: controlDiameter" in design
 
 
 def test_ios_local_display_name_draft_survives_mid_edit_and_commits_normalized() -> (
@@ -706,7 +713,7 @@ def test_ios_local_display_name_draft_survives_mid_edit_and_commits_normalized()
     )
 
     nearby_card = app[
-        app.index("private var nearbyTransferCard") : app.index(
+        app.index("private var deviceAndTransferCard") : app.index(
             "private struct ScarecrowAccessRow"
         )
     ]
@@ -825,7 +832,7 @@ def test_mac_library_location_picker_and_reconfiguration_contract() -> None:
     assert "panel.allowsMultipleSelection = false" in app
     assert "panel.canCreateDirectories = true" in app
     assert "panel.directoryURL = recordingsDirectory" in app
-    assert "Existing recordings remain in the old folder." in app
+    assert "choosing a new folder does not move existing recordings" in app
     assert "nearby.isTransferActive" in app
     assert "Wait for the current phone transfer to finish" in app
     assert "recordings.reconfigure(recordingsDirectory: directory)" in app
@@ -934,7 +941,9 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
         'public var pageIdentifier: String { "scarecrow.page.\\(rawValue)" }' in design
     )
     assert "public struct ScarecrowRecordingRail" in design
-    assert ".frame(width: 72, height: 72)" in design
+    assert "recordingCaptureControlDiameter: Double = 72.0" in design
+    assert "idleCaptureControlDiameter: Double = 112.0" in design
+    assert ".frame(width: controlDiameter, height: controlDiameter)" in design
     assert (
         '.accessibilityLabel(isRecording ? "Stop recording" : "Start recording")'
         in design
@@ -952,8 +961,8 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert ".tag(ScarecrowDesign.Destination.inputs)" not in ios
     assert ".tag(ScarecrowDesign.Destination.connections)" not in ios
     assert ".tag(ScarecrowDesign.Destination.settings)" not in ios
-    assert 'settingsCardTitle("Nearby transfer", systemImage:' in ios
-    assert 'settingsCardTitle("Access", systemImage: "checkmark.shield")' in ios
+    assert "settingsCardTitle(.deviceAndTransfer)" in ios
+    assert "settingsCardTitle(.access)" in ios
     assert 'Text("30 SEC MAX")' not in ios
     assert '.navigationTitle("Capture")' not in ios
     assert ".safeAreaInset(edge: .bottom" in ios
@@ -1042,15 +1051,18 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert "private var recorderStatusCard" not in content_view
     settings_screen = content_view[
         content_view.index("private var settingsScreen") : content_view.index(
-            "private var localLibrarySummary"
+            "private func settingsCard(for"
         )
     ]
     assert "recorderRecovery" not in settings_screen
     assert "model.errorMessage" not in settings_screen
-    assert "localLibrarySummary" in settings_screen
+    assert "ForEach(Self.settingsCards)" in settings_screen
+    assert "deviceAndTransferCard" in content_view
+    assert "recordingsSettingsCard" in content_view
+    assert "accessCard" in content_view
     assert "model.errorMessage" in content_view
     assert "model.connectionState" in content_view
-    assert "private var nearbyTransferCard" in mac
+    assert "private var deviceAndTransferCard" in mac
     assert "Paired iPhone" in mac
     assert "Last direct contact" in mac
     destination_label = "Label(destination.title, systemImage: destination.symbolName)"
@@ -1119,7 +1131,7 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert 'Button("Retry") { model.retryConnection() }' in recovery
 
     summary = content_view[
-        content_view.index("private var localLibrarySummary") : content_view.index(
+        content_view.index("private var recordingsSettingsCard") : content_view.index(
             "private var recorderRecovery"
         )
     ]
@@ -1206,7 +1218,7 @@ def test_nearby_pairing_ui_and_bonjour_contract() -> None:
     assert "nearby.forget(); nearby.startPairing()" in mac
     assert "Declare iOS Bonjour Services" in project
     nearby_card = mac[
-        mac.index("private var nearbyTransferCard") : mac.index(
+        mac.index("private var deviceAndTransferCard") : mac.index(
             "private var deviceDetails"
         )
     ]
@@ -1247,7 +1259,7 @@ def test_public_app_and_paired_device_names_hide_internal_identifiers() -> None:
         mac.index("private var deviceDetails") : mac.index("private var settingsScreen")
     ]
     ios_card = ios[
-        ios.index("private var nearbyTransferCard") : ios.index(
+        ios.index("private var deviceAndTransferCard") : ios.index(
             "private struct ScarecrowAccessRow"
         )
     ]
@@ -1255,7 +1267,7 @@ def test_public_app_and_paired_device_names_hide_internal_identifiers() -> None:
         ("Paired iPhone", "nearby.peerDisplayName", mac_card),
         ("Paired Mac", "nearby.peerDisplayName", ios_card),
     ):
-        assert f'LabeledContent("Device", value: {peer_name} ?? "{label}")' in card
+        assert f'LabeledContent("{label}", value: {peer_name} ?? "Not paired")' in card
         assert "peerInstallID" not in card
         assert ".prefix(" not in card
 
@@ -1276,27 +1288,39 @@ def test_public_app_and_paired_device_names_hide_internal_identifiers() -> None:
 
 
 def test_settings_cards_share_visual_hierarchy_and_keep_platform_content() -> None:
+    design = DESIGN.read_text()
     mac = MAC_APP.read_text()
     ios = IOS_APP.read_text()
+
+    assert "public enum SettingsCard: CaseIterable, Identifiable, Sendable" in design
+    assert "public static let settingsCards = SettingsCard.allCases" in design
+    ordered_titles = [
+        'case .deviceAndTransfer: return "Device & transfer"',
+        'case .recordings: return "Recordings"',
+        'case .access: return "Access"',
+    ]
+    assert all(title in design for title in ordered_titles)
 
     for source, peer, details_end in (
         (mac, "iPhone", "private var settingsScreen"),
         (ios, "Mac", "private func settingsCardTitle"),
     ):
+        settings = source[
+            source.index("private var settingsScreen") : source.index(
+                "private func settingsCard(for"
+            )
+        ]
+        assert "ForEach(Self.settingsCards)" in settings
+
         card = source[
-            source.index("private var nearbyTransferCard") : source.index(
+            source.index("private var deviceAndTransferCard") : source.index(
                 "private var deviceDetails"
             )
         ]
-        assert (
-            'settingsCardTitle("Nearby transfer", systemImage: '
-            '"arrow.left.arrow.right.circle")'
-        ) in card
+        assert "settingsCardTitle(.deviceAndTransfer)" in card
         assert "ScarecrowDesign.Typography.body" in card
-        assert "if nearby.state == .paired {\n                    deviceDetails" in card
-        assert "Text(nearby.status)" in card
-        assert card.index("deviceDetails") < card.index("Text(nearby.status)")
-        assert card.index("Text(nearby.status)") < card.index("if case .confirming")
+        assert "deviceDetails" in card
+        assert "Text(nearby.status)" not in card
         assert 'Button("Confirm")' in card
         assert 'Button("Doesn\u2019t Match", role: .destructive)' in card
         assert 'Button("Re-pair")' in card
@@ -1308,12 +1332,12 @@ def test_settings_cards_share_visual_hierarchy_and_keep_platform_content() -> No
         details = source[
             source.index("private var deviceDetails") : source.index(details_end)
         ]
-        for label in ("Device", "Paired", "Last direct contact"):
+        for label in (f"Paired {peer}", "Connection", "Paired", "Last direct contact"):
             assert f'"{label}"' in details
         assert details.count("LabeledContent") >= 4
 
         title_helper = source[source.index("private func settingsCardTitle") :]
-        assert "Image(systemName: systemImage)" in title_helper
+        assert "Image(systemName: card.symbolName)" in title_helper
         assert ".foregroundStyle(Color.scarecrowAccent)" in title_helper
         assert "ScarecrowDesign.Typography.section" in title_helper
         assert ".foregroundStyle(Color.scarecrowTextPrimary)" in title_helper
@@ -1321,24 +1345,32 @@ def test_settings_cards_share_visual_hierarchy_and_keep_platform_content() -> No
     access_card = ios[
         ios.index("private var accessCard") : ios.index("private var captureCard")
     ]
-    assert 'settingsCardTitle("Access", systemImage: "checkmark.shield")' in access_card
+    assert "settingsCardTitle(.access)" in access_card
     assert "ScarecrowAccessRow(" in access_card
     assert 'Button("Allow Microphone")' in access_card
     assert 'Text("This iPhone name")' in ios
 
     library_card = mac[
-        mac.index("private var localLibrarySummary") : mac.index(
+        mac.index("private var recordingsSettingsCard") : mac.index(
             "private func settingsCardTitle"
         )
     ]
-    assert (
-        'settingsCardTitle("Local library", systemImage: "externaldrive")'
-        in library_card
-    )
-    assert 'LabeledContent("Recordings"' in library_card
+    assert "settingsCardTitle(.recordings)" in library_card
+    assert 'LabeledContent("Local recordings"' in library_card
     assert 'LabeledContent("Local audio"' in library_card
     assert 'LabeledContent("Folder")' in library_card
     assert 'Button("Choose Folder…")' in library_card
+    assert "settingsContentMaxWidth: CGFloat = 660" in mac
+    assert ".frame(maxWidth: Self.settingsContentMaxWidth" in mac
+
+    mac_access = mac[
+        mac.index("private var accessCard") : mac.index(
+            "private var retryRecorderButton"
+        )
+    ]
+    assert "settingsCardTitle(.access)" in mac_access
+    assert "ScarecrowMacAccessRow(" in mac_access
+    assert 'Button("Retry Recorder")' in mac
 
 
 def test_gate_has_finite_timeout_and_project_argument() -> None:

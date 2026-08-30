@@ -462,7 +462,7 @@ The iOS app targets iOS 26 (the shared framework remains at iOS 17). Its foregro
 #### Local native alpha handoff — 2026-08-28
 
 The current native pass is local and unsigned for acceptance purposes. Automated
-evidence is 46 shared tests, 63 iOS tests, 53 Mac tests, and 90/90 Python test
+evidence is 48 shared tests, 66 iOS tests, 54 Mac tests, and 90/90 Python test
 files through the repository runner. A Development-signed physical iPhone run
 also confirmed foreground capture and live transcription; it did not validate
 transfer, import, or CloudKit receipts.
