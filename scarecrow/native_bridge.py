@@ -29,8 +29,8 @@ from scarecrow.native_runtime import (
     RUNTIME_PROTOCOL,
     RUNTIME_VERSION,
     CommandName,
+    DurableDecisionAdapter,
     EventName,
-    QueueDecisionAdapter,
     RuntimeCoordinator,
     RuntimeEvent,
     ScarecrowHeadlessCaptureOwner,
@@ -52,6 +52,15 @@ T = TypeVar("T")
 
 class BridgeProtocolError(ValueError):
     """A malformed or incompatible bridge frame."""
+
+
+def _process_is_alive(pid: int) -> bool:
+    """Return whether a specific owner process still exists."""
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
 
 
 def encode_frame(
@@ -200,6 +209,9 @@ class NativeBridgeServer:
         outbound_capacity: int = DEFAULT_OUTBOUND_CAPACITY,
         handshake_timeout: float = DEFAULT_HANDSHAKE_TIMEOUT,
         idle_timeout: float = DEFAULT_CLIENT_IDLE_TIMEOUT,
+        owner_token: str | None = None,
+        owner_pids: Sequence[int] = (),
+        process_is_alive: Callable[[int], bool] = _process_is_alive,
     ) -> None:
         self.socket_path = (
             Path(socket_path) if socket_path is not None else default_socket_path()
@@ -208,6 +220,9 @@ class NativeBridgeServer:
         self.outbound_capacity = outbound_capacity
         self.handshake_timeout = handshake_timeout
         self.idle_timeout = idle_timeout
+        self.owner_token = owner_token
+        self.owner_pids = tuple(pid for pid in owner_pids if pid > 1)
+        self._process_is_alive = process_is_alive
         self._runtime_factory = runtime_factory
         if runtime is not None:
             self.runtime = runtime
@@ -222,16 +237,18 @@ class NativeBridgeServer:
             # would make a successful START response lie about recording.
             self.runtime = RuntimeCoordinator(
                 capture=ScarecrowHeadlessCaptureOwner(),
-                decision_adapter=QueueDecisionAdapter(),
+                decision_adapter=DurableDecisionAdapter(),
                 event_sink=self._on_runtime_event,
                 owner_id="native-bridge",
             )
+            self.runtime.recover_postprocessing()
         self._stop = threading.Event()
         self._server: socket.socket | None = None
         self._connection: socket.socket | None = None
         self._writer: _SocketWriter | None = None
         self._client_lock = threading.Lock()
         self._version: int | None = None
+        self._owner_watchdog: threading.Thread | None = None
 
     @property
     def endpoint(self) -> str:
@@ -262,6 +279,13 @@ class NativeBridgeServer:
             self.socket_path.unlink(missing_ok=True)
             raise
         self._server = server
+        if self.owner_pids:
+            self._owner_watchdog = threading.Thread(
+                target=self._watch_owners,
+                name="scarecrow-bridge-owner-watchdog",
+                daemon=True,
+            )
+            self._owner_watchdog.start()
 
     def serve_forever(self) -> None:
         self.start()
@@ -307,22 +331,33 @@ class NativeBridgeServer:
             writer.start()
             hello = self._read(reader)
             version = _version_from_hello(hello)
+            if (
+                self.owner_token is not None
+                and hello.get("owner_token") != self.owner_token
+            ):
+                raise BridgeProtocolError("bridge ownership mismatch")
             self._version = version
-            writer.send(
-                {
-                    "protocol": BRIDGE_PROTOCOL,
-                    "version": version,
-                    "type": "hello_ack",
-                    "capabilities": [
-                        "commands",
-                        "events",
-                        "decisions",
-                        "meters",
-                        "transcripts",
-                    ],
-                }
-            )
-            self._send_pending_events()
+            acknowledgement: dict[str, object] = {
+                "protocol": BRIDGE_PROTOCOL,
+                "version": version,
+                "type": "hello_ack",
+                "capabilities": [
+                    "commands",
+                    "events",
+                    "decisions",
+                    "audio_controls",
+                    "input_devices",
+                    "processing_recovery",
+                    "meters",
+                    "transcripts",
+                ],
+            }
+            if self.owner_token is not None:
+                acknowledgement["owner_token"] = self.owner_token
+            writer.send(acknowledgement)
+            buffered_decisions = self._send_pending_events()
+            self.runtime.replay_pending_decisions(skip_ids=buffered_decisions)
+            self.runtime.start_pending_postprocessing()
             conn.settimeout(self.idle_timeout)
             while not self._stop.is_set():
                 try:
@@ -382,6 +417,11 @@ class NativeBridgeServer:
             self._safe_send({"protocol": BRIDGE_PROTOCOL, **response.to_message()})
             if (
                 response.ok
+                and frame.get("command", frame.get("name")) == CommandName.STOP.value
+            ):
+                self.runtime.start_pending_postprocessing()
+            if (
+                response.ok
                 and frame.get("command", frame.get("name"))
                 == CommandName.SHUTDOWN.value
             ):
@@ -400,6 +440,8 @@ class NativeBridgeServer:
                     body["payload"][key] = frame[key]
             response = self.runtime.dispatch(body)
             self._safe_send({"protocol": BRIDGE_PROTOCOL, **response.to_message()})
+            if response.ok:
+                self.runtime.start_pending_postprocessing()
             return True
         self._safe_send(
             {
@@ -420,9 +462,15 @@ class NativeBridgeServer:
             event_name=event.name.value,
         )
 
-    def _send_pending_events(self) -> None:
+    def _send_pending_events(self) -> set[str]:
+        decision_ids: set[str] = set()
         for event in self.runtime.drain_events():
+            if event.name is EventName.DECISION_REQUEST:
+                request_id = event.payload.get("request_id")
+                if isinstance(request_id, str):
+                    decision_ids.add(request_id)
             self._on_runtime_event(event)
+        return decision_ids
 
     def _safe_send(self, message: Mapping[str, object]) -> None:
         writer = self._writer
@@ -447,6 +495,12 @@ class NativeBridgeServer:
         self._server = None
         self._connection = None
         self.socket_path.unlink(missing_ok=True)
+
+    def _watch_owners(self) -> None:
+        while not self._stop.wait(0.25):
+            if not all(self._process_is_alive(pid) for pid in self.owner_pids):
+                self.close()
+                return
 
     def __enter__(self) -> NativeBridgeServer:
         self.start()
@@ -520,8 +574,10 @@ class BridgeSupervisor:
         return 0
 
 
-def _worker_command(socket_path: Path) -> list[str]:
-    return [
+def _worker_command(
+    socket_path: Path, *, owner_pids: Sequence[int] = (), owner_token: str | None = None
+) -> list[str]:
+    command = [
         sys.executable,
         "-m",
         "scarecrow.native_bridge",
@@ -529,6 +585,11 @@ def _worker_command(socket_path: Path) -> list[str]:
         "--socket",
         str(socket_path),
     ]
+    for pid in owner_pids:
+        command.extend(("--owner-pid", str(pid)))
+    if owner_token:
+        command.extend(("--owner-token", owner_token))
+    return command
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -536,10 +597,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--socket", type=Path, default=None)
     parser.add_argument("--worker", action="store_true")
     parser.add_argument("--max-restarts", type=int, default=DEFAULT_RESTART_LIMIT)
+    parser.add_argument("--owner-pid", action="append", type=int, default=[])
+    parser.add_argument(
+        "--owner-token", default=os.environ.get("SCARECROW_BRIDGE_OWNER_TOKEN")
+    )
     args = parser.parse_args(argv)
     socket_path = args.socket or default_socket_path()
+    owner_pids = list(args.owner_pid)
+    if not owner_pids:
+        with contextlib.suppress(ValueError):
+            owner_pids.append(int(os.environ.get("SCARECROW_BRIDGE_OWNER_PID", "")))
     if args.worker:
-        server = NativeBridgeServer(socket_path)
+        server = NativeBridgeServer(
+            socket_path,
+            owner_token=args.owner_token,
+            owner_pids=owner_pids,
+        )
         try:
             server.serve_forever()
         except KeyboardInterrupt:
@@ -548,7 +621,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             server.close()
         return 0
     supervisor = BridgeSupervisor(
-        _worker_command(socket_path),
+        _worker_command(
+            socket_path,
+            owner_pids=[*owner_pids, os.getpid()],
+            owner_token=args.owner_token,
+        ),
         max_restarts=args.max_restarts,
         env={
             **os.environ,

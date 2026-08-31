@@ -36,6 +36,7 @@ from scarecrow.config import Config
 from scarecrow.native_runtime import (
     CallbackCaptureOwner,
     CommandName,
+    RebuildGenerationGuard,
     RuntimeCommand,
     RuntimeCoordinator,
     RuntimeEvent,
@@ -537,6 +538,12 @@ class ScarecrowApp(App[None]):
             resume=self._resume_recording_impl,
             stop=self._stop_recording_impl,
             discard=self._discard_recording_impl,
+            append_annotation=self._runtime_append_annotation,
+            force_flush=self._runtime_force_flush,
+            set_muted=self._runtime_set_muted,
+            set_gain=self._runtime_set_gain,
+            input_devices=self._runtime_input_devices,
+            switch_input=self._runtime_switch_input,
         )
         self._runtime_capture = ScarecrowHeadlessCaptureOwner(
             backend=self._legacy_capture_backend
@@ -566,7 +573,7 @@ class ScarecrowApp(App[None]):
         # is a no-op (no join handle exists on _run_teardown_off_loop, so
         # this generation check is the only guard against installing a
         # stale rebuilt resource after state has moved on).
-        self._rebuild_generation: int = 0
+        self._rebuild_guard = RebuildGenerationGuard()
         self._note_counts: dict[str, int] = {"TASK": 0, "NOTE": 0, "CONTEXT": 0}
         self._recording_start_time: float | None = None
         self._disk_warn_shown: bool = False
@@ -4754,3 +4761,94 @@ class ScarecrowApp(App[None]):
                     encoding="utf-8",
                 )
         self._batch.shutdown(wait=False)
+
+    def _runtime_append_annotation(
+        self, kind: str, text: str, *, source: str
+    ) -> object:
+        """Persist a runtime annotation through the TUI's canonical session."""
+        if self._session is None:
+            raise RuntimeError("capture is not active")
+        tag = {
+            "name": "NAME",
+            "note": "NOTE",
+            "context": "CONTEXT",
+            "task": "TASK",
+            "speaker": "SPEAKERS",
+        }[kind]
+        if kind == "name":
+            self._session.set_pending_name(text)
+            self._session_name = text
+        event = {
+            "type": "note",
+            "tag": tag,
+            "text": text,
+            "source": source,
+            "elapsed": self._elapsed,
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+        }
+        self._session.append_event(event)
+        self._session.force_flush()
+        return event
+
+    def _runtime_force_flush(self) -> object:
+        self._handle_flush()
+        if self._session is None:
+            raise RuntimeError("capture is not active")
+        self._session.force_flush()
+        return {"elapsed": self._elapsed}
+
+    def _runtime_set_muted(self, source: str, muted: bool) -> object:
+        if source not in {"mic", "sys"}:
+            raise ValueError("source must be 'mic' or 'sys'")
+        current = self._mic_muted if source == "mic" else self._sys_muted
+        if current != muted:
+            if self.state is AppState.PAUSED:
+                setattr(self, f"_{source}_muted", muted)
+                self._write_mute_event(source, muted)
+                self._write_mute_status(source, muted)
+                self._sync_info_bar()
+            elif source == "mic":
+                self.action_mute_mic()
+            else:
+                self.action_mute_sys()
+        return {"source": source, "muted": muted}
+
+    def _runtime_set_gain(self, source: str, preset: str) -> object:
+        if source not in {"mic", "sys"}:
+            raise ValueError("source must be 'mic' or 'sys'")
+        presets = self._MIC_PRESETS if source == "mic" else self._SYS_PRESETS
+        if preset not in presets:
+            raise ValueError("gain preset must be low, normal, or high")
+        self._handle_context_menu(f"{source}:vad_{preset}")
+        return {"source": source, "preset": preset, "gain": presets[preset]}
+
+    def _runtime_input_devices(self) -> object:
+        import sounddevice as sd
+
+        try:
+            raw = sd.query_devices()
+        except Exception as exc:
+            raise RuntimeError("input device inventory is unavailable") from exc
+        entries = [raw] if isinstance(raw, dict) else list(raw)
+        return [
+            {"id": index, "name": str(device.get("name", f"Device {index}"))}
+            for index, device in enumerate(entries)
+            if isinstance(device, dict)
+            and int(device.get("max_input_channels", 0) or 0) > 0
+            and index != self._sys_device_id
+        ]
+
+    def _runtime_switch_input(self, device_id: int) -> object:
+        if self._rotation_pending:
+            raise RuntimeError("capture rebuild is busy")
+        self._switch_input_device(device_id)
+        return {"device_id": device_id, "scheduled": True}
+
+    @property
+    def _rebuild_generation(self) -> int:
+        """Compatibility view of the shared rebuild epoch guard."""
+        return self._rebuild_guard.current
+
+    @_rebuild_generation.setter
+    def _rebuild_generation(self, value: int) -> None:
+        self._rebuild_guard.set(value)

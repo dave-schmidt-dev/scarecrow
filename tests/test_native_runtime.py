@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 
@@ -10,9 +11,12 @@ import pytest
 from scarecrow.native_runtime import (
     CommandName,
     DecisionKind,
+    DecisionRequest,
     DecisionResult,
+    DurableDecisionAdapter,
     EventName,
     QueueDecisionAdapter,
+    RebuildGenerationGuard,
     RuntimeCommand,
     RuntimeCoordinator,
     RuntimeState,
@@ -20,6 +24,7 @@ from scarecrow.native_runtime import (
     TUIDecisionAdapter,
     WriterLease,
 )
+from scarecrow.session import Session
 
 
 class FakeCapture:
@@ -56,9 +61,20 @@ class _HeadlessSession:
         self.events: list[dict] = []
         self.finalized = False
         self.released = False
+        self.pending_name = None
+        self.flushes = 0
+
+    def audio_path_for_segment(self, segment) -> object:
+        return self.session_dir / f"audio_seg{segment}.wav"
 
     def append_event(self, event) -> None:
         self.events.append(event)
+
+    def set_pending_name(self, name) -> None:
+        self.pending_name = name
+
+    def force_flush(self) -> None:
+        self.flushes += 1
 
     def write_end_header(self) -> None:
         self.events.append({"type": "session_end"})
@@ -79,6 +95,7 @@ class _HeadlessResource:
         self.is_alive = alive
         self.has_received_callback = alive
         self.buffer_seconds = 0.0
+        self.drains = 0
 
     def start(self) -> None:
         self.started = True
@@ -95,16 +112,30 @@ class _HeadlessResource:
     def ingest_frames(self, _frames) -> None:
         pass
 
+    def drain_to_silence(self) -> None:
+        self.drains += 1
+
+
+class _RestartSensitiveAEC(_HeadlessResource):
+    def __init__(self) -> None:
+        super().__init__(alive=False)
+        self.restart_count = 0
+
+    def restart_stream(self) -> None:
+        self.restart_count += 1
+
 
 class _HeadlessBatch:
     def __init__(self) -> None:
         self.calls: list[str] = []
+        self.pause_sources: list[tuple[object, object]] = []
 
     def poll_drain(self, _mic, _system, _elapsed) -> None:
         self.calls.append("poll")
 
     def pause_drain(self, _mic, _system, _elapsed) -> None:
         self.calls.append("pause-drain")
+        self.pause_sources.append((_mic, _system))
 
     def flush_final(self, _mic, _system, *, include_ui) -> None:
         assert include_ui is False
@@ -116,6 +147,18 @@ class _HeadlessBatch:
 
     def set_ignore_results(self, value) -> None:
         self.calls.append(f"ignore={value}")
+
+
+class _FinalTranscriptBatch(_HeadlessBatch):
+    def __init__(self, owner: ScarecrowHeadlessCaptureOwner) -> None:
+        super().__init__()
+        self.owner = owner
+
+    def flush_final(self, _mic, _system, *, include_ui) -> None:
+        self.calls.append("flush")
+        self.owner._on_batch_transcript(
+            "final words", 12, include_ui=include_ui, source="mic"
+        )
 
 
 class _HeadlessTranscriber:
@@ -208,6 +251,140 @@ def test_decisions_are_bidirectional_without_terminal_access() -> None:
     assert result_holder and result_holder[0].value == "Dave"
     assert any(
         event.name is EventName.DECISION_REQUEST for event in owner.drain_events()
+    )
+
+
+def test_durable_decision_replays_once_and_duplicate_resolution_is_accepted(
+    tmp_path,
+) -> None:
+    adapter = DurableDecisionAdapter()
+    adapter.bind_session(tmp_path)
+    item = DecisionRequest("original-id", DecisionKind.SUMMARY, "Review", ("accept",))
+    assert adapter.request(item) is None
+    assert (tmp_path / ".native-decisions" / "original-id.json").exists()
+
+    relaunched = DurableDecisionAdapter()
+    relaunched.bind_session(tmp_path)
+    assert [value.request_id for value in relaunched.replay()] == ["original-id"]
+    assert relaunched.replay() == []
+    result = DecisionResult("original-id", DecisionKind.SUMMARY, "accept")
+    assert relaunched.resolve(result)
+    assert not (tmp_path / ".native-decisions" / "original-id.json").exists()
+    assert (tmp_path / ".native-decisions" / "resolved" / "original-id.json").exists()
+    assert relaunched.resolve(result)
+
+
+def test_durable_rejected_decision_is_retried_for_same_request_id(tmp_path) -> None:
+    adapter = DurableDecisionAdapter()
+    adapter.bind_session(tmp_path)
+    item = DecisionRequest("retry-id", DecisionKind.SUMMARY, "Review", ("accept",))
+    assert adapter.request(item) is None
+    assert adapter.resolve(
+        DecisionResult("retry-id", DecisionKind.SUMMARY, "reject", accepted=False)
+    )
+    assert (tmp_path / ".native-decisions" / "retry-id.json").exists()
+    assert not (tmp_path / ".native-decisions" / "resolved" / "retry-id.json").exists()
+
+    assert adapter.request(item) is None
+    assert adapter.resolve(DecisionResult("retry-id", DecisionKind.SUMMARY, "accept"))
+    assert not (tmp_path / ".native-decisions" / "retry-id.json").exists()
+    assert (tmp_path / ".native-decisions" / "resolved" / "retry-id.json").exists()
+
+
+def test_durable_false_resolved_receipt_replays_as_unresolved(tmp_path) -> None:
+    resolved = tmp_path / ".native-decisions" / "resolved"
+    resolved.mkdir(parents=True)
+    (resolved / "legacy-id.json").write_text(
+        json.dumps(
+            {
+                "request_id": "legacy-id",
+                "kind": "summary",
+                "value": "reject",
+                "accepted": False,
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+
+    adapter = DurableDecisionAdapter()
+    adapter.bind_session(tmp_path)
+    item = DecisionRequest("legacy-id", DecisionKind.SUMMARY, "Review", ("accept",))
+    assert adapter.request(item) is None
+    assert [value.request_id for value in adapter.pending()] == ["legacy-id"]
+    assert (tmp_path / ".native-decisions" / "legacy-id.json").exists()
+    assert adapter.resolve(DecisionResult("legacy-id", DecisionKind.SUMMARY, "accept"))
+    assert not (tmp_path / ".native-decisions" / "legacy-id.json").exists()
+    resolved_data = json.loads(
+        (tmp_path / ".native-decisions" / "resolved" / "legacy-id.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert resolved_data["accepted"] is True
+
+
+def test_durable_decision_rejects_wrong_kind_without_resolving(tmp_path) -> None:
+    adapter = DurableDecisionAdapter()
+    adapter.bind_session(tmp_path)
+    item = DecisionRequest("kind-check", DecisionKind.SUMMARY, "Review")
+    adapter.request(item)
+    assert not adapter.resolve(
+        DecisionResult("kind-check", DecisionKind.TASK, "accept")
+    )
+    assert (tmp_path / ".native-decisions" / "kind-check.json").exists()
+    assert not (
+        tmp_path / ".native-decisions" / "resolved" / "kind-check.json"
+    ).exists()
+
+
+def test_decision_wait_stamps_atomic_marker_with_resume_context(tmp_path) -> None:
+    session = Session(base_dir=tmp_path)
+    owner = ScarecrowHeadlessCaptureOwner(sys_audio=False)
+    owner._session = session
+    runtime = RuntimeCoordinator(capture=owner)
+
+    assert (
+        runtime.request_decision(
+            DecisionKind.SPEAKER,
+            "Name cluster",
+            request_id="speaker-1-SPEAKER_00",
+            context={"segment": 1, "cluster": "SPEAKER_00"},
+            timeout=0.01,
+        )
+        is None
+    )
+    marker = json.loads(session.active_marker_path.read_text(encoding="utf-8"))
+    assert marker["phase"] == "awaiting-decision"
+    assert marker["decision"] == {
+        "request_id": "speaker-1-SPEAKER_00",
+        "kind": "speaker",
+        "context": {"segment": 1, "cluster": "SPEAKER_00"},
+    }
+
+
+def test_processing_stop_is_completed_by_owned_worker_callback() -> None:
+    finished = threading.Event()
+
+    class AsyncCapture(FakeCapture):
+        post_processing_pending = True
+
+        def begin_postprocessing(self, callback) -> bool:
+            def run() -> None:
+                callback(True, None)
+                finished.set()
+
+            threading.Thread(target=run, daemon=True).start()
+            return True
+
+    runtime = RuntimeCoordinator(capture=AsyncCapture())
+    assert runtime.dispatch(command("start")).ok
+    response = runtime.dispatch(command("stop", "stop"))
+    assert response.ok and response.state is RuntimeState.PROCESSING
+    assert runtime.start_pending_postprocessing()
+    assert finished.wait(1.0)
+    assert runtime.state is RuntimeState.STOPPED
+    assert any(
+        event.name is EventName.PIPELINE_FINISHED for event in runtime.drain_events()
     )
 
 
@@ -306,3 +483,350 @@ def test_concrete_headless_owner_shares_capture_batching_and_marker_teardown(
     owner.complete_postprocessing()
     assert session.released
     assert not owner.post_processing_pending
+
+
+def test_annotations_are_persisted_with_provenance(tmp_path) -> None:
+    session = _HeadlessSession(tmp_path)
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: _HeadlessResource(),
+        aec_factory=lambda **_kwargs: _HeadlessResource(),
+        batch_factory=lambda **_kwargs: _HeadlessBatch(),
+        sys_audio=False,
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    assert runtime.dispatch(command("start", surface="native")).ok
+
+    for kind in ("name", "note", "context", "task", "speaker"):
+        response = runtime.dispatch(command(kind, kind, text=f"{kind} value"))
+        assert response.ok
+
+    notes = [event for event in session.events if event.get("type") == "note"]
+    assert [event["tag"] for event in notes] == [
+        "NAME",
+        "NOTE",
+        "CONTEXT",
+        "TASK",
+        "SPEAKERS",
+    ]
+    assert session.pending_name == "name value"
+    assert all(event["source"] == "native" for event in notes)
+    assert all(isinstance(event["elapsed"], int) for event in notes)
+    assert all("T" in event["timestamp"] for event in notes)
+    assert session.flushes == 5
+
+
+def test_annotations_survive_owner_stop_in_canonical_jsonl(tmp_path) -> None:
+    session = Session(base_dir=tmp_path)
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: _HeadlessResource(),
+        aec_factory=lambda **_kwargs: _HeadlessResource(),
+        batch_factory=lambda **_kwargs: _HeadlessBatch(),
+        sys_audio=False,
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    assert runtime.dispatch(command("start", surface="native")).ok
+    assert runtime.dispatch(command("name", "name", text="Parity Check")).ok
+    assert runtime.dispatch(command("note", "note", text="Persist me")).ok
+    assert runtime.dispatch(command("stop", "stop")).ok
+
+    events = [
+        json.loads(line)
+        for line in session.transcript_path.read_text(encoding="utf-8").splitlines()
+    ]
+    annotations = [event for event in events if event.get("type") == "note"]
+    assert [event["tag"] for event in annotations] == ["NAME", "NOTE"]
+    assert [event["text"] for event in annotations] == ["Parity Check", "Persist me"]
+    assert all(event["source"] == "native" for event in annotations)
+    assert all("timestamp" in event and "elapsed" in event for event in annotations)
+
+
+def test_native_stop_persists_and_emits_final_flush_transcript(tmp_path) -> None:
+    session = Session(base_dir=tmp_path)
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: _HeadlessResource(),
+        aec_factory=lambda **_kwargs: _HeadlessResource(),
+        batch_factory=lambda **kwargs: _FinalTranscriptBatch(kwargs["owner"]),
+        sys_audio=False,
+    )
+    runtime_events = []
+    runtime = RuntimeCoordinator(capture=owner, event_sink=runtime_events.append)
+
+    assert runtime.dispatch(command("start", surface="native")).ok
+    stopped = runtime.dispatch(command("stop", "stop"))
+    assert stopped.ok
+
+    events = [
+        json.loads(line)
+        for line in session.transcript_path.read_text(encoding="utf-8").splitlines()
+    ]
+    transcript = next(event for event in events if event.get("type") == "transcript")
+    assert transcript["text"] == "final words"
+    assert transcript["elapsed"] == 12
+    emitted = next(
+        event for event in runtime_events if event.name is EventName.TRANSCRIPT
+    )
+    assert emitted.payload == {
+        "text": "final words",
+        "source": "mic",
+        "final": True,
+        "elapsed": 12.0,
+    }
+
+
+def test_annotation_validation_and_invalid_state_are_typed() -> None:
+    runtime = RuntimeCoordinator()
+    assert runtime.dispatch(command("note", text="hello")).error_code.value == (
+        "invalid_state"
+    )
+    assert runtime.dispatch(command("start")).ok
+    assert runtime.dispatch(command("note", "empty", text="   ")).error_code.value == (
+        "invalid_command"
+    )
+    oversized = "x" * 16_385
+    assert (
+        runtime.dispatch(command("note", "oversized", text=oversized)).error_code.value
+        == "invalid_command"
+    )
+
+
+def test_force_flush_mute_gain_inventory_and_switch(tmp_path) -> None:
+    session = _HeadlessSession(tmp_path)
+    mic = _HeadlessResource()
+    system = _HeadlessResource()
+    aec = _HeadlessResource()
+    batch = _HeadlessBatch()
+    switched: list[int] = []
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        mic_tap_handle=type("Tap", (), {"sample_rate": 48_000})(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: mic,
+        sys_capture_factory=lambda **_kwargs: system,
+        aec_factory=lambda **_kwargs: aec,
+        batch_factory=lambda **_kwargs: batch,
+        device_provider=lambda: [
+            {"name": "Output", "max_input_channels": 0},
+            {"name": "Built-in Mic", "max_input_channels": 1},
+        ],
+        input_switcher=lambda device_id: switched.append(device_id) or "ok",
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    assert runtime.dispatch(command("start")).ok
+    assert runtime.dispatch(command("flush", "flush")).ok
+    assert session.flushes == 1 and "pause-drain" in batch.calls
+    assert runtime.dispatch(command("mute", "mute", source="mic", muted=True)).ok
+    assert mic.paused and aec.paused
+    assert batch.pause_sources[-1] == (aec, None)
+    assert runtime.dispatch(command("mute", "unmute", source="mic", muted=False)).ok
+    assert not mic.paused
+    gain = runtime.dispatch(command("gain", "gain", source="sys", preset="high"))
+    assert gain.ok and system._gain == 2.0
+    inventory = runtime.dispatch(command("input_devices", "devices"))
+    assert inventory.payload["devices"] == [{"id": 1, "name": "Built-in Mic"}]
+    unavailable = runtime.dispatch(
+        command("switch_input", "missing-device", device_id=99)
+    )
+    assert unavailable.error_code.value == "unavailable"
+    switch = runtime.dispatch(command("switch_input", "switch", device_id=1))
+    assert switch.ok and switched == [1]
+
+
+def test_mute_while_paused_changes_policy_without_resuming_hardware(tmp_path) -> None:
+    session = _HeadlessSession(tmp_path)
+    mic = _HeadlessResource()
+    aec = _HeadlessResource()
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: mic,
+        aec_factory=lambda **_kwargs: aec,
+        batch_factory=lambda **_kwargs: _HeadlessBatch(),
+        sys_audio=False,
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    assert runtime.dispatch(command("start")).ok
+    assert runtime.dispatch(command("pause", "pause")).ok
+    assert mic.paused and aec.paused
+
+    assert runtime.dispatch(command("mute", "mute-paused", source="mic", muted=True)).ok
+    assert runtime.dispatch(
+        command("mute", "unmute-paused", source="mic", muted=False)
+    ).ok
+    assert mic.paused and aec.paused
+
+    assert runtime.dispatch(command("resume", "resume")).ok
+    assert not mic.paused and not aec.paused
+
+
+def test_no_callback_aec_degrades_to_raw_mic_without_restart(tmp_path) -> None:
+    session = _HeadlessSession(tmp_path)
+    raw_mic = _HeadlessResource()
+    aec = _RestartSensitiveAEC()
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: raw_mic,
+        aec_factory=lambda **_kwargs: aec,
+        batch_factory=lambda **_kwargs: _HeadlessBatch(),
+        sys_audio=False,
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    assert runtime.dispatch(command("start")).ok
+    owner._started_at = time.monotonic() - owner._WARMUP_SECONDS - 0.1
+
+    assert not owner.recover_aec_if_dead()
+    assert owner._stt_source() is raw_mic
+    assert raw_mic.started and not raw_mic.stopped
+    assert aec.restart_count == 0
+    assert any(
+        event.name is EventName.WARNING
+        and event.payload["message"] == "AEC unavailable; continuing with raw mic"
+        for event in runtime.drain_events()
+    )
+
+
+def test_poll_waits_for_input_switch_and_uses_replacement_resources(tmp_path) -> None:
+    session = _HeadlessSession(tmp_path)
+    old_mic = _HeadlessResource()
+    old_aec = _HeadlessResource()
+    new_mic = _HeadlessResource()
+    new_aec = _HeadlessResource()
+    batch = _HeadlessBatch()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def switcher(_device_id):
+        entered.set()
+        assert release.wait(1)
+        from scarecrow.native_runtime import _PreparedInputSwitch
+
+        return _PreparedInputSwitch(new_mic, new_aec, 0)
+
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: old_mic,
+        aec_factory=lambda **_kwargs: old_aec,
+        batch_factory=lambda **_kwargs: batch,
+        device_provider=lambda: [{"name": "Mic", "max_input_channels": 1}],
+        input_switcher=switcher,
+        sys_audio=False,
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    assert runtime.dispatch(command("start")).ok
+    switch_thread = threading.Thread(
+        target=lambda: runtime.dispatch(
+            command("switch_input", "switch-race", device_id=0)
+        )
+    )
+    switch_thread.start()
+    assert entered.wait(1)
+    busy = runtime.dispatch(command("switch_input", "switch-busy", device_id=0))
+    assert busy.error_code.value == "busy"
+    poll_thread = threading.Thread(target=lambda: owner.poll(12))
+    poll_thread.start()
+    time.sleep(0.02)
+    assert poll_thread.is_alive()
+    assert "poll" not in batch.calls
+
+    release.set()
+    switch_thread.join(1)
+    poll_thread.join(1)
+    assert not switch_thread.is_alive() and not poll_thread.is_alive()
+    assert owner.audio_recorder is new_mic
+    assert "poll" in batch.calls
+
+
+def test_shared_generation_guard_rejects_stale_result_without_stopping_system(
+    tmp_path,
+) -> None:
+    session = _HeadlessSession(tmp_path)
+    system = _HeadlessResource()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def switcher(_device_id):
+        entered.set()
+        release.wait(1)
+        return "replacement"
+
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        mic_tap_handle=type("Tap", (), {"sample_rate": 48_000})(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: _HeadlessResource(),
+        sys_capture_factory=lambda **_kwargs: system,
+        aec_factory=lambda **_kwargs: _HeadlessResource(),
+        batch_factory=lambda **_kwargs: _HeadlessBatch(),
+        device_provider=lambda: [{"name": "Mic", "max_input_channels": 1}],
+        input_switcher=switcher,
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    assert runtime.dispatch(command("start")).ok
+    result = []
+    worker = threading.Thread(
+        target=lambda: result.append(
+            runtime.dispatch(command("switch_input", "switch", device_id=0))
+        )
+    )
+    worker.start()
+    assert entered.wait(1)
+    owner._rebuild_guard.advance()
+    release.set()
+    worker.join(1)
+    assert result[0].error_code.value == "stale"
+    assert not system.stopped
+    assert runtime.dispatch(command("switch_input", "switch-2", device_id=0)).ok
+
+    guard = RebuildGenerationGuard()
+    generation = guard.advance()
+    assert guard.accepts(generation)
+    guard.advance()
+    assert not guard.accepts(generation)
+
+
+def test_default_production_switch_installs_replacement_resources(
+    tmp_path, monkeypatch
+) -> None:
+    from scarecrow import devices
+
+    session = _HeadlessSession(tmp_path)
+    original_mic = _HeadlessResource()
+    original_aec = _HeadlessResource()
+    replacement_mic = _HeadlessResource()
+    replacement_aec = _HeadlessResource()
+    aec_values = iter((original_aec, replacement_aec))
+
+    def prepare_switch(**_kwargs):
+        original_mic.stop()
+        return type("Switch", (), {"mic_recorder": replacement_mic})()
+
+    monkeypatch.setattr(
+        devices,
+        "switch_input_device",
+        prepare_switch,
+    )
+    monkeypatch.setattr(devices, "start_input_device", lambda *_args, **_kwargs: 0)
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        mic_tap_handle=type("Tap", (), {"sample_rate": 48_000})(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: original_mic,
+        aec_factory=lambda **_kwargs: next(aec_values),
+        batch_factory=lambda **_kwargs: _HeadlessBatch(),
+        device_provider=lambda: [{"name": "Built-in Mic", "max_input_channels": 1}],
+        sys_audio=False,
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    assert runtime.dispatch(command("start")).ok
+    response = runtime.dispatch(command("switch_input", "switch", device_id=0))
+    assert response.ok
+    assert owner.audio_recorder is replacement_mic
+    assert owner.aec_capture is replacement_aec
+    assert original_mic.stopped and original_aec.stopped

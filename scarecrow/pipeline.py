@@ -68,10 +68,13 @@ original error-handling behavior carries over unchanged.
 
 from __future__ import annotations
 
+import json
+import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 
 @dataclass
@@ -91,6 +94,238 @@ class PostSessionResult:
     diar_events: list[dict] = field(default_factory=list)
     summary_path: Path | None = None
     summ_elapsed: float = 0.0
+
+
+class NativePipelineIncompleteError(RuntimeError):
+    """Native processing stopped with durable work still requiring attention."""
+
+
+def run_native_post_session_pipeline(
+    session: Any,
+    *,
+    n_segments: int,
+    sys_audio_enabled: bool,
+    cfg: Any,
+    request_decision: Callable[..., Any],
+    progress_callback: Callable[[str], None],
+) -> PostSessionResult:
+    """Run the canonical pipeline without stdin, editors, or bridge blocking.
+
+    This is the native presentation adapter over the same ordered step runner
+    used by the TUI. Human choices travel exclusively through
+    ``request_decision`` and a missing/expired answer leaves the active marker
+    in place by raising :class:`NativePipelineIncompleteError`.
+    """
+    session_dir = session.session_dir
+    checkpoint_path = session_dir / ".native-pipeline.json"
+    completed: set[str] = set()
+    if checkpoint_path.exists():
+        try:
+            checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+            if not isinstance(checkpoint, dict) or checkpoint.get("version") != 1:
+                raise ValueError("unsupported pipeline checkpoint")
+            completed = {str(item) for item in checkpoint.get("completed", [])}
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            raise NativePipelineIncompleteError(
+                "native pipeline checkpoint is malformed"
+            ) from exc
+
+    def write_checkpoint() -> None:
+        payload = {
+            "version": 1,
+            "completed": sorted(completed),
+            "n_segments": n_segments,
+            "sys_audio_enabled": sys_audio_enabled,
+        }
+        temp = checkpoint_path.with_name(f".{checkpoint_path.name}.{os.getpid()}.tmp")
+        with temp.open("w", encoding="utf-8") as handle:
+            json.dump(payload, handle, sort_keys=True, separators=(",", ":"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, checkpoint_path)
+
+    def mark_completed(step: str) -> None:
+        completed.add(step)
+        write_checkpoint()
+
+    if not checkpoint_path.exists():
+        write_checkpoint()
+
+    def compress() -> None:
+        from scarecrow.session import PHASE_COMPRESS
+
+        session.stamp_active_phase(PHASE_COMPRESS)
+        for segment in range(1, n_segments + 1):
+            progress_callback(f"Compressing audio segment {segment}/{n_segments}")
+            mic_wav = session.audio_path_for_segment(segment)
+            mic_flac = mic_wav.with_suffix(".flac")
+            if mic_flac.exists():
+                progress_callback(f"Audio segment {segment} already compressed")
+            elif session.compress_audio_segment(segment) is None:
+                partial = mic_wav.with_name(mic_wav.name + ".partial")
+                progress_callback(
+                    "Audio compression incomplete; raw recording protected as "
+                    f"{(partial if partial.exists() else mic_wav).name}"
+                )
+            if sys_audio_enabled:
+                progress_callback(
+                    f"Compressing system audio segment {segment}/{n_segments}"
+                )
+                sys_wav = session.audio_sys_path_for_segment(segment)
+                sys_flac = sys_wav.with_suffix(".flac")
+                if sys_flac.exists():
+                    progress_callback(
+                        f"System audio segment {segment} already compressed"
+                    )
+                elif session.compress_sys_audio_segment(segment) is None:
+                    partial = sys_wav.with_name(sys_wav.name + ".partial")
+                    protected = partial if partial.exists() else sys_wav
+                    progress_callback(
+                        "System audio compression incomplete; raw recording "
+                        f"protected as {protected.name}"
+                    )
+
+    def diarize() -> tuple[bool, list[dict], float]:
+        from scarecrow.diarizer import diarize_session, read_events
+        from scarecrow.session import PHASE_DIARIZE
+
+        session.stamp_active_phase(PHASE_DIARIZE)
+        started = time.monotonic()
+        events: list[dict] = []
+        try:
+            transcript = session_dir / "transcript.jsonl"
+            if transcript.exists():
+                events = read_events(transcript)
+                ran = diarize_session(
+                    session_dir,
+                    n_segments,
+                    events,
+                    sys_audio_enabled=sys_audio_enabled,
+                    progress_callback=progress_callback,
+                )
+                return ran, events, time.monotonic() - started
+        except Exception as exc:
+            progress_callback(
+                f"Diarization failed; continuing without speaker labels: {exc}"
+            )
+        return False, events, time.monotonic() - started
+
+    def speaker_review(events: list[dict]) -> None:
+        from scarecrow.speaker_review import review_speakers_with_decisions
+
+        review_speakers_with_decisions(
+            session_dir,
+            n_segments,
+            events,
+            request_decision=request_decision,
+        )
+
+    def summarize() -> Path | None:
+        from scarecrow.session import PHASE_SUMMARIZE
+        from scarecrow.summarizer import summarize_session_segments
+
+        session.stamp_active_phase(PHASE_SUMMARIZE)
+        try:
+            return summarize_session_segments(
+                session_dir,
+                n_segments,
+                obsidian_dir=cfg.OBSIDIAN_VAULT_DIR,
+                progress_callback=progress_callback,
+            )
+        except Exception as exc:
+            progress_callback(
+                f"Summary generation failed; session remains protected: {exc}"
+            )
+            raise NativePipelineIncompleteError("summary generation failed") from exc
+
+    def review(result: Path) -> Path | None:
+        from scarecrow.session import PHASE_REVIEW
+        from scarecrow.summarizer import (
+            apply_targeted_edits,
+            render_html_and_pdf_from_disk,
+        )
+        from scarecrow.summary_review import review_summary_with_decision
+        from scarecrow.task_review import review_tasks_with_decision
+
+        session.stamp_active_phase(PHASE_REVIEW)
+
+        def regenerate(rounds: list[str]) -> Path | None:
+            return apply_targeted_edits(
+                session_dir,
+                rounds,
+                obsidian_dir=cfg.OBSIDIAN_VAULT_DIR,
+                progress_callback=progress_callback,
+            )
+
+        edited = review_summary_with_decision(
+            result, request_decision=request_decision, regenerate_fn=regenerate
+        )
+        tasks_rewritten = review_tasks_with_decision(
+            session_dir, result, request_decision=request_decision
+        )
+        render_html_and_pdf_from_disk(
+            session_dir,
+            obsidian_dir=(
+                cfg.OBSIDIAN_VAULT_DIR if edited or tasks_rewritten else None
+            ),
+            output_name=result.name,
+            progress_callback=progress_callback,
+        )
+        return result
+
+    cached_events: list[dict] = []
+
+    def resumable_compress() -> None:
+        if "compress" not in completed:
+            compress()
+            mark_completed("compress")
+
+    def resumable_diarize() -> tuple[bool, list[dict], float]:
+        nonlocal cached_events
+        if "diarize" in completed:
+            from scarecrow.diarizer import read_events
+
+            transcript = session_dir / "transcript.jsonl"
+            cached_events = read_events(transcript) if transcript.exists() else []
+            return True, cached_events, 0.0
+        result = diarize()
+        cached_events = result[1]
+        mark_completed("diarize")
+        return result
+
+    def resumable_speaker_review(events: list[dict]) -> None:
+        if "speaker_review" not in completed:
+            speaker_review(events)
+            mark_completed("speaker_review")
+
+    def resumable_summarize() -> Path | None:
+        existing = session_dir / "summary.md"
+        if "summarize" in completed:
+            if not existing.exists():
+                raise NativePipelineIncompleteError(
+                    "summary checkpoint exists without summary.md"
+                )
+            return existing
+        result = summarize()
+        if result is not None:
+            mark_completed("summarize")
+        return result
+
+    def resumable_review(result: Path) -> Path | None:
+        if "review" not in completed:
+            result = review(result) or result
+            mark_completed("review")
+        return result
+
+    return run_post_session_pipeline(
+        session_dir,
+        progress_callback=progress_callback,
+        summarize_fn=resumable_summarize,
+        compress_fn=resumable_compress,
+        diarize_fn=resumable_diarize,
+        speaker_review_hook=resumable_speaker_review,
+        review_fn=resumable_review,
+    )
 
 
 def run_summary_task_review(

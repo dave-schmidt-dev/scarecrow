@@ -26,6 +26,10 @@
 	<string>$(SCARECROW_BRIDGE_LAUNCHER)</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Scarecrow connects directly to the one iPhone you explicitly pair on your local network.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Scarecrow records the microphone you explicitly start for local transcription.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Scarecrow captures system audio only while you explicitly record a local session.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_scarecrow-pair._tcp</string>

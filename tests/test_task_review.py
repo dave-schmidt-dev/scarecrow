@@ -6,11 +6,16 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
+from scarecrow.native_runtime import DecisionKind, DecisionResult
+from scarecrow.pipeline import NativePipelineIncompleteError
 from scarecrow.task_review import (
     _refine_tasks_with_feedback,
     collect_task_candidates,
     load_reviewed_tasks,
     prompt_for_task_review,
+    review_tasks_with_decision,
     rewrite_summary_action_items,
     save_task_review,
 )
@@ -146,6 +151,44 @@ def test_prompt_for_task_review_persists_selection_and_additions(
 def test_save_task_review_can_persist_empty_review(tmp_path: Path) -> None:
     save_task_review(tmp_path, [])
     assert load_reviewed_tasks(tmp_path) == []
+
+
+def test_typed_task_review_rejection_raises_pipeline_incomplete_error(
+    tmp_path: Path,
+) -> None:
+    summary = tmp_path / "summary.md"
+    summary.write_text("## Summary\n\nDraft.\n", encoding="utf-8")
+
+    def reject(_kind, _prompt, **_kwargs):
+        return DecisionResult(
+            "task-review",
+            DecisionKind.TASK,
+            "reject",
+            accepted=False,
+        )
+
+    with pytest.raises(NativePipelineIncompleteError, match="not accepted"):
+        review_tasks_with_decision(
+            tmp_path,
+            summary,
+            request_decision=reject,
+        )
+
+
+def test_typed_task_review_uses_newline_replacement_note(tmp_path: Path) -> None:
+    summary = tmp_path / "summary.md"
+    summary.write_text("## Summary\n\nDraft.\n", encoding="utf-8")
+
+    def replace(_kind, _prompt, **_kwargs):
+        return DecisionResult(
+            "task-review",
+            DecisionKind.TASK,
+            "replace",
+            note="First replacement\nSecond replacement",
+        )
+
+    assert review_tasks_with_decision(tmp_path, summary, request_decision=replace)
+    assert load_reviewed_tasks(tmp_path) == ["First replacement", "Second replacement"]
 
 
 def test_refine_tasks_with_feedback_injects_permanent_context(

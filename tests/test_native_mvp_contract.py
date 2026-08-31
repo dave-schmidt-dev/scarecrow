@@ -17,6 +17,7 @@ DESIGN = SHARED_DIR / "ScarecrowDesign.swift"
 SHARED_TESTS = ROOT / "native" / "ScarecrowSharedTests" / "ScarecrowSharedTests.swift"
 PROJECT = ROOT / "native" / "ScarecrowMVP.xcodeproj" / "project.pbxproj"
 GATE = ROOT / "scripts" / "native_mvp_gate.py"
+NATIVE_BRIDGE_LAUNCHER = ROOT / "scripts" / "native_bridge_launch.sh"
 CONTRACT_DOC = ROOT / "docs" / "native" / "mvp-cloudkit-contract.md"
 INVARIANTS_DOC = ROOT / "INVARIANTS.md"
 README_DOC = ROOT / "README.md"
@@ -183,6 +184,15 @@ def test_native_brand_assets_are_owned_and_catalog_complete() -> None:
     assert "mac-small-master" not in generator
     assert generator.count("-strip") >= 3
     assert "for size in 16 32 64 128 256 512 1024" in generator
+
+
+def test_native_bridge_launcher_uses_system_signed_arm64_transport() -> None:
+    """The repository launcher must force the native bridge through arm64 Python."""
+    launcher = NATIVE_BRIDGE_LAUNCHER.read_text()
+    assert (
+        'exec /usr/bin/arch -arm64 "$PYTHON" -m scarecrow.native_bridge '
+        '--socket "$SOCKET_PATH" "$@"'
+    ) in launcher
 
 
 def test_shared_contract_symbols() -> None:
@@ -856,7 +866,9 @@ def test_mac_library_location_picker_and_reconfiguration_contract() -> None:
     assert "nearby.reconfigure(recordingsDirectory: directory)" in app
     assert "await model.reconfigure(recordingsDirectory: directory)" in app
     assert "func reconfigure(recordingsDirectory: URL) async" in bridge
-    assert "child.environment = bridgeEnvironment" in bridge
+    assert "return try dependencies.launch(" in bridge
+    assert 'Array(bridgeCommand.dropFirst()) + ["--socket", socketPath],' in bridge
+    assert "bridgeEnvironment)" in bridge
     assert "SCARECROW_DEFAULT_RECORDINGS_DIR" in bridge
 
 
@@ -1059,6 +1071,9 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert capture_screen.count("recorderRecovery") == 1
     assert "model.showsConnectionProgress" in capture_screen
     assert "recorderConnectionStatus" in capture_screen
+    assert "else if let error = model.errorMessage" in capture_screen
+    assert "recorderActionError(error)" in capture_screen
+    assert 'accessibilityIdentifier("scarecrow.recorder.action-error")' in content_view
     assert "model.annotationNotice" in capture_screen
     assert "annotationStatusNotice" in capture_screen
     assert ".frame(maxHeight: .infinity)" in capture_screen
@@ -1178,9 +1193,24 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     bridge = bridge_path.read_text()
     python_bridge = (ROOT / "scarecrow" / "native_bridge.py").read_text()
     assert "heartbeatInterval" in bridge
-    assert "startHeartbeat(for:" in bridge
-    assert "stopHeartbeat()" in bridge
-    assert "reapBridgeProcess(child)" in bridge
+    assert "private func monitorConnection(" in bridge
+    assert (
+        "var nextHeartbeatAt = dependencies.now().addingTimeInterval(heartbeatInterval)"
+        in bridge
+    )
+    assert "var pendingHeartbeat: (requestID: String, deadline: Date)?" in bridge
+    assert (
+        "let readDeadline = min("
+        "nextHeartbeatAt, pendingHeartbeat?.deadline ?? nextHeartbeatAt)"
+    ) in bridge
+    assert (
+        "let readTimeout = max("
+        "0.001, readDeadline.timeIntervalSince(dependencies.now()))" in bridge
+    )
+    assert "transport.readFrame(timeout: readTimeout)" in bridge
+    assert "transport.readFrame(timeout: heartbeatInterval)" not in bridge
+    assert "await Self.reap(child, sleep: dependencies.sleep)" in bridge
+    assert "private static func reap(" in bridge
     assert "SIGKILL" in bridge
     assert "waitUntilExit()" not in bridge
     assert "DEFAULT_CLIENT_IDLE_TIMEOUT = 30.0" in python_bridge
@@ -1253,6 +1283,8 @@ def test_public_app_and_paired_device_names_hide_internal_identifiers() -> None:
 
     for key in ("CFBundleName", "CFBundleDisplayName"):
         assert f"<key>{key}</key>\n\t<string>Scarecrow</string>" in mac_plist
+    for key in ("NSMicrophoneUsageDescription", "NSAudioCaptureUsageDescription"):
+        assert f"<key>{key}</key>\n\t<string>" in mac_plist
     assert (
         "<key>CFBundleExecutable</key>\n\t<string>$(EXECUTABLE_NAME)</string>"
         in mac_plist

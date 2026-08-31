@@ -4,6 +4,92 @@ import Darwin
 import Network
 import ScarecrowShared
 
+enum ScarecrowNearbyReceiverRuntime {
+    enum DiagnosticBoundary: String, Sendable {
+        case connectionReady = "connection_ready"
+        case authenticatedHello = "authenticated_hello"
+        case durableReceipt = "durable_receipt"
+        case transfer
+    }
+
+    enum DiagnosticEvent: Sendable {
+        case connectionReady
+        case authenticatedHello
+        case durableReceipt
+        case failed(DiagnosticBoundary)
+    }
+
+    struct Diagnostic: Equatable, Sendable {
+        let level: ScarecrowLogLevel
+        let category: String
+        let message: String
+    }
+
+    static func diagnostic(
+        _ event: DiagnosticEvent,
+        elapsedMilliseconds: UInt64
+    ) -> Diagnostic {
+        let level: ScarecrowLogLevel
+        let boundary: DiagnosticBoundary
+        let outcome: String
+        switch event {
+        case .connectionReady:
+            level = .notice; boundary = .connectionReady; outcome = "succeeded"
+        case .authenticatedHello:
+            level = .notice; boundary = .authenticatedHello; outcome = "succeeded"
+        case .durableReceipt:
+            level = .notice; boundary = .durableReceipt; outcome = "sent"
+        case .failed(let failedBoundary):
+            level = .error; boundary = failedBoundary; outcome = "failed"
+        }
+        return .init(
+            level: level,
+            category: ScarecrowLogCategory.outbox,
+            message: "boundary=\(boundary.rawValue) outcome=\(outcome) elapsed_ms=\(elapsedMilliseconds)")
+    }
+
+    static func awaitBoundedSend(
+        timeout: TimeInterval,
+        phase: String,
+        queue: DispatchQueue,
+        cancel: @escaping @Sendable () -> Void,
+        start: @escaping @Sendable (@escaping @Sendable (Error?) -> Void) -> Void
+    ) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            final class State: @unchecked Sendable {
+                let lock = NSLock()
+                var done = false
+            }
+            let state = State()
+            let timer = DispatchWorkItem {
+                if state.lock.withLock({ guard !state.done else { return false }; state.done = true; return true }) {
+                    cancel()
+                    continuation.resume(throwing: ScarecrowNearbyError.timeout(phase))
+                }
+            }
+            start { error in
+                guard state.lock.withLock({ guard !state.done else { return false }; state.done = true; return true }) else { return }
+                timer.cancel()
+                if let error {
+                    _ = error
+                    continuation.resume(throwing: ScarecrowNearbyError.invalidFrame("send failed"))
+                } else {
+                    continuation.resume()
+                }
+            }
+            queue.asyncAfter(deadline: .now() + max(0.001, timeout), execute: timer)
+        }
+    }
+
+    static func receiptSendTimeout(
+        deadline: inout ScarecrowNearbyTransferDeadline,
+        now: Date = Date()
+    ) throws -> TimeInterval {
+        deadline.noteActivity(at: now)
+        return try deadline.remaining(at: now, handshake: false)
+    }
+}
+
 /// Finite, user-started Bonjour pairing window. Pairing uses ephemeral ECDH;
 /// the displayed SAS authenticates the exchange but is never used as a key.
 public final class ScarecrowNearbyPairingServer: @unchecked Sendable {
@@ -279,12 +365,16 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
             connectionLimiter.release(token)
         }
         var transferStage: URL?
+        let attemptStartedAt = DispatchTime.now().uptimeNanoseconds
+        var diagnosticStage: ScarecrowNearbyReceiverRuntime.DiagnosticBoundary = .connectionReady
         do {
             var deadline = ScarecrowNearbyTransferDeadline()
             try await ready(connection, timeout: deadline.remaining(handshake: true))
+            log(.connectionReady, since: attemptStartedAt)
+            diagnosticStage = .authenticatedHello
             try ScarecrowNearbyTLSProfile.validate(
                 metadata: connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata)
-            onStatus("Authenticating paired iPhone")
+            onStatus("Verifying paired iPhone")
             let helloFrame = try await receiveFrame(
                 on: connection,
                 timeout: deadline.remaining(handshake: true),
@@ -318,7 +408,13 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
                 nonce: localNonce,
                 peerNonce: phoneHello.nonce,
                 transcriptDigest: pair.pairingTranscriptDigest)
-            try await sendFrame(.init(kind: .hello, sequence: 0, payload: try encode(hello)), on: connection)
+            try await sendFrame(
+                .init(kind: .hello, sequence: 0, payload: try encode(hello)),
+                on: connection,
+                timeout: deadline.remaining(handshake: true),
+                timeoutPhase: "handshake")
+            log(.authenticatedHello, since: attemptStartedAt)
+            diagnosticStage = .transfer
 
             let headerFrame = try await receiveFrame(
                 on: connection,
@@ -404,7 +500,12 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
                         sessionID: receipt.sessionID,
                         receiptDigest: try receipt.receiptDigest(),
                         receipt: receiptData)
-                    try await sendFrame(.init(kind: .receipt, sequence: sequence, payload: try encode(envelope)), on: connection)
+                    try await sendFrame(
+                        .init(kind: .receipt, sequence: sequence, payload: try encode(envelope)),
+                        on: connection,
+                        timeout: ScarecrowNearbyReceiverRuntime.receiptSendTimeout(deadline: &deadline),
+                        timeoutPhase: "idle transfer")
+                    log(.durableReceipt, since: attemptStartedAt)
                     try? FileManager.default.removeItem(at: stage)
                     transferStage = nil
                     onStatus("Direct recording committed")
@@ -416,8 +517,20 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
             }
         } catch {
             if let transferStage { try? FileManager.default.removeItem(at: transferStage) }
+            log(.failed(diagnosticStage), since: attemptStartedAt)
             onStatus("Direct transfer failed; iCloud retry remains available")
         }
+    }
+
+    private func log(_ event: ScarecrowNearbyReceiverRuntime.DiagnosticEvent, since startedAt: UInt64) {
+        let diagnostic = ScarecrowNearbyReceiverRuntime.diagnostic(
+            event,
+            elapsedMilliseconds: Self.elapsedMilliseconds(since: startedAt))
+        ScarecrowLog.shared.log(diagnostic.level, diagnostic.category, diagnostic.message)
+    }
+
+    private static func elapsedMilliseconds(since startedAt: UInt64) -> UInt64 {
+        (DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000
     }
 
     private func ready(_ connection: NWConnection, timeout: TimeInterval) async throws {
@@ -448,14 +561,21 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
         }
     }
 
-    private func sendFrame(_ frame: ScarecrowNearbyFrame, on connection: NWConnection) async throws {
+    private func sendFrame(
+        _ frame: ScarecrowNearbyFrame,
+        on connection: NWConnection,
+        timeout: TimeInterval,
+        timeoutPhase: String
+    ) async throws {
         let data = try ScarecrowNearbyFrameCodec.encode(frame)
-        try await withCheckedThrowingContinuation { continuation in
-            connection.send(content: data, completion: .contentProcessed { error in
-                if error == nil { continuation.resume() }
-                else { continuation.resume(throwing: ScarecrowNearbyError.invalidFrame("send failed")) }
+        try await ScarecrowNearbyReceiverRuntime.awaitBoundedSend(
+            timeout: timeout,
+            phase: timeoutPhase,
+            queue: queue,
+            cancel: { connection.cancel() },
+            start: { completion in
+                connection.send(content: data, completion: .contentProcessed(completion))
             })
-        }
     }
 
     private func receiveFrame(

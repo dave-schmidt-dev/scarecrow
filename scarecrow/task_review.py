@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from scarecrow import config
+from scarecrow.pipeline import NativePipelineIncompleteError
 
 TASK_REVIEW_FILENAME = "task_review.json"
 
@@ -119,6 +120,56 @@ def rewrite_summary_action_items(summary_path: Path, tasks: list[str]) -> None:
     else:
         summary_text += "\n"
     summary_path.write_text(summary_text, encoding="utf-8")
+
+
+def review_tasks_with_decision(
+    session_dir: Path,
+    summary_path: Path,
+    *,
+    request_decision,
+) -> bool:
+    """Review tasks through the typed bridge decision surface."""
+    candidates = collect_task_candidates(session_dir, summary_path)
+    result = request_decision(
+        "task",
+        "Review action items",
+        request_id="task-review",
+        options=("accept", "replace"),
+        context={"tasks": [item["text"] for item in candidates]},
+    )
+    if result is None:
+        raise NativePipelineIncompleteError("task decision timed out")
+    if not result.accepted:
+        raise NativePipelineIncompleteError("task review was not accepted")
+    value = result.value
+    if isinstance(value, dict):
+        raw_tasks = value.get("tasks")
+    elif isinstance(value, list):
+        raw_tasks = value
+    elif str(value).casefold() == "replace":
+        raw_tasks = result.note.splitlines() if result.note else []
+        if not any(str(item).strip() for item in raw_tasks):
+            raise NativePipelineIncompleteError("task replacement requires text")
+    else:
+        raw_tasks = None
+    tasks = (
+        [str(item).strip() for item in raw_tasks if str(item).strip()]
+        if isinstance(raw_tasks, list)
+        else [str(item["text"]) for item in candidates]
+    )
+    rewrite_summary_action_items(summary_path, tasks)
+    save_task_review(
+        session_dir,
+        [
+            {
+                "text": text,
+                "normalized": _normalize_action_item(text),
+                "sources": ["reviewed"],
+            }
+            for text in tasks
+        ],
+    )
+    return True
 
 
 def _collect_feedback_lines(

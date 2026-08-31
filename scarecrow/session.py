@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import json
 import logging
 import os
 import re
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -77,6 +79,16 @@ def read_active_marker(session_dir: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def _atomic_active_marker(path: Path, data: dict) -> None:
+    """Durably replace one active marker without exposing partial JSON."""
+    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with temp.open("w", encoding="utf-8") as handle:
+        json.dump(data, handle, sort_keys=True, separators=(",", ":"))
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temp, path)
+
+
 def session_awaits_decision(session_dir: Path) -> bool:
     """True when a durable native decision, not background work, owns it."""
     marker = read_active_marker(session_dir)
@@ -97,7 +109,8 @@ def session_is_live(session_dir: Path) -> bool:
     cannot positively prove is dead. A missing marker is not live. A
     readable but malformed marker (truncated JSON, bad UTF-8, missing or
     non-positive PID) keeps the historical "not live" answer so recovery
-    can still surface a damaged leftover.
+    can still surface a damaged leftover. Mutation methods independently fail
+    closed and will not overwrite or delete such a marker.
 
     This is the canonical implementation for INV-5; ``scripts/report.py``
     and ``scripts/cleanup.py`` re-export it rather than defining their
@@ -116,7 +129,7 @@ def session_is_live(session_dir: Path) -> bool:
     except OSError:
         return True  # exists but unreadable → protect
     except ValueError:
-        return False  # malformed UTF-8
+        return False  # malformed UTF-8 → interrupted/recoverable
 
     try:
         data = json.loads(raw)
@@ -310,6 +323,10 @@ class Session:
         self._session_dir = session_dir
 
         self._transcript_file = None
+        # Every canonical session mutation shares this lock.  In particular,
+        # rename/finalize can never close the JSONL handle between an
+        # append's write and flush.
+        self._mutation_lock = threading.RLock()
         self._finalized = False
         self._write_failed: bool = False
         self._pending_name: str | None = None
@@ -326,14 +343,25 @@ class Session:
             marker = {
                 "pid": os.getpid(),
                 "start": now.isoformat(timespec="seconds"),
+                "owner": "local-capture",
             }
             create_time = _this_process_create_time()
             if create_time is not None:
                 marker["create_time"] = create_time
-            self.active_marker_path.write_text(
-                json.dumps(marker),
-                encoding="utf-8",
-            )
+            _atomic_active_marker(self.active_marker_path, marker)
+
+    @classmethod
+    def open_existing(cls, session_dir: Path) -> Session:
+        """Open a durably closed session without creating or appending files."""
+        instance = cls.__new__(cls)
+        instance._session_dir = Path(session_dir)
+        instance._transcript_file = None
+        instance._mutation_lock = threading.RLock()
+        instance._finalized = True
+        instance._write_failed = False
+        instance._pending_name = None
+        instance._pending_slug = None
+        return instance
 
     @property
     def session_dir(self) -> Path:
@@ -384,19 +412,40 @@ class Session:
 
     def append_event(self, event: dict) -> None:
         """Appends a JSON event to transcript.jsonl, flushes immediately."""
-        if self._finalized or self._write_failed:
-            return
-        try:
+        with self._mutation_lock:
+            if self._finalized or self._write_failed:
+                return
+            try:
+                if self._transcript_file is None:
+                    self._transcript_file = self.transcript_path.open(
+                        "a", encoding="utf-8"
+                    )
+                self._transcript_file.write(json.dumps(event) + "\n")
+                self._transcript_file.flush()
+            except (OSError, ValueError):
+                log.exception("Failed to write to transcript file")
+                self._write_failed = True
+
+    def force_flush(self) -> None:
+        """Durably flush the current JSONL handle without finalizing it."""
+        with self._mutation_lock:
+            if self._write_failed:
+                raise OSError("session transcript is unavailable")
             if self._transcript_file is None:
-                self._transcript_file = self.transcript_path.open("a", encoding="utf-8")
-            self._transcript_file.write(json.dumps(event) + "\n")
-            self._transcript_file.flush()
-        except OSError:
-            log.exception("Failed to write to transcript file")
-            self._write_failed = True
+                return
+            try:
+                self._transcript_file.flush()
+                os.fsync(self._transcript_file.fileno())
+            except (OSError, ValueError) as exc:
+                self._write_failed = True
+                raise OSError("could not flush session transcript") from exc
 
     def rename(self, name: str) -> None:
         """Rename the session directory by appending a slugified name."""
+        with self._mutation_lock:
+            self._rename_locked(name)
+
+    def _rename_locked(self, name: str) -> None:
         slug = self._slugify(name)
         if not slug:
             return
@@ -448,11 +497,12 @@ class Session:
         stacking, mirroring ``rename()``'s "twice replaces the slug"
         behavior.
         """
-        slug = self._slugify(name)
-        if not slug:
-            return
-        self._pending_name = name
-        self._pending_slug = slug
+        with self._mutation_lock:
+            slug = self._slugify(name)
+            if not slug:
+                return
+            self._pending_name = name
+            self._pending_slug = slug
 
     def finalize_rename(self) -> None:
         """Apply a name set via ``set_pending_name()``, moving the session
@@ -466,6 +516,10 @@ class Session:
         ``.active`` marker — and therefore leave the directory alone — for
         the duration of the move.
         """
+        with self._mutation_lock:
+            self._finalize_rename_locked()
+
+    def _finalize_rename_locked(self) -> None:
         if self._pending_slug is None:
             return
         slug = self._pending_slug
@@ -663,10 +717,11 @@ class Session:
         ``release_active_marker()`` once phase-2 has actually completed (or
         been skipped for good, e.g. a discard).
         """
-        self._finalized = True
-        if self._transcript_file is not None:
-            self._transcript_file.close()
-            self._transcript_file = None
+        with self._mutation_lock:
+            self._finalized = True
+            if self._transcript_file is not None:
+                self._transcript_file.close()
+                self._transcript_file = None
 
     def stamp_active_phase(self, phase: str) -> None:
         """Record which phase-2 stage is starting, in the ``.active`` marker.
@@ -681,20 +736,109 @@ class Session:
         ``start``, and ``create_time`` so ``session_is_live()`` — and therefore
         INV-5's protection of this directory — keeps working across the rewrite.
         """
-        data = read_active_marker(self.active_marker_path.parent) or {}
-        if "create_time" not in data:
-            create_time = _this_process_create_time()
-            if create_time is not None:
-                data["create_time"] = create_time
-        data.update(
-            {
-                "pid": data.get("pid", os.getpid()),
-                "phase": phase,
-                "phase_start": datetime.now().isoformat(timespec="seconds"),
-            }
-        )
-        with contextlib.suppress(OSError, TypeError, ValueError):
-            self.active_marker_path.write_text(json.dumps(data), encoding="utf-8")
+        with self._mutation_lock:
+            marker_exists = self.active_marker_path.exists()
+            data = read_active_marker(self.active_marker_path.parent)
+            if marker_exists and data is None:
+                return
+            data = data or {}
+            if data.get("owner") not in {None, "local-capture"}:
+                return
+            if "create_time" not in data:
+                create_time = _this_process_create_time()
+                if create_time is not None:
+                    data["create_time"] = create_time
+            data.update(
+                {
+                    "pid": data.get("pid", os.getpid()),
+                    "phase": phase,
+                    "phase_start": datetime.now().isoformat(timespec="seconds"),
+                }
+            )
+            with contextlib.suppress(OSError, TypeError, ValueError):
+                _atomic_active_marker(self.active_marker_path, data)
+
+    def adopt_stale_active_marker(self, expected_marker: dict) -> bool:
+        """Atomically adopt one unchanged, stale local-capture marker.
+
+        Recovery callers must pass the marker they inspected while selecting
+        the session.  Adoption fails closed if that marker is live, malformed,
+        unreadable, or changed before the atomic replacement.  Only the
+        process identity fields are replaced; phase, checkpoint, and unknown
+        metadata remain intact.
+        """
+        with self._mutation_lock:
+            path = self.active_marker_path
+            claim_path = path.with_name(".active.claim.lock")
+            try:
+                claim_handle = claim_path.open("a+")
+            except OSError:
+                return False
+            with claim_handle:
+                try:
+                    # The sidecar inode is stable: contenders lock it rather
+                    # than the marker inode replaced by successful adoption.
+                    # The kernel releases this advisory claim on close or
+                    # process death.
+                    fcntl.flock(claim_handle.fileno(), fcntl.LOCK_EX)
+                    original_raw = path.read_text(encoding="utf-8")
+                    data = json.loads(original_raw)
+                except (OSError, ValueError, json.JSONDecodeError):
+                    return False
+                try:
+                    if not isinstance(data, dict) or data != expected_marker:
+                        return False
+                    if data.get("owner") != "local-capture" or session_is_live(
+                        self.session_dir
+                    ):
+                        return False
+                    create_time = _this_process_create_time()
+                    if create_time is None:
+                        return False
+
+                    adopted = dict(data)
+                    adopted["pid"] = os.getpid()
+                    adopted["create_time"] = create_time
+                    temp = path.with_name(f".{path.name}.{os.getpid()}.adopt.tmp")
+                    try:
+                        with temp.open("x", encoding="utf-8") as handle:
+                            json.dump(
+                                adopted,
+                                handle,
+                                sort_keys=True,
+                                separators=(",", ":"),
+                            )
+                            handle.flush()
+                            os.fsync(handle.fileno())
+                        # Revalidate under the stable cross-process claim.
+                        if path.read_text(encoding="utf-8") != original_raw:
+                            return False
+                        os.replace(temp, path)
+                    except (FileExistsError, OSError, TypeError, ValueError):
+                        return False
+                    finally:
+                        with contextlib.suppress(OSError):
+                            temp.unlink(missing_ok=True)
+                    return session_is_live(self.session_dir)
+                finally:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(claim_handle.fileno(), fcntl.LOCK_UN)
+
+    def update_active_metadata(self, **updates: object) -> bool:
+        """Atomically update a truthful local marker, preserving unknown keys."""
+        with self._mutation_lock:
+            marker_exists = self.active_marker_path.exists()
+            data = read_active_marker(self.active_marker_path.parent)
+            if not marker_exists or data is None:
+                return False
+            if data.get("owner") not in {None, "local-capture"}:
+                return False
+            data.update(updates)
+            try:
+                _atomic_active_marker(self.active_marker_path, data)
+            except (OSError, TypeError, ValueError):
+                return False
+            return True
 
     def release_active_marker(self) -> None:
         """Removes the ``.active`` liveness marker.
@@ -706,5 +850,10 @@ class Session:
         (``scripts/cleanup.py``, ``scripts/report.py``) move or roll up a
         session that's still being written to (INV-5).
         """
-        with contextlib.suppress(OSError):
+        with self._mutation_lock, contextlib.suppress(OSError):
+            if not self.active_marker_path.exists():
+                return
+            marker = read_active_marker(self.active_marker_path.parent)
+            if marker is None or marker.get("owner") not in {None, "local-capture"}:
+                return
             self.active_marker_path.unlink(missing_ok=True)

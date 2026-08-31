@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-import ScarecrowMac
+@testable import ScarecrowMac
 
 final class ScarecrowBridgeClientTests: XCTestCase {
     func testHelloUsesExactVersionedProtocol() throws {
@@ -28,84 +28,14 @@ final class ScarecrowBridgeClientTests: XCTestCase {
             from: Data(#"{"type":"event","event":"status"}"#.utf8)))
     }
 
-    @MainActor
-    func testHeartbeatMonitorAcceptsTimelyMatchingPongAndRejectsStaleOrWrongPongs() {
-        let monitor = ScarecrowBridgeHeartbeatMonitor(timeout: 2)
-        let sentAt = Date(timeIntervalSince1970: 100)
-        monitor.markSent(requestID: "hb-1", at: sentAt)
-
-        XCTAssertTrue(monitor.awaitingResponse)
-        XCTAssertFalse(monitor.hasTimedOut(at: Date(timeIntervalSince1970: 101)))
-        XCTAssertFalse(monitor.markPong(requestID: "hb-other", at: Date(timeIntervalSince1970: 101)))
-        XCTAssertTrue(monitor.markPong(requestID: "hb-1", at: Date(timeIntervalSince1970: 101)))
-        XCTAssertFalse(monitor.awaitingResponse)
-        XCTAssertFalse(monitor.hasTimedOut(at: Date(timeIntervalSince1970: 500)))
-    }
-
-    @MainActor
-    func testHeartbeatMonitorTimesOutUnacknowledgedPong() {
-        let monitor = ScarecrowBridgeHeartbeatMonitor(timeout: 2)
-        monitor.markSent(requestID: "hb-1", at: Date(timeIntervalSince1970: 100))
-
-        XCTAssertFalse(monitor.hasTimedOut(at: Date(timeIntervalSince1970: 101.9)))
-        XCTAssertTrue(monitor.hasTimedOut(at: Date(timeIntervalSince1970: 102)))
-    }
-
-    @MainActor
-    func testHeartbeatSchedulerTimesOutOneOutstandingRequestAfterMultipleIntervals() async {
-        let scheduler = ScarecrowBridgeHeartbeatScheduler()
-        let failure = XCTestExpectation(description: "heartbeat timeout")
-        let monitor = ScarecrowBridgeHeartbeatMonitor(timeout: 0.025)
-        var tickCount = 0
-        var logicalNow = Date(timeIntervalSince1970: 0)
-
-        scheduler.start(interval: 0.01, tick: {
-            tickCount += 1
-            logicalNow = logicalNow.addingTimeInterval(0.01)
-            let now = logicalNow
-            if monitor.hasTimedOut(at: now) {
-                throw ScarecrowBridgeClientError.unavailable("heartbeat timeout")
-            }
-            guard !monitor.awaitingResponse else { return }
-            monitor.markSent(requestID: "hb-1", at: now)
-        }, onFailure: { _ in
-            failure.fulfill()
-        })
-
-        await fulfillment(of: [failure], timeout: 1)
-        XCTAssertGreaterThanOrEqual(tickCount, 3)
-        XCTAssertFalse(scheduler.isRunning)
-    }
-
-    @MainActor
-    func testHeartbeatSchedulerForwardsFailureToReconnectPath() async throws {
-        let scheduler = ScarecrowBridgeHeartbeatScheduler()
-        let failure = XCTestExpectation(description: "heartbeat failure")
-        var received: Error?
-        scheduler.start(interval: 0.01, tick: {
-            throw ScarecrowBridgeClientError.unavailable("heartbeat timeout")
-        }, onFailure: { error in
-            received = error
-            failure.fulfill()
-        })
-
-        await fulfillment(of: [failure], timeout: 1)
-        XCTAssertEqual(received as? ScarecrowBridgeClientError, .unavailable("heartbeat timeout"))
-        XCTAssertFalse(scheduler.isRunning)
-    }
-
-    @MainActor
-    func testHeartbeatSchedulerTicksAndStopsDeterministically() async throws {
-        let scheduler = ScarecrowBridgeHeartbeatScheduler()
-        var tickCount = 0
-        scheduler.start(interval: 0.01) { tickCount += 1 }
-        try await Task.sleep(for: .milliseconds(55))
-        XCTAssertGreaterThanOrEqual(tickCount, 3)
-        scheduler.stop()
-        XCTAssertFalse(scheduler.isRunning)
-        let stoppedCount = tickCount
-        try await Task.sleep(for: .milliseconds(30))
-        XCTAssertEqual(tickCount, stoppedCount)
+    func testHelloAcknowledgementRequiresExactProtocolAndVersion() {
+        XCTAssertTrue(ScarecrowBridgeFrameParser.validatesHelloAcknowledgement(
+            Data(#"{"protocol":"scarecrow.native.bridge","version":1,"type":"hello_ack"}"#.utf8)))
+        XCTAssertFalse(ScarecrowBridgeFrameParser.validatesHelloAcknowledgement(
+            Data(#"{"protocol":"other","version":1,"type":"hello_ack"}"#.utf8)))
+        XCTAssertFalse(ScarecrowBridgeFrameParser.validatesHelloAcknowledgement(
+            Data(#"{"protocol":"scarecrow.native.bridge","version":2,"type":"hello_ack"}"#.utf8)))
+        XCTAssertFalse(ScarecrowBridgeFrameParser.validatesHelloAcknowledgement(Data("not-json".utf8)))
     }
 
     func testParsesMeterTranscriptAndTypedDecisionEvents() throws {
@@ -119,8 +49,10 @@ final class ScarecrowBridgeClientTests: XCTestCase {
         XCTAssertEqual(transcript.text, "hello")
         XCTAssertEqual(transcript.source, "sys")
 
-        let decision = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(#"{"type":"event","event":"decision_request","state":"processing","payload":{"request_id":"r1","kind":"summary","prompt":"Keep it?","options":["yes","no"]}}"#.utf8)))
-        XCTAssertEqual(decision.decision, .init(id: "r1", kind: "summary", prompt: "Keep it?", options: ["yes", "no"]))
+        let decision = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(#"{"type":"event","event":"decision_request","state":"processing","payload":{"request_id":"r1","kind":"summary","prompt":"Keep it?","options":["yes","no"],"context":{"summary":"A real summary."}}}"#.utf8)))
+        XCTAssertEqual(decision.decision, .init(id: "r1", kind: "summary", prompt: "Keep it?", options: ["yes", "no"], summary: "A real summary."))
+        let taskDecision = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(#"{"type":"event","event":"decision_request","state":"processing","payload":{"request_id":"r2","kind":"task","prompt":"Review action items","options":["accept","replace"],"context":{"tasks":["Send recap","Follow up"]}}}"#.utf8)))
+        XCTAssertEqual(taskDecision.decision?.tasks, ["Send recap", "Follow up"])
     }
 
     func testCommandAndDecisionFramesMatchPythonBridgeShape() throws {
@@ -134,6 +66,170 @@ final class ScarecrowBridgeClientTests: XCTestCase {
         XCTAssertEqual(decision["request_id"] as? String, "d1")
         XCTAssertEqual(decision["kind"] as? String, "task")
         XCTAssertEqual(decision["accepted"] as? Bool, true)
+    }
+
+    func testDecisionFrameCarriesOptionalFeedbackNote() throws {
+        let request = ScarecrowBridgeDecisionRequest(id: "d2", kind: "summary", prompt: "Review", options: [])
+        let decision = try XCTUnwrap(JSONSerialization.jsonObject(with: ScarecrowBridgeFrameParser.decision(
+            request, value: "edit", accepted: true, note: "Make the conclusion shorter.")) as? [String: Any])
+        XCTAssertEqual(decision["note"] as? String, "Make the conclusion shorter.")
+        let withoutNote = try XCTUnwrap(JSONSerialization.jsonObject(with: ScarecrowBridgeFrameParser.decision(
+            request, value: "accept", accepted: true)) as? [String: Any])
+        XCTAssertNil(withoutNote["note"])
+    }
+
+    func testAudioControlFramesUseRuntimeNativeBooleanAndIntegerTypes() throws {
+        let mute = try XCTUnwrap(JSONSerialization.jsonObject(with: ScarecrowBridgeFrameParser.command(
+            "mute", payload: ["source": "mic", "muted": "true"], requestID: "m1")) as? [String: Any])
+        XCTAssertEqual((mute["payload"] as? [String: Any])?["muted"] as? Bool, true)
+        let input = try XCTUnwrap(JSONSerialization.jsonObject(with: ScarecrowBridgeFrameParser.command(
+            "switch_input", payload: ["device_id": "7"], requestID: "i1")) as? [String: Any])
+        XCTAssertEqual((input["payload"] as? [String: Any])?["device_id"] as? Int, 7)
+    }
+
+    func testNegotiatedCapabilitiesAndInputInventoryResponsesParse() throws {
+        let ack = Data(#"{"protocol":"scarecrow.native.bridge","version":1,"type":"hello_ack","capabilities":["commands","events"]}"#.utf8)
+        XCTAssertEqual(ScarecrowBridgeFrameParser.capabilities(fromHelloAcknowledgement: ack), ["commands", "events"])
+        let event = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(#"{"type":"response","ok":true,"state":"recording","payload":{"devices":[{"id":2,"name":"USB Mic"}]}}"#.utf8)))
+        XCTAssertEqual(event.name, "input_devices")
+        XCTAssertEqual(event.inputDevices, [.init(id: 2, name: "USB Mic")])
+    }
+
+    func testEmptyInputInventoryResponseClearsStaleDevices() throws {
+        let event = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
+            #"{"type":"response","ok":true,"state":"recording","payload":{"devices":[]}}"#.utf8)))
+        XCTAssertEqual(event.name, "input_devices")
+        XCTAssertEqual(event.inputDevices, [])
+    }
+
+    func testUnixSocketAddressLengthIncludesDarwinHeaderAndNullTerminatedPath() throws {
+        let pathByteCount = Array("/tmp/scarecrow.sock".utf8CString).count
+        let length = ScarecrowBridgeSocketAddress.length(pathByteCount: pathByteCount)
+        XCTAssertEqual(Int(try XCTUnwrap(length)), ScarecrowBridgeSocketAddress.headerLength + pathByteCount)
+        XCTAssertLessThanOrEqual(Int(try XCTUnwrap(length)), MemoryLayout<sockaddr_un>.size)
+        XCTAssertNotNil(ScarecrowBridgeSocketAddress.length(
+            pathByteCount: ScarecrowBridgeSocketAddress.pathCapacity))
+        XCTAssertNil(ScarecrowBridgeSocketAddress.length(
+            pathByteCount: ScarecrowBridgeSocketAddress.pathCapacity + 1))
+    }
+
+    func testUnsupportedCommandResponseRemainsPresentableWithoutDisconnectError() throws {
+        let event = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(#"{"type":"response","request_id":"c1","ok":false,"state":"recording","error_code":"unavailable","error":"not supported","payload":{}}"#.utf8)))
+        XCTAssertEqual(event.name, "command_error")
+        XCTAssertEqual(event.errorCode, "unavailable")
+        XCTAssertEqual(event.text, "not supported")
+        XCTAssertEqual(event.requestID, "c1")
+    }
+
+    @MainActor
+    func testStartUsesExtendedResponseTimeoutWithoutWeakeningOtherCommands() {
+        XCTAssertEqual(ScarecrowBridgeClient.responseTimeout(for: "start", defaultTimeout: 2), 30)
+        XCTAssertEqual(ScarecrowBridgeClient.responseTimeout(for: "pause", defaultTimeout: 2), 2)
+        XCTAssertEqual(ScarecrowBridgeClient.responseTimeout(for: "stop", defaultTimeout: 2), 2)
+        XCTAssertEqual(ScarecrowBridgeClient.responseTimeout(for: "start", defaultTimeout: 45), 45)
+    }
+
+    @MainActor
+    func testDefaultSocketConnectTimeoutAllowsDelayedAppParentBind() async {
+        let rig = BridgeLifecycleRig()
+        let bindDelay: TimeInterval = 2.1
+        rig.bindAfter = bindDelay
+        rig.transports = [BridgeTestTransport(clock: rig.clock, frames: [BridgeLifecycleRig.ack])]
+        let client = rig.makeClient(socketConnectTimeout: ScarecrowBridgeClient.defaultSocketConnectTimeout)
+
+        let states = await terminalStates(from: client)
+        let elapsed = rig.clock.value.timeIntervalSince1970 - 1_000
+
+        XCTAssertTrue(states.contains(.connected), "a bind just beyond the old two-second budget must connect")
+        XCTAssertGreaterThanOrEqual(elapsed, bindDelay)
+        XCTAssertLessThan(elapsed, ScarecrowBridgeClient.defaultSocketConnectTimeout)
+        XCTAssertFalse(states.contains {
+            if case .degraded(let diagnostic) = $0 {
+                return diagnostic.contains("error=socket-readiness-timeout")
+            }
+            return false
+        })
+    }
+
+    @MainActor
+    func testDefaultSocketConnectTimeoutStillFailsWhenChildNeverBinds() async {
+        let rig = BridgeLifecycleRig()
+        let client = rig.makeClient(socketConnectTimeout: ScarecrowBridgeClient.defaultSocketConnectTimeout)
+
+        let states = await terminalStates(from: client)
+        let elapsed = rig.clock.value.timeIntervalSince1970 - 1_000
+
+        XCTAssertEqual(states.last, .degraded(
+            "phase=socket-readiness error=socket-readiness-timeout elapsed_ms=5000"))
+        XCTAssertEqual(elapsed, ScarecrowBridgeClient.defaultSocketConnectTimeout, accuracy: 0.001)
+        XCTAssertFalse(states.contains(.connected))
+    }
+
+    @MainActor
+    func testResponseAwaiterCompletesOnlyAfterMatchingPersistedAcknowledgement() async throws {
+        let awaiter = ScarecrowBridgeResponseAwaiter()
+        let wait = Task { try await awaiter.wait(requestID: "decision-1", timeout: 1) {} }
+        await Task.yield()
+        XCTAssertFalse(awaiter.resolve(.init(requestID: "other", succeeded: true, message: nil, errorCode: nil)))
+        XCTAssertTrue(awaiter.resolve(.init(requestID: "decision-1", succeeded: true, message: nil, errorCode: nil)))
+        try await wait.value
+    }
+
+    @MainActor
+    func testResponseAwaiterThrowsServerRejection() async {
+        let awaiter = ScarecrowBridgeResponseAwaiter()
+        let wait = Task { try await awaiter.wait(requestID: "decision-2", timeout: 1) {} }
+        await Task.yield()
+        XCTAssertTrue(awaiter.resolve(.init(
+            requestID: "decision-2", succeeded: false, message: "not persisted", errorCode: "write_failed")))
+        do {
+            try await wait.value
+            XCTFail("server rejection must throw")
+        } catch {
+            XCTAssertEqual(error as? ScarecrowBridgeClientError, .commandFailed("not persisted"))
+        }
+    }
+
+    @MainActor
+    func testResponseAwaiterThrowsAfterFiniteTimeout() async {
+        let awaiter = ScarecrowBridgeResponseAwaiter()
+        do {
+            try await awaiter.wait(requestID: "decision-3", timeout: 0.01) {}
+            XCTFail("missing response must time out")
+        } catch {
+            XCTAssertEqual(error as? ScarecrowBridgeClientError, .commandFailed("Recorder response timed out."))
+        }
+    }
+
+    @MainActor
+    func testResponseAwaiterThrowsWhenDisconnectFailsPendingRequest() async {
+        let awaiter = ScarecrowBridgeResponseAwaiter()
+        let wait = Task { try await awaiter.wait(requestID: "decision-4", timeout: 1) {} }
+        await Task.yield()
+        awaiter.failAll(ScarecrowBridgeClientError.unavailable("disconnected"))
+        do {
+            try await wait.value
+            XCTFail("disconnect must fail pending response")
+        } catch {
+            XCTAssertEqual(error as? ScarecrowBridgeClientError, .unavailable("disconnected"))
+        }
+    }
+
+    @MainActor
+    func testResponseAwaiterRejectsDuplicateRequestIDWithoutReplacingFirstWait() async throws {
+        let awaiter = ScarecrowBridgeResponseAwaiter()
+        let first = Task { try await awaiter.wait(requestID: "decision-duplicate", timeout: 1) {} }
+        await Task.yield()
+        do {
+            try await awaiter.wait(requestID: "decision-duplicate", timeout: 1) {}
+            XCTFail("duplicate request ID must be rejected")
+        } catch {
+            XCTAssertEqual(error as? ScarecrowBridgeClientError, .commandFailed(
+                "A response for this request is already pending."))
+        }
+        XCTAssertTrue(awaiter.resolve(.init(
+            requestID: "decision-duplicate", succeeded: true, message: nil, errorCode: nil)))
+        try await first.value
     }
 
     func testLauncherAndSocketResolutionAreDeterministicAndNeverSystemPython() {
@@ -159,4 +255,415 @@ final class ScarecrowBridgeClientTests: XCTestCase {
         XCTAssertEqual(environment["PATH"], "/usr/bin")
         XCTAssertEqual(environment["SCARECROW_BRIDGE_SOCKET"], "/tmp/bridge.sock")
     }
+
+
+    @MainActor
+    func testLauncherUnavailableIsTypedAndDoesNotLaunch() async {
+        let rig = BridgeLifecycleRig()
+        rig.executable = false
+        let client = rig.makeClient()
+
+        let states = await terminalStates(from: client)
+
+        XCTAssertEqual(states, [.connecting, .degraded("phase=launcher-validation error=launcher-unavailable elapsed_ms=0")])
+        XCTAssertEqual(rig.launchCount, 0)
+    }
+
+    @MainActor
+    func testChildExitBeforeBindIncludesOnlyAllowlistedExitEvidence() async {
+        let rig = BridgeLifecycleRig()
+        rig.children = [BridgeTestChild(running: false, exitStatus: 17)]
+        let client = rig.makeClient()
+
+        let states = await terminalStates(from: client)
+
+        XCTAssertEqual(states.last, .degraded("phase=socket-readiness error=child-exited-before-bind exit=17 elapsed_ms=0"))
+        XCTAssertFalse(states.contains(.connected))
+    }
+
+    @MainActor
+    func testStaleSocketIsRefusedRatherThanTreatedAsReady() async {
+        let rig = BridgeLifecycleRig()
+        rig.endpointExists = true
+        let client = rig.makeClient()
+
+        let states = await terminalStates(from: client)
+
+        XCTAssertEqual(states.last, .degraded("phase=socket-readiness error=socket-refused elapsed_ms=50"))
+        XCTAssertFalse(states.contains(.connected))
+        XCTAssertEqual(rig.children.single?.terminateCount, 1)
+    }
+
+    @MainActor
+    func testMissingSocketUsesDistinctFiniteReadinessTimeout() async {
+        let rig = BridgeLifecycleRig()
+        let client = rig.makeClient()
+
+        let states = await terminalStates(from: client)
+
+        XCTAssertEqual(states.last, .degraded("phase=socket-readiness error=socket-readiness-timeout elapsed_ms=50"))
+        XCTAssertFalse(states.contains(.connected))
+    }
+
+    @MainActor
+    func testConnectedButSilentPeerUsesAcknowledgementDeadlineNotSocketDeadline() async {
+        let rig = BridgeLifecycleRig()
+        rig.transports = [BridgeTestTransport(clock: rig.clock)]
+        let client = rig.makeClient()
+
+        let states = await terminalStates(from: client)
+
+        XCTAssertEqual(states.last, .degraded("phase=acknowledgement error=acknowledgement-timeout elapsed_ms=70"))
+        XCTAssertFalse(states.contains(.connected))
+        XCTAssertEqual(rig.transports.single?.writeCount, 1, "hello is written before acknowledgement wait")
+    }
+
+    @MainActor
+    func testInvalidAcknowledgementNeverPublishesConnected() async {
+        let rig = BridgeLifecycleRig()
+        rig.transports = [BridgeTestTransport(clock: rig.clock, frames: [Data(#"{"type":"hello_ack","version":99}"#.utf8)])]
+        let client = rig.makeClient()
+
+        let states = await terminalStates(from: client)
+
+        XCTAssertEqual(states.last, .degraded("phase=acknowledgement error=acknowledgement-invalid elapsed_ms=0"))
+        XCTAssertFalse(states.contains(.connected))
+    }
+
+    @MainActor
+    func testStaleEndpointOwnershipAcknowledgementIsRejectedBeforeConnected() async {
+        let rig = BridgeLifecycleRig()
+        rig.transports = [
+            BridgeTestTransport(clock: rig.clock, frames: [Data(#"{"protocol":"scarecrow.native.bridge","version":1,"type":"hello_ack","owner_token":"stale-owner"}"#.utf8)]),
+            BridgeTestTransport(clock: rig.clock, frames: [BridgeLifecycleRig.ack]),
+        ]
+        let client = rig.makeClient()
+
+        let states = await terminalStates(from: client)
+
+        XCTAssertEqual(states.prefix(2), [.connecting, .connected])
+        XCTAssertEqual(rig.transports[0].writeCount, 1)
+        XCTAssertTrue(rig.transports[0].isClosed)
+        XCTAssertEqual(states.last, .degraded("phase=heartbeat error=heartbeat-timeout elapsed_ms=50"))
+    }
+
+    @MainActor
+    func testPeerDisconnectBeforeAcknowledgementIsMissingAck() async {
+        let rig = BridgeLifecycleRig()
+        rig.transports = [BridgeTestTransport(clock: rig.clock, failRead: true)]
+        let client = rig.makeClient()
+
+        let states = await terminalStates(from: client)
+
+        XCTAssertEqual(states.last, .degraded("phase=acknowledgement error=acknowledgement-missing elapsed_ms=0"))
+        XCTAssertFalse(states.contains(.connected))
+    }
+
+    @MainActor
+    func testValidAcknowledgementPrecedesConnectedThenHeartbeatTimeout() async {
+        let rig = BridgeLifecycleRig()
+        rig.transports = [BridgeTestTransport(clock: rig.clock, frames: [BridgeLifecycleRig.ack])]
+        let client = rig.makeClient()
+
+        let states = await terminalStates(from: client)
+
+        XCTAssertEqual(states.prefix(2), [.connecting, .connected])
+        XCTAssertEqual(states.last, .degraded("phase=heartbeat error=heartbeat-timeout elapsed_ms=40"))
+        XCTAssertEqual(rig.transports.single?.writeCount, 2, "hello and one heartbeat are written")
+    }
+
+    @MainActor
+    func testContinuousEventsCannotPostponeScheduledHeartbeatAndMatchingPongKeepsConnectionAlive() async {
+        let rig = BridgeLifecycleRig()
+        let events = (0..<10).map { index in
+            Data(#"{"type":"event","event":"status","state":"recording","payload":{"text":"event \#(index)"}}"#.utf8)
+        }
+        let transport = BridgeTestTransport(
+            clock: rig.clock,
+            frames: [BridgeLifecycleRig.ack] + events,
+            frameReadInterval: 0.005,
+            automaticHeartbeatResponses: 1)
+        rig.transports = [transport]
+        let client = rig.makeClient()
+
+        let states = await terminalStates(from: client)
+
+        XCTAssertGreaterThan(transport.eventFramesRemainingAtFirstHeartbeat ?? 0, 0)
+        XCTAssertEqual(transport.writeCount, 3, "hello plus two scheduled heartbeats; first pong extends liveness")
+        guard case .degraded(let diagnostic) = states.last else {
+            return XCTFail("connection should eventually fail after the unacknowledged second heartbeat")
+        }
+        XCTAssertTrue(diagnostic.contains("phase=heartbeat error=heartbeat-timeout"))
+    }
+
+    @MainActor
+    func testRestartExhaustionReapsEveryChildAndStartsExactReplacementCount() async {
+        let rig = BridgeLifecycleRig()
+        rig.children = [
+            BridgeTestChild(running: false, exitStatus: 17),
+            BridgeTestChild(running: false, exitStatus: 23),
+        ]
+        let client = rig.makeClient(maximumRestarts: 1)
+
+        let states = await terminalStates(from: client)
+
+        XCTAssertEqual(rig.launchCount, 2)
+        XCTAssertEqual(rig.children.map(\.terminateCount), [1, 1])
+        XCTAssertTrue(rig.children.allSatisfy { !$0.isRunning })
+        XCTAssertFalse(states.contains(.connected))
+        XCTAssertEqual(states.last, .degraded("phase=restart-exhausted error=child-exited-before-bind exit=23 elapsed_ms=0"))
+    }
+
+    @MainActor
+    func testRestartExhaustionPreservesLauncherCauseWithoutPublishingConnected() async {
+        let rig = BridgeLifecycleRig()
+        rig.executable = false
+        let client = rig.makeClient(maximumRestarts: 1)
+
+        let states = await terminalStates(from: client)
+
+        XCTAssertEqual(rig.launchCount, 0)
+        XCTAssertFalse(states.contains(.connected))
+        XCTAssertEqual(states.last, .degraded("phase=restart-exhausted error=launcher-unavailable elapsed_ms=0"))
+    }
+
+    @MainActor
+    func testRestartExhaustionPreservesAcknowledgementCauseWithoutPublishingConnected() async {
+        let rig = BridgeLifecycleRig()
+        rig.children = [BridgeTestChild(), BridgeTestChild()]
+        rig.transports = [
+            BridgeTestTransport(clock: rig.clock, frames: [Data(#"{"type":"hello_ack","version":99}"#.utf8)]),
+            BridgeTestTransport(clock: rig.clock, frames: [Data(#"{"type":"hello_ack","version":99}"#.utf8)]),
+        ]
+        let client = rig.makeClient(maximumRestarts: 1)
+
+        let states = await terminalStates(from: client)
+
+        XCTAssertEqual(rig.launchCount, 2)
+        XCTAssertFalse(states.contains(.connected))
+        XCTAssertEqual(states.last, .degraded("phase=restart-exhausted error=acknowledgement-invalid elapsed_ms=0"))
+    }
+
+    @MainActor
+    func testRestartExhaustionPreservesHeartbeatCauseAfterValidAcknowledgement() async {
+        let rig = BridgeLifecycleRig()
+        rig.children = [BridgeTestChild(), BridgeTestChild()]
+        rig.transports = [
+            BridgeTestTransport(clock: rig.clock, frames: [BridgeLifecycleRig.ack]),
+            BridgeTestTransport(clock: rig.clock, frames: [BridgeLifecycleRig.ack]),
+        ]
+        let client = rig.makeClient(maximumRestarts: 1)
+
+        let states = await terminalStates(from: client)
+
+        XCTAssertEqual(rig.launchCount, 2)
+        XCTAssertEqual(states.filter { $0 == .connected }.count, 2)
+        XCTAssertEqual(states.last, .degraded("phase=restart-exhausted error=heartbeat-timeout elapsed_ms=40"))
+    }
+
+    @MainActor
+    func testRetryReapsFailureStartsOneReplacementAndDisconnectLeavesNoOwnedResource() async {
+        let rig = BridgeLifecycleRig()
+        rig.children = [BridgeTestChild(), BridgeTestChild()]
+        rig.transports = [
+            BridgeTestTransport(clock: rig.clock, frames: [Data(#"{"type":"hello_ack","version":99}"#.utf8)]),
+            BridgeTestTransport(clock: rig.clock, frames: [BridgeLifecycleRig.ack]),
+        ]
+        let client = rig.makeClient()
+        _ = await terminalStates(from: client)
+        let connected = expectation(description: "replacement connected")
+        client.onConnectionState = { state in
+            if state == .connected {
+                client.disconnect()
+                connected.fulfill()
+            }
+        }
+
+        client.disconnect()
+        await client.connect()
+        await fulfillment(of: [connected], timeout: 1)
+
+        XCTAssertEqual(rig.launchCount, 2)
+        XCTAssertEqual(rig.children.map(\.terminateCount), [1, 1])
+        XCTAssertTrue(rig.children.allSatisfy { !$0.isRunning })
+        XCTAssertTrue(rig.transports.allSatisfy(\.isClosed))
+    }
+
+    @MainActor
+    func testDiagnosticPresentationIsStrictlyAllowlisted() {
+        let diagnostic = ScarecrowBridgeDiagnostic(
+            phase: .childLaunch,
+            errorKind: .childLaunchFailed,
+            exitStatus: 9,
+            elapsedMilliseconds: 12)
+        let presentation = diagnostic.presentation
+
+        XCTAssertEqual(presentation, "phase=child-launch error=child-launch-failed exit=9 elapsed_ms=12")
+        XCTAssertFalse(presentation.contains("TOKEN"))
+        XCTAssertFalse(presentation.contains("stderr"))
+        XCTAssertFalse(presentation.contains("/Users/"))
+    }
+
+    @MainActor
+    private func terminalStates(from client: ScarecrowBridgeClient) async -> [ScarecrowBridgeConnectionState] {
+        let terminal = expectation(description: "terminal bridge state")
+        var states: [ScarecrowBridgeConnectionState] = []
+        client.onConnectionState = { state in
+            states.append(state)
+            if case .degraded = state { terminal.fulfill() }
+        }
+        await client.connect()
+        await fulfillment(of: [terminal], timeout: 1)
+        return states
+    }
+}
+
+@MainActor
+private final class BridgeTestClock {
+    private(set) var value = Date(timeIntervalSince1970: 1_000)
+    func advance(_ interval: TimeInterval) { value = value.addingTimeInterval(interval) }
+}
+
+@MainActor
+private final class BridgeTestChild: ScarecrowBridgeOwnedChild {
+    var isRunning: Bool
+    private var storedExitStatus: Int32?
+    private(set) var terminateCount = 0
+    private(set) var forceKillCount = 0
+
+    init(running: Bool = true, exitStatus: Int32? = nil) {
+        self.isRunning = running
+        self.storedExitStatus = exitStatus
+    }
+
+    var exitStatus: Int32? { isRunning ? nil : (storedExitStatus ?? 0) }
+    func terminate() {
+        terminateCount += 1
+        isRunning = false
+        storedExitStatus = storedExitStatus ?? 0
+    }
+    func forceKill() {
+        forceKillCount += 1
+        isRunning = false
+        storedExitStatus = storedExitStatus ?? 9
+    }
+}
+
+@MainActor
+private final class BridgeTestTransport: ScarecrowBridgeTransport {
+    private let clock: BridgeTestClock
+    private var frames: [Data]
+    private let failRead: Bool
+    private let frameReadInterval: TimeInterval
+    private var automaticHeartbeatResponses: Int
+    private(set) var writes: [Data] = []
+    private(set) var isClosed = false
+    private(set) var eventFramesRemainingAtFirstHeartbeat: Int?
+
+    init(
+        clock: BridgeTestClock,
+        frames: [Data] = [],
+        failRead: Bool = false,
+        frameReadInterval: TimeInterval = 0,
+        automaticHeartbeatResponses: Int = 0
+    ) {
+        self.clock = clock
+        self.frames = frames
+        self.failRead = failRead
+        self.frameReadInterval = frameReadInterval
+        self.automaticHeartbeatResponses = automaticHeartbeatResponses
+    }
+
+    var writeCount: Int { writes.count }
+    func write(_ data: Data) throws {
+        guard !isClosed else { throw ScarecrowBridgeClientError.invalidFrame }
+        writes.append(data)
+        guard automaticHeartbeatResponses > 0,
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              object["type"] as? String == "heartbeat",
+              let requestID = object["request_id"] as? String else { return }
+        automaticHeartbeatResponses -= 1
+        if eventFramesRemainingAtFirstHeartbeat == nil {
+            eventFramesRemainingAtFirstHeartbeat = frames.reduce(into: 0) { count, frame in
+                if let item = try? JSONSerialization.jsonObject(with: frame) as? [String: Any],
+                   item["type"] as? String == "event" {
+                    count += 1
+                }
+            }
+        }
+            let pong = try JSONSerialization.data(withJSONObject: [
+                "type": "pong",
+                "request_id": requestID,
+            ])
+            frames.insert(pong, at: 0)
+    }
+    func readFrame(timeout: TimeInterval) async throws -> Data? {
+        guard !isClosed else { throw ScarecrowBridgeClientError.invalidFrame }
+        if failRead { throw ScarecrowBridgeClientError.invalidFrame }
+        guard !frames.isEmpty else {
+            clock.advance(timeout)
+            return nil
+        }
+        clock.advance(frameReadInterval)
+        return frames.removeFirst()
+    }
+    func close() { isClosed = true }
+}
+
+@MainActor
+private final class BridgeLifecycleRig {
+    static let ownerToken = "bridge-test-owner"
+    static let ack = Data(#"{"protocol":"scarecrow.native.bridge","version":1,"type":"hello_ack","owner_token":"bridge-test-owner"}"#.utf8)
+
+    let clock = BridgeTestClock()
+    var executable = true
+    var endpointExists = false
+    var bindAfter: TimeInterval?
+    var children: [BridgeTestChild] = [BridgeTestChild()]
+    var transports: [BridgeTestTransport] = []
+    private(set) var launchCount = 0
+    private var nextChild = 0
+    private var nextTransport = 0
+
+    func makeClient(
+        maximumRestarts: Int = 0,
+        socketConnectTimeout: TimeInterval = 0.05
+    ) -> ScarecrowBridgeClient {
+        let startedAt = clock.value
+        let delayedBindReady = { [self] in
+            bindAfter.map { clock.value.timeIntervalSince(startedAt) >= $0 } == true
+        }
+        let readyToConnect = { [self] in
+            bindAfter == nil || delayedBindReady()
+        }
+        return ScarecrowBridgeClient(
+            socketPath: "/private/test/bridge.sock",
+            bridgeCommand: ["/repository/native_bridge_launch.sh"],
+            environment: ["SECRET_TOKEN": "must-not-escape"],
+            maximumRestarts: maximumRestarts,
+            heartbeatInterval: 0.02,
+            socketConnectTimeout: socketConnectTimeout,
+            acknowledgementTimeout: 0.07,
+            ownerToken: Self.ownerToken,
+            dependencies: .init(
+                isExecutable: { _ in self.executable },
+                endpointExists: { _ in self.endpointExists || delayedBindReady() },
+                launch: { _, _, _ in
+                    self.launchCount += 1
+                    let child = self.children[self.nextChild]
+                    self.nextChild += 1
+                    return child
+                },
+                connect: { _ in
+                    guard readyToConnect(), self.nextTransport < self.transports.count else { return nil }
+                    defer { self.nextTransport += 1 }
+                    return self.transports[self.nextTransport]
+                },
+                sleep: { interval in self.clock.advance(interval) },
+                now: { self.clock.value }))
+    }
+}
+
+private extension Array {
+    var single: Element? { count == 1 ? first : nil }
 }

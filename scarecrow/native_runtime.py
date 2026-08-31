@@ -10,7 +10,9 @@ module can be tested without a microphone, terminal, or speech model.
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
+import os
 import threading
 import time
 import uuid
@@ -59,6 +61,11 @@ class CommandName(StrEnum):
     CONTEXT = "context"
     TASK = "task"
     SPEAKER = "speaker"
+    FLUSH = "flush"
+    MUTE = "mute"
+    GAIN = "gain"
+    INPUT_DEVICES = "input_devices"
+    SWITCH_INPUT = "switch_input"
     DECISION = "decision"
     HEARTBEAT = "heartbeat"
 
@@ -75,6 +82,7 @@ class EventName(StrEnum):
     DECISION_REQUEST = "decision_request"
     DECISION_RESULT = "decision_result"
     LIFECYCLE = "lifecycle"
+    PIPELINE_FINISHED = "pipeline_finished"
 
 
 class DecisionKind(StrEnum):
@@ -94,6 +102,42 @@ class RuntimeErrorCode(StrEnum):
     CAPTURE_FAILURE = "capture_failure"
     TIMEOUT = "timeout"
     SHUTTING_DOWN = "shutting_down"
+    UNAVAILABLE = "unavailable"
+    STALE = "stale"
+
+
+class RebuildGenerationGuard:
+    """Thread-safe epoch guard for asynchronous capture rebuilds."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._generation = 0
+
+    @property
+    def current(self) -> int:
+        with self._lock:
+            return self._generation
+
+    def advance(self) -> int:
+        with self._lock:
+            self._generation += 1
+            return self._generation
+
+    def set(self, value: int) -> None:
+        with self._lock:
+            self._generation = int(value)
+
+    def accepts(self, generation: int) -> bool:
+        return generation == self.current
+
+
+@dataclass(slots=True)
+class _PreparedInputSwitch:
+    """Replacement resources built off-lock and awaiting epoch validation."""
+
+    mic_recorder: object
+    aec_capture: object | None
+    actual_device_id: int
 
 
 def _bounded_text(value: object, *, field_name: str = "text") -> str:
@@ -276,6 +320,18 @@ class CaptureOwner(Protocol):
 
     def discard(self) -> object: ...
 
+    def append_annotation(self, kind: str, text: str, *, source: str) -> object: ...
+
+    def force_flush(self) -> object: ...
+
+    def set_muted(self, source: str, muted: bool) -> object: ...
+
+    def set_gain(self, source: str, preset: str) -> object: ...
+
+    def input_devices(self) -> object: ...
+
+    def switch_input(self, device_id: int) -> object: ...
+
 
 class DecisionAdapter(Protocol):
     """Presentation-specific decision sink."""
@@ -300,6 +356,24 @@ class NullCaptureOwner:
 
     def discard(self) -> object:
         return None
+
+    def append_annotation(self, kind: str, text: str, *, source: str) -> object:
+        return {"kind": kind, "text": text, "source": source}
+
+    def force_flush(self) -> object:
+        return None
+
+    def set_muted(self, source: str, muted: bool) -> object:
+        return {"source": source, "muted": muted}
+
+    def set_gain(self, source: str, preset: str) -> object:
+        return {"source": source, "preset": preset}
+
+    def input_devices(self) -> object:
+        return []
+
+    def switch_input(self, device_id: int) -> object:
+        return {"device_id": device_id}
 
 
 class ScarecrowHeadlessCaptureOwner:
@@ -331,6 +405,8 @@ class ScarecrowHeadlessCaptureOwner:
         sys_capture_factory: Callable[..., object] | None = None,
         aec_factory: Callable[..., object] | None = None,
         batch_factory: Callable[..., object] | None = None,
+        device_provider: Callable[[], object] | None = None,
+        input_switcher: Callable[[int], object] | None = None,
         backend: CaptureOwner | None = None,
     ) -> None:
         self._cfg = cfg
@@ -344,6 +420,8 @@ class ScarecrowHeadlessCaptureOwner:
         self._sys_capture_factory = sys_capture_factory
         self._aec_factory = aec_factory
         self._batch_factory = batch_factory
+        self._device_provider = device_provider
+        self._input_switcher = input_switcher or self._prepare_input_switch
         # The attended TUI may supply its already-instantiated audio stack
         # during the migration window.  The object is still this same owner;
         # the backend is a resource provider, never a second command router.
@@ -361,6 +439,7 @@ class ScarecrowHeadlessCaptureOwner:
         self._discarded = False
         self._post_processing_pending = False
         self._lock = threading.RLock()
+        self._capture_operation_lock = threading.RLock()
         self._stop_event = threading.Event()
         self._poll_thread: threading.Thread | None = None
         self._started_at = 0.0
@@ -369,6 +448,280 @@ class ScarecrowHeadlessCaptureOwner:
         self._recovery_attempts = 0
         self._recovery_abandoned = False
         self._last_meter = 0.0
+        self._segment = 1
+        self._rebuild_guard = RebuildGenerationGuard()
+        self._rebuild_busy = False
+        self._pipeline_thread: threading.Thread | None = None
+        self._pipeline_retry_requested = False
+        self._postprocessing_resumable = True
+        self._recovery_warning: str | None = None
+
+    def _event_provenance(self, source: str) -> dict[str, object]:
+        return {
+            "source": source,
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "elapsed": self.elapsed,
+        }
+
+    def append_annotation(self, kind: str, text: str, *, source: str) -> object:
+        """Persist one presentation-neutral annotation in canonical JSONL."""
+        if self._backend is not None:
+            method = getattr(self._backend, "append_annotation", None)
+            if callable(method):
+                return method(kind, text, source=source)
+        with self._lock:
+            session = self._session
+            if not self._recording or session is None:
+                raise RuntimeError("capture is not active")
+            event = {
+                "type": "note",
+                "tag": {
+                    "name": "NAME",
+                    "note": "NOTE",
+                    "context": "CONTEXT",
+                    "task": "TASK",
+                    "speaker": "SPEAKERS",
+                }[kind],
+                "text": text,
+                **self._event_provenance(source),
+            }
+            if kind == "name":
+                session.set_pending_name(text)
+            session.append_event(event)
+            session.force_flush()
+        return event
+
+    def force_flush(self) -> object:
+        """Drain both active VAD windows and fsync the canonical JSONL."""
+        if self._backend is not None:
+            method = getattr(self._backend, "force_flush", None)
+            if callable(method):
+                return method()
+        with self._lock:
+            if not self._recording or self._session is None:
+                raise RuntimeError("capture is not active")
+            batch = self._batch
+            mic = self._stt_source()
+            system = self._sys_capture
+            elapsed = self.elapsed
+            if batch is not None:
+                boundary_drain = getattr(batch, "boundary_drain", None)
+                if callable(boundary_drain):
+                    boundary_drain(mic, system, elapsed, check_busy=True)
+                else:
+                    batch.pause_drain(mic, system, elapsed)
+            self._session.force_flush()
+        return {"elapsed": elapsed}
+
+    @staticmethod
+    def _validate_source(source: str) -> str:
+        if source not in {"mic", "sys"}:
+            raise ValueError("source must be 'mic' or 'sys'")
+        return source
+
+    def set_muted(self, source: str, muted: bool) -> object:
+        source = self._validate_source(source)
+        if self._backend is not None:
+            method = getattr(self._backend, "set_muted", None)
+            if callable(method):
+                return method(source, muted)
+        with self._lock:
+            if not self._recording or self._session is None:
+                raise RuntimeError("capture is not active")
+            if self._rebuild_busy:
+                raise RuntimeError("capture rebuild is busy")
+            resource = self._audio_recorder if source == "mic" else self._sys_capture
+            if resource is None:
+                raise RuntimeError(f"{source} capture is unavailable")
+            setattr(self, f"_{source}_muted", bool(muted))
+            paused = self._paused
+            if muted and not paused:
+                drain_source = self._stt_source() if source == "mic" else resource
+                if self._batch is not None:
+                    # A mute is a hard capture boundary: retain the buffered
+                    # pre-mute speech through the same submit path as pause,
+                    # scoped to the source being muted.
+                    self._batch.pause_drain(
+                        drain_source if source == "mic" else None,
+                        resource if source == "sys" else None,
+                        self.elapsed,
+                    )
+                else:
+                    drain = getattr(drain_source, "drain_buffer", None)
+                    if callable(drain):
+                        drain()
+            if not paused:
+                action = getattr(resource, "pause" if muted else "resume", None)
+                if callable(action):
+                    action()
+                aec_action = getattr(
+                    self._aec_capture, "pause" if muted else "resume", None
+                )
+                if callable(aec_action):
+                    aec_action(mic=source == "mic", far=source == "sys")
+            self._session.append_event(
+                {
+                    "type": "mute" if muted else "unmute",
+                    "source": source,
+                    **self._event_provenance("native"),
+                }
+            )
+        return {"source": source, "muted": bool(muted)}
+
+    def set_gain(self, source: str, preset: str) -> object:
+        source = self._validate_source(source)
+        presets = {"low": 0.5, "normal": 1.0, "high": 2.0}
+        if preset not in presets:
+            raise ValueError("gain preset must be low, normal, or high")
+        if self._backend is not None:
+            method = getattr(self._backend, "set_gain", None)
+            if callable(method):
+                return method(source, preset)
+        with self._lock:
+            if not self._recording or self._session is None:
+                raise RuntimeError("capture is not active")
+            cfg = self._default_cfg()
+            setattr(cfg, "MIC_GAIN" if source == "mic" else "SYS_GAIN", presets[preset])
+            if source == "sys" and self._sys_capture is not None:
+                self._sys_capture._gain = presets[preset]
+            self._session.append_event(
+                {
+                    "type": "input_gain",
+                    "source": source,
+                    "preset": preset,
+                    "gain": presets[preset],
+                    **self._event_provenance("native"),
+                }
+            )
+        return {"source": source, "preset": preset, "gain": presets[preset]}
+
+    def input_devices(self) -> object:
+        provider = self._device_provider
+        if provider is None:
+            import sounddevice as sd
+
+            provider = sd.query_devices
+        try:
+            raw = provider()
+        except Exception as exc:
+            raise RuntimeError("input device inventory is unavailable") from exc
+        entries = [raw] if isinstance(raw, Mapping) else list(raw)
+        return [
+            {"id": index, "name": str(device.get("name", f"Device {index}"))}
+            for index, device in enumerate(entries)
+            if isinstance(device, Mapping)
+            and int(device.get("max_input_channels", 0) or 0) > 0
+        ]
+
+    def switch_input(self, device_id: int) -> object:
+        """Switch the mic through a guarded owner-provided rebuild seam."""
+        with self._lock:
+            if not self._recording or self._session is None:
+                raise RuntimeError("capture is not active")
+            if self._rebuild_busy:
+                raise RuntimeError("capture rebuild is busy")
+            devices = self.input_devices()
+            if not any(item["id"] == device_id for item in devices):
+                raise RuntimeError("input device is unavailable")
+            self._rebuild_busy = True
+            generation = self._rebuild_guard.advance()
+        try:
+            with self._capture_operation_lock:
+                result = self._input_switcher(device_id)
+                with self._lock:
+                    if not self._rebuild_guard.accepts(generation):
+                        self._discard_prepared_switch(result)
+                        raise RuntimeError("stale input switch result")
+                    if isinstance(result, _PreparedInputSwitch):
+                        self._audio_recorder = result.mic_recorder
+                        self._aec_capture = result.aec_capture
+                        self._segment += 1
+                        device_id = result.actual_device_id
+                    self._session.append_event(
+                        {
+                            "type": "input_device_changed",
+                            "device_id": device_id,
+                            **self._event_provenance("native"),
+                        }
+                    )
+                return {
+                    "device_id": device_id,
+                    "generation": generation,
+                    "result": result,
+                }
+        finally:
+            with self._lock:
+                self._rebuild_busy = False
+
+    @staticmethod
+    def _discard_prepared_switch(result: object) -> None:
+        if not isinstance(result, _PreparedInputSwitch):
+            return
+        for resource in (result.aec_capture, result.mic_recorder):
+            stop = getattr(resource, "stop", None)
+            if callable(stop):
+                with contextlib.suppress(Exception):
+                    stop()
+
+    def _prepare_input_switch(self, device_id: int) -> _PreparedInputSwitch:
+        """Build and start a real replacement mic/AEC pair for production."""
+        from scarecrow import devices
+
+        with self._lock:
+            session = self._session
+            old_recorder = self._audio_recorder
+            old_aec = self._aec_capture
+            batch = self._batch
+            next_segment = self._segment + 1
+            mic_muted = self._mic_muted
+            cfg = self._default_cfg()
+        if session is None or old_recorder is None:
+            raise RuntimeError("microphone capture is unavailable")
+        device_name = next(
+            (
+                str(item["name"])
+                for item in self.input_devices()
+                if item["id"] == device_id
+            ),
+            None,
+        )
+        pre_futures: list[Future[str | None]] = []
+        if batch is not None:
+            reap = getattr(batch, "reap", None)
+            if callable(reap):
+                reap()
+            pending = getattr(batch, "pending", None)
+            if callable(pending):
+                pre_futures = list(pending())
+        if old_aec is not None:
+            old_aec.stop()
+        result = devices.switch_input_device(
+            new_mic_path=session.audio_path_for_segment(next_segment),
+            device_id=device_id,
+            device_name=device_name,
+            cfg=cfg,
+            mic_muted=mic_muted,
+            pre_futures=pre_futures,
+            old_recorder=old_recorder,
+            start_recorder=False,
+            require_old_stop=True,
+        )
+        fresh_aec = None
+        try:
+            fresh_aec = self._make_aec(None)
+            fresh_aec.start()
+            actual_device_id = devices.start_input_device(
+                result.mic_recorder,
+                mic_muted=mic_muted,
+                device_id=device_id,
+                device_name=device_name,
+            )
+        except Exception:
+            self._discard_prepared_switch(
+                _PreparedInputSwitch(result.mic_recorder, fresh_aec, device_id)
+            )
+            raise
+        return _PreparedInputSwitch(result.mic_recorder, fresh_aec, actual_device_id)
 
     def bind_runtime(self, runtime: RuntimeCoordinator) -> None:
         """Attach the typed event owner used for live native/TUI events."""
@@ -585,6 +938,8 @@ class ScarecrowHeadlessCaptureOwner:
                 raise RuntimeError("capture is already active")
             self._discarded = False
             self._post_processing_pending = False
+            self._postprocessing_resumable = True
+            self._recovery_warning = None
             self._stop_event.clear()
             self._session = self._make_session(payload)
             self._audio_recorder = self._make_recorder(self._session)
@@ -642,8 +997,20 @@ class ScarecrowHeadlessCaptureOwner:
         return self._audio_recorder
 
     def _on_batch_transcript(
-        self, text: str, batch_elapsed: int | None = None, *, source: str = "mic"
+        self,
+        text: str,
+        batch_elapsed: int | None = None,
+        *,
+        include_ui: bool = True,
+        source: str = "mic",
     ) -> None:
+        """Persist and emit live or final transcript callbacks.
+
+        ``BatchCoordinator.flush_final`` includes its presentation flag in the
+        callback even though this owner publishes through the runtime event
+        surface.  Accepting it keeps the shared batching contract intact; a
+        false value also identifies the native shutdown-only final flush.
+        """
         if not text:
             return
         elapsed = self.elapsed if batch_elapsed is None else int(batch_elapsed)
@@ -658,23 +1025,26 @@ class ScarecrowHeadlessCaptureOwner:
                     "source": source,
                 }
             )
-        self._runtime_transcript(text, source=source, elapsed=elapsed)
+        self._runtime_transcript(
+            text, source=source, elapsed=elapsed, final=not include_ui
+        )
 
     def poll(self, elapsed: int | None = None) -> None:
         """Drive VAD batching, AEC recovery, and bounded live meters."""
-        with self._lock:
-            if not self._recording or self._paused:
-                return
-            now_elapsed = self.elapsed if elapsed is None else max(0, int(elapsed))
-            self._elapsed = now_elapsed
-            batch = self._batch
-            mic = self._stt_source()
-            system = self._sys_capture
-        if batch is not None:
-            with contextlib.suppress(Exception):
-                batch.poll_drain(mic, system, now_elapsed)
-        self.recover_aec_if_dead()
-        self._runtime_meter()
+        with self._capture_operation_lock:
+            with self._lock:
+                if not self._recording or self._paused or self._rebuild_busy:
+                    return
+                now_elapsed = self.elapsed if elapsed is None else max(0, int(elapsed))
+                self._elapsed = now_elapsed
+                batch = self._batch
+                mic = self._stt_source()
+                system = self._sys_capture
+            if batch is not None:
+                with contextlib.suppress(Exception):
+                    batch.poll_drain(mic, system, now_elapsed)
+            self.recover_aec_if_dead()
+            self._runtime_meter()
 
     def _poll_loop(self) -> None:
         interval = getattr(self._default_cfg(), "VAD_POLL_INTERVAL_MS", 250) / 1000
@@ -682,44 +1052,37 @@ class ScarecrowHeadlessCaptureOwner:
             self.poll()
 
     def recover_aec_if_dead(self) -> bool:
-        """Bounded tier-1 AEC stream recovery owned by this service."""
-        with self._lock:
-            if (
-                not self._recording
-                or self._paused
-                or self._aec_capture is None
-                or self._recovery_abandoned
-            ):
-                return False
-            aec = self._aec_capture
-            now = time.monotonic()
-            if now - self._started_at < self._WARMUP_SECONDS:
-                return False
-            if bool(getattr(aec, "is_alive", False)) and bool(
-                getattr(aec, "has_received_callback", False)
-            ):
-                self._recovery_attempts = 0
-                return False
-            if now < self._next_recovery:
-                return False
-            if self._recovery_attempts >= self._MAX_RECOVERY_ATTEMPTS:
+        """Degrade to raw-mic STT when the AEC stream stops delivering frames.
+
+        Restarting an aggregate/AEC stream can tear down a healthy raw
+        recorder. The raw recorder remains the durable archive and safe STT
+        source, so an AEC callback failure is terminal for AEC only.
+        """
+        with self._capture_operation_lock:
+            with self._lock:
+                if (
+                    not self._recording
+                    or self._paused
+                    or self._rebuild_busy
+                    or self._aec_capture is None
+                    or self._recovery_abandoned
+                ):
+                    return False
+                aec = self._aec_capture
+                now = time.monotonic()
+                if now - self._started_at < self._WARMUP_SECONDS:
+                    return False
+                if bool(getattr(aec, "is_alive", False)) and bool(
+                    getattr(aec, "has_received_callback", False)
+                ):
+                    self._recovery_attempts = 0
+                    return False
                 self._recovery_abandoned = True
-                self._runtime_status(
-                    "AEC recovery abandoned; continuing with raw mic", warning=True
-                )
-                return False
-            self._recovery_attempts += 1
-            self._next_recovery = now + self._RECOVERY_BACKOFF_SECONDS
-        restart = getattr(aec, "restart_stream", None)
-        if not callable(restart):
+            self._runtime_status(
+                "AEC unavailable; continuing with raw mic",
+                warning=True,
+            )
             return False
-        try:
-            restart()
-        except Exception as exc:
-            self._runtime_status(f"AEC recovery failed: {exc}", warning=True)
-            return False
-        self._runtime_status("AEC stream recovered")
-        return True
 
     def pause(self) -> object:
         """Flush the current VAD window, then pause all active sources."""
@@ -814,9 +1177,16 @@ class ScarecrowHeadlessCaptureOwner:
         thread = self._poll_thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2.0)
+        flush_error: Exception | None = None
         if batch is not None:
-            with contextlib.suppress(Exception):
+            try:
                 batch.flush_final(mic, system, include_ui=False)
+            except Exception as exc:
+                flush_error = exc
+                log.exception("Final native transcript flush failed")
+                self._runtime_status(
+                    f"Final transcript flush failed: {exc}", warning=True
+                )
             with contextlib.suppress(Exception):
                 batch.shutdown(wait=True)
         self._teardown_sources()
@@ -829,6 +1199,8 @@ class ScarecrowHeadlessCaptureOwner:
                 session.write_end_header()
             with contextlib.suppress(Exception):
                 session.finalize()
+            with contextlib.suppress(Exception):
+                session.finalize_rename()
             # Keep the liveness marker until the owner of post-processing
             # explicitly closes it.  This prevents cleanup/report tools from
             # touching a session between phase 1 and summary/diarization.
@@ -837,6 +1209,8 @@ class ScarecrowHeadlessCaptureOwner:
         self._batch = None
         self._poll_thread = None
         self._runtime_status("Stopped")
+        if flush_error is not None:
+            raise RuntimeError("final transcript flush failed") from flush_error
         return str(session.session_dir) if session is not None else None
 
     def complete_postprocessing(self) -> None:
@@ -847,6 +1221,183 @@ class ScarecrowHeadlessCaptureOwner:
                 session.release_active_marker()
         with self._lock:
             self._post_processing_pending = False
+
+    def begin_postprocessing(
+        self, on_complete: Callable[[bool, str | None], object]
+    ) -> bool:
+        """Start the native post-session pipeline on one owned worker."""
+        with self._lock:
+            if (
+                self._backend is not None
+                or not self._post_processing_pending
+                or not self._postprocessing_resumable
+            ):
+                return False
+            if self._pipeline_thread is not None and self._pipeline_thread.is_alive():
+                self._pipeline_retry_requested = True
+                return True
+            session = self._session
+            runtime = self._runtime
+            if session is None or runtime is None:
+                return False
+            adapter = runtime.decision_adapter
+            bind_session = getattr(adapter, "bind_session", None)
+            if callable(bind_session):
+                bind_session(session.session_dir)
+
+            def run() -> None:
+                error: str | None = None
+                success = False
+                try:
+                    from scarecrow.pipeline import run_native_post_session_pipeline
+
+                    run_native_post_session_pipeline(
+                        session,
+                        n_segments=self._segment,
+                        sys_audio_enabled=self._sys_audio,
+                        cfg=self._default_cfg(),
+                        request_decision=runtime.request_decision,
+                        progress_callback=lambda message: runtime.emit_status(message),
+                    )
+                    self.complete_postprocessing()
+                    success = True
+                except Exception as exc:
+                    error = str(exc)
+                    log.exception("native post-session pipeline incomplete")
+                    runtime.emit_status(
+                        f"Post-processing incomplete: {error}", warning=True
+                    )
+                finally:
+                    with self._lock:
+                        self._pipeline_thread = None
+                        retry = self._pipeline_retry_requested and not success
+                        self._pipeline_retry_requested = False
+                    on_complete(success, error)
+                    if retry:
+                        self.begin_postprocessing(on_complete)
+
+            self._pipeline_thread = threading.Thread(
+                target=run,
+                name="scarecrow-native-post-session",
+                daemon=True,
+            )
+            self._pipeline_thread.start()
+            return True
+
+    def prepare_decision(self, request: DecisionRequest) -> None:
+        """Atomically stamp the exact durable wait before blocking."""
+        session = self._session
+        if session is None:
+            raise RuntimeError("decision has no active session")
+        from scarecrow.session import PHASE_AWAITING_DECISION
+
+        if not session.update_active_metadata(
+            phase=PHASE_AWAITING_DECISION,
+            phase_start=time.strftime("%Y-%m-%dT%H:%M:%S"),
+            decision={
+                "request_id": request.request_id,
+                "kind": request.kind.value,
+                "context": request.context,
+            },
+        ):
+            raise RuntimeError("active marker could not record decision wait")
+
+    def recover_postprocessing(self) -> str | None:
+        """Discover one exact protected local pipeline or decision journal."""
+        root = Path(self._default_cfg().DEFAULT_RECORDINGS_DIR)
+        if not root.exists():
+            return None
+        from scarecrow.session import Session, read_active_marker
+
+        pipeline_candidates: list[Path] = []
+        decision_only_candidates: list[Path] = []
+        candidate_markers: dict[Path, dict] = {}
+        for child in sorted(path for path in root.iterdir() if path.is_dir()):
+            marker_path = child / ".active"
+            if not marker_path.exists():
+                continue
+            marker = read_active_marker(child)
+            checkpoint_exists = (child / ".native-pipeline.json").exists()
+            decisions_exist = (child / DurableDecisionAdapter.JOURNAL_DIR).exists()
+            protected_evidence = checkpoint_exists or decisions_exist
+            if marker is None:
+                if protected_evidence:
+                    self._recovery_warning = (
+                        "Protected native session has a malformed active marker; "
+                        f"manual recovery required: {child.name}"
+                    )
+                    return "protected"
+                continue
+            if marker.get("owner") != "local-capture":
+                continue
+            candidate_markers[child] = marker
+            if checkpoint_exists:
+                pipeline_candidates.append(child)
+            elif decisions_exist:
+                decision_only_candidates.append(child)
+        all_candidates = pipeline_candidates + decision_only_candidates
+        if not all_candidates:
+            return None
+        if len(all_candidates) != 1:
+            self._recovery_warning = (
+                "Multiple protected native sessions require manual recovery"
+            )
+            return "protected"
+        session_dir = all_candidates[0]
+        if session_dir in decision_only_candidates:
+            with self._lock:
+                self._session = Session.open_existing(session_dir)
+                self._post_processing_pending = True
+                self._postprocessing_resumable = False
+                self._recovery_warning = (
+                    "Protected native decisions were recovered, but the pipeline "
+                    "checkpoint is missing; answers will be saved and manual "
+                    "reprocessing is required"
+                )
+            return "protected"
+        checkpoint_path = session_dir / ".native-pipeline.json"
+        try:
+            checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+            if not isinstance(checkpoint, dict) or checkpoint.get("version") != 1:
+                raise ValueError("unsupported checkpoint")
+            segments = int(checkpoint["n_segments"])
+            sys_audio = bool(checkpoint["sys_audio_enabled"])
+            if segments < 1:
+                raise ValueError("invalid segment count")
+        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+            self._recovery_warning = (
+                "Protected native pipeline checkpoint is malformed; manual "
+                f"recovery required: {session_dir.name}"
+            )
+            return "protected"
+        recovered_session = Session.open_existing(session_dir)
+        if not recovered_session.adopt_stale_active_marker(
+            candidate_markers[session_dir]
+        ):
+            self._recovery_warning = (
+                "Protected native pipeline ownership changed during recovery; "
+                f"manual recovery required: {session_dir.name}"
+            )
+            return "protected"
+        with self._lock:
+            self._session = recovered_session
+            self._segment = segments
+            self._sys_audio = sys_audio
+            self._post_processing_pending = True
+            self._postprocessing_resumable = True
+        return "resumable"
+
+    @property
+    def postprocessing_resumable(self) -> bool:
+        """Whether durable evidence is sufficient to restart pipeline work."""
+        with self._lock:
+            return self._postprocessing_resumable
+
+    @property
+    def recovery_warning(self) -> str | None:
+        """Bounded actionable recovery warning, when automatic resume is unsafe."""
+        with self._lock:
+            return self._recovery_warning
 
     def discard(self) -> object:
         """Stop without transcribing, then move the session to ``.discarded``."""
@@ -907,12 +1458,24 @@ class CallbackCaptureOwner:
         resume: Callable[[], object],
         stop: Callable[[], object],
         discard: Callable[[], object] | None = None,
+        append_annotation: Callable[..., object] | None = None,
+        force_flush: Callable[[], object] | None = None,
+        set_muted: Callable[[str, bool], object] | None = None,
+        set_gain: Callable[[str, str], object] | None = None,
+        input_devices: Callable[[], object] | None = None,
+        switch_input: Callable[[int], object] | None = None,
     ) -> None:
         self._start = start
         self._pause = pause
         self._resume = resume
         self._stop = stop
         self._discard = discard or stop
+        self._append_annotation = append_annotation
+        self._force_flush = force_flush
+        self._set_muted = set_muted
+        self._set_gain = set_gain
+        self._input_devices = input_devices
+        self._switch_input = switch_input
 
     def start(self, payload: Mapping[str, object]) -> object:
         return self._start(payload)
@@ -928,6 +1491,36 @@ class CallbackCaptureOwner:
 
     def discard(self) -> object:
         return self._discard()
+
+    def append_annotation(self, kind: str, text: str, *, source: str) -> object:
+        if self._append_annotation is None:
+            raise RuntimeError("annotations are unavailable")
+        return self._append_annotation(kind, text, source=source)
+
+    def force_flush(self) -> object:
+        if self._force_flush is None:
+            raise RuntimeError("force flush is unavailable")
+        return self._force_flush()
+
+    def set_muted(self, source: str, muted: bool) -> object:
+        if self._set_muted is None:
+            raise RuntimeError("mute control is unavailable")
+        return self._set_muted(source, muted)
+
+    def set_gain(self, source: str, preset: str) -> object:
+        if self._set_gain is None:
+            raise RuntimeError("gain control is unavailable")
+        return self._set_gain(source, preset)
+
+    def input_devices(self) -> object:
+        if self._input_devices is None:
+            raise RuntimeError("input device inventory is unavailable")
+        return self._input_devices()
+
+    def switch_input(self, device_id: int) -> object:
+        if self._switch_input is None:
+            raise RuntimeError("input switching is unavailable")
+        return self._switch_input(device_id)
 
 
 class QueueDecisionAdapter:
@@ -975,11 +1568,26 @@ class QueueDecisionAdapter:
 
     def resolve(self, result: DecisionResult) -> bool:
         with self._lock:
+            expected = next(
+                (
+                    request
+                    for request in self._pending
+                    if request.request_id == result.request_id
+                ),
+                None,
+            )
+            if expected is not None and expected.kind is not result.kind:
+                return False
             future = self._futures.pop(result.request_id, None)
         if future is None:
             return False
         future.set_result(result)
         return True
+
+    def has_request(self, request_id: str) -> bool:
+        """Return whether *request_id* is currently unresolved."""
+        with self._lock:
+            return request_id in self._futures
 
     def wait(
         self, request_id: str, timeout: float | None = None
@@ -992,6 +1600,171 @@ class QueueDecisionAdapter:
             return future.result(timeout=timeout)
         except (FutureTimeout, RuntimeError):
             return None
+
+
+class DurableDecisionAdapter(QueueDecisionAdapter):
+    """Queue adapter with an atomic per-session request journal.
+
+    Request files are the unresolved source of truth.  Resolution is first
+    persisted under ``resolved/`` and only then removes that one request file,
+    so a lost acknowledgement is safely repeatable after reconnect/relaunch.
+    """
+
+    JOURNAL_DIR = ".native-decisions"
+
+    def __init__(
+        self, on_request: Callable[[DecisionRequest], object] | None = None
+    ) -> None:
+        super().__init__(on_request=on_request)
+        self._journal_dir: Path | None = None
+        self._replayed: set[str] = set()
+
+    @staticmethod
+    def _atomic_write(path: Path, payload: Mapping[str, object]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        with temp.open("w", encoding="utf-8") as handle:
+            json.dump(dict(payload), handle, sort_keys=True, separators=(",", ":"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+
+    def bind_session(self, session_dir: Path | str) -> None:
+        """Bind and load unresolved requests left by an earlier process."""
+        journal = Path(session_dir) / self.JOURNAL_DIR
+        journal.mkdir(parents=True, exist_ok=True)
+        (journal / "resolved").mkdir(exist_ok=True)
+        with self._lock:
+            self._journal_dir = journal
+            self._replayed.clear()
+            for path in sorted(journal.glob("*.json")):
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    request = DecisionRequest(
+                        request_id=str(data["request_id"]),
+                        kind=DecisionKind(str(data["kind"])),
+                        prompt=str(data["prompt"]),
+                        options=tuple(str(v) for v in data.get("options", [])),
+                        context=dict(data.get("context", {})),
+                    )
+                except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+                    log.exception("malformed durable decision request: %s", path)
+                    continue
+                if request.request_id not in self._futures:
+                    self._futures[request.request_id] = Future()
+                    self._pending.append(request)
+
+    def request(self, request: DecisionRequest) -> DecisionResult | None:
+        journal = self._journal_dir
+        if journal is not None:
+            resolved = journal / "resolved" / f"{request.request_id}.json"
+            if resolved.exists():
+                try:
+                    data = json.loads(resolved.read_text(encoding="utf-8"))
+                    if DecisionKind(str(data["kind"])) is not request.kind:
+                        raise ValueError("resolved decision kind mismatch")
+                    if bool(data.get("accepted", True)):
+                        return DecisionResult(
+                            request.request_id,
+                            request.kind,
+                            data.get("value"),
+                            accepted=True,
+                            note=(
+                                data.get("note")
+                                if isinstance(data.get("note"), str)
+                                else None
+                            ),
+                        )
+                except (OSError, ValueError, KeyError, json.JSONDecodeError):
+                    log.exception("malformed durable decision result: %s", resolved)
+                    return None
+            if self.has_request(request.request_id):
+                return None
+            self._atomic_write(
+                journal / f"{request.request_id}.json", request.to_payload()
+            )
+        return super().request(request)
+
+    def replay(self) -> list[DecisionRequest]:
+        """Return each unresolved request once for the current connection."""
+        with self._lock:
+            requests = [
+                request
+                for request in self._pending
+                if request.request_id not in self._replayed
+            ]
+            self._replayed.update(request.request_id for request in requests)
+            return requests
+
+    def reconnect(self) -> None:
+        """Permit one replay of each still-unresolved request."""
+        with self._lock:
+            self._replayed.clear()
+
+    def resolve(self, result: DecisionResult) -> bool:
+        journal = self._journal_dir
+        request_path = journal / f"{result.request_id}.json" if journal else None
+        resolved_path = (
+            journal / "resolved" / f"{result.request_id}.json" if journal else None
+        )
+        expected_kind: DecisionKind | None = None
+        with self._lock:
+            expected = next(
+                (
+                    request
+                    for request in self._pending
+                    if request.request_id == result.request_id
+                ),
+                None,
+            )
+            if expected is not None:
+                expected_kind = expected.kind
+        if expected_kind is None and request_path is not None and request_path.exists():
+            try:
+                request_data = json.loads(request_path.read_text(encoding="utf-8"))
+                expected_kind = DecisionKind(str(request_data["kind"]))
+            except (OSError, ValueError, KeyError, json.JSONDecodeError):
+                return False
+        known = expected_kind is not None
+        if resolved_path is not None and resolved_path.exists():
+            try:
+                resolved_data = json.loads(resolved_path.read_text(encoding="utf-8"))
+                if DecisionKind(str(resolved_data["kind"])) is not result.kind:
+                    return False
+                if bool(resolved_data.get("accepted", True)):
+                    return True
+            except (OSError, ValueError, KeyError, json.JSONDecodeError):
+                return False
+        if not known:
+            return False
+        if expected_kind is not result.kind:
+            return False
+        if resolved_path is not None and result.accepted:
+            self._atomic_write(
+                resolved_path,
+                {
+                    "request_id": result.request_id,
+                    "kind": result.kind.value,
+                    "value": result.value,
+                    "accepted": result.accepted,
+                    "note": result.note,
+                },
+            )
+            if request_path is not None:
+                request_path.unlink(missing_ok=True)
+        # Rejections are answers to the current waiter, not terminal
+        # resolutions. Keep the request journaled so the next attempt with
+        # the same ID can prompt again after the pipeline reports the retry.
+        # A replayed request may have no live waiter after relaunch. Accepted
+        # results remain durable; rejected results stay journaled for retry.
+        super().resolve(result)
+        with self._lock:
+            self._pending = deque(
+                request
+                for request in self._pending
+                if request.request_id != result.request_id
+            )
+        return True
 
 
 class TUIDecisionAdapter(QueueDecisionAdapter):
@@ -1100,6 +1873,7 @@ class RuntimeCoordinator:
         self._accepting = True
         self._active_payload: dict[str, object] = {}
         self._closed = threading.Event()
+        self._postprocessing_ready = False
         bind_runtime = getattr(self.capture, "bind_runtime", None)
         if callable(bind_runtime):
             bind_runtime(self)
@@ -1151,6 +1925,35 @@ class RuntimeCoordinator:
         if not callable(method):
             raise RuntimeError(f"capture owner does not implement {action}()")
         return method(payload or {}) if action == "start" else method()
+
+    def _call_capture_with(self, action: str, *args, **kwargs) -> object:
+        method = getattr(self.capture, action, None)
+        if not callable(method):
+            raise RuntimeCommandError(
+                RuntimeErrorCode.UNAVAILABLE,
+                f"capture owner does not implement {action}()",
+            )
+        try:
+            return method(*args, **kwargs)
+        except RuntimeCommandError:
+            raise
+        except (RuntimeError, OSError) as exc:
+            message = str(exc)
+            if "busy" in message:
+                code = RuntimeErrorCode.BUSY
+            elif "stale" in message:
+                code = RuntimeErrorCode.STALE
+            elif "not active" in message:
+                code = RuntimeErrorCode.INVALID_STATE
+            elif "unavailable" in message:
+                code = RuntimeErrorCode.UNAVAILABLE
+            else:
+                code = RuntimeErrorCode.CAPTURE_FAILURE
+            raise RuntimeCommandError(code, message) from exc
+        except (TypeError, ValueError) as exc:
+            raise RuntimeCommandError(
+                RuntimeErrorCode.INVALID_COMMAND, str(exc)
+            ) from exc
 
     def dispatch(
         self, command: RuntimeCommand | Mapping[str, object]
@@ -1248,14 +2051,20 @@ class RuntimeCoordinator:
                 result = self._call_capture("stop")
             finally:
                 self.writer_lease.release(self.owner_id)
-            with self._lock:
-                self._transition(RuntimeState.STOPPED, result=result)
-            self._emit(EventName.LIFECYCLE, action="stopped")
+            begin = getattr(self.capture, "begin_postprocessing", None)
+            pending = bool(getattr(self.capture, "post_processing_pending", False))
+            if callable(begin) and pending:
+                with self._lock:
+                    self._postprocessing_ready = True
+                self._emit(EventName.LIFECYCLE, action="capture_closed")
+            else:
+                with self._lock:
+                    self._transition(RuntimeState.STOPPED, result=result)
+                self._emit(EventName.LIFECYCLE, action="stopped")
             return {"result": result} if result is not None else {}
         if name is CommandName.DISCARD:
             self._require_state(
-                {RuntimeState.RECORDING, RuntimeState.PAUSED, RuntimeState.PROCESSING},
-                "discard",
+                {RuntimeState.RECORDING, RuntimeState.PAUSED}, "discard"
             )
             try:
                 result = self._call_capture("discard")
@@ -1280,13 +2089,66 @@ class RuntimeCoordinator:
             CommandName.TASK,
             CommandName.SPEAKER,
         }:
-            text = _bounded_text(payload.get("text", payload.get("value", "")))
+            self._require_state(
+                {RuntimeState.RECORDING, RuntimeState.PAUSED}, name.value
+            )
+            try:
+                text = _bounded_text(payload.get("text", payload.get("value", "")))
+            except ValueError as exc:
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.INVALID_COMMAND, str(exc)
+                ) from exc
             if not text:
                 raise RuntimeCommandError(
                     RuntimeErrorCode.INVALID_COMMAND, f"{name.value} text is empty"
                 )
-            self._emit(EventName.STATUS, annotation=name.value, text=text)
-            return {"text": text}
+            raw_source = payload.get(
+                "source", self._active_payload.get("surface", "native")
+            )
+            try:
+                source = _bounded_text(raw_source, field_name="source") or "native"
+            except ValueError as exc:
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.INVALID_COMMAND, str(exc)
+                ) from exc
+            result = self._call_capture_with(
+                "append_annotation", name.value, text, source=source
+            )
+            self._emit(
+                EventName.STATUS, annotation=name.value, text=text, source=source
+            )
+            return {"text": text, "source": source, "result": result}
+        if name is CommandName.FLUSH:
+            self._require_state({RuntimeState.RECORDING, RuntimeState.PAUSED}, "flush")
+            return {"result": self._call_capture_with("force_flush")}
+        if name is CommandName.MUTE:
+            self._require_state({RuntimeState.RECORDING, RuntimeState.PAUSED}, "mute")
+            source = str(payload.get("source", ""))
+            muted = payload.get("muted")
+            if not isinstance(muted, bool):
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.INVALID_COMMAND, "muted must be a boolean"
+                )
+            result = self._call_capture_with("set_muted", source, muted)
+            return {"result": result}
+        if name is CommandName.GAIN:
+            self._require_state({RuntimeState.RECORDING, RuntimeState.PAUSED}, "gain")
+            source = str(payload.get("source", ""))
+            preset = str(payload.get("preset", ""))
+            result = self._call_capture_with("set_gain", source, preset)
+            return {"result": result}
+        if name is CommandName.INPUT_DEVICES:
+            return {"devices": self._call_capture_with("input_devices")}
+        if name is CommandName.SWITCH_INPUT:
+            self._require_state(
+                {RuntimeState.RECORDING, RuntimeState.PAUSED}, "switch input"
+            )
+            raw_device_id = payload.get("device_id", payload.get("id"))
+            if isinstance(raw_device_id, bool) or not isinstance(raw_device_id, int):
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.INVALID_COMMAND, "device_id must be an integer"
+                )
+            return {"result": self._call_capture_with("switch_input", raw_device_id)}
         if name is CommandName.DECISION:
             return self._resolve_decision_message(payload)
         raise RuntimeCommandError(
@@ -1297,10 +2159,77 @@ class RuntimeCoordinator:
         with self._lock:
             state = self._state
         if state not in allowed:
+            code = (
+                RuntimeErrorCode.BUSY
+                if state is RuntimeState.PROCESSING
+                else RuntimeErrorCode.INVALID_STATE
+            )
             raise RuntimeCommandError(
-                RuntimeErrorCode.INVALID_STATE,
+                code,
                 f"cannot {action} while runtime is {state.value}",
             )
+
+    def start_pending_postprocessing(self) -> bool:
+        """Start the prepared worker after the durable Stop response is queued."""
+        with self._lock:
+            if not self._postprocessing_ready:
+                return False
+            self._postprocessing_ready = False
+        begin = getattr(self.capture, "begin_postprocessing", None)
+        if not callable(begin):
+            return False
+
+        def complete(success: bool, error: str | None) -> None:
+            with self._lock:
+                if success:
+                    self._transition(RuntimeState.STOPPED)
+            self._emit(
+                EventName.PIPELINE_FINISHED,
+                success=success,
+                error=error,
+            )
+            if success:
+                self._emit(EventName.LIFECYCLE, action="stopped")
+
+        return bool(begin(complete))
+
+    def recover_postprocessing(self) -> bool:
+        """Restore one production-owned protected pipeline after relaunch."""
+        recover = getattr(self.capture, "recover_postprocessing", None)
+        if not callable(recover):
+            return False
+        outcome = recover()
+        if not outcome:
+            return False
+        session = getattr(self.capture, "session", None)
+        session_dir = getattr(session, "session_dir", None)
+        bind = getattr(self.decision_adapter, "bind_session", None)
+        if session_dir is not None and callable(bind):
+            bind(session_dir)
+        with self._lock:
+            self._state = RuntimeState.PROCESSING
+            self._postprocessing_ready = outcome == "resumable"
+        warning = getattr(self.capture, "recovery_warning", None)
+        if warning:
+            self.emit_status(str(warning), warning=True, recovery=True)
+        return True
+
+    def replay_pending_decisions(self, skip_ids: set[str] | None = None) -> int:
+        """Emit unresolved durable requests once for this connection."""
+        reconnect = getattr(self.decision_adapter, "reconnect", None)
+        replay = getattr(self.decision_adapter, "replay", None)
+        if callable(reconnect):
+            reconnect()
+        if not callable(replay):
+            return 0
+        requests = [
+            request
+            for request in replay()
+            if request.request_id not in (skip_ids or set())
+        ]
+        for request in requests:
+            self._emit(EventName.DECISION_REQUEST, **request.to_payload())
+        return len(requests)
 
     def emit_meter(
         self, mic: float, system: float | None = None, *, elapsed: float | None = None
@@ -1353,6 +2282,7 @@ class RuntimeCoordinator:
         kind: DecisionKind | str,
         prompt: str,
         *,
+        request_id: str | None = None,
         options: tuple[str, ...] | list[str] = (),
         context: Mapping[str, object] | None = None,
         timeout: float | None = None,
@@ -1364,7 +2294,7 @@ class RuntimeCoordinator:
         except ValueError as exc:
             raise ValueError(f"unsupported decision kind: {kind!r}") from exc
         request = DecisionRequest(
-            request_id=_request_id(None),
+            request_id=_request_id(request_id),
             kind=decision_kind,
             prompt=_bounded_text(prompt, field_name="prompt"),
             options=tuple(
@@ -1372,7 +2302,13 @@ class RuntimeCoordinator:
             ),
             context=dict(context or {}),
         )
-        self._emit(EventName.DECISION_REQUEST, **request.to_payload())
+        prepare = getattr(self.capture, "prepare_decision", None)
+        if callable(prepare):
+            prepare(request)
+        already_pending = bool(
+            isinstance(self.decision_adapter, QueueDecisionAdapter)
+            and self.decision_adapter.has_request(request.request_id)
+        )
         immediate = self.decision_adapter.request(request)
         if immediate is not None:
             self._emit(
@@ -1383,9 +2319,29 @@ class RuntimeCoordinator:
                 accepted=immediate.accepted,
             )
             return immediate
-        wait = min(MAX_DECISION_WAIT_SECONDS, timeout) if timeout is not None else None
+        if not already_pending:
+            self._emit(EventName.DECISION_REQUEST, **request.to_payload())
+        wait = (
+            min(MAX_DECISION_WAIT_SECONDS, max(0.0, timeout))
+            if timeout is not None
+            else MAX_DECISION_WAIT_SECONDS
+        )
         if isinstance(self.decision_adapter, QueueDecisionAdapter):
-            result = self.decision_adapter.wait(request.request_id, wait)
+            deadline = time.monotonic() + wait
+            result = None
+            while result is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                result = self.decision_adapter.wait(
+                    request.request_id, min(5.0, remaining)
+                )
+                if result is None and remaining > 5.0:
+                    self.emit_status(
+                        "Waiting for native decision",
+                        request_id=request.request_id,
+                        kind=request.kind.value,
+                    )
             if result is not None:
                 self._emit(
                     EventName.DECISION_RESULT,
@@ -1476,6 +2432,13 @@ class RuntimeCoordinator:
             raise RuntimeCommandError(
                 RuntimeErrorCode.INVALID_COMMAND, "unknown decision request"
             )
+        with self._lock:
+            if (
+                self._state is RuntimeState.PROCESSING
+                and bool(getattr(self.capture, "post_processing_pending", False))
+                and bool(getattr(self.capture, "postprocessing_resumable", True))
+            ):
+                self._postprocessing_ready = True
         self._emit(
             EventName.DECISION_RESULT,
             request_id=request_id,

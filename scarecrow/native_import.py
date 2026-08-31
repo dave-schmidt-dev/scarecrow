@@ -265,6 +265,8 @@ class NativeImportStore:
     def resolve_decision(self, session_dir: Path, decision_id: str) -> bool:
         """Resolve one durable decision, clearing ownership only after the last."""
         marker = self._read_marker(session_dir)
+        if marker.get("owner") != "native-import-supervisor":
+            raise NativeImportError("active marker belongs to another owner domain")
         pending = set(marker.get("pending_decisions", []))
         if decision_id not in pending:
             raise NativeImportError(f"unknown pending decision: {decision_id}")
@@ -285,6 +287,9 @@ class NativeImportStore:
 
     def archive(self, session_dir: Path) -> None:
         """Explicit user archive is the sole override for unresolved decisions."""
+        marker = self._read_marker(session_dir)
+        if marker.get("owner") != "native-import-supervisor":
+            raise NativeImportError("active marker belongs to another owner domain")
         (session_dir / ".active").unlink(missing_ok=True)
 
     def _read_index(self) -> dict[str, dict[str, object]]:
@@ -472,6 +477,8 @@ class NativeImportStore:
 
     def _update_marker(self, session_dir: Path, **updates: object) -> None:
         marker = self._read_marker(session_dir)
+        if marker.get("owner") != "native-import-supervisor":
+            raise NativeImportError("active marker belongs to another owner domain")
         marker.update(updates)
         _atomic_json(session_dir / ".active", marker)
 

@@ -374,6 +374,9 @@ public struct ScarecrowRecordingRail<Leading: View, Trailing: View>: View {
     private let leading: Leading
     private let trailing: Trailing
 
+    /// The elapsed value rendered inside the active recording control.
+    public var visibleElapsedText: String? { isRecording ? elapsed : nil }
+
     public init(
         isRecording: Bool,
         isExpanded: Bool = false,
@@ -407,6 +410,11 @@ public struct ScarecrowRecordingRail<Leading: View, Trailing: View>: View {
                         .font(.system(size: 20, weight: .bold))
                     Text(isRecording ? "Stop" : "Start")
                         .font(ScarecrowDesign.Typography.eyebrow)
+                    if let visibleElapsedText {
+                        Text(visibleElapsedText)
+                            .font(.caption2.monospacedDigit())
+                            .accessibilityIdentifier("scarecrow.recording.elapsed")
+                    }
                 }
                 .foregroundStyle(isEnabled
                     ? (isRecording ? Color.scarecrowAccentInk : Color.scarecrowTextPrimary)

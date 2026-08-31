@@ -1,30 +1,125 @@
 import CloudKit
 import CryptoKit
 import Foundation
+import SwiftUI
 import XCTest
-@_spi(Testing) import ScarecrowMac
+@testable @_spi(Testing) import ScarecrowMac
 @_spi(Testing) import ScarecrowShared
 
 @MainActor
 final class ScarecrowMacTests: XCTestCase {
+    func testNearbyReceiverDiagnosticsExposeOnlyTransferBoundariesAndElapsedTime() throws {
+        XCTAssertEqual(
+            ScarecrowNearbyReceiverRuntime.diagnostic(.connectionReady, elapsedMilliseconds: 7),
+            .init(
+                level: .notice,
+                category: ScarecrowLogCategory.outbox,
+                message: "boundary=connection_ready outcome=succeeded elapsed_ms=7"))
+        XCTAssertEqual(
+            ScarecrowNearbyReceiverRuntime.diagnostic(.authenticatedHello, elapsedMilliseconds: 8),
+            .init(
+                level: .notice,
+                category: ScarecrowLogCategory.outbox,
+                message: "boundary=authenticated_hello outcome=succeeded elapsed_ms=8"))
+        XCTAssertEqual(
+            ScarecrowNearbyReceiverRuntime.diagnostic(.durableReceipt, elapsedMilliseconds: 9),
+            .init(
+                level: .notice,
+                category: ScarecrowLogCategory.outbox,
+                message: "boundary=durable_receipt outcome=sent elapsed_ms=9"))
+        XCTAssertEqual(
+            ScarecrowNearbyReceiverRuntime.diagnostic(.failed(.transfer), elapsedMilliseconds: 10),
+            .init(
+                level: .error,
+                category: ScarecrowLogCategory.outbox,
+                message: "boundary=transfer outcome=failed elapsed_ms=10"))
+
+        let start = Date(timeIntervalSinceReferenceDate: 1_000)
+        var deadline = ScarecrowNearbyTransferDeadline(
+            now: start,
+            handshakeInterval: 2,
+            idleInterval: 1,
+            overallInterval: 10)
+        let slowCommitFinishedAt = start.addingTimeInterval(1.5)
+        XCTAssertThrowsError(try deadline.remaining(at: slowCommitFinishedAt, handshake: false))
+        XCTAssertEqual(
+            try ScarecrowNearbyReceiverRuntime.receiptSendTimeout(
+                deadline: &deadline,
+                now: slowCommitFinishedAt),
+            1,
+            accuracy: 0.000_001)
+    }
+
+    func testNearbyReceiverBoundsEveryAuthenticatedTransferSend() async throws {
+        final class Counter: @unchecked Sendable {
+            let lock = NSLock()
+            var cancellations = 0
+            var completions = 0
+        }
+
+        let queue = DispatchQueue(label: "com.zerodelta.scarecrow.tests.nearby-runtime")
+        let stalled = Counter()
+        do {
+            try await ScarecrowNearbyReceiverRuntime.awaitBoundedSend(
+                timeout: 0.01,
+                phase: "idle transfer",
+                queue: queue,
+                cancel: { stalled.lock.withLock { stalled.cancellations += 1 } },
+                start: { completion in
+                    queue.asyncAfter(deadline: .now() + 0.05) {
+                        stalled.lock.withLock { stalled.completions += 1 }
+                        completion(nil)
+                    }
+                })
+            XCTFail("expected bounded send timeout")
+        } catch let error as ScarecrowNearbyError {
+            XCTAssertEqual(error, .timeout("idle transfer"))
+        }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(stalled.cancellations, 1)
+        XCTAssertEqual(stalled.completions, 1)
+
+        let completed = Counter()
+        try await ScarecrowNearbyReceiverRuntime.awaitBoundedSend(
+            timeout: 0.1,
+            phase: "handshake",
+            queue: queue,
+            cancel: { completed.lock.withLock { completed.cancellations += 1 } },
+            start: { completion in
+                completed.lock.withLock { completed.completions += 1 }
+                completion(nil)
+            })
+        XCTAssertEqual(completed.cancellations, 0)
+        XCTAssertEqual(completed.completions, 1)
+    }
+
     func testLocalRecorderModelOwnsLifecycleStreamsAndAnnotations() async {
         let bridge = FakeBridge()
-        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true))
         bridge.emitConnection(.connected)
         XCTAssertTrue(model.canStart)
 
         model.sessionName = "weekly-review"
         model.start()
-        await Task.yield()
+        await waitForStart(on: bridge)
         XCTAssertEqual(bridge.commands.first?.name, "start")
         XCTAssertEqual(bridge.commands.first?.payload["session_name"], "weekly-review")
 
         bridge.emit(.init(name: "meter", state: .recording, text: nil, source: nil, micLevel: 0.4, systemLevel: 0.7, elapsed: 9, decision: nil))
+        bridge.emit(.init(name: "transcript", state: .recording, text: "question", source: "mic", micLevel: nil, systemLevel: nil, elapsed: 8, decision: nil))
         bridge.emit(.init(name: "transcript", state: .recording, text: "roadmap", source: "system", micLevel: nil, systemLevel: nil, elapsed: 9, decision: nil))
+        bridge.emit(.init(name: "transcript", state: .recording, text: "bookmark added", source: "injection", micLevel: nil, systemLevel: nil, elapsed: 10, decision: nil))
         XCTAssertEqual(model.runtimeState, .recording)
         XCTAssertEqual(model.micLevel, 0.4)
         XCTAssertEqual(model.systemLevel, 0.7)
-        XCTAssertEqual(model.transcriptLines, ["[SYSTEM] roadmap"])
+        XCTAssertEqual(model.transcriptLines.map(\.lane), [.microphone, .system, .event])
+        XCTAssertEqual(model.transcriptLines.map(\.displayText), [
+            "[MIC] question",
+            "[SYSTEM] roadmap",
+            "[EVENT] bookmark added",
+        ])
 
         model.contextText = "Acme is spelled ACME"
         model.submitContext()
@@ -48,6 +143,52 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(model.noteText, "")
         XCTAssertEqual(model.annotationNotice, "Notes saved.")
         XCTAssertFalse(model.annotationNoticeIsError)
+    }
+
+    func testDeniedMicrophonePermissionNeverSendsStart() async {
+        let bridge = FakeBridge()
+        let permission = FakeMicrophonePermission(granted: false)
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge, microphonePermission: permission)
+        bridge.emitConnection(.connected)
+
+        model.start()
+        await waitForPermission(on: permission)
+
+        XCTAssertEqual(permission.requestCount, 1)
+        XCTAssertFalse(bridge.commands.contains { $0.name == "start" })
+        XCTAssertEqual(model.status, "Microphone access required")
+        XCTAssertEqual(
+            model.errorMessage,
+            "Microphone access is required to record. Allow Scarecrow in System Settings, then try again.")
+    }
+
+    func testGrantedMicrophonePermissionSendsStart() async {
+        let bridge = FakeBridge()
+        let permission = FakeMicrophonePermission(granted: true)
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge, microphonePermission: permission)
+        bridge.emitConnection(.connected)
+
+        model.start()
+        await waitForStart(on: bridge)
+
+        XCTAssertEqual(permission.requestCount, 1)
+        XCTAssertEqual(bridge.commands.map(\.name), ["start"])
+    }
+
+    private func waitForStart(on bridge: FakeBridge) async {
+        for _ in 0..<100 {
+            if bridge.commands.contains(where: { $0.name == "start" }) { return }
+            await Task.yield()
+        }
+    }
+
+    private func waitForPermission(on permission: FakeMicrophonePermission) async {
+        for _ in 0..<100 {
+            if permission.requestCount == 1 { return }
+            await Task.yield()
+        }
     }
 
     func testFailedAnnotationSendPreservesDraftAndShowsActionableNotice() async {
@@ -88,6 +229,54 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(bridge.decisions.first?.request, request)
         XCTAssertEqual(bridge.decisions.first?.value, "Dave")
 
+        let summaryRequest = ScarecrowBridgeDecisionRequest(
+            id: "summary-1", kind: "summary", prompt: "Review generated summary",
+            options: ["accept", "edit"], summary: "## Summary\n\nFirst draft")
+        bridge.emit(.init(name: "decision_request", state: .processing, text: nil, source: nil,
+                          micLevel: nil, systemLevel: nil, elapsed: nil, decision: summaryRequest))
+        XCTAssertEqual(model.decisionText, "## Summary\n\nFirst draft")
+        model.decisionText = "## Summary\n\nRevised draft"
+        model.sendSummaryForRevision()
+        XCTAssertEqual(model.errorMessage, "Enter revision instructions before sending.")
+        XCTAssertTrue(bridge.decisions.isEmpty || bridge.decisions.last?.request != summaryRequest)
+        model.summaryRevisionInstructions = "Shorten the conclusion and correct the date."
+        model.sendSummaryForRevision()
+        await Task.yield()
+        XCTAssertEqual(bridge.decisions.last?.value, "edit")
+        XCTAssertEqual(
+            bridge.decisions.last?.note,
+            "Shorten the conclusion and correct the date.")
+        XCTAssertEqual(model.decisionText, "## Summary\n\nRevised draft")
+        XCTAssertEqual(model.summaryRevisionInstructions, "")
+        XCTAssertEqual(model.pendingDecision, summaryRequest)
+        XCTAssertTrue(model.isAwaitingSummaryRevision)
+
+        let revisedSummaryRequest = ScarecrowBridgeDecisionRequest(
+            id: "summary-2", kind: "summary", prompt: "Review generated summary",
+            options: ["accept", "edit"], summary: "## Summary\n\nGenerated second draft")
+        bridge.emit(.init(name: "decision_request", state: .processing, text: nil, source: nil,
+                          micLevel: nil, systemLevel: nil, elapsed: nil, decision: revisedSummaryRequest))
+        XCTAssertEqual(model.decisionText, "## Summary\n\nGenerated second draft")
+        XCTAssertFalse(model.isAwaitingSummaryRevision)
+        model.decisionText = "## Summary\n\nOwner-edited draft"
+        model.acceptSummary()
+        await Task.yield()
+        XCTAssertEqual(bridge.decisions.last?.value, "accept")
+        XCTAssertEqual(bridge.decisions.last?.note, "## Summary\n\nOwner-edited draft")
+        XCTAssertNil(model.pendingDecision)
+
+        let taskRequest = ScarecrowBridgeDecisionRequest(
+            id: "task-1", kind: "task", prompt: "Review action items", options: ["accept", "replace"],
+            tasks: ["Send recap", "Follow up"])
+        bridge.emit(.init(name: "decision_request", state: .processing, text: nil, source: nil,
+                          micLevel: nil, systemLevel: nil, elapsed: nil, decision: taskRequest))
+        XCTAssertEqual(model.decisionText, "")
+        model.decisionText = "Send recap\nFollow up next week"
+        model.replaceTasks()
+        await Task.yield()
+        XCTAssertEqual(bridge.decisions.last?.value, "replace")
+        XCTAssertEqual(bridge.decisions.last?.note, "Send recap\nFollow up next week")
+
         bridge.emitConnection(.restarting(attempt: 2))
         XCTAssertTrue(model.status.contains("restart 2"))
         bridge.emitConnection(.degraded("venv missing"))
@@ -97,6 +286,28 @@ final class ScarecrowMacTests: XCTestCase {
         bridge.emitConnection(.connected)
         XCTAssertNil(model.errorMessage)
         XCTAssertEqual(model.status, "Local recorder ready")
+    }
+
+    func testFailedPipelineFinishClearsAnyPendingSummaryDecision() {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        let request = ScarecrowBridgeDecisionRequest(
+            id: "summary-timeout", kind: "summary", prompt: "Review generated summary",
+            options: ["accept", "edit"], summary: "## Summary\n\nDraft")
+        bridge.emit(.init(
+            name: "decision_request", state: .processing, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: request))
+        model.summaryRevisionInstructions = "Make it shorter"
+
+        bridge.emit(.init(
+            name: "pipeline_finished", state: .processing,
+            text: nil, source: nil, micLevel: nil, systemLevel: nil,
+            elapsed: nil, decision: nil, success: false))
+
+        XCTAssertNil(model.pendingDecision)
+        XCTAssertEqual(model.decisionText, "")
+        XCTAssertEqual(model.summaryRevisionInstructions, "")
+        XCTAssertFalse(model.isAwaitingSummaryRevision)
     }
 
     func testFieldSignalVisibleFixturesCoverEveryRequiredState() {
@@ -278,6 +489,144 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: manifestURL), manifest)
         XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(
             ScarecrowMacRecordingMetadataStore.sidecarName).path))
+    }
+
+    func testArtifactLoaderNormalizesTranscriptAndBoundsCanonicalReads() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = root.appendingPathComponent("2026-08-30_18-30-59")
+        try FileManager.default.createDirectory(at: session, withIntermediateDirectories: true)
+        try Data([1, 2, 3]).write(to: session.appendingPathComponent("audio.wav"))
+        let transcript = """
+        {"type":"transcript","source":"mic","text":"Hello"}
+        {"type":"transcript","source":"sys","text":"Hi back"}
+        {"type":"note","text":"Decision captured"}
+
+        """
+        try Data(transcript.utf8).write(to: session.appendingPathComponent("transcript.jsonl"))
+        try Data("# Summary\n\nReadable".utf8).write(to: session.appendingPathComponent("summary.md"))
+        let row = try XCTUnwrap(ScarecrowMacRecordingCatalog(recordingsDirectory: root).load().first)
+        let loader = ScarecrowMacArtifactLoader(recordingsDirectory: root)
+        let transcriptArtifact = try XCTUnwrap(row.artifacts.first { $0.kind == .transcript })
+        let summaryArtifact = try XCTUnwrap(row.artifacts.first { $0.kind == .summary })
+
+        let loadedTranscript = try await loader.load(transcriptArtifact)
+        XCTAssertEqual(
+            loadedTranscript.text,
+            "[MIC] Hello\n\n[SYSTEM] Hi back\n\n[EVENT] Decision captured")
+        let loadedSummary = try await loader.load(summaryArtifact)
+        XCTAssertEqual(loadedSummary.text, "# Summary\n\nReadable")
+
+        let outside = root.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: outside) }
+        let outsideURL = outside.appendingPathComponent("summary.md")
+        try Data("private".utf8).write(to: outsideURL)
+        do {
+            _ = try await loader.load(.init(kind: .summary, url: outsideURL))
+            XCTFail("expected containment failure")
+        } catch let error as ScarecrowMacArtifactLoadError {
+            XCTAssertEqual(error, .outsideLibrary)
+        }
+
+        let boundedLoader = ScarecrowMacArtifactLoader(recordingsDirectory: root, maximumBytes: 4)
+        do {
+            _ = try await boundedLoader.load(summaryArtifact)
+            XCTFail("expected size failure")
+        } catch let error as ScarecrowMacArtifactLoadError {
+            XCTAssertEqual(error, .tooLarge(maximumBytes: 4))
+        }
+    }
+
+    func testRecordingRailExposesOnlyActivelyRenderedElapsedText() {
+        let active = ScarecrowRecordingRail(
+            isRecording: true,
+            elapsed: "00:27",
+            accessibilityIdentifier: "active",
+            action: {},
+            leading: { EmptyView() },
+            trailing: { EmptyView() })
+        let idle = ScarecrowRecordingRail(
+            isRecording: false,
+            elapsed: "00:00",
+            accessibilityIdentifier: "idle",
+            action: {},
+            leading: { EmptyView() },
+            trailing: { EmptyView() })
+        XCTAssertEqual(active.visibleElapsedText, "00:27")
+        XCTAssertNil(idle.visibleElapsedText)
+    }
+
+    func testArtifactButtonIdentifiersAreRecordingSpecificAndDeterministic() {
+        XCTAssertEqual(
+            ScarecrowMacContentView.artifactButtonIdentifier(
+                sessionID: "2026-08-30_18-30-59", kind: .transcript),
+            "scarecrow.recording.2026-08-30_18-30-59.artifact.transcript")
+        XCTAssertEqual(
+            ScarecrowMacContentView.artifactButtonIdentifier(
+                sessionID: "2026-08-30_18-30-59", kind: .summary),
+            "scarecrow.recording.2026-08-30_18-30-59.artifact.summary")
+        XCTAssertNotEqual(
+            ScarecrowMacContentView.artifactButtonIdentifier(
+                sessionID: "2026-08-30_18-30-59", kind: .summary),
+            ScarecrowMacContentView.artifactButtonIdentifier(
+                sessionID: "2026-08-30_18-31-00", kind: .summary))
+        XCTAssertEqual(
+            ScarecrowMacContentView.artifactButtonAccessibilityLabel(
+                sessionID: "2026-08-30_18-30-59", kind: .transcript),
+            "Open transcript for 2026-08-30_18-30-59")
+        XCTAssertEqual(
+            ScarecrowMacContentView.artifactButtonAccessibilityLabel(
+                sessionID: "2026-08-30_18-30-59", kind: .summary),
+            "Open summary for 2026-08-30_18-30-59")
+    }
+
+    func testArtifactViewerDismissControlHasFixedFooterAutomationContract() {
+        XCTAssertEqual(
+            ScarecrowMacContentView.artifactViewerFooterIdentifier,
+            "scarecrow.artifact-viewer.footer")
+        XCTAssertEqual(
+            ScarecrowMacContentView.artifactViewerDismissIdentifier,
+            "scarecrow.artifact-viewer.footer.done")
+    }
+
+    func testSummaryMarkdownParserSupportsGeneratedSummaryBlocksAndInlineMarkup() throws {
+        let fence = "\u{60}\u{60}\u{60}"
+        let markdown = """
+        # Review
+
+        A **bold** paragraph with \u{60}inline code\u{60} and a [link](https://example.com).
+
+        - First item
+        * Second item
+
+        1. Ordered one
+        2. Ordered two
+
+        \(fence)swift
+        let answer = 42
+        \(fence)
+        """
+        XCTAssertEqual(
+            ScarecrowSummaryMarkdown.blocks(from: markdown),
+            [
+                .heading(level: 1, text: "Review"),
+                .paragraph(
+                    "A **bold** paragraph with \u{60}inline code\u{60} and a [link](https://example.com)."),
+                .unorderedList(["First item", "Second item"]),
+                .orderedList(["Ordered one", "Ordered two"]),
+                .code(language: "swift", text: "let answer = 42"),
+            ])
+        let inline = try XCTUnwrap(ScarecrowSummaryMarkdown.inlineAttributedString(
+            "**Bold** with \u{60}code\u{60} and a [link](https://example.com)"))
+        XCTAssertEqual(String(inline.characters), "Bold with code and a link")
+    }
+
+    func testSummaryMarkdownParserFallsBackToSelectablePlainTextOnFailure() {
+        let malformed = "Before\n\n\u{60}\u{60}\u{60}swift\nlet unfinished = true"
+        XCTAssertEqual(
+            ScarecrowSummaryMarkdown.blocks(from: malformed),
+            [.plain(malformed)])
     }
 
     func testRecordingResolverSeparatesLocationTransferAndActionGuards() {
@@ -522,7 +871,7 @@ final class ScarecrowMacTests: XCTestCase {
 @MainActor
 private final class FakeBridge: ScarecrowBridgeServing {
     struct SentCommand { let name: String; let payload: [String: String] }
-    struct SentDecision { let request: ScarecrowBridgeDecisionRequest; let value: String; let accepted: Bool }
+    struct SentDecision { let request: ScarecrowBridgeDecisionRequest; let value: String; let accepted: Bool; let note: String? }
     var onEvent: ((ScarecrowBridgeEvent) -> Void)?
     var onConnectionState: ((ScarecrowBridgeConnectionState) -> Void)?
     var commands: [SentCommand] = []
@@ -540,11 +889,24 @@ private final class FakeBridge: ScarecrowBridgeServing {
         commands.append(.init(name: command, payload: payload))
         if let commandError { throw commandError }
     }
-    func sendDecision(_ request: ScarecrowBridgeDecisionRequest, value: String, accepted: Bool) async throws {
-        decisions.append(.init(request: request, value: value, accepted: accepted))
+    func sendDecision(_ request: ScarecrowBridgeDecisionRequest, value: String, accepted: Bool, note: String?) async throws {
+        decisions.append(.init(request: request, value: value, accepted: accepted, note: note))
     }
     func emit(_ event: ScarecrowBridgeEvent) { onEvent?(event) }
     func emitConnection(_ state: ScarecrowBridgeConnectionState) { onConnectionState?(state) }
+}
+
+@MainActor
+private final class FakeMicrophonePermission: ScarecrowMacMicrophonePermissionProviding {
+    let granted: Bool
+    private(set) var requestCount = 0
+
+    init(granted: Bool) { self.granted = granted }
+
+    func requestRecordingPermission() async -> Bool {
+        requestCount += 1
+        return granted
+    }
 }
 
 private final class FakeDatabase: ScarecrowCloudDatabase, @unchecked Sendable {

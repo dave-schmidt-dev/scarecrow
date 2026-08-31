@@ -28,4 +28,4 @@ if [[ "${1:-}" == "--check" ]]; then
   exit 0
 fi
 
-exec "$PYTHON" -m scarecrow.native_bridge --socket "$SOCKET_PATH" "$@"
+exec /usr/bin/arch -arm64 "$PYTHON" -m scarecrow.native_bridge --socket "$SOCKET_PATH" "$@"

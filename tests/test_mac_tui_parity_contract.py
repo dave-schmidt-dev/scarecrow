@@ -1,0 +1,33 @@
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_mac_parity_surface_and_recovery_contract_is_present() -> None:
+    app = (ROOT / "native/ScarecrowMac/ScarecrowMac.swift").read_text(encoding="utf-8")
+    bridge = (ROOT / "native/ScarecrowMac/ScarecrowBridgeClient.swift").read_text(
+        encoding="utf-8"
+    )
+    for command in ("input_devices", "switch_input", "mute", "gain", "flush"):
+        assert f'"{command}"' in app
+    for artifact in ("transcript.jsonl", "summary.md", "summary.html", "summary.pdf"):
+        assert f'"{artifact}"' in app
+    assert "unsupportedCapabilityMessage" in app
+    assert "recoverProcessing" in app
+    assert "typedPayload" in bridge
+
+
+def test_canonical_runner_registers_both_new_python_files() -> None:
+    runner = (ROOT / "scripts/run_test_suite.sh").read_text(encoding="utf-8")
+    assert "tests/test_mac_tui_parity_contract.py" in runner
+    assert "tests/test_mac_tui_parity_receipt.py" in runner
+
+
+def test_receipt_checker_binds_the_candidate_executable_bytes() -> None:
+    checker = (ROOT / "scripts/check_mac_tui_parity_receipt.py").read_text(
+        encoding="utf-8"
+    )
+    assert '"candidate_executable_path"' in checker
+    assert '"candidate_executable_sha256"' in checker
+    assert "resolve(strict=True)" in checker
+    assert "executable_sha256(canonical)" in checker

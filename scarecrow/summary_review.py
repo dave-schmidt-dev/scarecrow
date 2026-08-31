@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -10,6 +11,8 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+from scarecrow.pipeline import NativePipelineIncompleteError
 
 SUMMARY_REVIEW_FILENAME = "summary_review.json"
 GENERATED_SUMMARY_FILENAME = "summary.generated.md"
@@ -54,6 +57,37 @@ def _display_summary_body(body: str) -> str:
     return body.split("\n## Action Items\n", 1)[0].rstrip()
 
 
+def _persist_edited_summary_body(summary_path: Path, edited_body: str) -> bool:
+    """Replace only the reviewable body, preserving hidden tasks and footer."""
+    original = summary_path.read_text(encoding="utf-8")
+    body, footer = _split_footer(original)
+    action_marker = "\n## Action Items\n"
+    if action_marker in body:
+        _visible, action_items = body.split(action_marker, 1)
+        hidden = action_marker + action_items
+    else:
+        hidden = ""
+    replacement = edited_body.strip()
+    if not replacement:
+        raise NativePipelineIncompleteError("accepted summary body is empty")
+    updated = replacement + hidden + footer
+    if updated == original:
+        return False
+    temp = summary_path.with_name(f".{summary_path.name}.{os.getpid()}.tmp")
+    try:
+        with temp.open("w", encoding="utf-8") as handle:
+            handle.write(updated)
+            if not updated.endswith("\n"):
+                handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, summary_path)
+    finally:
+        if temp.exists():
+            temp.unlink()
+    return True
+
+
 def _save_summary_review(
     session_dir: Path,
     *,
@@ -67,7 +101,12 @@ def _save_summary_review(
     if feedback_rounds:
         payload["feedback_rounds"] = feedback_rounds
     path = summary_review_path(session_dir)
-    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with temp.open("w", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, indent=2) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temp, path)
     return path
 
 
@@ -243,3 +282,72 @@ def prompt_for_summary_review(
             print_fn("  Options: [a]ccept, [e]dit via feedback, [m]anually edit")
             continue
         print_fn("  Invalid choice. Use a, e, or m.")
+
+
+def review_summary_with_decision(
+    summary_path: Path,
+    *,
+    request_decision,
+    regenerate_fn: Callable[[list[str]], Path | None],
+) -> bool:
+    """Review a summary through the typed bridge decision surface."""
+    if not summary_path.exists():
+        return False
+    persisted = load_summary_review(summary_path.parent)
+    persisted_rounds = persisted.get("feedback_rounds") if persisted else None
+    if (
+        persisted is not None
+        and persisted.get("status") == "editing"
+        and isinstance(persisted_rounds, list)
+        and all(isinstance(value, str) for value in persisted_rounds)
+    ):
+        rounds = list(persisted_rounds)
+    else:
+        _copy_generated_summary(summary_path)
+        rounds = []
+    while True:
+        body, _footer = _load_summary_parts(summary_path)
+        round_index = len(rounds)
+        result = request_decision(
+            "summary",
+            "Review generated summary",
+            request_id=f"summary-review-{round_index}",
+            options=("accept", "edit"),
+            context={
+                "summary": _display_summary_body(body),
+                "round": round_index,
+            },
+        )
+        if result is None:
+            raise NativePipelineIncompleteError("summary decision timed out")
+        value = result.value
+        if isinstance(value, dict):
+            action = str(value.get("action", "accept")).casefold()
+            feedback = str(value.get("feedback", "")).strip()
+        else:
+            action = str(value or "accept").casefold()
+            feedback = result.note or ""
+        if not result.accepted:
+            raise NativePipelineIncompleteError("summary review was not accepted")
+        if action == "accept":
+            manually_edited = False
+            if feedback.strip():
+                manually_edited = _persist_edited_summary_body(summary_path, feedback)
+            _save_summary_review(
+                summary_path.parent,
+                status="edited" if rounds or manually_edited else "accepted",
+                feedback_rounds=rounds or None,
+            )
+            return bool(rounds) or manually_edited
+        if action != "edit" or not feedback.strip():
+            raise NativePipelineIncompleteError("summary edit requires feedback")
+        rounds.append(feedback.strip())
+        regenerated = regenerate_fn(rounds)
+        if regenerated is None or not regenerated.exists():
+            raise NativePipelineIncompleteError("summary edit failed")
+        summary_path = regenerated
+        _save_summary_review(
+            summary_path.parent,
+            status="editing",
+            feedback_rounds=rounds,
+        )

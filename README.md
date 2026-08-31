@@ -478,6 +478,27 @@ Bonjour with peer-to-peer links, exact durable receipts before purge, relaunch
 cleanup, and CloudKit fallback. The Mac bridge reports heartbeat liveness and a
 single degraded surface. Shared native UI tokens are the soil/straw dark scheme.
 
+Native Stop acknowledges only after capture assets are durably closed, then
+keeps the runtime in `processing` while an owned worker runs the same ordered
+compression, diarization, speaker review, summary/task review, and HTML/PDF
+pipeline as the TUI. Speaker, summary, and task choices are typed bridge
+requests, not terminal/editor prompts. Unresolved requests are journaled in the
+session, replay once per reconnect with their original IDs, and retain `.active`
+protection until resolution or explicit archive; `pipeline_finished` is a
+separate event from the Stop response. A versioned `.native-pipeline.json`
+records completed post-processing steps. On bridge relaunch, Scarecrow resumes
+only when exactly one valid `local-capture` marker and checkpoint agree; malformed
+or ambiguous recovery candidates fail closed, and already-completed destructive
+steps are not repeated.
+
+The Mac Recordings catalog opens saved Transcript and Summary artifacts inside
+the app with bounded loading and visible failure state. Saved summaries are
+displayed with native Markdown formatting and an always-visible Done control;
+the active post-processing review page remains editable and exposes Accept and
+Send for Revision controls while a summary decision is
+pending. This is local functional evidence only; signed physical-device,
+installation, transfer, and publication acceptance remain separate gates.
+
 The signed physical-device acceptance remains open for both clients, including
 screen-by-screen visual/accessibility review, reconnect/degraded states, a direct
 package larger than 1 MiB, and out-of-range CloudKit fallback. Signing,

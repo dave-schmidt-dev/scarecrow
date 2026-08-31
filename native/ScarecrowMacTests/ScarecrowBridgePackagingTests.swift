@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import ScarecrowMac
 
 final class ScarecrowBridgePackagingTests: XCTestCase {
     func testBuiltAppStampsExecutableRepositoryLauncher() throws {
@@ -11,55 +12,40 @@ final class ScarecrowBridgePackagingTests: XCTestCase {
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: launcher))
     }
 
-    func testDebugAndReleaseUseRepositoryRelativeLauncherBuildSetting() throws {
-        let project = try String(
-            contentsOf: repositoryRoot
-                .appendingPathComponent("native/ScarecrowMVP.xcodeproj/project.pbxproj"),
-            encoding: .utf8)
-        let setting = #"SCARECROW_BRIDGE_LAUNCHER = "$(SRCROOT)/../scripts/native_bridge_launch.sh";"#
+    func testResolvedLauncherUsesRepositoryScriptRatherThanSystemPython() throws {
+        // Validate the stamped build product instead of synchronously opening
+        // project.pbxproj from the sandboxed test host. That File Provider read
+        // can block indefinitely and is not runtime packaging evidence.
+        let stamped = try XCTUnwrap(
+            Bundle.main.object(forInfoDictionaryKey: "ScarecrowBridgeLauncher") as? String)
+        let command = ScarecrowBridgeConfiguration.launcherCommand(
+            environment: [:],
+            infoLauncher: stamped)
 
-        XCTAssertEqual(project.components(separatedBy: setting).count - 1, 2)
-        XCTAssertFalse(project.contains("/Users/dave"))
-        XCTAssertFalse(project.contains(#"SCARECROW_BRIDGE_LAUNCHER = "/usr/bin/python"#))
+        XCTAssertEqual(command, [stamped])
+        XCTAssertTrue(stamped.hasSuffix("/scripts/native_bridge_launch.sh"))
+        XCTAssertFalse(stamped.contains("/usr/bin/python"))
     }
 
-    func testLauncherCheckUsesRepositoryVenvAndPrivateApplicationSupportSocket() throws {
-        let launcher = repositoryRoot.appendingPathComponent("scripts/native_bridge_launch.sh")
-        let temporaryHome = FileManager.default.temporaryDirectory
-            .appendingPathComponent("scarecrow-packaging-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: temporaryHome, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: temporaryHome) }
+    func testPackagedLauncherContractUsesPrivateApplicationSupportSocket() throws {
+        // Keep packaging tests hermetic. Launching the repository script from
+        // the sandboxed XCTest host can leave Process.waitUntilExit blocked on
+        // a File Provider open even though the launcher succeeds from the gate.
+        let launcher = try XCTUnwrap(
+            Bundle.main.object(forInfoDictionaryKey: "ScarecrowBridgeLauncher") as? String)
+        let applicationSupport = URL(fileURLWithPath: "/private/scarecrow-test-support")
 
-        let process = Process()
-        process.executableURL = launcher
-        process.arguments = ["--check"]
-        process.environment = ["HOME": temporaryHome.path, "PATH": "/usr/bin:/bin"]
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardError = output
-        try process.run()
-        process.waitUntilExit()
-        let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-
-        XCTAssertEqual(process.terminationStatus, 0, text)
-        XCTAssertTrue(text.contains("python=repository-venv"), text)
-        XCTAssertTrue(text.contains("socket_scope=application-support"), text)
-        XCTAssertTrue(text.contains("permissions=owner-only"), text)
-        XCTAssertFalse(text.contains("python3"), text)
-        XCTAssertFalse(text.contains("/Users/dave"), text)
-
-        var isDirectory: ObjCBool = false
-        let runtime = temporaryHome.appendingPathComponent("Library/Application Support/Scarecrow/Runtime")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: runtime.path, isDirectory: &isDirectory))
-        XCTAssertTrue(isDirectory.boolValue)
-        let permissions = try FileManager.default.attributesOfItem(atPath: runtime.path)[.posixPermissions] as? NSNumber
-        XCTAssertEqual(permissions?.intValue, 0o700)
-    }
-
-    private var repositoryRoot: URL {
-        URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
+        XCTAssertEqual(
+            ScarecrowBridgeConfiguration.launcherCommand(
+                environment: [:],
+                infoLauncher: launcher),
+            [launcher])
+        XCTAssertEqual(
+            ScarecrowBridgeConfiguration.socketPath(
+                environment: [:],
+                applicationSupport: applicationSupport),
+            "/private/scarecrow-test-support/Scarecrow/Runtime/native-bridge.sock")
+        XCTAssertTrue(launcher.hasSuffix("/scripts/native_bridge_launch.sh"))
+        XCTAssertFalse(launcher.contains("python3"))
     }
 }

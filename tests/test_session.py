@@ -1,9 +1,12 @@
 """Unit tests for Session."""
 
+import fcntl
 import json
+import multiprocessing
 import os
 import re
 import stat
+import threading
 import time
 from pathlib import Path
 
@@ -16,7 +19,34 @@ from scarecrow.session import (
     find_interrupted_sessions,
     resolve_audio_path,
     session_awaits_decision,
+    session_is_live,
 )
+
+
+def _race_marker_adoption(
+    session_dir: str,
+    ready,
+    hold_winner,
+    results,
+) -> None:
+    """Child-process target for the cross-process adoption contract."""
+    path = Path(session_dir)
+    expected = json.loads((path / ".active").read_text(encoding="utf-8"))
+    ready.wait()
+    session = Session.open_existing(path)
+    adopted = session.adopt_stale_active_marker(expected)
+    results.put((os.getpid(), adopted, session_is_live(path)))
+    if adopted:
+        hold_winner.wait(timeout=10.0)
+
+
+def _hold_claim_until_death(lock_path: str, ready) -> None:
+    """Hold the sidecar claim until the parent terminates this process."""
+    with Path(lock_path).open("a+") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        ready.set()
+        while True:
+            time.sleep(1.0)
 
 
 def test_awaiting_decision_is_named_and_surfaces_even_with_live_owner(
@@ -171,6 +201,43 @@ def test_finalize_without_appending(tmp_path: Path) -> None:
     """finalize works cleanly even if no events were appended beyond session_start."""
     session = Session(base_dir=tmp_path)
     session.finalize()  # Should not raise
+
+
+def test_append_and_finalize_rename_are_serialized_exactly_once(tmp_path: Path) -> None:
+    session = Session(base_dir=tmp_path)
+    session.set_pending_name("Concurrent Meeting")
+    barrier = threading.Barrier(3)
+    failures: list[BaseException] = []
+
+    def append_events() -> None:
+        try:
+            barrier.wait()
+            for index in range(100):
+                session.append_event({"type": "transcript", "index": index})
+        except BaseException as exc:
+            failures.append(exc)
+
+    def rename() -> None:
+        try:
+            barrier.wait()
+            session.finalize_rename()
+        except BaseException as exc:
+            failures.append(exc)
+
+    threads = [threading.Thread(target=append_events), threading.Thread(target=rename)]
+    for thread in threads:
+        thread.start()
+    barrier.wait()
+    for thread in threads:
+        thread.join()
+    session.finalize()
+
+    assert failures == []
+    events = _read_jsonl(session.transcript_path)
+    assert [event.get("index") for event in events if "index" in event] == list(
+        range(100)
+    )
+    assert sum(event["type"] == "session_renamed" for event in events) == 1
 
 
 def test_default_base_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -731,6 +798,125 @@ def test_release_active_marker_is_idempotent(tmp_path: Path) -> None:
     session.release_active_marker()
     session.release_active_marker()  # must not raise
     assert not session.active_marker_path.exists()
+
+
+def test_adopt_stale_active_marker_replaces_only_process_identity(
+    tmp_path: Path,
+) -> None:
+    """Recovery adopts a stale marker without losing pipeline metadata."""
+    session = Session(base_dir=tmp_path)
+    stale = json.loads(session.active_marker_path.read_text(encoding="utf-8"))
+    stale.update(
+        {
+            "pid": 2_000_000_000,
+            "create_time": 1.0,
+            "phase": PHASE_AWAITING_DECISION,
+            "checkpoint": {"completed": ["compress"]},
+        }
+    )
+    session.active_marker_path.write_text(json.dumps(stale), encoding="utf-8")
+
+    recovered = Session.open_existing(session.session_dir)
+    assert recovered.adopt_stale_active_marker(stale)
+
+    adopted = json.loads(session.active_marker_path.read_text(encoding="utf-8"))
+    assert adopted["pid"] == os.getpid()
+    assert adopted["create_time"] != stale["create_time"]
+    assert adopted["phase"] == stale["phase"]
+    assert adopted["checkpoint"] == stale["checkpoint"]
+    assert session_is_live(session.session_dir)
+    recovered.release_active_marker()
+
+
+def test_adopt_stale_active_marker_rejects_changed_or_malformed_marker(
+    tmp_path: Path,
+) -> None:
+    """Recovery never overwrites marker evidence it did not inspect."""
+    session = Session(base_dir=tmp_path)
+    expected = json.loads(session.active_marker_path.read_text(encoding="utf-8"))
+    expected.update({"pid": 2_000_000_000, "create_time": 1.0})
+    changed = dict(expected, phase="summarize")
+    session.active_marker_path.write_text(json.dumps(changed), encoding="utf-8")
+    recovered = Session.open_existing(session.session_dir)
+
+    assert not recovered.adopt_stale_active_marker(expected)
+    assert json.loads(session.active_marker_path.read_text(encoding="utf-8")) == changed
+
+    session.active_marker_path.write_text("not-json", encoding="utf-8")
+    assert not recovered.adopt_stale_active_marker(changed)
+    assert session.active_marker_path.read_text(encoding="utf-8") == "not-json"
+
+
+def test_adopt_stale_active_marker_serializes_processes_and_recovers_lock(
+    tmp_path: Path,
+) -> None:
+    """Exactly one process adopts, and a dead claimant cannot strand the lock."""
+    session = Session(base_dir=tmp_path)
+    stale = json.loads(session.active_marker_path.read_text(encoding="utf-8"))
+    stale.update(
+        {
+            "pid": 2_000_000_000,
+            "create_time": 1.0,
+            "phase": "summarize",
+            "unknown-key": {"preserve": True},
+        }
+    )
+    session.active_marker_path.write_text(json.dumps(stale), encoding="utf-8")
+
+    ctx = multiprocessing.get_context("spawn")
+    barrier = ctx.Barrier(2)
+    hold_winner = ctx.Event()
+    results = ctx.Queue()
+    contenders = [
+        ctx.Process(
+            target=_race_marker_adoption,
+            args=(str(session.session_dir), barrier, hold_winner, results),
+        )
+        for _ in range(2)
+    ]
+    try:
+        for contender in contenders:
+            contender.start()
+        observations = [results.get(timeout=10.0) for _ in contenders]
+
+        winners = [item for item in observations if item[1]]
+        losers = [item for item in observations if not item[1]]
+        assert len(winners) == 1
+        assert len(losers) == 1
+        assert losers[0][2], "loser must observe the winning owner as live"
+
+        final_marker = json.loads(
+            session.active_marker_path.read_text(encoding="utf-8")
+        )
+        assert final_marker["pid"] == winners[0][0]
+        assert final_marker["unknown-key"] == stale["unknown-key"]
+    finally:
+        hold_winner.set()
+        for contender in contenders:
+            contender.join(timeout=10.0)
+            if contender.is_alive():
+                contender.terminate()
+                contender.join(timeout=5.0)
+
+    claim_path = session.active_marker_path.with_name(".active.claim.lock")
+    claim_ready = ctx.Event()
+    doomed_claimant = ctx.Process(
+        target=_hold_claim_until_death,
+        args=(str(claim_path), claim_ready),
+    )
+    doomed_claimant.start()
+    assert claim_ready.wait(timeout=10.0)
+    doomed_claimant.terminate()
+    doomed_claimant.join(timeout=10.0)
+    assert not doomed_claimant.is_alive()
+
+    stale_after_winner_exit = json.loads(
+        session.active_marker_path.read_text(encoding="utf-8")
+    )
+    recovered = Session.open_existing(session.session_dir)
+    assert recovered.adopt_stale_active_marker(stale_after_winner_exit)
+    assert session_is_live(session.session_dir)
+    recovered.release_active_marker()
 
 
 # ---------------------------------------------------------------------------

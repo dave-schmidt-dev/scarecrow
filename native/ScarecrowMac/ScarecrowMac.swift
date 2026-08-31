@@ -1,4 +1,5 @@
 import AppKit
+import AVFAudio
 import CloudKit
 import CryptoKit
 import Darwin
@@ -783,11 +784,63 @@ public final class LiveScarecrowMacAccountProvider: ScarecrowMacAccountProviding
 }
 
 @MainActor
+public protocol ScarecrowMacMicrophonePermissionProviding: AnyObject {
+    func requestRecordingPermission() async -> Bool
+}
+
+@MainActor
+public final class LiveScarecrowMacMicrophonePermissionProvider: ScarecrowMacMicrophonePermissionProviding {
+    public init() {}
+
+    public func requestRecordingPermission() async -> Bool {
+        switch AVAudioApplication.shared.recordPermission {
+        case .granted:
+            return true
+        case .denied:
+            return false
+        case .undetermined:
+            return await AVAudioApplication.requestRecordPermission()
+        @unknown default:
+            return false
+        }
+    }
+}
+
+public enum ScarecrowTranscriptLane: Equatable {
+    case microphone
+    case system
+    case event
+
+    init(source: String?) {
+        switch source?.lowercased() {
+        case "mic", "microphone": self = .microphone
+        case "sys", "system": self = .system
+        default: self = .event
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .microphone: "MIC"
+        case .system: "SYSTEM"
+        case .event: "EVENT"
+        }
+    }
+}
+
+public struct ScarecrowTranscriptLine: Equatable {
+    public let lane: ScarecrowTranscriptLane
+    public let text: String
+
+    public var displayText: String { "[\(lane.label)] \(text)" }
+}
+
+@MainActor
 public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public private(set) var connectionState: ScarecrowBridgeConnectionState = .disconnected
     @Published public private(set) var runtimeState: ScarecrowBridgeRuntimeState = .idle
     @Published public private(set) var status = "Preparing local recorder"
-    @Published public private(set) var transcriptLines: [String] = []
+    @Published public private(set) var transcriptLines: [ScarecrowTranscriptLine] = []
     @Published public private(set) var micLevel = 0.0
     @Published public private(set) var systemLevel = 0.0
     @Published public private(set) var elapsed = 0.0
@@ -796,6 +849,16 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public private(set) var annotationNotice: String?
     @Published public private(set) var annotationNoticeIsError = false
     @Published public private(set) var isRetrying = false
+    @Published public private(set) var capabilities: Set<String> = []
+    @Published public private(set) var inputDevices: [ScarecrowBridgeInputDevice] = []
+    @Published public private(set) var selectedInputID: Int?
+    @Published public private(set) var micMuted = false
+    @Published public private(set) var systemMuted = false
+    @Published public private(set) var micGain = "normal"
+    @Published public private(set) var systemGain = "normal"
+    @Published public private(set) var processingProgress: String?
+    @Published public private(set) var isRequestingMicrophonePermission = false
+    @Published public private(set) var isAwaitingSummaryRevision = false
 
     @Published public var sessionName = ""
     @Published public var contextText = ""
@@ -803,16 +866,26 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public var speakerHints = ""
     @Published public var noteText = ""
     @Published public var decisionText = ""
+    @Published public var summaryRevisionInstructions = ""
 
     private let bridge: any ScarecrowBridgeServing
+    private let microphonePermission: any ScarecrowMacMicrophonePermissionProviding
 
-    public init(bridge: any ScarecrowBridgeServing) {
+    public init(
+        bridge: any ScarecrowBridgeServing,
+        microphonePermission: any ScarecrowMacMicrophonePermissionProviding = LiveScarecrowMacMicrophonePermissionProvider()
+    ) {
         self.bridge = bridge
+        self.microphonePermission = microphonePermission
         bridge.onConnectionState = { [weak self] state in self?.apply(connection: state) }
         bridge.onEvent = { [weak self] event in self?.apply(event: event) }
     }
 
-    public var canStart: Bool { connectionState == .connected && [.idle, .stopped, .discarded].contains(runtimeState) }
+    public var canStart: Bool {
+        !isRequestingMicrophonePermission
+            && connectionState == .connected
+            && [.idle, .stopped, .discarded].contains(runtimeState)
+    }
     public var canPause: Bool { runtimeState == .recording }
     public var canResume: Bool { runtimeState == .paused }
     public var canStop: Bool { runtimeState == .recording || runtimeState == .paused }
@@ -825,6 +898,12 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         case .connecting, .restarting: return true
         default: return false
         }
+    }
+    public var supportsAudioControls: Bool { capabilities.contains("audio_controls") }
+    public var supportsInputSelection: Bool { capabilities.contains("input_devices") }
+    public var unsupportedCapabilityMessage: String? {
+        guard connectionState == .connected, !supportsAudioControls else { return nil }
+        return "This recorder does not advertise audio controls. Update or reconnect the local recorder."
     }
 
     public func connect() async { await bridge.connect() }
@@ -841,11 +920,57 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         Task { await bridge.connect() }
     }
 
-    public func start() { command("start", payload: sessionName.isEmpty ? [:] : ["session_name": sessionName]) }
+    public func start() {
+        guard canStart else { return }
+        isRequestingMicrophonePermission = true
+        errorMessage = nil
+        status = "Requesting microphone access…"
+        let payload = sessionName.isEmpty ? [:] : ["session_name": sessionName]
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let granted = await microphonePermission.requestRecordingPermission()
+            guard !Task.isCancelled else { return }
+            isRequestingMicrophonePermission = false
+            guard granted else {
+                status = "Microphone access required"
+                errorMessage = "Microphone access is required to record. Allow Scarecrow in System Settings, then try again."
+                return
+            }
+            guard connectionState == .connected,
+                  [.idle, .stopped, .discarded].contains(runtimeState) else {
+                return
+            }
+            command("start", payload: payload)
+        }
+    }
     public func pause() { command("pause") }
     public func resume() { command("resume") }
     public func stop() { command("stop") }
     public func discard() { command("discard") }
+    public func flush() { command("flush") }
+    public func refreshInputDevices() { command("input_devices") }
+    public func switchInput(to id: Int) {
+        let previous = selectedInputID
+        selectedInputID = id
+        command("switch_input", payload: ["device_id": String(id)]) { [weak self] in
+            self?.selectedInputID = previous
+        }
+    }
+    public func setMuted(source: String, muted: Bool) {
+        let previous = source == "mic" ? micMuted : systemMuted
+        if source == "mic" { micMuted = muted } else { systemMuted = muted }
+        command("mute", payload: ["source": source, "muted": String(muted)]) { [weak self] in
+            if source == "mic" { self?.micMuted = previous } else { self?.systemMuted = previous }
+        }
+    }
+    public func setGain(source: String, preset: String) {
+        let previous = source == "mic" ? micGain : systemGain
+        if source == "mic" { micGain = preset } else { systemGain = preset }
+        command("gain", payload: ["source": source, "preset": preset]) { [weak self] in
+            if source == "mic" { self?.micGain = previous } else { self?.systemGain = previous }
+        }
+    }
+    public func recoverProcessing() { retryConnection() }
 
     public func submitContext() { submitAnnotation(.context) }
     public func submitTask() { submitAnnotation(.task) }
@@ -861,12 +986,75 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     public func resolveDecision(accepted: Bool) {
         guard let request = pendingDecision else { return }
         let value = decisionText.trimmingCharacters(in: .whitespacesAndNewlines)
+        submitDecision(request, value: value, accepted: accepted, note: nil)
+    }
+
+    public func acceptSummary() {
+        guard let request = pendingDecision, request.kind.caseInsensitiveCompare("summary") == .orderedSame else { return }
+        let editedBody = decisionText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !editedBody.isEmpty else {
+            errorMessage = "The summary cannot be empty."
+            return
+        }
+        submitDecision(request, value: "accept", accepted: true, note: editedBody)
+    }
+
+    public func sendSummaryForRevision() {
+        guard let request = pendingDecision, request.kind.caseInsensitiveCompare("summary") == .orderedSame else { return }
+        let instructions = summaryRevisionInstructions.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !instructions.isEmpty else {
+            errorMessage = "Enter revision instructions before sending."
+            return
+        }
+        submitDecision(
+            request,
+            value: "edit",
+            accepted: true,
+            note: instructions,
+            keepPendingForSummaryRevision: true)
+    }
+
+    public func applySummaryChanges() { sendSummaryForRevision() }
+
+    public func acceptTasks() {
+        guard let request = pendingDecision, request.kind.caseInsensitiveCompare("task") == .orderedSame else { return }
+        submitDecision(request, value: "accept", accepted: true, note: nil)
+    }
+
+    public func replaceTasks() {
+        guard let request = pendingDecision, request.kind.caseInsensitiveCompare("task") == .orderedSame else { return }
+        let replacement = decisionText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !replacement.isEmpty else {
+            errorMessage = "Enter replacement tasks before applying changes."
+            return
+        }
+        submitDecision(request, value: "replace", accepted: true, note: replacement)
+    }
+
+    private func submitDecision(
+        _ request: ScarecrowBridgeDecisionRequest,
+        value: String,
+        accepted: Bool,
+        note: String?,
+        keepPendingForSummaryRevision: Bool = false
+    ) {
         Task {
             do {
-                try await bridge.sendDecision(request, value: value, accepted: accepted)
-                pendingDecision = nil
-                decisionText = ""
-            } catch { record(error) }
+                try await bridge.sendDecision(request, value: value, accepted: accepted, note: note)
+                errorMessage = nil
+                if keepPendingForSummaryRevision {
+                    isAwaitingSummaryRevision = true
+                    summaryRevisionInstructions = ""
+                } else {
+                    pendingDecision = nil
+                    decisionText = ""
+                    summaryRevisionInstructions = ""
+                }
+            } catch {
+                isAwaitingSummaryRevision = false
+                record(error)
+            }
         }
     }
 
@@ -921,10 +1109,17 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         }
     }
 
-    private func command(_ name: String, payload: [String: String] = [:]) {
+    private func command(
+        _ name: String,
+        payload: [String: String] = [:],
+        onFailure: (@MainActor () -> Void)? = nil
+    ) {
         Task {
             do { try await bridge.send(command: name, payload: payload) }
-            catch { record(error) }
+            catch {
+                onFailure?()
+                record(error)
+            }
         }
     }
 
@@ -950,29 +1145,66 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             status = "Recorder unavailable"
             isRetrying = false
             errorMessage = reason
+            ScarecrowLog.shared.warning(ScarecrowLogCategory.bridge, reason)
         }
     }
 
     private func apply(event: ScarecrowBridgeEvent) {
+        if event.name == "capabilities" {
+            capabilities = event.capabilities
+            if capabilities.contains("input_devices") { refreshInputDevices() }
+        }
+        if event.name == "input_devices" { inputDevices = event.inputDevices }
         if let state = event.state { runtimeState = state }
         if let mic = event.micLevel { micLevel = mic }
         if let system = event.systemLevel { systemLevel = system }
         if let elapsed = event.elapsed { self.elapsed = elapsed }
         if event.name == "transcript", let text = event.text {
-            let source = event.source == "system" || event.source == "sys" ? "SYSTEM" : "MIC"
-            transcriptLines.append("[\(source)] \(text)")
+            transcriptLines.append(.init(lane: .init(source: event.source), text: text))
         }
         if let decision = event.decision {
             pendingDecision = decision
-            decisionText = decision.options.first ?? ""
+            isAwaitingSummaryRevision = false
+            summaryRevisionInstructions = ""
+            if decision.kind.caseInsensitiveCompare("summary") == .orderedSame {
+                decisionText = decision.summary?.trimmingCharacters(
+                    in: .whitespacesAndNewlines) ?? ""
+            } else if decision.kind.caseInsensitiveCompare("task") == .orderedSame {
+                decisionText = ""
+            } else {
+                decisionText = decision.options.first ?? ""
+            }
+            errorMessage = nil
+            processingProgress = nil
         }
-        if let text = event.text, event.name != "transcript" { status = text }
+        if runtimeState == .processing, event.name == "status", let text = event.text {
+            processingProgress = text
+            errorMessage = nil
+        }
+        if event.name == "pipeline_finished" {
+            if event.success == true {
+                processingProgress = "Processing complete"
+                errorMessage = nil
+            } else if errorMessage == nil {
+                processingProgress = "Processing interrupted — retry is available"
+            } else {
+                processingProgress = nil
+            }
+            if event.success != true,
+               pendingDecision?.kind.caseInsensitiveCompare("summary") == .orderedSame {
+                pendingDecision = nil
+                decisionText = ""
+                summaryRevisionInstructions = ""
+                isAwaitingSummaryRevision = false
+            }
+        }
+        if event.name == "command_error" { errorMessage = event.text ?? "The recorder rejected this action." }
+        if let text = event.text, event.name != "transcript", event.name != "command_error" { status = text }
         if event.name == "warning" || event.name == "error" { errorMessage = event.text }
     }
 
     private func record(_ error: Error) {
         errorMessage = error.localizedDescription
-        status = "Action failed"
     }
 }
 
@@ -992,6 +1224,32 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
         case rename
         case editDetails
         case shareAudio
+        case reprocess
+        case recover
+    }
+
+    public enum ProcessingState: String, Sendable {
+        case complete
+        case interrupted
+        case awaitingDecision = "awaiting-decision"
+    }
+
+    public struct Artifact: Identifiable, Equatable, Sendable {
+        public enum Kind: String, CaseIterable, Sendable {
+            case transcript, summary, html, pdf
+
+            var filename: String {
+                switch self {
+                case .transcript: return "transcript.jsonl"
+                case .summary: return "summary.md"
+                case .html: return "summary.html"
+                case .pdf: return "summary.pdf"
+                }
+            }
+        }
+        public var id: Kind { kind }
+        public let kind: Kind
+        public let url: URL
     }
 
     public let id: String
@@ -1005,6 +1263,8 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
     public let transferBadge: TransferBadge?
     public let enabledActions: Set<Action>
     public let audioURL: URL
+    public let artifacts: [Artifact]
+    public let processingState: ProcessingState
 
     public var name: String { displayTitle ?? canonicalDirectoryName }
 
@@ -1019,7 +1279,9 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
         location: Location,
         transferBadge: TransferBadge?,
         enabledActions: Set<Action>,
-        audioURL: URL
+        audioURL: URL,
+        artifacts: [Artifact] = [],
+        processingState: ProcessingState = .complete
     ) {
         self.id = id
         self.canonicalDirectoryName = canonicalDirectoryName
@@ -1032,6 +1294,272 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
         self.transferBadge = transferBadge
         self.enabledActions = enabledActions
         self.audioURL = audioURL
+        self.artifacts = artifacts
+        self.processingState = processingState
+    }
+}
+
+public struct ScarecrowMacArtifactDocument: Equatable, Sendable {
+    public let kind: ScarecrowMacRecordingRow.Artifact.Kind
+    public let title: String
+    public let text: String
+}
+
+public enum ScarecrowSummaryMarkdownBlock: Equatable, Sendable {
+    case heading(level: Int, text: String)
+    case paragraph(String)
+    case unorderedList([String])
+    case orderedList([String])
+    case code(language: String?, text: String)
+    case plain(String)
+}
+
+public enum ScarecrowSummaryMarkdown {
+    private static let codeFence = "\u{60}\u{60}\u{60}"
+
+    private enum ParseError: Error {
+        case unclosedCodeFence
+    }
+
+    public static func blocks(from markdown: String) -> [ScarecrowSummaryMarkdownBlock] {
+        do {
+            return try parse(markdown)
+        } catch {
+            return [.plain(markdown)]
+        }
+    }
+
+    public static func inlineAttributedString(_ markdown: String) -> AttributedString? {
+        try? AttributedString(markdown: markdown)
+    }
+
+    private static func parse(_ markdown: String) throws -> [ScarecrowSummaryMarkdownBlock] {
+        let lines = markdown.components(separatedBy: .newlines)
+        var blocks: [ScarecrowSummaryMarkdownBlock] = []
+        var index = 0
+        while index < lines.count {
+            let line = lines[index]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                index += 1
+                continue
+            }
+            if trimmed.hasPrefix(codeFence) {
+                let languageText = String(trimmed.dropFirst(codeFence.count))
+                    .trimmingCharacters(in: .whitespaces)
+                var codeLines: [String] = []
+                index += 1
+                while index < lines.count,
+                      !lines[index].trimmingCharacters(in: .whitespaces)
+                        .hasPrefix(codeFence) {
+                    codeLines.append(lines[index])
+                    index += 1
+                }
+                guard index < lines.count else { throw ParseError.unclosedCodeFence }
+                blocks.append(.code(
+                    language: languageText.isEmpty ? nil : languageText,
+                    text: codeLines.joined(separator: "\n")))
+                index += 1
+                continue
+            }
+            if let heading = heading(from: line) {
+                blocks.append(.heading(level: heading.level, text: heading.text))
+                index += 1
+                continue
+            }
+            if unorderedItem(from: line) != nil {
+                var items: [String] = []
+                while index < lines.count, let item = unorderedItem(from: lines[index]) {
+                    items.append(item)
+                    index += 1
+                }
+                blocks.append(.unorderedList(items))
+                continue
+            }
+            if orderedItem(from: line) != nil {
+                var items: [String] = []
+                while index < lines.count, let item = orderedItem(from: lines[index]) {
+                    items.append(item)
+                    index += 1
+                }
+                blocks.append(.orderedList(items))
+                continue
+            }
+            var paragraphLines: [String] = []
+            while index < lines.count, !startsBlock(lines[index]) {
+                paragraphLines.append(lines[index].trimmingCharacters(in: .whitespaces))
+                index += 1
+            }
+            blocks.append(.paragraph(paragraphLines.joined(separator: " ")))
+        }
+        return blocks
+    }
+
+    private static func startsBlock(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        return trimmed.isEmpty
+            || trimmed.hasPrefix(codeFence)
+            || heading(from: line) != nil
+            || unorderedItem(from: line) != nil
+            || orderedItem(from: line) != nil
+    }
+
+    private static func heading(from line: String) -> (level: Int, text: String)? {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        let hashes = trimmed.prefix { $0 == "#" }
+        guard (1...6).contains(hashes.count) else { return nil }
+        let remainder = trimmed.dropFirst(hashes.count)
+        guard remainder.first == " " else { return nil }
+        return (
+            hashes.count,
+            String(remainder.dropFirst()).trimmingCharacters(in: .whitespaces))
+    }
+
+    private static func unorderedItem(from line: String) -> String? {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard let prefix = ["- ", "* ", "+ "].first(where: trimmed.hasPrefix) else {
+            return nil
+        }
+        return String(trimmed.dropFirst(prefix.count))
+    }
+
+    private static func orderedItem(from line: String) -> String? {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        let digits = trimmed.prefix { $0.isNumber }
+        guard !digits.isEmpty else { return nil }
+        let remainder = trimmed.dropFirst(digits.count)
+        if remainder.hasPrefix(". ") || remainder.hasPrefix(") ") {
+            return String(remainder.dropFirst(2))
+        }
+        return nil
+    }
+}
+
+public enum ScarecrowMacArtifactLoadError: Error, Equatable, LocalizedError {
+    case unsupported
+    case outsideLibrary
+    case invalidFile
+    case tooLarge(maximumBytes: Int)
+    case unreadable
+    case malformedTranscript(line: Int)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unsupported: "This artifact opens in its default app."
+        case .outsideLibrary: "The artifact is outside the Scarecrow recordings library."
+        case .invalidFile: "The canonical artifact is no longer available."
+        case .tooLarge(let maximumBytes):
+            "The artifact exceeds the \(ByteCountFormatter.string(fromByteCount: Int64(maximumBytes), countStyle: .file)) viewer limit."
+        case .unreadable: "The artifact could not be read as UTF-8 text."
+        case .malformedTranscript(let line): "Transcript line \(line) is not valid JSONL."
+        }
+    }
+}
+
+public struct ScarecrowMacArtifactLoader: Sendable {
+    public static let defaultMaximumBytes = 4 * 1_024 * 1_024
+
+    private let recordingsDirectory: URL
+    private let maximumBytes: Int
+
+    public init(
+        recordingsDirectory: URL,
+        maximumBytes: Int = ScarecrowMacArtifactLoader.defaultMaximumBytes
+    ) {
+        self.recordingsDirectory = recordingsDirectory.standardizedFileURL
+        self.maximumBytes = max(1, maximumBytes)
+    }
+
+    public func load(
+        _ artifact: ScarecrowMacRecordingRow.Artifact
+    ) async throws -> ScarecrowMacArtifactDocument {
+        let root = recordingsDirectory
+        let limit = maximumBytes
+        return try await Task.detached(priority: .userInitiated) {
+            try Self.loadSynchronously(artifact, root: root, maximumBytes: limit)
+        }.value
+    }
+
+    private static func loadSynchronously(
+        _ artifact: ScarecrowMacRecordingRow.Artifact,
+        root: URL,
+        maximumBytes: Int
+    ) throws -> ScarecrowMacArtifactDocument {
+        guard artifact.kind == .transcript || artifact.kind == .summary else {
+            throw ScarecrowMacArtifactLoadError.unsupported
+        }
+        let resolvedRoot = root.resolvingSymlinksInPath().standardizedFileURL
+        let resolvedURL = artifact.url.resolvingSymlinksInPath().standardizedFileURL
+        let rootPrefix = resolvedRoot.path + "/"
+        guard resolvedURL.path.hasPrefix(rootPrefix),
+              resolvedURL.lastPathComponent == artifact.kind.filename else {
+            throw ScarecrowMacArtifactLoadError.outsideLibrary
+        }
+        let values: URLResourceValues
+        do {
+            values = try resolvedURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        } catch {
+            throw ScarecrowMacArtifactLoadError.invalidFile
+        }
+        guard values.isRegularFile == true else {
+            throw ScarecrowMacArtifactLoadError.invalidFile
+        }
+        guard let fileSize = values.fileSize else {
+            throw ScarecrowMacArtifactLoadError.invalidFile
+        }
+        guard fileSize <= maximumBytes else {
+            throw ScarecrowMacArtifactLoadError.tooLarge(maximumBytes: maximumBytes)
+        }
+        let data: Data
+        do {
+            let handle = try FileHandle(forReadingFrom: resolvedURL)
+            defer { try? handle.close() }
+            data = try handle.read(upToCount: maximumBytes + 1) ?? Data()
+        } catch {
+            throw ScarecrowMacArtifactLoadError.invalidFile
+        }
+        guard data.count <= maximumBytes else {
+            throw ScarecrowMacArtifactLoadError.tooLarge(maximumBytes: maximumBytes)
+        }
+        switch artifact.kind {
+        case .summary:
+            guard let text = String(data: data, encoding: .utf8) else {
+                throw ScarecrowMacArtifactLoadError.unreadable
+            }
+            return .init(kind: .summary, title: "Summary", text: text)
+        case .transcript:
+            return .init(
+                kind: .transcript,
+                title: "Transcript",
+                text: try normalizedTranscript(data))
+        case .html, .pdf:
+            throw ScarecrowMacArtifactLoadError.unsupported
+        }
+    }
+
+    private static func normalizedTranscript(_ data: Data) throws -> String {
+        guard let raw = String(data: data, encoding: .utf8) else {
+            throw ScarecrowMacArtifactLoadError.unreadable
+        }
+        var lines: [String] = []
+        for (offset, rawLine) in raw.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            guard let lineData = line.data(using: .utf8),
+                  let event = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
+                throw ScarecrowMacArtifactLoadError.malformedTranscript(line: offset + 1)
+            }
+            let source = event["source"] as? String
+            let lane = ScarecrowTranscriptLane(source: source)
+            if let text = (event["text"] as? String)?.trimmingCharacters(
+                in: .whitespacesAndNewlines), !text.isEmpty {
+                lines.append("[\(lane.label)] \(text)")
+            } else if let type = event["type"] as? String {
+                let label = type.replacingOccurrences(of: "_", with: " ").capitalized
+                lines.append("[EVENT] \(label)")
+            }
+        }
+        return lines.isEmpty ? "No transcript entries." : lines.joined(separator: "\n\n")
     }
 }
 
@@ -1234,6 +1762,19 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
         }
     }
 
+    public func canonicalArtifacts(in sessionDirectory: URL) -> [ScarecrowMacRecordingRow.Artifact] {
+        let resolvedRoot = recordingsDirectory.resolvingSymlinksInPath().standardizedFileURL
+        let rootPrefix = resolvedRoot.path + "/"
+        let session = sessionDirectory.resolvingSymlinksInPath().standardizedFileURL
+        guard session.path.hasPrefix(rootPrefix) else { return [] }
+        return ScarecrowMacRecordingRow.Artifact.Kind.allCases.compactMap { kind in
+            let url = session.appendingPathComponent(kind.filename)
+                .resolvingSymlinksInPath().standardizedFileURL
+            guard url.path.hasPrefix(rootPrefix), isRegularFile(url) else { return nil }
+            return .init(kind: kind, url: url)
+        }
+    }
+
     private func phoneDirectories() throws -> [String: IndexedPhoneRecording] {
         let indexURL = recordingsDirectory.appendingPathComponent(".native-import-index.json")
         guard isRegularFile(indexURL) else { return [:] }
@@ -1299,7 +1840,8 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
             location: resolved.location,
             transferBadge: resolved.transferBadge,
             enabledActions: resolved.enabledActions,
-            audioURL: audioURL
+            audioURL: audioURL,
+            artifacts: canonicalArtifacts(in: directory)
         )
     }
 
@@ -1308,10 +1850,10 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
         metadata: ScarecrowMacRecordingMetadata?
     ) -> ScarecrowMacRecordingRow? {
         let name = directory.lastPathComponent
-        guard !name.hasSuffix("_phone"),
-              let recordedAt = timestamp(from: name),
-              !FileManager.default.fileExists(atPath: directory.appendingPathComponent(".active").path),
-              isRegularFile(directory.appendingPathComponent("transcript.jsonl")) else { return nil }
+        guard !name.hasSuffix("_phone"), let recordedAt = timestamp(from: name) else { return nil }
+        let activeURL = directory.appendingPathComponent(".active")
+        let active = isRegularFile(activeURL)
+        guard active || isRegularFile(directory.appendingPathComponent("transcript.jsonl")) else { return nil }
         guard let files = try? FileManager.default.contentsOfDirectory(
             at: directory,
             includingPropertiesForKeys: nil,
@@ -1323,11 +1865,29 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
                 && (filename.hasSuffix(".wav") || filename.hasSuffix(".flac"))
                 && !filename.hasSuffix(".incomplete")
                 && !filename.hasSuffix(".partial")
-        }), !files.contains(where: { $0.lastPathComponent.hasSuffix(".incomplete") }) else { return nil }
+        }) else { return nil }
+        let processingState: ScarecrowMacRecordingRow.ProcessingState
+        if active, let data = try? Data(contentsOf: activeURL),
+           let marker = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let phase = marker["phase"] as? String {
+            if phase == "awaiting-decision" {
+                processingState = .awaitingDecision
+            } else if ["compress", "diarize", "summarize", "review"].contains(phase) {
+                processingState = .interrupted
+            } else {
+                return nil
+            }
+        } else if active {
+            return nil
+        } else if files.contains(where: { $0.lastPathComponent.hasSuffix(".incomplete") }) {
+            return nil
+        } else {
+            processingState = .complete
+        }
         let resolved = ScarecrowMacRecordingResolver.resolve(
             hasValidatedMacAsset: true,
             hasVerifiedIPhoneAsset: false,
-            isComplete: true,
+            isComplete: processingState == .complete,
             isQuarantined: false,
             transferBadge: nil)
         return .init(
@@ -1340,8 +1900,10 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
             byteCount: safeDirectoryByteCount(directory),
             location: resolved.location,
             transferBadge: resolved.transferBadge,
-            enabledActions: resolved.enabledActions,
-            audioURL: audioURL
+            enabledActions: processingState == .complete ? resolved.enabledActions : [.recover, .reprocess],
+            audioURL: audioURL,
+            artifacts: canonicalArtifacts(in: directory),
+            processingState: processingState
         )
     }
 
@@ -1680,10 +2242,175 @@ private struct ScarecrowMacAccessRow: View {
     }
 }
 
+private struct ScarecrowMacArtifactViewerSelection: Identifiable {
+    let artifact: ScarecrowMacRecordingRow.Artifact
+
+    var id: String { "\(artifact.kind.rawValue):\(artifact.url.path)" }
+}
+
+private struct ScarecrowSummaryMarkdownView: View {
+    let blocks: [ScarecrowSummaryMarkdownBlock]
+
+    init(markdown: String) {
+        blocks = ScarecrowSummaryMarkdown.blocks(from: markdown)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                switch block {
+                case .heading(let level, let text):
+                    inlineText(text)
+                        .font(headingFont(level))
+                case .paragraph(let text):
+                    inlineText(text)
+                        .font(ScarecrowDesign.Typography.body)
+                case .unorderedList(let items):
+                    list(items, ordered: false)
+                case .orderedList(let items):
+                    list(items, ordered: true)
+                case .code(_, let text):
+                    Text(text)
+                        .font(.body.monospaced())
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.scarecrowSurface)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                case .plain(let text):
+                    Text(text)
+                        .font(ScarecrowDesign.Typography.body)
+                }
+            }
+        }
+        .foregroundStyle(Color.scarecrowTextPrimary)
+        .textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    @ViewBuilder
+    private func inlineText(_ text: String) -> some View {
+        if let attributed = ScarecrowSummaryMarkdown.inlineAttributedString(text) {
+            Text(attributed)
+        } else {
+            Text(text)
+        }
+    }
+
+    @ViewBuilder
+    private func list(_ items: [String], ordered: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(items.enumerated()), id: \.offset) { index, item in
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(ordered ? "\(index + 1)." : "•")
+                        .foregroundStyle(Color.scarecrowTextSecondary)
+                    inlineText(item)
+                        .font(ScarecrowDesign.Typography.body)
+                }
+            }
+        }
+    }
+
+    private func headingFont(_ level: Int) -> Font {
+        switch level {
+        case 1: .title.weight(.bold)
+        case 2: .title2.weight(.semibold)
+        case 3: .title3.weight(.semibold)
+        default: .headline
+        }
+    }
+}
+
+private struct ScarecrowMacArtifactViewer: View {
+    private enum LoadState {
+        case loading
+        case loaded(ScarecrowMacArtifactDocument)
+        case failed(String)
+    }
+
+    let selection: ScarecrowMacArtifactViewerSelection
+    let loader: ScarecrowMacArtifactLoader
+    @Environment(\.dismiss) private var dismiss
+    @State private var loadState: LoadState = .loading
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(selection.artifact.kind.rawValue.capitalized)
+                .font(.title2.weight(.semibold))
+            Group {
+                switch loadState {
+                case .loading:
+                    ProgressView("Loading \(selection.artifact.kind.rawValue)…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                case .loaded(let document):
+                    ScrollView {
+                        if document.kind == .transcript {
+                            Text(document.text)
+                                .font(.body.monospaced())
+                                .foregroundStyle(Color.scarecrowTextPrimary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .topLeading)
+                        } else {
+                            ScarecrowSummaryMarkdownView(markdown: document.text)
+                        }
+                    }
+                    .accessibilityIdentifier("scarecrow.artifact-viewer.content")
+                case .failed(let message):
+                    ScarecrowSessionCard {
+                        Label(message, systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(Color.scarecrowError)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .accessibilityIdentifier("scarecrow.artifact-viewer.error")
+                }
+            }
+            Divider()
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier(
+                        ScarecrowMacContentView.artifactViewerDismissIdentifier)
+            }
+            .accessibilityIdentifier(
+                ScarecrowMacContentView.artifactViewerFooterIdentifier)
+        }
+        .padding(24)
+        .frame(minWidth: 560, minHeight: 460)
+        .background(Color.scarecrowBackground)
+        .task(id: selection.id) {
+            loadState = .loading
+            do {
+                loadState = .loaded(try await loader.load(selection.artifact))
+            } catch {
+                loadState = .failed(error.localizedDescription)
+            }
+        }
+    }
+}
+
 public struct ScarecrowMacContentView: View {
     /// Exposed for contract tests so both native shells keep one Settings order.
     public static let settingsCards = ScarecrowDesign.settingsCards
     public static let settingsContentMaxWidth: CGFloat = 660
+    public static let artifactViewerFooterIdentifier =
+        "scarecrow.artifact-viewer.footer"
+    public static let artifactViewerDismissIdentifier =
+        "scarecrow.artifact-viewer.footer.done"
+
+    public static func artifactButtonIdentifier(
+        sessionID: String,
+        kind: ScarecrowMacRecordingRow.Artifact.Kind
+    ) -> String {
+        "scarecrow.recording.\(sessionID).artifact.\(kind.rawValue)"
+    }
+
+    public static func artifactButtonAccessibilityLabel(
+        sessionID: String,
+        kind: ScarecrowMacRecordingRow.Artifact.Kind
+    ) -> String {
+        "Open \(kind.rawValue) for \(sessionID)"
+    }
 
     @ObservedObject private var model: ScarecrowLocalRecorderViewModel
     @StateObject private var nearby: ScarecrowMacNearbyViewModel
@@ -1696,6 +2423,7 @@ public struct ScarecrowMacContentView: View {
     @State private var editDraft = ""
     @State private var sharedAudio: ScarecrowMacSharePayload?
     @State private var annotationEditor: ScarecrowMacAnnotationEditor?
+    @State private var artifactViewer: ScarecrowMacArtifactViewerSelection?
     @State private var recordingsDirectory: URL
     @State private var shareExporter: ScarecrowMacShareExporter
 
@@ -1790,6 +2518,12 @@ public struct ScarecrowMacContentView: View {
         .sheet(item: $annotationEditor) { editor in
             annotationEditorSheet(editor)
         }
+        .sheet(item: $artifactViewer) { selection in
+            ScarecrowMacArtifactViewer(
+                selection: selection,
+                loader: ScarecrowMacArtifactLoader(
+                    recordingsDirectory: recordingsDirectory))
+        }
     }
 
     private var captureScreen: some View {
@@ -1797,17 +2531,31 @@ public struct ScarecrowMacContentView: View {
             Color.scarecrowBackground.ignoresSafeArea()
             VStack(alignment: .leading, spacing: 12) {
                 captureUtilityStrip
+                audioControlStrip
                 if case .degraded = model.connectionState {
                     recorderRecovery
-                } else if model.showsConnectionProgress {
+                } else if model.showsConnectionProgress || model.isRequestingMicrophonePermission {
                     recorderConnectionStatus
+                } else if let error = model.errorMessage {
+                    recorderActionError(error)
                 }
                 if let notice = model.annotationNotice {
                     annotationStatusNotice(notice, isError: model.annotationNoticeIsError)
                 }
-                transcript
-                    .frame(maxHeight: .infinity)
-                if let request = model.pendingDecision { decisionCard(request) }
+                if let progress = model.processingProgress, model.runtimeState == .processing {
+                    Label(progress, systemImage: "arrow.triangle.2.circlepath")
+                        .font(.caption)
+                        .accessibilityIdentifier("scarecrow.processing.progress")
+                }
+                if let request = model.pendingDecision,
+                   request.kind.caseInsensitiveCompare("summary") == .orderedSame {
+                    summaryReviewPage(request)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    transcript
+                        .frame(maxHeight: .infinity)
+                    if let request = model.pendingDecision { decisionCard(request) }
+                }
             }
             .padding(24)
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -1886,6 +2634,34 @@ public struct ScarecrowMacContentView: View {
                                             .font(.caption)
                                             .foregroundStyle(Color.scarecrowTextSecondary)
                                     }
+                                    if row.processingState != .complete {
+                                        Text(row.processingState == .awaitingDecision ? "Awaiting a decision" : "Processing interrupted")
+                                            .font(.caption)
+                                            .foregroundStyle(Color.scarecrowError)
+                                    }
+                                    if !row.artifacts.isEmpty {
+                                        HStack {
+                                            ForEach(row.artifacts) { artifact in
+                                                if artifact.kind == .transcript || artifact.kind == .summary {
+                                                    Button(artifact.kind.rawValue.capitalized) {
+                                                        artifactViewer = .init(artifact: artifact)
+                                                    }
+                                                    .buttonStyle(.link)
+                                                    .accessibilityIdentifier(
+                                                        Self.artifactButtonIdentifier(
+                                                            sessionID: row.id,
+                                                            kind: artifact.kind))
+                                                    .accessibilityLabel(
+                                                        Self.artifactButtonAccessibilityLabel(
+                                                            sessionID: row.id,
+                                                            kind: artifact.kind))
+                                                } else {
+                                                    Link(artifact.kind.rawValue.capitalized, destination: artifact.url)
+                                                }
+                                            }
+                                        }
+                                        .font(.caption)
+                                    }
                                 }
                                 Spacer()
                                 VStack(alignment: .trailing, spacing: 5) {
@@ -1918,6 +2694,13 @@ public struct ScarecrowMacContentView: View {
                             }
                             if row.enabledActions.contains(.shareAudio) {
                                 Button("Share Audio", systemImage: "square.and.arrow.up") { share(row) }
+                            }
+                            if row.processingState != .complete,
+                               row.enabledActions.contains(.reprocess) || row.enabledActions.contains(.recover) {
+                                Button(row.processingState == .awaitingDecision ? "Resume Decision" : "Reprocess") {
+                                    selection = .capture
+                                    model.recoverProcessing()
+                                }
                             }
                         }
                         .accessibilityIdentifier("scarecrow.recording.\(row.id)")
@@ -2229,6 +3012,16 @@ public struct ScarecrowMacContentView: View {
         .accessibilityIdentifier("scarecrow.recorder.reconnecting")
     }
 
+    private func recorderActionError(_ message: String) -> some View {
+        Label(message, systemImage: "exclamationmark.triangle.fill")
+            .font(.caption)
+            .foregroundStyle(Color.scarecrowError)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.scarecrowSurface, in: Capsule())
+            .accessibilityIdentifier("scarecrow.recorder.action-error")
+    }
+
     private func annotationStatusNotice(_ notice: String, isError: Bool) -> some View {
         Label(notice, systemImage: isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
             .font(.caption)
@@ -2287,6 +3080,47 @@ public struct ScarecrowMacContentView: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
+    private var audioControlStrip: some View {
+        ScarecrowSessionCard {
+            VStack(alignment: .leading, spacing: 8) {
+                if let message = model.unsupportedCapabilityMessage {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(Color.scarecrowTextSecondary)
+                        .accessibilityIdentifier("scarecrow.audio-controls.unsupported")
+                }
+                HStack {
+                    Menu(model.selectedInputID.flatMap { id in model.inputDevices.first { $0.id == id }?.name } ?? "Input") {
+                        ForEach(model.inputDevices) { device in
+                            Button(device.name) { model.switchInput(to: device.id) }
+                        }
+                    }
+                    .disabled(!model.supportsInputSelection || !model.canStop)
+                    Button(model.micMuted ? "Unmute Mic" : "Mute Mic") {
+                        model.setMuted(source: "mic", muted: !model.micMuted)
+                    }
+                    Button(model.systemMuted ? "Unmute System" : "Mute System") {
+                        model.setMuted(source: "sys", muted: !model.systemMuted)
+                    }
+                    Menu("Mic Gain: \(model.micGain)") {
+                        ForEach(["low", "normal", "high"], id: \.self) { preset in
+                            Button(preset.capitalized) { model.setGain(source: "mic", preset: preset) }
+                        }
+                    }
+                    Menu("System Gain: \(model.systemGain)") {
+                        ForEach(["low", "normal", "high"], id: \.self) { preset in
+                            Button(preset.capitalized) { model.setGain(source: "sys", preset: preset) }
+                        }
+                    }
+                    Button("Flush") { model.flush() }
+                }
+                .disabled(!model.supportsAudioControls || !model.canStop)
+                .buttonStyle(.bordered)
+            }
+        }
+        .accessibilityIdentifier("scarecrow.audio-controls")
+    }
+
     private var transcript: some View {
         ScarecrowSessionCard {
             VStack(alignment: .leading, spacing: 8) {
@@ -2294,12 +3128,24 @@ public struct ScarecrowMacContentView: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         VStack(alignment: .leading, spacing: 0) {
-                            Text(model.transcriptLines.isEmpty ? "Transcript will appear while this Mac records." : model.transcriptLines.joined(separator: "\n\n"))
-                                .font(ScarecrowDesign.Typography.body)
-                                .foregroundStyle(Color.scarecrowTextPrimary)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .topLeading)
-                                .accessibilityIdentifier("live-transcript")
+                            VStack(alignment: .leading, spacing: 10) {
+                                if model.transcriptLines.isEmpty {
+                                    Text("Transcript will appear while this Mac records.")
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                } else {
+                                    ForEach(model.transcriptLines.indices, id: \.self) { index in
+                                        let line = model.transcriptLines[index]
+                                        Text(line.displayText)
+                                            .multilineTextAlignment(transcriptTextAlignment(for: line.lane))
+                                            .frame(maxWidth: .infinity, alignment: transcriptAlignment(for: line.lane))
+                                    }
+                                }
+                            }
+                            .font(ScarecrowDesign.Typography.body)
+                            .foregroundStyle(Color.scarecrowTextPrimary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
+                            .accessibilityIdentifier("live-transcript")
                             Color.clear
                                 .frame(height: 1)
                                 .id("scarecrow.mac.liveTranscript.bottom")
@@ -2315,16 +3161,108 @@ public struct ScarecrowMacContentView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private func transcriptAlignment(for lane: ScarecrowTranscriptLane) -> Alignment {
+        switch lane {
+        case .microphone: .leading
+        case .system: .trailing
+        case .event: .center
+        }
+    }
+
+    private func transcriptTextAlignment(for lane: ScarecrowTranscriptLane) -> TextAlignment {
+        switch lane {
+        case .microphone: .leading
+        case .system: .trailing
+        case .event: .center
+        }
+    }
+
+    private func summaryReviewPage(_ request: ScarecrowBridgeDecisionRequest) -> some View {
+        ScarecrowSessionCard {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("SUMMARY REVIEW")
+                    .font(ScarecrowDesign.Typography.eyebrow)
+                    .foregroundStyle(Color.scarecrowAccent)
+                Text(request.prompt)
+                    .font(ScarecrowDesign.Typography.body)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                TextEditor(text: $model.decisionText)
+                    .font(ScarecrowDesign.Typography.body)
+                    .foregroundStyle(Color.scarecrowTextPrimary)
+                    .scrollContentBackground(.hidden)
+                    .padding(10)
+                    .background(Color.scarecrowBackground)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(
+                        Color.scarecrowBorder, lineWidth: 1))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityIdentifier("scarecrow.summary-editor")
+                    .disabled(model.isAwaitingSummaryRevision)
+                Text("Revision instructions")
+                    .font(.caption)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                TextEditor(text: $model.summaryRevisionInstructions)
+                    .font(ScarecrowDesign.Typography.body)
+                    .foregroundStyle(Color.scarecrowTextPrimary)
+                    .scrollContentBackground(.hidden)
+                    .padding(8)
+                    .background(Color.scarecrowBackground)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(
+                        Color.scarecrowBorder, lineWidth: 1))
+                    .frame(minHeight: 64, maxHeight: 96)
+                    .accessibilityIdentifier("scarecrow.summary-revision.instructions")
+                    .disabled(model.isAwaitingSummaryRevision)
+                if model.isAwaitingSummaryRevision {
+                    ProgressView("Generating revised summary…")
+                        .accessibilityIdentifier("scarecrow.summary-revision.progress")
+                }
+                HStack {
+                    Button("Send for Revision") { model.sendSummaryForRevision() }
+                        .buttonStyle(.bordered)
+                    Spacer()
+                    Button("Accept") { model.acceptSummary() }
+                        .buttonStyle(.borderedProminent)
+                }
+                .disabled(model.isAwaitingSummaryRevision)
+            }
+        }
+        .accessibilityIdentifier("scarecrow.summary-review")
+    }
+
     private func decisionCard(_ request: ScarecrowBridgeDecisionRequest) -> some View {
         ScarecrowSessionCard {
             VStack(alignment: .leading, spacing: 10) {
                 Text("\(request.kind.uppercased()) DECISION").font(ScarecrowDesign.Typography.eyebrow).foregroundStyle(Color.scarecrowAccent)
                 Text(request.prompt).foregroundStyle(Color.scarecrowTextPrimary)
-                TextField("Decision", text: $model.decisionText).textFieldStyle(.roundedBorder)
-                HStack {
-                    Button("Accept") { model.resolveDecision(accepted: true) }
-                    Button("Reject") { model.resolveDecision(accepted: false) }
-                }.buttonStyle(.bordered)
+                if request.kind.caseInsensitiveCompare("task") == .orderedSame {
+                    if let tasks = request.tasks, !tasks.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(Array(tasks.enumerated()), id: \.offset) { _, task in
+                                Text("• \(task)")
+                            }
+                        }
+                    } else {
+                        Text("No task candidates were provided.")
+                            .foregroundStyle(Color.scarecrowTextSecondary)
+                    }
+                    Text("Replacement tasks, one per line")
+                        .font(.caption)
+                        .foregroundStyle(Color.scarecrowTextSecondary)
+                    TextEditor(text: $model.decisionText)
+                        .frame(minHeight: 72, maxHeight: 120)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.scarecrowTextSecondary.opacity(0.3)))
+                    HStack {
+                        Button("Accept") { model.acceptTasks() }
+                        Button("Replace Tasks") { model.replaceTasks() }
+                    }.buttonStyle(.bordered)
+                } else {
+                    TextField("Decision", text: $model.decisionText).textFieldStyle(.roundedBorder)
+                    HStack {
+                        Button("Accept") { model.resolveDecision(accepted: true) }
+                        Button("Reject") { model.resolveDecision(accepted: false) }
+                    }.buttonStyle(.bordered)
+                }
             }
         }
     }

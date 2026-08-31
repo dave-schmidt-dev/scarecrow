@@ -45,6 +45,46 @@ log = logging.getLogger(__name__)
 _SAMPLE_LIMIT_CHARS = 80
 
 
+def review_speakers_with_decisions(
+    session_dir: Path,
+    n_segments: int,
+    events: list[dict],
+    *,
+    request_decision,
+) -> bool:
+    """Review per-segment clusters through a typed, non-terminal decision API."""
+    seg_cluster_info = _extract_segment_cluster_samples(session_dir, n_segments, events)
+    provenance: dict[str, dict[str, str]] = {}
+    for segment in sorted(seg_cluster_info):
+        for label in sorted(seg_cluster_info[segment]):
+            info = seg_cluster_info[segment][label]
+            result = request_decision(
+                "speaker",
+                f"Name {label} in segment {segment}",
+                request_id=f"speaker-{segment}-{label}",
+                options=("skip",),
+                context={
+                    "segment": segment,
+                    "cluster": label,
+                    "duration_s": info.get("duration_s", 0),
+                    "samples": list(info.get("samples", [])),
+                },
+            )
+            if result is None:
+                from scarecrow.pipeline import NativePipelineIncompleteError
+
+                raise NativePipelineIncompleteError("speaker decision timed out")
+            if result.accepted and isinstance(result.value, str):
+                name = result.value.strip()
+                if name and name.casefold() != "skip":
+                    provenance.setdefault(str(segment), {})[label] = name
+    if not provenance:
+        return False
+    save_segment_overrides(session_dir, provenance)
+    _persist_flat(session_dir, provenance, seg_cluster_info, lambda *_args: None)
+    return True
+
+
 def prompt_for_speaker_review(
     session_dir: Path,
     n_segments: int,
