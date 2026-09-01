@@ -63,9 +63,13 @@ class _HeadlessSession:
         self.released = False
         self.pending_name = None
         self.flushes = 0
+        self.boundaries: list[dict] = []
 
     def audio_path_for_segment(self, segment) -> object:
         return self.session_dir / f"audio_seg{segment}.wav"
+
+    def audio_sys_path_for_segment(self, segment) -> object:
+        return self.session_dir / f"audio_sys_seg{segment}.wav"
 
     def append_event(self, event) -> None:
         self.events.append(event)
@@ -78,6 +82,14 @@ class _HeadlessSession:
 
     def write_end_header(self) -> None:
         self.events.append({"type": "session_end"})
+
+    def write_segment_boundary(self, segment: int, elapsed: int) -> None:
+        self.boundaries.append(
+            {"type": "segment_boundary", "segment": segment, "elapsed": elapsed}
+        )
+        self.events.append(
+            {"type": "segment_boundary", "segment": segment, "elapsed": elapsed}
+        )
 
     def finalize(self) -> None:
         self.finalized = True
@@ -144,6 +156,36 @@ class _HeadlessBatch:
     def shutdown(self, *, wait) -> None:
         assert wait is True
         self.calls.append("shutdown")
+
+
+class _RotatingHeadlessBatch(_HeadlessBatch):
+    """Batch fake exposing the TUI rotation seams (`BatchCoordinator`)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.boundary_drain_calls: list[tuple[object, object, int]] = []
+        self.reap_count = 0
+        self.reset_windows_calls: list[int] = []
+        self.both_done_result = True
+
+    def boundary_drain(self, mic, system, elapsed, *, check_busy=False) -> None:
+        self.calls.append("boundary-drain")
+        self.boundary_drain_calls.append((mic, system, elapsed))
+
+    def both_done(self) -> bool:
+        self.calls.append("both-done")
+        return self.both_done_result
+
+    def reap(self) -> None:
+        self.calls.append("reap")
+        self.reap_count += 1
+
+    def reset_windows(self, elapsed: int) -> None:
+        self.calls.append("reset-windows")
+        self.reset_windows_calls.append(elapsed)
+
+    def pending(self) -> list:
+        return []
 
     def set_ignore_results(self, value) -> None:
         self.calls.append(f"ignore={value}")

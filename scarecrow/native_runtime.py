@@ -451,6 +451,8 @@ class ScarecrowHeadlessCaptureOwner:
         self._segment = 1
         self._rebuild_guard = RebuildGenerationGuard()
         self._rebuild_busy = False
+        self._mic_device_id: int | None = None
+        self._aggregate_sample_rate: int = 0
         self._pipeline_thread: threading.Thread | None = None
         self._pipeline_retry_requested = False
         self._postprocessing_resumable = True
@@ -637,6 +639,7 @@ class ScarecrowHeadlessCaptureOwner:
                         self._aec_capture = result.aec_capture
                         self._segment += 1
                         device_id = result.actual_device_id
+                        self._mic_device_id = device_id
                     self._session.append_event(
                         {
                             "type": "input_device_changed",
@@ -976,6 +979,12 @@ class ScarecrowHeadlessCaptureOwner:
             self._paused = False
             self._started_at = time.monotonic()
             self._elapsed = 0
+            self._segment = 1
+            self._mic_device_id = None
+            cfg = self._default_cfg()
+            self._aggregate_sample_rate = int(
+                getattr(handle, "sample_rate", None) or cfg.RECORDING_SAMPLE_RATE
+            )
             self._next_recovery = 0.0
             self._recovery_attempts = 0
             self._recovery_abandoned = False
@@ -1043,6 +1052,21 @@ class ScarecrowHeadlessCaptureOwner:
             if batch is not None:
                 with contextlib.suppress(Exception):
                     batch.poll_drain(mic, system, now_elapsed)
+            # Mirror TUI _check_segment_boundary: rotate at timed segment boundary.
+            _should_rotate = False
+            with self._lock:
+                if (
+                    self._recording
+                    and not self._paused
+                    and not self._rebuild_busy
+                    and self._session is not None
+                ):
+                    cfg = self._default_cfg()
+                    seg_duration = cfg.SEGMENT_DURATION_SECONDS
+                    if now_elapsed // seg_duration + 1 > self._segment:
+                        _should_rotate = True
+            if _should_rotate:
+                self._rotate_segment(now_elapsed)
             self.recover_aec_if_dead()
             self._runtime_meter()
 
@@ -1050,6 +1074,205 @@ class ScarecrowHeadlessCaptureOwner:
         interval = getattr(self._default_cfg(), "VAD_POLL_INTERVAL_MS", 250) / 1000
         while not self._stop_event.wait(max(0.05, float(interval))):
             self.poll()
+
+    _ROTATION_POLL_LIMIT: int = 100  # 10 s at 0.1 s intervals
+
+    def _rotate_segment(self, elapsed: int) -> None:
+        """Rotate audio files at a timed segment boundary on the poll thread.
+
+        Mirrors ``ScarecrowApp._rotate_segment`` / ``_finalize_rotation`` but
+        runs synchronously on the poll thread (no Textual timer needed).
+        Never rebuilds _aec_capture (TUI parity, app.py:1256-1366).
+        """
+        from scarecrow import capture as _capture
+
+        # 1. Under _lock set _rebuild_busy and take the epoch.
+        with self._lock:
+            if self._rebuild_busy or not self._recording or self._paused:
+                return
+            session = self._session
+            if session is None:
+                return
+            self._rebuild_busy = True
+            generation = self._rebuild_guard.advance()
+            old_mic = self._audio_recorder
+            old_sys = self._sys_capture
+            next_segment = self._segment + 1
+            mic_device_id = self._mic_device_id
+            aggregate_sample_rate = self._aggregate_sample_rate
+            batch = self._batch
+            far_sink_holder = self._far_sink_holder
+
+        try:
+            log.info(
+                "Rotating segment %d → %d at elapsed=%ds",
+                self._segment,
+                next_segment,
+                elapsed,
+            )
+
+            # 2. Hard-drain the current audio buffers and submit for STT.
+            if batch is not None:
+                boundary_drain = getattr(batch, "boundary_drain", None)
+                if callable(boundary_drain):
+                    boundary_drain(self._stt_source(), old_sys, elapsed)
+
+            # 3. Wait at most 10 s for transcription to finish. A stop()
+            #    issued mid-wait releases the poll thread promptly; the
+            #    commit below then discards the pair instead of installing
+            #    it on a closed session.
+            if batch is not None:
+                both_done = getattr(batch, "both_done", None)
+                if callable(both_done):
+                    for _ in range(self._ROTATION_POLL_LIMIT):
+                        if both_done() or self._stop_event.is_set():
+                            break
+                        time.sleep(0.1)
+                    else:
+                        log.warning(
+                            "Rotation flush timed out after %ds",
+                            self._ROTATION_POLL_LIMIT // 10,
+                        )
+                        self._runtime_status(
+                            "Segment rotation flush timed out", warning=True
+                        )
+                reap = getattr(batch, "reap", None)
+                if callable(reap):
+                    reap()
+
+            # 4. Build replacement recorders via shared worker.
+            cfg = self._default_cfg()
+
+            def build_recorders(next_seg: int, *, mic_device_id: int | None):
+                # Use injected factories when available, else fall through to
+                # the shared build_recorders_for_segment function.
+                if (
+                    self._recorder_factory is not None
+                    or self._sys_capture_factory is not None
+                ):
+                    # Build mic recorder.
+                    new_mic = None
+                    if self._recorder_factory is not None:
+                        try:
+                            new_mic = self._recorder_factory(
+                                output_path=session.audio_path_for_segment(next_seg),
+                                sample_rate=cfg.RECORDING_SAMPLE_RATE,
+                                cfg=cfg,
+                            )
+                            new_mic.start()
+                        except Exception:
+                            log.exception(
+                                "Failed to start mic recorder for segment %d", next_seg
+                            )
+                            new_mic = None
+                    # Build sys capture.
+                    new_sys = None
+                    if self._sys_capture_factory is not None and old_sys is not None:
+                        try:
+                            new_sys = self._sys_capture_factory(
+                                output_path=session.audio_sys_path_for_segment(
+                                    next_seg
+                                ),
+                                sample_rate=aggregate_sample_rate,
+                            )
+                            new_sys.start()
+                        except Exception:
+                            log.exception(
+                                "Failed to start sys capture for segment %d", next_seg
+                            )
+                            new_sys = None
+                    return new_mic, new_sys
+                result = _capture.build_recorders_for_segment(
+                    session,
+                    cfg,
+                    next_seg,
+                    mic_device_id=mic_device_id,
+                    sys_audio_enabled=(old_sys is not None),
+                    aggregate_sample_rate=aggregate_sample_rate,
+                )
+                return result.mic_recorder, result.sys_capture
+
+            built = _capture.finalize_rotation_worker(
+                old_mic, old_sys, build_recorders, next_segment, mic_device_id
+            )
+            new_mic_recorder = built.mic_recorder
+            new_sys_capture = built.sys_capture
+
+            # 5. Under _lock, commit the swap if the generation is still valid
+            #    and the session is still open.
+            with self._lock:
+                if not self._rebuild_guard.accepts(generation) or not self._recording:
+                    log.info(
+                        "Segment rotation result stale (generation %d != %d,"
+                        " recording=%s) — discarding install",
+                        generation,
+                        self._rebuild_guard.current,
+                        self._recording,
+                    )
+                    for resource in (new_mic_recorder, new_sys_capture):
+                        stop = getattr(resource, "stop", None)
+                        if callable(stop):
+                            with contextlib.suppress(Exception):
+                                stop()
+                    return
+
+                # Write segment boundary event BEFORE committing the bump.
+                session.write_segment_boundary(self._segment, elapsed)
+
+                # Commit: bump segment, swap recorders.
+                self._segment = next_segment
+                self._audio_recorder = new_mic_recorder
+                self._sys_capture = new_sys_capture
+
+                # Re-target far sink holder.
+                if far_sink_holder is not None and new_sys_capture is not None:
+                    far_sink_holder.target = new_sys_capture.ingest_frames
+
+                # Stop the old sys capture after the swap (mic was stopped by worker).
+                if old_sys is not None and old_sys is not new_sys_capture:
+                    stop_old = getattr(old_sys, "stop", None)
+                    if callable(stop_old):
+                        with contextlib.suppress(Exception):
+                            stop_old()
+
+                # Re-apply mute state to new recorders.
+                if self._mic_muted and new_mic_recorder is not None:
+                    pause_fn = getattr(new_mic_recorder, "pause", None)
+                    if callable(pause_fn):
+                        with contextlib.suppress(Exception):
+                            pause_fn()
+                if self._sys_muted and new_sys_capture is not None:
+                    pause_fn = getattr(new_sys_capture, "pause", None)
+                    if callable(pause_fn):
+                        with contextlib.suppress(Exception):
+                            pause_fn()
+
+                # Reset batch window starts.
+                if batch is not None:
+                    reset_windows = getattr(batch, "reset_windows", None)
+                    if callable(reset_windows):
+                        reset_windows(elapsed)
+
+                # Emit segment marker transcript line.
+                _min = elapsed // 60
+                self._runtime_transcript(
+                    f"segment {next_segment} ({_min}m)",
+                    source="event",
+                    elapsed=elapsed,
+                )
+                self._runtime_status(f"Segment {next_segment}")
+                log.info("Segment rotation complete → segment %d", next_segment)
+
+        except Exception:
+            # The old recorders stay installed (the shared worker may already
+            # have stopped the old mic, exactly as in the TUI); surface one
+            # warning and let the next boundary retry.
+            log.exception("Segment rotation failed; keeping current recorders")
+            self._runtime_status("Segment rotation failed", warning=True)
+        finally:
+            # 6. Always clear _rebuild_busy.
+            with self._lock:
+                self._rebuild_busy = False
 
     def recover_aec_if_dead(self) -> bool:
         """Degrade to raw-mic STT when the AEC stream stops delivering frames.
