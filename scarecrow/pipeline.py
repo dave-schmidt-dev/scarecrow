@@ -108,6 +108,7 @@ def run_native_post_session_pipeline(
     cfg: Any,
     request_decision: Callable[..., Any],
     progress_callback: Callable[[str], None],
+    skip_summary: bool = False,
 ) -> PostSessionResult:
     """Run the canonical pipeline without stdin, editors, or bridge blocking.
 
@@ -136,6 +137,7 @@ def run_native_post_session_pipeline(
             "completed": sorted(completed),
             "n_segments": n_segments,
             "sys_audio_enabled": sys_audio_enabled,
+            "skip_summary": skip_summary,
         }
         temp = checkpoint_path.with_name(f".{checkpoint_path.name}.{os.getpid()}.tmp")
         with temp.open("w", encoding="utf-8") as handle:
@@ -322,6 +324,7 @@ def run_native_post_session_pipeline(
         progress_callback=progress_callback,
         summarize_fn=resumable_summarize,
         compress_fn=resumable_compress,
+        skip_summary=skip_summary,
         diarize_fn=resumable_diarize,
         speaker_review_hook=resumable_speaker_review,
         review_fn=resumable_review,

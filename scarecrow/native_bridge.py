@@ -350,6 +350,7 @@ class NativeBridgeServer:
                     "processing_recovery",
                     "meters",
                     "transcripts",
+                    "quick_stop",
                 ],
             }
             if self.owner_token is not None:

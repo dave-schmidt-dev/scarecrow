@@ -112,6 +112,7 @@ def test_socket_bridge_handles_lifecycle_meters_transcripts_and_decision() -> No
             "processing_recovery",
             "meters",
             "transcripts",
+            "quick_stop",
         } <= set(hello["capabilities"])
 
         client.sendall(
@@ -287,6 +288,7 @@ def test_production_bridge_relaunch_recovers_and_resumes_exact_session(
         "completed": ["compress", "diarize", "speaker_review", "summarize"],
         "n_segments": 1,
         "sys_audio_enabled": False,
+        "skip_summary": True,
     }
     (session.session_dir / ".native-pipeline.json").write_text(
         json.dumps(checkpoint), encoding="utf-8"
@@ -300,6 +302,9 @@ def test_production_bridge_relaunch_recovers_and_resumes_exact_session(
         from scarecrow.session import session_is_live
 
         assert session_is_live(_session.session_dir)
+        # A recovered pipeline resumes the summary steps even when the
+        # original stop was a quick stop.
+        assert _kwargs.get("skip_summary") is False
         answer = request_decision(
             "task", "Review tasks", request_id="task-review", timeout=1.0
         )

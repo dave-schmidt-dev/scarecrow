@@ -483,6 +483,7 @@ def test_native_post_session_pipeline_checkpoints_and_resumes(
             ],
             "n_segments": 2,
             "sys_audio_enabled": True,
+            "skip_summary": False,
         }
         render_mock.assert_called_once_with(
             tmp_path,
@@ -614,3 +615,92 @@ def test_native_post_session_summary_failure_keeps_marker_and_checkpoint(
     assert progress[-1] == (
         "Summary generation failed; session remains protected: synthetic model failure"
     )
+
+
+def test_native_post_session_pipeline_skip_summary_and_resume(
+    tmp_path: Path,
+) -> None:
+    """skip_summary=True compresses and returns early; subsequent run resumes."""
+    from scarecrow.pipeline import run_native_post_session_pipeline
+
+    session = _NativeSessionDouble(tmp_path)
+    (tmp_path / "transcript.jsonl").write_text("{}\n", encoding="utf-8")
+    summary_path = tmp_path / "summary.md"
+    progress: list[str] = []
+    events = [{"source": "mic", "text": "synthetic speech"}]
+
+    def diarize(*_args, progress_callback, **_kwargs):
+        progress_callback("Diarization progress")
+        return True
+
+    def summarize(*_args, progress_callback, **_kwargs):
+        progress_callback("Summary progress")
+        summary_path.write_text("# Summary\n", encoding="utf-8")
+        return summary_path
+
+    with (
+        patch("scarecrow.diarizer.read_events", return_value=events),
+        patch(
+            "scarecrow.diarizer.diarize_session", side_effect=diarize
+        ) as diarize_mock,
+        patch(
+            "scarecrow.speaker_review.review_speakers_with_decisions",
+            return_value=False,
+        ) as speaker_mock,
+        patch(
+            "scarecrow.summarizer.summarize_session_segments",
+            side_effect=summarize,
+        ) as summarize_mock,
+        patch(
+            "scarecrow.summary_review.review_summary_with_decision",
+            return_value=False,
+        ) as summary_review_mock,
+        patch(
+            "scarecrow.task_review.review_tasks_with_decision", return_value=False
+        ) as task_review_mock,
+        patch(
+            "scarecrow.summarizer.render_html_and_pdf_from_disk",
+        ) as render_mock,
+    ):
+        result = run_native_post_session_pipeline(
+            session,
+            n_segments=2,
+            sys_audio_enabled=True,
+            cfg=SimpleNamespace(OBSIDIAN_VAULT_DIR=tmp_path / "vault"),
+            request_decision=MagicMock(),
+            progress_callback=progress.append,
+            skip_summary=True,
+        )
+
+        assert result.skipped is True
+        assert session.compressed_mic == [1, 2]
+        assert session.compressed_sys == [1, 2]
+        assert "Summary skipped (quick quit)." in progress
+        assert diarize_mock.call_count == 0
+        assert speaker_mock.call_count == 0
+        assert summarize_mock.call_count == 0
+        assert summary_review_mock.call_count == 0
+        assert task_review_mock.call_count == 0
+        assert render_mock.call_count == 0
+
+        checkpoint = _native_checkpoint(tmp_path)
+        assert checkpoint["skip_summary"] is True
+        assert checkpoint["completed"] == ["compress"]
+
+        # Subsequent call with skip_summary=False on same checkpoint
+        second = run_native_post_session_pipeline(
+            session,
+            n_segments=2,
+            sys_audio_enabled=True,
+            cfg=SimpleNamespace(OBSIDIAN_VAULT_DIR=tmp_path / "vault"),
+            request_decision=MagicMock(),
+            progress_callback=progress.append,
+            skip_summary=False,
+        )
+
+        assert second.summary_path == summary_path
+        # Compression was not called a second time
+        assert session.compressed_mic == [1, 2]
+        assert session.compressed_sys == [1, 2]
+        diarize_mock.assert_called_once()
+        summarize_mock.assert_called_once()

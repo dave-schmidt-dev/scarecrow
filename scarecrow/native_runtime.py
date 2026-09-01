@@ -53,6 +53,7 @@ class CommandName(StrEnum):
     PAUSE = "pause"
     RESUME = "resume"
     STOP = "stop"
+    STOP_WITHOUT_SUMMARY = "stop_without_summary"
     DISCARD = "discard"
     STATUS = "status"
     SHUTDOWN = "shutdown"
@@ -342,6 +343,9 @@ class DecisionAdapter(Protocol):
 class NullCaptureOwner:
     """Safe default used by protocol tests and status-only clients."""
 
+    skip_summary: bool = False
+    word_count: int = 0
+
     def start(self, payload: Mapping[str, object]) -> object:
         return None
 
@@ -457,6 +461,8 @@ class ScarecrowHeadlessCaptureOwner:
         self._pipeline_retry_requested = False
         self._postprocessing_resumable = True
         self._recovery_warning: str | None = None
+        self._skip_summary: bool = False
+        self._word_count: int = 0
 
     def _event_provenance(self, source: str) -> dict[str, object]:
         return {
@@ -786,7 +792,12 @@ class ScarecrowHeadlessCaptureOwner:
         mic = getattr(self._audio_recorder, "peak_level", 0.0) or 0.0
         system = getattr(self._sys_capture, "peak_level", None)
         with contextlib.suppress(TypeError, ValueError):
-            runtime.emit_meter(float(mic), system, elapsed=self.elapsed)
+            runtime.emit_meter(
+                float(mic),
+                system,
+                elapsed=self.elapsed,
+                word_count=self.word_count,
+            )
 
     def _default_cfg(self):
         if self._cfg is None:
@@ -943,6 +954,8 @@ class ScarecrowHeadlessCaptureOwner:
             self._post_processing_pending = False
             self._postprocessing_resumable = True
             self._recovery_warning = None
+            self._skip_summary = False
+            self._word_count = 0
             self._stop_event.clear()
             self._session = self._make_session(payload)
             self._audio_recorder = self._make_recorder(self._session)
@@ -1022,6 +1035,8 @@ class ScarecrowHeadlessCaptureOwner:
         """
         if not text:
             return
+        with self._lock:
+            self._word_count += len(text.split())
         elapsed = self.elapsed if batch_elapsed is None else int(batch_elapsed)
         session = self._session
         if session is not None:
@@ -1419,6 +1434,15 @@ class ScarecrowHeadlessCaptureOwner:
                 transcriber.shutdown()
         if session is not None:
             with contextlib.suppress(Exception):
+                session.append_event(
+                    {
+                        "type": "session_metrics",
+                        "elapsed": elapsed,
+                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                        "word_count": self._word_count,
+                    }
+                )
+            with contextlib.suppress(Exception):
                 session.write_end_header()
             with contextlib.suppress(Exception):
                 session.finalize()
@@ -1445,9 +1469,7 @@ class ScarecrowHeadlessCaptureOwner:
         with self._lock:
             self._post_processing_pending = False
 
-    def begin_postprocessing(
-        self, on_complete: Callable[[bool, str | None], object]
-    ) -> bool:
+    def begin_postprocessing(self, on_complete: Callable[..., object]) -> bool:
         """Start the native post-session pipeline on one owned worker."""
         with self._lock:
             if (
@@ -1471,19 +1493,26 @@ class ScarecrowHeadlessCaptureOwner:
             def run() -> None:
                 error: str | None = None
                 success = False
+                summary_skipped = False
                 try:
                     from scarecrow.pipeline import run_native_post_session_pipeline
 
-                    run_native_post_session_pipeline(
+                    result = run_native_post_session_pipeline(
                         session,
                         n_segments=self._segment,
                         sys_audio_enabled=self._sys_audio,
                         cfg=self._default_cfg(),
                         request_decision=runtime.request_decision,
                         progress_callback=lambda message: runtime.emit_status(message),
+                        skip_summary=self.skip_summary,
                     )
+                    summary_skipped = bool(getattr(result, "skipped", False))
                     self.complete_postprocessing()
                     success = True
+                    if summary_skipped:
+                        # The quick stop has been honored; any later run of
+                        # this owner is a deliberate full pipeline.
+                        self.skip_summary = False
                 except Exception as exc:
                     error = str(exc)
                     log.exception("native post-session pipeline incomplete")
@@ -1495,7 +1524,7 @@ class ScarecrowHeadlessCaptureOwner:
                         self._pipeline_thread = None
                         retry = self._pipeline_retry_requested and not success
                         self._pipeline_retry_requested = False
-                    on_complete(success, error)
+                    on_complete(success, error, summary_skipped=summary_skipped)
                     if retry:
                         self.begin_postprocessing(on_complete)
 
@@ -1608,6 +1637,10 @@ class ScarecrowHeadlessCaptureOwner:
             self._sys_audio = sys_audio
             self._post_processing_pending = True
             self._postprocessing_resumable = True
+            # A recovered pipeline always resumes into the summary steps; the
+            # persisted "skip_summary" flag records the original quick stop
+            # but never suppresses recovery.
+            self._skip_summary = False
         return "resumable"
 
     @property
@@ -1621,6 +1654,23 @@ class ScarecrowHeadlessCaptureOwner:
         """Bounded actionable recovery warning, when automatic resume is unsafe."""
         with self._lock:
             return self._recovery_warning
+
+    @property
+    def skip_summary(self) -> bool:
+        """Whether post-processing summary generation should be skipped."""
+        with self._lock:
+            return self._skip_summary
+
+    @skip_summary.setter
+    def skip_summary(self, value: bool) -> None:
+        with self._lock:
+            self._skip_summary = bool(value)
+
+    @property
+    def word_count(self) -> int:
+        """Running total of whitespace-separated words across final transcripts."""
+        with self._lock:
+            return self._word_count
 
     def discard(self) -> object:
         """Stop without transcribing, then move the session to ``.discarded``."""
@@ -1699,6 +1749,8 @@ class CallbackCaptureOwner:
         self._set_gain = set_gain
         self._input_devices = input_devices
         self._switch_input = switch_input
+        self.skip_summary: bool = False
+        self.word_count: int = 0
 
     def start(self, payload: Mapping[str, object]) -> object:
         return self._start(payload)
@@ -2266,10 +2318,16 @@ class RuntimeCoordinator:
                 self._transition(RuntimeState.RECORDING, result=result)
             self._emit(EventName.LIFECYCLE, action="resumed")
             return {"result": result} if result is not None else {}
-        if name is CommandName.STOP:
-            self._require_state({RuntimeState.RECORDING, RuntimeState.PAUSED}, "stop")
+        if name in {CommandName.STOP, CommandName.STOP_WITHOUT_SUMMARY}:
+            self._require_state(
+                {RuntimeState.RECORDING, RuntimeState.PAUSED}, name.value
+            )
             with self._lock:
                 self._transition(RuntimeState.PROCESSING)
+            if name is CommandName.STOP_WITHOUT_SUMMARY and hasattr(
+                self.capture, "skip_summary"
+            ):
+                self.capture.skip_summary = True
             try:
                 result = self._call_capture("stop")
             finally:
@@ -2321,7 +2379,7 @@ class RuntimeCoordinator:
                 raise RuntimeCommandError(
                     RuntimeErrorCode.INVALID_COMMAND, str(exc)
                 ) from exc
-            if not text:
+            if not text and name not in {CommandName.TASK, CommandName.CONTEXT}:
                 raise RuntimeCommandError(
                     RuntimeErrorCode.INVALID_COMMAND, f"{name.value} text is empty"
                 )
@@ -2402,7 +2460,9 @@ class RuntimeCoordinator:
         if not callable(begin):
             return False
 
-        def complete(success: bool, error: str | None) -> None:
+        def complete(
+            success: bool, error: str | None, summary_skipped: bool = False
+        ) -> None:
             with self._lock:
                 if success:
                     self._transition(RuntimeState.STOPPED)
@@ -2410,6 +2470,7 @@ class RuntimeCoordinator:
                 EventName.PIPELINE_FINISHED,
                 success=success,
                 error=error,
+                summary_skipped=summary_skipped,
             )
             if success:
                 self._emit(EventName.LIFECYCLE, action="stopped")
@@ -2455,7 +2516,12 @@ class RuntimeCoordinator:
         return len(requests)
 
     def emit_meter(
-        self, mic: float, system: float | None = None, *, elapsed: float | None = None
+        self,
+        mic: float,
+        system: float | None = None,
+        *,
+        elapsed: float | None = None,
+        word_count: int | None = None,
     ) -> RuntimeEvent:
         """Publish bounded held peak/RMS levels from the active capture."""
         values: dict[str, object] = {"mic": max(0.0, min(1.0, float(mic)))}
@@ -2463,6 +2529,8 @@ class RuntimeCoordinator:
             values["system"] = max(0.0, min(1.0, float(system)))
         if elapsed is not None:
             values["elapsed"] = max(0.0, float(elapsed))
+        if word_count is not None:
+            values["word_count"] = max(0, int(word_count))
         return self._emit(EventName.METER, **values)
 
     def emit_transcript(
