@@ -1333,3 +1333,89 @@ def test_discard_does_not_append_session_metrics(tmp_path) -> None:
     ]
     assert any(ev.get("type") == "transcript" for ev in lines)
     assert not any(ev.get("type") in {"session_metrics", "session_end"} for ev in lines)
+
+
+def _recall_owner(recordings_root) -> tuple[ScarecrowHeadlessCaptureOwner, object]:
+    """A real headless owner whose recordings root is *recordings_root*."""
+    from scarecrow.config import Config
+
+    cfg = Config()
+    cfg.DEFAULT_RECORDINGS_DIR = recordings_root
+    owner = ScarecrowHeadlessCaptureOwner(
+        cfg=cfg,
+        transcriber=_HeadlessTranscriber(),
+        mic_tap_handle=type("Tap", (), {"sample_rate": 48_000})(),
+        sys_audio=False,
+        recorder_factory=lambda **_kwargs: _HeadlessResource(),
+        aec_factory=lambda **_kwargs: _HeadlessResource(),
+        batch_factory=lambda **_kwargs: _HeadlessBatch(),
+    )
+    return owner, RuntimeCoordinator(capture=owner)
+
+
+def test_speaker_recall_returns_prior_same_tag_hint(tmp_path) -> None:
+    from scarecrow.diarizer import save_speaker_overrides
+
+    root = tmp_path / "recordings"
+    root.mkdir()
+    prior = root / "2026-01-08_10-00-00_itn260-week3"
+    prior.mkdir()
+    save_speaker_overrides(prior, {"SPEAKER_00": "Dr. Smith", "SPEAKER_01": "Jane"})
+
+    _owner, runtime = _recall_owner(root)
+    started = runtime.dispatch(
+        command("start", session_name="2026-01-15_10-00-00_itn260-week4")
+    )
+    assert started.ok
+    assert started.payload["result"] == str(root / "2026-01-15_10-00-00_itn260-week4")
+
+    recalled = runtime.dispatch(command("speaker_recall", "recall-1"))
+
+    assert recalled.ok
+    # The leading "/sp " prefix is stripped so a native editor receives names.
+    assert recalled.payload == {
+        "hint": 'sys:"Dr. Smith",Jane',
+        "prior_session": "2026-01-08_10-00-00_itn260-week3",
+    }
+
+    # Recall is equally available while paused.
+    assert runtime.dispatch(command("pause", "pause")).ok
+    assert runtime.dispatch(command("speaker_recall", "recall-2")).payload == (
+        recalled.payload
+    )
+
+
+def test_speaker_recall_without_a_matching_prior_session_is_null(tmp_path) -> None:
+    from scarecrow.diarizer import save_speaker_overrides
+
+    root = tmp_path / "recordings"
+    root.mkdir()
+    other_class = root / "2026-01-08_10-00-00_bio101-lab2"
+    other_class.mkdir()
+    save_speaker_overrides(other_class, {"SPEAKER_00": "Someone Else"})
+
+    _owner, runtime = _recall_owner(root)
+    assert runtime.dispatch(
+        command("start", session_name="2026-01-15_10-00-00_itn260-week4")
+    ).ok
+
+    recalled = runtime.dispatch(command("speaker_recall", "recall-miss"))
+
+    assert recalled.ok
+    assert recalled.payload == {"hint": None, "prior_session": None}
+
+
+def test_speaker_recall_is_state_gated_and_null_on_the_null_owner() -> None:
+    runtime = RuntimeCoordinator()
+
+    idle = runtime.dispatch(command("speaker_recall", "recall-idle"))
+    assert not idle.ok and idle.error_code.value == "invalid_state"
+
+    assert runtime.dispatch(command("start")).ok
+    recording = runtime.dispatch(command("speaker_recall", "recall-null"))
+    assert recording.ok
+    assert recording.payload == {"hint": None, "prior_session": None}
+
+    assert runtime.dispatch(command("stop", "stop-recall")).ok
+    stopped = runtime.dispatch(command("speaker_recall", "recall-stopped"))
+    assert not stopped.ok and stopped.error_code.value == "invalid_state"

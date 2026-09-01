@@ -9,9 +9,13 @@ from unittest.mock import patch
 import numpy as np
 
 from scarecrow.diarizer import _diarization_path, label_events, load_speaker_overrides
+from scarecrow.native_runtime import DecisionKind, DecisionResult
 from scarecrow.speaker_bootstrap import _discover_pending_label_sessions
 from scarecrow.speaker_library import EMBEDDING_MODEL_ID, SampleMeta, SpeakerLibrary
-from scarecrow.speaker_review import prompt_for_speaker_review
+from scarecrow.speaker_review import (
+    prompt_for_speaker_review,
+    review_speakers_with_decisions,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers shared by original + new tests
@@ -1062,3 +1066,163 @@ def test_partial_live_review_still_pending(tmp_path: Path) -> None:
 
     pending = _discover_pending_label_sessions(tmp_path)
     assert session_dir in pending
+
+
+# ---------------------------------------------------------------------------
+# Typed decision API (native parity with the terminal prompt)
+# ---------------------------------------------------------------------------
+
+
+class _ScriptedDecisions:
+    """Replays canned answers in place of the runtime's ``request_decision``."""
+
+    def __init__(self, answers: list[str]) -> None:
+        self._answers = list(answers)
+        self.contexts: list[dict] = []
+
+    def __call__(
+        self,
+        kind: str,
+        prompt: str,
+        *,
+        request_id: str,
+        options: tuple[str, ...],
+        context: dict,
+    ) -> DecisionResult:
+        self.contexts.append(dict(context))
+        return DecisionResult(
+            request_id=request_id,
+            kind=DecisionKind(kind),
+            value=self._answers.pop(0),
+        )
+
+
+def _library_with_mike(tmp_path: Path) -> tuple[Path, np.ndarray]:
+    """A saved one-sample library for "Mike" plus that sample's vector."""
+    lib_dir = tmp_path / "lib"
+    lib_dir.mkdir()
+    mike_vec = _make_unit_vec(seed=42)
+    lib = _make_library(lib_dir)
+    _admit_sample(lib, "Mike", mike_vec, duration_s=8.0)
+    lib.save()
+    return lib_dir / "known_speakers.json", mike_vec
+
+
+def _one_cluster_session(session_dir: Path, embedding: np.ndarray) -> list[dict]:
+    session_dir.mkdir()
+    return _make_session_with_emb(
+        session_dir,
+        labels=["SPEAKER_00"],
+        embeddings=[embedding],
+        seg1_segments=[{"start": 0.0, "end": 8.0, "speaker": "SPEAKER_00"}],
+    )
+
+
+def test_decision_context_carries_suggestion_and_prefill(tmp_path: Path) -> None:
+    """The decision request carries what the prompt would have rendered."""
+    lib_path, mike_vec = _library_with_mike(tmp_path)
+    session_dir = tmp_path / "2026-06-01_10-00-00"
+    events = _one_cluster_session(session_dir, mike_vec.copy())
+    events.append({"type": "note", "tag": "SPEAKERS", "text": "sys:Justin"})
+
+    decisions = _ScriptedDecisions(["skip"])
+    ok = review_speakers_with_decisions(
+        session_dir,
+        1,
+        events,
+        request_decision=decisions,
+        library=SpeakerLibrary.load(lib_path),
+    )
+
+    assert ok is False  # a skipped-only pass names nothing
+    context = decisions.contexts[0]
+    assert context["segment"] == 1 and context["cluster"] == "SPEAKER_00"
+    suggestion = context["suggestion"]
+    assert suggestion["name"] == "Mike"
+    assert suggestion["confidence"] == "looks like"
+    assert abs(suggestion["score"] - 1.0) < 1e-6
+    # The /sp position-order prefill is carried independently of the library.
+    assert context["prefill"] == "Justin"
+
+    # Same helpers, same numbers: the terminal prompt on this very session
+    # renders exactly the suggestion the decision context described.
+    rendered = (
+        f"{suggestion['confidence']} {suggestion['name']} ({suggestion['score']:.2f})"
+    )
+    inp = _ScriptedInput([""])
+    prompt_for_speaker_review(
+        session_dir,
+        1,
+        events,
+        input_fn=inp,
+        output_fn=_CapturedOutput(),
+        library=SpeakerLibrary.load(lib_path),
+    )
+    assert any(f"[{rendered}]" in p for p in inp.prompts)
+
+
+def test_decision_context_is_null_without_library_or_note(tmp_path: Path) -> None:
+    """No library match and no /sp note yields explicit null context fields."""
+    session_dir = tmp_path / "2026-06-01_12-00-00"
+    events = _one_cluster_session(session_dir, _make_unit_vec(seed=7))
+
+    decisions = _ScriptedDecisions(["skip"])
+    review_speakers_with_decisions(
+        session_dir,
+        1,
+        events,
+        request_decision=decisions,
+        library=_make_library(tmp_path),
+    )
+
+    assert decisions.contexts[0]["suggestion"] is None
+    assert decisions.contexts[0]["prefill"] is None
+
+
+def test_decision_accept_admits_sample_to_injected_library(tmp_path: Path) -> None:
+    """Accepting a non-skip name admits that cluster's own embedding."""
+    lib_path, mike_vec = _library_with_mike(tmp_path)
+    session_dir = tmp_path / "2026-06-01_11-00-00"
+    events = _one_cluster_session(session_dir, mike_vec.copy())
+
+    fresh_lib = SpeakerLibrary.load(lib_path)
+    decisions = _ScriptedDecisions(["Mike"])
+    ok = review_speakers_with_decisions(
+        session_dir,
+        1,
+        events,
+        request_decision=decisions,
+        library=fresh_lib,
+    )
+
+    assert ok is True
+    assert load_speaker_overrides(session_dir) == {"SPEAKER_00": "Mike"}
+    assert json.loads(
+        (session_dir / "speakers_segments.json").read_text(encoding="utf-8")
+    )["segments"]["1"] == {"SPEAKER_00": "Mike"}
+    fresh_lib.save()
+    reloaded = SpeakerLibrary.load(lib_path)
+    assert reloaded.stats()["samples_per_speaker"]["Mike"] == 2
+
+
+def test_decision_skip_admits_nothing(tmp_path: Path) -> None:
+    """A skipped cluster writes no override and admits no library sample."""
+    lib_path, mike_vec = _library_with_mike(tmp_path)
+    session_dir = tmp_path / "2026-06-01_13-00-00"
+    events = _one_cluster_session(session_dir, mike_vec.copy())
+
+    fresh_lib = SpeakerLibrary.load(lib_path)
+    ok = review_speakers_with_decisions(
+        session_dir,
+        1,
+        events,
+        request_decision=_ScriptedDecisions(["skip"]),
+        library=fresh_lib,
+    )
+
+    assert ok is False
+    assert load_speaker_overrides(session_dir) is None
+    assert not (session_dir / "speakers_segments.json").exists()
+    fresh_lib.save()
+    reloaded = SpeakerLibrary.load(lib_path)
+    assert reloaded.stats()["samples_per_speaker"]["Mike"] == 1

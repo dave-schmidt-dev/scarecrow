@@ -351,6 +351,7 @@ class NativeBridgeServer:
                     "meters",
                     "transcripts",
                     "quick_stop",
+                    "speaker_recall",
                 ],
             }
             if self.owner_token is not None:

@@ -113,6 +113,7 @@ def test_socket_bridge_handles_lifecycle_meters_transcripts_and_decision() -> No
             "meters",
             "transcripts",
             "quick_stop",
+            "speaker_recall",
         } <= set(hello["capabilities"])
 
         client.sendall(

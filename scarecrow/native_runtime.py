@@ -62,6 +62,7 @@ class CommandName(StrEnum):
     CONTEXT = "context"
     TASK = "task"
     SPEAKER = "speaker"
+    SPEAKER_RECALL = "speaker_recall"
     FLUSH = "flush"
     MUTE = "mute"
     GAIN = "gain"
@@ -307,6 +308,11 @@ class DecisionResult:
     note: str | None = None
 
 
+def _null_speaker_recall() -> dict[str, object]:
+    """The "no prior session" speaker-recall answer shared by every owner."""
+    return {"hint": None, "prior_session": None}
+
+
 @runtime_checkable
 class CaptureOwner(Protocol):
     """Minimal capture lifecycle owned by the coordinator."""
@@ -322,6 +328,8 @@ class CaptureOwner(Protocol):
     def discard(self) -> object: ...
 
     def append_annotation(self, kind: str, text: str, *, source: str) -> object: ...
+
+    def recall_speaker_hint(self) -> object: ...
 
     def force_flush(self) -> object: ...
 
@@ -363,6 +371,9 @@ class NullCaptureOwner:
 
     def append_annotation(self, kind: str, text: str, *, source: str) -> object:
         return {"kind": kind, "text": text, "source": source}
+
+    def recall_speaker_hint(self) -> object:
+        return _null_speaker_recall()
 
     def force_flush(self) -> object:
         return None
@@ -498,6 +509,43 @@ class ScarecrowHeadlessCaptureOwner:
             session.append_event(event)
             session.force_flush()
         return event
+
+    def recall_speaker_hint(self) -> object:
+        """Recall the prior same-tag session's ``/sp`` names for this session.
+
+        Returns ``{"hint": <names>, "prior_session": <slug>}`` where *names*
+        is the TUI's recalled hint string with its leading ``/sp `` prefix
+        stripped, so a native editor receives only the speaker names.  When
+        no prior session matches -- or the lookup fails for any reason -- the
+        null result ``{"hint": None, "prior_session": None}`` is returned
+        instead of raising: a missing recall must never break a live capture.
+        """
+        if self._backend is not None:
+            method = getattr(self._backend, "recall_speaker_hint", None)
+            if callable(method):
+                return method()
+        with self._lock:
+            session = self._session
+            if not self._recording or session is None:
+                raise RuntimeError("capture is not active")
+            base_dir = self._default_cfg().DEFAULT_RECORDINGS_DIR
+            session_dir = session.session_dir
+        # The lookup walks every sibling session directory and may read a
+        # transcript, so it runs outside the owner lock that poll/meter share.
+        try:
+            from scarecrow.speaker_recall import recall_speaker_hint
+
+            recalled = recall_speaker_hint(Path(base_dir), Path(session_dir))
+        except Exception:
+            log.exception("speaker recall failed for %s", session_dir)
+            return _null_speaker_recall()
+        if not recalled:
+            return _null_speaker_recall()
+        hint, prior_session = recalled
+        names = str(hint).strip().removeprefix("/sp ").strip()
+        if not names:
+            return _null_speaker_recall()
+        return {"hint": names, "prior_session": str(prior_session)}
 
     def force_flush(self) -> object:
         """Drain both active VAD windows and fsync the canonical JSONL."""
@@ -1772,6 +1820,9 @@ class CallbackCaptureOwner:
             raise RuntimeError("annotations are unavailable")
         return self._append_annotation(kind, text, source=source)
 
+    def recall_speaker_hint(self) -> object:
+        return _null_speaker_recall()
+
     def force_flush(self) -> object:
         if self._force_flush is None:
             raise RuntimeError("force flush is unavailable")
@@ -2399,6 +2450,17 @@ class RuntimeCoordinator:
                 EventName.STATUS, annotation=name.value, text=text, source=source
             )
             return {"text": text, "source": source, "result": result}
+        if name is CommandName.SPEAKER_RECALL:
+            self._require_state(
+                {RuntimeState.RECORDING, RuntimeState.PAUSED}, "recall speakers"
+            )
+            recalled = self._call_capture_with("recall_speaker_hint")
+            if not isinstance(recalled, Mapping):
+                return _null_speaker_recall()
+            return {
+                "hint": recalled.get("hint"),
+                "prior_session": recalled.get("prior_session"),
+            }
         if name is CommandName.FLUSH:
             self._require_state({RuntimeState.RECORDING, RuntimeState.PAUSED}, "flush")
             return {"result": self._call_capture_with("force_flush")}
