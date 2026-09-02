@@ -902,7 +902,13 @@ async def test_finalize_rotation_leaves_aec_singleton_untouched(
         assert app.state is AppState.RECORDING
 
         app._session = mock_session
-        sentinel = MagicMock()
+        # _mock_aec, not a bare MagicMock: the sentinel is the live STT mic
+        # source while the app is RECORDING, and a 150 ms VAD poll tick that
+        # lands during this test drains it. A bare mock returns a MagicMock
+        # from drain_to_silence, which _soft_drain_mic cannot unpack — a
+        # failure that only appears when the host is loaded enough for a tick
+        # to land between _finalize_rotation and teardown.
+        sentinel = _mock_aec()
         app._aec_capture = sentinel
         _install_sync_teardown(app)
 
