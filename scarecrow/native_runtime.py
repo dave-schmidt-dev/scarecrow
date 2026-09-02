@@ -1380,6 +1380,16 @@ class ScarecrowHeadlessCaptureOwner:
         with self._lock:
             if not self._recording:
                 raise RuntimeError("capture is not active")
+            if self._rebuild_busy:
+                # A rotation owns the recorders right now: it would commit
+                # fresh, running replacements over a pause applied here, so
+                # the UI would show Paused while capture continued (the TUI's
+                # INV-3 guard in action_pause). Refuse with a typed BUSY so
+                # the coordinator stays RECORDING; the user retries once the
+                # boundary commits.
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.BUSY, "capture rebuild is busy"
+                )
             if self._paused:
                 return None
             batch = self._batch
@@ -1414,6 +1424,10 @@ class ScarecrowHeadlessCaptureOwner:
         with self._lock:
             if not self._recording:
                 raise RuntimeError("capture is not active")
+            if self._rebuild_busy:
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.BUSY, "capture rebuild is busy"
+                )
             if not self._paused:
                 return None
             self._paused = False

@@ -417,10 +417,10 @@ class NativeBridgeServer:
         if frame_type in {"command", "request"}:
             response = self.runtime.dispatch(frame)
             self._safe_send({"protocol": BRIDGE_PROTOCOL, **response.to_message()})
-            if (
-                response.ok
-                and frame.get("command", frame.get("name")) == CommandName.STOP.value
-            ):
+            if response.ok and frame.get("command", frame.get("name")) in {
+                CommandName.STOP.value,
+                CommandName.STOP_WITHOUT_SUMMARY.value,
+            }:
                 self.runtime.start_pending_postprocessing()
             if (
                 response.ok

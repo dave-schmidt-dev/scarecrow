@@ -1226,3 +1226,44 @@ def test_decision_skip_admits_nothing(tmp_path: Path) -> None:
     fresh_lib.save()
     reloaded = SpeakerLibrary.load(lib_path)
     assert reloaded.stats()["samples_per_speaker"]["Mike"] == 1
+
+
+def test_decision_typed_name_overrides_suggestion_admits_once(tmp_path: Path) -> None:
+    """A high-confidence library suggestion, rejected in favor of a typed name,
+    admits exactly once under the typed name -- not the suggestion, and not
+    twice.
+
+    ``_admit_all`` is one call over one ``mappings`` dict built from a single
+    ``request_decision`` reply per (segment, cluster) pair, so a double-admit
+    here would only happen if that invariant regressed.
+    """
+    lib_path, mike_vec = _library_with_mike(tmp_path)
+    session_dir = tmp_path / "2026-06-01_14-00-00"
+    events = _one_cluster_session(session_dir, mike_vec.copy())
+
+    fresh_lib = SpeakerLibrary.load(lib_path)
+    decisions = _ScriptedDecisions(["Bob"])
+    ok = review_speakers_with_decisions(
+        session_dir,
+        1,
+        events,
+        request_decision=decisions,
+        library=fresh_lib,
+    )
+
+    # The suggestion was genuinely offered (and rejected) -- otherwise this
+    # collapses into test_admit_typed_name_no_library_suggestion's case.
+    suggestion = decisions.contexts[0]["suggestion"]
+    assert suggestion is not None and suggestion["name"] == "Mike"
+
+    assert ok is True
+    assert load_speaker_overrides(session_dir) == {"SPEAKER_00": "Bob"}
+    fresh_lib.save()
+    reloaded = SpeakerLibrary.load(lib_path)
+    stats = reloaded.stats()["samples_per_speaker"]
+    # Mike is untouched (1, from the fixture) and Bob was admitted exactly
+    # once (1, not 2) under the typed name.
+    assert stats["Mike"] == 1
+    assert stats["Bob"] == 1
+    bob_meta = reloaded._speakers["Bob"][0]["meta"]
+    assert bob_meta["similarity_at_admission"] is None

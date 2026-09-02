@@ -20,6 +20,7 @@ from scarecrow.native_runtime import (
     RebuildGenerationGuard,
     RuntimeCommand,
     RuntimeCoordinator,
+    RuntimeErrorCode,
     RuntimeState,
     ScarecrowHeadlessCaptureOwner,
     TUIDecisionAdapter,
@@ -999,6 +1000,34 @@ def test_paused_capture_does_not_rotate_at_the_timed_boundary(tmp_path) -> None:
     assert len(fixture.sys_factory.made) == 1
 
 
+def test_segment_banner_transcript_does_not_add_to_word_count(tmp_path) -> None:
+    """The rotation's own "segment N (Mm)" banner is an event-lane transcript
+    line, not spoken content -- it must not inflate the running word count
+    that flows into ``session_metrics`` and the live meter.
+    """
+    fixture = _rotating_owner(tmp_path)
+    assert fixture.runtime.dispatch(command("start", session_name="rotate")).ok
+
+    fixture.owner._on_batch_transcript(
+        "hello world", 10, include_ui=False, source="mic"
+    )
+    assert fixture.owner.word_count == 2
+
+    fixture.owner.poll(elapsed=30)
+
+    assert fixture.owner._segment == 2
+    banners = [
+        event
+        for event in fixture.events
+        if event.name is EventName.TRANSCRIPT and event.payload["source"] == "event"
+    ]
+    assert banners and banners[0].payload["text"] == "segment 2 (0m)"
+    # "segment 2 (0m)" is 3 whitespace-separated tokens -- if the banner were
+    # routed through _on_batch_transcript like real speech, the count would
+    # jump to 5.
+    assert fixture.owner.word_count == 2
+
+
 def test_rebuild_busy_capture_does_not_rotate_at_the_timed_boundary(tmp_path) -> None:
     fixture = _rotating_owner(tmp_path)
     assert fixture.runtime.dispatch(command("start")).ok
@@ -1182,6 +1211,47 @@ def test_stop_during_rotation_releases_the_poll_thread_without_committing(
     )
 
 
+def test_pause_during_rotation_is_refused_so_replacements_never_run_unpaused(
+    tmp_path,
+) -> None:
+    """Regression: pause() had no rebuild guard, so a pause landing inside the
+    rotation's flush wait returned ok and flipped the UI to Paused while the
+    rotation then committed fresh, running recorders — capture continued
+    silently. The TUI refuses pause/resume during rotation (INV-3); so must
+    the native owner."""
+    fixture = _rotating_owner(tmp_path)
+    fixture.batch.both_done_result = False
+    assert fixture.runtime.dispatch(command("start")).ok
+
+    poll_thread = threading.Thread(target=lambda: fixture.owner.poll(elapsed=30))
+    poll_thread.start()
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline and not fixture.batch.boundary_drain_calls:
+        time.sleep(0.01)
+    assert fixture.batch.boundary_drain_calls
+
+    paused = fixture.runtime.dispatch(command("pause", "pause-mid-rotation"))
+    assert not paused.ok
+    assert paused.error_code is RuntimeErrorCode.BUSY
+    # Typed refusal, not a capture failure: the coordinator must stay RECORDING
+    # rather than dropping into ERROR.
+    assert fixture.runtime.state is RuntimeState.RECORDING
+    assert fixture.owner._paused is False
+
+    fixture.batch.both_done_result = True
+    poll_thread.join(2.0)
+    assert not poll_thread.is_alive()
+    assert fixture.owner._segment == 2
+    replacement_mic = fixture.mic_factory.made[1]
+    replacement_sys = fixture.sys_factory.made[1]
+    assert not replacement_mic.paused and not replacement_sys.paused
+
+    # Once the boundary has committed, pause applies to the live replacements.
+    assert fixture.runtime.dispatch(command("pause", "pause-after")).ok
+    assert fixture.runtime.state is RuntimeState.PAUSED
+    assert replacement_mic.paused and replacement_sys.paused
+
+
 def test_stop_without_summary_lifecycle_and_pipeline(tmp_path) -> None:
     session = Session(base_dir=tmp_path)
     owner = ScarecrowHeadlessCaptureOwner(
@@ -1236,6 +1306,48 @@ def test_stop_without_summary_lifecycle_and_pipeline(tmp_path) -> None:
     assert pipeline_finished.payload["success"] is True
     assert pipeline_finished.payload["summary_skipped"] is True
     assert not (session.session_dir / ".active").exists()
+
+
+def test_stop_without_summary_from_paused_flushes_and_closes(tmp_path) -> None:
+    """``stop_without_summary`` is dispatchable from PAUSED, not just RECORDING.
+
+    The regular ``stop`` path is only exercised in this suite after a
+    pause->resume round trip (never a bare pause->stop), so this both closes
+    that gap for the shared owner.stop() and locks the quick-stop flag being
+    set from the PAUSED state.
+    """
+    session = Session(base_dir=tmp_path)
+    mic = _HeadlessResource()
+    batch = _HeadlessBatch()
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: mic,
+        aec_factory=lambda **_kwargs: _HeadlessResource(),
+        batch_factory=lambda **_kwargs: batch,
+        sys_audio=False,
+    )
+    events = []
+    runtime = RuntimeCoordinator(capture=owner, event_sink=events.append)
+
+    assert runtime.dispatch(command("start", surface="native")).ok
+    assert runtime.dispatch(command("pause", "pause-1")).ok
+    assert runtime.state is RuntimeState.PAUSED
+    assert mic.paused
+
+    stopped = runtime.dispatch(command("stop_without_summary", "req-paused"))
+
+    assert stopped.ok
+    assert runtime.state is RuntimeState.PROCESSING
+    assert owner.skip_summary is True
+    assert "pause-drain" in batch.calls
+    assert "flush" in batch.calls
+    lifecycle_events = [e for e in events if e.name is EventName.LIFECYCLE]
+    assert any(e.payload.get("action") == "capture_closed" for e in lifecycle_events)
+    # Phase-1 close only -- the marker survives until post-processing explicitly
+    # releases it (owner.complete_postprocessing()), so it must still be here.
+    assert owner.post_processing_pending is True
+    assert session.active_marker_path.exists()
 
 
 def test_zero_content_moment_flags(tmp_path) -> None:
@@ -1403,6 +1515,42 @@ def test_speaker_recall_without_a_matching_prior_session_is_null(tmp_path) -> No
 
     assert recalled.ok
     assert recalled.payload == {"hint": None, "prior_session": None}
+
+
+def test_speaker_recall_falls_back_to_raw_note_when_speakers_json_is_malformed(
+    tmp_path,
+) -> None:
+    """A corrupt ``speakers.json`` degrades to the raw ``/sp`` note, not an error.
+
+    ``load_speaker_overrides`` already swallows the JSON decode error and
+    returns ``None``; this proves the owner's recall wiring actually takes
+    that fallback branch end-to-end rather than surfacing the null result.
+    """
+    root = tmp_path / "recordings"
+    root.mkdir()
+    prior = root / "2026-01-08_10-00-00_itn260-week3"
+    prior.mkdir()
+    (prior / "speakers.json").write_text("{not valid json", encoding="utf-8")
+    (prior / "transcript.jsonl").write_text(
+        json.dumps(
+            {"type": "note", "tag": "SPEAKERS", "text": 'mic:Dave sys:"Dr. Smith"'}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    _owner, runtime = _recall_owner(root)
+    assert runtime.dispatch(
+        command("start", session_name="2026-01-15_10-00-00_itn260-week4")
+    ).ok
+
+    recalled = runtime.dispatch(command("speaker_recall", "recall-malformed"))
+
+    assert recalled.ok
+    assert recalled.payload == {
+        "hint": 'mic:Dave sys:"Dr. Smith"',
+        "prior_session": "2026-01-08_10-00-00_itn260-week3",
+    }
 
 
 def test_speaker_recall_is_state_gated_and_null_on_the_null_owner() -> None:

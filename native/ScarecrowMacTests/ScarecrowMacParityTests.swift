@@ -135,7 +135,7 @@ final class ScarecrowMacParityTests: XCTestCase {
         bridge.emit(.init(
             name: "capabilities", state: nil, text: nil, source: nil,
             micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
-            capabilities: ["commands"]))
+            capabilities: ["commands", "audio_controls"]))
 
         XCTAssertFalse(model.supportsQuickStop)
         XCTAssertFalse(model.supportsSpeakerRecall)
@@ -147,7 +147,11 @@ final class ScarecrowMacParityTests: XCTestCase {
 
         model.stopWithoutSummary()
         try await Task.sleep(for: .milliseconds(20))
-        XCTAssertNotNil(model.errorMessage)
+        // The message must name the capability that is actually missing; with
+        // audio_controls advertised, the generic audio-controls copy would lie.
+        XCTAssertEqual(
+            model.errorMessage,
+            "This recorder does not advertise quick stop. Update or reconnect the local recorder.")
         XCTAssertFalse(bridge.commands.contains { $0.0 == "stop_without_summary" })
 
         model.recallSpeakers()

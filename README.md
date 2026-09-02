@@ -648,6 +648,7 @@ scarecrow/
   aec_capture.py        # signal-level AEC: mic+tap aggregate + WebRTC AEC3 echo cancellation
   app.py                # Textual TUI application, VAD scheduling, AEC/STT source routing, notes pane
   app.tcss              # TUI stylesheet
+  audio_plane.py        # far-sink tee wiring, aggregate gap accounting, device-topology identity (from app.py)
   audio_tap.py          # macOS Process Tap API — system audio capture + mic+tap AEC aggregate
   audio_util.py         # shared audio finalize (resample) + ChunkBuffer VAD-drain buffer
   batching.py           # BatchCoordinator: VAD batch drain/submit/reap orchestration (from app.py)
@@ -656,6 +657,9 @@ scarecrow/
   devices.py            # audio-device enumeration, input-device switching, device-refresh (from app.py)
   diarizer.py           # post-session speaker diarization via pyannote-audio; label_events()
   html_report.py        # renders summary.html from summary.md + transcript events (no LLM calls)
+  native_bridge.py      # versioned bidirectional Unix-socket bridge for the headless runtime (Mac shell control plane)
+  native_import.py      # crash-safe import of immutable phone recording packages into canonical sessions
+  native_runtime.py     # headless capture/session/pipeline owner shared by the TUI and the native bridge
   pdf_report.py         # digest summary.pdf via WeasyPrint (graceful skip on render failure)
   pipeline.py           # post-session cleanup sequence (stop, finalize, compress, diarize, summarize)
   recorder.py           # sounddevice InputStream audio capture + WAV writing

@@ -961,7 +961,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     public func stopWithoutSummary() {
         guard canStop else { return }
         guard supportsQuickStop else {
-            errorMessage = unsupportedCapabilityMessage ?? "This recorder does not advertise audio controls. Update or reconnect the local recorder."
+            errorMessage = "This recorder does not advertise quick stop. Update or reconnect the local recorder."
             return
         }
         command("stop_without_summary")

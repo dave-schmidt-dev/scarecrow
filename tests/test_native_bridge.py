@@ -230,6 +230,71 @@ def test_stop_response_precedes_decision_and_pipeline_finished_on_same_socket() 
         path.unlink(missing_ok=True)
 
 
+def test_stop_without_summary_starts_postprocessing_over_the_socket() -> None:
+    """Regression: the bridge started the prepared pipeline only after a plain
+    ``stop``; ``stop_without_summary`` left the session in PROCESSING until the
+    next reconnect replayed ``start_pending_postprocessing``."""
+
+    class QuickStopCapture(_BridgeCapture):
+        post_processing_pending = True
+        skip_summary = False
+
+        def begin_postprocessing(self, callback) -> bool:
+            skipped = self.skip_summary
+
+            def run() -> None:
+                callback(True, None, skipped)
+
+            threading.Thread(target=run, daemon=True).start()
+            return True
+
+    path = Path("/tmp") / f"scarecrow-quickstop-{time.time_ns()}.sock"
+    runtime = RuntimeCoordinator(capture=QuickStopCapture())
+    server = NativeBridgeServer(path, runtime=runtime, idle_timeout=2.0)
+    server.start()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(2.0)
+    client.connect(str(path))
+    try:
+        client.sendall(
+            encode_frame(
+                {
+                    "protocol": BRIDGE_PROTOCOL,
+                    "versions": [BRIDGE_VERSION],
+                    "type": "hello",
+                }
+            )
+        )
+        assert recv_frame(client)["type"] == "hello_ack"
+        client.sendall(
+            encode_frame({"type": "command", "command": "start", "request_id": "start"})
+        )
+        recv_until(client, lambda frame: frame.get("request_id") == "start")
+        client.sendall(
+            encode_frame(
+                {
+                    "type": "command",
+                    "command": "stop_without_summary",
+                    "request_id": "quick",
+                }
+            )
+        )
+        stop = recv_until(client, lambda frame: frame.get("request_id") == "quick")
+        assert stop["ok"] is True and stop["state"] == "processing"
+        finished = recv_until(
+            client, lambda frame: frame.get("event") == "pipeline_finished"
+        )
+        assert finished["state"] == "stopped"
+        assert finished["payload"]["summary_skipped"] is True
+    finally:
+        client.close()
+        server.close()
+        thread.join(timeout=1.0)
+        path.unlink(missing_ok=True)
+
+
 def test_reconnect_replays_one_unresolved_request_without_buffer_duplicate(
     tmp_path: Path,
 ) -> None:
