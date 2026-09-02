@@ -491,6 +491,27 @@ only when exactly one valid `local-capture` marker and checkpoint agree; malform
 or ambiguous recovery candidates fail closed, and already-completed destructive
 steps are not repeated.
 
+Recording-time behavior matches the TUI. The headless owner rotates audio
+files on the same `SEGMENT_DURATION_SECONDS` boundary (boundary drain, bounded
+flush wait, replacement recorders through the shared `capture` seams, a
+`segment_boundary` event, and an `event`-lane `segment N (Mm)` transcript
+line) without rebuilding AEC. `stop_without_summary` (capability `quick_stop`)
+closes capture exactly like `stop`, then runs compression only and finishes
+with `summary_skipped: true`; the checkpoint records `skip_summary` for
+provenance, and a recovered pipeline always resumes into the summary steps.
+`task` and `context` accept empty text as bare moment flags; `name`, `note`,
+and `speaker` still reject it. Meter events carry a running `word_count`, and
+`stop` appends the TUI's `session_metrics` event immediately before
+`session_end` (never on discard). `speaker_recall` (capability
+`speaker_recall`) returns the prior same-tag session's `/sp` names and slug,
+or nulls, and native speaker decisions carry the same library `suggestion`
+and position-order `prefill` the terminal prompt renders; an accepted name
+admits the cluster embedding to the library exactly as the terminal path
+does. The Mac Capture screen exposes each of these behind the advertised
+capability: Stop Without Summary, Flag This Moment for empty Task/Context
+drafts, an `N words` label, Recall in the Speakers editor, segment banners,
+and Accept Suggestion on the speaker decision card.
+
 The Mac Recordings catalog opens saved Transcript and Summary artifacts inside
 the app with bounded loading and visible failure state. Saved summaries are
 displayed with native Markdown formatting and an always-visible Done control;
