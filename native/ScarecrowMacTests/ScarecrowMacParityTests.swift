@@ -127,6 +127,193 @@ final class ScarecrowMacParityTests: XCTestCase {
         XCTAssertEqual(Set(rows.map(\.processingState)), [.interrupted, .awaitingDecision])
         XCTAssertTrue(rows.allSatisfy { $0.enabledActions.contains(.recover) && $0.enabledActions.contains(.reprocess) })
     }
+
+    func testQuickStopAndRecallCapabilitiesGating() async throws {
+        let bridge = ParityBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        bridge.emitConnection(.connected)
+        bridge.emit(.init(
+            name: "capabilities", state: nil, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            capabilities: ["commands"]))
+
+        XCTAssertFalse(model.supportsQuickStop)
+        XCTAssertFalse(model.supportsSpeakerRecall)
+
+        bridge.emit(.init(
+            name: "status", state: .recording, text: "Recording", source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+        XCTAssertTrue(model.canStop)
+
+        model.stopWithoutSummary()
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertNotNil(model.errorMessage)
+        XCTAssertFalse(bridge.commands.contains { $0.0 == "stop_without_summary" })
+
+        model.recallSpeakers()
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertFalse(bridge.commands.contains { $0.0 == "speaker_recall" })
+
+        bridge.emit(.init(
+            name: "capabilities", state: nil, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            capabilities: ["commands", "quick_stop", "speaker_recall"]))
+
+        XCTAssertTrue(model.supportsQuickStop)
+        XCTAssertTrue(model.supportsSpeakerRecall)
+
+        model.stopWithoutSummary()
+        model.recallSpeakers()
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertTrue(bridge.commands.contains { $0.0 == "stop_without_summary" })
+        XCTAssertTrue(bridge.commands.contains { $0.0 == "speaker_recall" })
+    }
+
+    func testStopWithoutSummaryAndPipelineFinishedSavedWithoutSummary() {
+        let bridge = ParityBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        bridge.emitConnection(.connected)
+        bridge.emit(.init(
+            name: "capabilities", state: nil, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            capabilities: ["commands", "quick_stop"]))
+
+        bridge.emit(.init(
+            name: "pipeline_finished", state: .stopped, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            success: true, summarySkipped: true))
+
+        XCTAssertEqual(model.processingProgress, "Saved without summary")
+        XCTAssertEqual(model.status, "Saved without summary")
+        XCTAssertNil(model.errorMessage)
+    }
+
+    func testMomentFlagsAllowEmptySubmissionWhileOthersRefuse() async throws {
+        let bridge = ParityBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        bridge.emitConnection(.connected)
+        bridge.emit(.init(
+            name: "status", state: .recording, text: "Recording", source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+
+        model.taskText = ""
+        model.contextText = "   "
+        model.noteText = ""
+        model.speakerHints = "  "
+        model.sessionName = ""
+
+        model.submitTask()
+        model.submitContext()
+        model.submitNote()
+        model.submitSpeakerHints()
+        model.submitName()
+
+        try await Task.sleep(for: .milliseconds(40))
+
+        let taskCommands = bridge.commands.filter { $0.0 == "task" }
+        let contextCommands = bridge.commands.filter { $0.0 == "context" }
+        let noteCommands = bridge.commands.filter { $0.0 == "note" }
+        let speakerCommands = bridge.commands.filter { $0.0 == "speaker" }
+        let nameCommands = bridge.commands.filter { $0.0 == "name" }
+
+        XCTAssertEqual(taskCommands.count, 1)
+        XCTAssertEqual(taskCommands.first?.1["text"], "")
+        XCTAssertEqual(contextCommands.count, 1)
+        XCTAssertEqual(contextCommands.first?.1["text"], "")
+        XCTAssertTrue(noteCommands.isEmpty)
+        XCTAssertTrue(speakerCommands.isEmpty)
+        XCTAssertTrue(nameCommands.isEmpty)
+
+        model.noteText = "Important note"
+        model.speakerHints = "Alice, Bob"
+        model.sessionName = "Meeting 1"
+        model.submitNote()
+        model.submitSpeakerHints()
+        model.submitName()
+
+        try await Task.sleep(for: .milliseconds(40))
+
+        XCTAssertTrue(bridge.commands.contains { $0.0 == "note" && $0.1["text"] == "Important note" })
+        XCTAssertTrue(bridge.commands.contains { $0.0 == "speaker" && $0.1["text"] == "Alice, Bob" })
+        XCTAssertTrue(bridge.commands.contains { $0.0 == "name" && $0.1["text"] == "Meeting 1" })
+    }
+
+    func testWordCountUpdatesFromMeterEvent() {
+        let bridge = ParityBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        XCTAssertEqual(model.wordCount, 0)
+
+        bridge.emit(.init(
+            name: "meter", state: .recording, text: nil, source: nil,
+            micLevel: 0.4, systemLevel: 0.2, elapsed: 15.0, decision: nil,
+            wordCount: 128))
+        XCTAssertEqual(model.wordCount, 128)
+        XCTAssertEqual(model.elapsed, 15.0)
+    }
+
+    func testSpeakerRecallPopulatesDraftAndNotice() {
+        let bridge = ParityBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        bridge.emitConnection(.connected)
+
+        bridge.emit(.init(
+            name: "speaker_recall", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            recallHint: "sys:\"Prof. Davis\",Alex", recallPriorSession: "2026-01-15_session1"))
+
+        XCTAssertEqual(model.speakerHints, "sys:\"Prof. Davis\",Alex")
+        XCTAssertEqual(model.speakerRecallNotice, "Recalled from 2026-01-15_session1")
+
+        bridge.emit(.init(
+            name: "speaker_recall", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            recallHint: nil, recallPriorSession: nil))
+
+        XCTAssertEqual(model.speakerRecallNotice, "No prior speakers found")
+    }
+
+    func testSpeakerDecisionSuggestionAndPrefillAcceptance() async throws {
+        let bridge = ParityBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        let suggestion = ScarecrowBridgeDecisionSuggestion(name: "Alice", confidence: "looks like", score: 0.95)
+        let request = ScarecrowBridgeDecisionRequest(
+            id: "spk-1",
+            kind: "speaker",
+            prompt: "Identify speaker 1",
+            options: ["Alice", "Bob"],
+            suggestion: suggestion,
+            prefill: "Alice Smith")
+
+        bridge.emit(.init(
+            name: "decision_request", state: .processing, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: request))
+
+        XCTAssertEqual(model.pendingDecision, request)
+        XCTAssertEqual(model.decisionText, "Alice Smith")
+        XCTAssertEqual(model.pendingDecision?.suggestion?.displayLabel, "Looks like Alice (0.95)")
+
+        model.acceptSpeakerSuggestion()
+        try await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertEqual(bridge.decisions.count, 1)
+        XCTAssertEqual(bridge.decisions.first?.0.id, "spk-1")
+        XCTAssertEqual(bridge.decisions.first?.1, "Alice")
+        XCTAssertEqual(bridge.decisions.first?.2, true)
+    }
+
+    func testTranscriptLineBannerClassification() {
+        let bannerLine = ScarecrowTranscriptLine(lane: .event, text: "segment 2 (60m)")
+        XCTAssertTrue(bannerLine.isBanner)
+
+        let nonBannerEvent = ScarecrowTranscriptLine(lane: .event, text: "recorder started")
+        XCTAssertFalse(nonBannerEvent.isBanner)
+
+        let micLine = ScarecrowTranscriptLine(lane: .microphone, text: "segment 2 is great")
+        XCTAssertFalse(micLine.isBanner)
+
+        let sysLine = ScarecrowTranscriptLine(lane: .system, text: "segment 1")
+        XCTAssertFalse(sysLine.isBanner)
+    }
 }
 
 @MainActor
@@ -134,6 +321,7 @@ private final class ParityBridge: ScarecrowBridgeServing {
     var onEvent: ((ScarecrowBridgeEvent) -> Void)?
     var onConnectionState: ((ScarecrowBridgeConnectionState) -> Void)?
     var commands: [(String, [String: String])] = []
+    var decisions: [(ScarecrowBridgeDecisionRequest, String, Bool, String?)] = []
     var error: Error?
 
     func connect() async {}
@@ -144,6 +332,7 @@ private final class ParityBridge: ScarecrowBridgeServing {
         if let error { throw error }
     }
     func sendDecision(_ request: ScarecrowBridgeDecisionRequest, value: String, accepted: Bool, note: String?) async throws {
+        decisions.append((request, value, accepted, note))
         if let error { throw error }
     }
     func emit(_ event: ScarecrowBridgeEvent) { onEvent?(event) }

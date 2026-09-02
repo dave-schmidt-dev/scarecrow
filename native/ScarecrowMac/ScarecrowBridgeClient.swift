@@ -71,6 +71,23 @@ public enum ScarecrowBridgeRuntimeState: String, Sendable {
     case idle, recording, paused, processing, stopped, discarded, error
 }
 
+public struct ScarecrowBridgeDecisionSuggestion: Equatable, Sendable {
+    public let name: String
+    public let confidence: String
+    public let score: Double
+
+    public init(name: String, confidence: String, score: Double) {
+        self.name = name
+        self.confidence = confidence
+        self.score = score
+    }
+
+    public var displayLabel: String {
+        let conf = confidence.prefix(1).uppercased() + confidence.dropFirst()
+        return String(format: "%@ %@ (%.2f)", conf, name, score)
+    }
+}
+
 public struct ScarecrowBridgeDecisionRequest: Equatable, Sendable, Identifiable {
     public let id: String
     public let kind: String
@@ -78,14 +95,27 @@ public struct ScarecrowBridgeDecisionRequest: Equatable, Sendable, Identifiable 
     public let options: [String]
     public let summary: String?
     public let tasks: [String]?
+    public let suggestion: ScarecrowBridgeDecisionSuggestion?
+    public let prefill: String?
 
-    public init(id: String, kind: String, prompt: String, options: [String], summary: String? = nil, tasks: [String]? = nil) {
+    public init(
+        id: String,
+        kind: String,
+        prompt: String,
+        options: [String],
+        summary: String? = nil,
+        tasks: [String]? = nil,
+        suggestion: ScarecrowBridgeDecisionSuggestion? = nil,
+        prefill: String? = nil
+    ) {
         self.id = id
         self.kind = kind
         self.prompt = prompt
         self.options = options
         self.summary = summary
         self.tasks = tasks
+        self.suggestion = suggestion
+        self.prefill = prefill
     }
 }
 
@@ -113,6 +143,10 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
     public let success: Bool?
     public let errorCode: String?
     public let requestID: String?
+    public let wordCount: Int?
+    public let summarySkipped: Bool?
+    public let recallHint: String?
+    public let recallPriorSession: String?
 
     public init(
         name: String,
@@ -127,7 +161,11 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
         inputDevices: [ScarecrowBridgeInputDevice] = [],
         success: Bool? = nil,
         errorCode: String? = nil,
-        requestID: String? = nil
+        requestID: String? = nil,
+        wordCount: Int? = nil,
+        summarySkipped: Bool? = nil,
+        recallHint: String? = nil,
+        recallPriorSession: String? = nil
     ) {
         self.name = name
         self.state = state
@@ -142,6 +180,10 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
         self.success = success
         self.errorCode = errorCode
         self.requestID = requestID
+        self.wordCount = wordCount
+        self.summarySkipped = summarySkipped
+        self.recallHint = recallHint
+        self.recallPriorSession = recallPriorSession
     }
 }
 
@@ -216,6 +258,18 @@ public protocol ScarecrowBridgeServing: AnyObject {
     func reconfigure(recordingsDirectory: URL) async
     func send(command: String, payload: [String: String]) async throws
     func sendDecision(_ request: ScarecrowBridgeDecisionRequest, value: String, accepted: Bool, note: String?) async throws
+    func stopWithoutSummary() async throws
+    func speakerRecall() async throws
+}
+
+public extension ScarecrowBridgeServing {
+    func stopWithoutSummary() async throws {
+        try await send(command: "stop_without_summary", payload: [:])
+    }
+
+    func speakerRecall() async throws {
+        try await send(command: "speaker_recall", payload: [:])
+    }
 }
 
 public enum ScarecrowBridgeFrameParser {
@@ -298,30 +352,60 @@ public enum ScarecrowBridgeFrameParser {
                       let name = item["name"] as? String else { return nil }
                 return .init(id: id, name: name)
             }
+            let isRecall = payload.keys.contains("hint") || payload.keys.contains("prior_session")
+            let recallHint = payload["hint"] as? String
+            let recallPriorSession = payload["prior_session"] as? String
             let ok = object["ok"] as? Bool
+            let eventName: String
+            if devicePayload != nil {
+                eventName = "input_devices"
+            } else if isRecall {
+                eventName = "speaker_recall"
+            } else if ok == false {
+                eventName = "command_error"
+            } else {
+                eventName = "command_response"
+            }
             return .init(
-                name: devicePayload != nil ? "input_devices" : (ok == false ? "command_error" : "command_response"),
+                name: eventName,
                 state: (object["state"] as? String).flatMap(ScarecrowBridgeRuntimeState.init(rawValue:)),
                 text: object["error"] as? String,
                 source: nil, micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
                 inputDevices: devices, success: ok, errorCode: object["error_code"] as? String,
-                requestID: object["request_id"] as? String)
+                requestID: object["request_id"] as? String,
+                recallHint: recallHint,
+                recallPriorSession: recallPriorSession)
         }
         guard object["type"] as? String == "event", let name = object["event"] as? String else { return nil }
         let payload = object["payload"] as? [String: Any] ?? [:]
         let state = (object["state"] as? String).flatMap(ScarecrowBridgeRuntimeState.init(rawValue:))
         let decision: ScarecrowBridgeDecisionRequest?
         if name == "decision_request", let id = payload["request_id"] as? String, let kind = payload["kind"] as? String {
+            let context = payload["context"] as? [String: Any]
+            let suggestion: ScarecrowBridgeDecisionSuggestion?
+            if let suggDict = context?["suggestion"] as? [String: Any],
+               let suggName = suggDict["name"] as? String,
+               let confidence = suggDict["confidence"] as? String,
+               let score = (suggDict["score"] as? NSNumber)?.doubleValue {
+                suggestion = .init(name: suggName, confidence: confidence, score: score)
+            } else {
+                suggestion = nil
+            }
+            let prefill = context?["prefill"] as? String
             decision = .init(
                 id: id,
                 kind: kind,
                 prompt: payload["prompt"] as? String ?? "Review this decision",
                 options: payload["options"] as? [String] ?? [],
-                summary: (payload["context"] as? [String: Any])?["summary"] as? String,
-                tasks: (payload["context"] as? [String: Any])?["tasks"] as? [String])
+                summary: context?["summary"] as? String,
+                tasks: context?["tasks"] as? [String],
+                suggestion: suggestion,
+                prefill: prefill)
         } else {
             decision = nil
         }
+        let wordCount = (payload["word_count"] as? NSNumber)?.intValue
+        let summarySkipped = payload["summary_skipped"] as? Bool
         return .init(
             name: name,
             state: state,
@@ -332,7 +416,9 @@ public enum ScarecrowBridgeFrameParser {
             elapsed: number(payload["elapsed"]),
             decision: decision,
             success: payload["success"] as? Bool,
-            errorCode: payload["code"] as? String)
+            errorCode: payload["code"] as? String,
+            wordCount: wordCount,
+            summarySkipped: summarySkipped)
     }
 
     public static func response(from data: Data) throws -> ScarecrowBridgeResponse? {
@@ -780,6 +866,14 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
         try await responseAwaiter.wait(requestID: request.id, timeout: responseTimeout) {
             try transport.write(frame)
         }
+    }
+
+    public func stopWithoutSummary() async throws {
+        try await send(command: "stop_without_summary")
+    }
+
+    public func speakerRecall() async throws {
+        try await send(command: "speaker_recall")
     }
 
     private func supervise(generation expectedGeneration: Int) async {

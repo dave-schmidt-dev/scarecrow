@@ -504,6 +504,65 @@ final class ScarecrowBridgeClientTests: XCTestCase {
         XCTAssertFalse(presentation.contains("/Users/"))
     }
 
+    func testStopWithoutSummarySendsExactCommand() throws {
+        let command = try XCTUnwrap(JSONSerialization.jsonObject(with: ScarecrowBridgeFrameParser.command("stop_without_summary", payload: [:], requestID: "sws-1")) as? [String: Any])
+        XCTAssertEqual(command["command"] as? String, "stop_without_summary")
+        XCTAssertEqual(command["request_id"] as? String, "sws-1")
+    }
+
+    func testPipelineFinishedParsesSummarySkipped() throws {
+        let event = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
+            #"{"type":"event","event":"pipeline_finished","state":"stopped","payload":{"success":true,"summary_skipped":true}}"#.utf8)))
+        XCTAssertEqual(event.name, "pipeline_finished")
+        XCTAssertEqual(event.success, true)
+        XCTAssertEqual(event.summarySkipped, true)
+
+        let regularFinished = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
+            #"{"type":"event","event":"pipeline_finished","state":"stopped","payload":{"success":true}}"#.utf8)))
+        XCTAssertNil(regularFinished.summarySkipped)
+    }
+
+    func testMeterEventParsesWordCount() throws {
+        let event = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
+            #"{"type":"event","event":"meter","state":"recording","payload":{"mic":0.5,"system":0.25,"elapsed":12.0,"word_count":42}}"#.utf8)))
+        XCTAssertEqual(event.name, "meter")
+        XCTAssertEqual(event.wordCount, 42)
+        XCTAssertEqual(event.elapsed, 12.0)
+    }
+
+    func testSpeakerRecallResponsePopulatesRecalledHintAndPriorSession() throws {
+        let event = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
+            #"{"type":"response","ok":true,"state":"recording","payload":{"hint":"sys:\"Dr. Smith\",Jane","prior_session":"2026-01-08_10-00-00_itn260-week3"}}"#.utf8)))
+        XCTAssertEqual(event.name, "speaker_recall")
+        XCTAssertEqual(event.recallHint, "sys:\"Dr. Smith\",Jane")
+        XCTAssertEqual(event.recallPriorSession, "2026-01-08_10-00-00_itn260-week3")
+        XCTAssertEqual(event.success, true)
+    }
+
+    func testSpeakerRecallNullFieldsYieldsNoPriorState() throws {
+        let event = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
+            #"{"type":"response","ok":true,"state":"recording","payload":{"hint":null,"prior_session":null}}"#.utf8)))
+        XCTAssertEqual(event.name, "speaker_recall")
+        XCTAssertNil(event.recallHint)
+        XCTAssertNil(event.recallPriorSession)
+        XCTAssertEqual(event.success, true)
+    }
+
+    func testSpeakerDecisionRequestWithSuggestionAndPrefillParses() throws {
+        let event = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
+            #"{"type":"event","event":"decision_request","state":"processing","payload":{"request_id":"d1","kind":"speaker","prompt":"Name speaker","options":[],"context":{"suggestion":{"name":"Mike","confidence":"looks like","score":0.9412},"prefill":"Justin"}}}"#.utf8)))
+        XCTAssertEqual(event.decision?.id, "d1")
+        XCTAssertEqual(event.decision?.kind, "speaker")
+        XCTAssertEqual(event.decision?.prefill, "Justin")
+        XCTAssertEqual(event.decision?.suggestion, .init(name: "Mike", confidence: "looks like", score: 0.9412))
+        XCTAssertEqual(event.decision?.suggestion?.displayLabel, "Looks like Mike (0.94)")
+
+        let possiblyEvent = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
+            #"{"type":"event","event":"decision_request","state":"processing","payload":{"request_id":"d2","kind":"speaker","prompt":"Name speaker","options":[],"context":{"suggestion":{"name":"Sarah","confidence":"possibly","score":0.72},"prefill":null}}}"#.utf8)))
+        XCTAssertEqual(possiblyEvent.decision?.suggestion?.displayLabel, "Possibly Sarah (0.72)")
+        XCTAssertNil(possiblyEvent.decision?.prefill)
+    }
+
     @MainActor
     private func terminalStates(from client: ScarecrowBridgeClient) async -> [ScarecrowBridgeConnectionState] {
         let terminal = expectation(description: "terminal bridge state")
@@ -556,6 +615,7 @@ private final class BridgeTestTransport: ScarecrowBridgeTransport {
     private let failRead: Bool
     private let frameReadInterval: TimeInterval
     private var automaticHeartbeatResponses: Int
+    private let automaticCommandResponses: Bool
     private(set) var writes: [Data] = []
     private(set) var isClosed = false
     private(set) var eventFramesRemainingAtFirstHeartbeat: Int?
@@ -565,19 +625,34 @@ private final class BridgeTestTransport: ScarecrowBridgeTransport {
         frames: [Data] = [],
         failRead: Bool = false,
         frameReadInterval: TimeInterval = 0,
-        automaticHeartbeatResponses: Int = 0
+        automaticHeartbeatResponses: Int = 0,
+        automaticCommandResponses: Bool = false
     ) {
         self.clock = clock
         self.frames = frames
         self.failRead = failRead
         self.frameReadInterval = frameReadInterval
         self.automaticHeartbeatResponses = automaticHeartbeatResponses
+        self.automaticCommandResponses = automaticCommandResponses
     }
 
     var writeCount: Int { writes.count }
     func write(_ data: Data) throws {
         guard !isClosed else { throw ScarecrowBridgeClientError.invalidFrame }
         writes.append(data)
+        if automaticCommandResponses,
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           object["type"] as? String == "command",
+           let requestID = object["request_id"] as? String {
+            let response = try JSONSerialization.data(withJSONObject: [
+                "type": "response",
+                "request_id": requestID,
+                "ok": true,
+                "state": "stopped",
+                "payload": [:] as [String: Any],
+            ])
+            frames.append(response)
+        }
         guard automaticHeartbeatResponses > 0,
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               object["type"] as? String == "heartbeat",

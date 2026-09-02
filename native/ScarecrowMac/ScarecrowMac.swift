@@ -833,6 +833,14 @@ public struct ScarecrowTranscriptLine: Equatable {
     public let text: String
 
     public var displayText: String { "[\(lane.label)] \(text)" }
+    public var isBanner: Bool {
+        lane == .event && text.lowercased().hasPrefix("segment ")
+    }
+
+    public init(lane: ScarecrowTranscriptLane, text: String) {
+        self.lane = lane
+        self.text = text
+    }
 }
 
 @MainActor
@@ -844,6 +852,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public private(set) var micLevel = 0.0
     @Published public private(set) var systemLevel = 0.0
     @Published public private(set) var elapsed = 0.0
+    @Published public private(set) var wordCount = 0
     @Published public private(set) var pendingDecision: ScarecrowBridgeDecisionRequest?
     @Published public private(set) var errorMessage: String?
     @Published public private(set) var annotationNotice: String?
@@ -859,6 +868,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public private(set) var processingProgress: String?
     @Published public private(set) var isRequestingMicrophonePermission = false
     @Published public private(set) var isAwaitingSummaryRevision = false
+    @Published public var speakerRecallNotice: String?
 
     @Published public var sessionName = ""
     @Published public var contextText = ""
@@ -901,6 +911,8 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     }
     public var supportsAudioControls: Bool { capabilities.contains("audio_controls") }
     public var supportsInputSelection: Bool { capabilities.contains("input_devices") }
+    public var supportsQuickStop: Bool { capabilities.contains("quick_stop") }
+    public var supportsSpeakerRecall: Bool { capabilities.contains("speaker_recall") }
     public var unsupportedCapabilityMessage: String? {
         guard connectionState == .connected, !supportsAudioControls else { return nil }
         return "This recorder does not advertise audio controls. Update or reconnect the local recorder."
@@ -946,6 +958,14 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     public func pause() { command("pause") }
     public func resume() { command("resume") }
     public func stop() { command("stop") }
+    public func stopWithoutSummary() {
+        guard canStop else { return }
+        guard supportsQuickStop else {
+            errorMessage = unsupportedCapabilityMessage ?? "This recorder does not advertise audio controls. Update or reconnect the local recorder."
+            return
+        }
+        command("stop_without_summary")
+    }
     public func discard() { command("discard") }
     public func flush() { command("flush") }
     public func refreshInputDevices() { command("input_devices") }
@@ -972,6 +992,11 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     }
     public func recoverProcessing() { retryConnection() }
 
+    public func recallSpeakers() {
+        guard supportsSpeakerRecall else { return }
+        command("speaker_recall")
+    }
+
     public func submitContext() { submitAnnotation(.context) }
     public func submitTask() { submitAnnotation(.task) }
     public func submitSpeakerHints() { submitAnnotation(.speakers) }
@@ -987,6 +1012,13 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         guard let request = pendingDecision else { return }
         let value = decisionText.trimmingCharacters(in: .whitespacesAndNewlines)
         submitDecision(request, value: value, accepted: accepted, note: nil)
+    }
+
+    public func acceptSpeakerSuggestion() {
+        guard let request = pendingDecision,
+              request.kind.caseInsensitiveCompare("speaker") == .orderedSame,
+              let suggestion = request.suggestion else { return }
+        submitDecision(request, value: suggestion.name, accepted: true, note: nil)
     }
 
     public func acceptSummary() {
@@ -1077,6 +1109,12 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             case .notes: return "Notes"
             }
         }
+        var allowsEmpty: Bool {
+            switch self {
+            case .context, .task: return true
+            case .speakers, .notes: return false
+            }
+        }
     }
 
     private func submitAnnotation(_ kind: AnnotationKind) {
@@ -1088,11 +1126,12 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         case .notes: draft = noteText
         }
         let value = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else { return }
+        if value.isEmpty && !kind.allowsEmpty { return }
         annotationNotice = nil
+        let payloadValue = value.isEmpty ? "" : value
         Task {
             do {
-                try await bridge.send(command: kind.command, payload: ["text": value])
+                try await bridge.send(command: kind.command, payload: ["text": payloadValue])
                 switch kind {
                 case .context: if contextText == draft { contextText = "" }
                 case .task: if taskText == draft { taskText = "" }
@@ -1159,6 +1198,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         if let mic = event.micLevel { micLevel = mic }
         if let system = event.systemLevel { systemLevel = system }
         if let elapsed = event.elapsed { self.elapsed = elapsed }
+        if let count = event.wordCount { wordCount = count }
         if event.name == "transcript", let text = event.text {
             transcriptLines.append(.init(lane: .init(source: event.source), text: text))
         }
@@ -1171,6 +1211,12 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
                     in: .whitespacesAndNewlines) ?? ""
             } else if decision.kind.caseInsensitiveCompare("task") == .orderedSame {
                 decisionText = ""
+            } else if decision.kind.caseInsensitiveCompare("speaker") == .orderedSame {
+                if let prefill = decision.prefill?.trimmingCharacters(in: .whitespacesAndNewlines), !prefill.isEmpty {
+                    decisionText = prefill
+                } else {
+                    decisionText = decision.options.first ?? ""
+                }
             } else {
                 decisionText = decision.options.first ?? ""
             }
@@ -1183,7 +1229,12 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         }
         if event.name == "pipeline_finished" {
             if event.success == true {
-                processingProgress = "Processing complete"
+                if event.summarySkipped == true {
+                    processingProgress = "Saved without summary"
+                    status = "Saved without summary"
+                } else {
+                    processingProgress = "Processing complete"
+                }
                 errorMessage = nil
             } else if errorMessage == nil {
                 processingProgress = "Processing interrupted — retry is available"
@@ -1196,6 +1247,20 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
                 decisionText = ""
                 summaryRevisionInstructions = ""
                 isAwaitingSummaryRevision = false
+            }
+        }
+        if event.name == "speaker_recall" {
+            if let hint = event.recallHint, !hint.isEmpty {
+                speakerHints = hint
+                if let prior = event.recallPriorSession, !prior.isEmpty {
+                    speakerRecallNotice = "Recalled from \(prior)"
+                } else {
+                    speakerRecallNotice = "Recalled from prior session"
+                }
+            } else if let prior = event.recallPriorSession, !prior.isEmpty {
+                speakerRecallNotice = "Recalled from \(prior)"
+            } else {
+                speakerRecallNotice = "No prior speakers found"
             }
         }
         if event.name == "command_error" { errorMessage = event.text ?? "The recorder rejected this action." }
@@ -2587,6 +2652,13 @@ public struct ScarecrowMacContentView: View {
                 Spacer(minLength: 0)
             }
         } trailing: {
+            if model.supportsQuickStop {
+                Button("Stop Without Summary") { model.stopWithoutSummary() }
+                    .disabled(!model.canStop)
+                    .buttonStyle(.bordered)
+                    .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+                    .accessibilityIdentifier("stop-without-summary")
+            }
             Button("Discard", role: .destructive) { confirmsDiscard = true }
                 .disabled(!model.canStop)
                 .buttonStyle(.bordered)
@@ -3052,6 +3124,14 @@ public struct ScarecrowMacContentView: View {
             levelGauge("Mic", value: model.micLevel, identifier: "meter-mic")
             levelGauge("System", value: model.systemLevel, identifier: "meter-system")
             Divider().frame(height: 48)
+            Text(formatElapsed(model.elapsed))
+                .font(.system(.body, design: .monospaced))
+                .foregroundStyle(Color.scarecrowTextPrimary)
+                .accessibilityIdentifier("capture-elapsed")
+            Text("\(model.wordCount) words")
+                .font(.caption)
+                .foregroundStyle(Color.scarecrowTextSecondary)
+                .accessibilityIdentifier("word-count")
             TextField("Session name (optional)", text: $model.sessionName)
                 .textFieldStyle(.roundedBorder)
                 .frame(minWidth: 80, idealWidth: 120, maxWidth: 160)
@@ -3135,9 +3215,18 @@ public struct ScarecrowMacContentView: View {
                                 } else {
                                     ForEach(model.transcriptLines.indices, id: \.self) { index in
                                         let line = model.transcriptLines[index]
-                                        Text(line.displayText)
-                                            .multilineTextAlignment(transcriptTextAlignment(for: line.lane))
-                                            .frame(maxWidth: .infinity, alignment: transcriptAlignment(for: line.lane))
+                                        if line.isBanner {
+                                            Text(line.displayText)
+                                                .font(ScarecrowDesign.Typography.eyebrow)
+                                                .foregroundStyle(Color.scarecrowTextSecondary)
+                                                .multilineTextAlignment(.center)
+                                                .frame(maxWidth: .infinity, alignment: .center)
+                                                .padding(.vertical, 4)
+                                        } else {
+                                            Text(line.displayText)
+                                                .multilineTextAlignment(transcriptTextAlignment(for: line.lane))
+                                                .frame(maxWidth: .infinity, alignment: transcriptAlignment(for: line.lane))
+                                        }
                                     }
                                 }
                             }
@@ -3256,6 +3345,28 @@ public struct ScarecrowMacContentView: View {
                         Button("Accept") { model.acceptTasks() }
                         Button("Replace Tasks") { model.replaceTasks() }
                     }.buttonStyle(.bordered)
+                } else if request.kind.caseInsensitiveCompare("speaker") == .orderedSame {
+                    if let suggestion = request.suggestion {
+                        HStack {
+                            Text(suggestion.displayLabel)
+                                .font(.caption)
+                                .foregroundStyle(Color.scarecrowTextSecondary)
+                                .accessibilityIdentifier("scarecrow.speaker.suggestion")
+                            Spacer()
+                            Button("Accept Suggestion") {
+                                model.acceptSpeakerSuggestion()
+                            }
+                            .buttonStyle(.bordered)
+                            .accessibilityIdentifier("scarecrow.speaker.accept-suggestion")
+                        }
+                    }
+                    TextField("Speaker name", text: $model.decisionText)
+                        .textFieldStyle(.roundedBorder)
+                        .accessibilityIdentifier("scarecrow.speaker.name")
+                    HStack {
+                        Button("Accept") { model.resolveDecision(accepted: true) }
+                        Button("Skip") { model.resolveDecision(accepted: false) }
+                    }.buttonStyle(.bordered)
                 } else {
                     TextField("Decision", text: $model.decisionText).textFieldStyle(.roundedBorder)
                     HStack {
@@ -3288,23 +3399,64 @@ public struct ScarecrowMacContentView: View {
     }
 
     private func annotationEditorSheet(_ editor: ScarecrowMacAnnotationEditor) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let draft = annotationDraft(for: editor)
+        let isDraftEmpty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let isMomentFlagEditor = editor == .task || editor == .context
+        let submitTitle = (isMomentFlagEditor && isDraftEmpty) ? "Flag This Moment" : "Save"
+        let canSubmit = isMomentFlagEditor || !isDraftEmpty
+        return VStack(alignment: .leading, spacing: 14) {
             Label(editor.title, systemImage: editor.symbolName)
                 .font(.headline)
+            if editor == .speakers, let notice = model.speakerRecallNotice {
+                HStack {
+                    Text(notice)
+                        .font(.caption)
+                        .foregroundStyle(Color.scarecrowTextSecondary)
+                    Spacer()
+                    Button("Dismiss") {
+                        model.speakerRecallNotice = nil
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption)
+                    .foregroundStyle(Color.scarecrowAccent)
+                    .accessibilityIdentifier("scarecrow.speaker-recall.dismiss")
+                }
+                .padding(8)
+                .background(Color.scarecrowSurface, in: RoundedRectangle(cornerRadius: 6))
+                .accessibilityIdentifier("scarecrow.speaker-recall.notice")
+            }
             TextEditor(text: annotationBinding(for: editor))
                 .frame(minWidth: 360, minHeight: 150)
                 .accessibilityLabel("\(editor.title) editor")
             HStack {
+                if editor == .speakers && model.supportsSpeakerRecall {
+                    Button("Recall") {
+                        model.recallSpeakers()
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("scarecrow.speaker-recall.button")
+                }
                 Spacer()
                 Button("Cancel") { annotationEditor = nil }
-                Button("Save") {
+                Button(submitTitle) {
                     submitAnnotation(editor)
                     annotationEditor = nil
                 }
+                .disabled(!canSubmit)
                 .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("scarecrow.annotation.submit")
             }
         }
         .padding(20)
+    }
+
+    private func annotationDraft(for editor: ScarecrowMacAnnotationEditor) -> String {
+        switch editor {
+        case .context: return model.contextText
+        case .task: return model.taskText
+        case .speakers: return model.speakerHints
+        case .notes: return model.noteText
+        }
     }
 
     private func annotationBinding(for editor: ScarecrowMacAnnotationEditor) -> Binding<String> {

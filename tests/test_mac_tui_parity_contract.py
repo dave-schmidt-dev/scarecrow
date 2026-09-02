@@ -8,8 +8,18 @@ def test_mac_parity_surface_and_recovery_contract_is_present() -> None:
     bridge = (ROOT / "native/ScarecrowMac/ScarecrowBridgeClient.swift").read_text(
         encoding="utf-8"
     )
-    for command in ("input_devices", "switch_input", "mute", "gain", "flush"):
+    for command in (
+        "input_devices",
+        "switch_input",
+        "mute",
+        "gain",
+        "flush",
+        "stop_without_summary",
+        "speaker_recall",
+    ):
         assert f'"{command}"' in app
+    for command in ("stop_without_summary", "speaker_recall"):
+        assert f'"{command}"' in bridge
     for artifact in ("transcript.jsonl", "summary.md", "summary.html", "summary.pdf"):
         assert f'"{artifact}"' in app
     assert "unsupportedCapabilityMessage" in app
