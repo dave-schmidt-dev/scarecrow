@@ -3402,7 +3402,7 @@ public struct ScarecrowMacContentView: View {
         let draft = annotationDraft(for: editor)
         let isDraftEmpty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let isMomentFlagEditor = editor == .task || editor == .context
-        let submitTitle = (isMomentFlagEditor && isDraftEmpty) ? "Flag This Moment" : "Save"
+        let flagsMoment = isMomentFlagEditor && isDraftEmpty
         let canSubmit = isMomentFlagEditor || !isDraftEmpty
         return VStack(alignment: .leading, spacing: 14) {
             Label(editor.title, systemImage: editor.symbolName)
@@ -3438,13 +3438,22 @@ public struct ScarecrowMacContentView: View {
                 }
                 Spacer()
                 Button("Cancel") { annotationEditor = nil }
-                Button(submitTitle) {
-                    submitAnnotation(editor)
-                    annotationEditor = nil
+                if flagsMoment {
+                    Button("Flag This Moment") {
+                        submitAnnotation(editor)
+                        annotationEditor = nil
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("scarecrow.annotation.submit")
+                } else {
+                    Button("Save") {
+                        submitAnnotation(editor)
+                        annotationEditor = nil
+                    }
+                    .disabled(!canSubmit)
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("scarecrow.annotation.submit")
                 }
-                .disabled(!canSubmit)
-                .buttonStyle(.borderedProminent)
-                .accessibilityIdentifier("scarecrow.annotation.submit")
             }
         }
         .padding(20)
