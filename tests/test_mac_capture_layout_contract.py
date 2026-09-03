@@ -83,8 +83,12 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     assert switcher.count(".frame(maxWidth: .infinity") == 3
     assert 'Image("BrandMark")' in switcher
     assert ".frame(width: 36, height: 36)" in switcher
+    assert ".font(.system(size: 22, weight: .bold))" in switcher
+    assert ".font(.system(size: 16, weight: .semibold))" in switcher
+    assert ".font(.system(size: 14, weight: .bold, design: .monospaced))" in switcher
     assert 'accessibilityIdentifier("scarecrow.header.recorderStatus")' in switcher
     assert ".windowStyle(.hiddenTitleBar)" in source
+    assert ".ignoresSafeArea(.container, edges: .top)" in source
     assert ".dynamicTypeSize(.xLarge)" in source
     assert "List(ScarecrowDesign.Destination.allCases" not in source
     assert "ViewThatFits(in: .horizontal)" in source

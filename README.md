@@ -470,7 +470,8 @@ transfer, import, or CloudKit receipts.
 The native clients now use the reviewed adaptive shell. Both clients expose
 Capture, Recordings, and Settings, with microphone/access and nearby pairing
 consolidated under Settings on iPhone and local-library controls under Settings
-on Mac. A balanced three-zone header fills the hidden-titlebar window: the
+on Mac. A balanced three-zone header extends through the hidden titlebar safe
+area instead of reserving an empty top band: the
 Scarecrow mark and product name lead, destinations stay centered, and recorder
 state remains visible at the trailing edge. Capture is
 transcript-first: idle shows telemetry and Name / Context / Task / Speakers /

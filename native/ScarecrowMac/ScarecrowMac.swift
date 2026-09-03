@@ -2627,6 +2627,7 @@ public struct ScarecrowMacContentView: View {
             .background(Color.scarecrowBackground.ignoresSafeArea())
         }
         .navigationSplitViewStyle(.prominentDetail)
+        .ignoresSafeArea(.container, edges: .top)
         .toolbar(removing: .sidebarToggle)
         .toolbar(.hidden, for: .windowToolbar)
         .preferredColorScheme(.dark)
@@ -2711,7 +2712,7 @@ public struct ScarecrowMacContentView: View {
                     .frame(width: 36, height: 36)
                     .accessibilityHidden(true)
                 Text("Scarecrow")
-                    .font(ScarecrowDesign.Typography.section)
+                    .font(.system(size: 22, weight: .bold))
                     .foregroundStyle(Color.scarecrowTextPrimary)
             }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -2722,6 +2723,7 @@ public struct ScarecrowMacContentView: View {
                         selection = destination
                     } label: {
                         Label(destination.title, systemImage: destination.symbolName)
+                            .font(.system(size: 16, weight: .semibold))
                             .padding(.horizontal, 12)
                             .padding(.vertical, 7)
                             .background(
@@ -2739,7 +2741,7 @@ public struct ScarecrowMacContentView: View {
             .frame(maxWidth: .infinity, alignment: .center)
 
             Label(recorderAccess.label, systemImage: recorderAccess.symbolName)
-                .font(ScarecrowDesign.Typography.eyebrow)
+                .font(.system(size: 14, weight: .bold, design: .monospaced))
                 .foregroundStyle(
                     model.connectionState == .connected
                         ? Color.scarecrowAccent : Color.scarecrowTextSecondary)
