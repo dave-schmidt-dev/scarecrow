@@ -24,8 +24,8 @@ def annotation_section(source: str) -> str:
     return source[start:end]
 
 
-def test_capture_uses_one_full_width_top_bar_without_dock_clearance() -> None:
-    """Capture controls occupy one top bar directly above the transcript."""
+def test_capture_uses_adaptive_controls_without_dock_clearance() -> None:
+    """Capture shows only useful control rows directly above the transcript."""
     source = MAC_SOURCE.read_text()
     capture = capture_section(source)
     transcript_start = source.index("    private var transcript: some View {")
@@ -33,16 +33,23 @@ def test_capture_uses_one_full_width_top_bar_without_dock_clearance() -> None:
     transcript = source[transcript_start:transcript_end]
 
     assert "GeometryReader" not in capture
-    top_bar_start = capture.index("HStack(alignment: .center, spacing: 12)")
-    top_bar_end = capture.index(
-        "                if case .degraded = model.connectionState", top_bar_start
+    primary_row_start = capture.index("HStack(alignment: .center, spacing: 12)")
+    primary_row_end = capture.index(
+        "                if model.canStop && model.runtimeState != .processing",
+        primary_row_start,
     )
-    top_bar = capture[top_bar_start:top_bar_end]
-    assert ".frame(maxWidth: .infinity" in top_bar
-    assert "captureUtilityStrip" in top_bar
-    assert "audioControlStrip" in top_bar
-    assert "recordingRail" in top_bar
-    assert top_bar.count("recordingRail") == 1
+    primary_row = capture[primary_row_start:primary_row_end]
+    status_start = capture.index(
+        "                if case .degraded = model.connectionState", primary_row_end
+    )
+    assert status_start > primary_row_end
+    assert ".frame(maxWidth: .infinity" in primary_row
+    assert "captureUtilityStrip" in primary_row
+    assert "recordingRail" in primary_row
+    assert "audioControlStrip" not in primary_row
+    assert primary_row.count("recordingRail") == 1
+    assert "if model.canStop && model.runtimeState != .processing" in capture
+    assert capture.count("audioControlStrip") == 1
     assert (
         ".safeAreaInset(edge: .bottom, spacing: 0) { Color.clear.frame(height: 0) }"
         in capture
@@ -50,13 +57,28 @@ def test_capture_uses_one_full_width_top_bar_without_dock_clearance() -> None:
     compact_recording_group = (
         "recordingRail\n                        .fixedSize(horizontal: true"
     )
-    assert compact_recording_group in top_bar
-    assert top_bar.count("Divider().frame(height: 52)") == 2
+    assert compact_recording_group in primary_row
+    assert primary_row.count("Divider().frame(height: 52)") == 1
     assert "captureWideDockMinimumWidth" not in source
     assert "captureRecordingDockClearance" not in source
     assert "captureTelemetryDockClearance" not in source
     assert ".padding(.top" not in capture
     assert ".padding(.bottom" not in transcript
+
+
+def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
+    """Navigation reclaims the sidebar and recording-only controls can wrap."""
+    source = MAC_SOURCE.read_text()
+    capture = capture_section(source)
+
+    assert "NavigationSplitView(columnVisibility: $columnVisibility)" in source
+    assert "NavigationSplitViewVisibility = .detailOnly" in source
+    assert ".toolbar(removing: .sidebarToggle)" in source
+    assert "private var destinationSwitcher: some View" in source
+    assert "List(ScarecrowDesign.Destination.allCases" not in source
+    assert "ViewThatFits(in: .horizontal)" in source
+    assert "VStack(spacing: 6)" in source
+    assert capture.index("captureUtilityStrip") < capture.index("transcript")
 
 
 def test_name_is_the_fifth_metadata_editor_and_submits_when_active() -> None:

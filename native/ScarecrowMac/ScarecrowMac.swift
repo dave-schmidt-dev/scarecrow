@@ -2554,6 +2554,7 @@ private struct ScarecrowMacArtifactViewer: View {
 }
 
 public struct ScarecrowMacContentView: View {
+    private static let availableDestinations = ScarecrowDesign.Destination.allCases.filter { $0 != .inputs && $0 != .connections }
     /// Exposed for contract tests so both native shells keep one Settings order.
     public static let settingsCards = ScarecrowDesign.settingsCards
     public static let settingsContentMaxWidth: CGFloat = 660
@@ -2583,6 +2584,7 @@ public struct ScarecrowMacContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var confirmsDiscard = false
     @State private var selection: ScarecrowDesign.Destination? = .capture
+    @State private var columnVisibility: NavigationSplitViewVisibility = .detailOnly
     @State private var renameTarget: ScarecrowMacRecordingRow?
     @State private var detailsTarget: ScarecrowMacRecordingRow?
     @State private var editDraft = ""
@@ -2606,28 +2608,29 @@ public struct ScarecrowMacContentView: View {
     }
 
     public var body: some View {
-        NavigationSplitView {
-            List(ScarecrowDesign.Destination.allCases.filter { $0 != .inputs && $0 != .connections }, selection: $selection) { destination in
-                Label(destination.title, systemImage: destination.symbolName)
-                    .tag(destination)
-                    .accessibilityIdentifier(destination.navigationIdentifier)
-            }
-            .navigationTitle("Scarecrow")
+        NavigationSplitView(columnVisibility: $columnVisibility) {
+            EmptyView()
         } detail: {
-            Group {
-                switch selection ?? .capture {
-                case .capture: captureScreen
-                case .recordings: recordingsScreen
-                case .inputs: settingsScreen
-                case .connections: settingsScreen
-                case .settings: settingsScreen
+            VStack(spacing: 0) {
+                destinationSwitcher
+                Group {
+                    switch selection ?? .capture {
+                    case .capture: captureScreen
+                    case .recordings: recordingsScreen
+                    case .inputs: settingsScreen
+                    case .connections: settingsScreen
+                    case .settings: settingsScreen
+                    }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .background(Color.scarecrowBackground.ignoresSafeArea())
         }
-        .navigationSplitViewStyle(.balanced)
+        .navigationSplitViewStyle(.prominentDetail)
+        .toolbar(removing: .sidebarToggle)
         .preferredColorScheme(.dark)
         .frame(minWidth: 720, minHeight: 620)
+        .onAppear { columnVisibility = .detailOnly }
         .task { await model.connect() }
         .onChange(of: scenePhase, initial: true) { _, phase in
             nearby.setForegroundEligible(phase == .active)
@@ -2697,6 +2700,38 @@ public struct ScarecrowMacContentView: View {
         }
     }
 
+    private var destinationSwitcher: some View {
+        HStack(spacing: 6) {
+            Text("Scarecrow")
+                .font(.headline)
+                .foregroundStyle(Color.scarecrowTextPrimary)
+            Spacer(minLength: 24)
+            ForEach(Self.availableDestinations) { destination in
+                Button {
+                    selection = destination
+                } label: {
+                    Label(destination.title, systemImage: destination.symbolName)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(
+                            selection == destination ? Color.scarecrowAccent : Color.clear,
+                            in: Capsule())
+                        .foregroundStyle(
+                            selection == destination
+                                ? Color.scarecrowAccentInk : Color.scarecrowTextSecondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier(destination.navigationIdentifier)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(Color.scarecrowSurface)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Color.scarecrowBorder).frame(height: 1)
+        }
+    }
+
     private var captureScreen: some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 8) {
@@ -2705,13 +2740,15 @@ public struct ScarecrowMacContentView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .layoutPriority(2)
                     Divider().frame(height: 52)
-                    audioControlStrip
-                        .fixedSize(horizontal: true, vertical: false)
-                    Divider().frame(height: 52)
                     recordingRail
                         .fixedSize(horizontal: true, vertical: false)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+                if model.canStop && model.runtimeState != .processing {
+                    audioControlStrip
+                        .frame(maxWidth: .infinity, alignment: .center)
+                }
 
                 if case .degraded = model.connectionState {
                     recorderRecovery
@@ -3368,36 +3405,79 @@ public struct ScarecrowMacContentView: View {
                     .foregroundStyle(Color.scarecrowTextSecondary)
                     .accessibilityIdentifier("scarecrow.audio-controls.unsupported")
             }
-            HStack {
-                Menu(model.selectedInputID.flatMap { id in model.inputDevices.first { $0.id == id }?.name } ?? "Input") {
-                    ForEach(model.inputDevices) { device in
-                        Button(device.name) { model.switchInput(to: device.id) }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    inputControl
+                    micMuteControl
+                    systemMuteControl
+                    micGainControl
+                    systemGainControl
+                    flushControl
+                }
+                .fixedSize(horizontal: true, vertical: false)
+
+                VStack(spacing: 6) {
+                    HStack(spacing: 8) {
+                        inputControl
+                        micMuteControl
+                        systemMuteControl
+                    }
+                    HStack(spacing: 8) {
+                        micGainControl
+                        systemGainControl
+                        flushControl
                     }
                 }
-                .disabled(!model.supportsInputSelection || !model.canStop)
-                Button(model.micMuted ? "Unmute Mic" : "Mute Mic") {
-                    model.setMuted(source: "mic", muted: !model.micMuted)
-                }
-                Button(model.systemMuted ? "Unmute System" : "Mute System") {
-                    model.setMuted(source: "sys", muted: !model.systemMuted)
-                }
-                Menu("Mic Gain: \(model.micGain)") {
-                    ForEach(["low", "normal", "high"], id: \.self) { preset in
-                        Button(preset.capitalized) { model.setGain(source: "mic", preset: preset) }
-                    }
-                }
-                Menu("System Gain: \(model.systemGain)") {
-                    ForEach(["low", "normal", "high"], id: \.self) { preset in
-                        Button(preset.capitalized) { model.setGain(source: "sys", preset: preset) }
-                    }
-                }
-                Button("Flush") { model.flush() }
             }
+            .frame(maxWidth: .infinity, alignment: .center)
             .disabled(!model.supportsAudioControls || !model.canStop)
             .buttonStyle(.bordered)
             .controlSize(.small)
         }
         .accessibilityIdentifier("scarecrow.audio-controls")
+    }
+
+    private var inputControl: some View {
+        Menu(model.selectedInputID.flatMap { id in
+            model.inputDevices.first { $0.id == id }?.name
+        } ?? "Input") {
+            ForEach(model.inputDevices) { device in
+                Button(device.name) { model.switchInput(to: device.id) }
+            }
+        }
+        .disabled(!model.supportsInputSelection || !model.canStop)
+    }
+
+    private var micMuteControl: some View {
+        Button(model.micMuted ? "Unmute Mic" : "Mute Mic") {
+            model.setMuted(source: "mic", muted: !model.micMuted)
+        }
+    }
+
+    private var systemMuteControl: some View {
+        Button(model.systemMuted ? "Unmute System" : "Mute System") {
+            model.setMuted(source: "sys", muted: !model.systemMuted)
+        }
+    }
+
+    private var micGainControl: some View {
+        Menu("Mic Gain: \(model.micGain)") {
+            ForEach(["low", "normal", "high"], id: \.self) { preset in
+                Button(preset.capitalized) { model.setGain(source: "mic", preset: preset) }
+            }
+        }
+    }
+
+    private var systemGainControl: some View {
+        Menu("System Gain: \(model.systemGain)") {
+            ForEach(["low", "normal", "high"], id: \.self) { preset in
+                Button(preset.capitalized) { model.setGain(source: "sys", preset: preset) }
+            }
+        }
+    }
+
+    private var flushControl: some View {
+        Button("Flush") { model.flush() }
     }
 
     private var transcript: some View {

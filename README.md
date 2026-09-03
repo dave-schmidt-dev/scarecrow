@@ -470,10 +470,11 @@ transfer, import, or CloudKit receipts.
 The native clients now use the reviewed adaptive shell. Both clients expose
 Capture, Recordings, and Settings, with microphone/access and nearby pairing
 consolidated under Settings on iPhone and local-library controls under Settings
-on Mac. Capture is transcript-first: telemetry, Name / Context / Task / Speakers /
-Notes, audio controls, and the compact Start/Stop group share one full-width top
-bar. The transcript begins immediately below it with no bottom control band.
-Recordings expose a
+on Mac. A compact top switcher replaces the permanent sidebar. Capture is
+transcript-first: idle shows telemetry and Name / Context / Task / Speakers /
+Notes with Start; recording reveals a responsive second row of audio controls;
+processing substitutes its Skip and Discard actions. The transcript begins
+immediately below with no bottom control band. Recordings expose a
 durable catalog and retry state. Nearby transfer uses authenticated paired-peer
 Bonjour with peer-to-peer links, exact durable receipts before purge, relaunch
 cleanup, and CloudKit fallback. The Mac bridge reports heartbeat liveness and a
