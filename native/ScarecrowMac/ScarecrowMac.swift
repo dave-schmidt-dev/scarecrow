@@ -2563,14 +2563,6 @@ public struct ScarecrowMacContentView: View {
         "scarecrow.artifact-viewer.footer.done"
     public static let systemAudioPermissionGuidance =
         "macOS requests System Audio Recording when the first tap-backed recording starts."
-    // 480 + 600 + 12 dock row, plus 24pt leading/trailing overlay padding.
-    private static let captureWideDockMinimumWidth: CGFloat = 1140
-    private static let captureRecordingDockClearance: CGFloat = 104
-
-    private static func captureTelemetryDockClearance(for width: CGFloat) -> CGFloat {
-        width >= captureWideDockMinimumWidth ? 96 : 172
-    }
-
     public static func artifactButtonIdentifier(
         sessionID: String,
         kind: ScarecrowMacRecordingRow.Artifact.Kind
@@ -2706,91 +2698,62 @@ public struct ScarecrowMacContentView: View {
     }
 
     private var captureScreen: some View {
-        GeometryReader { geometry in
-            let usesStackedDocks = geometry.size.width < Self.captureWideDockMinimumWidth
-            let telemetryDockClearance = Self.captureTelemetryDockClearance(for: geometry.size.width)
-            ZStack {
-                Color.scarecrowBackground.ignoresSafeArea()
-
-                // These docks layer over the content canvas instead of consuming
-                // full-width top and bottom bands. The content owns clearance.
-                VStack(alignment: .leading, spacing: 8) {
-                    if usesStackedDocks {
-                        VStack(alignment: .leading, spacing: 8) {
-                            captureUtilityStrip
-                                .frame(maxWidth: 480, alignment: .leading)
-                            audioControlStrip
-                                .frame(maxWidth: 600, alignment: .leading)
-                        }
-                    } else {
-                        HStack(alignment: .top, spacing: 12) {
-                            captureUtilityStrip
-                                .frame(maxWidth: 480, alignment: .leading)
-                            audioControlStrip
-                                .frame(maxWidth: 600, alignment: .leading)
-                        }
-                    }
-                    if case .degraded = model.connectionState {
-                        recorderRecovery
-                    } else if model.showsConnectionProgress || model.isRequestingMicrophonePermission {
-                        recorderConnectionStatus
-                    } else if let error = model.errorMessage {
-                        recorderActionError(error)
-                    }
-                    if let notice = model.annotationNotice {
-                        annotationStatusNotice(notice, isError: model.annotationNoticeIsError)
-                    }
-                    if let progress = model.processingProgress, model.runtimeState == .processing {
-                        Label(progress, systemImage: "arrow.triangle.2.circlepath")
-                            .font(.caption)
-                            .accessibilityIdentifier("scarecrow.processing.progress")
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .padding(24)
-                .zIndex(1)
-
-                VStack(alignment: .leading, spacing: 12) {
-                    if let request = model.pendingDecision,
-                       request.kind.caseInsensitiveCompare("summary") == .orderedSame {
-                        summaryReviewPage(request)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .padding(.top, telemetryDockClearance)
-                            .padding(.bottom, Self.captureRecordingDockClearance)
-                    } else {
-                        transcript
-                            .frame(maxHeight: .infinity)
-                            .padding(.top, telemetryDockClearance)
-                        if let request = model.pendingDecision { decisionCard(request) }
-                    }
-                }
-                .padding(24)
-
-                VStack {
-                    Spacer(minLength: 0)
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 12) {
+                    captureUtilityStrip
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .layoutPriority(2)
+                    Divider().frame(height: 52)
+                    audioControlStrip
+                        .fixedSize(horizontal: true, vertical: false)
+                    Divider().frame(height: 52)
                     recordingRail
-                        .frame(maxWidth: 560)
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                        .padding(.bottom, 20)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(.horizontal, 24)
-                .zIndex(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if case .degraded = model.connectionState {
+                    recorderRecovery
+                } else if model.showsConnectionProgress || model.isRequestingMicrophonePermission {
+                    recorderConnectionStatus
+                } else if let error = model.errorMessage {
+                    recorderActionError(error)
+                }
+                if let notice = model.annotationNotice {
+                    annotationStatusNotice(notice, isError: model.annotationNoticeIsError)
+                }
+                if let progress = model.processingProgress, model.runtimeState == .processing {
+                    Label(progress, systemImage: "arrow.triangle.2.circlepath")
+                        .font(.caption)
+                        .accessibilityIdentifier("scarecrow.processing.progress")
+                }
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color.scarecrowSurface, in: RoundedRectangle(cornerRadius: 12))
+
+            VStack(alignment: .leading, spacing: 12) {
+                if let request = model.pendingDecision,
+                   request.kind.caseInsensitiveCompare("summary") == .orderedSame {
+                    summaryReviewPage(request)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    transcript
+                        .frame(maxHeight: .infinity)
+                    if let request = model.pendingDecision { decisionCard(request) }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .padding(.horizontal, 12)
         }
-        // Keep the view's safe-area contract explicit without reserving a rail band.
+        .background(Color.scarecrowBackground.ignoresSafeArea())
         .safeAreaInset(edge: .bottom, spacing: 0) { Color.clear.frame(height: 0) }
         .accessibilityIdentifier(ScarecrowDesign.Destination.capture.pageIdentifier)
     }
 
     private var recordingRail: some View {
-        ScarecrowRecordingRail(
-            isRecording: model.canStop,
-            isEnabled: model.canStart || model.canStop,
-            elapsed: formatElapsed(model.elapsed),
-            accessibilityIdentifier: "scarecrow.captureRing",
-            action: model.canStop ? model.stop : model.start
-        ) {
+        HStack(spacing: 8) {
             if model.canPause {
                 Button("Pause") { model.pause() }
                     .buttonStyle(.bordered)
@@ -2801,10 +2764,10 @@ public struct ScarecrowMacContentView: View {
                     .buttonStyle(.bordered)
                     .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
                     .accessibilityIdentifier("resume")
-            } else {
-                Spacer(minLength: 0)
             }
-        } trailing: {
+
+            recordingControl(accessibilityIdentifier: "scarecrow.captureRing")
+
             if model.runtimeState == .processing {
                 Button("Skip Processing") { model.skipProcessing() }
                     .disabled(model.pendingProcessingControl != nil)
@@ -2818,23 +2781,63 @@ public struct ScarecrowMacContentView: View {
                 .buttonStyle(.bordered)
                 .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
                 .accessibilityIdentifier("discard-processing")
-            } else if model.supportsQuickStop {
-                Button("Stop Without Summary") { model.stopWithoutSummary() }
-                    .disabled(!model.canStop)
+            } else if model.supportsQuickStop && model.canStop {
+                Button("Skip Summary") { model.stopWithoutSummary() }
                     .buttonStyle(.bordered)
                     .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
                     .accessibilityIdentifier("stop-without-summary")
             }
-            if model.runtimeState != .processing {
+            if model.runtimeState != .processing && model.canStop {
                 Button("Discard", role: .destructive) { confirmsDiscard = true }
-                    .disabled(!model.canStop)
                     .buttonStyle(.bordered)
                     .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
                     .accessibilityIdentifier("discard")
             }
         }
-        .background(Color.scarecrowBackground)
+        .controlSize(.small)
         .accessibilityIdentifier("recording-rail")
+    }
+
+    private func recordingControl(accessibilityIdentifier: String) -> some View {
+        let isEnabled = model.canStart || model.canStop
+        let foreground = isEnabled
+            ? (model.canStop ? Color.scarecrowAccentInk : Color.scarecrowTextPrimary)
+            : Color.scarecrowDisabledForeground
+        let background = isEnabled
+            ? (model.canStop ? Color.scarecrowAccent : Color.scarecrowSurface)
+            : Color.scarecrowDisabledBackground
+        let border = isEnabled ? Color.scarecrowAccent : Color.scarecrowDisabledForeground
+        let accessibilityLabel = model.canStop ? "Stop recording" : "Start recording"
+
+        return Button {
+            if model.canStop {
+                model.stop()
+            } else {
+                model.start()
+            }
+        } label: {
+            VStack(spacing: 2) {
+                Image(systemName: model.canStop ? "stop.fill" : "record.circle")
+                    .font(.system(size: 18, weight: .bold))
+                Text(model.canStop ? "Stop" : "Start")
+                    .font(ScarecrowDesign.Typography.eyebrow)
+                if model.canStop {
+                    Text(formatElapsed(model.elapsed))
+                        .font(.caption2.monospacedDigit())
+                        .accessibilityIdentifier("scarecrow.recording.elapsed")
+                }
+            }
+            .foregroundStyle(foreground)
+            .frame(width: 58, height: 58)
+            .background(background)
+            .clipShape(Circle())
+            .overlay(Circle().stroke(border, lineWidth: 2))
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+        .frame(minWidth: 58, minHeight: 58)
+        .accessibilityIdentifier(accessibilityIdentifier)
+        .accessibilityLabel(accessibilityLabel)
     }
 
     private var recordingsScreen: some View {
@@ -3354,50 +3357,45 @@ public struct ScarecrowMacContentView: View {
                 .accessibilityIdentifier("annotation-\(editor.rawValue)")
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Color.scarecrowSurface, in: RoundedRectangle(cornerRadius: 12))
         .fixedSize(horizontal: false, vertical: true)
     }
 
     private var audioControlStrip: some View {
-        ScarecrowSessionCard {
-            VStack(alignment: .leading, spacing: 8) {
-                if let message = model.unsupportedCapabilityMessage {
-                    Text(message)
-                        .font(.caption)
-                        .foregroundStyle(Color.scarecrowTextSecondary)
-                        .accessibilityIdentifier("scarecrow.audio-controls.unsupported")
-                }
-                HStack {
-                    Menu(model.selectedInputID.flatMap { id in model.inputDevices.first { $0.id == id }?.name } ?? "Input") {
-                        ForEach(model.inputDevices) { device in
-                            Button(device.name) { model.switchInput(to: device.id) }
-                        }
-                    }
-                    .disabled(!model.supportsInputSelection || !model.canStop)
-                    Button(model.micMuted ? "Unmute Mic" : "Mute Mic") {
-                        model.setMuted(source: "mic", muted: !model.micMuted)
-                    }
-                    Button(model.systemMuted ? "Unmute System" : "Mute System") {
-                        model.setMuted(source: "sys", muted: !model.systemMuted)
-                    }
-                    Menu("Mic Gain: \(model.micGain)") {
-                        ForEach(["low", "normal", "high"], id: \.self) { preset in
-                            Button(preset.capitalized) { model.setGain(source: "mic", preset: preset) }
-                        }
-                    }
-                    Menu("System Gain: \(model.systemGain)") {
-                        ForEach(["low", "normal", "high"], id: \.self) { preset in
-                            Button(preset.capitalized) { model.setGain(source: "sys", preset: preset) }
-                        }
-                    }
-                    Button("Flush") { model.flush() }
-                }
-                .disabled(!model.supportsAudioControls || !model.canStop)
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+        VStack(alignment: .leading, spacing: 8) {
+            if let message = model.unsupportedCapabilityMessage {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                    .accessibilityIdentifier("scarecrow.audio-controls.unsupported")
             }
+            HStack {
+                Menu(model.selectedInputID.flatMap { id in model.inputDevices.first { $0.id == id }?.name } ?? "Input") {
+                    ForEach(model.inputDevices) { device in
+                        Button(device.name) { model.switchInput(to: device.id) }
+                    }
+                }
+                .disabled(!model.supportsInputSelection || !model.canStop)
+                Button(model.micMuted ? "Unmute Mic" : "Mute Mic") {
+                    model.setMuted(source: "mic", muted: !model.micMuted)
+                }
+                Button(model.systemMuted ? "Unmute System" : "Mute System") {
+                    model.setMuted(source: "sys", muted: !model.systemMuted)
+                }
+                Menu("Mic Gain: \(model.micGain)") {
+                    ForEach(["low", "normal", "high"], id: \.self) { preset in
+                        Button(preset.capitalized) { model.setGain(source: "mic", preset: preset) }
+                    }
+                }
+                Menu("System Gain: \(model.systemGain)") {
+                    ForEach(["low", "normal", "high"], id: \.self) { preset in
+                        Button(preset.capitalized) { model.setGain(source: "sys", preset: preset) }
+                    }
+                }
+                Button("Flush") { model.flush() }
+            }
+            .disabled(!model.supportsAudioControls || !model.canStop)
+            .buttonStyle(.bordered)
+            .controlSize(.small)
         }
         .accessibilityIdentifier("scarecrow.audio-controls")
     }
@@ -3435,7 +3433,6 @@ public struct ScarecrowMacContentView: View {
                                 .foregroundStyle(Color.scarecrowTextPrimary)
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .topLeading)
-                                .padding(.bottom, Self.captureRecordingDockClearance)
                                 .accessibilityIdentifier("live-transcript")
                                 Color.clear
                                     .frame(height: 1)
