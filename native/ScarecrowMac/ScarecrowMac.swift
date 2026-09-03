@@ -2197,6 +2197,7 @@ private enum ScarecrowMacAnnotationEditor: String, CaseIterable, Identifiable {
     case task
     case speakers
     case notes
+    case name
 
     var id: String { rawValue }
     var title: String {
@@ -2205,6 +2206,7 @@ private enum ScarecrowMacAnnotationEditor: String, CaseIterable, Identifiable {
         case .task: return "Task"
         case .speakers: return "Speakers"
         case .notes: return "Notes"
+        case .name: return "Name"
         }
     }
     var symbolName: String {
@@ -2213,6 +2215,7 @@ private enum ScarecrowMacAnnotationEditor: String, CaseIterable, Identifiable {
         case .task: return "checkmark.circle"
         case .speakers: return "person.2"
         case .notes: return "note.text"
+        case .name: return "tag"
         }
     }
 }
@@ -2560,6 +2563,13 @@ public struct ScarecrowMacContentView: View {
         "scarecrow.artifact-viewer.footer.done"
     public static let systemAudioPermissionGuidance =
         "macOS requests System Audio Recording when the first tap-backed recording starts."
+    // 480 + 600 + 12 dock row, plus 24pt leading/trailing overlay padding.
+    private static let captureWideDockMinimumWidth: CGFloat = 1140
+    private static let captureRecordingDockClearance: CGFloat = 104
+
+    private static func captureTelemetryDockClearance(for width: CGFloat) -> CGFloat {
+        width >= captureWideDockMinimumWidth ? 96 : 172
+    }
 
     public static func artifactButtonIdentifier(
         sessionID: String,
@@ -2696,41 +2706,80 @@ public struct ScarecrowMacContentView: View {
     }
 
     private var captureScreen: some View {
-        ZStack {
-            Color.scarecrowBackground.ignoresSafeArea()
-            VStack(alignment: .leading, spacing: 12) {
-                captureUtilityStrip
-                audioControlStrip
-                if case .degraded = model.connectionState {
-                    recorderRecovery
-                } else if model.showsConnectionProgress || model.isRequestingMicrophonePermission {
-                    recorderConnectionStatus
-                } else if let error = model.errorMessage {
-                    recorderActionError(error)
+        GeometryReader { geometry in
+            let usesStackedDocks = geometry.size.width < Self.captureWideDockMinimumWidth
+            let telemetryDockClearance = Self.captureTelemetryDockClearance(for: geometry.size.width)
+            ZStack {
+                Color.scarecrowBackground.ignoresSafeArea()
+
+                // These docks layer over the content canvas instead of consuming
+                // full-width top and bottom bands. The content owns clearance.
+                VStack(alignment: .leading, spacing: 8) {
+                    if usesStackedDocks {
+                        VStack(alignment: .leading, spacing: 8) {
+                            captureUtilityStrip
+                                .frame(maxWidth: 480, alignment: .leading)
+                            audioControlStrip
+                                .frame(maxWidth: 600, alignment: .leading)
+                        }
+                    } else {
+                        HStack(alignment: .top, spacing: 12) {
+                            captureUtilityStrip
+                                .frame(maxWidth: 480, alignment: .leading)
+                            audioControlStrip
+                                .frame(maxWidth: 600, alignment: .leading)
+                        }
+                    }
+                    if case .degraded = model.connectionState {
+                        recorderRecovery
+                    } else if model.showsConnectionProgress || model.isRequestingMicrophonePermission {
+                        recorderConnectionStatus
+                    } else if let error = model.errorMessage {
+                        recorderActionError(error)
+                    }
+                    if let notice = model.annotationNotice {
+                        annotationStatusNotice(notice, isError: model.annotationNoticeIsError)
+                    }
+                    if let progress = model.processingProgress, model.runtimeState == .processing {
+                        Label(progress, systemImage: "arrow.triangle.2.circlepath")
+                            .font(.caption)
+                            .accessibilityIdentifier("scarecrow.processing.progress")
+                    }
                 }
-                if let notice = model.annotationNotice {
-                    annotationStatusNotice(notice, isError: model.annotationNoticeIsError)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .padding(24)
+                .zIndex(1)
+
+                VStack(alignment: .leading, spacing: 12) {
+                    if let request = model.pendingDecision,
+                       request.kind.caseInsensitiveCompare("summary") == .orderedSame {
+                        summaryReviewPage(request)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .padding(.top, telemetryDockClearance)
+                            .padding(.bottom, Self.captureRecordingDockClearance)
+                    } else {
+                        transcript
+                            .frame(maxHeight: .infinity)
+                            .padding(.top, telemetryDockClearance)
+                        if let request = model.pendingDecision { decisionCard(request) }
+                    }
                 }
-                if let progress = model.processingProgress, model.runtimeState == .processing {
-                    Label(progress, systemImage: "arrow.triangle.2.circlepath")
-                        .font(.caption)
-                        .accessibilityIdentifier("scarecrow.processing.progress")
+                .padding(24)
+
+                VStack {
+                    Spacer(minLength: 0)
+                    recordingRail
+                        .frame(maxWidth: 560)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .padding(.bottom, 20)
                 }
-                if let request = model.pendingDecision,
-                   request.kind.caseInsensitiveCompare("summary") == .orderedSame {
-                    summaryReviewPage(request)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    transcript
-                        .frame(maxHeight: .infinity)
-                    if let request = model.pendingDecision { decisionCard(request) }
-                }
-            }
-            .padding(24)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                recordingRail
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.horizontal, 24)
+                .zIndex(1)
             }
         }
+        // Keep the view's safe-area contract explicit without reserving a rail band.
+        .safeAreaInset(edge: .bottom, spacing: 0) { Color.clear.frame(height: 0) }
         .accessibilityIdentifier(ScarecrowDesign.Destination.capture.pageIdentifier)
     }
 
@@ -3286,10 +3335,7 @@ public struct ScarecrowMacContentView: View {
                 .font(.caption)
                 .foregroundStyle(Color.scarecrowTextSecondary)
                 .accessibilityIdentifier("word-count")
-            TextField("Session name (optional)", text: $model.sessionName)
-                .textFieldStyle(.roundedBorder)
                 .frame(minWidth: 80, idealWidth: 120, maxWidth: 160)
-                .accessibilityIdentifier("session-name")
             Spacer(minLength: 0)
             ForEach(ScarecrowMacAnnotationEditor.allCases) { editor in
                 Button {
@@ -3350,6 +3396,7 @@ public struct ScarecrowMacContentView: View {
                 }
                 .disabled(!model.supportsAudioControls || !model.canStop)
                 .buttonStyle(.bordered)
+                .controlSize(.small)
             }
         }
         .accessibilityIdentifier("scarecrow.audio-controls")
@@ -3358,47 +3405,48 @@ public struct ScarecrowMacContentView: View {
     private var transcript: some View {
         ScarecrowSessionCard {
             VStack(alignment: .leading, spacing: 8) {
-                Text("LIVE TRANSCRIPT").font(ScarecrowDesign.Typography.eyebrow).foregroundStyle(Color.scarecrowAccent)
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 0) {
-                            VStack(alignment: .leading, spacing: 10) {
-                                if model.transcriptLines.isEmpty {
-                                    Text("Transcript will appear while this Mac records.")
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                } else {
-                                    ForEach(model.transcriptLines.indices, id: \.self) { index in
-                                        let line = model.transcriptLines[index]
-                                        if line.isBanner {
-                                            Text(line.displayText)
-                                                .font(ScarecrowDesign.Typography.eyebrow)
-                                                .foregroundStyle(Color.scarecrowTextSecondary)
-                                                .multilineTextAlignment(.center)
-                                                .frame(maxWidth: .infinity, alignment: .center)
-                                                .padding(.vertical, 4)
-                                        } else {
-                                            Text(line.displayText)
-                                                .multilineTextAlignment(transcriptTextAlignment(for: line.lane))
-                                                .frame(maxWidth: .infinity, alignment: transcriptAlignment(for: line.lane))
+                    Text("LIVE TRANSCRIPT").font(ScarecrowDesign.Typography.eyebrow).foregroundStyle(Color.scarecrowAccent)
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 0) {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    if model.transcriptLines.isEmpty {
+                                        Text("Transcript will appear while this Mac records.")
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    } else {
+                                        ForEach(model.transcriptLines.indices, id: \.self) { index in
+                                            let line = model.transcriptLines[index]
+                                            if line.isBanner {
+                                                Text(line.displayText)
+                                                    .font(ScarecrowDesign.Typography.eyebrow)
+                                                    .foregroundStyle(Color.scarecrowTextSecondary)
+                                                    .multilineTextAlignment(.center)
+                                                    .frame(maxWidth: .infinity, alignment: .center)
+                                                    .padding(.vertical, 4)
+                                            } else {
+                                                Text(line.displayText)
+                                                    .multilineTextAlignment(transcriptTextAlignment(for: line.lane))
+                                                    .frame(maxWidth: .infinity, alignment: transcriptAlignment(for: line.lane))
+                                            }
                                         }
                                     }
                                 }
+                                .font(ScarecrowDesign.Typography.body)
+                                .foregroundStyle(Color.scarecrowTextPrimary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .topLeading)
+                                .padding(.bottom, Self.captureRecordingDockClearance)
+                                .accessibilityIdentifier("live-transcript")
+                                Color.clear
+                                    .frame(height: 1)
+                                    .id("scarecrow.mac.liveTranscript.bottom")
                             }
-                            .font(ScarecrowDesign.Typography.body)
-                            .foregroundStyle(Color.scarecrowTextPrimary)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .topLeading)
-                            .accessibilityIdentifier("live-transcript")
-                            Color.clear
-                                .frame(height: 1)
-                                .id("scarecrow.mac.liveTranscript.bottom")
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .onChange(of: model.transcriptLines.count) { _, _ in
+                            proxy.scrollTo("scarecrow.mac.liveTranscript.bottom", anchor: .bottom)
                         }
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .onChange(of: model.transcriptLines.count) { _, _ in
-                        proxy.scrollTo("scarecrow.mac.liveTranscript.bottom", anchor: .bottom)
-                    }
-                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -3557,7 +3605,7 @@ public struct ScarecrowMacContentView: View {
         let isDraftEmpty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let isMomentFlagEditor = editor == .task || editor == .context
         let flagsMoment = isMomentFlagEditor && isDraftEmpty
-        let canSubmit = isMomentFlagEditor || !isDraftEmpty
+        let canSubmit = editor == .name || isMomentFlagEditor || !isDraftEmpty
         return VStack(alignment: .leading, spacing: 14) {
             Label(editor.title, systemImage: editor.symbolName)
                 .font(.headline)
@@ -3579,9 +3627,17 @@ public struct ScarecrowMacContentView: View {
                 .background(Color.scarecrowSurface, in: RoundedRectangle(cornerRadius: 6))
                 .accessibilityIdentifier("scarecrow.speaker-recall.notice")
             }
-            TextEditor(text: annotationBinding(for: editor))
-                .frame(minWidth: 360, minHeight: 150)
-                .accessibilityLabel("\(editor.title) editor")
+            if editor == .name {
+                TextField("Session name (optional)", text: annotationBinding(for: editor))
+                    .textFieldStyle(.roundedBorder)
+                    .frame(minWidth: 360)
+                    .accessibilityIdentifier("session-name")
+            } else {
+                TextEditor(text: annotationBinding(for: editor))
+                    .frame(minWidth: 360, minHeight: 150)
+                    .accessibilityLabel("\(editor.title) editor")
+                    .accessibilityIdentifier("annotation-\(editor.rawValue)-editor")
+            }
             HStack {
                 if editor == .speakers && model.supportsSpeakerRecall {
                     Button("Recall") {
@@ -3619,6 +3675,7 @@ public struct ScarecrowMacContentView: View {
         case .task: return model.taskText
         case .speakers: return model.speakerHints
         case .notes: return model.noteText
+        case .name: return model.sessionName
         }
     }
 
@@ -3628,6 +3685,7 @@ public struct ScarecrowMacContentView: View {
         case .task: return $model.taskText
         case .speakers: return $model.speakerHints
         case .notes: return $model.noteText
+        case .name: return $model.sessionName
         }
     }
 
@@ -3637,6 +3695,7 @@ public struct ScarecrowMacContentView: View {
         case .task: model.submitTask()
         case .speakers: model.submitSpeakerHints()
         case .notes: model.submitNote()
+        case .name: model.submitName()
         }
     }
 

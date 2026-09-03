@@ -36,6 +36,7 @@ run_pytest() {
 TEST_FILES=(
   tests/test_mac_installer.py
   tests/test_native_mvp_contract.py
+  tests/test_mac_capture_layout_contract.py
   tests/test_native_runtime.py
   tests/test_native_bridge.py
   tests/test_mac_tui_parity_contract.py
