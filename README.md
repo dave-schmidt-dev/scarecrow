@@ -491,6 +491,15 @@ only when exactly one valid `local-capture` marker and checkpoint agree; malform
 or ambiguous recovery candidates fail closed, and already-completed destructive
 steps are not repeated.
 
+While that native worker is active, the Mac Capture rail keeps **Skip
+Processing** and **Discard Recording** available through compression,
+diarization, summarization, and every speaker/summary/task decision. Skip ends
+the remaining pipeline at the next safe stage boundary while preserving audio,
+transcript, and any artifacts already produced. Discard waits for the current
+writer to unwind, then moves the whole session into `.discarded`. Both intents
+are persisted before acknowledgement so a bridge relaunch completes the same
+choice instead of reopening review.
+
 Recording-time behavior matches the TUI. The headless owner rotates audio
 files on the same `SEGMENT_DURATION_SECONDS` boundary (boundary drain, bounded
 flush wait, replacement recorders through the shared `capture` seams, a

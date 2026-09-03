@@ -32,6 +32,7 @@ RUNTIME_VERSION = 1
 DEFAULT_EVENT_CAPACITY = 256
 MAX_EVENT_TEXT = 16_384
 MAX_DECISION_WAIT_SECONDS = 300.0
+PROCESSING_CONTROL_FILENAME = ".native-processing-control.json"
 
 
 class RuntimeState(StrEnum):
@@ -54,6 +55,8 @@ class CommandName(StrEnum):
     RESUME = "resume"
     STOP = "stop"
     STOP_WITHOUT_SUMMARY = "stop_without_summary"
+    SKIP_PROCESSING = "skip_processing"
+    DISCARD_PROCESSING = "discard_processing"
     DISCARD = "discard"
     STATUS = "status"
     SHUTDOWN = "shutdown"
@@ -1556,8 +1559,13 @@ class ScarecrowHeadlessCaptureOwner:
                 error: str | None = None
                 success = False
                 summary_skipped = False
+                processing_skipped = False
+                discarded = False
                 try:
-                    from scarecrow.pipeline import run_native_post_session_pipeline
+                    from scarecrow.pipeline import (
+                        NativePipelineControlRequestedError,
+                        run_native_post_session_pipeline,
+                    )
 
                     result = run_native_post_session_pipeline(
                         session,
@@ -1567,6 +1575,7 @@ class ScarecrowHeadlessCaptureOwner:
                         request_decision=runtime.request_decision,
                         progress_callback=lambda message: runtime.emit_status(message),
                         skip_summary=self.skip_summary,
+                        processing_control=self.processing_control,
                     )
                     summary_skipped = bool(getattr(result, "skipped", False))
                     self.complete_postprocessing()
@@ -1575,18 +1584,49 @@ class ScarecrowHeadlessCaptureOwner:
                         # The quick stop has been honored; any later run of
                         # this owner is a deliberate full pipeline.
                         self.skip_summary = False
+                except NativePipelineControlRequestedError as control:
+                    try:
+                        self.finish_processing_control(control.action)
+                        success = True
+                        processing_skipped = control.action == "skip"
+                        discarded = control.action == "discard"
+                    except Exception as exc:
+                        error = str(exc)
+                        log.exception("native processing control failed")
+                        runtime.emit_status(
+                            f"Processing control failed: {error}", warning=True
+                        )
                 except Exception as exc:
-                    error = str(exc)
-                    log.exception("native post-session pipeline incomplete")
-                    runtime.emit_status(
-                        f"Post-processing incomplete: {error}", warning=True
-                    )
+                    control = None
+                    with contextlib.suppress(Exception):
+                        control = self.processing_control()
+                    if control in {"skip", "discard"}:
+                        try:
+                            self.finish_processing_control(control)
+                            success = True
+                            processing_skipped = control == "skip"
+                            discarded = control == "discard"
+                        except Exception as control_exc:
+                            error = str(control_exc)
+                            log.exception("native processing control failed")
+                    else:
+                        error = str(exc)
+                        log.exception("native post-session pipeline incomplete")
+                        runtime.emit_status(
+                            f"Post-processing incomplete: {error}", warning=True
+                        )
                 finally:
                     with self._lock:
                         self._pipeline_thread = None
                         retry = self._pipeline_retry_requested and not success
                         self._pipeline_retry_requested = False
-                    on_complete(success, error, summary_skipped=summary_skipped)
+                    on_complete(
+                        success,
+                        error,
+                        summary_skipped=summary_skipped,
+                        processing_skipped=processing_skipped,
+                        discarded=discarded,
+                    )
                     if retry:
                         self.begin_postprocessing(on_complete)
 
@@ -1632,8 +1672,9 @@ class ScarecrowHeadlessCaptureOwner:
                 continue
             marker = read_active_marker(child)
             checkpoint_exists = (child / ".native-pipeline.json").exists()
+            control_exists = (child / PROCESSING_CONTROL_FILENAME).exists()
             decisions_exist = (child / DurableDecisionAdapter.JOURNAL_DIR).exists()
-            protected_evidence = checkpoint_exists or decisions_exist
+            protected_evidence = checkpoint_exists or control_exists or decisions_exist
             if marker is None:
                 if protected_evidence:
                     self._recovery_warning = (
@@ -1645,7 +1686,7 @@ class ScarecrowHeadlessCaptureOwner:
             if marker.get("owner") != "local-capture":
                 continue
             candidate_markers[child] = marker
-            if checkpoint_exists:
+            if checkpoint_exists or control_exists:
                 pipeline_candidates.append(child)
             elif decisions_exist:
                 decision_only_candidates.append(child)
@@ -1671,6 +1712,22 @@ class ScarecrowHeadlessCaptureOwner:
             return "protected"
         checkpoint_path = session_dir / ".native-pipeline.json"
         try:
+            if not checkpoint_path.exists():
+                control = json.loads(
+                    (session_dir / PROCESSING_CONTROL_FILENAME).read_text(
+                        encoding="utf-8"
+                    )
+                )
+                DurableDecisionAdapter._atomic_write(
+                    checkpoint_path,
+                    {
+                        "version": 1,
+                        "completed": [],
+                        "n_segments": int(control["n_segments"]),
+                        "sys_audio_enabled": bool(control["sys_audio_enabled"]),
+                        "skip_summary": bool(control.get("skip_summary", False)),
+                    },
+                )
             checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
             if not isinstance(checkpoint, dict) or checkpoint.get("version") != 1:
                 raise ValueError("unsupported checkpoint")
@@ -1727,6 +1784,77 @@ class ScarecrowHeadlessCaptureOwner:
     def skip_summary(self, value: bool) -> None:
         with self._lock:
             self._skip_summary = bool(value)
+
+    def request_processing_control(self, action: str) -> dict[str, object]:
+        """Persist a skip/discard intent without interrupting an active writer."""
+        if action not in {"skip", "discard"}:
+            raise ValueError("processing control must be skip or discard")
+        with self._lock:
+            session = self._session
+            if session is None:
+                raise RuntimeError("processing session is unavailable")
+            path = session.session_dir / PROCESSING_CONTROL_FILENAME
+            existing = self.processing_control()
+            effective = "discard" if "discard" in {existing, action} else "skip"
+            payload = {
+                "version": 1,
+                "action": effective,
+                "requested_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "n_segments": self._segment,
+                "sys_audio_enabled": self._sys_audio,
+                "skip_summary": self.skip_summary,
+            }
+            temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+            with temp.open("w", encoding="utf-8") as handle:
+                json.dump(payload, handle, sort_keys=True, separators=(",", ":"))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp, path)
+        return {"action": effective, "pending": True}
+
+    def processing_control(self) -> str | None:
+        """Return the durable processing intent, failing closed if malformed."""
+        with self._lock:
+            session = self._session
+            if session is None:
+                return None
+            path = session.session_dir / PROCESSING_CONTROL_FILENAME
+            if not path.exists():
+                return None
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                action = payload.get("action") if payload.get("version") == 1 else None
+            except (OSError, json.JSONDecodeError, AttributeError) as exc:
+                raise RuntimeError("processing control is malformed") from exc
+            if action not in {"skip", "discard"}:
+                raise RuntimeError("processing control is malformed")
+            return str(action)
+
+    def finish_processing_control(self, action: str) -> str | None:
+        """Apply a durable control after the active pipeline stage has unwound."""
+        with self._lock:
+            session = self._session
+        if session is None:
+            return None
+        source = session.session_dir
+        control_path = source / PROCESSING_CONTROL_FILENAME
+        if action == "skip":
+            self.complete_postprocessing()
+            control_path.unlink(missing_ok=True)
+            self._runtime_status("Remaining processing skipped")
+            return str(source)
+        if action != "discard":
+            raise ValueError("processing control must be skip or discard")
+        target = source.parent / ".discarded" / source.name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        source.rename(target)
+        (target / ".active").unlink(missing_ok=True)
+        with self._lock:
+            self._post_processing_pending = False
+            self._session = None
+            self._discarded = True
+        self._runtime_status("Recording discarded")
+        return str(target)
 
     @property
     def word_count(self) -> int:
@@ -1928,6 +2056,27 @@ class QueueDecisionAdapter:
         """Return whether *request_id* is currently unresolved."""
         with self._lock:
             return request_id in self._futures
+
+    def resolve_processing_control(self, action: str) -> int:
+        """Resolve every current waiter with one non-user control result."""
+        with self._lock:
+            requests = [
+                request
+                for request in self._pending
+                if request.request_id in self._futures
+            ]
+        resolved = 0
+        for request in requests:
+            if self.resolve(
+                DecisionResult(
+                    request.request_id,
+                    request.kind,
+                    {"action": action},
+                    accepted=True,
+                )
+            ):
+                resolved += 1
+        return resolved
 
     def wait(
         self, request_id: str, timeout: float | None = None
@@ -2420,6 +2569,37 @@ class RuntimeCoordinator:
                 self._transition(RuntimeState.DISCARDED, result=result)
             self._emit(EventName.LIFECYCLE, action="discarded")
             return {"result": result} if result is not None else {}
+        if name in {
+            CommandName.SKIP_PROCESSING,
+            CommandName.DISCARD_PROCESSING,
+        }:
+            self._require_state({RuntimeState.PROCESSING}, name.value)
+            action = "discard" if name is CommandName.DISCARD_PROCESSING else "skip"
+            result = self._call_capture_with("request_processing_control", action)
+            effective = (
+                str(result.get("action", action))
+                if isinstance(result, Mapping)
+                else action
+            )
+            resolver = getattr(
+                self.decision_adapter, "resolve_processing_control", None
+            )
+            unblocked = int(resolver(effective)) if callable(resolver) else 0
+            message = (
+                "Discard requested; finishing the current processing step safely"
+                if effective == "discard"
+                else "Skip requested; finishing the current processing step safely"
+            )
+            self.emit_status(
+                message,
+                processing_control=effective,
+                pending=True,
+            )
+            return {
+                "action": effective,
+                "pending": True,
+                "decisions_unblocked": unblocked,
+            }
         if name is CommandName.STATUS:
             return {"state": self.state.value, "writer": self.writer_lease.owner}
         if name is CommandName.HEARTBEAT:
@@ -2537,19 +2717,30 @@ class RuntimeCoordinator:
             return False
 
         def complete(
-            success: bool, error: str | None, summary_skipped: bool = False
+            success: bool,
+            error: str | None,
+            summary_skipped: bool = False,
+            processing_skipped: bool = False,
+            discarded: bool = False,
         ) -> None:
             with self._lock:
                 if success:
-                    self._transition(RuntimeState.STOPPED)
+                    self._transition(
+                        RuntimeState.DISCARDED if discarded else RuntimeState.STOPPED
+                    )
             self._emit(
                 EventName.PIPELINE_FINISHED,
                 success=success,
                 error=error,
                 summary_skipped=summary_skipped,
+                processing_skipped=processing_skipped,
+                discarded=discarded,
             )
             if success:
-                self._emit(EventName.LIFECYCLE, action="stopped")
+                self._emit(
+                    EventName.LIFECYCLE,
+                    action="discarded" if discarded else "stopped",
+                )
 
         return bool(begin(complete))
 

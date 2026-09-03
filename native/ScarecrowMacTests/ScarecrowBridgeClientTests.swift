@@ -55,6 +55,19 @@ final class ScarecrowBridgeClientTests: XCTestCase {
         XCTAssertEqual(taskDecision.decision?.tasks, ["Send recap", "Follow up"])
     }
 
+    func testParsesProcessingControlCompletionOutcomes() throws {
+        let skipped = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
+            #"{"type":"event","event":"pipeline_finished","state":"stopped","payload":{"success":true,"processing_skipped":true,"discarded":false}}"#.utf8)))
+        XCTAssertEqual(skipped.processingSkipped, true)
+        XCTAssertEqual(skipped.discarded, false)
+
+        let discarded = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
+            #"{"type":"event","event":"pipeline_finished","state":"discarded","payload":{"success":true,"processing_skipped":false,"discarded":true}}"#.utf8)))
+        XCTAssertEqual(discarded.state, .discarded)
+        XCTAssertEqual(discarded.processingSkipped, false)
+        XCTAssertEqual(discarded.discarded, true)
+    }
+
     func testCommandAndDecisionFramesMatchPythonBridgeShape() throws {
         let command = try XCTUnwrap(JSONSerialization.jsonObject(with: ScarecrowBridgeFrameParser.command("start", payload: ["session_name": "standup"], requestID: "c1")) as? [String: Any])
         XCTAssertEqual(command["command"] as? String, "start")

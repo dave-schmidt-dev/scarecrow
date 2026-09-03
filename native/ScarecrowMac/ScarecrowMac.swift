@@ -907,6 +907,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public private(set) var isRequestingMicrophonePermission = false
     @Published public private(set) var microphonePermissionState: ScarecrowMacMicrophonePermissionState
     @Published public private(set) var isAwaitingSummaryRevision = false
+    @Published public private(set) var pendingProcessingControl: String?
     @Published public var speakerRecallNotice: String?
 
     @Published public var sessionName = ""
@@ -1023,7 +1024,14 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         }
         command("stop_without_summary")
     }
-    public func discard() { command("discard") }
+    public func discard() {
+        if runtimeState == .processing {
+            requestProcessingControl("discard")
+        } else {
+            command("discard")
+        }
+    }
+    public func skipProcessing() { requestProcessingControl("skip") }
     public func flush() { command("flush") }
     public func refreshInputDevices() { command("input_devices") }
     public func switchInput(to id: Int) {
@@ -1048,6 +1056,28 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         }
     }
     public func recoverProcessing() { retryConnection() }
+
+    private func requestProcessingControl(_ action: String) {
+        guard runtimeState == .processing,
+              action == "discard" || pendingProcessingControl == nil else { return }
+        pendingProcessingControl = action
+        processingProgress = action == "discard"
+            ? "Discard requested; finishing the current step safely…"
+            : "Skip requested; finishing the current step safely…"
+        Task {
+            do {
+                try await bridge.send(
+                    command: action == "discard"
+                        ? "discard_processing"
+                        : "skip_processing",
+                    payload: [:])
+                errorMessage = nil
+            } catch {
+                pendingProcessingControl = nil
+                record(error)
+            }
+        }
+    }
 
     public func recallSpeakers() {
         guard supportsSpeakerRecall else { return }
@@ -1285,8 +1315,17 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             errorMessage = nil
         }
         if event.name == "pipeline_finished" {
+            pendingProcessingControl = nil
             if event.success == true {
-                if event.summarySkipped == true {
+                if event.discarded == true {
+                    processingProgress = "Recording discarded"
+                    status = "Recording discarded"
+                    pendingDecision = nil
+                } else if event.processingSkipped == true {
+                    processingProgress = "Remaining processing skipped"
+                    status = "Recording saved; remaining processing skipped"
+                    pendingDecision = nil
+                } else if event.summarySkipped == true {
                     processingProgress = "Saved without summary"
                     status = "Saved without summary"
                 } else {
@@ -2593,7 +2632,12 @@ public struct ScarecrowMacContentView: View {
             if phase == .active { model.refreshMicrophonePermission() }
         }
         .onDisappear { model.disconnect() }
-        .alert("Discard this recording?", isPresented: $confirmsDiscard) {
+        .alert(
+            model.runtimeState == .processing
+                ? "Discard this saved recording?"
+                : "Discard this recording?",
+            isPresented: $confirmsDiscard
+        ) {
             Button("Keep Recording", role: .cancel) {}
             Button("Discard Recording", role: .destructive) { model.discard() }
         } message: {
@@ -2712,18 +2756,33 @@ public struct ScarecrowMacContentView: View {
                 Spacer(minLength: 0)
             }
         } trailing: {
-            if model.supportsQuickStop {
+            if model.runtimeState == .processing {
+                Button("Skip Processing") { model.skipProcessing() }
+                    .disabled(model.pendingProcessingControl != nil)
+                    .buttonStyle(.bordered)
+                    .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+                    .accessibilityIdentifier("skip-processing")
+                Button("Discard Recording", role: .destructive) {
+                    confirmsDiscard = true
+                }
+                .disabled(model.pendingProcessingControl == "discard")
+                .buttonStyle(.bordered)
+                .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+                .accessibilityIdentifier("discard-processing")
+            } else if model.supportsQuickStop {
                 Button("Stop Without Summary") { model.stopWithoutSummary() }
                     .disabled(!model.canStop)
                     .buttonStyle(.bordered)
                     .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
                     .accessibilityIdentifier("stop-without-summary")
             }
-            Button("Discard", role: .destructive) { confirmsDiscard = true }
-                .disabled(!model.canStop)
-                .buttonStyle(.bordered)
-                .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
-                .accessibilityIdentifier("discard")
+            if model.runtimeState != .processing {
+                Button("Discard", role: .destructive) { confirmsDiscard = true }
+                    .disabled(!model.canStop)
+                    .buttonStyle(.bordered)
+                    .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+                    .accessibilityIdentifier("discard")
+            }
         }
         .background(Color.scarecrowBackground)
         .accessibilityIdentifier("recording-rail")

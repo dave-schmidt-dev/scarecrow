@@ -145,6 +145,8 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
     public let requestID: String?
     public let wordCount: Int?
     public let summarySkipped: Bool?
+    public let processingSkipped: Bool?
+    public let discarded: Bool?
     public let recallHint: String?
     public let recallPriorSession: String?
 
@@ -164,6 +166,8 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
         requestID: String? = nil,
         wordCount: Int? = nil,
         summarySkipped: Bool? = nil,
+        processingSkipped: Bool? = nil,
+        discarded: Bool? = nil,
         recallHint: String? = nil,
         recallPriorSession: String? = nil
     ) {
@@ -182,6 +186,8 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
         self.requestID = requestID
         self.wordCount = wordCount
         self.summarySkipped = summarySkipped
+        self.processingSkipped = processingSkipped
+        self.discarded = discarded
         self.recallHint = recallHint
         self.recallPriorSession = recallPriorSession
     }
@@ -406,6 +412,8 @@ public enum ScarecrowBridgeFrameParser {
         }
         let wordCount = (payload["word_count"] as? NSNumber)?.intValue
         let summarySkipped = payload["summary_skipped"] as? Bool
+        let processingSkipped = payload["processing_skipped"] as? Bool
+        let discarded = payload["discarded"] as? Bool
         return .init(
             name: name,
             state: state,
@@ -418,7 +426,9 @@ public enum ScarecrowBridgeFrameParser {
             success: payload["success"] as? Bool,
             errorCode: payload["code"] as? String,
             wordCount: wordCount,
-            summarySkipped: summarySkipped)
+            summarySkipped: summarySkipped,
+            processingSkipped: processingSkipped,
+            discarded: discarded)
     }
 
     public static func response(from data: Data) throws -> ScarecrowBridgeResponse? {

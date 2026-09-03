@@ -515,6 +515,83 @@ def test_native_post_session_pipeline_checkpoints_and_resumes(
     assert read_events.call_count == 2
 
 
+@pytest.mark.parametrize("action", ["skip", "discard"])
+def test_processing_control_stops_after_current_safe_stage(
+    tmp_path: Path, action: str
+) -> None:
+    from scarecrow.pipeline import (
+        NativePipelineControlRequestedError,
+        run_native_post_session_pipeline,
+    )
+
+    session = _NativeSessionDouble(tmp_path)
+    (tmp_path / "transcript.jsonl").write_text("{}\n", encoding="utf-8")
+    summary = MagicMock()
+
+    def processing_control() -> str | None:
+        return action if session.compressed_mic else None
+
+    with (
+        patch("scarecrow.summarizer.summarize_session_segments", summary),
+        pytest.raises(NativePipelineControlRequestedError) as raised,
+    ):
+        run_native_post_session_pipeline(
+            session,
+            n_segments=1,
+            sys_audio_enabled=False,
+            cfg=SimpleNamespace(OBSIDIAN_VAULT_DIR=None),
+            request_decision=MagicMock(),
+            progress_callback=MagicMock(),
+            processing_control=processing_control,
+        )
+
+    assert raised.value.action == action
+    assert session.compressed_mic == [1]
+    assert _native_checkpoint(tmp_path)["completed"] == []
+    assert (tmp_path / "transcript.jsonl").exists()
+    summary.assert_not_called()
+
+
+def test_processing_control_unblocks_review_without_using_synthetic_answer(
+    tmp_path: Path,
+) -> None:
+    from scarecrow.pipeline import (
+        NativePipelineControlRequestedError,
+        run_native_post_session_pipeline,
+    )
+
+    session = _NativeSessionDouble(tmp_path)
+    (tmp_path / "transcript.jsonl").write_text("{}\n", encoding="utf-8")
+    summary_path = tmp_path / "summary.md"
+    summary_path.write_text("# Summary\n", encoding="utf-8")
+    control = {"action": None}
+
+    def request_decision(*_args, **_kwargs):
+        control["action"] = "skip"
+        return SimpleNamespace(value={"action": "skip"}, accepted=True, note=None)
+
+    with (
+        patch("scarecrow.diarizer.read_events", return_value=[]),
+        patch("scarecrow.diarizer.diarize_session", return_value=False),
+        patch(
+            "scarecrow.summarizer.summarize_session_segments",
+            return_value=summary_path,
+        ),
+        pytest.raises(NativePipelineControlRequestedError, match="skip"),
+    ):
+        run_native_post_session_pipeline(
+            session,
+            n_segments=1,
+            sys_audio_enabled=False,
+            cfg=SimpleNamespace(OBSIDIAN_VAULT_DIR=None),
+            request_decision=request_decision,
+            progress_callback=MagicMock(),
+            processing_control=lambda: control["action"],
+        )
+
+    assert "review" not in _native_checkpoint(tmp_path)["completed"]
+
+
 @pytest.mark.parametrize(
     "checkpoint",
     ["not json", '{"version":2,"completed":[]}', "[]"],

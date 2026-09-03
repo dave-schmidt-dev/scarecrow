@@ -340,6 +340,39 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertFalse(model.isAwaitingSummaryRevision)
     }
 
+    func testProcessingControlCommandsStayAvailableAcrossDecisionKinds() async {
+        for kind in ["speaker", "summary", "task"] {
+            let bridge = FakeBridge()
+            let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+            bridge.emit(.init(
+                name: "decision_request", state: .processing, text: nil,
+                source: nil, micLevel: nil, systemLevel: nil, elapsed: nil,
+                decision: .init(
+                    id: "\(kind)-control", kind: kind, prompt: "Review", options: [])))
+
+            model.skipProcessing()
+            await Task.yield()
+
+            XCTAssertEqual(bridge.commands.last?.name, "skip_processing")
+            XCTAssertEqual(model.pendingProcessingControl, "skip")
+            XCTAssertTrue(model.processingProgress?.contains("finishing the current step safely") == true)
+
+            model.discard()
+            await Task.yield()
+            XCTAssertEqual(bridge.commands.last?.name, "discard_processing")
+            XCTAssertEqual(model.pendingProcessingControl, "discard")
+
+            bridge.emit(.init(
+                name: "pipeline_finished", state: .discarded, text: nil,
+                source: nil, micLevel: nil, systemLevel: nil, elapsed: nil,
+                decision: nil, success: true, processingSkipped: false,
+                discarded: true))
+            XCTAssertNil(model.pendingProcessingControl)
+            XCTAssertNil(model.pendingDecision)
+            XCTAssertEqual(model.status, "Recording discarded")
+        }
+    }
+
     func testFieldSignalVisibleFixturesCoverEveryRequiredState() {
         let expected: [ScarecrowDesign.FieldSignalState] = [
             .idle, .recording, .paused, .processing,

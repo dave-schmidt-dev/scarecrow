@@ -433,6 +433,66 @@ def test_processing_stop_is_completed_by_owned_worker_callback() -> None:
 
 
 @pytest.mark.parametrize(
+    ("command_name", "expected_action"),
+    [("skip_processing", "skip"), ("discard_processing", "discard")],
+)
+def test_processing_control_unblocks_pending_decision_exactly_once(
+    command_name: str, expected_action: str
+) -> None:
+    class ProcessingCapture(FakeCapture):
+        post_processing_pending = True
+
+        def request_processing_control(self, action: str) -> dict[str, object]:
+            self.calls.append(("processing-control", action))
+            return {"action": action, "pending": True}
+
+    adapter = QueueDecisionAdapter()
+    capture = ProcessingCapture()
+    runtime = RuntimeCoordinator(capture=capture, decision_adapter=adapter)
+    runtime._state = RuntimeState.PROCESSING
+    result_holder: list[DecisionResult | None] = []
+    waiter = threading.Thread(
+        target=lambda: result_holder.append(
+            runtime.request_decision(
+                DecisionKind.SUMMARY,
+                "Review summary",
+                request_id="processing-control-review",
+                timeout=1,
+            )
+        )
+    )
+    waiter.start()
+    deadline = time.monotonic() + 1
+    while not adapter.has_request("processing-control-review"):
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+    response = runtime.dispatch(command(command_name, "control-request"))
+
+    assert response.ok
+    assert response.payload == {
+        "action": expected_action,
+        "pending": True,
+        "decisions_unblocked": 1,
+    }
+    waiter.join(timeout=1)
+    assert not waiter.is_alive()
+    assert len(result_holder) == 1
+    assert result_holder[0] is not None
+    assert result_holder[0].value == {"action": expected_action}
+    assert adapter.resolve_processing_control(expected_action) == 0
+    assert capture.calls == [("processing-control", expected_action)]
+    statuses = [
+        event
+        for event in runtime.drain_events()
+        if event.name is EventName.STATUS
+        and event.payload.get("processing_control") == expected_action
+    ]
+    assert len(statuses) == 1
+    assert statuses[0].payload["pending"] is True
+
+
+@pytest.mark.parametrize(
     ("method", "kind"),
     [
         ("request_speaker_decision", DecisionKind.SPEAKER),
@@ -527,6 +587,208 @@ def test_concrete_headless_owner_shares_capture_batching_and_marker_teardown(
     owner.complete_postprocessing()
     assert session.released
     assert not owner.post_processing_pending
+
+
+def test_processing_skip_preserves_session_and_discard_moves_after_stage_exit(
+    tmp_path,
+) -> None:
+    session = Session(base_dir=tmp_path)
+    owner = ScarecrowHeadlessCaptureOwner(sys_audio=True)
+    owner._session = session
+    owner._segment = 2
+    owner._post_processing_pending = True
+
+    skipped = owner.request_processing_control("skip")
+    control_path = session.session_dir / ".native-processing-control.json"
+    assert skipped == {"action": "skip", "pending": True}
+    assert json.loads(control_path.read_text(encoding="utf-8")) == {
+        "action": "skip",
+        "n_segments": 2,
+        "requested_at": json.loads(control_path.read_text(encoding="utf-8"))[
+            "requested_at"
+        ],
+        "skip_summary": False,
+        "sys_audio_enabled": True,
+        "version": 1,
+    }
+    assert session.session_dir.exists()
+
+    escalated = owner.request_processing_control("discard")
+    assert escalated["action"] == "discard"
+    target = owner.finish_processing_control("discard")
+
+    assert target is not None
+    discarded = tmp_path / ".discarded" / session.session_dir.name
+    assert target == str(discarded)
+    assert discarded.exists()
+    assert not session.session_dir.exists()
+    assert not (discarded / ".active").exists()
+    assert not owner.post_processing_pending
+
+
+def test_processing_control_persists_before_stop_marks_pipeline_pending(
+    tmp_path,
+) -> None:
+    session = Session(base_dir=tmp_path)
+    owner = ScarecrowHeadlessCaptureOwner(sys_audio=False)
+    owner._session = session
+    owner._recording = True
+    owner._post_processing_pending = False
+    runtime = RuntimeCoordinator(capture=owner)
+    runtime._state = RuntimeState.PROCESSING
+
+    response = runtime.dispatch(command("skip_processing", "early-control"))
+
+    assert response.ok
+    assert response.payload["action"] == "skip"
+    assert owner.processing_control() == "skip"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    ["not json", '{"version":2,"action":"skip"}', '{"version":1,"action":"x"}'],
+)
+def test_processing_control_rejects_malformed_state(tmp_path, payload) -> None:
+    session = Session(base_dir=tmp_path)
+    owner = ScarecrowHeadlessCaptureOwner()
+    owner._session = session
+    (session.session_dir / ".native-processing-control.json").write_text(
+        payload, encoding="utf-8"
+    )
+
+    with pytest.raises(RuntimeError, match="processing control is malformed"):
+        owner.processing_control()
+
+
+def test_discard_move_failure_keeps_protected_session_for_retry(
+    tmp_path, monkeypatch
+) -> None:
+    session = Session(base_dir=tmp_path)
+    owner = ScarecrowHeadlessCaptureOwner()
+    owner._session = session
+    owner._post_processing_pending = True
+    owner.request_processing_control("discard")
+    original_rename = type(session.session_dir).rename
+
+    def fail_target_rename(path, target):
+        if path == session.session_dir:
+            raise OSError("synthetic move failure")
+        return original_rename(path, target)
+
+    monkeypatch.setattr(type(session.session_dir), "rename", fail_target_rename)
+
+    with pytest.raises(OSError, match="synthetic move failure"):
+        owner.finish_processing_control("discard")
+
+    assert session.session_dir.exists()
+    assert session.active_marker_path.exists()
+    assert owner.processing_control() == "discard"
+    assert owner.post_processing_pending
+
+
+def test_recovered_pipeline_honors_persisted_processing_control(
+    tmp_path, monkeypatch
+) -> None:
+    from scarecrow import config as config_module
+
+    recordings = tmp_path / "recordings"
+    session = Session(base_dir=recordings)
+    session.finalize()
+    marker = json.loads(session.active_marker_path.read_text(encoding="utf-8"))
+    marker.update({"pid": 2_000_000_000, "create_time": 1.0})
+    session.active_marker_path.write_text(json.dumps(marker), encoding="utf-8")
+    (session.session_dir / ".native-processing-control.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "action": "skip",
+                "n_segments": 3,
+                "sys_audio_enabled": True,
+                "skip_summary": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config_module.config, "DEFAULT_RECORDINGS_DIR", recordings)
+    owner = ScarecrowHeadlessCaptureOwner()
+
+    assert owner.recover_postprocessing() == "resumable"
+    assert owner.processing_control() == "skip"
+    checkpoint = json.loads(
+        (session.session_dir / ".native-pipeline.json").read_text(encoding="utf-8")
+    )
+    assert checkpoint == {
+        "version": 1,
+        "completed": [],
+        "n_segments": 3,
+        "sys_audio_enabled": True,
+        "skip_summary": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("command_name", "action", "final_state"),
+    [
+        ("skip_processing", "skip", RuntimeState.STOPPED),
+        ("discard_processing", "discard", RuntimeState.DISCARDED),
+    ],
+)
+def test_processing_control_commands_acknowledge_before_current_stage_exits(
+    tmp_path, monkeypatch, command_name, action, final_state
+) -> None:
+    from scarecrow.pipeline import NativePipelineControlRequestedError
+
+    session = Session(base_dir=tmp_path)
+    owner = ScarecrowHeadlessCaptureOwner(sys_audio=False)
+    owner._session = session
+    owner._post_processing_pending = True
+    runtime = RuntimeCoordinator(capture=owner)
+    runtime._state = RuntimeState.PROCESSING
+    runtime._postprocessing_ready = True
+    stage_started = threading.Event()
+    allow_stage_exit = threading.Event()
+    pipeline_finished = threading.Event()
+
+    def blocked_pipeline(*_args, processing_control, **_kwargs):
+        stage_started.set()
+        assert allow_stage_exit.wait(1)
+        raise NativePipelineControlRequestedError(processing_control())
+
+    monkeypatch.setattr(
+        "scarecrow.pipeline.run_native_post_session_pipeline", blocked_pipeline
+    )
+    runtime.bind_event_sink(
+        lambda event: (
+            pipeline_finished.set()
+            if event.name is EventName.PIPELINE_FINISHED
+            else None
+        )
+    )
+    assert runtime.start_pending_postprocessing()
+    assert stage_started.wait(1)
+
+    response = runtime.dispatch(command(command_name, "control"))
+
+    assert response.ok
+    assert response.payload["action"] == action
+    assert not pipeline_finished.is_set()
+    assert session.session_dir.exists()
+    allow_stage_exit.set()
+    assert pipeline_finished.wait(1)
+    assert runtime.state is final_state
+    events = runtime.drain_events()
+    finished = next(
+        event for event in events if event.name is EventName.PIPELINE_FINISHED
+    )
+    assert finished.payload["processing_skipped"] is (action == "skip")
+    assert finished.payload["discarded"] is (action == "discard")
+    if action == "skip":
+        assert session.session_dir.exists()
+        assert not session.active_marker_path.exists()
+    else:
+        discarded = tmp_path / ".discarded" / session.session_dir.name
+        assert discarded.exists()
+        assert not (discarded / ".active").exists()
 
 
 def test_annotations_are_persisted_with_provenance(tmp_path) -> None:

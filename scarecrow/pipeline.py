@@ -100,6 +100,14 @@ class NativePipelineIncompleteError(RuntimeError):
     """Native processing stopped with durable work still requiring attention."""
 
 
+class NativePipelineControlRequestedError(RuntimeError):
+    """A durable owner control should end the pipeline at a safe boundary."""
+
+    def __init__(self, action: str) -> None:
+        super().__init__(f"processing {action} requested")
+        self.action = action
+
+
 def run_native_post_session_pipeline(
     session: Any,
     *,
@@ -109,6 +117,7 @@ def run_native_post_session_pipeline(
     request_decision: Callable[..., Any],
     progress_callback: Callable[[str], None],
     skip_summary: bool = False,
+    processing_control: Callable[[], str | None] | None = None,
 ) -> PostSessionResult:
     """Run the canonical pipeline without stdin, editors, or bridge blocking.
 
@@ -149,6 +158,17 @@ def run_native_post_session_pipeline(
     def mark_completed(step: str) -> None:
         completed.add(step)
         write_checkpoint()
+
+    def check_processing_control() -> None:
+        action = processing_control() if processing_control is not None else None
+        if action in {"skip", "discard"}:
+            raise NativePipelineControlRequestedError(action)
+
+    def controlled_request_decision(*args, **kwargs):
+        check_processing_control()
+        result = request_decision(*args, **kwargs)
+        check_processing_control()
+        return result
 
     if not checkpoint_path.exists():
         write_checkpoint()
@@ -219,7 +239,7 @@ def run_native_post_session_pipeline(
             session_dir,
             n_segments,
             events,
-            request_decision=request_decision,
+            request_decision=controlled_request_decision,
         )
 
     def summarize() -> Path | None:
@@ -260,10 +280,12 @@ def run_native_post_session_pipeline(
             )
 
         edited = review_summary_with_decision(
-            result, request_decision=request_decision, regenerate_fn=regenerate
+            result,
+            request_decision=controlled_request_decision,
+            regenerate_fn=regenerate,
         )
         tasks_rewritten = review_tasks_with_decision(
-            session_dir, result, request_decision=request_decision
+            session_dir, result, request_decision=controlled_request_decision
         )
         render_html_and_pdf_from_disk(
             session_dir,
@@ -278,12 +300,15 @@ def run_native_post_session_pipeline(
     cached_events: list[dict] = []
 
     def resumable_compress() -> None:
+        check_processing_control()
         if "compress" not in completed:
             compress()
+            check_processing_control()
             mark_completed("compress")
 
     def resumable_diarize() -> tuple[bool, list[dict], float]:
         nonlocal cached_events
+        check_processing_control()
         if "diarize" in completed:
             from scarecrow.diarizer import read_events
 
@@ -291,16 +316,20 @@ def run_native_post_session_pipeline(
             cached_events = read_events(transcript) if transcript.exists() else []
             return True, cached_events, 0.0
         result = diarize()
+        check_processing_control()
         cached_events = result[1]
         mark_completed("diarize")
         return result
 
     def resumable_speaker_review(events: list[dict]) -> None:
+        check_processing_control()
         if "speaker_review" not in completed:
             speaker_review(events)
+            check_processing_control()
             mark_completed("speaker_review")
 
     def resumable_summarize() -> Path | None:
+        check_processing_control()
         existing = session_dir / "summary.md"
         if "summarize" in completed:
             if not existing.exists():
@@ -309,17 +338,21 @@ def run_native_post_session_pipeline(
                 )
             return existing
         result = summarize()
+        check_processing_control()
         if result is not None:
             mark_completed("summarize")
         return result
 
     def resumable_review(result: Path) -> Path | None:
+        check_processing_control()
         if "review" not in completed:
             result = review(result) or result
+            check_processing_control()
             mark_completed("review")
         return result
 
-    return run_post_session_pipeline(
+    check_processing_control()
+    result = run_post_session_pipeline(
         session_dir,
         progress_callback=progress_callback,
         summarize_fn=resumable_summarize,
@@ -329,6 +362,8 @@ def run_native_post_session_pipeline(
         speaker_review_hook=resumable_speaker_review,
         review_fn=resumable_review,
     )
+    check_processing_control()
+    return result
 
 
 def run_summary_task_review(
