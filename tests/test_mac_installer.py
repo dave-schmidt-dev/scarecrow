@@ -2,13 +2,33 @@ from __future__ import annotations
 
 import os
 import plistlib
+import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 LIBRARY = ROOT / "scripts/lib/app_identity.sh"
 INSTALLER = ROOT / "scripts/install_mac_app.sh"
 BUNDLE_ID = "com.zerodelta.scarecrow.mac"
+
+
+def _cleanup_production_bundles(root: Path) -> None:
+    for info_plist in list(root.rglob("Info.plist")):
+        try:
+            with info_plist.open("rb") as stream:
+                identifier = plistlib.load(stream).get("CFBundleIdentifier")
+        except (OSError, plistlib.InvalidFileException):
+            continue
+        if identifier == BUNDLE_ID:
+            shutil.rmtree(info_plist.parent.parent, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def _remove_planted_production_bundles(tmp_path: Path):
+    yield
+    _cleanup_production_bundles(tmp_path)
 
 
 def _plant_bundle(
@@ -44,6 +64,7 @@ def _write_lsregister(path: Path) -> Path:
         """#!/usr/bin/env bash
 set -euo pipefail
 state="${FAKE_LS_STATE:?}"
+if [[ -n "${FAKE_LS_CALL_LOG:-}" ]]; then printf '%s\\n' "$*" >> "$FAKE_LS_CALL_LOG"; fi
 case "$1" in
   -dump)
     while IFS= read -r app; do
@@ -65,6 +86,7 @@ case "$1" in
     printf '%s\\n' "$2" >> "$state.next"
     mv "$state.next" "$state"
     ;;
+  -gc) ;;
   *) exit 2 ;;
 esac
 """,
@@ -109,7 +131,60 @@ def _installer_env(
         "SCARECROW_USER_TEMP_ROOT": str(tmp_path / "user-tmp"),
         "SCARECROW_LSREGISTER": str(lsregister),
         "FAKE_LS_STATE": str(ls_state),
+        "FAKE_LS_CALL_LOG": str(tmp_path / "ls-call-log"),
     }
+
+
+def test_trash_neutralization_preserves_unrelated_items_and_removes_app_suffix(
+    tmp_path: Path,
+) -> None:
+    trash = tmp_path / "Trash"
+    duplicate = trash / "ScarecrowMac.app"
+    numbered_duplicate = trash / "ScarecrowMac.app.1"
+    unrelated = trash / "Other.app"
+    numbered_unrelated = trash / "Other.app.1"
+    _plant_bundle(duplicate)
+    _plant_bundle(numbered_duplicate)
+    _plant_bundle(unrelated, "com.example.other")
+    _plant_bundle(numbered_unrelated, "com.example.other")
+
+    result = _bash(
+        f'source "{LIBRARY}"; scarecrow_neutralize_trash_bundles '
+        f'"{trash}" "{BUNDLE_ID}"'
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert not duplicate.exists()
+    assert not numbered_duplicate.exists()
+    assert unrelated.is_dir()
+    assert numbered_unrelated.is_dir()
+    renamed = [
+        item for item in trash.iterdir() if item not in {unrelated, numbered_unrelated}
+    ]
+    assert {item.name for item in renamed} == {
+        "ScarecrowMac.scarecrow-bundle",
+        "ScarecrowMac.1.scarecrow-bundle",
+    }
+    assert all(".app" not in item.name for item in renamed)
+    assert f"install.trash neutralized={duplicate}" in result.stderr
+    assert f"install.trash neutralized={numbered_duplicate}" in result.stderr
+
+
+def test_cleanup_removes_production_identity_from_app_and_neutralized_containers(
+    tmp_path: Path,
+) -> None:
+    app_bundle = tmp_path / "one/ScarecrowMac.app"
+    neutralized = tmp_path / "Trash/ScarecrowMac.scarecrow-bundle"
+    unrelated = tmp_path / "Other.app"
+    _plant_bundle(app_bundle)
+    _plant_bundle(neutralized)
+    _plant_bundle(unrelated, "com.example.other")
+
+    _cleanup_production_bundles(tmp_path)
+
+    assert not app_bundle.exists()
+    assert not neutralized.exists()
+    assert unrelated.is_dir()
 
 
 def test_duplicate_bundle_pruning_preserves_keep_and_unrelated(tmp_path: Path) -> None:
@@ -143,6 +218,7 @@ def test_duplicate_bundle_pruning_preserves_keep_and_unrelated(tmp_path: Path) -
     assert unrelated.is_dir()
     assert all(not path.exists() for path in duplicate_paths)
     assert len(list(trash.iterdir())) == len(duplicate_paths)
+    assert all(".app" not in item.name for item in trash.iterdir())
     assert str(keep) not in result.stderr
     for root in (build, native_build, derived, private_tmp, user_tmp):
         assert f"install.prune scan={root}" in result.stderr
@@ -248,7 +324,12 @@ def test_registration_sweep_unregisters_duplicates_and_registers_target(
     _plant_bundle(duplicate)
     state = tmp_path / "registrations"
     state.write_text(f"{duplicate}\n{target}\n{duplicate}\n", encoding="utf-8")
-    env = {"SCARECROW_LSREGISTER": str(lsregister), "FAKE_LS_STATE": str(state)}
+    call_log = tmp_path / "ls-call-log"
+    env = {
+        "SCARECROW_LSREGISTER": str(lsregister),
+        "FAKE_LS_STATE": str(state),
+        "FAKE_LS_CALL_LOG": str(call_log),
+    }
 
     result = _bash(
         f'source "{LIBRARY}"; scarecrow_sweep_registrations '
@@ -259,6 +340,9 @@ def test_registration_sweep_unregisters_duplicates_and_registers_target(
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == str(target)
     assert state.read_text(encoding="utf-8").splitlines() == [str(target)]
+    calls = call_log.read_text(encoding="utf-8").splitlines()
+    assert "-gc" in calls
+    assert calls.index("-gc") < calls.index(f"-f {target}")
 
 
 def test_installer_happy_path_replaces_prunes_and_registers_once(
@@ -305,6 +389,7 @@ def test_installer_happy_path_replaces_prunes_and_registers_once(
         "derived-duplicate",
         "user-tmp-duplicate",
     } <= trashed_markers
+    assert all(".app" not in item.name for item in (tmp_path / "Trash").iterdir())
     assert "install.copy stage-candidate" in result.stderr
     assert f"install.prune scan={tmp_path / 'DerivedData'}" in result.stderr
     assert f"install.prune moved={derived_duplicate}" in result.stderr

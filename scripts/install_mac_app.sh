@@ -155,6 +155,10 @@ codesign --verify --deep --strict "$target" >/dev/null 2>&1 || {
   status 'install.error installed app failed strict signature verification'
   exit 1
 }
+scarecrow_neutralize_trash_bundles "$trash_dir" "$bundle_id" || {
+  status 'install.error could not neutralize existing Trash bundles'
+  exit 1
+}
 prune_roots=(
   "$repository_root/build"
   "$repository_root/.build"

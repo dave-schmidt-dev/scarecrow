@@ -557,10 +557,12 @@ Replacing the existing matching app requires `--replace`; a foreign bundle at
 that path is always refused. The installer verifies the
 `com.zerodelta.scarecrow.mac` identity and signature, stops running copies by
 bundle identity, moves duplicate build products from repository, DerivedData,
-and temporary build roots to Trash, then makes LaunchServices resolve exactly
-one copy at `/Applications/ScarecrowMac.app`. Each potentially slow phase
-reports progress on stderr. Installation changes host application and
-LaunchServices state and therefore remains an attended, owner-authorized step.
+and temporary build roots to Trash under recoverable non-`.app` names, and
+neutralizes matching app bundles already in Trash before making LaunchServices
+resolve exactly one copy at `/Applications/ScarecrowMac.app`. Each potentially
+slow phase reports progress on stderr. Installation changes host application
+and LaunchServices state and therefore remains an attended, owner-authorized
+step.
 
 #### Native logging and device diagnostics
 
