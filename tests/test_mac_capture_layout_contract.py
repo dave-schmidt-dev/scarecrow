@@ -8,6 +8,12 @@ MAC_SOURCE = (
     / "ScarecrowMac"
     / "ScarecrowMac.swift"
 )
+DESIGN_SOURCE = (
+    Path(__file__).resolve().parents[1]
+    / "native"
+    / "ScarecrowShared"
+    / "ScarecrowDesign.swift"
+)
 
 
 def capture_section(source: str) -> str:
@@ -71,9 +77,9 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     source = MAC_SOURCE.read_text()
     capture = capture_section(source)
 
-    assert "NavigationSplitView(columnVisibility: $columnVisibility)" in source
-    assert "NavigationSplitViewVisibility = .detailOnly" in source
-    assert ".toolbar(removing: .sidebarToggle)" in source
+    assert "NavigationSplitView" not in source
+    assert "NavigationSplitViewVisibility" not in source
+    assert ".toolbar(removing: .sidebarToggle)" not in source
     assert ".toolbar(.hidden, for: .windowToolbar)" in source
     assert "private var destinationSwitcher: some View" in source
     switcher_start = source.index("    private var destinationSwitcher: some View")
@@ -83,13 +89,20 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     assert switcher.count(".frame(maxWidth: .infinity") == 3
     assert 'Image("BrandMark")' in switcher
     assert ".frame(width: 36, height: 36)" in switcher
-    assert ".font(.system(size: 22, weight: .bold))" in switcher
-    assert ".font(.system(size: 16, weight: .semibold))" in switcher
-    assert ".font(.system(size: 14, weight: .bold, design: .monospaced))" in switcher
+    assert ".font(.system(.title2, design: .default, weight: .bold))" in switcher
+    assert ".font(.system(.body, design: .default, weight: .semibold))" in switcher
+    assert ".font(.system(.caption, design: .monospaced, weight: .bold))" in switcher
     assert 'accessibilityIdentifier("scarecrow.header.recorderStatus")' in switcher
     assert ".windowStyle(.hiddenTitleBar)" in source
-    assert ".ignoresSafeArea(.container, edges: .top)" in source
-    assert ".dynamicTypeSize(.xLarge)" in source
+    shell_root = source[
+        source.index("    public var body: some View {") : source.index(
+            "    private var destinationSwitcher",
+            source.index("    public var body: some View {"),
+        )
+    ]
+    assert ".ignoresSafeArea(.container, edges: .top)" in shell_root
+    assert ".toolbar(.hidden, for: .windowToolbar)" in shell_root
+    assert ".padding(.top, -" not in source
     assert "List(ScarecrowDesign.Destination.allCases" not in source
     assert "ViewThatFits(in: .horizontal)" in source
     assert "VStack(spacing: 6)" in source
@@ -121,6 +134,8 @@ def test_idle_start_is_primary_and_active_control_is_compact() -> None:
     assert "let controlDiameter: CGFloat = isIdleStart ? 112 : 64" in control
     assert ".frame(width: controlDiameter, height: controlDiameter)" in control
     assert ".animation(.easeInOut(duration: 0.2), value: isIdleStart)" in control
+    assert ".system(size:" not in control
+    assert ".system(.headline, design: .default, weight: .bold)" in control
 
 
 def test_idle_capture_control_labels_do_not_use_caption_type() -> None:
@@ -136,10 +151,38 @@ def test_idle_capture_control_labels_do_not_use_caption_type() -> None:
     assert ".font(.caption)" not in utility
     assert ".font(.caption2)" not in utility
     assert ".font(.caption2)" not in gauge
-    assert ".font(.system(size: 18, weight: .semibold, design: .monospaced))" in utility
-    assert ".font(.system(size: 16, weight: .medium))" in utility
-    assert utility.count(".font(.system(size: 15, weight: .semibold))") == 1
-    assert ".font(.system(size: 15, weight: .semibold))" in gauge
+    assert (
+        ".font(.system(.headline, design: .monospaced, weight: .semibold))" in utility
+    )
+    assert ".font(.system(.body, design: .default, weight: .medium))" in utility
+    annotation_font = ".font(.system(.body, design: .default, weight: .semibold))"
+    assert utility.count(annotation_font) == 1
+    assert ".font(.system(.body, design: .default, weight: .semibold))" in gauge
+    assert ".lineLimit(1)" in gauge
+    assert ".fixedSize(horizontal: true, vertical: false)" in gauge
+    assert ".frame(minWidth: 96)" in gauge
+
+    assert "ViewThatFits(in: .horizontal)" in utility
+    assert "VStack(alignment: .leading, spacing: 8)" in utility
+
+    design = DESIGN_SOURCE.read_text()
+    rail_start = design.index("public struct ScarecrowRecordingRail")
+    rail = design[rail_start:]
+    assert ".font(.system(size:" not in rail
+
+
+def test_text_size_is_persisted_and_applied_once_for_every_destination() -> None:
+    """One Settings choice drives Dynamic Type for the complete Mac shell."""
+    source = MAC_SOURCE.read_text()
+
+    assert 'public static let userDefaultsKey = "ScarecrowMacTextSize"' in source
+    assert "public static let defaultChoice = ScarecrowMacTextSize.large" in source
+    assert "case .large: return .xxLarge" in source
+    assert "@AppStorage(ScarecrowMacTextSize.userDefaultsKey)" in source
+    assert source.count(".dynamicTypeSize(") == 1
+    assert ".dynamicTypeSize(textSize.dynamicTypeSize)" in source
+    assert 'Picker("Text size", selection: $textSizeRawValue)' in source
+    assert 'accessibilityIdentifier("scarecrow.settings.textSize")' in source
 
 
 def test_name_is_the_fifth_metadata_editor_and_submits_when_active() -> None:

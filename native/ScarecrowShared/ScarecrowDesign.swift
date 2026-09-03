@@ -167,11 +167,11 @@ public enum ScarecrowDesign: Sendable {
 
     #if canImport(SwiftUI)
     public enum Typography {
-        public static let display = Font.system(size: 36, weight: .semibold)
-        public static let section = Font.system(size: 20, weight: .semibold)
-        public static let body = Font.system(size: 17, weight: .regular, design: .default)
-        public static let eyebrow = Font.system(size: 13, weight: .bold, design: .monospaced)
-        public static let metric = Font.system(size: 38, weight: .medium, design: .monospaced)
+        public static let display = Font.system(.largeTitle, design: .default, weight: .semibold)
+        public static let section = Font.system(.title3, design: .default, weight: .semibold)
+        public static let body = Font.system(.body, design: .default, weight: .regular)
+        public static let eyebrow = Font.system(.caption, design: .monospaced, weight: .bold)
+        public static let metric = Font.system(.largeTitle, design: .monospaced, weight: .medium)
     }
     #endif
 }
@@ -407,7 +407,8 @@ public struct ScarecrowRecordingRail<Leading: View, Trailing: View>: View {
             Button(action: action) {
                 VStack(spacing: 3) {
                     Image(systemName: isRecording ? "stop.fill" : "record.circle")
-                        .font(.system(size: 20, weight: .bold))
+                        .imageScale(.large)
+                        .fontWeight(.bold)
                     Text(isRecording ? "Stop" : "Start")
                         .font(ScarecrowDesign.Typography.eyebrow)
                     if let visibleElapsedText {

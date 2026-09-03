@@ -1033,7 +1033,7 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     ]
     assert "annotationActionRow" not in capture_card
 
-    assert "NavigationSplitView" in mac
+    assert "NavigationSplitView" not in mac
     assert ".safeAreaInset(edge: .bottom" in mac
     assert '"recording-rail"' in mac
     assert 'accessibilityIdentifier: "scarecrow.captureRing"' in mac

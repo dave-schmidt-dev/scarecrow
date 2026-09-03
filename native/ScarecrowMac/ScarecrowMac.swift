@@ -7,6 +7,33 @@ import Foundation
 import SwiftUI
 import ScarecrowShared
 
+public enum ScarecrowMacTextSize: String, CaseIterable, Identifiable, Sendable {
+    case standard
+    case large
+    case extraLarge
+
+    public static let userDefaultsKey = "ScarecrowMacTextSize"
+    public static let defaultChoice = ScarecrowMacTextSize.large
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .standard: return "Standard"
+        case .large: return "Large"
+        case .extraLarge: return "Extra Large"
+        }
+    }
+
+    public var dynamicTypeSize: DynamicTypeSize {
+        switch self {
+        case .standard: return .xLarge
+        case .large: return .xxLarge
+        case .extraLarge: return .xxxLarge
+        }
+    }
+}
+
 public enum ScarecrowMacAccountState: Equatable, Sendable {
     case checking
     case available
@@ -2584,7 +2611,6 @@ public struct ScarecrowMacContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var confirmsDiscard = false
     @State private var selection: ScarecrowDesign.Destination? = .capture
-    @State private var columnVisibility: NavigationSplitViewVisibility = .detailOnly
     @State private var renameTarget: ScarecrowMacRecordingRow?
     @State private var detailsTarget: ScarecrowMacRecordingRow?
     @State private var editDraft = ""
@@ -2593,6 +2619,8 @@ public struct ScarecrowMacContentView: View {
     @State private var artifactViewer: ScarecrowMacArtifactViewerSelection?
     @State private var recordingsDirectory: URL
     @State private var shareExporter: ScarecrowMacShareExporter
+    @AppStorage(ScarecrowMacTextSize.userDefaultsKey)
+    private var textSizeRawValue = ScarecrowMacTextSize.defaultChoice.rawValue
 
     public init(model: ScarecrowLocalRecorderViewModel, recordingsDirectory: URL? = nil) {
         self.model = model
@@ -2608,32 +2636,25 @@ public struct ScarecrowMacContentView: View {
     }
 
     public var body: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
-            EmptyView()
-        } detail: {
-            VStack(spacing: 0) {
-                destinationSwitcher
-                Group {
-                    switch selection ?? .capture {
-                    case .capture: captureScreen
-                    case .recordings: recordingsScreen
-                    case .inputs: settingsScreen
-                    case .connections: settingsScreen
-                    case .settings: settingsScreen
-                    }
+        VStack(spacing: 0) {
+            destinationSwitcher
+            Group {
+                switch selection ?? .capture {
+                case .capture: captureScreen
+                case .recordings: recordingsScreen
+                case .inputs: settingsScreen
+                case .connections: settingsScreen
+                case .settings: settingsScreen
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .background(Color.scarecrowBackground.ignoresSafeArea())
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .navigationSplitViewStyle(.prominentDetail)
+        .background(Color.scarecrowBackground.ignoresSafeArea())
         .ignoresSafeArea(.container, edges: .top)
-        .toolbar(removing: .sidebarToggle)
         .toolbar(.hidden, for: .windowToolbar)
         .preferredColorScheme(.dark)
-        .dynamicTypeSize(.xLarge)
+        .dynamicTypeSize(textSize.dynamicTypeSize)
         .frame(minWidth: 720, minHeight: 620)
-        .onAppear { columnVisibility = .detailOnly }
         .task { await model.connect() }
         .onChange(of: scenePhase, initial: true) { _, phase in
             nearby.setForegroundEligible(phase == .active)
@@ -2712,7 +2733,7 @@ public struct ScarecrowMacContentView: View {
                     .frame(width: 36, height: 36)
                     .accessibilityHidden(true)
                 Text("Scarecrow")
-                    .font(.system(size: 22, weight: .bold))
+                    .font(.system(.title2, design: .default, weight: .bold))
                     .foregroundStyle(Color.scarecrowTextPrimary)
             }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -2723,7 +2744,7 @@ public struct ScarecrowMacContentView: View {
                         selection = destination
                     } label: {
                         Label(destination.title, systemImage: destination.symbolName)
-                            .font(.system(size: 16, weight: .semibold))
+                            .font(.system(.body, design: .default, weight: .semibold))
                             .padding(.horizontal, 12)
                             .padding(.vertical, 7)
                             .background(
@@ -2741,7 +2762,7 @@ public struct ScarecrowMacContentView: View {
             .frame(maxWidth: .infinity, alignment: .center)
 
             Label(recorderAccess.label, systemImage: recorderAccess.symbolName)
-                .font(.system(size: 14, weight: .bold, design: .monospaced))
+                .font(.system(.caption, design: .monospaced, weight: .bold))
                 .foregroundStyle(
                     model.connectionState == .connected
                         ? Color.scarecrowAccent : Color.scarecrowTextSecondary)
@@ -2882,10 +2903,11 @@ public struct ScarecrowMacContentView: View {
         } label: {
             VStack(spacing: 2) {
                 Image(systemName: model.canStop ? "stop.fill" : "record.circle")
-                    .font(.system(size: isIdleStart ? 30 : 20, weight: .bold))
+                    .imageScale(isIdleStart ? .large : .medium)
+                    .fontWeight(.bold)
                 Text(model.canStop ? "Stop" : "Start")
                     .font(isIdleStart
-                        ? .system(size: 16, weight: .bold)
+                        ? .system(.headline, design: .default, weight: .bold)
                         : ScarecrowDesign.Typography.eyebrow)
                 if model.canStop {
                     Text(formatElapsed(model.elapsed))
@@ -3111,6 +3133,7 @@ public struct ScarecrowMacContentView: View {
                 alignment: .leading,
                 spacing: 18
             ) {
+                appearanceSettingsCard
                 ForEach(Self.settingsCards) { card in
                     settingsCard(for: card)
                 }
@@ -3125,6 +3148,32 @@ public struct ScarecrowMacContentView: View {
             recordings.refresh()
             model.refreshMicrophonePermission()
         }
+    }
+
+    private var appearanceSettingsCard: some View {
+        ScarecrowSessionCard {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Image(systemName: "textformat.size")
+                        .foregroundStyle(Color.scarecrowAccent)
+                        .accessibilityHidden(true)
+                    Text("Appearance")
+                        .font(ScarecrowDesign.Typography.section)
+                        .foregroundStyle(Color.scarecrowTextPrimary)
+                }
+                Text("Text size applies throughout Scarecrow.")
+                    .font(ScarecrowDesign.Typography.body)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                Picker("Text size", selection: $textSizeRawValue) {
+                    ForEach(ScarecrowMacTextSize.allCases) { option in
+                        Text(option.title).tag(option.rawValue)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("scarecrow.settings.textSize")
+            }
+        }
+        .accessibilityIdentifier("scarecrow.settings.appearance")
     }
 
     @ViewBuilder
@@ -3402,29 +3451,49 @@ public struct ScarecrowMacContentView: View {
     }
 
     private var captureUtilityStrip: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                captureMetricsStrip
+                Spacer(minLength: 0)
+                captureAnnotationStrip
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                captureMetricsStrip
+                captureAnnotationStrip
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var captureMetricsStrip: some View {
         HStack(spacing: 8) {
             levelGauge("Mic", value: model.micLevel, identifier: "meter-mic")
             levelGauge("System", value: model.systemLevel, identifier: "meter-system")
             Divider().frame(height: 48)
             Text(formatElapsed(model.elapsed))
-                .font(.system(size: 18, weight: .semibold, design: .monospaced))
+                .font(.system(.headline, design: .monospaced, weight: .semibold))
                 .foregroundStyle(Color.scarecrowTextPrimary)
                 .accessibilityIdentifier("capture-elapsed")
             Text("\(model.wordCount) words")
-                .font(.system(size: 16, weight: .medium))
+                .font(.system(.body, design: .default, weight: .medium))
                 .foregroundStyle(Color.scarecrowTextSecondary)
                 .accessibilityIdentifier("word-count")
                 .frame(minWidth: 80, idealWidth: 120, maxWidth: 160)
-            Spacer(minLength: 0)
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var captureAnnotationStrip: some View {
+        HStack(spacing: 8) {
             ForEach(ScarecrowMacAnnotationEditor.allCases) { editor in
                 Button {
                     annotationEditor = editor
                 } label: {
                     VStack(spacing: 3) {
                         Image(systemName: editor.symbolName)
-                            .font(.system(size: 18, weight: .medium))
+                            .font(.system(.headline, design: .default, weight: .medium))
                         Text(editor.title)
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.system(.body, design: .default, weight: .semibold))
                     }
                     .frame(
                         minWidth: 64,
@@ -3435,7 +3504,7 @@ public struct ScarecrowMacContentView: View {
                 .accessibilityIdentifier("annotation-\(editor.rawValue)")
             }
         }
-        .fixedSize(horizontal: false, vertical: true)
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private var audioControlStrip: some View {
@@ -3710,9 +3779,11 @@ public struct ScarecrowMacContentView: View {
             }
             .frame(width: 10, height: 42)
             Text(label)
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(.body, design: .default, weight: .semibold))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
         }
-        .frame(width: 52)
+        .frame(minWidth: 96)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
         .accessibilityValue("\(Int(min(max(value, 0), 1) * 100)) percent")
@@ -3820,6 +3891,10 @@ public struct ScarecrowMacContentView: View {
 
     private func formatElapsed(_ value: Double) -> String {
         String(format: "%02d:%02d", Int(value) / 60, Int(value) % 60)
+    }
+
+    private var textSize: ScarecrowMacTextSize {
+        ScarecrowMacTextSize(rawValue: textSizeRawValue) ?? .defaultChoice
     }
 }
 

@@ -477,15 +477,17 @@ state remains visible at the trailing edge. Capture is
 transcript-first: idle shows telemetry and Name / Context / Task / Speakers /
 Notes with a prominent 112-point Start that collapses to a 64-point active
 control; the always-visible meter, timer, word-count, and metadata labels use
-15–18 point type. Recording reveals a responsive second row of audio controls;
+scalable semantic type, and Mic/System labels stay on one line. Recording reveals a responsive second row of audio controls;
 processing substitutes its Skip and Discard actions. The transcript begins
 immediately below with no bottom control band. Settings fills the desktop with
-adaptive cards that collapse naturally as the window narrows. Recordings expose a
+adaptive cards that collapse naturally as the window narrows. Its Appearance
+card persists a Standard, Large, or Extra Large text size and applies that one
+choice to Capture, Recordings, Settings, sheets, cards, and controls. Recordings expose a
 durable catalog and retry state. Nearby transfer uses authenticated paired-peer
 Bonjour with peer-to-peer links, exact durable receipts before purge, relaunch
 cleanup, and CloudKit fallback. The Mac bridge reports heartbeat liveness and a
-single degraded surface. Shared native UI tokens use a readable 17-point body
-scale and the soil/straw dark scheme.
+single degraded surface. Shared native UI tokens use scalable semantic roles
+and the soil/straw dark scheme.
 
 Native Stop acknowledges only after capture assets are durably closed, then
 keeps the runtime in `processing` while an owned worker runs the same ordered
