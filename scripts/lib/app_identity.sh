@@ -80,6 +80,27 @@ scarecrow_wait_for_bundle_exit() {
   [[ -z "$(scarecrow_running_bundle_pids "$identifier")" ]]
 }
 
+# Hide a trashed bundle's identity while retaining all of its contents for recovery.
+scarecrow_disable_bundle_metadata() {
+  local plist="$1/Contents/Info.plist"
+  local disabled="$1/Contents/Info.plist.scarecrow-disabled"
+  if [[ -f "$plist" ]]; then
+    mv "$plist" "$disabled"
+  else
+    [[ -f "$disabled" ]]
+  fi
+}
+
+scarecrow_restore_bundle_metadata() {
+  local plist="$1/Contents/Info.plist"
+  local disabled="$1/Contents/Info.plist.scarecrow-disabled"
+  if [[ -f "$disabled" ]]; then
+    mv "$disabled" "$plist"
+  else
+    [[ -f "$plist" ]]
+  fi
+}
+
 # Move one bundle to Trash without overwriting an existing Trash item.
 scarecrow_move_bundle_to_trash() {
   local app="$1" trash_dir="$2" destination basename stem suffix=0
@@ -93,6 +114,7 @@ scarecrow_move_bundle_to_trash() {
     destination="$trash_dir/$stem.scarecrow-bundle.$suffix"
   done
   mv "$app" "$destination" || return 1
+  scarecrow_disable_bundle_metadata "$destination" || return 1
   SCARECROW_TRASHED_PATH="$destination"
 }
 
@@ -107,7 +129,8 @@ scarecrow_neutralize_trash_bundles() {
     rm -f "$raw"
     return 1
   }
-  if ! find "$trash_dir" -type d \( -name '*.app' -o -name '*.app.*' \) \
+  if ! find "$trash_dir" -type d \
+    \( -name '*.app' -o -name '*.app.*' -o -name '*.scarecrow-bundle*' \) \
     -prune -print >"$raw" 2>/dev/null; then
     rm -f "$raw" "$listing"
     printf 'install.error trash scan-failed root=%s\n' "$trash_dir" >&2
@@ -124,7 +147,14 @@ scarecrow_neutralize_trash_bundles() {
     if [[ "$(scarecrow_bundle_identifier "$app")" != "$identifier" ]]; then
       continue
     fi
-    if ! scarecrow_move_bundle_to_trash "$app" "$trash_dir"; then
+    if [[ "$app" == *.scarecrow-bundle* ]]; then
+      SCARECROW_TRASHED_PATH="$app"
+      scarecrow_disable_bundle_metadata "$app" || {
+        printf 'install.error trash neutralize-failed bundle=%s\n' "$app" >&2
+        failed=1
+        break
+      }
+    elif ! scarecrow_move_bundle_to_trash "$app" "$trash_dir"; then
       printf 'install.error trash neutralize-failed bundle=%s\n' "$app" >&2
       failed=1
       break

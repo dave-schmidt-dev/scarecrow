@@ -124,9 +124,13 @@ staging="$applications_dir/.ScarecrowMac.app.install.$$"
 backup="$applications_dir/.ScarecrowMac.app.backup.$$"
 install_complete=0
 target_installed=0
+backup_metadata_disabled=0
 cleanup() {
   [[ ! -e "$staging" ]] || scarecrow_move_bundle_to_trash "$staging" "$trash_dir" >/dev/null 2>&1 || true
   if [[ -e "$backup" && "$install_complete" -eq 0 ]]; then
+    if [[ "$backup_metadata_disabled" -eq 1 ]]; then
+      scarecrow_restore_bundle_metadata "$backup" >/dev/null 2>&1 || true
+    fi
     [[ ! -e "$target" ]] || scarecrow_move_bundle_to_trash "$target" "$trash_dir" >/dev/null 2>&1 || true
     mv "$backup" "$target" 2>/dev/null || true
   elif [[ "$target_installed" -eq 1 && "$install_complete" -eq 0 && -e "$target" ]]; then
@@ -172,6 +176,15 @@ if ! scarecrow_prune_duplicate_bundles \
   "$bundle_id" "$target" "$trash_dir" "${prune_roots[@]}"; then
   status 'install.error could not move every duplicate bundle to Trash'
   exit 1
+fi
+
+if [[ -e "$backup" ]]; then
+  status 'install.neutralize previous-target'
+  scarecrow_disable_bundle_metadata "$backup" || {
+    status 'install.error could not neutralize previous target metadata'
+    exit 1
+  }
+  backup_metadata_disabled=1
 fi
 
 status 'install.register sweep'

@@ -166,6 +166,10 @@ def test_trash_neutralization_preserves_unrelated_items_and_removes_app_suffix(
         "ScarecrowMac.1.scarecrow-bundle",
     }
     assert all(".app" not in item.name for item in renamed)
+    assert all(not (item / "Contents/Info.plist").exists() for item in renamed)
+    assert all(
+        (item / "Contents/Info.plist.scarecrow-disabled").is_file() for item in renamed
+    )
     assert f"install.trash neutralized={duplicate}" in result.stderr
     assert f"install.trash neutralized={numbered_duplicate}" in result.stderr
 
@@ -219,6 +223,7 @@ def test_duplicate_bundle_pruning_preserves_keep_and_unrelated(tmp_path: Path) -
     assert all(not path.exists() for path in duplicate_paths)
     assert len(list(trash.iterdir())) == len(duplicate_paths)
     assert all(".app" not in item.name for item in trash.iterdir())
+    assert all(not (item / "Contents/Info.plist").exists() for item in trash.iterdir())
     assert str(keep) not in result.stderr
     for root in (build, native_build, derived, private_tmp, user_tmp):
         assert f"install.prune scan={root}" in result.stderr
@@ -390,10 +395,15 @@ def test_installer_happy_path_replaces_prunes_and_registers_once(
         "user-tmp-duplicate",
     } <= trashed_markers
     assert all(".app" not in item.name for item in (tmp_path / "Trash").iterdir())
+    assert all(
+        not (item / "Contents/Info.plist").exists()
+        for item in (tmp_path / "Trash").iterdir()
+    )
     assert "install.copy stage-candidate" in result.stderr
     assert f"install.prune scan={tmp_path / 'DerivedData'}" in result.stderr
     assert f"install.prune moved={derived_duplicate}" in result.stderr
     assert "install.register verify-exactly-one" in result.stderr
+    assert "install.neutralize previous-target" in result.stderr
     assert "install.trash previous-target" in result.stderr
     assert f"install.complete path={target}" in result.stderr
     assert result.stdout == ""
