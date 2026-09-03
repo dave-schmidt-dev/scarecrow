@@ -554,13 +554,6 @@ scripts/install_mac_app.sh --candidate /path/to/ScarecrowMac.app
 scripts/install_mac_app.sh --candidate /path/to/ScarecrowMac.app --replace
 ```
 
-For normal local development, build, replace the canonical app, normalize
-LaunchServices, and open the installed copy in one command:
-
-```bash
-scripts/build_install_mac_app.sh
-```
-
 The first form installs only when `/Applications/ScarecrowMac.app` is absent.
 Replacing the existing matching app requires `--replace`; a foreign bundle at
 that path is always refused. The installer verifies the
@@ -572,6 +565,13 @@ resolve exactly one copy at `/Applications/ScarecrowMac.app`. Each potentially
 slow phase reports progress on stderr. Installation changes host application
 and LaunchServices state and therefore remains an attended, owner-authorized
 step.
+
+For normal local development, build, replace the canonical app, normalize
+LaunchServices, and open the installed copy in one command:
+
+```bash
+scripts/build_install_mac_app.sh
+```
 
 #### Native logging and device diagnostics
 
