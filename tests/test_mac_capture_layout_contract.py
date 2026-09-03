@@ -74,11 +74,32 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     assert "NavigationSplitView(columnVisibility: $columnVisibility)" in source
     assert "NavigationSplitViewVisibility = .detailOnly" in source
     assert ".toolbar(removing: .sidebarToggle)" in source
+    assert ".toolbar(.hidden, for: .windowToolbar)" in source
     assert "private var destinationSwitcher: some View" in source
+    switcher_start = source.index("    private var destinationSwitcher: some View")
+    switcher_end = source.index("    private var captureScreen: some View")
+    switcher = source[switcher_start:switcher_end]
+    assert "Spacer(minLength: 24)" not in switcher
+    assert switcher.count(".frame(maxWidth: .infinity") == 3
+    assert 'accessibilityIdentifier("scarecrow.header.recorderStatus")' in switcher
     assert "List(ScarecrowDesign.Destination.allCases" not in source
     assert "ViewThatFits(in: .horizontal)" in source
     assert "VStack(spacing: 6)" in source
     assert capture.index("captureUtilityStrip") < capture.index("transcript")
+
+
+def test_settings_use_an_adaptive_desktop_grid() -> None:
+    """Settings fill desktop width and collapse to fewer columns when needed."""
+    source = MAC_SOURCE.read_text()
+    start = source.index("    private var settingsScreen: some View")
+    end = source.index("    @ViewBuilder", start)
+    settings = source[start:end]
+
+    assert "LazyVGrid(" in settings
+    assert ".adaptive(minimum: 380, maximum: 660)" in settings
+    assert "Self.settingsContentMaxWidth * 3" in settings
+    assert ".frame(maxWidth: .infinity, alignment: .leading)" in settings
+    assert "VStack(alignment: .leading, spacing: 18)" not in settings
 
 
 def test_name_is_the_fifth_metadata_editor_and_submits_when_active() -> None:

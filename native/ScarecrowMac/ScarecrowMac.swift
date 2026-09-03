@@ -2628,6 +2628,7 @@ public struct ScarecrowMacContentView: View {
         }
         .navigationSplitViewStyle(.prominentDetail)
         .toolbar(removing: .sidebarToggle)
+        .toolbar(.hidden, for: .windowToolbar)
         .preferredColorScheme(.dark)
         .frame(minWidth: 720, minHeight: 620)
         .onAppear { columnVisibility = .detailOnly }
@@ -2701,28 +2702,42 @@ public struct ScarecrowMacContentView: View {
     }
 
     private var destinationSwitcher: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 12) {
             Text("Scarecrow")
                 .font(.headline)
                 .foregroundStyle(Color.scarecrowTextPrimary)
-            Spacer(minLength: 24)
-            ForEach(Self.availableDestinations) { destination in
-                Button {
-                    selection = destination
-                } label: {
-                    Label(destination.title, systemImage: destination.symbolName)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(
-                            selection == destination ? Color.scarecrowAccent : Color.clear,
-                            in: Capsule())
-                        .foregroundStyle(
-                            selection == destination
-                                ? Color.scarecrowAccentInk : Color.scarecrowTextSecondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 6) {
+                ForEach(Self.availableDestinations) { destination in
+                    Button {
+                        selection = destination
+                    } label: {
+                        Label(destination.title, systemImage: destination.symbolName)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(
+                                selection == destination ? Color.scarecrowAccent : Color.clear,
+                                in: Capsule())
+                            .foregroundStyle(
+                                selection == destination
+                                    ? Color.scarecrowAccentInk : Color.scarecrowTextSecondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier(destination.navigationIdentifier)
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier(destination.navigationIdentifier)
             }
+            .fixedSize(horizontal: true, vertical: false)
+            .frame(maxWidth: .infinity, alignment: .center)
+
+            Label(recorderAccess.label, systemImage: recorderAccess.symbolName)
+                .font(ScarecrowDesign.Typography.eyebrow)
+                .foregroundStyle(
+                    model.connectionState == .connected
+                        ? Color.scarecrowAccent : Color.scarecrowTextSecondary)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .accessibilityIdentifier("scarecrow.header.recorderStatus")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -3071,13 +3086,22 @@ public struct ScarecrowMacContentView: View {
 
     private var settingsScreen: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            LazyVGrid(
+                columns: [
+                    GridItem(
+                        .adaptive(minimum: 380, maximum: 660),
+                        spacing: 18,
+                        alignment: .top)
+                ],
+                alignment: .leading,
+                spacing: 18
+            ) {
                 ForEach(Self.settingsCards) { card in
                     settingsCard(for: card)
                 }
             }
-            .frame(maxWidth: Self.settingsContentMaxWidth, alignment: .leading)
-            .frame(maxWidth: .infinity)
+            .frame(maxWidth: Self.settingsContentMaxWidth * 3, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(24)
         }
         .accessibilityIdentifier(ScarecrowDesign.Destination.settings.pageIdentifier)
