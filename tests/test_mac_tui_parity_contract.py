@@ -27,6 +27,18 @@ def test_mac_parity_surface_and_recovery_contract_is_present() -> None:
     assert "typedPayload" in bridge
 
 
+def test_stop_finalization_and_native_timeout_preserve_bridge_heartbeat() -> None:
+    python_bridge = (ROOT / "scarecrow/native_bridge.py").read_text(encoding="utf-8")
+    mac_bridge = (ROOT / "native/ScarecrowMac/ScarecrowBridgeClient.swift").read_text(
+        encoding="utf-8"
+    )
+    assert "target=self._finalize_stop" in python_bridge
+    assert "daemon=True" in python_bridge
+    assert "if response.ok and queued:" in python_bridge
+    assert 'case "stop", "stop_without_summary":' in mac_bridge
+    assert "durableCloseResponseTimeout" in mac_bridge
+
+
 def test_canonical_runner_registers_both_new_python_files() -> None:
     runner = (ROOT / "scripts/run_test_suite.sh").read_text(encoding="utf-8")
     assert "tests/test_mac_tui_parity_contract.py" in runner

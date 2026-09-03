@@ -759,6 +759,8 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
     /// long enough for that cold path while retaining a deterministic
     /// never-bind failure.
     public static let defaultSocketConnectTimeout: TimeInterval = 5
+    /// Finite budget for Stop to flush, synchronize, and close durable audio.
+    public static let durableCloseResponseTimeout: TimeInterval = 120
 
     public var onEvent: ((ScarecrowBridgeEvent) -> Void)?
     public var onConnectionState: ((ScarecrowBridgeConnectionState) -> Void)?
@@ -857,7 +859,14 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
     }
 
     static func responseTimeout(for command: String, defaultTimeout: TimeInterval) -> TimeInterval {
-        command == "start" ? max(defaultTimeout, 30) : defaultTimeout
+        switch command {
+        case "start":
+            return max(defaultTimeout, 30)
+        case "stop", "stop_without_summary":
+            return max(defaultTimeout, durableCloseResponseTimeout)
+        default:
+            return defaultTimeout
+        }
     }
 
     public func sendDecision(_ request: ScarecrowBridgeDecisionRequest, value: String, accepted: Bool, note: String? = nil) async throws {

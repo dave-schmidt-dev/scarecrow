@@ -149,6 +149,8 @@ class _SocketWriter:
     def send(
         self, message: Mapping[str, object], *, event_name: str | None = None
     ) -> bool:
+        if self._stop.is_set():
+            return False
         try:
             frame = encode_frame(message)
         except BridgeProtocolError:
@@ -190,6 +192,7 @@ class _SocketWriter:
             try:
                 self.conn.sendall(frame)
             except OSError:
+                self._stop.set()
                 return
 
 
@@ -249,6 +252,7 @@ class NativeBridgeServer:
         self._client_lock = threading.Lock()
         self._version: int | None = None
         self._owner_watchdog: threading.Thread | None = None
+        self._stop_finalizing = threading.Event()
 
     @property
     def endpoint(self) -> str:
@@ -415,21 +419,33 @@ class NativeBridgeServer:
             )
             return True
         if frame_type in {"command", "request"}:
-            response = self.runtime.dispatch(frame)
-            self._safe_send({"protocol": BRIDGE_PROTOCOL, **response.to_message()})
-            if response.ok and frame.get("command", frame.get("name")) in {
+            command = frame.get("command", frame.get("name"))
+            if self._stop_finalizing.is_set():
+                self._send_stop_busy(frame)
+                return True
+            if command in {
                 CommandName.STOP.value,
                 CommandName.STOP_WITHOUT_SUMMARY.value,
             }:
-                self.runtime.start_pending_postprocessing()
-            if (
-                response.ok
-                and frame.get("command", frame.get("name"))
-                == CommandName.SHUTDOWN.value
-            ):
+                writer = self._writer
+                if writer is not None:
+                    self._stop_finalizing.set()
+                    threading.Thread(
+                        target=self._finalize_stop,
+                        args=(dict(frame), writer),
+                        name="scarecrow-bridge-stop",
+                        daemon=True,
+                    ).start()
+                return True
+            response = self.runtime.dispatch(frame)
+            self._safe_send({"protocol": BRIDGE_PROTOCOL, **response.to_message()})
+            if response.ok and command == CommandName.SHUTDOWN.value:
                 self._stop.set()
             return True
         if frame_type == "decision":
+            if self._stop_finalizing.is_set():
+                self._send_stop_busy(frame)
+                return True
             body = dict(frame)
             body["command"] = CommandName.DECISION.value
             body["payload"] = (
@@ -454,6 +470,35 @@ class NativeBridgeServer:
             }
         )
         return False
+
+    def _send_stop_busy(self, frame: Mapping[str, object]) -> None:
+        """Reject command concurrency while durable Stop closure is running."""
+        request_id = frame.get("request_id", frame.get("id", ""))
+        self._safe_send(
+            {
+                "protocol": BRIDGE_PROTOCOL,
+                "version": self._version or BRIDGE_VERSION,
+                "type": "response",
+                "request_id": str(request_id),
+                "ok": False,
+                "state": self.runtime.state.value,
+                "payload": {},
+                "error_code": "busy",
+                "error": "stop finalization is in progress",
+            }
+        )
+
+    def _finalize_stop(
+        self, frame: Mapping[str, object], writer: _SocketWriter
+    ) -> None:
+        """Close capture away from the reader, then queue its durable response."""
+        try:
+            response = self.runtime.dispatch(frame)
+            queued = writer.send({"protocol": BRIDGE_PROTOCOL, **response.to_message()})
+            if response.ok and queued:
+                self.runtime.start_pending_postprocessing()
+        finally:
+            self._stop_finalizing.clear()
 
     def _on_runtime_event(self, event: RuntimeEvent) -> None:
         writer = self._writer
