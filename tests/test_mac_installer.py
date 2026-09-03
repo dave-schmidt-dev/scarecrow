@@ -208,6 +208,36 @@ exec /bin/mv "$@"
     )
 
 
+def test_duplicate_prune_keeps_accessible_results_from_partial_scan(
+    tmp_path: Path,
+) -> None:
+    build = tmp_path / "build"
+    duplicate = build / "accessible/ScarecrowMac.app"
+    keep = tmp_path / "Applications/ScarecrowMac.app"
+    trash = tmp_path / "Trash"
+    _plant_bundle(duplicate)
+    _plant_bundle(keep)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_find = bin_dir / "find"
+    fake_find.write_text(
+        f"#!/usr/bin/env bash\nprintf '%s\\n' '{duplicate}'\nexit 1\n",
+        encoding="utf-8",
+    )
+    fake_find.chmod(0o755)
+
+    result = _bash(
+        f'source "{LIBRARY}"; scarecrow_prune_duplicate_bundles '
+        f'"{BUNDLE_ID}" "{keep}" "{trash}" "{build}"',
+        env={"PATH": f"{bin_dir}:{os.environ['PATH']}"},
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert not duplicate.exists()
+    assert f"install.prune moved={duplicate}" in result.stderr
+    assert f"install.warning prune scan-partial root={build}" in result.stderr
+
+
 def test_registration_sweep_unregisters_duplicates_and_registers_target(
     tmp_path: Path,
 ) -> None:

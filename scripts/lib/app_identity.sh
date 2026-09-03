@@ -96,20 +96,30 @@ scarecrow_move_bundle_to_trash() {
 
 # Move exact-identifier bundles under the supplied roots to Trash, preserving keep.
 scarecrow_prune_duplicate_bundles() {
-  local identifier="$1" keep="$2" trash_dir="$3" root app listing failed
+  local identifier="$1" keep="$2" trash_dir="$3" root app raw listing failed scan_partial
   shift 3
   for root in "$@"; do
     printf 'install.prune scan=%s\n' "$root" >&2
     [[ -d "$root" ]] || continue
-    listing="$(mktemp "${TMPDIR:-/tmp}/scarecrow-app-bundles.XXXXXX")" || {
+    raw="$(mktemp "${TMPDIR:-/tmp}/scarecrow-app-bundles-raw.XXXXXX")" || {
       printf 'install.error prune scan-failed root=%s reason=temporary-list\n' "$root" >&2
       return 1
     }
-    if ! (set -o pipefail; find "$root" -type d -name '*.app' -prune -print 2>/dev/null | sort >"$listing"); then
-      printf 'install.error prune scan-failed root=%s reason=unreadable\n' "$root" >&2
-      rm -f "$listing"
+    listing="$(mktemp "${TMPDIR:-/tmp}/scarecrow-app-bundles.XXXXXX")" || {
+      rm -f "$raw"
+      printf 'install.error prune scan-failed root=%s reason=temporary-list\n' "$root" >&2
+      return 1
+    }
+    scan_partial=0
+    if ! find "$root" -type d -name '*.app' -prune -print >"$raw" 2>/dev/null; then
+      scan_partial=1
+    fi
+    if ! sort "$raw" >"$listing"; then
+      rm -f "$raw" "$listing"
+      printf 'install.error prune scan-failed root=%s reason=list-storage\n' "$root" >&2
       return 1
     fi
+    rm -f "$raw"
     failed=0
     while IFS= read -r app; do
       [[ -n "$app" && -d "$app" ]] || continue
@@ -130,6 +140,9 @@ scarecrow_prune_duplicate_bundles() {
     done <"$listing"
     rm -f "$listing"
     ((failed == 0)) || return 1
+    if ((scan_partial == 1)); then
+      printf 'install.warning prune scan-partial root=%s\n' "$root" >&2
+    fi
   done
 }
 
