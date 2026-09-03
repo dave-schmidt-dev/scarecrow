@@ -123,6 +123,25 @@ def test_idle_start_is_primary_and_active_control_is_compact() -> None:
     assert ".animation(.easeInOut(duration: 0.2), value: isIdleStart)" in control
 
 
+def test_idle_capture_control_labels_do_not_use_caption_type() -> None:
+    """Every always-visible Capture control label has an explicit readable size."""
+    source = MAC_SOURCE.read_text()
+    utility_start = source.index("    private var captureUtilityStrip")
+    utility_end = source.index("    private var audioControlStrip", utility_start)
+    utility = source[utility_start:utility_end]
+    gauge_start = source.index("    private func levelGauge")
+    gauge_end = source.index("    private func annotationEditorSheet", gauge_start)
+    gauge = source[gauge_start:gauge_end]
+
+    assert ".font(.caption)" not in utility
+    assert ".font(.caption2)" not in utility
+    assert ".font(.caption2)" not in gauge
+    assert ".font(.system(size: 18, weight: .semibold, design: .monospaced))" in utility
+    assert ".font(.system(size: 16, weight: .medium))" in utility
+    assert utility.count(".font(.system(size: 15, weight: .semibold))") == 1
+    assert ".font(.system(size: 15, weight: .semibold))" in gauge
+
+
 def test_name_is_the_fifth_metadata_editor_and_submits_when_active() -> None:
     """Name follows the existing metadata workflow and retains the start payload."""
     source = MAC_SOURCE.read_text()

@@ -476,7 +476,8 @@ Scarecrow mark and product name lead, destinations stay centered, and recorder
 state remains visible at the trailing edge. Capture is
 transcript-first: idle shows telemetry and Name / Context / Task / Speakers /
 Notes with a prominent 112-point Start that collapses to a 64-point active
-control; recording reveals a responsive second row of audio controls;
+control; the always-visible meter, timer, word-count, and metadata labels use
+15–18 point type. Recording reveals a responsive second row of audio controls;
 processing substitutes its Skip and Discard actions. The transcript begins
 immediately below with no bottom control band. Settings fills the desktop with
 adaptive cards that collapse naturally as the window narrows. Recordings expose a

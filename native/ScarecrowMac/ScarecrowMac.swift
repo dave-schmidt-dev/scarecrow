@@ -3407,11 +3407,11 @@ public struct ScarecrowMacContentView: View {
             levelGauge("System", value: model.systemLevel, identifier: "meter-system")
             Divider().frame(height: 48)
             Text(formatElapsed(model.elapsed))
-                .font(.system(.body, design: .monospaced))
+                .font(.system(size: 18, weight: .semibold, design: .monospaced))
                 .foregroundStyle(Color.scarecrowTextPrimary)
                 .accessibilityIdentifier("capture-elapsed")
             Text("\(model.wordCount) words")
-                .font(.caption)
+                .font(.system(size: 16, weight: .medium))
                 .foregroundStyle(Color.scarecrowTextSecondary)
                 .accessibilityIdentifier("word-count")
                 .frame(minWidth: 80, idealWidth: 120, maxWidth: 160)
@@ -3422,10 +3422,12 @@ public struct ScarecrowMacContentView: View {
                 } label: {
                     VStack(spacing: 3) {
                         Image(systemName: editor.symbolName)
-                        Text(editor.title).font(.caption2)
+                            .font(.system(size: 18, weight: .medium))
+                        Text(editor.title)
+                            .font(.system(size: 15, weight: .semibold))
                     }
                     .frame(
-                        minWidth: ScarecrowDesign.Metrics.minimumHitTarget,
+                        minWidth: 64,
                         minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
                 }
                 .buttonStyle(.plain)
@@ -3707,9 +3709,10 @@ public struct ScarecrowMacContentView: View {
                 }
             }
             .frame(width: 10, height: 42)
-            Text(label).font(.caption2)
+            Text(label)
+                .font(.system(size: 15, weight: .semibold))
         }
-        .frame(width: 42)
+        .frame(width: 52)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
         .accessibilityValue("\(Int(min(max(value, 0), 1) * 100)) percent")
