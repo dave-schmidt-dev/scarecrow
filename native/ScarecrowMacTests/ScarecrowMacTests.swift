@@ -177,6 +177,36 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(bridge.commands.map(\.name), ["start"])
     }
 
+    func testMicrophonePermissionStatesHaveTruthfulSettingsPresentation() {
+        XCTAssertEqual(ScarecrowMacMicrophonePermissionState.allowed.label, "Allowed")
+        XCTAssertEqual(ScarecrowMacMicrophonePermissionState.notRequested.label, "Not requested")
+        XCTAssertEqual(ScarecrowMacMicrophonePermissionState.denied.label, "Denied")
+        XCTAssertTrue(ScarecrowMacMicrophonePermissionState.denied.detail.contains("System Settings"))
+        XCTAssertEqual(
+            ScarecrowMacContentView.systemAudioPermissionGuidance,
+            "macOS requests System Audio Recording when the first tap-backed recording starts.")
+    }
+
+    func testSettingsMicrophoneRequestRefreshesPermissionWithoutStarting() async {
+        let bridge = FakeBridge()
+        let permission = FakeMicrophonePermission(
+            state: .notRequested, requestedState: .allowed)
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge, microphonePermission: permission)
+
+        model.requestMicrophonePermission()
+        XCTAssertTrue(model.isRequestingMicrophonePermission)
+        await waitForPermission(on: permission)
+        for _ in 0..<100 where model.isRequestingMicrophonePermission {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(model.microphonePermissionState, .allowed)
+        XCTAssertFalse(model.isRequestingMicrophonePermission)
+        XCTAssertEqual(permission.requestCount, 1)
+        XCTAssertFalse(bridge.commands.contains { $0.name == "start" })
+    }
+
     private func waitForStart(on bridge: FakeBridge) async {
         for _ in 0..<100 {
             if bridge.commands.contains(where: { $0.name == "start" }) { return }
@@ -898,14 +928,27 @@ private final class FakeBridge: ScarecrowBridgeServing {
 
 @MainActor
 private final class FakeMicrophonePermission: ScarecrowMacMicrophonePermissionProviding {
-    let granted: Bool
+    private(set) var recordingPermission: ScarecrowMacMicrophonePermissionState
+    let requestedState: ScarecrowMacMicrophonePermissionState
     private(set) var requestCount = 0
 
-    init(granted: Bool) { self.granted = granted }
+    init(granted: Bool) {
+        recordingPermission = granted ? .allowed : .denied
+        requestedState = recordingPermission
+    }
+
+    init(
+        state: ScarecrowMacMicrophonePermissionState,
+        requestedState: ScarecrowMacMicrophonePermissionState
+    ) {
+        recordingPermission = state
+        self.requestedState = requestedState
+    }
 
     func requestRecordingPermission() async -> Bool {
         requestCount += 1
-        return granted
+        recordingPermission = requestedState
+        return requestedState == .allowed
     }
 }
 

@@ -785,23 +785,61 @@ public final class LiveScarecrowMacAccountProvider: ScarecrowMacAccountProviding
 
 @MainActor
 public protocol ScarecrowMacMicrophonePermissionProviding: AnyObject {
+    var recordingPermission: ScarecrowMacMicrophonePermissionState { get }
     func requestRecordingPermission() async -> Bool
+}
+
+public enum ScarecrowMacMicrophonePermissionState: Equatable {
+    case allowed
+    case notRequested
+    case denied
+
+    public var label: String {
+        switch self {
+        case .allowed: "Allowed"
+        case .notRequested: "Not requested"
+        case .denied: "Denied"
+        }
+    }
+
+    public var detail: String {
+        switch self {
+        case .allowed: "Scarecrow can use this Mac’s microphone."
+        case .notRequested: "Allow microphone access before recording."
+        case .denied: "Microphone access is off. Allow Scarecrow in System Settings."
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .allowed: "checkmark.circle"
+        case .notRequested: "mic.badge.plus"
+        case .denied: "mic.slash"
+        }
+    }
 }
 
 @MainActor
 public final class LiveScarecrowMacMicrophonePermissionProvider: ScarecrowMacMicrophonePermissionProviding {
     public init() {}
 
-    public func requestRecordingPermission() async -> Bool {
+    public var recordingPermission: ScarecrowMacMicrophonePermissionState {
         switch AVAudioApplication.shared.recordPermission {
-        case .granted:
+        case .granted: .allowed
+        case .undetermined: .notRequested
+        case .denied: .denied
+        @unknown default: .denied
+        }
+    }
+
+    public func requestRecordingPermission() async -> Bool {
+        switch recordingPermission {
+        case .allowed:
             return true
         case .denied:
             return false
-        case .undetermined:
+        case .notRequested:
             return await AVAudioApplication.requestRecordPermission()
-        @unknown default:
-            return false
         }
     }
 }
@@ -867,6 +905,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public private(set) var systemGain = "normal"
     @Published public private(set) var processingProgress: String?
     @Published public private(set) var isRequestingMicrophonePermission = false
+    @Published public private(set) var microphonePermissionState: ScarecrowMacMicrophonePermissionState
     @Published public private(set) var isAwaitingSummaryRevision = false
     @Published public var speakerRecallNotice: String?
 
@@ -887,6 +926,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     ) {
         self.bridge = bridge
         self.microphonePermission = microphonePermission
+        microphonePermissionState = microphonePermission.recordingPermission
         bridge.onConnectionState = { [weak self] state in self?.apply(connection: state) }
         bridge.onEvent = { [weak self] event in self?.apply(event: event) }
     }
@@ -932,27 +972,44 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         Task { await bridge.connect() }
     }
 
+    public func refreshMicrophonePermission() {
+        microphonePermissionState = microphonePermission.recordingPermission
+    }
+
+    public func requestMicrophonePermission() {
+        guard microphonePermissionState == .notRequested,
+              !isRequestingMicrophonePermission else { return }
+        requestMicrophonePermission(startPayload: nil)
+    }
+
     public func start() {
         guard canStart else { return }
+        let payload = sessionName.isEmpty ? [:] : ["session_name": sessionName]
+        requestMicrophonePermission(startPayload: payload)
+    }
+
+    private func requestMicrophonePermission(startPayload: [String: String]?) {
         isRequestingMicrophonePermission = true
         errorMessage = nil
         status = "Requesting microphone access…"
-        let payload = sessionName.isEmpty ? [:] : ["session_name": sessionName]
         Task { @MainActor [weak self] in
             guard let self else { return }
             let granted = await microphonePermission.requestRecordingPermission()
             guard !Task.isCancelled else { return }
             isRequestingMicrophonePermission = false
+            refreshMicrophonePermission()
             guard granted else {
                 status = "Microphone access required"
                 errorMessage = "Microphone access is required to record. Allow Scarecrow in System Settings, then try again."
                 return
             }
+            status = "Microphone access allowed"
+            guard let startPayload else { return }
             guard connectionState == .connected,
                   [.idle, .stopped, .discarded].contains(runtimeState) else {
                 return
             }
-            command("start", payload: payload)
+            command("start", payload: startPayload)
         }
     }
     public func pause() { command("pause") }
@@ -2462,6 +2519,8 @@ public struct ScarecrowMacContentView: View {
         "scarecrow.artifact-viewer.footer"
     public static let artifactViewerDismissIdentifier =
         "scarecrow.artifact-viewer.footer.done"
+    public static let systemAudioPermissionGuidance =
+        "macOS requests System Audio Recording when the first tap-backed recording starts."
 
     public static func artifactButtonIdentifier(
         sessionID: String,
@@ -2531,6 +2590,7 @@ public struct ScarecrowMacContentView: View {
         .task { await model.connect() }
         .onChange(of: scenePhase, initial: true) { _, phase in
             nearby.setForegroundEligible(phase == .active)
+            if phase == .active { model.refreshMicrophonePermission() }
         }
         .onDisappear { model.disconnect() }
         .alert("Discard this recording?", isPresented: $confirmsDiscard) {
@@ -2876,6 +2936,7 @@ public struct ScarecrowMacContentView: View {
         .onAppear {
             nearby.refresh()
             recordings.refresh()
+            model.refreshMicrophonePermission()
         }
     }
 
@@ -2951,6 +3012,34 @@ public struct ScarecrowMacContentView: View {
                     symbolName: recorderAccess.symbolName,
                     identifier: "scarecrow.recorderStatus")
                 ScarecrowMacAccessRow(
+                    label: "Microphone: \(model.microphonePermissionState.label)",
+                    detail: model.microphonePermissionState.detail,
+                    symbolName: model.microphonePermissionState.symbolName,
+                    identifier: "scarecrow.settings.microphonePermission")
+                if model.isRequestingMicrophonePermission {
+                    ProgressView("Requesting microphone access…")
+                        .accessibilityIdentifier("scarecrow.settings.microphonePermission-progress")
+                } else if model.microphonePermissionState == .notRequested {
+                    Button("Allow Microphone") { model.requestMicrophonePermission() }
+                        .buttonStyle(.borderedProminent)
+                        .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+                        .accessibilityIdentifier("scarecrow.settings.microphonePermission-allow")
+                } else if model.microphonePermissionState == .denied {
+                    Button("Open System Settings") { openSystemSettings() }
+                        .buttonStyle(.bordered)
+                        .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+                        .accessibilityIdentifier("scarecrow.settings.microphonePermission-settings")
+                }
+                ScarecrowMacAccessRow(
+                    label: "System Audio Recording",
+                    detail: Self.systemAudioPermissionGuidance,
+                    symbolName: "speaker.wave.2.circle",
+                    identifier: "scarecrow.settings.systemAudioPermission")
+                Button("Open System Settings") { openSystemSettings() }
+                    .buttonStyle(.bordered)
+                    .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+                    .accessibilityIdentifier("scarecrow.settings.systemAudioPermission-settings")
+                ScarecrowMacAccessRow(
                     label: captureAccess.label,
                     detail: captureAccess.detail,
                     symbolName: captureAccess.symbolName,
@@ -2987,20 +3076,26 @@ public struct ScarecrowMacContentView: View {
 
     private var captureAccess: (label: String, detail: String, symbolName: String) {
         guard model.connectionState == .connected else {
-            return ("UNAVAILABLE", "Capture input becomes available when the local recorder connects.", "mic.slash")
+            return ("UNAVAILABLE", "Recorder runtime becomes available when the local recorder connects.", "bolt.slash")
         }
         switch model.runtimeState {
         case .recording:
-            return ("ACTIVE", "Microphone and system audio capture are active.", "waveform.circle.fill")
+            return ("ACTIVE", "Recorder runtime is capturing audio.", "waveform.circle.fill")
         case .paused:
-            return ("PAUSED", "Capture input is paused.", "pause.circle")
+            return ("PAUSED", "Recorder runtime is paused.", "pause.circle")
         case .processing:
-            return ("PROCESSING", "Capture input is finishing the current recording.", "arrow.triangle.2.circlepath")
+            return ("PROCESSING", "Recorder runtime is finishing the current recording.", "arrow.triangle.2.circlepath")
         case .error:
-            return ("NEEDS ACTION", model.errorMessage ?? "Capture input needs attention.", "exclamationmark.triangle")
+            return ("NEEDS ACTION", model.errorMessage ?? "Recorder runtime needs attention.", "exclamationmark.triangle")
         case .idle, .stopped, .discarded:
-            return ("READY", "Microphone and system audio capture are ready.", "checkmark.circle")
+            return ("READY", "Recorder runtime is ready to start.", "checkmark.circle")
         }
+    }
+
+    private func openSystemSettings() {
+        guard let settingsURL = NSWorkspace.shared.urlForApplication(
+            withBundleIdentifier: "com.apple.systempreferences") else { return }
+        NSWorkspace.shared.open(settingsURL)
     }
 
     private func settingsCardTitle(_ card: ScarecrowDesign.SettingsCard) -> some View {
