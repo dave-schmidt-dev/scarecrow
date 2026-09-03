@@ -35,6 +35,7 @@ run_pytest() {
 # --- Run all test files in parallel ---
 TEST_FILES=(
   tests/test_mac_installer.py
+  tests/test_build_install_mac_app.py
   tests/test_native_mvp_contract.py
   tests/test_mac_capture_layout_contract.py
   tests/test_native_runtime.py

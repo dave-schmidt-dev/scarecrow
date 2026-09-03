@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+xcodebuild_command="${SCARECROW_XCODEBUILD:-xcodebuild}"
+installer="${SCARECROW_MAC_INSTALLER:-$repo_root/scripts/install_mac_app.sh}"
+open_command="${SCARECROW_OPEN:-open}"
+temp_parent="${SCARECROW_MAC_TEMP_PARENT:-/private/tmp}"
+
+status() { printf 'mac-deploy.%s\n' "$*" >&2; }
+
+if (($# > 0)); then
+  status 'error this command takes no arguments'
+  exit 2
+fi
+
+for dependency in "$xcodebuild_command" "$installer" "$open_command"; do
+  if [[ "$dependency" == */* ]]; then
+    [[ -x "$dependency" ]] || {
+      status "error dependency is not executable: $dependency"
+      exit 1
+    }
+  else
+    command -v "$dependency" >/dev/null 2>&1 || {
+      status "error dependency is unavailable: $dependency"
+      exit 1
+    }
+  fi
+done
+
+[[ -d "$temp_parent" && -w "$temp_parent" ]] || {
+  status "error temporary parent is unavailable: $temp_parent"
+  exit 1
+}
+
+candidate_root="$(mktemp -d "$temp_parent/scarecrow-mac-install.XXXXXX")"
+cleanup() {
+  case "$candidate_root" in
+    "$temp_parent"/scarecrow-mac-install.*)
+      rm -rf -- "$candidate_root"
+      ;;
+  esac
+}
+trap cleanup EXIT INT TERM
+
+candidate="$candidate_root/ScarecrowMac.app"
+status 'build start'
+"$xcodebuild_command" build -quiet \
+  -project "$repo_root/native/ScarecrowMVP.xcodeproj" \
+  -target ScarecrowMac \
+  -configuration Debug \
+  "CONFIGURATION_BUILD_DIR=$candidate_root"
+[[ -d "$candidate" ]] || {
+  status 'error build completed without ScarecrowMac.app'
+  exit 1
+}
+status 'build complete'
+
+status 'install start'
+SCARECROW_DERIVED_DATA_ROOT="$candidate_root/.skip-derived-data" \
+SCARECROW_PRIVATE_TMP_ROOT="$candidate_root/.skip-private-tmp" \
+SCARECROW_USER_TEMP_ROOT="$candidate_root/.skip-user-temp" \
+  "$installer" --candidate "$candidate" --replace
+status 'install complete'
+
+status 'launch canonical'
+"$open_command" -b com.zerodelta.scarecrow.mac
+status 'complete'
