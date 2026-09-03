@@ -167,11 +167,11 @@ public enum ScarecrowDesign: Sendable {
 
     #if canImport(SwiftUI)
     public enum Typography {
-        public static let display = Font.system(size: 32, weight: .semibold)
-        public static let section = Font.system(size: 17, weight: .semibold)
-        public static let body = Font.system(size: 15, weight: .regular, design: .default)
-        public static let eyebrow = Font.system(size: 11, weight: .bold, design: .monospaced)
-        public static let metric = Font.system(size: 34, weight: .medium, design: .monospaced)
+        public static let display = Font.system(size: 36, weight: .semibold)
+        public static let section = Font.system(size: 20, weight: .semibold)
+        public static let body = Font.system(size: 17, weight: .regular, design: .default)
+        public static let eyebrow = Font.system(size: 13, weight: .bold, design: .monospaced)
+        public static let metric = Font.system(size: 38, weight: .medium, design: .monospaced)
     }
     #endif
 }

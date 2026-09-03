@@ -2630,6 +2630,7 @@ public struct ScarecrowMacContentView: View {
         .toolbar(removing: .sidebarToggle)
         .toolbar(.hidden, for: .windowToolbar)
         .preferredColorScheme(.dark)
+        .dynamicTypeSize(.xLarge)
         .frame(minWidth: 720, minHeight: 620)
         .onAppear { columnVisibility = .detailOnly }
         .task { await model.connect() }
@@ -2703,9 +2704,16 @@ public struct ScarecrowMacContentView: View {
 
     private var destinationSwitcher: some View {
         HStack(spacing: 12) {
-            Text("Scarecrow")
-                .font(.headline)
-                .foregroundStyle(Color.scarecrowTextPrimary)
+            HStack(spacing: 10) {
+                Image("BrandMark")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 36, height: 36)
+                    .accessibilityHidden(true)
+                Text("Scarecrow")
+                    .font(ScarecrowDesign.Typography.section)
+                    .foregroundStyle(Color.scarecrowTextPrimary)
+            }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 6) {
@@ -2852,6 +2860,8 @@ public struct ScarecrowMacContentView: View {
 
     private func recordingControl(accessibilityIdentifier: String) -> some View {
         let isEnabled = model.canStart || model.canStop
+        let isIdleStart = model.canStart && !model.canStop
+        let controlDiameter: CGFloat = isIdleStart ? 112 : 64
         let foreground = isEnabled
             ? (model.canStop ? Color.scarecrowAccentInk : Color.scarecrowTextPrimary)
             : Color.scarecrowDisabledForeground
@@ -2870,9 +2880,11 @@ public struct ScarecrowMacContentView: View {
         } label: {
             VStack(spacing: 2) {
                 Image(systemName: model.canStop ? "stop.fill" : "record.circle")
-                    .font(.system(size: 18, weight: .bold))
+                    .font(.system(size: isIdleStart ? 30 : 20, weight: .bold))
                 Text(model.canStop ? "Stop" : "Start")
-                    .font(ScarecrowDesign.Typography.eyebrow)
+                    .font(isIdleStart
+                        ? .system(size: 16, weight: .bold)
+                        : ScarecrowDesign.Typography.eyebrow)
                 if model.canStop {
                     Text(formatElapsed(model.elapsed))
                         .font(.caption2.monospacedDigit())
@@ -2880,14 +2892,15 @@ public struct ScarecrowMacContentView: View {
                 }
             }
             .foregroundStyle(foreground)
-            .frame(width: 58, height: 58)
+            .frame(width: controlDiameter, height: controlDiameter)
             .background(background)
             .clipShape(Circle())
             .overlay(Circle().stroke(border, lineWidth: 2))
         }
         .buttonStyle(.plain)
         .disabled(!isEnabled)
-        .frame(minWidth: 58, minHeight: 58)
+        .frame(minWidth: controlDiameter, minHeight: controlDiameter)
+        .animation(.easeInOut(duration: 0.2), value: isIdleStart)
         .accessibilityIdentifier(accessibilityIdentifier)
         .accessibilityLabel(accessibilityLabel)
     }
@@ -3829,5 +3842,6 @@ struct ScarecrowMacApp: App {
                 ScarecrowMacContentView(model: recorder)
             }
         }
+        .windowStyle(.hiddenTitleBar)
     }
 }

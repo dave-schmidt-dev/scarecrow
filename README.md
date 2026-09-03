@@ -470,18 +470,20 @@ transfer, import, or CloudKit receipts.
 The native clients now use the reviewed adaptive shell. Both clients expose
 Capture, Recordings, and Settings, with microphone/access and nearby pairing
 consolidated under Settings on iPhone and local-library controls under Settings
-on Mac. A balanced three-zone header replaces the permanent sidebar and its
-system toolbar affordance: product identity leads, destinations stay centered,
-and recorder state remains visible at the trailing edge. Capture is
+on Mac. A balanced three-zone header fills the hidden-titlebar window: the
+Scarecrow mark and product name lead, destinations stay centered, and recorder
+state remains visible at the trailing edge. Capture is
 transcript-first: idle shows telemetry and Name / Context / Task / Speakers /
-Notes with Start; recording reveals a responsive second row of audio controls;
+Notes with a prominent 112-point Start that collapses to a 64-point active
+control; recording reveals a responsive second row of audio controls;
 processing substitutes its Skip and Discard actions. The transcript begins
 immediately below with no bottom control band. Settings fills the desktop with
 adaptive cards that collapse naturally as the window narrows. Recordings expose a
 durable catalog and retry state. Nearby transfer uses authenticated paired-peer
 Bonjour with peer-to-peer links, exact durable receipts before purge, relaunch
 cleanup, and CloudKit fallback. The Mac bridge reports heartbeat liveness and a
-single degraded surface. Shared native UI tokens are the soil/straw dark scheme.
+single degraded surface. Shared native UI tokens use a readable 17-point body
+scale and the soil/straw dark scheme.
 
 Native Stop acknowledges only after capture assets are durably closed, then
 keeps the runtime in `processing` while an owned worker runs the same ordered

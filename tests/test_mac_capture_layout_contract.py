@@ -81,7 +81,11 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     switcher = source[switcher_start:switcher_end]
     assert "Spacer(minLength: 24)" not in switcher
     assert switcher.count(".frame(maxWidth: .infinity") == 3
+    assert 'Image("BrandMark")' in switcher
+    assert ".frame(width: 36, height: 36)" in switcher
     assert 'accessibilityIdentifier("scarecrow.header.recorderStatus")' in switcher
+    assert ".windowStyle(.hiddenTitleBar)" in source
+    assert ".dynamicTypeSize(.xLarge)" in source
     assert "List(ScarecrowDesign.Destination.allCases" not in source
     assert "ViewThatFits(in: .horizontal)" in source
     assert "VStack(spacing: 6)" in source
@@ -100,6 +104,19 @@ def test_settings_use_an_adaptive_desktop_grid() -> None:
     assert "Self.settingsContentMaxWidth * 3" in settings
     assert ".frame(maxWidth: .infinity, alignment: .leading)" in settings
     assert "VStack(alignment: .leading, spacing: 18)" not in settings
+
+
+def test_idle_start_is_primary_and_active_control_is_compact() -> None:
+    """Start dominates the idle rail, then collapses once capture begins."""
+    source = MAC_SOURCE.read_text()
+    start = source.index("    private func recordingControl")
+    end = source.index("    private var recordingsScreen", start)
+    control = source[start:end]
+
+    assert "let isIdleStart = model.canStart && !model.canStop" in control
+    assert "let controlDiameter: CGFloat = isIdleStart ? 112 : 64" in control
+    assert ".frame(width: controlDiameter, height: controlDiameter)" in control
+    assert ".animation(.easeInOut(duration: 0.2), value: isIdleStart)" in control
 
 
 def test_name_is_the_fifth_metadata_editor_and_submits_when_active() -> None:
