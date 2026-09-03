@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# Identity-safe helpers for installing the Scarecrow Mac application.
+
+scarecrow_bundle_identifier() {
+  local app="$1"
+  /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \
+    "$app/Contents/Info.plist" 2>/dev/null || true
+}
+
+scarecrow_same_path() {
+  local left="$1" right="$2" left_dir right_dir
+  [[ "$left" == "$right" ]] && return 0
+  [[ -e "$left" && -e "$right" ]] || return 1
+  left_dir="$(cd "$(dirname "$left")" 2>/dev/null && pwd -P)/$(basename "$left")" || return 1
+  right_dir="$(cd "$(dirname "$right")" 2>/dev/null && pwd -P)/$(basename "$right")" || return 1
+  [[ "$left_dir" == "$right_dir" ]]
+}
+
+# Print top-level app bundles under a destination that claim identifier, except keep.
+scarecrow_conflicting_bundles() {
+  local dir="$1" identifier="$2" keep="${3:-}" app
+  [[ -d "$dir" ]] || return 0
+  while IFS= read -r app; do
+    [[ -n "$app" ]] || continue
+    if [[ -n "$keep" ]] && scarecrow_same_path "$app" "$keep"; then
+      continue
+    fi
+    if [[ "$(scarecrow_bundle_identifier "$app")" == "$identifier" ]]; then
+      printf '%s\n' "$app"
+    fi
+  done < <(find "$dir" -maxdepth 3 -type d -name '*.app' -prune -print 2>/dev/null | sort)
+}
+
+scarecrow_lsregister() {
+  if [[ -n "${SCARECROW_LSREGISTER:-}" ]]; then
+    printf '%s\n' "$SCARECROW_LSREGISTER"
+  else
+    printf '%s\n' \
+      '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister'
+  fi
+}
+
+# Print the unique LaunchServices paths registered for identifier.
+scarecrow_registered_bundle_paths() {
+  local identifier="$1" lsregister
+  lsregister="$(scarecrow_lsregister)"
+  [[ -x "$lsregister" ]] || return 1
+  "$lsregister" -dump 2>/dev/null | awk '
+    /^-{20,}$/ { if (id != "" && path != "") print id "\t" path; id=""; path=""; next }
+    /^identifier:[[:space:]]+/ { if (id == "") { sub(/^identifier:[[:space:]]+/, ""); id=$0 } next }
+    /^path:[[:space:]]+/ {
+      if (path == "") { sub(/^path:[[:space:]]+/, ""); sub(/ \(0x[0-9a-fA-F]+\)$/, ""); path=$0 }
+      next
+    }
+    END { if (id != "" && path != "") print id "\t" path }
+  ' | awk -F '\t' -v want="$identifier" '$1 == want { print $2 }' | sort -u
+}
+
+# Print PIDs whose executable is inside an app bundle with identifier.
+scarecrow_running_bundle_pids() {
+  local identifier="$1" pid path app
+  while read -r pid path; do
+    [[ -n "$pid" && "$path" == *.app/Contents/MacOS/* ]] || continue
+    app="${path%%.app/Contents/MacOS/*}.app"
+    if [[ "$(scarecrow_bundle_identifier "$app")" == "$identifier" ]]; then
+      printf '%s\n' "$pid"
+    fi
+  done < <(ps -axo pid=,comm= 2>/dev/null || true)
+}
+
+scarecrow_wait_for_bundle_exit() {
+  local identifier="$1" seconds="${2:-5}" polls
+  polls=$((seconds * 2))
+  ((polls > 0)) || polls=1
+  while ((polls > 0)); do
+    [[ -n "$(scarecrow_running_bundle_pids "$identifier")" ]] || return 0
+    sleep 0.5
+    polls=$((polls - 1))
+  done
+  [[ -z "$(scarecrow_running_bundle_pids "$identifier")" ]]
+}
+
+# Move one bundle to Trash without overwriting an existing Trash item.
+scarecrow_move_bundle_to_trash() {
+  local app="$1" trash_dir="$2" destination suffix=0
+  SCARECROW_TRASHED_PATH=''
+  mkdir -p "$trash_dir" || return 1
+  destination="$trash_dir/$(basename "$app")"
+  while [[ -e "$destination" ]]; do
+    suffix=$((suffix + 1))
+    destination="$trash_dir/$(basename "$app").$suffix"
+  done
+  mv "$app" "$destination" || return 1
+  SCARECROW_TRASHED_PATH="$destination"
+}
+
+# Move exact-identifier bundles under the supplied roots to Trash, preserving keep.
+scarecrow_prune_duplicate_bundles() {
+  local identifier="$1" keep="$2" trash_dir="$3" root app listing failed
+  shift 3
+  for root in "$@"; do
+    printf 'install.prune scan=%s\n' "$root" >&2
+    [[ -d "$root" ]] || continue
+    listing="$(mktemp "${TMPDIR:-/tmp}/scarecrow-app-bundles.XXXXXX")" || {
+      printf 'install.error prune scan-failed root=%s reason=temporary-list\n' "$root" >&2
+      return 1
+    }
+    if ! (set -o pipefail; find "$root" -type d -name '*.app' -prune -print 2>/dev/null | sort >"$listing"); then
+      printf 'install.error prune scan-failed root=%s reason=unreadable\n' "$root" >&2
+      rm -f "$listing"
+      return 1
+    fi
+    failed=0
+    while IFS= read -r app; do
+      [[ -n "$app" && -d "$app" ]] || continue
+      if scarecrow_same_path "$app" "$keep"; then
+        continue
+      fi
+      if [[ "$(scarecrow_bundle_identifier "$app")" != "$identifier" ]]; then
+        continue
+      fi
+      if ! scarecrow_move_bundle_to_trash "$app" "$trash_dir"; then
+        printf 'install.error prune move-failed root=%s bundle=%s trash=%s\n' \
+          "$root" "$app" "$trash_dir" >&2
+        failed=1
+        break
+      fi
+      printf 'install.prune moved=%s trash=%s\n' \
+        "$app" "$SCARECROW_TRASHED_PATH" >&2
+    done <"$listing"
+    rm -f "$listing"
+    ((failed == 0)) || return 1
+  done
+}
+
+# Unregister every other record, then force-register keep.
+scarecrow_sweep_registrations() {
+  local identifier="$1" keep="$2" lsregister path
+  lsregister="$(scarecrow_lsregister)"
+  [[ -x "$lsregister" ]] || return 1
+  while IFS= read -r path; do
+    [[ -n "$path" ]] || continue
+    if scarecrow_same_path "$path" "$keep"; then
+      continue
+    fi
+    "$lsregister" -u "$path" >/dev/null 2>&1 || true
+  done < <(scarecrow_registered_bundle_paths "$identifier")
+  "$lsregister" -f "$keep" >/dev/null 2>&1
+}

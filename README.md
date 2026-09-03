@@ -543,6 +543,25 @@ Every native `xcodebuild` invocation must include
 `-project native/ScarecrowMVP.xcodeproj`. Signing, entitlements, Production,
 TestFlight, and physical-device acceptance remain separate owner gates.
 
+#### Install a signed Mac candidate
+
+Use the repository installer for an already-built, signed candidate:
+
+```bash
+scripts/install_mac_app.sh --candidate /path/to/ScarecrowMac.app
+scripts/install_mac_app.sh --candidate /path/to/ScarecrowMac.app --replace
+```
+
+The first form installs only when `/Applications/ScarecrowMac.app` is absent.
+Replacing the existing matching app requires `--replace`; a foreign bundle at
+that path is always refused. The installer verifies the
+`com.zerodelta.scarecrow.mac` identity and signature, stops running copies by
+bundle identity, moves duplicate build products from repository, DerivedData,
+and temporary build roots to Trash, then makes LaunchServices resolve exactly
+one copy at `/Applications/ScarecrowMac.app`. Each potentially slow phase
+reports progress on stderr. Installation changes host application and
+LaunchServices state and therefore remains an attended, owner-authorized step.
+
 #### Native logging and device diagnostics
 
 `ScarecrowShared/ScarecrowLog.swift` is the log both clients use. Each app calls
