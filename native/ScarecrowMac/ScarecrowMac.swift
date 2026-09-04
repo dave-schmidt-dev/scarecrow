@@ -896,15 +896,97 @@ public enum ScarecrowTranscriptLane: Equatable {
 public struct ScarecrowTranscriptLine: Equatable {
     public let lane: ScarecrowTranscriptLane
     public let text: String
+    /// Recording position, in seconds, when this line arrived. Drives the shared
+    /// time column: the two speech lanes drain on different schedules, so
+    /// arrival order alone cannot align them against a clock.
+    public let elapsed: Double
 
     public var displayText: String { "[\(lane.label)] \(text)" }
-    public var isBanner: Bool {
-        lane == .event && text.lowercased().hasPrefix("segment ")
-    }
 
-    public init(lane: ScarecrowTranscriptLane, text: String) {
+    public init(lane: ScarecrowTranscriptLane, text: String, elapsed: Double = 0) {
         self.lane = lane
         self.text = text
+        self.elapsed = elapsed
+    }
+}
+
+/// One row of the transcript table: every line that landed in the same slice of
+/// the recording, split into the three content columns.
+///
+/// Rows are keyed by slice index rather than by arrival order. The microphone
+/// and system-audio lanes drain on different schedules, so a system line for an
+/// earlier slice routinely arrives after a later microphone line; merging by
+/// index keeps each line in the row it belongs to. This mirrors the TUI's
+/// two-column view, which buckets for the same reason.
+public struct ScarecrowTranscriptBucket: Equatable, Identifiable {
+    /// Width of one row, in seconds of recording time.
+    public static let span: Double = 5
+    /// Rows retained. Matches the TUI's cap; `Grid` is not lazy, so an
+    /// unbounded row count would make a long session's view grow without limit.
+    public static let retainedRows = 125
+
+    public let index: Int
+    public var microphone: [String]
+    public var events: [String]
+    public var system: [String]
+
+    public var id: Int { index }
+    public var startElapsed: Double { Double(index) * Self.span }
+
+    public init(
+        index: Int,
+        microphone: [String] = [],
+        events: [String] = [],
+        system: [String] = []
+    ) {
+        self.index = index
+        self.microphone = microphone
+        self.events = events
+        self.system = system
+    }
+
+    /// Groups transcript lines into fixed time slices, keeping the newest rows.
+    public static func rows(
+        from lines: [ScarecrowTranscriptLine],
+        retaining limit: Int = ScarecrowTranscriptBucket.retainedRows
+    ) -> [ScarecrowTranscriptBucket] {
+        var byIndex: [Int: ScarecrowTranscriptBucket] = [:]
+        for line in lines {
+            let index = max(0, Int((line.elapsed / span).rounded(.down)))
+            var row = byIndex[index] ?? ScarecrowTranscriptBucket(index: index)
+            switch line.lane {
+            case .microphone: row.microphone.append(line.text)
+            case .event: row.events.append(line.text)
+            case .system: row.system.append(line.text)
+            }
+            byIndex[index] = row
+        }
+        let ordered = byIndex.keys.sorted().compactMap { byIndex[$0] }
+        return ordered.count > limit ? Array(ordered.suffix(limit)) : ordered
+    }
+
+    /// Elapsed recording time as `MM:SS`, or `H:MM:SS` past an hour.
+    public static func elapsedLabel(_ seconds: Double) -> String {
+        let total = Int(max(0, seconds))
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let secs = total % 60
+        return hours > 0
+            ? String(format: "%d:%02d:%02d", hours, minutes, secs)
+            : String(format: "%02d:%02d", minutes, secs)
+    }
+
+    private static let clockFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        // Fixed 24h format: this is a log timestamp, not a localized time.
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+
+    /// Wall-clock time as `HH:MM`, 24-hour, in the recorder's local zone.
+    public static func clockLabel(_ date: Date) -> String {
+        clockFormatter.string(from: date)
     }
 }
 
@@ -914,6 +996,9 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public private(set) var runtimeState: ScarecrowBridgeRuntimeState = .idle
     @Published public private(set) var status = "Preparing local recorder"
     @Published public private(set) var transcriptLines: [ScarecrowTranscriptLine] = []
+    /// Wall-clock instant the current recording started, used to label the
+    /// transcript's time column. Nil outside a session.
+    @Published public private(set) var sessionStart: Date?
     @Published public private(set) var micLevel = 0.0
     @Published public private(set) var systemLevel = 0.0
     @Published public private(set) var elapsed = 0.0
@@ -1326,6 +1411,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             // Defensive: a fresh session never inherits stale telemetry, even if the
             // previous session ended without a terminal event reaching us.
             resetSessionTelemetry()
+            sessionStart = Date()
         }
         if wasActive && Self.terminalRuntimeStates.contains(state) {
             resetSessionTelemetry()
@@ -1336,6 +1422,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     /// Clears what the live capture screen displays about the current session.
     private func resetSessionTelemetry() {
         transcriptLines = []
+        sessionStart = nil
         micLevel = 0
         systemLevel = 0
         elapsed = 0
@@ -1369,10 +1456,23 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         if let state = event.state { applyRuntimeState(state) }
         if let mic = event.micLevel { micLevel = mic }
         if let system = event.systemLevel { systemLevel = system }
-        if let elapsed = event.elapsed { self.elapsed = elapsed }
+        if let elapsed = event.elapsed {
+            self.elapsed = elapsed
+            let anchor = Date().addingTimeInterval(-elapsed)
+            // Re-anchor only when unset or materially adrift. Recomputing every
+            // event would make the wall-clock column jitter with bridge latency;
+            // the drift branch is what corrects a session picked up mid-flight,
+            // where the first elapsed is already minutes in.
+            if let existing = sessionStart {
+                if abs(existing.timeIntervalSince(anchor)) > 2 { sessionStart = anchor }
+            } else {
+                sessionStart = anchor
+            }
+        }
         if let count = event.wordCount { wordCount = count }
         if event.name == "transcript", let text = event.text {
-            transcriptLines.append(.init(lane: .init(source: event.source), text: text))
+            transcriptLines.append(
+                .init(lane: .init(source: event.source), text: text, elapsed: elapsed))
         }
         if let decision = event.decision {
             pendingDecision = decision
@@ -3702,50 +3802,49 @@ public struct ScarecrowMacContentView: View {
         Button("Flush") { model.flush() }
     }
 
+    /// Leading clearance for the standard close/minimize/zoom buttons. The shell
+    /// draws flush to the top of the window, so the header's leading edge would
+    /// otherwise sit underneath them. The three buttons end around x=68 on macOS.
+    static let trafficLightInset: CGFloat = 78
+
+    /// Width of the transcript's time column. Sized for "H:MM:SS" in the
+    /// monospaced caption face, which is the widest label it ever holds.
+    static let transcriptTimeColumnWidth: CGFloat = 62
+
+    private static let transcriptColumnSpacing: CGFloat = 12
+
     private var transcript: some View {
         ScarecrowSessionCard {
             VStack(alignment: .leading, spacing: 8) {
-                    Text("LIVE TRANSCRIPT").font(ScarecrowDesign.Typography.eyebrow).foregroundStyle(Color.scarecrowAccent)
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 0) {
-                                VStack(alignment: .leading, spacing: 10) {
-                                    if model.transcriptLines.isEmpty {
-                                        Text("Transcript will appear while this Mac records.")
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                    } else {
-                                        ForEach(model.transcriptLines.indices, id: \.self) { index in
-                                            let line = model.transcriptLines[index]
-                                            if line.isBanner {
-                                                Text(line.text)
-                                                    .font(ScarecrowDesign.Typography.eyebrow)
-                                                    .foregroundStyle(Color.scarecrowTextSecondary)
-                                                    .multilineTextAlignment(.center)
-                                                    .frame(maxWidth: .infinity, alignment: .center)
-                                                    .padding(.vertical, 4)
-                                                    .accessibilityLabel(line.displayText)
-                                            } else {
-                                                // Lane is carried by horizontal position, so the
-                                                // "[MIC] "/"[SYSTEM] " prefix is redundant on screen.
-                                                // displayText survives as the accessibility label,
-                                                // where there is no position to read.
-                                                Text(line.text)
-                                                    .multilineTextAlignment(transcriptTextAlignment(for: line.lane))
-                                                    .padding(.horizontal, 10)
-                                                    .padding(.vertical, 6)
-                                                    .background(transcriptLaneBackground(for: line.lane))
-                                                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                                                    .containerRelativeFrame(
-                                                        .horizontal,
-                                                        alignment: transcriptAlignment(for: line.lane)
-                                                    ) { width, _ in
-                                                        width * Self.transcriptLaneWidthFraction(for: line.lane)
-                                                    }
-                                                    .frame(
-                                                        maxWidth: .infinity,
-                                                        alignment: transcriptAlignment(for: line.lane))
-                                                    .accessibilityLabel(line.displayText)
-                                            }
+                Text("LIVE TRANSCRIPT")
+                    .font(ScarecrowDesign.Typography.eyebrow)
+                    .foregroundStyle(Color.scarecrowAccent)
+                transcriptColumnHeader
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 0) {
+                            if model.transcriptLines.isEmpty {
+                                Text("Transcript will appear while this Mac records.")
+                                    .font(ScarecrowDesign.Typography.body)
+                                    .foregroundStyle(Color.scarecrowTextPrimary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            } else {
+                                // A table, not a stack: each column wraps inside its
+                                // own cell, so a long microphone line cannot push the
+                                // system-audio text onto another line, or vice versa.
+                                Grid(
+                                    alignment: .topLeading,
+                                    horizontalSpacing: Self.transcriptColumnSpacing,
+                                    verticalSpacing: 8
+                                ) {
+                                    ForEach(
+                                        ScarecrowTranscriptBucket.rows(from: model.transcriptLines)
+                                    ) { row in
+                                        GridRow {
+                                            transcriptTimeCell(row)
+                                            transcriptLaneCell(row.microphone, lane: .microphone)
+                                            transcriptLaneCell(row.events, lane: .event)
+                                            transcriptLaneCell(row.system, lane: .system)
                                         }
                                     }
                                 }
@@ -3753,41 +3852,85 @@ public struct ScarecrowMacContentView: View {
                                 .foregroundStyle(Color.scarecrowTextPrimary)
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .topLeading)
-                                .accessibilityIdentifier("live-transcript")
-                                Color.clear
-                                    .frame(height: 1)
-                                    .id("scarecrow.mac.liveTranscript.bottom")
                             }
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                        .onChange(of: model.transcriptLines.count) { _, _ in
-                            proxy.scrollTo("scarecrow.mac.liveTranscript.bottom", anchor: .bottom)
-                        }
+                        .accessibilityIdentifier("live-transcript")
+                        Color.clear
+                            .frame(height: 1)
+                            .id("scarecrow.mac.liveTranscript.bottom")
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .onChange(of: model.transcriptLines.count) { _, _ in
+                        proxy.scrollTo("scarecrow.mac.liveTranscript.bottom", anchor: .bottom)
+                    }
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// Horizontal share of the transcript width each lane occupies.
-    ///
-    /// Microphone takes the leading two fifths, system the trailing two fifths,
-    /// and events the middle third. These deliberately sum above 1: events own
-    /// their own rows, so the nominal overlap is never rendered side by side.
-    /// Leading clearance for the standard close/minimize/zoom buttons. The shell
-    /// draws flush to the top of the window, so the header's leading edge would
-    /// otherwise sit underneath them. The three buttons end around x=68 on macOS.
-    static let trafficLightInset: CGFloat = 78
-
-    static func transcriptLaneWidthFraction(for lane: ScarecrowTranscriptLane) -> CGFloat {
-        switch lane {
-        case .microphone, .system: 0.4
-        case .event: 1.0 / 3.0
+    /// Names the four columns. The textual "[MIC] " prefix is gone from the rows,
+    /// so the header is what identifies which column is which.
+    private var transcriptColumnHeader: some View {
+        HStack(alignment: .bottom, spacing: Self.transcriptColumnSpacing) {
+            Text("TIME").frame(width: Self.transcriptTimeColumnWidth, alignment: .leading)
+            Text("MIC").frame(maxWidth: .infinity, alignment: .leading)
+            Text("SYSTEM").frame(maxWidth: .infinity, alignment: .leading)
+            Text("SYS AUDIO").frame(maxWidth: .infinity, alignment: .leading)
         }
+        .font(ScarecrowDesign.Typography.eyebrow)
+        .foregroundStyle(Color.scarecrowTextMuted)
+        .accessibilityHidden(true)
     }
 
-    /// Speech lanes get a surface bubble so the two columns read as columns
-    /// once the textual lane prefix is gone. Events stay unbubbled.
+    /// Stacked elapsed recording time over wall-clock time, as the TUI shows it.
+    private func transcriptTimeCell(_ row: ScarecrowTranscriptBucket) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(ScarecrowTranscriptBucket.elapsedLabel(row.startElapsed))
+                .foregroundStyle(Color.scarecrowTextSecondary)
+            if let start = model.sessionStart {
+                Text(
+                    ScarecrowTranscriptBucket.clockLabel(
+                        start.addingTimeInterval(row.startElapsed))
+                )
+                .foregroundStyle(Color.scarecrowTextMuted)
+            }
+        }
+        .font(ScarecrowDesign.Typography.eyebrow)
+        .monospacedDigit()
+        .frame(width: Self.transcriptTimeColumnWidth, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    /// One column of one row. Empty columns still occupy their share of the
+    /// width, which is what keeps the four columns aligned down the pane.
+    private func transcriptLaneCell(
+        _ texts: [String], lane: ScarecrowTranscriptLane
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(texts.indices, id: \.self) { index in
+                Text(texts[index])
+                    .multilineTextAlignment(.leading)
+                    // Wrap inside the column instead of demanding more width.
+                    .fixedSize(horizontal: false, vertical: true)
+                    .font(transcriptLaneFont(for: lane))
+                    .foregroundStyle(transcriptLaneForeground(for: lane))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(transcriptLaneBackground(for: lane))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    // Column position carries the lane on screen; the prefix
+                    // survives here, where there is no position to read.
+                    .accessibilityLabel(
+                        ScarecrowTranscriptLine(lane: lane, text: texts[index]).displayText)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    /// Speech lanes get a surface bubble so the columns read as columns once the
+    /// textual lane prefix is gone. System messages stay unbubbled.
     private func transcriptLaneBackground(for lane: ScarecrowTranscriptLane) -> Color {
         switch lane {
         case .microphone, .system: Color.scarecrowSurface
@@ -3795,19 +3938,17 @@ public struct ScarecrowMacContentView: View {
         }
     }
 
-    private func transcriptAlignment(for lane: ScarecrowTranscriptLane) -> Alignment {
+    private func transcriptLaneForeground(for lane: ScarecrowTranscriptLane) -> Color {
         switch lane {
-        case .microphone: .leading
-        case .system: .trailing
-        case .event: .center
+        case .microphone, .system: Color.scarecrowTextPrimary
+        case .event: Color.scarecrowTextSecondary
         }
     }
 
-    private func transcriptTextAlignment(for lane: ScarecrowTranscriptLane) -> TextAlignment {
+    private func transcriptLaneFont(for lane: ScarecrowTranscriptLane) -> Font {
         switch lane {
-        case .microphone: .leading
-        case .system: .trailing
-        case .event: .center
+        case .microphone, .system: ScarecrowDesign.Typography.body
+        case .event: ScarecrowDesign.Typography.eyebrow
         }
     }
 

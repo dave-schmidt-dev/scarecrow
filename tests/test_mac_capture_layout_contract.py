@@ -35,7 +35,7 @@ def test_capture_uses_adaptive_controls_without_dock_clearance() -> None:
     source = MAC_SOURCE.read_text()
     capture = capture_section(source)
     transcript_start = source.index("    private var transcript: some View {")
-    transcript_end = source.index("    private func transcriptAlignment")
+    transcript_end = source.index("    private var transcriptColumnHeader")
     transcript = source[transcript_start:transcript_end]
 
     assert "GeometryReader" not in capture

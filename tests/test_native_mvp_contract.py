@@ -1725,26 +1725,39 @@ def test_mac_decision_card_renders_markdown_prompt_and_tasks() -> None:
     assert 'Text("• \\(task)")' not in card
 
 
-def test_mac_transcript_uses_three_lanes_without_textual_prefixes() -> None:
-    """Lane is carried by horizontal position, not by a "[MIC] " text prefix.
+def test_mac_transcript_is_a_four_column_time_aligned_table() -> None:
+    """Time, microphone, system messages, system audio -- as the TUI does it.
 
-    The owner's 2026-09-04 walkthrough rejected the transcript pane: every line
-    was full width with only an alignment hint, so long system lines ran edge to
-    edge and collided with microphone lines.
+    The owner's 2026-09-04 walkthrough rejected the previous pane: lines were
+    stacked full-width blocks, so a long microphone line forced a break in the
+    system-audio text beside it. A table gives each column its own wrapping.
     """
     mac = MAC_APP.read_text()
     pane = mac[
-        mac.index("private var transcript:") : mac.index(
-            "static func transcriptLaneWidthFraction"
+        mac.index("private var transcript: some View {") : mac.index(
+            "    private func transcriptLaneBackground"
         )
     ]
-    assert "Text(line.text)" in pane
+    # Rows are a real grid, not a stack with alignment hints.
+    assert "Grid(" in pane
+    assert "GridRow {" in pane
+    assert "containerRelativeFrame(" not in pane
+    # Four columns, in the owner's order.
+    assert "transcriptTimeCell(row)" in pane
+    assert "transcriptLaneCell(row.microphone, lane: .microphone)" in pane
+    assert "transcriptLaneCell(row.events, lane: .event)" in pane
+    assert "transcriptLaneCell(row.system, lane: .system)" in pane
+    order = [pane.index(f"row.{name}") for name in ("microphone", "events", "system")]
+    assert order == sorted(order)
+    # The time column carries both clocks the owner asked for.
+    assert "ScarecrowTranscriptBucket.elapsedLabel(row.startElapsed)" in pane
+    assert "ScarecrowTranscriptBucket.clockLabel(" in pane
+    # Text wraps inside its own cell rather than widening the column.
+    assert ".fixedSize(horizontal: false, vertical: true)" in pane
     assert "Text(line.displayText)" not in pane
-    # Each line is constrained to its lane's share of the container width.
-    assert "containerRelativeFrame(" in pane
-    assert "transcriptLaneWidthFraction(for: line.lane)" in pane
-    # The prefix survives where there is no position to read.
-    assert ".accessibilityLabel(line.displayText)" in pane
+    # The prefix survives where there is no column position to read.
+    assert ".accessibilityLabel(" in pane
+    assert ".displayText)" in pane
 
 
 def test_mac_capture_ring_is_pause_primary_with_no_standalone_stop() -> None:

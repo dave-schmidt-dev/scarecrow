@@ -305,18 +305,17 @@ final class ScarecrowMacParityTests: XCTestCase {
         XCTAssertEqual(bridge.decisions.first?.2, true)
     }
 
-    func testTranscriptLineBannerClassification() {
-        let bannerLine = ScarecrowTranscriptLine(lane: .event, text: "segment 2 (60m)")
-        XCTAssertTrue(bannerLine.isBanner)
-
-        let nonBannerEvent = ScarecrowTranscriptLine(lane: .event, text: "recorder started")
-        XCTAssertFalse(nonBannerEvent.isBanner)
-
-        let micLine = ScarecrowTranscriptLine(lane: .microphone, text: "segment 2 is great")
-        XCTAssertFalse(micLine.isBanner)
-
-        let sysLine = ScarecrowTranscriptLine(lane: .system, text: "segment 1")
-        XCTAssertFalse(sysLine.isBanner)
+    /// Segment banners are no longer a full-width special case -- every event
+    /// line is routed to the system-messages column like any other.
+    func testSegmentBannersRouteToTheSystemMessageColumn() {
+        let rows = ScarecrowTranscriptBucket.rows(from: [
+            .init(lane: .event, text: "segment 2 (60m)", elapsed: 1),
+            .init(lane: .microphone, text: "segment 2 is great", elapsed: 2),
+        ])
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(rows[0].events, ["segment 2 (60m)"])
+        XCTAssertEqual(rows[0].microphone, ["segment 2 is great"])
+        XCTAssertTrue(rows[0].system.isEmpty)
     }
 }
 

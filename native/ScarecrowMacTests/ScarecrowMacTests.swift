@@ -120,6 +120,9 @@ final class ScarecrowMacTests: XCTestCase {
             "[SYSTEM] roadmap",
             "[EVENT] bookmark added",
         ])
+        // Each line carries the recording position it arrived at, which is what
+        // the transcript's shared time column groups on.
+        XCTAssertEqual(model.transcriptLines.map(\.elapsed), [8, 9, 10])
 
         model.contextText = "Acme is spelled ACME"
         model.submitContext()
@@ -366,18 +369,81 @@ final class ScarecrowMacTests: XCTestCase {
             ScarecrowMacCaptureRingAction.pause.accessibilityLabel, "Pause recording")
     }
 
-    // MARK: - Transcript lane geometry (row 0b)
+    // MARK: - Transcript table geometry (row 0b)
 
-    func testTranscriptLaneWidthFractionsMatchTheOwnerSpecifiedGeometry() {
+    /// The owner asked for the TUI's shape: a narrow time column, then
+    /// microphone, system messages, and system audio.
+    func testTranscriptRowsSplitLanesIntoTheOwnerSpecifiedColumns() {
+        let rows = ScarecrowTranscriptBucket.rows(from: [
+            .init(lane: .microphone, text: "question", elapsed: 1),
+            .init(lane: .event, text: "segment 2", elapsed: 2),
+            .init(lane: .system, text: "roadmap", elapsed: 3),
+        ])
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(rows[0].microphone, ["question"])
+        XCTAssertEqual(rows[0].events, ["segment 2"])
+        XCTAssertEqual(rows[0].system, ["roadmap"])
+    }
+
+    /// The two speech lanes drain on different schedules, so a system line for
+    /// an earlier slice routinely arrives after a later microphone line. Rows
+    /// are keyed by slice index precisely so that still aligns.
+    func testTranscriptRowsMergeByTimeSliceNotArrivalOrder() {
+        let rows = ScarecrowTranscriptBucket.rows(from: [
+            .init(lane: .microphone, text: "later mic", elapsed: 12),
+            .init(lane: .system, text: "earlier sys", elapsed: 2),
+            .init(lane: .microphone, text: "earlier mic", elapsed: 4),
+        ])
+        XCTAssertEqual(rows.map(\.index), [0, 2])
+        XCTAssertEqual(rows[0].microphone, ["earlier mic"])
+        XCTAssertEqual(rows[0].system, ["earlier sys"])
+        XCTAssertEqual(rows[1].microphone, ["later mic"])
+        XCTAssertTrue(rows[1].system.isEmpty)
+    }
+
+    func testTranscriptRowsStartAtTheirSliceBoundary() {
+        let rows = ScarecrowTranscriptBucket.rows(from: [
+            .init(lane: .microphone, text: "a", elapsed: 7.9)
+        ])
+        XCTAssertEqual(rows[0].index, 1)
+        XCTAssertEqual(rows[0].startElapsed, 5, accuracy: 0.0001)
+    }
+
+    /// `Grid` is not lazy, so an unbounded row count would make a long
+    /// session's view grow without limit. Matches the TUI's cap.
+    func testTranscriptRowsAreCappedToTheNewestSlices() {
+        let lines = (0..<400).map {
+            ScarecrowTranscriptLine(
+                lane: .microphone, text: "line \($0)",
+                elapsed: Double($0) * ScarecrowTranscriptBucket.span)
+        }
+        let rows = ScarecrowTranscriptBucket.rows(from: lines)
+        XCTAssertEqual(rows.count, ScarecrowTranscriptBucket.retainedRows)
+        XCTAssertEqual(rows.last?.microphone, ["line 399"])
+    }
+
+    func testTranscriptElapsedLabelMatchesTheTuiFormat() {
+        XCTAssertEqual(ScarecrowTranscriptBucket.elapsedLabel(0), "00:00")
+        XCTAssertEqual(ScarecrowTranscriptBucket.elapsedLabel(65), "01:05")
+        XCTAssertEqual(ScarecrowTranscriptBucket.elapsedLabel(3661), "1:01:01")
+        // Negative input would otherwise render as "-1:59:55".
+        XCTAssertEqual(ScarecrowTranscriptBucket.elapsedLabel(-5), "00:00")
+    }
+
+    /// A session picked up mid-flight must date its rows from the real start,
+    /// not from the moment this app happened to connect.
+    func testSessionStartAnchorsFromBridgeElapsedNotArrivalTime() {
+        let bridge = FakeBridge()
+        let model = modelWithLiveSession(bridge)
+        bridge.emit(.init(
+            name: "meter", state: .recording, text: nil, source: nil,
+            micLevel: 0.1, systemLevel: 0.1, elapsed: 600, decision: nil))
+        guard let start = model.sessionStart else {
+            return XCTFail("a recording session must have a start epoch")
+        }
         XCTAssertEqual(
-            ScarecrowMacContentView.transcriptLaneWidthFraction(for: .microphone), 0.4,
-            accuracy: 0.0001)
-        XCTAssertEqual(
-            ScarecrowMacContentView.transcriptLaneWidthFraction(for: .system), 0.4,
-            accuracy: 0.0001)
-        XCTAssertEqual(
-            ScarecrowMacContentView.transcriptLaneWidthFraction(for: .event), 1.0 / 3.0,
-            accuracy: 0.0001)
+            start.timeIntervalSinceNow, -600, accuracy: 5,
+            "epoch should be 600s ago, not the moment the app connected")
     }
 
     /// The lane prefix is dropped on screen but must survive for VoiceOver,
