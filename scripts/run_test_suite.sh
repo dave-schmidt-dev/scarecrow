@@ -38,6 +38,7 @@ TEST_FILES=(
   tests/test_build_install_mac_app.py
   tests/test_native_mvp_contract.py
   tests/test_mac_capture_layout_contract.py
+  tests/test_mac_permission_settings_contract.py
   tests/test_native_runtime.py
   tests/test_native_bridge.py
   tests/test_mac_tui_parity_contract.py
