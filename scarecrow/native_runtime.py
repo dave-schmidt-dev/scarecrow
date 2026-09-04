@@ -311,6 +311,21 @@ class DecisionResult:
     note: str | None = None
 
 
+#: Operator-facing names for the two capture sources, matching the TUI's mute
+#: and gain banners.
+_SOURCE_LABELS: dict[str, str] = {"mic": "Mic", "sys": "System audio"}
+
+#: Canonical annotation tags, shared by the persisted ``note`` event and the
+#: event-lane echo so a saved note reads the same on disk and on screen.
+ANNOTATION_TAGS: dict[str, str] = {
+    "name": "NAME",
+    "note": "NOTE",
+    "context": "CONTEXT",
+    "task": "TASK",
+    "speaker": "SPEAKERS",
+}
+
+
 def _null_speaker_recall() -> dict[str, object]:
     """The "no prior session" speaker-recall answer shared by every owner."""
     return {"hint": None, "prior_session": None}
@@ -497,13 +512,7 @@ class ScarecrowHeadlessCaptureOwner:
                 raise RuntimeError("capture is not active")
             event = {
                 "type": "note",
-                "tag": {
-                    "name": "NAME",
-                    "note": "NOTE",
-                    "context": "CONTEXT",
-                    "task": "TASK",
-                    "speaker": "SPEAKERS",
-                }[kind],
+                "tag": ANNOTATION_TAGS[kind],
                 "text": text,
                 **self._event_provenance(source),
             }
@@ -2524,6 +2533,7 @@ class RuntimeCoordinator:
             with self._lock:
                 self._transition(RuntimeState.PAUSED, result=result)
             self._emit(EventName.LIFECYCLE, action="paused")
+            self._emit_event_line("Recording paused")
             return {"result": result} if result is not None else {}
         if name is CommandName.RESUME:
             self._require_state({RuntimeState.PAUSED}, "resume")
@@ -2531,6 +2541,7 @@ class RuntimeCoordinator:
             with self._lock:
                 self._transition(RuntimeState.RECORDING, result=result)
             self._emit(EventName.LIFECYCLE, action="resumed")
+            self._emit_event_line("Recording resumed")
             return {"result": result} if result is not None else {}
         if name in {CommandName.STOP, CommandName.STOP_WITHOUT_SUMMARY}:
             self._require_state(
@@ -2643,6 +2654,8 @@ class RuntimeCoordinator:
             self._emit(
                 EventName.STATUS, annotation=name.value, text=text, source=source
             )
+            for line in self._annotation_event_lines(name.value, text):
+                self._emit_event_line(line)
             return {"text": text, "source": source, "result": result}
         if name is CommandName.SPEAKER_RECALL:
             self._require_state(
@@ -2651,13 +2664,18 @@ class RuntimeCoordinator:
             recalled = self._call_capture_with("recall_speaker_hint")
             if not isinstance(recalled, Mapping):
                 return _null_speaker_recall()
+            prior = recalled.get("prior_session")
+            if recalled.get("hint") and prior:
+                self._emit_event_line(f"\u21bb recalled speakers from {prior}")
             return {
                 "hint": recalled.get("hint"),
-                "prior_session": recalled.get("prior_session"),
+                "prior_session": prior,
             }
         if name is CommandName.FLUSH:
             self._require_state({RuntimeState.RECORDING, RuntimeState.PAUSED}, "flush")
-            return {"result": self._call_capture_with("force_flush")}
+            result = self._call_capture_with("force_flush")
+            self._emit_event_line("Flushed pending audio")
+            return {"result": result}
         if name is CommandName.MUTE:
             self._require_state({RuntimeState.RECORDING, RuntimeState.PAUSED}, "mute")
             source = str(payload.get("source", ""))
@@ -2667,12 +2685,19 @@ class RuntimeCoordinator:
                     RuntimeErrorCode.INVALID_COMMAND, "muted must be a boolean"
                 )
             result = self._call_capture_with("set_muted", source, muted)
+            self._emit_event_line(
+                f"{_SOURCE_LABELS.get(source, source)}"
+                f" {'muted' if muted else 'unmuted'}"
+            )
             return {"result": result}
         if name is CommandName.GAIN:
             self._require_state({RuntimeState.RECORDING, RuntimeState.PAUSED}, "gain")
             source = str(payload.get("source", ""))
             preset = str(payload.get("preset", ""))
             result = self._call_capture_with("set_gain", source, preset)
+            self._emit_event_line(
+                f"{_SOURCE_LABELS.get(source, source)} gain \u2192 {preset}"
+            )
             return {"result": result}
         if name is CommandName.INPUT_DEVICES:
             return {"devices": self._call_capture_with("input_devices")}
@@ -2685,7 +2710,9 @@ class RuntimeCoordinator:
                 raise RuntimeCommandError(
                     RuntimeErrorCode.INVALID_COMMAND, "device_id must be an integer"
                 )
-            return {"result": self._call_capture_with("switch_input", raw_device_id)}
+            result = self._call_capture_with("switch_input", raw_device_id)
+            self._emit_event_line("Input device switched")
+            return {"result": result}
         if name is CommandName.DECISION:
             return self._resolve_decision_message(payload)
         raise RuntimeCommandError(
@@ -2819,6 +2846,59 @@ class RuntimeCoordinator:
         if elapsed is not None:
             payload["elapsed"] = max(0.0, float(elapsed))
         return self._emit(EventName.TRANSCRIPT, **payload)
+
+    def _emit_event_line(self, text: str) -> None:
+        """Echo one operator-visible notice into the native event lane.
+
+        The event lane is the native surface's centre column.  It carries what
+        the TUI splits between its full-width banner row (segment rotation,
+        pause/resume, mute, gain) and its overlay panel (annotation saves,
+        speaker recall, flush) -- the native surface has one column for both.
+        Segment rotation already arrives this way from the capture owner; this
+        routes the command acknowledgements through the same path so a saved
+        note leaves a durable mark instead of only a transient toast.
+
+        Never raises: a notice that cannot be rendered must not fail the
+        command it is describing.
+        """
+        value = str(text).strip()
+        if not value:
+            return
+        elapsed: float | None
+        try:
+            raw_elapsed = getattr(self.capture, "elapsed", None)
+            elapsed = None if raw_elapsed is None else float(raw_elapsed)
+        except Exception:
+            elapsed = None
+        with contextlib.suppress(Exception):
+            self.emit_transcript(value, source="event", elapsed=elapsed)
+
+    @staticmethod
+    def _annotation_event_lines(kind: str, text: str) -> list[str]:
+        """Render the event-lane text for one saved annotation.
+
+        Mirrors the TUI's overlay wording minus its timestamp, which the native
+        surface carries in its own time column.  The speakers confirmation comes
+        from :mod:`scarecrow.diarizer` rather than a second parser, so the line
+        the operator reads is produced by the code that will diarize the audio.
+        """
+        tag = ANNOTATION_TAGS.get(kind, kind.upper())
+        body = text.strip()
+        if not body:
+            return [f"\u2691 [{tag}] moment flagged"]
+        lines = [f"[{tag}] {body}"]
+        if kind == "speaker":
+            try:
+                from scarecrow.diarizer import (
+                    format_speakers_confirmation,
+                    parse_speakers_note,
+                )
+
+                lines.append(format_speakers_confirmation(parse_speakers_note(body)))
+            except Exception:
+                # The names are already saved; only the confirmation is lost.
+                log.debug("speakers confirmation unavailable", exc_info=True)
+        return lines
 
     def emit_status(
         self,

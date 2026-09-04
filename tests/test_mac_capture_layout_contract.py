@@ -73,10 +73,13 @@ def test_capture_uses_adaptive_controls_without_dock_clearance() -> None:
 
 
 def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
-    """Navigation reclaims the sidebar and recording-only controls can wrap."""
+    """Destinations live in a collapsible sidebar; audio controls can wrap."""
     source = MAC_SOURCE.read_text()
     capture = capture_section(source)
 
+    # The sidebar is hand-rolled rather than a NavigationSplitView: the window
+    # hides its title bar, so the split view's own toggle has nowhere to live,
+    # and reintroducing it is what previously cost the window buttons.
     assert "NavigationSplitView" not in source
     assert "NavigationSplitViewVisibility" not in source
     assert ".toolbar(removing: .sidebarToggle)" not in source
@@ -86,10 +89,15 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     assert ".toolbar(.hidden, for: .windowToolbar)" not in source
     assert "private var destinationSwitcher: some View" in source
     switcher_start = source.index("    private var destinationSwitcher: some View")
-    switcher_end = source.index("    private var captureScreen: some View")
+    switcher_end = source.index("    private var sidebarToggle: some View")
     switcher = source[switcher_start:switcher_end]
     assert "Spacer(minLength: 24)" not in switcher
-    assert switcher.count(".frame(maxWidth: .infinity") == 3
+    # Brand on the left, recorder status on the right. The destination capsules
+    # that used to sit between them moved into the sidebar.
+    assert switcher.count(".frame(maxWidth: .infinity") == 2
+    assert "ForEach(Self.availableDestinations)" not in switcher
+    assert "sidebarToggle" in switcher
+    assert 'accessibilityIdentifier("scarecrow.header.destination")' in switcher
     assert 'Image("BrandMark")' in switcher
     assert ".frame(width: 36, height: 36)" in switcher
     assert ".font(.system(.title2, design: .default, weight: .bold))" in switcher
@@ -112,6 +120,32 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     assert ".padding(.horizontal, 16)" not in switcher
     assert ".padding(.top, -" not in source
     assert "List(ScarecrowDesign.Destination.allCases" not in source
+
+    # The sidebar itself: collapsed by default so the capture screen keeps the
+    # width it was given when the split view came out, remembered across
+    # launches, and reachable from a toggle in the header.
+    assert '@AppStorage("ScarecrowMacSidebarExpanded")' in source
+    assert "private var sidebarExpanded = false" in source
+    assert "static let sidebarWidth: CGFloat = 208" in source
+    sidebar_start = source.index("    private var destinationSidebar: some View")
+    sidebar_end = source.index("    private var currentDestination:")
+    sidebar = source[sidebar_start:sidebar_end]
+    assert "ForEach(Self.availableDestinations)" in sidebar
+    assert ".frame(width: Self.sidebarWidth, alignment: .topLeading)" in sidebar
+    assert "accessibilityIdentifier(destination.navigationIdentifier)" in sidebar
+    assert 'accessibilityIdentifier("scarecrow.sidebar")' in sidebar
+    toggle_start = source.index("    private var sidebarToggle: some View")
+    toggle = source[toggle_start : source.index("    private var destinationSidebar")]
+    assert "sidebarExpanded.toggle()" in toggle
+    assert 'accessibilityIdentifier("scarecrow.header.sidebarToggle")' in toggle
+    shell = source[
+        source.index("    public var body: some View {") : source.index(
+            "    private var destinationSwitcher",
+            source.index("    public var body: some View {"),
+        )
+    ]
+    assert "if sidebarExpanded {" in shell
+    assert "destinationSidebar" in shell
     assert "ViewThatFits(in: .horizontal)" in source
     assert "VStack(spacing: 6)" in source
     assert capture.index("captureUtilityStrip") < capture.index("transcript")
@@ -195,6 +229,67 @@ def test_text_size_is_persisted_and_applied_once_for_every_destination() -> None
     assert 'accessibilityIdentifier("scarecrow.settings.textSize")' in source
 
 
+def test_annotation_editors_say_what_they_are_for_and_show_what_was_saved() -> None:
+    """Each editor carries purpose, prompt, format and this session's entries.
+
+    The owner opened Context, Task, Speakers and Notes and got an unlabelled
+    text box in every case, with no way to tell them apart or to see that an
+    earlier save had landed.
+    """
+    source = MAC_SOURCE.read_text()
+    annotation = annotation_section(source)
+
+    # Purpose, prompt and saved-entry label exist for every editor, so no case
+    # can be added later without copy.
+    for field in (
+        "var purpose: String",
+        "var prompt: String",
+        "var savedLabel: String",
+    ):
+        assert field in annotation
+        block = annotation[annotation.index(field) :]
+        block = block[: block.index("\n    }")]
+        for case in (".context", ".task", ".speakers", ".notes", ".name"):
+            assert f"case {case}:" in block or f"case {case}," in block
+
+    # Speakers is the only field with a grammar, and the hint states it. The
+    # parser itself stays in scarecrow/diarizer.py -- the confirmation the owner
+    # reads comes back on the event lane, from the code that will diarize.
+    assert "var formatHint: String?" in annotation
+    assert "mic:Dave sys:Mike,Justin" in annotation
+    assert 'accessibilityIdentifier("scarecrow.annotation.formatHint")' in annotation
+
+    sheet_start = source.index("    private func annotationEditorSheet(")
+    sheet_end = source.index("    private func annotationHistory(")
+    sheet = source[sheet_start:sheet_end]
+    assert "model.savedAnnotations.filter { $0.command == editor.command }" in sheet
+    assert 'accessibilityIdentifier("scarecrow.annotation.purpose")' in sheet
+    assert 'accessibilityIdentifier("scarecrow.annotation.count")' in sheet
+    assert "annotationHistory(editor, saved: saved)" in sheet
+    # TextEditor has no placeholder of its own; the overlay is what stops it
+    # rendering as an empty box.
+    assert "if isDraftEmpty {" in sheet
+    assert "Text(editor.prompt)" in sheet
+
+    history_start = source.index("    private func annotationHistory(")
+    history = source[history_start : source.index("    private func annotationDraft(")]
+    assert 'Text("Nothing saved yet this session.")' in history
+    assert "ForEach(saved.reversed())" in history
+    assert 'Text(entry.text.isEmpty ? "moment flagged" : entry.text)' in history
+
+    # The store itself: appended only on a confirmed save, cleared with the
+    # transcript so one session never shows another's entries.
+    assert "public struct ScarecrowMacSavedAnnotation" in source
+    assert "var savedAnnotations: [ScarecrowMacSavedAnnotation] = []" in source
+    assert "transcriptLines = []\n        savedAnnotations = []" in source
+    appended = (
+        "savedAnnotations.append(\n"
+        "                    .init(command: kind.command, text: payloadValue,"
+        " elapsed: elapsed))"
+    )
+    assert appended in source
+
+
 def test_name_is_the_fifth_metadata_editor_and_submits_when_active() -> None:
     """Name follows the existing metadata workflow and retains the start payload."""
     source = MAC_SOURCE.read_text()
@@ -212,10 +307,12 @@ def test_name_is_the_fifth_metadata_editor_and_submits_when_active() -> None:
     assert "case .name: model.submitName()" in annotation
     assert 'TextField("Session name (optional)"' not in utility
     assert "ForEach(ScarecrowMacAnnotationEditor.allCases)" in utility
-    name_field = (
-        'TextField("Session name (optional)", text: annotationBinding(for: editor))'
+    # The placeholder moved onto the editor enum, where every field's prompt now
+    # lives, so an empty box says what belongs in it.
+    assert 'case .name: return "Session name (optional)"' in annotation
+    assert (
+        "TextField(editor.prompt, text: annotationBinding(for: editor))" in annotation
     )
-    assert name_field in annotation
     assert '.accessibilityIdentifier("session-name")' in annotation
     empty_name_submit = (
         "let canSubmit = editor == .name || isMomentFlagEditor || !isDraftEmpty"
@@ -230,4 +327,6 @@ def test_name_is_the_fifth_metadata_editor_and_submits_when_active() -> None:
         "guard runtimeState == .recording || runtimeState == .paused else { return }"
     )
     assert active_recording_guard in source
-    assert 'command("name", payload: ["text": value])' in source
+    # Awaited, not fire-and-forget: the saved-annotation record is written only
+    # once the recorder has taken the name.
+    assert 'try await bridge.send(command: "name", payload: ["text": value])' in source

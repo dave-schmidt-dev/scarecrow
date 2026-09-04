@@ -1007,6 +1007,8 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public private(set) var errorMessage: String?
     @Published public private(set) var annotationNotice: String?
     @Published public private(set) var annotationNoticeIsError = false
+    /// Annotations saved since this session started, oldest first.
+    @Published public private(set) var savedAnnotations: [ScarecrowMacSavedAnnotation] = []
     @Published public private(set) var isRetrying = false
     @Published public private(set) var capabilities: Set<String> = []
     @Published public private(set) var inputDevices: [ScarecrowBridgeInputDevice] = []
@@ -1204,7 +1206,17 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         guard runtimeState == .recording || runtimeState == .paused else { return }
         let value = sessionName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return }
-        command("name", payload: ["text": value])
+        // Awaited rather than fire-and-forget so the saved-annotation record is
+        // written only when the recorder actually took the name.
+        Task {
+            do {
+                try await bridge.send(command: "name", payload: ["text": value])
+                savedAnnotations.append(
+                    .init(command: "name", text: value, elapsed: elapsed))
+            } catch {
+                record(error)
+            }
+        }
     }
 
     public func resolveDecision(accepted: Bool) {
@@ -1337,6 +1349,8 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
                 case .speakers: if speakerHints == draft { speakerHints = "" }
                 case .notes: if noteText == draft { noteText = "" }
                 }
+                savedAnnotations.append(
+                    .init(command: kind.command, text: payloadValue, elapsed: elapsed))
                 annotationNoticeIsError = false
                 annotationNotice = "\(kind.label) saved."
             } catch {
@@ -1422,6 +1436,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     /// Clears what the live capture screen displays about the current session.
     private func resetSessionTelemetry() {
         transcriptLines = []
+        savedAnnotations = []
         sessionStart = nil
         micLevel = 0
         systemLevel = 0
@@ -2377,6 +2392,25 @@ private struct ScarecrowMacSharePayload: Identifiable {
     let url: URL
 }
 
+/// One annotation the owner saved during this session.
+///
+/// The recorder owns the durable copy in the session's JSONL; this is the
+/// screen's short memory of it, so an editor can show what has already been
+/// said instead of reopening as a blank box every time.
+public struct ScarecrowMacSavedAnnotation: Identifiable, Equatable, Sendable {
+    public let id = UUID()
+    /// Bridge command name: `context`, `task`, `speaker`, `note` or `name`.
+    public let command: String
+    public let text: String
+    public let elapsed: Double
+
+    public init(command: String, text: String, elapsed: Double) {
+        self.command = command
+        self.text = text
+        self.elapsed = elapsed
+    }
+}
+
 private enum ScarecrowMacAnnotationEditor: String, CaseIterable, Identifiable {
     case context
     case task
@@ -2403,6 +2437,63 @@ private enum ScarecrowMacAnnotationEditor: String, CaseIterable, Identifiable {
         case .name: return "tag"
         }
     }
+    /// Bridge command name, and the key the saved-annotation store is grouped by.
+    var command: String {
+        switch self {
+        case .context: return "context"
+        case .task: return "task"
+        case .speakers: return "speaker"
+        case .notes: return "note"
+        case .name: return "name"
+        }
+    }
+    /// What this annotation does to the finished recording. The editors used to
+    /// open as unlabelled text boxes, which said nothing about which one to use.
+    var purpose: String {
+        switch self {
+        case .context:
+            return "Background for the summary: what this meeting is, who called it, what matters."
+        case .task:
+            return "An action item to carry into the summary's task list."
+        case .speakers:
+            return "Who is talking on each side, so the transcript is attributed by name."
+        case .notes:
+            return "A timestamped note kept alongside the transcript."
+        case .name:
+            return "The name this recording is filed under."
+        }
+    }
+    /// Concrete syntax, where the field has any. Nil means plain prose.
+    var formatHint: String? {
+        switch self {
+        case .speakers:
+            return "mic:Dave sys:Mike,Justin  —  bare names are treated as mic. Quote a name to keep its spaces: sys:\"Dr. Smith\""
+        case .context, .task, .notes, .name:
+            return nil
+        }
+    }
+    /// Placeholder shown while the editor is empty.
+    var prompt: String {
+        switch self {
+        case .context: return "Quarterly planning with the platform team…"
+        case .task: return "Send the revised timeline to Mike…"
+        case .speakers: return "mic:Dave sys:Mike,Justin"
+        case .notes: return "Note…"
+        case .name: return "Session name (optional)"
+        }
+    }
+    /// Plural label for the saved-entry list.
+    var savedLabel: String {
+        switch self {
+        case .context: return "Context saved this session"
+        case .task: return "Tasks flagged this session"
+        case .speakers: return "Speakers set this session"
+        case .notes: return "Notes taken this session"
+        case .name: return "Names set this session"
+        }
+    }
+    /// Whether an empty save is meaningful (it flags the moment, no body text).
+    var flagsMomentWhenEmpty: Bool { self == .task || self == .context }
 }
 
 @MainActor
@@ -2827,6 +2918,11 @@ public struct ScarecrowMacContentView: View {
     @State private var shareExporter: ScarecrowMacShareExporter
     @AppStorage(ScarecrowMacTextSize.userDefaultsKey)
     private var textSizeRawValue = ScarecrowMacTextSize.defaultChoice.rawValue
+    /// Collapsed by default and remembered across launches. Reclaiming the
+    /// sidebar's width is what the capture screen was given when the split view
+    /// came out; the toggle makes that a choice again rather than a removal.
+    @AppStorage("ScarecrowMacSidebarExpanded")
+    private var sidebarExpanded = false
 
     public init(model: ScarecrowLocalRecorderViewModel, recordingsDirectory: URL? = nil) {
         self.model = model
@@ -2844,16 +2940,24 @@ public struct ScarecrowMacContentView: View {
     public var body: some View {
         VStack(spacing: 0) {
             destinationSwitcher
-            Group {
-                switch selection ?? .capture {
-                case .capture: captureScreen
-                case .recordings: recordingsScreen
-                case .inputs: settingsScreen
-                case .connections: settingsScreen
-                case .settings: settingsScreen
+            HStack(spacing: 0) {
+                if sidebarExpanded {
+                    destinationSidebar
+                    Rectangle()
+                        .fill(Color.scarecrowBorder)
+                        .frame(width: 1)
                 }
+                Group {
+                    switch selection ?? .capture {
+                    case .capture: captureScreen
+                    case .recordings: recordingsScreen
+                    case .inputs: settingsScreen
+                    case .connections: settingsScreen
+                    case .settings: settingsScreen
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(Color.scarecrowBackground.ignoresSafeArea())
         .ignoresSafeArea(.container, edges: .top)
@@ -2932,6 +3036,7 @@ public struct ScarecrowMacContentView: View {
     private var destinationSwitcher: some View {
         HStack(spacing: 12) {
             HStack(spacing: 10) {
+                sidebarToggle
                 Image("BrandMark")
                     .resizable()
                     .scaledToFit()
@@ -2940,31 +3045,12 @@ public struct ScarecrowMacContentView: View {
                 Text("Scarecrow")
                     .font(.system(.title2, design: .default, weight: .bold))
                     .foregroundStyle(Color.scarecrowTextPrimary)
+                Text(currentDestination.title)
+                    .font(.system(.body, design: .default, weight: .semibold))
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                    .accessibilityIdentifier("scarecrow.header.destination")
             }
                 .frame(maxWidth: .infinity, alignment: .leading)
-
-            HStack(spacing: 6) {
-                ForEach(Self.availableDestinations) { destination in
-                    Button {
-                        selection = destination
-                    } label: {
-                        Label(destination.title, systemImage: destination.symbolName)
-                            .font(.system(.body, design: .default, weight: .semibold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(
-                                selection == destination ? Color.scarecrowAccent : Color.clear,
-                                in: Capsule())
-                            .foregroundStyle(
-                                selection == destination
-                                    ? Color.scarecrowAccentInk : Color.scarecrowTextSecondary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier(destination.navigationIdentifier)
-                }
-            }
-            .fixedSize(horizontal: true, vertical: false)
-            .frame(maxWidth: .infinity, alignment: .center)
 
             Label(recorderAccess.label, systemImage: recorderAccess.symbolName)
                 .font(.system(.caption, design: .monospaced, weight: .bold))
@@ -2983,6 +3069,64 @@ public struct ScarecrowMacContentView: View {
             Rectangle().fill(Color.scarecrowBorder).frame(height: 1)
         }
     }
+
+    /// Opens and closes the destination sidebar.
+    ///
+    /// The window runs with a hidden title bar and no toolbar -- an empty
+    /// toolbar band was rejected once already, and hiding the band takes the
+    /// close/minimize/zoom buttons with it -- so the toggle lives in the header
+    /// beside the brand instead of in the system's sidebar-toggle slot.
+    private var sidebarToggle: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.16)) { sidebarExpanded.toggle() }
+        } label: {
+            Image(systemName: "sidebar.leading")
+                .font(.system(.body, design: .default, weight: .semibold))
+                .foregroundStyle(
+                    sidebarExpanded ? Color.scarecrowAccent : Color.scarecrowTextSecondary)
+                .frame(width: 30, height: 30)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(sidebarExpanded ? "Hide the sidebar" : "Show the sidebar")
+        .accessibilityLabel(sidebarExpanded ? "Hide sidebar" : "Show sidebar")
+        .accessibilityIdentifier("scarecrow.header.sidebarToggle")
+    }
+
+    /// Capture, Recordings and Settings, in a sidebar rather than the header.
+    private var destinationSidebar: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Self.availableDestinations) { destination in
+                Button {
+                    selection = destination
+                } label: {
+                    Label(destination.title, systemImage: destination.symbolName)
+                        .font(.system(.body, design: .default, weight: .semibold))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(
+                            selection == destination ? Color.scarecrowAccent : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 8))
+                        .foregroundStyle(
+                            selection == destination
+                                ? Color.scarecrowAccentInk : Color.scarecrowTextSecondary)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier(destination.navigationIdentifier)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 12)
+        .frame(width: Self.sidebarWidth, alignment: .topLeading)
+        .background(Color.scarecrowSurface)
+        .transition(.move(edge: .leading).combined(with: .opacity))
+        .accessibilityIdentifier("scarecrow.sidebar")
+    }
+
+    private var currentDestination: ScarecrowDesign.Destination { selection ?? .capture }
 
     private var captureScreen: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -3806,6 +3950,7 @@ public struct ScarecrowMacContentView: View {
     /// draws flush to the top of the window, so the header's leading edge would
     /// otherwise sit underneath them. The three buttons end around x=68 on macOS.
     static let trafficLightInset: CGFloat = 78
+    static let sidebarWidth: CGFloat = 208
 
     /// Width of the transcript's time column. Sized for "H:MM:SS" in the
     /// monospaced caption face, which is the widest label it ever holds.
@@ -4163,12 +4308,45 @@ public struct ScarecrowMacContentView: View {
     private func annotationEditorSheet(_ editor: ScarecrowMacAnnotationEditor) -> some View {
         let draft = annotationDraft(for: editor)
         let isDraftEmpty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let isMomentFlagEditor = editor == .task || editor == .context
+        let isMomentFlagEditor = editor.flagsMomentWhenEmpty
         let flagsMoment = isMomentFlagEditor && isDraftEmpty
         let canSubmit = editor == .name || isMomentFlagEditor || !isDraftEmpty
+        let saved = model.savedAnnotations.filter { $0.command == editor.command }
         return VStack(alignment: .leading, spacing: 14) {
-            Label(editor.title, systemImage: editor.symbolName)
-                .font(.headline)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Label(editor.title, systemImage: editor.symbolName)
+                        .font(.headline)
+                    if !saved.isEmpty {
+                        Text("\(saved.count)")
+                            .font(.caption.monospacedDigit())
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.scarecrowSurface, in: Capsule())
+                            .foregroundStyle(Color.scarecrowTextSecondary)
+                            .accessibilityLabel("\(saved.count) saved")
+                            .accessibilityIdentifier("scarecrow.annotation.count")
+                    }
+                }
+                Text(editor.purpose)
+                    .font(.caption)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("scarecrow.annotation.purpose")
+                if let hint = editor.formatHint {
+                    Text(hint)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(Color.scarecrowTextSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("scarecrow.annotation.formatHint")
+                }
+                if isMomentFlagEditor {
+                    Text("Saving with the box empty flags this moment without any text.")
+                        .font(.caption)
+                        .foregroundStyle(Color.scarecrowTextSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
             if editor == .speakers, let notice = model.speakerRecallNotice {
                 HStack {
                     Text(notice)
@@ -4188,16 +4366,28 @@ public struct ScarecrowMacContentView: View {
                 .accessibilityIdentifier("scarecrow.speaker-recall.notice")
             }
             if editor == .name {
-                TextField("Session name (optional)", text: annotationBinding(for: editor))
+                TextField(editor.prompt, text: annotationBinding(for: editor))
                     .textFieldStyle(.roundedBorder)
                     .frame(minWidth: 360)
                     .accessibilityIdentifier("session-name")
             } else {
                 TextEditor(text: annotationBinding(for: editor))
                     .frame(minWidth: 360, minHeight: 150)
+                    .overlay(alignment: .topLeading) {
+                        // TextEditor has no placeholder of its own, and an empty
+                        // one is exactly what read as a box with no purpose.
+                        if isDraftEmpty {
+                            Text(editor.prompt)
+                                .foregroundStyle(Color.scarecrowTextSecondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 8)
+                                .allowsHitTesting(false)
+                        }
+                    }
                     .accessibilityLabel("\(editor.title) editor")
                     .accessibilityIdentifier("annotation-\(editor.rawValue)-editor")
             }
+            annotationHistory(editor, saved: saved)
             HStack {
                 if editor == .speakers && model.supportsSpeakerRecall {
                     Button("Recall") {
@@ -4227,6 +4417,49 @@ public struct ScarecrowMacContentView: View {
             }
         }
         .padding(20)
+    }
+
+    /// What has already been saved in this editor's category this session.
+    ///
+    /// The recorder keeps the durable copy; this is the screen's short memory,
+    /// so reopening an editor shows the entries it already took rather than a
+    /// box that looks like nothing happened.
+    @ViewBuilder
+    private func annotationHistory(
+        _ editor: ScarecrowMacAnnotationEditor,
+        saved: [ScarecrowMacSavedAnnotation]
+    ) -> some View {
+        if saved.isEmpty {
+            Text("Nothing saved yet this session.")
+                .font(.caption)
+                .foregroundStyle(Color.scarecrowTextSecondary)
+                .accessibilityIdentifier("scarecrow.annotation.history.empty")
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(editor.savedLabel)
+                    .font(ScarecrowDesign.Typography.eyebrow)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(saved.reversed()) { entry in
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text(formatElapsed(entry.elapsed))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(Color.scarecrowTextSecondary)
+                                Text(entry.text.isEmpty ? "moment flagged" : entry.text)
+                                    .font(.caption)
+                                    .foregroundStyle(Color.scarecrowTextPrimary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 96)
+            }
+            .accessibilityIdentifier("scarecrow.annotation.history")
+        }
     }
 
     private func annotationDraft(for editor: ScarecrowMacAnnotationEditor) -> String {

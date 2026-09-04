@@ -823,6 +823,74 @@ def test_annotations_are_persisted_with_provenance(tmp_path) -> None:
     assert session.flushes == 5
 
 
+def test_operator_notices_reach_the_event_lane(tmp_path) -> None:
+    """Saves and control changes echo into the native surface's event lane.
+
+    The native transcript has a centre column for what the TUI splits between
+    its banner row and its overlay panel.  Before this, only segment rotation
+    reached it, so saving context produced a transient toast and nothing else.
+    """
+    session = _HeadlessSession(tmp_path)
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: _HeadlessResource(),
+        aec_factory=lambda **_kwargs: _HeadlessResource(),
+        batch_factory=lambda **_kwargs: _HeadlessBatch(),
+        sys_audio=False,
+    )
+    events: list = []
+    runtime = RuntimeCoordinator(capture=owner, event_sink=events.append)
+    assert runtime.dispatch(command("start", surface="native")).ok
+
+    assert runtime.dispatch(command("context", text="Q3 planning")).ok
+    assert runtime.dispatch(command("task", text="")).ok
+    assert runtime.dispatch(command("speaker", text="mic:Dave sys:Mike,Justin")).ok
+    assert runtime.dispatch(command("mute", source="mic", muted=True)).ok
+    assert runtime.dispatch(command("gain", source="mic", preset="high")).ok
+    assert runtime.dispatch(command("pause")).ok
+    assert runtime.dispatch(command("resume")).ok
+    assert runtime.dispatch(command("flush")).ok
+
+    lane = [
+        event.payload["text"]
+        for event in events
+        if event.name is EventName.TRANSCRIPT and event.payload.get("source") == "event"
+    ]
+    assert lane == [
+        "[CONTEXT] Q3 planning",
+        "\u2691 [TASK] moment flagged",
+        "[SPEAKERS] mic:Dave sys:Mike,Justin",
+        "Speakers set \u2014 mic: Dave | sys: Mike, Justin",
+        "Mic muted",
+        "Mic gain \u2192 high",
+        "Recording paused",
+        "Recording resumed",
+        "Flushed pending audio",
+    ]
+    # The lane is a live echo, not a second record: the durable copy is the
+    # session's own ``note`` event, which must not gain transcript rows.
+    assert not [
+        event
+        for event in session.events
+        if event.get("type") == "transcript" and event.get("source") == "event"
+    ]
+
+
+def test_event_lane_notices_never_fail_the_command_they_describe() -> None:
+    """A notice that cannot be rendered is dropped, not raised."""
+    runtime = RuntimeCoordinator()
+
+    class _Exploding:
+        @property
+        def elapsed(self):
+            raise RuntimeError("elapsed unavailable")
+
+    runtime.capture = _Exploding()
+    runtime._emit_event_line("still fine")
+    runtime._emit_event_line("   ")
+
+
 def test_annotations_survive_owner_stop_in_canonical_jsonl(tmp_path) -> None:
     session = Session(base_dir=tmp_path)
     owner = ScarecrowHeadlessCaptureOwner(
