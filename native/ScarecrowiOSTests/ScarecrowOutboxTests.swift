@@ -143,7 +143,13 @@ final class ScarecrowOutboxTests: XCTestCase {
         ) async throws -> ScarecrowNearbyReceiptEnvelope {
             attempts += 1
             if shouldCancel { throw CancellationError() }
-            if shouldFail { throw ScarecrowNearbyError.timeout("receipt receive") }
+            if shouldFail {
+                onProgress(.init(
+                    phase: .savingChunk,
+                    message: "Sending recording directly",
+                    fraction: 0.6))
+                throw ScarecrowNearbyError.timeout("receipt receive")
+            }
             let receipt = PhoneImportReceipt(
                 sessionID: record.sessionID,
                 manifestDigest: try XCTUnwrap(record.manifestDigest),
@@ -484,13 +490,22 @@ final class ScarecrowOutboxTests: XCTestCase {
         _ = try await outbox.journalPackage(
             sessionID: "00000000-0000-4000-8000-000000000003", createdAt: Date(), audioSourceURL: source)
 
-        let progress = SafeArray<String>()
+        let progress = SafeArray<ScarecrowProgress>()
         _ = try await outbox.deliver(
             sessionID: "00000000-0000-4000-8000-000000000003",
-            onProgress: { progress.append($0.message) })
+            onProgress: { progress.append($0) })
 
         XCTAssertEqual(nearby.attempts, 1)
-        XCTAssertEqual(progress.values.first, "Direct transfer unavailable; using iCloud")
+        let fallbackProgress = try XCTUnwrap(
+            progress.values.first { $0.message == "Direct transfer unavailable; using iCloud" })
+        XCTAssertEqual(fallbackProgress.phase, .validating)
+        XCTAssertEqual(fallbackProgress.message, "Direct transfer unavailable; using iCloud")
+        XCTAssertGreaterThanOrEqual(fallbackProgress.fraction, 0.6)
+        // The CloudKit path reports its own 0.05...0.80 scale. A bound
+        // indicator must never retreat when the direct attempt hands over.
+        let fractions = progress.values.map(\.fraction)
+        XCTAssertGreaterThan(fractions.count, 2)
+        XCTAssertEqual(fractions, fractions.sorted(), "progress moved backwards: \(fractions)")
         XCTAssertEqual(cloud.saved.filter { $0.recordType == "SessionManifest" }.count, 1)
         XCTAssertTrue(outbox.hasRetainedBytes(for: "00000000-0000-4000-8000-000000000003"))
         let fallbackPackage = await outbox.package(for: "00000000-0000-4000-8000-000000000003")

@@ -32,6 +32,21 @@ public enum ScarecrowOutboxError: Error, Equatable, LocalizedError, Sendable {
     }
 }
 
+private final class ScarecrowProgressTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var highestFraction = 0.0
+
+    func observe(_ progress: ScarecrowProgress) {
+        lock.withLock {
+            highestFraction = max(highestFraction, progress.fraction)
+        }
+    }
+
+    var highest: Double {
+        lock.withLock { highestFraction }
+    }
+}
+
 public protocol ScarecrowConnectivityProviding: Sendable {
     var isConnected: Bool { get }
     func addObserver(_ observer: @Sendable @escaping (Bool) -> Void) -> AnyCancellable
@@ -354,6 +369,7 @@ public actor ScarecrowOutbox {
         let packageDirectory = try packageDirectory(for: sessionID)
         if let nearbySender {
             let directStartedAt = DispatchTime.now().uptimeNanoseconds
+            let directProgress = ScarecrowProgressTracker()
             updateStatus(
                 state: .publishing,
                 message: "Trying the paired Mac directly",
@@ -363,14 +379,18 @@ public actor ScarecrowOutbox {
                 envelope = try await nearbySender.send(
                     record: record,
                     packageDirectory: packageDirectory,
-                    onProgress: { onProgress?($0) })
+                    onProgress: {
+                        directProgress.observe($0)
+                        onProgress?($0)
+                    })
             } catch let cancellation as CancellationError {
                 throw cancellation
             } catch {
+                let directFloor = directProgress.highest
                 onProgress?(.init(
                     phase: .validating,
                     message: "Direct transfer unavailable; using iCloud",
-                    fraction: 0))
+                    fraction: directFloor))
                 updateStatus(
                     state: .retrying,
                     message: "Direct transfer unavailable; using iCloud",
@@ -378,7 +398,12 @@ public actor ScarecrowOutbox {
                 ScarecrowLog.shared.warning(
                     ScarecrowLogCategory.outbox,
                     "boundary=direct_fallback outcome=started elapsed_ms=\(Self.elapsedMilliseconds(since: directStartedAt))")
-                return try await publishCloudKit(sessionID: sessionID, onProgress: onProgress)
+                let fallbackProgress: (@Sendable (ScarecrowProgress) -> Void)? = onProgress.map { forward in
+                    { @Sendable progress in
+                        forward(Self.raising(progress, above: directFloor))
+                    }
+                }
+                return try await publishCloudKit(sessionID: sessionID, onProgress: fallbackProgress)
             }
             // Receipt validation, durable acknowledgement, and purge form the
             // direct-transfer commit. A failure after send returns a receipt
@@ -395,6 +420,21 @@ public actor ScarecrowOutbox {
 
     private nonisolated static func elapsedMilliseconds(since startedAt: UInt64) -> UInt64 {
         (DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000
+    }
+
+    /// Maps the iCloud path's own 0...1 progress onto the range above the
+    /// highest fraction the direct attempt already reported. Without this the
+    /// bar advances during the direct transfer, then restarts from zero once
+    /// CloudKit begins, which reads as the upload having been thrown away.
+    private nonisolated static func raising(
+        _ progress: ScarecrowProgress,
+        above floor: Double
+    ) -> ScarecrowProgress {
+        guard floor > 0 else { return progress }
+        return .init(
+            phase: progress.phase,
+            message: progress.message,
+            fraction: floor + (1 - floor) * progress.fraction)
     }
 
     private func publishCloudKit(
