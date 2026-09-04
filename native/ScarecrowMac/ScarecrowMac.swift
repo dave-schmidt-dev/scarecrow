@@ -3836,29 +3836,7 @@ public struct ScarecrowMacContentView: View {
                                     .foregroundStyle(Color.scarecrowTextPrimary)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             } else {
-                                // A table, not a stack: each column wraps inside its
-                                // own cell, so a long microphone line cannot push the
-                                // system-audio text onto another line, or vice versa.
-                                Grid(
-                                    alignment: .topLeading,
-                                    horizontalSpacing: Self.transcriptColumnSpacing,
-                                    verticalSpacing: 3
-                                ) {
-                                    ForEach(
-                                        ScarecrowTranscriptBucket.rows(from: model.transcriptLines)
-                                    ) { row in
-                                        GridRow {
-                                            transcriptTimeCell(row)
-                                            transcriptLaneCell(row.microphone, lane: .microphone)
-                                            transcriptLaneCell(row.events, lane: .event)
-                                            transcriptLaneCell(row.system, lane: .system)
-                                        }
-                                    }
-                                }
-                                .font(ScarecrowDesign.Typography.body)
-                                .foregroundStyle(Color.scarecrowTextPrimary)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .topLeading)
+                                transcriptStreams
                             }
                         }
                         .accessibilityIdentifier("live-transcript")
@@ -3910,36 +3888,83 @@ public struct ScarecrowMacContentView: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// One column of one row. Empty columns still occupy their share of the
-    /// width, which is what keeps the four columns aligned down the pane.
+    /// The four columns, as unbroken runs rather than aligned rows.
     ///
-    /// Deliberately unpadded and unboxed. A per-line card with vertical padding
-    /// turned every slice into a separate block, so a one-word microphone
-    /// backchannel opened a visible hole in the system-audio column beside it.
-    /// The TUI renders the same table with `padding=(0, 1)` -- no vertical
-    /// padding at all -- for exactly this reason; column position and typography
-    /// carry the lane, not a container.
-    private func transcriptLaneCell(
+    /// The owner asked for a stream: a flushed chunk boundary is an artifact of
+    /// how the decoder drains, not a pause in speech, so joining the chunks is
+    /// the point. Aligning the lanes into shared rows is exactly what forced a
+    /// break at every boundary and left a hole in one column whenever another
+    /// had a short line, so the rows are gone. The time column survives as an
+    /// overlaid ruler: it is deliberately a ruler and not a label, and does not
+    /// claim to point at the line beside it.
+    private var transcriptStreams: some View {
+        let rows = ScarecrowTranscriptBucket.rows(from: model.transcriptLines)
+        return HStack(alignment: .top, spacing: Self.transcriptColumnSpacing) {
+            // Placeholder, not the ruler itself: the ruler stretches to fill,
+            // so laying it out here would leave its height undefined inside a
+            // vertically unbounded scroll view.
+            Color.clear.frame(width: Self.transcriptTimeColumnWidth)
+            transcriptStreamCell(rows.flatMap(\.microphone), lane: .microphone)
+            transcriptEventCell(rows.flatMap(\.events))
+            transcriptStreamCell(rows.flatMap(\.system), lane: .system)
+        }
+        .overlay(alignment: .topLeading) { transcriptTimeRuler(rows) }
+        .font(ScarecrowDesign.Typography.body)
+        .foregroundStyle(Color.scarecrowTextPrimary)
+        .textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    /// One speech lane, joined into a single run so the text reflows as prose.
+    private func transcriptStreamCell(
         _ texts: [String], lane: ScarecrowTranscriptLane
     ) -> some View {
+        let joined = texts.joined(separator: " ")
+        return Text(joined)
+            .multilineTextAlignment(.leading)
+            // Wrap inside the column instead of demanding more width.
+            .fixedSize(horizontal: false, vertical: true)
+            .font(transcriptLaneFont(for: lane))
+            .foregroundStyle(transcriptLaneForeground(for: lane))
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            // Column position carries the lane on screen; the prefix survives
+            // here, where there is no position to read.
+            .accessibilityLabel(
+                ScarecrowTranscriptLine(lane: lane, text: joined).displayText)
+    }
+
+    /// System messages stay discrete. They are segment banners and notices, not
+    /// speech, so running them together into prose would be nonsense.
+    private func transcriptEventCell(_ texts: [String]) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             ForEach(texts.indices, id: \.self) { index in
                 Text(texts[index])
                     .multilineTextAlignment(.leading)
-                    // Wrap inside the column instead of demanding more width.
                     .fixedSize(horizontal: false, vertical: true)
-                    .font(transcriptLaneFont(for: lane))
-                    .foregroundStyle(transcriptLaneForeground(for: lane))
+                    .font(transcriptLaneFont(for: .event))
+                    .foregroundStyle(transcriptLaneForeground(for: .event))
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    // Column position carries the lane on screen; the prefix
-                    // survives here, where there is no position to read.
                     .accessibilityLabel(
-                        ScarecrowTranscriptLine(lane: lane, text: texts[index]).displayText)
+                        ScarecrowTranscriptLine(lane: .event, text: texts[index]).displayText)
             }
         }
-        .frame(
-            maxWidth: lane == .event ? Self.transcriptEventColumnWidth : .infinity,
-            alignment: .topLeading)
+        .frame(width: Self.transcriptEventColumnWidth, alignment: .topLeading)
+    }
+
+    /// Elapsed and wall-clock marks spread down the full height of the streams
+    /// beside them. Overlaid rather than stacked in the row, so it takes the
+    /// lanes' height and the marks distribute across it instead of drifting off
+    /// the end of a lane that ran long or short.
+    private func transcriptTimeRuler(_ rows: [ScarecrowTranscriptBucket]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(rows.indices, id: \.self) { index in
+                transcriptTimeCell(rows[index])
+                if index < rows.count - 1 {
+                    Spacer(minLength: 6)
+                }
+            }
+        }
+        .frame(width: Self.transcriptTimeColumnWidth, alignment: .topLeading)
     }
 
     private func transcriptLaneForeground(for lane: ScarecrowTranscriptLane) -> Color {

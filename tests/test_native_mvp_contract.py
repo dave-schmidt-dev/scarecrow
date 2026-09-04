@@ -1725,52 +1725,17 @@ def test_mac_decision_card_renders_markdown_prompt_and_tasks() -> None:
     assert 'Text("• \\(task)")' not in card
 
 
-def test_mac_transcript_is_a_four_column_time_aligned_table() -> None:
-    """Time, microphone, system messages, system audio -- as the TUI does it.
+def test_mac_transcript_lanes_are_unbroken_streams_with_a_time_ruler() -> None:
+    """Four columns, but streams rather than aligned rows.
 
-    The owner's 2026-09-04 walkthrough rejected the previous pane: lines were
-    stacked full-width blocks, so a long microphone line forced a break in the
-    system-audio text beside it. A table gives each column its own wrapping.
-    """
-    mac = MAC_APP.read_text()
-    pane = mac[
-        mac.index("private var transcript: some View {") : mac.index(
-            "    private func transcriptLaneForeground"
-        )
-    ]
-    # Rows are a real grid, not a stack with alignment hints.
-    assert "Grid(" in pane
-    assert "GridRow {" in pane
-    assert "containerRelativeFrame(" not in pane
-    # Four columns, in the owner's order.
-    assert "transcriptTimeCell(row)" in pane
-    assert "transcriptLaneCell(row.microphone, lane: .microphone)" in pane
-    assert "transcriptLaneCell(row.events, lane: .event)" in pane
-    assert "transcriptLaneCell(row.system, lane: .system)" in pane
-    order = [pane.index(f"row.{name}") for name in ("microphone", "events", "system")]
-    assert order == sorted(order)
-    # The time column carries both clocks the owner asked for.
-    assert "ScarecrowTranscriptBucket.elapsedLabel(row.startElapsed)" in pane
-    assert "ScarecrowTranscriptBucket.clockLabel(" in pane
-    # Text wraps inside its own cell rather than widening the column.
-    assert ".fixedSize(horizontal: false, vertical: true)" in pane
-    assert "Text(line.displayText)" not in pane
-    # The prefix survives where there is no column position to read.
-    assert ".accessibilityLabel(" in pane
-    assert ".displayText)" in pane
-
-
-def test_mac_transcript_gives_the_speech_lanes_the_width_and_stays_unboxed() -> None:
-    """Second pass on the four-column pane, from the owner's live 2026-09-04 run.
-
-    Two defects in the first cut, both from importing an equal split the TUI
-    never had. (1) Four equal columns gave the system-message gutter -- empty
-    for most of a session -- the same width as the speech lanes, so the podcast
-    text wrapped early beside two thirds of blank pane. The TUI is
-    ``Time width=8`` plus ``Mic`` and ``Sys`` at ``ratio=1``. (2) Each line was
-    a padded, rounded card, so a one-word microphone backchannel in one slice
-    opened a visible hole in the system-audio column beside it. The TUI renders
-    this table with ``padding=(0, 1)``: no vertical padding at all.
+    Three passes with the owner on 2026-09-04. He asked for four columns with a
+    shared timestamp, then rejected the result twice: first for splitting the
+    width four ways and boxing every line, then for the breaks themselves --
+    "even the flushed chunks do not need linebreaks, just give me a stream of
+    text here". A chunk boundary is an artifact of how the decoder drains, not a
+    pause in speech, and row alignment is precisely what forced a break at every
+    boundary. Asked to choose, he kept the TIME column and gave up its alignment,
+    so the lanes are joined runs and the column is an overlaid ruler.
     """
     mac = MAC_APP.read_text()
     pane = mac[
@@ -1778,25 +1743,68 @@ def test_mac_transcript_gives_the_speech_lanes_the_width_and_stays_unboxed() -> 
             "    private func transcriptLaneForeground"
         )
     ]
-    # The gutter is narrow and fixed, so the pinned header stays aligned.
+    # No table: rows are what broke the streams.
+    assert "Grid(" not in pane
+    assert "GridRow" not in pane
+    assert "containerRelativeFrame(" not in pane
+    # Four columns, in the owner's order, with the gutter placeholder first.
+    assert "Color.clear.frame(width: Self.transcriptTimeColumnWidth)" in pane
+    order = [
+        pane.index(f"transcript{name}")
+        for name in (
+            "StreamCell(rows.flatMap(\\.microphone)",
+            "EventCell(rows.flatMap(\\.events)",
+            "StreamCell(rows.flatMap(\\.system)",
+        )
+    ]
+    assert order == sorted(order)
+    # Speech lanes are one run of text, not a view per chunk.
+    stream = pane[pane.index("private func transcriptStreamCell") :]
+    assert 'texts.joined(separator: " ")' in stream
+    assert ".fixedSize(horizontal: false, vertical: true)" in stream
+    # The ruler is overlaid so the lanes drive the height, not the marks.
+    assert ".overlay(alignment: .topLeading) { transcriptTimeRuler(rows) }" in pane
+    ruler = pane[pane.index("private func transcriptTimeRuler") :]
+    assert "Spacer(minLength: 6)" in ruler
+    assert "ScarecrowTranscriptBucket.elapsedLabel(row.startElapsed)" in pane
+    assert "ScarecrowTranscriptBucket.clockLabel(" in pane
+    # System messages are banners and notices; they stay discrete.
+    event = pane[pane.index("private func transcriptEventCell") :]
+    assert "ForEach(texts.indices" in event
+    # No per-line card: padding and bubbles are what broke the vertical flow.
+    assert ".padding(.vertical, 5)" not in pane
+    assert "transcriptLaneBackground" not in pane
+    assert "RoundedRectangle" not in pane
+    # The prefix survives where there is no column position to read.
+    assert "Text(line.displayText)" not in pane
+    assert ".displayText)" in pane
+
+
+def test_mac_transcript_gives_the_speech_lanes_the_width() -> None:
+    """The system-message column is a gutter, not a third speech lane.
+
+    From the owner's live 2026-09-04 run: four equal columns gave the gutter --
+    empty for most of a session -- the same width as the speech lanes, so the
+    captured audio wrapped early beside blank pane. The TUI this mirrors is
+    ``Time width=8`` fixed with ``Mic`` and ``Sys`` at ``ratio=1``.
+    """
+    mac = MAC_APP.read_text()
+    pane = mac[
+        mac.index("static let transcriptTimeColumnWidth") : mac.index(
+            "    private func transcriptLaneForeground"
+        )
+    ]
     assert "static let transcriptEventColumnWidth: CGFloat = 168" in pane
+    # Fixed, so the pinned header stays aligned with a gutter that is empty.
+    event = pane[pane.index("private func transcriptEventCell") :]
     assert (
-        "maxWidth: lane == .event ? Self.transcriptEventColumnWidth : .infinity" in pane
+        ".frame(width: Self.transcriptEventColumnWidth, alignment: .topLeading)"
+        in event
     )
-    # Header column widths track the row widths.
     header = pane[pane.index("private var transcriptColumnHeader") :]
     assert (
         ".frame(width: Self.transcriptEventColumnWidth, alignment: .leading)" in header
     )
-    # No per-line card: padding and bubbles are what broke the vertical flow.
-    cell = pane[pane.index("private func transcriptLaneCell") :]
-    assert ".padding(.vertical, 5)" not in cell
-    assert ".padding(.horizontal, 8)" not in cell
-    assert "transcriptLaneBackground" not in pane
-    assert "RoundedRectangle" not in cell
-    # Rows and the lines inside them sit tight against each other.
-    assert "verticalSpacing: 3" in pane
-    assert "VStack(alignment: .leading, spacing: 3) {" in cell
 
 
 def test_mac_capture_ring_is_pause_primary_with_no_standalone_stop() -> None:
