@@ -1302,13 +1302,67 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         }
     }
 
+    /// Runtime states in which a capture session owns the on-screen telemetry.
+    private static let activeRuntimeStates: Set<ScarecrowBridgeRuntimeState> = [
+        .recording, .paused, .processing,
+    ]
+    /// Runtime states that end a capture session. `.error` is deliberately absent:
+    /// a failed session keeps its transcript and drafts so a retry is not punitive.
+    private static let terminalRuntimeStates: Set<ScarecrowBridgeRuntimeState> = [
+        .idle, .stopped, .discarded,
+    ]
+
+    /// Applies a runtime state and clears per-session state on session boundaries.
+    ///
+    /// Without this, the view model accumulated one session's transcript, levels and
+    /// drafts into the next: stopping or discarding left the previous session's
+    /// transcript on screen, and starting again appended to it.
+    private func applyRuntimeState(_ state: ScarecrowBridgeRuntimeState) {
+        let previous = runtimeState
+        runtimeState = state
+        guard previous != state else { return }
+        let wasActive = Self.activeRuntimeStates.contains(previous)
+        if state == .recording && !wasActive {
+            // Defensive: a fresh session never inherits stale telemetry, even if the
+            // previous session ended without a terminal event reaching us.
+            resetSessionTelemetry()
+        }
+        if wasActive && Self.terminalRuntimeStates.contains(state) {
+            resetSessionTelemetry()
+            resetSessionDrafts()
+        }
+    }
+
+    /// Clears what the live capture screen displays about the current session.
+    private func resetSessionTelemetry() {
+        transcriptLines = []
+        micLevel = 0
+        systemLevel = 0
+        elapsed = 0
+        wordCount = 0
+        speakerRecallNotice = nil
+        processingProgress = nil
+    }
+
+    /// Clears the per-session text the owner typed. Device preferences
+    /// (selected input, gains, mutes) are not session state and are left alone.
+    private func resetSessionDrafts() {
+        sessionName = ""
+        contextText = ""
+        taskText = ""
+        speakerHints = ""
+        noteText = ""
+        decisionText = ""
+        summaryRevisionInstructions = ""
+    }
+
     private func apply(event: ScarecrowBridgeEvent) {
         if event.name == "capabilities" {
             capabilities = event.capabilities
             if capabilities.contains("input_devices") { refreshInputDevices() }
         }
         if event.name == "input_devices" { inputDevices = event.inputDevices }
-        if let state = event.state { runtimeState = state }
+        if let state = event.state { applyRuntimeState(state) }
         if let mic = event.micLevel { micLevel = mic }
         if let system = event.systemLevel { systemLevel = system }
         if let elapsed = event.elapsed { self.elapsed = elapsed }

@@ -207,6 +207,120 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertFalse(bridge.commands.contains { $0.name == "start" })
     }
 
+    // MARK: - Session-state lifecycle (row 0o)
+
+    /// Builds a model that has already accumulated a full session's worth of state.
+    private func modelWithLiveSession(_ bridge: FakeBridge) -> ScarecrowLocalRecorderViewModel {
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true))
+        bridge.emitConnection(.connected)
+        bridge.emit(.init(
+            name: "input_devices", state: nil, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            inputDevices: [.init(id: 3, name: "Built-in")]))
+        bridge.emit(.init(
+            name: "meter", state: .recording, text: nil, source: nil,
+            micLevel: 0.4, systemLevel: 0.7, elapsed: 12, decision: nil, wordCount: 25))
+        bridge.emit(.init(
+            name: "transcript", state: .recording, text: "prior session", source: "mic",
+            micLevel: nil, systemLevel: nil, elapsed: 12, decision: nil))
+        model.sessionName = "old-session"
+        model.contextText = "old context"
+        model.taskText = "old task"
+        model.speakerHints = "mic:Dave"
+        model.noteText = "old note"
+        return model
+    }
+
+    func testEndingASessionClearsTranscriptLevelsAndDrafts() {
+        let bridge = FakeBridge()
+        let model = modelWithLiveSession(bridge)
+        XCTAssertEqual(model.transcriptLines.count, 1)
+
+        bridge.emit(.init(
+            name: "state", state: .stopped, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+
+        XCTAssertTrue(model.transcriptLines.isEmpty)
+        XCTAssertEqual(model.micLevel, 0)
+        XCTAssertEqual(model.systemLevel, 0)
+        XCTAssertEqual(model.elapsed, 0)
+        XCTAssertEqual(model.wordCount, 0)
+        XCTAssertEqual(model.sessionName, "")
+        XCTAssertEqual(model.contextText, "")
+        XCTAssertEqual(model.taskText, "")
+        XCTAssertEqual(model.speakerHints, "")
+        XCTAssertEqual(model.noteText, "")
+        // Device preferences are not session state and must survive the boundary.
+        XCTAssertEqual(model.inputDevices.map(\.id), [3])
+    }
+
+    /// The defect the owner hit on 2026-09-04: discarding left the transcript on screen.
+    func testDiscardingASessionClearsThePreviousTranscript() {
+        let bridge = FakeBridge()
+        let model = modelWithLiveSession(bridge)
+
+        bridge.emit(.init(
+            name: "state", state: .discarded, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+
+        XCTAssertTrue(model.transcriptLines.isEmpty)
+        XCTAssertEqual(model.elapsed, 0)
+        XCTAssertEqual(model.wordCount, 0)
+    }
+
+    /// A new session never inherits telemetry, even when no terminal event arrived.
+    func testStartingASessionDoesNotInheritPriorTelemetry() {
+        let bridge = FakeBridge()
+        let model = modelWithLiveSession(bridge)
+
+        // `.error` retains state for a retry, so telemetry is still present here.
+        bridge.emit(.init(
+            name: "state", state: .error, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+        XCTAssertEqual(model.transcriptLines.count, 1)
+        XCTAssertEqual(model.sessionName, "old-session")
+
+        bridge.emit(.init(
+            name: "state", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+
+        XCTAssertTrue(model.transcriptLines.isEmpty)
+        XCTAssertEqual(model.micLevel, 0)
+        XCTAssertEqual(model.wordCount, 0)
+    }
+
+    /// Repeated same-state events must not wipe the transcript being accumulated.
+    func testRepeatedRecordingEventsDoNotClearTheTranscript() {
+        let bridge = FakeBridge()
+        let model = modelWithLiveSession(bridge)
+
+        bridge.emit(.init(
+            name: "transcript", state: .recording, text: "second line", source: "system",
+            micLevel: nil, systemLevel: nil, elapsed: 14, decision: nil))
+        bridge.emit(.init(
+            name: "meter", state: .recording, text: nil, source: nil,
+            micLevel: 0.2, systemLevel: 0.3, elapsed: 15, decision: nil))
+
+        XCTAssertEqual(model.transcriptLines.count, 2)
+        XCTAssertEqual(model.transcriptLines.map(\.text), ["prior session", "second line"])
+    }
+
+    /// Pausing is mid-session, not a boundary: nothing may be cleared.
+    func testPausingDoesNotClearSessionState() {
+        let bridge = FakeBridge()
+        let model = modelWithLiveSession(bridge)
+
+        bridge.emit(.init(
+            name: "state", state: .paused, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+
+        XCTAssertEqual(model.transcriptLines.count, 1)
+        XCTAssertEqual(model.sessionName, "old-session")
+        XCTAssertEqual(model.elapsed, 12)
+    }
+
     private func waitForStart(on bridge: FakeBridge) async {
         for _ in 0..<100 {
             if bridge.commands.contains(where: { $0.name == "start" }) { return }
