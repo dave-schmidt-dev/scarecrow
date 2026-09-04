@@ -2664,6 +2664,7 @@ public struct ScarecrowMacContentView: View {
     @StateObject private var recordings: ScarecrowMacRecordingsViewModel
     @Environment(\.scenePhase) private var scenePhase
     @State private var confirmsDiscard = false
+    @State private var isEditingSummary = false
     @State private var selection: ScarecrowDesign.Destination? = .capture
     @State private var renameTarget: ScarecrowMacRecordingRow?
     @State private var detailsTarget: ScarecrowMacRecordingRow?
@@ -3709,27 +3710,65 @@ public struct ScarecrowMacContentView: View {
         }
     }
 
+    /// Renders a single line of markdown inline, falling back to the raw text.
+    /// Used where a block renderer would impose paragraph spacing on one line.
+    @ViewBuilder
+    private func inlineMarkdown(_ text: String) -> some View {
+        if let attributed = ScarecrowSummaryMarkdown.inlineAttributedString(text) {
+            Text(attributed)
+        } else {
+            Text(text)
+        }
+    }
+
     private func summaryReviewPage(_ request: ScarecrowBridgeDecisionRequest) -> some View {
         ScarecrowSessionCard {
             VStack(alignment: .leading, spacing: 12) {
-                Text("SUMMARY REVIEW")
-                    .font(ScarecrowDesign.Typography.eyebrow)
-                    .foregroundStyle(Color.scarecrowAccent)
-                Text(request.prompt)
+                HStack(alignment: .firstTextBaseline) {
+                    Text("SUMMARY REVIEW")
+                        .font(ScarecrowDesign.Typography.eyebrow)
+                        .foregroundStyle(Color.scarecrowAccent)
+                    Spacer()
+                    // The summary is markdown, so it is rendered by default and
+                    // edited on request: a bare TextEditor showed the owner raw
+                    // syntax on the one screen where the prose matters most.
+                    Button(isEditingSummary ? "Done" : "Edit") {
+                        isEditingSummary.toggle()
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("scarecrow.summary-edit-toggle")
+                    .disabled(model.isAwaitingSummaryRevision)
+                }
+                inlineMarkdown(request.prompt)
                     .font(ScarecrowDesign.Typography.body)
                     .foregroundStyle(Color.scarecrowTextSecondary)
-                TextEditor(text: $model.decisionText)
-                    .font(ScarecrowDesign.Typography.body)
-                    .foregroundStyle(Color.scarecrowTextPrimary)
-                    .scrollContentBackground(.hidden)
-                    .padding(10)
+                if isEditingSummary {
+                    TextEditor(text: $model.decisionText)
+                        .font(ScarecrowDesign.Typography.body)
+                        .foregroundStyle(Color.scarecrowTextPrimary)
+                        .scrollContentBackground(.hidden)
+                        .padding(10)
+                        .background(Color.scarecrowBackground)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(
+                            Color.scarecrowBorder, lineWidth: 1))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .accessibilityIdentifier("scarecrow.summary-editor")
+                        .disabled(model.isAwaitingSummaryRevision)
+                } else {
+                    ScrollView {
+                        // Renders the live editable body, so an edit made in the
+                        // editor round-trips straight into the preview.
+                        ScarecrowSummaryMarkdownView(markdown: model.decisionText)
+                            .padding(10)
+                    }
                     .background(Color.scarecrowBackground)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(
                         Color.scarecrowBorder, lineWidth: 1))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .accessibilityIdentifier("scarecrow.summary-editor")
-                    .disabled(model.isAwaitingSummaryRevision)
+                    .accessibilityIdentifier("scarecrow.summary-preview")
+                }
                 Text("Revision instructions")
                     .font(.caption)
                     .foregroundStyle(Color.scarecrowTextSecondary)
@@ -3760,18 +3799,24 @@ public struct ScarecrowMacContentView: View {
             }
         }
         .accessibilityIdentifier("scarecrow.summary-review")
+        // Every summary review opens rendered, never in whatever mode the
+        // previous review was left in.
+        .onAppear { isEditingSummary = false }
     }
 
     private func decisionCard(_ request: ScarecrowBridgeDecisionRequest) -> some View {
         ScarecrowSessionCard {
             VStack(alignment: .leading, spacing: 10) {
                 Text("\(request.kind.uppercased()) DECISION").font(ScarecrowDesign.Typography.eyebrow).foregroundStyle(Color.scarecrowAccent)
-                Text(request.prompt).foregroundStyle(Color.scarecrowTextPrimary)
+                inlineMarkdown(request.prompt).foregroundStyle(Color.scarecrowTextPrimary)
                 if request.kind.caseInsensitiveCompare("task") == .orderedSame {
                     if let tasks = request.tasks, !tasks.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
                             ForEach(Array(tasks.enumerated()), id: \.offset) { _, task in
-                                Text("• \(task)")
+                                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                    Text("•").foregroundStyle(Color.scarecrowTextSecondary)
+                                    inlineMarkdown(task)
+                                }
                             }
                         }
                     } else {

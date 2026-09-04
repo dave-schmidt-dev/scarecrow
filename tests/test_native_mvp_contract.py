@@ -1687,3 +1687,39 @@ def test_a_dropped_audio_buffer_is_distinguishable_from_silence() -> None:
     assert "counters.report(" in worker, (
         "Counters nobody reports are the same silence, one layer down."
     )
+
+
+def test_mac_summary_review_renders_markdown_instead_of_raw_text() -> None:
+    """The summary review pane renders markdown by default, editing on request.
+
+    Regression guard for the 2026-09-04 walkthrough: the summary body went into
+    a bare ``TextEditor``, so the owner saw raw markdown on the one screen where
+    the prose is the deliverable, while the renderer built for exactly this was
+    adopted only by the artifact viewer.
+    """
+    mac = MAC_APP.read_text()
+    summary_page = mac[
+        mac.index("private func summaryReviewPage") : mac.index(
+            "private func decisionCard"
+        )
+    ]
+    # Rendered by default, editable behind an explicit toggle.
+    assert "ScarecrowSummaryMarkdownView(markdown: model.decisionText)" in summary_page
+    assert '"scarecrow.summary-preview"' in summary_page
+    assert '"scarecrow.summary-edit-toggle"' in summary_page
+    assert "if isEditingSummary {" in summary_page
+    # The editor survives for editing, so unsaved work still has a home.
+    assert '"scarecrow.summary-editor"' in summary_page
+    # Each review opens rendered rather than inheriting the previous mode.
+    assert ".onAppear { isEditingSummary = false }" in summary_page
+
+
+def test_mac_decision_card_renders_markdown_prompt_and_tasks() -> None:
+    """Decision prompts and task candidates render inline markdown, not raw text."""
+    mac = MAC_APP.read_text()
+    card = mac[
+        mac.index("private func decisionCard") : mac.index("private func levelGauge")
+    ]
+    assert "inlineMarkdown(request.prompt)" in card
+    assert "inlineMarkdown(task)" in card
+    assert 'Text("• \\(task)")' not in card
