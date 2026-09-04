@@ -558,8 +558,13 @@ absolute path, so an invocation without the flag mints a permanent entry for
 every copy of the tree it is ever run from; a mutation-testing campaign against
 throwaway copies once left 86 uncollectable entries holding 11 GiB.
 `xcodebuild -list` rejects `-derivedDataPath` unless `-scheme` is also given,
-so the gate's preflight passes both. `tests/test_xcodebuild_derived_data_policy.py`
-enforces this for everything under `scripts/`. Signing, entitlements, Production,
+so the gate's preflight passes both. Give that path, `OBJROOT` and `SYMROOT`
+absolute values and run from the repository root: a relative path resolved from
+inside `native/` is what once created a second `native/native/build` tree, and
+`.gitignore`'s unanchored `build/` rule hid 1.9 GB of it from `git status` for a
+fortnight. `tests/test_xcodebuild_derived_data_policy.py` enforces the flags for
+everything under `scripts/`, and `tests/test_no_stray_build_artifacts.py` fails
+if build output appears inside the source tree anyway. Signing, entitlements, Production,
 TestFlight, and physical-device acceptance remain separate owner gates.
 
 #### Install a signed Mac candidate

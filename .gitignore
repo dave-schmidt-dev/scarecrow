@@ -4,11 +4,19 @@ __pycache__/
 *$py.class
 *.egg-info/
 dist/
-build/
+# Anchored: an unanchored build/ matches at any depth, which is how 1.9 GB
+# of xcodebuild output sat inside native/ for a fortnight without ever
+# appearing as untracked.  Per-project build directories are listed below.
+/build/
 .eggs/
 
 # Virtual environment
 .venv/
+
+# Scratch working files. A scratchpad/ committed at the repository root
+# went stale within days and sat unreferenced for a month; scratch belongs
+# in the session scratchpad, not in git.
+/scratchpad/
 
 # Recordings (local data, not committed)
 recordings/
