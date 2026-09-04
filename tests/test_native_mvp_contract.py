@@ -717,11 +717,15 @@ def test_ios_idle_capture_guide_contract() -> None:
     assert (
         "guard startControlAttempt == attempt, isStartControlCollapsePending" in action
     )
+    # A suspended app can hold the watchdog past its deadline, so a late resume
+    # must clear the flag instead of opening a microphone without a gesture.
+    assert "guard Date() < watchdogDeadline else" in action
     assert "@State private var startControlAttempt = 0" in app
     assert (
         "private static let startControlWatchdogNanoseconds: UInt64 = 1_200_000_000"
         in app
     )
+    assert "private static let startControlWatchdogDeadline: TimeInterval = 2" in app
 
     sender = IOS_NEARBY_SENDER.read_text()
     connecting = sender.index('message: "Connecting to the paired Mac"')
@@ -735,7 +739,6 @@ def test_ios_idle_capture_guide_contract() -> None:
     assert connecting < ready < verifying < hello
     assert "ScarecrowLog.shared.notice(" in sender
     assert "ScarecrowLog.shared.warning(" in sender
-    assert "ScarecrowLog.shared.error(" not in sender
     assert "ScarecrowLogCategory.outbox" in sender
     assert "import OSLog" not in sender
     assert "Logger(" not in sender
@@ -751,11 +754,21 @@ def test_ios_idle_capture_guide_contract() -> None:
     )
     assert fallback < cloud_fallback
     assert "ScarecrowLog.shared.warning(" in outbox
-    assert "ScarecrowLog.shared.error(" not in outbox
     assert "ScarecrowLogCategory.outbox" in outbox
     assert "import OSLog" not in outbox
     assert "Logger(" not in outbox
     assert "boundary=direct_fallback outcome=started elapsed_ms=" in outbox
+
+    # An unreachable Mac is expected and recovered, so its boundary records must
+    # not be fault-level. Pin the severity of each boundary call rather than
+    # banning error logging from these files outright.
+    for source, boundary in (
+        (sender, "boundary=connection_ready outcome=failed"),
+        (sender, "boundary=authenticated_hello outcome=failed"),
+        (outbox, "boundary=direct_fallback outcome=started"),
+    ):
+        call = source.rindex("ScarecrowLog.shared.", 0, source.index(boundary))
+        assert source.startswith("ScarecrowLog.shared.warning(", call)
 
 
 def test_ios_local_display_name_draft_survives_mid_edit_and_commits_normalized() -> (

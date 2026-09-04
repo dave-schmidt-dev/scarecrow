@@ -1128,6 +1128,9 @@ public struct ScarecrowiOSContentView: View {
     /// watchdog assumes its completion handler was dropped and starts anyway.
     /// Comfortably longer than the 0.35s collapse so it never races a normal run.
     private static let startControlWatchdogNanoseconds: UInt64 = 1_200_000_000
+    /// How far past the tap the watchdog may still start the recorder. Suspending
+    /// the app holds the sleeping task, so a resume can arrive arbitrarily late.
+    private static let startControlWatchdogDeadline: TimeInterval = 2
 
     public init(model: ScarecrowiOSViewModel) {
         self.model = model
@@ -1294,6 +1297,7 @@ public struct ScarecrowiOSContentView: View {
             isStartControlCollapsePending = true
             startControlAttempt &+= 1
             let attempt = startControlAttempt
+            let watchdogDeadline = Date().addingTimeInterval(Self.startControlWatchdogDeadline)
             let completeStart = {
                 guard isStartControlCollapsePending, model.captureState == .idle else {
                     isStartControlCollapsePending = false
@@ -1326,6 +1330,14 @@ public struct ScarecrowiOSContentView: View {
                     nanoseconds: Self.startControlWatchdogNanoseconds
                 )
                 guard startControlAttempt == attempt, isStartControlCollapsePending else { return }
+                // Backgrounding the app mid-collapse suspends this task, so the
+                // resume can land long after the tap. Clearing the flag is the
+                // whole recovery; starting the recorder that far from the
+                // gesture would open a microphone nobody asked for.
+                guard Date() < watchdogDeadline else {
+                    isStartControlCollapsePending = false
+                    return
+                }
                 completeStart()
             }
         }

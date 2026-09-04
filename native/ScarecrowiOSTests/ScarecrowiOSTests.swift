@@ -208,9 +208,15 @@ final class ScarecrowiOSTests: XCTestCase {
         XCTAssertTrue(actionSource.contains("Self.startControlWatchdogNanoseconds"))
         XCTAssertTrue(
             actionSource.contains("guard startControlAttempt == attempt, isStartControlCollapsePending"))
+        // A suspended app can hold the watchdog past its deadline, so a late
+        // resume must clear the flag instead of opening a microphone without
+        // a gesture.
+        XCTAssertTrue(actionSource.contains("guard Date() < watchdogDeadline else"))
         XCTAssertTrue(source.contains("@State private var startControlAttempt = 0"))
         XCTAssertTrue(
             source.contains("private static let startControlWatchdogNanoseconds: UInt64 = 1_200_000_000"))
+        XCTAssertTrue(
+            source.contains("private static let startControlWatchdogDeadline: TimeInterval = 2"))
     }
 
     final class Account: ScarecrowiOSAccountProviding {
