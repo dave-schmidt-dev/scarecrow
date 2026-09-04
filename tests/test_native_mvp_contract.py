@@ -1735,7 +1735,7 @@ def test_mac_transcript_is_a_four_column_time_aligned_table() -> None:
     mac = MAC_APP.read_text()
     pane = mac[
         mac.index("private var transcript: some View {") : mac.index(
-            "    private func transcriptLaneBackground"
+            "    private func transcriptLaneForeground"
         )
     ]
     # Rows are a real grid, not a stack with alignment hints.
@@ -1758,6 +1758,45 @@ def test_mac_transcript_is_a_four_column_time_aligned_table() -> None:
     # The prefix survives where there is no column position to read.
     assert ".accessibilityLabel(" in pane
     assert ".displayText)" in pane
+
+
+def test_mac_transcript_gives_the_speech_lanes_the_width_and_stays_unboxed() -> None:
+    """Second pass on the four-column pane, from the owner's live 2026-09-04 run.
+
+    Two defects in the first cut, both from importing an equal split the TUI
+    never had. (1) Four equal columns gave the system-message gutter -- empty
+    for most of a session -- the same width as the speech lanes, so the podcast
+    text wrapped early beside two thirds of blank pane. The TUI is
+    ``Time width=8`` plus ``Mic`` and ``Sys`` at ``ratio=1``. (2) Each line was
+    a padded, rounded card, so a one-word microphone backchannel in one slice
+    opened a visible hole in the system-audio column beside it. The TUI renders
+    this table with ``padding=(0, 1)``: no vertical padding at all.
+    """
+    mac = MAC_APP.read_text()
+    pane = mac[
+        mac.index("static let transcriptTimeColumnWidth") : mac.index(
+            "    private func transcriptLaneForeground"
+        )
+    ]
+    # The gutter is narrow and fixed, so the pinned header stays aligned.
+    assert "static let transcriptEventColumnWidth: CGFloat = 168" in pane
+    assert (
+        "maxWidth: lane == .event ? Self.transcriptEventColumnWidth : .infinity" in pane
+    )
+    # Header column widths track the row widths.
+    header = pane[pane.index("private var transcriptColumnHeader") :]
+    assert (
+        ".frame(width: Self.transcriptEventColumnWidth, alignment: .leading)" in header
+    )
+    # No per-line card: padding and bubbles are what broke the vertical flow.
+    cell = pane[pane.index("private func transcriptLaneCell") :]
+    assert ".padding(.vertical, 5)" not in cell
+    assert ".padding(.horizontal, 8)" not in cell
+    assert "transcriptLaneBackground" not in pane
+    assert "RoundedRectangle" not in cell
+    # Rows and the lines inside them sit tight against each other.
+    assert "verticalSpacing: 3" in pane
+    assert "VStack(alignment: .leading, spacing: 3) {" in cell
 
 
 def test_mac_capture_ring_is_pause_primary_with_no_standalone_stop() -> None:

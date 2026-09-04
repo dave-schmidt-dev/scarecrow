@@ -3811,6 +3811,13 @@ public struct ScarecrowMacContentView: View {
     /// monospaced caption face, which is the widest label it ever holds.
     static let transcriptTimeColumnWidth: CGFloat = 62
 
+    /// The system-message column is a metadata gutter, not a speech lane -- it
+    /// carries segment banners and event notices, and is empty for most of a
+    /// session. An equal share left it blank while the two speech columns
+    /// wrapped early. Fixed rather than content-sized so the pinned header above
+    /// the scroll view stays aligned with the rows below it.
+    static let transcriptEventColumnWidth: CGFloat = 168
+
     private static let transcriptColumnSpacing: CGFloat = 12
 
     private var transcript: some View {
@@ -3835,7 +3842,7 @@ public struct ScarecrowMacContentView: View {
                                 Grid(
                                     alignment: .topLeading,
                                     horizontalSpacing: Self.transcriptColumnSpacing,
-                                    verticalSpacing: 8
+                                    verticalSpacing: 3
                                 ) {
                                     ForEach(
                                         ScarecrowTranscriptBucket.rows(from: model.transcriptLines)
@@ -3875,7 +3882,8 @@ public struct ScarecrowMacContentView: View {
         HStack(alignment: .bottom, spacing: Self.transcriptColumnSpacing) {
             Text("TIME").frame(width: Self.transcriptTimeColumnWidth, alignment: .leading)
             Text("MIC").frame(maxWidth: .infinity, alignment: .leading)
-            Text("SYSTEM").frame(maxWidth: .infinity, alignment: .leading)
+            Text("SYSTEM")
+                .frame(width: Self.transcriptEventColumnWidth, alignment: .leading)
             Text("SYS AUDIO").frame(maxWidth: .infinity, alignment: .leading)
         }
         .font(ScarecrowDesign.Typography.eyebrow)
@@ -3904,10 +3912,17 @@ public struct ScarecrowMacContentView: View {
 
     /// One column of one row. Empty columns still occupy their share of the
     /// width, which is what keeps the four columns aligned down the pane.
+    ///
+    /// Deliberately unpadded and unboxed. A per-line card with vertical padding
+    /// turned every slice into a separate block, so a one-word microphone
+    /// backchannel opened a visible hole in the system-audio column beside it.
+    /// The TUI renders the same table with `padding=(0, 1)` -- no vertical
+    /// padding at all -- for exactly this reason; column position and typography
+    /// carry the lane, not a container.
     private func transcriptLaneCell(
         _ texts: [String], lane: ScarecrowTranscriptLane
     ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 3) {
             ForEach(texts.indices, id: \.self) { index in
                 Text(texts[index])
                     .multilineTextAlignment(.leading)
@@ -3915,27 +3930,16 @@ public struct ScarecrowMacContentView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .font(transcriptLaneFont(for: lane))
                     .foregroundStyle(transcriptLaneForeground(for: lane))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(transcriptLaneBackground(for: lane))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
                     // Column position carries the lane on screen; the prefix
                     // survives here, where there is no position to read.
                     .accessibilityLabel(
                         ScarecrowTranscriptLine(lane: lane, text: texts[index]).displayText)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .topLeading)
-    }
-
-    /// Speech lanes get a surface bubble so the columns read as columns once the
-    /// textual lane prefix is gone. System messages stay unbubbled.
-    private func transcriptLaneBackground(for lane: ScarecrowTranscriptLane) -> Color {
-        switch lane {
-        case .microphone, .system: Color.scarecrowSurface
-        case .event: Color.clear
-        }
+        .frame(
+            maxWidth: lane == .event ? Self.transcriptEventColumnWidth : .infinity,
+            alignment: .topLeading)
     }
 
     private func transcriptLaneForeground(for lane: ScarecrowTranscriptLane) -> Color {
