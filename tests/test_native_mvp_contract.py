@@ -1723,3 +1723,52 @@ def test_mac_decision_card_renders_markdown_prompt_and_tasks() -> None:
     assert "inlineMarkdown(request.prompt)" in card
     assert "inlineMarkdown(task)" in card
     assert 'Text("• \\(task)")' not in card
+
+
+def test_mac_transcript_uses_three_lanes_without_textual_prefixes() -> None:
+    """Lane is carried by horizontal position, not by a "[MIC] " text prefix.
+
+    The owner's 2026-09-04 walkthrough rejected the transcript pane: every line
+    was full width with only an alignment hint, so long system lines ran edge to
+    edge and collided with microphone lines.
+    """
+    mac = MAC_APP.read_text()
+    pane = mac[
+        mac.index("private var transcript:") : mac.index(
+            "static func transcriptLaneWidthFraction"
+        )
+    ]
+    assert "Text(line.text)" in pane
+    assert "Text(line.displayText)" not in pane
+    # Each line is constrained to its lane's share of the container width.
+    assert "containerRelativeFrame(" in pane
+    assert "transcriptLaneWidthFraction(for: line.lane)" in pane
+    # The prefix survives where there is no position to read.
+    assert ".accessibilityLabel(line.displayText)" in pane
+
+
+def test_mac_capture_ring_is_pause_primary_with_no_standalone_stop() -> None:
+    """Start becomes Pause; terminal actions are offered from the paused state."""
+    mac = MAC_APP.read_text()
+    rail = mac[
+        mac.index("private var recordingRail") : mac.index(
+            "private var captureRingAction"
+        )
+    ]
+    # No standalone Stop competing with Start.
+    assert 'Button("Stop")' not in rail
+    assert "model.canStop {" not in rail
+    # Terminal actions appear once paused.
+    assert '"process"' in rail
+    assert 'Button("Process") { model.stop() }' in rail
+    assert "model.supportsQuickStop && model.canResume" in rail
+    assert "model.runtimeState != .processing && model.canResume" in rail
+    # The ring drives pause/resume directly.
+    ring = mac[
+        mac.index("private func recordingControl") : mac.index(
+            "private var recordingsScreen"
+        )
+    ]
+    assert "case .pause: model.pause()" in ring
+    assert "case .resume: model.resume()" in ring
+    assert "model.stop()" not in ring

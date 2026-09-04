@@ -321,6 +321,73 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(model.elapsed, 12)
     }
 
+    // MARK: - Capture ring interaction model (row 0p)
+
+    func testCaptureRingOffersPauseWhileRecordingAndResumeWhilePaused() {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true))
+        bridge.emitConnection(.connected)
+
+        func ringAction() -> ScarecrowMacCaptureRingAction? {
+            ScarecrowMacCaptureRingAction.resolve(
+                canPause: model.canPause, canResume: model.canResume, canStart: model.canStart)
+        }
+
+        XCTAssertEqual(ringAction(), .start)
+
+        bridge.emit(.init(
+            name: "state", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+        XCTAssertEqual(ringAction(), .pause)
+
+        bridge.emit(.init(
+            name: "state", state: .paused, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+        XCTAssertEqual(ringAction(), .resume)
+        // Terminal actions are offered from the paused state.
+        XCTAssertTrue(model.canStop)
+
+        bridge.emit(.init(
+            name: "state", state: .processing, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+        // The rail owns the actions while processing; the ring is inert.
+        XCTAssertNil(ringAction())
+    }
+
+    func testCaptureRingActionTitlesAndSymbolsNeverOfferStop() {
+        XCTAssertEqual(ScarecrowMacCaptureRingAction.start.title, "Start")
+        XCTAssertEqual(ScarecrowMacCaptureRingAction.pause.title, "Pause")
+        XCTAssertEqual(ScarecrowMacCaptureRingAction.resume.title, "Resume")
+        XCTAssertEqual(ScarecrowMacCaptureRingAction.pause.symbolName, "pause.fill")
+        XCTAssertEqual(ScarecrowMacCaptureRingAction.resume.symbolName, "play.fill")
+        XCTAssertEqual(
+            ScarecrowMacCaptureRingAction.pause.accessibilityLabel, "Pause recording")
+    }
+
+    // MARK: - Transcript lane geometry (row 0b)
+
+    func testTranscriptLaneWidthFractionsMatchTheOwnerSpecifiedGeometry() {
+        XCTAssertEqual(
+            ScarecrowMacContentView.transcriptLaneWidthFraction(for: .microphone), 0.4,
+            accuracy: 0.0001)
+        XCTAssertEqual(
+            ScarecrowMacContentView.transcriptLaneWidthFraction(for: .system), 0.4,
+            accuracy: 0.0001)
+        XCTAssertEqual(
+            ScarecrowMacContentView.transcriptLaneWidthFraction(for: .event), 1.0 / 3.0,
+            accuracy: 0.0001)
+    }
+
+    /// The lane prefix is dropped on screen but must survive for VoiceOver,
+    /// which has no horizontal position to read.
+    func testTranscriptLineKeepsPrefixedTextForAccessibility() {
+        let mic = ScarecrowTranscriptLine(lane: .microphone, text: "question")
+        XCTAssertEqual(mic.text, "question")
+        XCTAssertEqual(mic.displayText, "[MIC] question")
+    }
+
     private func waitForStart(on bridge: FakeBridge) async {
         for _ in 0..<100 {
             if bridge.commands.contains(where: { $0.name == "start" }) { return }

@@ -2634,6 +2634,53 @@ private struct ScarecrowMacArtifactViewer: View {
     }
 }
 
+/// What the capture ring does in the current runtime state.
+///
+/// Stop is deliberately absent. A recording ends by pausing first, then choosing
+/// an explicit terminal action, rather than by a standalone Stop that competed
+/// with Start for the same control.
+public enum ScarecrowMacCaptureRingAction: Equatable, Sendable {
+    case start
+    case pause
+    case resume
+
+    public var title: String {
+        switch self {
+        case .start: "Start"
+        case .pause: "Pause"
+        case .resume: "Resume"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .start: "record.circle"
+        case .pause: "pause.fill"
+        case .resume: "play.fill"
+        }
+    }
+
+    public var accessibilityLabel: String {
+        switch self {
+        case .start: "Start recording"
+        case .pause: "Pause recording"
+        case .resume: "Resume recording"
+        }
+    }
+
+    /// Resolves the ring's action from the capability flags the view model
+    /// already publishes. `nil` means the ring is inert (for example while
+    /// processing, where the rail owns the available actions).
+    public static func resolve(
+        canPause: Bool, canResume: Bool, canStart: Bool
+    ) -> ScarecrowMacCaptureRingAction? {
+        if canPause { return .pause }
+        if canResume { return .resume }
+        if canStart { return .start }
+        return nil
+    }
+}
+
 public struct ScarecrowMacContentView: View {
     private static let availableDestinations = ScarecrowDesign.Destination.allCases.filter { $0 != .inputs && $0 != .connections }
     /// Exposed for contract tests so both native shells keep one Settings order.
@@ -2892,19 +2939,17 @@ public struct ScarecrowMacContentView: View {
 
     private var recordingRail: some View {
         HStack(spacing: 8) {
-            if model.canPause {
-                Button("Pause") { model.pause() }
-                    .buttonStyle(.bordered)
-                    .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
-                    .accessibilityIdentifier("pause")
-            } else if model.canResume {
-                Button("Resume") { model.resume() }
-                    .buttonStyle(.bordered)
-                    .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
-                    .accessibilityIdentifier("resume")
-            }
-
             recordingControl(accessibilityIdentifier: "scarecrow.captureRing")
+
+            // Terminal actions belong to the paused state. While recording, the
+            // ring is the only control: one deliberate stop-and-decide step
+            // replaces a standalone Stop competing with Start.
+            if model.canResume {
+                Button("Process") { model.stop() }
+                    .buttonStyle(.borderedProminent)
+                    .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+                    .accessibilityIdentifier("process")
+            }
 
             if model.runtimeState == .processing {
                 Button("Skip Processing") { model.skipProcessing() }
@@ -2919,13 +2964,13 @@ public struct ScarecrowMacContentView: View {
                 .buttonStyle(.bordered)
                 .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
                 .accessibilityIdentifier("discard-processing")
-            } else if model.supportsQuickStop && model.canStop {
+            } else if model.supportsQuickStop && model.canResume {
                 Button("Skip Summary") { model.stopWithoutSummary() }
                     .buttonStyle(.bordered)
                     .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
                     .accessibilityIdentifier("stop-without-summary")
             }
-            if model.runtimeState != .processing && model.canStop {
+            if model.runtimeState != .processing && model.canResume {
                 Button("Discard", role: .destructive) { confirmsDiscard = true }
                     .buttonStyle(.bordered)
                     .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
@@ -2936,35 +2981,43 @@ public struct ScarecrowMacContentView: View {
         .accessibilityIdentifier("recording-rail")
     }
 
+    private var captureRingAction: ScarecrowMacCaptureRingAction? {
+        ScarecrowMacCaptureRingAction.resolve(
+            canPause: model.canPause, canResume: model.canResume, canStart: model.canStart)
+    }
+
     private func recordingControl(accessibilityIdentifier: String) -> some View {
-        let isEnabled = model.canStart || model.canStop
-        let isIdleStart = model.canStart && !model.canStop
+        let action = captureRingAction
+        let isEnabled = action != nil
+        let isIdleStart = action == .start
+        let isLive = model.canStop
         let controlDiameter: CGFloat = isIdleStart ? 112 : 64
         let foreground = isEnabled
-            ? (model.canStop ? Color.scarecrowAccentInk : Color.scarecrowTextPrimary)
+            ? (isLive ? Color.scarecrowAccentInk : Color.scarecrowTextPrimary)
             : Color.scarecrowDisabledForeground
         let background = isEnabled
-            ? (model.canStop ? Color.scarecrowAccent : Color.scarecrowSurface)
+            ? (isLive ? Color.scarecrowAccent : Color.scarecrowSurface)
             : Color.scarecrowDisabledBackground
         let border = isEnabled ? Color.scarecrowAccent : Color.scarecrowDisabledForeground
-        let accessibilityLabel = model.canStop ? "Stop recording" : "Start recording"
+        let accessibilityLabel = (action ?? .start).accessibilityLabel
 
         return Button {
-            if model.canStop {
-                model.stop()
-            } else {
-                model.start()
+            switch action {
+            case .start: model.start()
+            case .pause: model.pause()
+            case .resume: model.resume()
+            case nil: break
             }
         } label: {
             VStack(spacing: 2) {
-                Image(systemName: model.canStop ? "stop.fill" : "record.circle")
+                Image(systemName: (action ?? .start).symbolName)
                     .imageScale(isIdleStart ? .large : .medium)
                     .fontWeight(.bold)
-                Text(model.canStop ? "Stop" : "Start")
+                Text((action ?? .start).title)
                     .font(isIdleStart
                         ? .system(.headline, design: .default, weight: .bold)
                         : ScarecrowDesign.Typography.eyebrow)
-                if model.canStop {
+                if isLive {
                     Text(formatElapsed(model.elapsed))
                         .font(.caption2.monospacedDigit())
                         .accessibilityIdentifier("scarecrow.recording.elapsed")
@@ -3660,16 +3713,34 @@ public struct ScarecrowMacContentView: View {
                                         ForEach(model.transcriptLines.indices, id: \.self) { index in
                                             let line = model.transcriptLines[index]
                                             if line.isBanner {
-                                                Text(line.displayText)
+                                                Text(line.text)
                                                     .font(ScarecrowDesign.Typography.eyebrow)
                                                     .foregroundStyle(Color.scarecrowTextSecondary)
                                                     .multilineTextAlignment(.center)
                                                     .frame(maxWidth: .infinity, alignment: .center)
                                                     .padding(.vertical, 4)
+                                                    .accessibilityLabel(line.displayText)
                                             } else {
-                                                Text(line.displayText)
+                                                // Lane is carried by horizontal position, so the
+                                                // "[MIC] "/"[SYSTEM] " prefix is redundant on screen.
+                                                // displayText survives as the accessibility label,
+                                                // where there is no position to read.
+                                                Text(line.text)
                                                     .multilineTextAlignment(transcriptTextAlignment(for: line.lane))
-                                                    .frame(maxWidth: .infinity, alignment: transcriptAlignment(for: line.lane))
+                                                    .padding(.horizontal, 10)
+                                                    .padding(.vertical, 6)
+                                                    .background(transcriptLaneBackground(for: line.lane))
+                                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                                    .containerRelativeFrame(
+                                                        .horizontal,
+                                                        alignment: transcriptAlignment(for: line.lane)
+                                                    ) { width, _ in
+                                                        width * Self.transcriptLaneWidthFraction(for: line.lane)
+                                                    }
+                                                    .frame(
+                                                        maxWidth: .infinity,
+                                                        alignment: transcriptAlignment(for: line.lane))
+                                                    .accessibilityLabel(line.displayText)
                                             }
                                         }
                                     }
@@ -3692,6 +3763,27 @@ public struct ScarecrowMacContentView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// Horizontal share of the transcript width each lane occupies.
+    ///
+    /// Microphone takes the leading two fifths, system the trailing two fifths,
+    /// and events the middle third. These deliberately sum above 1: events own
+    /// their own rows, so the nominal overlap is never rendered side by side.
+    static func transcriptLaneWidthFraction(for lane: ScarecrowTranscriptLane) -> CGFloat {
+        switch lane {
+        case .microphone, .system: 0.4
+        case .event: 1.0 / 3.0
+        }
+    }
+
+    /// Speech lanes get a surface bubble so the two columns read as columns
+    /// once the textual lane prefix is gone. Events stay unbubbled.
+    private func transcriptLaneBackground(for lane: ScarecrowTranscriptLane) -> Color {
+        switch lane {
+        case .microphone, .system: Color.scarecrowSurface
+        case .event: Color.clear
+        }
     }
 
     private func transcriptAlignment(for lane: ScarecrowTranscriptLane) -> Alignment {
