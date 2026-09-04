@@ -216,4 +216,7 @@ fi
 install_complete=1
 trap - EXIT
 version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$target/Contents/Info.plist" 2>/dev/null || printf unknown)"
-status "install.complete path=$target version=$version"
+# Read only. The plist is sealed by the code signature, so writing the stamp
+# here would break it; the build passes SCARECROW_BUILD_STAMP to xcodebuild.
+build_stamp="$(/usr/libexec/PlistBuddy -c 'Print :ScarecrowBuildStamp' "$target/Contents/Info.plist" 2>/dev/null || printf unknown)"
+status "install.complete path=$target version=$version build_stamp=$build_stamp"

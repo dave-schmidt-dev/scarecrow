@@ -44,12 +44,18 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 candidate="$candidate_root/ScarecrowMac.app"
+# The stamp is sealed by the signature because Xcode substitutes it into
+# Info.plist before signing. Writing it afterwards would invalidate the
+# signature, and this app's microphone grant is keyed to that signature.
+build_stamp="$(git -C "$repo_root" describe --always --dirty 2>/dev/null || printf unknown)"
+status "build stamp=$build_stamp"
 status 'build start'
 "$xcodebuild_command" build -quiet \
   -project "$repo_root/native/ScarecrowMVP.xcodeproj" \
   -target ScarecrowMac \
   -configuration Debug \
-  "CONFIGURATION_BUILD_DIR=$candidate_root"
+  "CONFIGURATION_BUILD_DIR=$candidate_root" \
+  "SCARECROW_BUILD_STAMP=$build_stamp"
 [[ -d "$candidate" ]] || {
   status 'error build completed without ScarecrowMac.app'
   exit 1

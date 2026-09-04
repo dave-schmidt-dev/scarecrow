@@ -24,6 +24,8 @@
 	<string>$(SPEECH_STACK_SOCKET_PATH)</string>
 	<key>ScarecrowBridgeLauncher</key>
 	<string>$(SCARECROW_BRIDGE_LAUNCHER)</string>
+	<key>ScarecrowBuildStamp</key>
+	<string>$(SCARECROW_BUILD_STAMP)</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Scarecrow connects directly to the one iPhone you explicitly pair on your local network.</string>
 	<key>NSMicrophoneUsageDescription</key>

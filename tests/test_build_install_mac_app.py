@@ -24,6 +24,7 @@ def environment(
         tmp_path / "xcodebuild",
         f"""
 printf 'build\\n' >> {log!s}
+printf '%s\\n' "$*" >> {tmp_path / "build-args.log"!s}
 for value in "$@"; do
   case "$value" in CONFIGURATION_BUILD_DIR=*) output="${{value#*=}}";; esac
 done
@@ -119,3 +120,35 @@ def test_missing_dependency_fails_before_side_effects(tmp_path: Path) -> None:
     assert "dependency is not executable" in result.stderr
     assert not (tmp_path / "calls.log").exists()
     assert_clean(tmp_path)
+
+
+def test_build_passes_a_git_describe_stamp_to_xcodebuild(tmp_path: Path) -> None:
+    """The stamp must reach xcodebuild, which seals it into the signed plist."""
+    expected = subprocess.run(
+        ["git", "describe", "--always", "--dirty"],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout.strip()
+
+    result = run_wrapper(environment(tmp_path))
+
+    assert result.returncode == 0, result.stderr
+    args = (tmp_path / "build-args.log").read_text()
+    assert f"SCARECROW_BUILD_STAMP={expected}" in args
+    assert f"mac-deploy.build stamp={expected}" in result.stderr
+
+
+def test_info_plist_and_project_carry_the_build_stamp_setting() -> None:
+    """A renamed key or a missing default would stamp every build "unknown"."""
+    plist = (ROOT / "native/ScarecrowMac-Info.plist").read_text(encoding="utf-8")
+    assert "<key>ScarecrowBuildStamp</key>" in plist
+    assert "$(SCARECROW_BUILD_STAMP)" in plist
+
+    project = (ROOT / "native/ScarecrowMVP.xcodeproj/project.pbxproj").read_text(
+        encoding="utf-8"
+    )
+    # Both Mac configurations, so an unstamped xcodebuild never leaves the
+    # literal $(SCARECROW_BUILD_STAMP) token in a shipped bundle.
+    assert project.count("SCARECROW_BUILD_STAMP = unknown;") == 2

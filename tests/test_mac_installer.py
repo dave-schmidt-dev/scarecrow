@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LIBRARY = ROOT / "scripts/lib/app_identity.sh"
 INSTALLER = ROOT / "scripts/install_mac_app.sh"
 BUNDLE_ID = "com.zerodelta.scarecrow.mac"
+BUILD_STAMP_KEY = "ScarecrowBuildStamp"
 
 
 def _cleanup_production_bundles(root: Path) -> None:
@@ -407,6 +408,71 @@ def test_installer_happy_path_replaces_prunes_and_registers_once(
     assert "install.trash previous-target" in result.stderr
     assert f"install.complete path={target}" in result.stderr
     assert result.stdout == ""
+
+
+def test_installer_reports_the_sealed_build_stamp_without_writing_it(
+    tmp_path: Path,
+) -> None:
+    """The plist is sealed by the signature; writing to it would invalidate it.
+
+    Confirmed 2026-09-04 against the real installed bundle: adding one key with
+    PlistBuddy turns `codesign --verify --deep --strict` into "invalid
+    Info.plist (plist or signature have been modified)". The app's microphone
+    grant is keyed to that signature, so the installer reads the stamp the
+    build sealed in and must never author it.
+    """
+    applications = tmp_path / "Applications"
+    applications.mkdir()
+    target = applications / "ScarecrowMac.app"
+    candidate = tmp_path / "candidate/ScarecrowMac.app"
+    _plant_bundle(candidate)
+    with (candidate / "Contents/Info.plist").open("rb") as stream:
+        plist = plistlib.load(stream)
+    plist[BUILD_STAMP_KEY] = "v1.2.3-4-gdeadbee-dirty"
+    with (candidate / "Contents/Info.plist").open("wb") as stream:
+        plistlib.dump(plist, stream)
+    sealed_bytes = (candidate / "Contents/Info.plist").read_bytes()
+    ls_state = tmp_path / "registrations"
+    ls_state.write_text("", encoding="utf-8")
+    env = _installer_env(tmp_path, applications, ls_state)
+
+    result = subprocess.run(
+        [str(INSTALLER), "--candidate", str(candidate)],
+        env={**os.environ, **env},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "build_stamp=v1.2.3-4-gdeadbee-dirty" in result.stderr
+    assert (target / "Contents/Info.plist").read_bytes() == sealed_bytes
+
+
+def test_installer_reports_unknown_when_the_build_left_no_stamp(
+    tmp_path: Path,
+) -> None:
+    applications = tmp_path / "Applications"
+    applications.mkdir()
+    target = applications / "ScarecrowMac.app"
+    candidate = tmp_path / "candidate/ScarecrowMac.app"
+    _plant_bundle(candidate)
+    sealed_bytes = (candidate / "Contents/Info.plist").read_bytes()
+    ls_state = tmp_path / "registrations"
+    ls_state.write_text("", encoding="utf-8")
+    env = _installer_env(tmp_path, applications, ls_state)
+
+    result = subprocess.run(
+        [str(INSTALLER), "--candidate", str(candidate)],
+        env={**os.environ, **env},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "build_stamp=unknown" in result.stderr
+    assert (target / "Contents/Info.plist").read_bytes() == sealed_bytes
 
 
 def test_installer_restores_prior_target_when_duplicate_registration_survives(
