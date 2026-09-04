@@ -130,7 +130,9 @@ def test_idle_start_is_primary_and_active_control_is_compact() -> None:
     end = source.index("    private var recordingsScreen", start)
     control = source[start:end]
 
-    assert "let isIdleStart = model.canStart && !model.canStop" in control
+    # The ring is Start/Pause/Resume and never Stop (row 0p), so "idle" is now
+    # the resolved ring action rather than the absence of a stoppable session.
+    assert "let isIdleStart = action == .start" in control
     assert "let controlDiameter: CGFloat = isIdleStart ? 112 : 64" in control
     assert ".frame(width: controlDiameter, height: controlDiameter)" in control
     assert ".animation(.easeInOut(duration: 0.2), value: isIdleStart)" in control
