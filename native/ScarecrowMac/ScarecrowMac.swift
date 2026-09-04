@@ -2757,7 +2757,6 @@ public struct ScarecrowMacContentView: View {
         }
         .background(Color.scarecrowBackground.ignoresSafeArea())
         .ignoresSafeArea(.container, edges: .top)
-        .toolbar(.hidden, for: .windowToolbar)
         .preferredColorScheme(.dark)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .frame(minWidth: 720, minHeight: 620)
@@ -2876,7 +2875,8 @@ public struct ScarecrowMacContentView: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .accessibilityIdentifier("scarecrow.header.recorderStatus")
         }
-        .padding(.horizontal, 16)
+        .padding(.leading, ScarecrowMacContentView.trafficLightInset)
+        .padding(.trailing, 16)
         .padding(.vertical, 10)
         .background(Color.scarecrowSurface)
         .overlay(alignment: .bottom) {
@@ -3774,6 +3774,11 @@ public struct ScarecrowMacContentView: View {
     /// Microphone takes the leading two fifths, system the trailing two fifths,
     /// and events the middle third. These deliberately sum above 1: events own
     /// their own rows, so the nominal overlap is never rendered side by side.
+    /// Leading clearance for the standard close/minimize/zoom buttons. The shell
+    /// draws flush to the top of the window, so the header's leading edge would
+    /// otherwise sit underneath them. The three buttons end around x=68 on macOS.
+    static let trafficLightInset: CGFloat = 78
+
     static func transcriptLaneWidthFraction(for lane: ScarecrowTranscriptLane) -> CGFloat {
         switch lane {
         case .microphone, .system: 0.4

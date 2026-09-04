@@ -80,7 +80,10 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     assert "NavigationSplitView" not in source
     assert "NavigationSplitViewVisibility" not in source
     assert ".toolbar(removing: .sidebarToggle)" not in source
-    assert ".toolbar(.hidden, for: .windowToolbar)" in source
+    # Hiding .windowToolbar removes the whole titlebar container on macOS, and
+    # the standard close/minimize/zoom buttons live in it. The owner rejected a
+    # window with no window buttons, so the shell must not hide it.
+    assert ".toolbar(.hidden, for: .windowToolbar)" not in source
     assert "private var destinationSwitcher: some View" in source
     switcher_start = source.index("    private var destinationSwitcher: some View")
     switcher_end = source.index("    private var captureScreen: some View")
@@ -101,7 +104,12 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
         )
     ]
     assert ".ignoresSafeArea(.container, edges: .top)" in shell_root
-    assert ".toolbar(.hidden, for: .windowToolbar)" in shell_root
+    assert ".toolbar(.hidden, for: .windowToolbar)" not in shell_root
+    # Content stays flush to the top, so the header reserves the top-left corner
+    # for the traffic lights rather than painting its brand mark under them.
+    assert "static let trafficLightInset: CGFloat = 78" in source
+    assert ".padding(.leading, ScarecrowMacContentView.trafficLightInset)" in switcher
+    assert ".padding(.horizontal, 16)" not in switcher
     assert ".padding(.top, -" not in source
     assert "List(ScarecrowDesign.Destination.allCases" not in source
     assert "ViewThatFits(in: .horizontal)" in source
