@@ -9,6 +9,7 @@ console and asserting on the exported text.
 from __future__ import annotations
 
 import resource
+import statistics
 
 from rich.console import Console, Group
 from rich.padding import Padding
@@ -444,14 +445,19 @@ def test_add_transcript_escapes_rich_markup() -> None:
 
 _CAP_BUCKETS = 125  # RICHLOG_MAX_LINES // 4, the production cap
 _REF_BUCKETS = 25
-# Linear growth would put the cap render at 5.0x the reference. Thirty
-# consecutive runs under eight CPU workers on 2026-09-04 read 4.62-5.27x,
-# median 4.92x: the minimum process-CPU sample approximates an uncontended
-# render instead of tracking the middle of a scheduler-delayed distribution,
-# so contention barely moves the quotient. The limit keeps the same 1.6x
-# margin over linear the 10-bucket form was written with, which is what
-# catches the superlinear blow-up plan §7's fallback exists to answer.
-_MAX_COST_RATIO = 8.0
+# Linear growth would put the cap render at 5.0x the reference. Fifteen
+# consecutive runs under eight CPU workers on 2026-09-04 read 4.36-5.59x for
+# the build and 4.38-5.42x for the frame. Contention barely moves either
+# quotient because process CPU time excludes the interval the process was not
+# scheduled -- that, not the choice of order statistic, is what made the old
+# wall-clock form flaky.
+#
+# The limit sits above that measured spread and below 7.50x, which is where an
+# accidental n-log-n regression lands (125*ln125 / 25*ln25). An earlier 8.0
+# admitted that case. Growth steeper than linear is meant to trip this and be
+# justified in a comment, not accommodated by raising the number; if it ever
+# flakes, take more samples rather than more headroom.
+_MAX_COST_RATIO = 6.5
 _ABSOLUTE_CEILING_MS = 150.0
 # render() itself is only ~2% of a measured frame (0.30ms of 16.7ms at the cap);
 # Rich's console.print of the returned renderable is the other 98%. The ratio
@@ -459,7 +465,7 @@ _ABSOLUTE_CEILING_MS = 150.0
 # cannot see a blow-up confined to render(): repeating render() five times at
 # the cap moves the frame total by a few percent. _MAX_BUILD_COST_RATIO gates
 # render() on its own so that growth is still caught.
-_MAX_BUILD_COST_RATIO = 8.0
+_MAX_BUILD_COST_RATIO = 6.5
 
 
 def _populate(bucket_count: int, lines_per_side: int = 5) -> TwoColumnView:
@@ -484,9 +490,18 @@ def _process_cpu_seconds() -> float:
     return usage.ru_utime + usage.ru_stime
 
 
-def _minimum_render_ms(
+def _median_render_ms(
     view: TwoColumnView, console: Console, iterations: int = 100
 ) -> float:
+    """Median process-CPU time for a full frame: build plus console print.
+
+    Median, not minimum. A minimum is the order statistic maximally biased
+    toward the cheapest path taken during the run, so it reports the cost of a
+    regression's *fast* branch and hides the branch that actually runs.
+    Measured on 2026-09-04: a slow path costing 10x taken on 90% of calls reads
+    5.22x with a minimum -- indistinguishable from the clean 4.96x -- and 51.5x
+    with a median. Contention immunity comes from getrusage, not from min.
+    """
     durations_ms: list[float] = []
     for _ in range(iterations):
         t0 = _process_cpu_seconds()
@@ -494,17 +509,34 @@ def _minimum_render_ms(
         with console.capture():
             console.print(result)
         durations_ms.append((_process_cpu_seconds() - t0) * 1000.0)
-    return min(durations_ms)
+    return statistics.median(durations_ms)
 
 
-def _minimum_build_ms(view: TwoColumnView, iterations: int = 200) -> float:
-    """Minimum process-CPU time to build the renderable, excluding printing."""
+def _median_build_ms(view: TwoColumnView, iterations: int = 200) -> float:
+    """Median process-CPU time to build the renderable, excluding printing."""
     durations_ms: list[float] = []
     for _ in range(iterations):
         t0 = _process_cpu_seconds()
         view.render()
         durations_ms.append((_process_cpu_seconds() - t0) * 1000.0)
-    return min(durations_ms)
+    return statistics.median(durations_ms)
+
+
+def _ratio(cap_ms: float, ref_ms: float, what: str) -> float:
+    """Divide, refusing a reference too small for the host clock to resolve.
+
+    getrusage granularity is 1us on this Darwin host and the 25-bucket build
+    measures ~57us, so every sample is well resolved. On a tick-quantised host
+    (Linux HZ=100 rounds to 10ms) every sample would read 0.0 and the division
+    would raise ZeroDivisionError from the assert line, losing the crafted
+    message. Fail with the cause instead.
+    """
+    assert ref_ms > 0.0, (
+        f"{what} reference measured 0.0ms: this host's getrusage resolution is "
+        f"too coarse to time a {_REF_BUCKETS}-bucket render. Raise the "
+        f"iteration count or time a larger reference."
+    )
+    return cap_ms / ref_ms
 
 
 def test_render_build_cost_scales_acceptably_to_the_bucket_cap() -> None:
@@ -512,24 +544,26 @@ def test_render_build_cost_scales_acceptably_to_the_bucket_cap() -> None:
 
     The frame-cost ratio above is dominated by Rich's console.print, so a
     quadratic re-walk inside render() barely registers there. Measuring the
-    build in isolation resolves to a microsecond: thirty runs under eight CPU
-    workers on 2026-09-04 read 5.06-5.23x against linear 5.0x, tight enough to
-    catch exactly the growth plan §7's per-cell incremental update fallback
-    exists to fix. A quadratic re-walk of the buckets measures 25.4x here.
+    build in isolation resolves to a microsecond: fifteen runs under eight CPU
+    workers on 2026-09-04 read 4.36-5.59x against linear 5.0x. This is the test
+    that can actually see a render() regression, and the mutations it catches
+    were measured the same day: a quadratic re-walk of the buckets reads 25.4x,
+    and a 10x slow path taken on 90% of calls reads 50.7x (5.2x if the estimator
+    is a minimum, which is why it is not).
     """
     cap_view = _populate(_CAP_BUCKETS)
     ref_view = _populate(_REF_BUCKETS)
 
-    ref_before = _minimum_build_ms(ref_view)
-    cap_minimum = _minimum_build_ms(cap_view)
-    ref_after = _minimum_build_ms(ref_view)
-    ref_minimum = (ref_before + ref_after) / 2.0
+    ref_before = _median_build_ms(ref_view)
+    cap_median = _median_build_ms(cap_view)
+    ref_after = _median_build_ms(ref_view)
+    ref_median = (ref_before + ref_after) / 2.0
 
-    ratio = cap_minimum / ref_minimum
+    ratio = _ratio(cap_median, ref_median, "build")
     assert ratio < _MAX_BUILD_COST_RATIO, (
         f"render() build cost grew disproportionately at the {_CAP_BUCKETS}-"
         f"bucket cap: {ratio:.1f}x a {_REF_BUCKETS}-bucket build "
-        f"({cap_minimum:.3f}ms vs {ref_minimum:.3f}ms), limit "
+        f"({cap_median:.3f}ms vs {ref_median:.3f}ms), limit "
         f"{_MAX_BUILD_COST_RATIO}x, linear would be "
         f"{_CAP_BUCKETS / _REF_BUCKETS:.1f}x. "
         f"See plan §7 fallback (per-cell incremental update)."
@@ -544,10 +578,13 @@ def test_render_cost_scales_acceptably_to_the_bucket_cap() -> None:
     asserted ``median < 30ms``, which measured the machine rather than the
     code and drifted into flakiness as host load changed. Normalising against a
     25-bucket render through the identical console path instead measures the
-    property worth gating: how render() cost grows with bucket count. Process
-    CPU time removes scheduler delay, and the minimum of 100 samples avoids
-    treating the middle of a contended distribution as the render cost. The
-    larger reference keeps its timing noise from dominating the quotient.
+    property worth gating: how frame cost grows with bucket count. Process CPU
+    time removes scheduler delay, so the quotient barely moves under load, and
+    the larger reference keeps its timing noise from dominating it.
+
+    This test gates the console path, which is ~98% of a frame. It is a weak
+    detector of render() itself; that is
+    ``test_render_build_cost_scales_acceptably_to_the_bucket_cap``'s job.
 
     The ratio is complemented by an absolute cap-render ceiling: that backstop
     catches a uniform regression that a ratio cannot see.
@@ -562,25 +599,26 @@ def test_render_cost_scales_acceptably_to_the_bucket_cap() -> None:
 
     # The reference is measured on both sides of the cap run so that any drift
     # in machine load during the test lands on both terms and cancels.
-    ref_before = _minimum_render_ms(ref_view, console)
-    cap_minimum = _minimum_render_ms(cap_view, console)
-    ref_after = _minimum_render_ms(ref_view, console)
-    ref_minimum = (ref_before + ref_after) / 2.0
+    ref_before = _median_render_ms(ref_view, console)
+    cap_median = _median_render_ms(cap_view, console)
+    ref_after = _median_render_ms(ref_view, console)
+    ref_median = (ref_before + ref_after) / 2.0
 
-    ratio = cap_minimum / ref_minimum
+    ratio = _ratio(cap_median, ref_median, "frame")
     assert ratio < _MAX_COST_RATIO, (
         f"render() cost grew disproportionately at the {_CAP_BUCKETS}-bucket "
-        f"cap: {ratio:.1f}x a {_REF_BUCKETS}-bucket render ({cap_minimum:.2f}ms "
-        f"vs {ref_minimum:.2f}ms), limit {_MAX_COST_RATIO}x, linear would be "
+        f"cap: {ratio:.1f}x a {_REF_BUCKETS}-bucket render ({cap_median:.2f}ms "
+        f"vs {ref_median:.2f}ms), limit {_MAX_COST_RATIO}x, linear would be "
         f"{_CAP_BUCKETS / _REF_BUCKETS:.1f}x. "
         f"See plan §7 fallback (per-cell incremental update)."
     )
 
     # Backstop: a ratio cannot see a uniform slowdown that drags both renders
-    # together. Set far above the 14-17ms minimum CPU time observed here so only
-    # a catastrophic regression trips it.
-    assert cap_minimum < _ABSOLUTE_CEILING_MS, (
+    # together. The cap frame measures ~22ms of CPU under contention, so this
+    # keeps the ~7x headroom the wall-clock form was written with and only a
+    # catastrophic regression trips it.
+    assert cap_median < _ABSOLUTE_CEILING_MS, (
         f"render() is catastrophically slow at the {_CAP_BUCKETS}-bucket cap: "
-        f"{cap_minimum:.2f}ms (ceiling {_ABSOLUTE_CEILING_MS}ms, "
+        f"{cap_median:.2f}ms (ceiling {_ABSOLUTE_CEILING_MS}ms, "
         f"ratio {ratio:.1f}x)"
     )

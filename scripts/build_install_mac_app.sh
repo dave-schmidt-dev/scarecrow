@@ -47,7 +47,19 @@ candidate="$candidate_root/ScarecrowMac.app"
 # The stamp is sealed by the signature because Xcode substitutes it into
 # Info.plist before signing. Writing it afterwards would invalidate the
 # signature, and this app's microphone grant is keyed to that signature.
-build_stamp="$(git -C "$repo_root" describe --always --dirty 2>/dev/null || printf unknown)"
+build_stamp="$(git -C "$repo_root" describe --always --long --dirty 2>/dev/null || printf unknown)"
+# --long so an exact tag still carries its commit: a bare "v1.1" cannot answer
+# "which commit is installed" if that tag is ever moved.
+#
+# --dirty only considers tracked files, but ScarecrowMac and ScarecrowShared are
+# PBXFileSystemSynchronizedRootGroups: a new untracked .swift under either is
+# compiled into the app while git still calls the tree clean. Say so in the
+# stamp rather than shipping a provenance claim that is quietly false.
+if [[ "$build_stamp" != unknown ]] &&
+   [[ -n "$(git -C "$repo_root" ls-files --others --exclude-standard \
+            -- native/ScarecrowMac native/ScarecrowShared)" ]]; then
+  build_stamp="$build_stamp+untracked"
+fi
 status "build stamp=$build_stamp"
 status 'build start'
 "$xcodebuild_command" build -quiet \

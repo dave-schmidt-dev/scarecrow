@@ -55,22 +55,59 @@ def _manifest_entries(script: str) -> set[str]:
     return entries
 
 
+def _test_files_on_disk() -> set[str]:
+    """Every collectable test file under tests/, at any depth.
+
+    rglob, not glob: a non-recursive glob would skip ``tests/unit/test_x.py``
+    entirely, so the file would be absent from both sides of the comparison and
+    the guard would pass while the file never ran -- the exact gap this exists
+    to close. __pycache__ is excluded because pytest does not collect it.
+    """
+    return {
+        path.as_posix()
+        for path in Path("tests").rglob("test_*.py")
+        if "__pycache__" not in path.parts
+    }
+
+
 def test_manifest_lists_every_test_file_on_disk() -> None:
     script = Path("scripts/run_test_suite.sh").read_text(encoding="utf-8")
     manifest = _manifest_entries(script)
     assert manifest, "parsed an empty TEST_FILES array"
-    on_disk = {f"tests/{path.name}" for path in Path("tests").glob("test_*.py")}
-    unlisted = sorted(on_disk - manifest - MANIFEST_ALLOWLIST)
+    unlisted = sorted(_test_files_on_disk() - manifest - MANIFEST_ALLOWLIST)
     assert not unlisted, (
         "test files are missing from the scripts/run_test_suite.sh manifest and "
         "therefore never run in the gate: " + ", ".join(unlisted)
     )
 
 
+def test_manifest_has_no_entries_for_deleted_files() -> None:
+    """A stale entry fails the runner with pytest's exit-4 usage error.
+
+    That surfaces as a confusing "file or directory not found" rather than as
+    the rename or deletion that caused it, so name it here instead.
+    """
+    script = Path("scripts/run_test_suite.sh").read_text(encoding="utf-8")
+    missing = sorted(e for e in _manifest_entries(script) if not Path(e).is_file())
+    assert not missing, (
+        "scripts/run_test_suite.sh lists test files that no longer exist: "
+        + ", ".join(missing)
+    )
+
+
 def test_manifest_allowlist_does_not_rot() -> None:
     """An allowlisted file that no longer exists hides a real gap."""
+    script = Path("scripts/run_test_suite.sh").read_text(encoding="utf-8")
+    manifest = _manifest_entries(script)
     for entry in sorted(MANIFEST_ALLOWLIST):
         assert Path(entry).is_file(), f"allowlisted file no longer exists: {entry}"
+        # Allowlist is subtracted unconditionally, so an entry that is also in
+        # the manifest would sit there forever claiming to exclude something
+        # that in fact runs.
+        assert entry not in manifest, (
+            f"{entry} is allowlisted out of the gate but is listed in "
+            "scripts/run_test_suite.sh; drop it from one of the two"
+        )
 
 
 def test_pre_push_uses_shell_test_runner() -> None:

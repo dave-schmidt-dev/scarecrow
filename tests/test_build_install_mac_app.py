@@ -122,15 +122,36 @@ def test_missing_dependency_fails_before_side_effects(tmp_path: Path) -> None:
     assert_clean(tmp_path)
 
 
-def test_build_passes_a_git_describe_stamp_to_xcodebuild(tmp_path: Path) -> None:
-    """The stamp must reach xcodebuild, which seals it into the signed plist."""
-    expected = subprocess.run(
-        ["git", "describe", "--always", "--dirty"],
+# Source roots Xcode compiles by directory listing rather than from an explicit
+# file list, so an untracked file in one is built without making git dirty.
+_SYNCHRONIZED_MAC_ROOTS = ("native/ScarecrowMac", "native/ScarecrowShared")
+
+
+def _expected_stamp() -> str:
+    """Recompute the stamp exactly as scripts/build_install_mac_app.sh does."""
+    described = subprocess.run(
+        ["git", "describe", "--always", "--long", "--dirty"],
         cwd=ROOT,
         text=True,
         capture_output=True,
         check=True,
     ).stdout.strip()
+    untracked = subprocess.run(
+        [
+            *["git", "ls-files", "--others", "--exclude-standard", "--"],
+            *_SYNCHRONIZED_MAC_ROOTS,
+        ],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout.strip()
+    return f"{described}+untracked" if untracked else described
+
+
+def test_build_passes_a_git_describe_stamp_to_xcodebuild(tmp_path: Path) -> None:
+    """The stamp must reach xcodebuild, which seals it into the signed plist."""
+    expected = _expected_stamp()
 
     result = run_wrapper(environment(tmp_path))
 
@@ -138,6 +159,28 @@ def test_build_passes_a_git_describe_stamp_to_xcodebuild(tmp_path: Path) -> None
     args = (tmp_path / "build-args.log").read_text()
     assert f"SCARECROW_BUILD_STAMP={expected}" in args
     assert f"mac-deploy.build stamp={expected}" in result.stderr
+
+
+def test_stamp_is_long_and_accounts_for_untracked_synchronized_sources() -> None:
+    """Two ways a stamp can name a build it did not come from.
+
+    Asserted against the script text rather than by behaviour: the script
+    derives its repository from ``BASH_SOURCE``, so it always describes this
+    checkout, and the only behavioural test available would have to create an
+    untracked file in the shared working tree.
+    """
+    script = (ROOT / "scripts/build_install_mac_app.sh").read_text(encoding="utf-8")
+
+    # Without --long an exact tag stamps "v1.1" with no commit, so a moved tag
+    # makes the installed revision unrecoverable.
+    assert "describe --always --long --dirty" in script
+
+    # --dirty ignores untracked files, and both these roots are compiled by
+    # directory listing, so a new .swift in either ships under a clean stamp.
+    assert "ls-files --others --exclude-standard" in script
+    for root in _SYNCHRONIZED_MAC_ROOTS:
+        assert root in script
+    assert "+untracked" in script
 
 
 def test_info_plist_and_project_carry_the_build_stamp_setting() -> None:

@@ -455,8 +455,15 @@ public actor ScarecrowOutbox {
             throw ScarecrowOutboxError.incompletePackage(sessionID)
         }
 
-        // Idempotent duplicate publication check: return same identity
+        // Idempotent duplicate publication check: return same identity.
+        //
+        // Both early returns must still close the progress stream. A caller
+        // that already reported a fallback floor -- deliver() announces one at
+        // the highest fraction the direct attempt reached -- otherwise leaves
+        // the indicator frozen there while returning success, which reads as a
+        // hang. Emitting .complete is honest here: the session is published.
         if let existingResult = publishedResults[sessionID] {
+            onProgress?(.init(phase: .complete, message: "Already uploaded", fraction: 1))
             return existingResult
         }
         if record.state == .published || record.state == .acknowledged {
@@ -469,6 +476,7 @@ public actor ScarecrowOutbox {
                 eventsRecordName: record.eventsFileName != nil ? ScarecrowRecordNames.events(sessionID: sessionID, manifestDigest: digest) : nil
             )
             publishedResults[sessionID] = result
+            onProgress?(.init(phase: .complete, message: "Already uploaded", fraction: 1))
             return result
         }
 

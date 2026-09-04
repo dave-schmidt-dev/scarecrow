@@ -501,8 +501,9 @@ final class ScarecrowOutboxTests: XCTestCase {
         XCTAssertEqual(fallbackProgress.phase, .validating)
         XCTAssertEqual(fallbackProgress.message, "Direct transfer unavailable; using iCloud")
         XCTAssertGreaterThanOrEqual(fallbackProgress.fraction, 0.6)
-        // The CloudKit path reports its own 0.05...0.80 scale. A bound
-        // indicator must never retreat when the direct attempt hands over.
+        // The CloudKit path reports its own scale, 0.05 through 0.80 and then
+        // 1 at .complete. A bound indicator must never retreat when the direct
+        // attempt hands over.
         let fractions = progress.values.map(\.fraction)
         XCTAssertGreaterThan(fractions.count, 2)
         XCTAssertEqual(fractions, fractions.sorted(), "progress moved backwards: \(fractions)")
@@ -511,11 +512,27 @@ final class ScarecrowOutboxTests: XCTestCase {
         let fallbackPackage = await outbox.package(for: "00000000-0000-4000-8000-000000000003")
         XCTAssertEqual(fallbackPackage?.state, .published)
 
+        XCTAssertEqual(fractions.last, 1, "stream did not reach 100%: \(fractions)")
+
         // A timeout releases the exclusive lease. Retrying remains direct-first,
         // then returns the idempotent CloudKit identity without republishing.
-        _ = try await outbox.deliver(sessionID: "00000000-0000-4000-8000-000000000003")
+        //
+        // The retry observes progress too. Its direct attempt fails again and
+        // announces the same fallback floor, but publishCloudKit then takes an
+        // idempotent early return -- so without a terminal event the indicator
+        // would sit at that floor while deliver() reported success. Monotonicity
+        // alone cannot catch that: a stream that stops at the floor is still
+        // non-decreasing.
+        let retryProgress = SafeArray<ScarecrowProgress>()
+        _ = try await outbox.deliver(
+            sessionID: "00000000-0000-4000-8000-000000000003",
+            onProgress: { retryProgress.append($0) })
         XCTAssertEqual(nearby.attempts, 2)
         XCTAssertEqual(cloud.saved.filter { $0.recordType == "SessionManifest" }.count, 1)
+        let retryFractions = retryProgress.values.map(\.fraction)
+        XCTAssertEqual(retryFractions, retryFractions.sorted(), "retry moved backwards: \(retryFractions)")
+        XCTAssertEqual(retryProgress.values.last?.phase, .complete)
+        XCTAssertEqual(retryFractions.last, 1, "retry stream stalled at \(retryFractions)")
     }
 
     func testCancelledDirectAttemptDoesNotFallThroughToCloudKit() async throws {

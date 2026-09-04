@@ -12,6 +12,22 @@ final class ScarecrowBridgePackagingTests: XCTestCase {
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: launcher))
     }
 
+    func testBuiltAppCarriesAnExpandedBuildStamp() throws {
+        // The plist source contract only proves the token is present. This is
+        // the built product, so it proves xcodebuild actually substituted it --
+        // a shipped literal "$(SCARECROW_BUILD_STAMP)" would be an unanswerable
+        // "which version is installed", which is the whole point of the key.
+        //
+        // Under the gate the value is the project default "unknown" because the
+        // test build passes no stamp; only the installer build supplies one.
+        // Expansion, not the particular value, is what this asserts.
+        let stamp = try XCTUnwrap(
+            Bundle.main.object(forInfoDictionaryKey: "ScarecrowBuildStamp") as? String)
+
+        XCTAssertFalse(stamp.isEmpty, "build stamp is empty")
+        XCTAssertFalse(stamp.contains("$("), "Info.plist build variable was not expanded")
+    }
+
     func testResolvedLauncherUsesRepositoryScriptRatherThanSystemPython() throws {
         // Validate the stamped build product instead of synchronously opening
         // project.pbxproj from the sandboxed test host. That File Provider read
