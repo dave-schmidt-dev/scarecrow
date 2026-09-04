@@ -353,6 +353,7 @@ public actor ScarecrowOutbox {
         }
         let packageDirectory = try packageDirectory(for: sessionID)
         if let nearbySender {
+            let directStartedAt = DispatchTime.now().uptimeNanoseconds
             updateStatus(
                 state: .publishing,
                 message: "Trying the paired Mac directly",
@@ -366,10 +367,17 @@ public actor ScarecrowOutbox {
             } catch let cancellation as CancellationError {
                 throw cancellation
             } catch {
+                onProgress?(.init(
+                    phase: .validating,
+                    message: "Direct transfer unavailable; using iCloud",
+                    fraction: 0))
                 updateStatus(
                     state: .retrying,
-                    message: "Direct transfer unavailable. Retaining bytes and using iCloud.",
+                    message: "Direct transfer unavailable; using iCloud",
                     activeSessionID: sessionID)
+                ScarecrowLog.shared.warning(
+                    ScarecrowLogCategory.outbox,
+                    "boundary=direct_fallback outcome=started elapsed_ms=\(Self.elapsedMilliseconds(since: directStartedAt))")
                 return try await publishCloudKit(sessionID: sessionID, onProgress: onProgress)
             }
             // Receipt validation, durable acknowledgement, and purge form the
@@ -383,6 +391,10 @@ public actor ScarecrowOutbox {
             return uploadResult(for: record)
         }
         return try await publishCloudKit(sessionID: sessionID, onProgress: onProgress)
+    }
+
+    private nonisolated static func elapsedMilliseconds(since startedAt: UInt64) -> UInt64 {
+        (DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000
     }
 
     private func publishCloudKit(

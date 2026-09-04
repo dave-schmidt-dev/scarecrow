@@ -378,50 +378,72 @@ public final class ScarecrowNearbySender: ScarecrowNearbySending, @unchecked Sen
         packageDirectory: URL,
         onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
     ) async throws -> ScarecrowNearbyReceiptEnvelope {
+        let attemptStartedAt = DispatchTime.now().uptimeNanoseconds
         let endpoint = try await discovery.discoverTransferEndpoint(timeout: discoveryTimeout) { message in
             onProgress(.init(phase: .validating, message: message, fraction: 0.05))
         }
         let expiresAt = Date().addingTimeInterval(max(1, transferOverallTimeout))
-        onProgress(.init(phase: .validating, message: "Authenticating the paired Mac", fraction: 0.12))
+        onProgress(.init(phase: .validating, message: "Connecting to the paired Mac", fraction: 0.12))
         let parameters = try ScarecrowNearbyTLSProfile.parameters(
             psk: pair.psk,
             opaqueIdentity: pair.pskIdentity,
             server: false)
         let connection = NWConnection(to: endpoint, using: parameters)
         defer { connection.cancel() }
-        try await ready(connection, expiresAt: expiresAt)
-        try ScarecrowNearbyTLSProfile.validate(
-            metadata: connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata)
+        do {
+            try await ready(connection, expiresAt: expiresAt)
+        } catch {
+            ScarecrowLog.shared.warning(
+                ScarecrowLogCategory.outbox,
+                "boundary=connection_ready outcome=failed elapsed_ms=\(Self.elapsedMilliseconds(since: attemptStartedAt))")
+            throw error
+        }
+        ScarecrowLog.shared.notice(
+            ScarecrowLogCategory.outbox,
+            "boundary=connection_ready outcome=succeeded elapsed_ms=\(Self.elapsedMilliseconds(since: attemptStartedAt))")
+        onProgress(.init(phase: .validating, message: "Verifying the paired Mac", fraction: 0.15))
 
-        let localNonce = try ScarecrowSecureRandom.data(count: 32)
-        let hello = try ScarecrowNearbyHello.make(
-            role: .phone,
-            identity: identity,
-            pairID: pair.pairID,
-            sessionID: record.sessionID,
-            nonce: localNonce,
-            peerNonce: Data(repeating: 0, count: 32),
-            transcriptDigest: pair.pairingTranscriptDigest)
-        try await sendFrame(
-            .init(kind: .hello, sequence: 0, payload: try encode(hello)),
-            on: connection,
-            expiresAt: expiresAt,
-            phase: "hello send")
-        let peerFrame = try await receiveFrame(on: connection, expiresAt: expiresAt, phase: "hello receive")
-        guard peerFrame.kind == .hello, peerFrame.sequence == 0 else {
-            throw ScarecrowNearbyError.invalidFrame("missing Mac hello")
+        do {
+            try ScarecrowNearbyTLSProfile.validate(
+                metadata: connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata)
+            let localNonce = try ScarecrowSecureRandom.data(count: 32)
+            let hello = try ScarecrowNearbyHello.make(
+                role: .phone,
+                identity: identity,
+                pairID: pair.pairID,
+                sessionID: record.sessionID,
+                nonce: localNonce,
+                peerNonce: Data(repeating: 0, count: 32),
+                transcriptDigest: pair.pairingTranscriptDigest)
+            try await sendFrame(
+                .init(kind: .hello, sequence: 0, payload: try encode(hello)),
+                on: connection,
+                expiresAt: expiresAt,
+                phase: "hello send")
+            let peerFrame = try await receiveFrame(on: connection, expiresAt: expiresAt, phase: "hello receive")
+            guard peerFrame.kind == .hello, peerFrame.sequence == 0 else {
+                throw ScarecrowNearbyError.invalidFrame("missing Mac hello")
+            }
+            let peerHello = try JSONDecoder().decode(ScarecrowNearbyHello.self, from: peerFrame.payload)
+            var consumed = Set<Data>()
+            try peerHello.validate(
+                pair: pair,
+                expectedRole: .mac,
+                expectedSessionID: record.sessionID,
+                expectedPeerNonce: localNonce,
+                consumedNonces: &consumed)
+            guard peerHello.transcriptDigest == pair.pairingTranscriptDigest else {
+                throw ScarecrowNearbyError.identityMismatch
+            }
+        } catch {
+            ScarecrowLog.shared.warning(
+                ScarecrowLogCategory.outbox,
+                "boundary=authenticated_hello outcome=failed elapsed_ms=\(Self.elapsedMilliseconds(since: attemptStartedAt))")
+            throw error
         }
-        let peerHello = try JSONDecoder().decode(ScarecrowNearbyHello.self, from: peerFrame.payload)
-        var consumed = Set<Data>()
-        try peerHello.validate(
-            pair: pair,
-            expectedRole: .mac,
-            expectedSessionID: record.sessionID,
-            expectedPeerNonce: localNonce,
-            consumedNonces: &consumed)
-        guard peerHello.transcriptDigest == pair.pairingTranscriptDigest else {
-            throw ScarecrowNearbyError.identityMismatch
-        }
+        ScarecrowLog.shared.notice(
+            ScarecrowLogCategory.outbox,
+            "boundary=authenticated_hello outcome=succeeded elapsed_ms=\(Self.elapsedMilliseconds(since: attemptStartedAt))")
         // The fully authenticated hello is the contact point. Keep only a
         // local, non-secret freshness hint for the Settings screen.
         ScarecrowNearbyContactStore.markSeen(pairID: pair.pairID)
@@ -481,6 +503,10 @@ public final class ScarecrowNearbySender: ScarecrowNearbySending, @unchecked Sen
             record: record)
         onProgress(.init(phase: .complete, message: "Transferred directly to the paired Mac", fraction: 1))
         return envelope
+    }
+
+    private static func elapsedMilliseconds(since startedAt: UInt64) -> UInt64 {
+        (DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000
     }
 
     private func ready(_ connection: NWConnection, expiresAt: Date) async throws {

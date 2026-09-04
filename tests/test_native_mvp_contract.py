@@ -694,13 +694,68 @@ def test_ios_idle_capture_guide_contract() -> None:
     assert "@State private var isStartControlExpanded: Bool" in app
     assert "@Environment(\\.accessibilityReduceMotion) private var reduceMotion" in app
     assert "isExpanded: isStartControlExpanded" in app
-    assert "withTransaction(transaction)" in action
-    assert "transaction.animation = reduceMotion" in action
-    assert "if !reduceMotion" in action
+    assert "guard !reduceMotion else" in action
+    assert "withAnimation(" in action
+    assert ".smooth(duration: 0.35)" in action
+    assert "completionCriteria: .logicallyComplete" in action
+    assert ".spring(" not in action
     assert action.count("model.startRecording()") == 1
-    assert action.index("isStartControlExpanded = false") < action.index(
-        "model.startRecording()"
+    reduced_motion = action.index("guard !reduceMotion else")
+    animation = action.index("withAnimation(")
+    assert reduced_motion < animation
+    # The collapse hands off to the recorder through the animation's own
+    # completion handler, not a fixed delay. Match the handoff without pinning
+    # indentation so reformatting the body does not read as a behavior change.
+    completion = action.index("} completion: {", animation)
+    handoff = action.index("completeStart()", completion)
+    assert not action[completion + len("} completion: {") : handoff].strip()
+    # A dropped completion handler must not strand the pending flag, so the
+    # only sleep in this path is the recovery watchdog after the animation,
+    # scoped to its own attempt so it cannot start a later tap mid-collapse.
+    assert action.index("Task.sleep") > completion
+    assert "Self.startControlWatchdogNanoseconds" in action
+    assert (
+        "guard startControlAttempt == attempt, isStartControlCollapsePending" in action
     )
+    assert "@State private var startControlAttempt = 0" in app
+    assert (
+        "private static let startControlWatchdogNanoseconds: UInt64 = 1_200_000_000"
+        in app
+    )
+
+    sender = IOS_NEARBY_SENDER.read_text()
+    connecting = sender.index('message: "Connecting to the paired Mac"')
+    ready = sender.index(
+        "try await ready(connection, expiresAt: expiresAt)", connecting
+    )
+    verifying = sender.index('message: "Verifying the paired Mac"', ready)
+    hello = sender.index(
+        "let localNonce = try ScarecrowSecureRandom.data(count: 32)", verifying
+    )
+    assert connecting < ready < verifying < hello
+    assert "ScarecrowLog.shared.notice(" in sender
+    assert "ScarecrowLog.shared.warning(" in sender
+    assert "ScarecrowLog.shared.error(" not in sender
+    assert "ScarecrowLogCategory.outbox" in sender
+    assert "import OSLog" not in sender
+    assert "Logger(" not in sender
+    assert "boundary=connection_ready outcome=succeeded elapsed_ms=" in sender
+    assert "boundary=authenticated_hello outcome=succeeded elapsed_ms=" in sender
+
+    outbox = IOS_OUTBOX.read_text()
+    fallback = outbox.index('message: "Direct transfer unavailable; using iCloud"')
+    cloud_fallback = outbox.index(
+        "return try await publishCloudKit("
+        "sessionID: sessionID, onProgress: onProgress)",
+        fallback,
+    )
+    assert fallback < cloud_fallback
+    assert "ScarecrowLog.shared.warning(" in outbox
+    assert "ScarecrowLog.shared.error(" not in outbox
+    assert "ScarecrowLogCategory.outbox" in outbox
+    assert "import OSLog" not in outbox
+    assert "Logger(" not in outbox
+    assert "boundary=direct_fallback outcome=started elapsed_ms=" in outbox
 
 
 def test_ios_local_display_name_draft_survives_mid_edit_and_commits_normalized() -> (

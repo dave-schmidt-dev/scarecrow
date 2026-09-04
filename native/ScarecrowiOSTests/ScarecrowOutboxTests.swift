@@ -484,9 +484,13 @@ final class ScarecrowOutboxTests: XCTestCase {
         _ = try await outbox.journalPackage(
             sessionID: "00000000-0000-4000-8000-000000000003", createdAt: Date(), audioSourceURL: source)
 
-        _ = try await outbox.deliver(sessionID: "00000000-0000-4000-8000-000000000003")
+        let progress = SafeArray<String>()
+        _ = try await outbox.deliver(
+            sessionID: "00000000-0000-4000-8000-000000000003",
+            onProgress: { progress.append($0.message) })
 
         XCTAssertEqual(nearby.attempts, 1)
+        XCTAssertEqual(progress.values.first, "Direct transfer unavailable; using iCloud")
         XCTAssertEqual(cloud.saved.filter { $0.recordType == "SessionManifest" }.count, 1)
         XCTAssertTrue(outbox.hasRetainedBytes(for: "00000000-0000-4000-8000-000000000003"))
         let fallbackPackage = await outbox.package(for: "00000000-0000-4000-8000-000000000003")

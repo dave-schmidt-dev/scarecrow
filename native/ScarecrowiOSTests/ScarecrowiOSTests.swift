@@ -181,14 +181,36 @@ final class ScarecrowiOSTests: XCTestCase {
         XCTAssertTrue(source.contains("@Environment(\\.accessibilityReduceMotion) private var reduceMotion"))
         XCTAssertTrue(source.contains("isExpanded: isStartControlExpanded"))
         XCTAssertTrue(source.contains("if state == .idle, !isStartControlCollapsePending"))
-        XCTAssertTrue(actionSource.contains("withTransaction(transaction)"))
-        XCTAssertTrue(actionSource.contains("transaction.animation = reduceMotion"))
-        XCTAssertTrue(actionSource.contains("if !reduceMotion"))
-        XCTAssertTrue(actionSource.contains("Task.sleep(nanoseconds: Self.startControlCollapseDelayNanoseconds)"))
+        XCTAssertTrue(actionSource.contains("guard !reduceMotion else"))
+        XCTAssertTrue(actionSource.contains("withAnimation("))
+        XCTAssertTrue(actionSource.contains(".smooth(duration: 0.35)"))
+        XCTAssertTrue(actionSource.contains("completionCriteria: .logicallyComplete"))
+        XCTAssertFalse(actionSource.contains(".spring("))
         XCTAssertEqual(actionSource.components(separatedBy: "model.startRecording()").count - 1, 1)
-        XCTAssertLessThan(
-            try XCTUnwrap(actionSource.range(of: "isStartControlExpanded = false")).lowerBound,
-            try XCTUnwrap(actionSource.range(of: "model.startRecording()")).lowerBound)
+        let reducedMotion = try XCTUnwrap(actionSource.range(of: "guard !reduceMotion else"))
+        let animation = try XCTUnwrap(actionSource.range(of: "withAnimation("))
+        XCTAssertLessThan(reducedMotion.lowerBound, animation.lowerBound)
+        // The collapse hands off to the recorder through the animation's own
+        // completion handler, not a fixed delay. Match the handoff without
+        // pinning indentation so reformatting cannot read as a behavior change.
+        let completion = try XCTUnwrap(
+            actionSource.range(of: "} completion: {", range: animation.upperBound..<actionSource.endIndex))
+        let handoff = try XCTUnwrap(
+            actionSource.range(of: "completeStart()", range: completion.upperBound..<actionSource.endIndex))
+        XCTAssertTrue(
+            actionSource[completion.upperBound..<handoff.lowerBound]
+                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        // A dropped completion handler must not strand the pending flag, so the
+        // only sleep in this path is the recovery watchdog after the animation,
+        // scoped to its own attempt so it cannot start a later tap mid-collapse.
+        let watchdog = try XCTUnwrap(actionSource.range(of: "Task.sleep"))
+        XCTAssertGreaterThan(watchdog.lowerBound, completion.lowerBound)
+        XCTAssertTrue(actionSource.contains("Self.startControlWatchdogNanoseconds"))
+        XCTAssertTrue(
+            actionSource.contains("guard startControlAttempt == attempt, isStartControlCollapsePending"))
+        XCTAssertTrue(source.contains("@State private var startControlAttempt = 0"))
+        XCTAssertTrue(
+            source.contains("private static let startControlWatchdogNanoseconds: UInt64 = 1_200_000_000"))
     }
 
     final class Account: ScarecrowiOSAccountProviding {

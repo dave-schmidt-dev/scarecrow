@@ -1120,10 +1120,14 @@ public struct ScarecrowiOSContentView: View {
     @State private var shareError: String?
     @State private var isStartControlExpanded: Bool
     @State private var isStartControlCollapsePending = false
+    @State private var startControlAttempt = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .largeTitle) private var idleGuidanceBaseSize: CGFloat = 56
-    private static let startControlCollapseDelayNanoseconds: UInt64 = 120_000_000
     private let shareExporter = ScarecrowShareExporter()
+    /// Upper bound on how long the collapse animation may run before the
+    /// watchdog assumes its completion handler was dropped and starts anyway.
+    /// Comfortably longer than the 0.35s collapse so it never races a normal run.
+    private static let startControlWatchdogNanoseconds: UInt64 = 1_200_000_000
 
     public init(model: ScarecrowiOSViewModel) {
         self.model = model
@@ -1288,24 +1292,41 @@ public struct ScarecrowiOSContentView: View {
             guard !isStartControlCollapsePending else { return }
             if isSuccessful { model.refreshForNewCapture() }
             isStartControlCollapsePending = true
-            var transaction = Transaction()
-            transaction.animation = reduceMotion
-                ? nil
-                : .spring(response: 0.35, dampingFraction: 0.78)
-            withTransaction(transaction) {
-                isStartControlExpanded = false
-            }
-
-            Task { @MainActor in
-                if !reduceMotion {
-                    try? await Task.sleep(nanoseconds: Self.startControlCollapseDelayNanoseconds)
-                }
+            startControlAttempt &+= 1
+            let attempt = startControlAttempt
+            let completeStart = {
                 guard isStartControlCollapsePending, model.captureState == .idle else {
                     isStartControlCollapsePending = false
                     return
                 }
                 model.startRecording()
                 isStartControlCollapsePending = false
+            }
+            guard !reduceMotion else {
+                isStartControlExpanded = false
+                completeStart()
+                return
+            }
+            withAnimation(
+                .smooth(duration: 0.35),
+                completionCriteria: .logicallyComplete
+            ) {
+                isStartControlExpanded = false
+            } completion: {
+                completeStart()
+            }
+            // SwiftUI does not promise the completion handler runs when the
+            // animation is torn down with the view or the scene. Without a
+            // recovery path a dropped handler leaves the collapse pending for
+            // the rest of the session, which silently disables Start. The
+            // watchdog never gates the normal path: it honours only its own
+            // attempt, and only when the completion handler never arrived.
+            Task { @MainActor in
+                try? await Task.sleep(
+                    nanoseconds: Self.startControlWatchdogNanoseconds
+                )
+                guard startControlAttempt == attempt, isStartControlCollapsePending else { return }
+                completeStart()
             }
         }
     }
