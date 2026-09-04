@@ -1352,8 +1352,12 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         taskText = ""
         speakerHints = ""
         noteText = ""
-        decisionText = ""
-        summaryRevisionInstructions = ""
+        // decisionText/summaryRevisionInstructions are deliberately absent:
+        // they belong to the decision lifecycle, which sets them when a request
+        // arrives and clears them when it resolves or the pipeline fails. A
+        // request can outlive the terminal state (skip-summary emits
+        // pipeline_finished without clearing it, then LIFECYCLE stopped), so
+        // blanking them here would empty a card still on screen.
     }
 
     private func apply(event: ScarecrowBridgeEvent) {

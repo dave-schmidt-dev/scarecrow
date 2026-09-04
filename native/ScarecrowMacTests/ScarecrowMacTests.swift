@@ -388,6 +388,33 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(mic.displayText, "[MIC] question")
     }
 
+    func testTerminalStateKeepsAnUnansweredSummaryDecisionReadable() {
+        let bridge = FakeBridge()
+        let model = modelWithLiveSession(bridge)
+        let request = ScarecrowBridgeDecisionRequest(
+            id: "summary-9", kind: "summary", prompt: "Review generated summary",
+            options: ["accept", "edit"], summary: "## Summary\n\nStanding draft")
+        bridge.emit(.init(name: "decision_request", state: .processing, text: nil, source: nil,
+                          micLevel: nil, systemLevel: nil, elapsed: nil, decision: request))
+        XCTAssertEqual(model.decisionText, "## Summary\n\nStanding draft")
+
+        // Skip-summary emits pipeline_finished without clearing the request,
+        // then the runtime goes terminal. The card is still on screen and the
+        // owner has yet to answer it, so its body must survive.
+        bridge.emit(.init(name: "pipeline_finished", state: .processing, text: nil, source: nil,
+                          micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+                          success: true, summarySkipped: true))
+        bridge.emit(.init(name: "lifecycle", state: .stopped, text: nil, source: nil,
+                          micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+
+        XCTAssertEqual(model.pendingDecision, request)
+        XCTAssertEqual(model.decisionText, "## Summary\n\nStanding draft")
+        // Session drafts are not the decision's, and still clear.
+        XCTAssertEqual(model.sessionName, "")
+        XCTAssertEqual(model.noteText, "")
+        XCTAssertTrue(model.transcriptLines.isEmpty)
+    }
+
     private func waitForStart(on bridge: FakeBridge) async {
         for _ in 0..<100 {
             if bridge.commands.contains(where: { $0.name == "start" }) { return }
