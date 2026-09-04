@@ -132,8 +132,28 @@ def main() -> int:
     )
     if not PROJECT.exists():
         raise SystemExit("missing native/ScarecrowMVP.xcodeproj")
-    run(["xcodebuild", "-list", "-project", str(PROJECT)], timeout=xcode_timeout)
     with tempfile.TemporaryDirectory(prefix="scarecrow-native-mvp-") as derived_data:
+        # Inside the temporary directory, and after it exists, so the preflight
+        # cannot mint a shared DerivedData entry.  xcodebuild keys that shared
+        # directory on the project's absolute path, so a gate run from a copied
+        # tree -- a mutation harness, a worktree, an agent scratchpad -- left a
+        # permanent entry behind for a tree that no longer exists.  -scheme is
+        # not decoration: xcodebuild rejects -derivedDataPath without one of
+        # -scheme, -testProductsPath or -xctestrun, and -list still reports
+        # every target with it present.
+        run(
+            [
+                "xcodebuild",
+                "-list",
+                "-project",
+                str(PROJECT),
+                "-scheme",
+                "ScarecrowSharedTests",
+                "-derivedDataPath",
+                derived_data,
+            ],
+            timeout=xcode_timeout,
+        )
         if args.mode in {"shared", "all"}:
             run_tests(
                 "ScarecrowSharedTests",

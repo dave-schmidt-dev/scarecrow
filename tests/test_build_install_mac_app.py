@@ -161,6 +161,36 @@ def test_build_passes_a_git_describe_stamp_to_xcodebuild(tmp_path: Path) -> None
     assert f"mac-deploy.build stamp={expected}" in result.stderr
 
 
+def test_build_keeps_its_build_directories_inside_the_candidate_root(
+    tmp_path: Path,
+) -> None:
+    """Intermediates must die with the candidate root, not outlive it.
+
+    Left at their defaults they land under the shared
+    ``~/Library/Developer/Xcode/DerivedData``, which xcodebuild keys on the
+    project's absolute path, so every copy of this tree a harness builds from
+    leaves a permanent entry naming a directory that no longer exists.
+
+    ``-derivedDataPath`` would say this in one flag, but xcodebuild rejects it on
+    a ``-target`` build with no ``-scheme``; the build settings are accepted
+    everywhere. ``tests/test_xcodebuild_derived_data_policy.py`` holds the rule
+    for every script, this holds the wrapper to the paths it actually passes.
+    """
+    result = run_wrapper(environment(tmp_path))
+
+    assert result.returncode == 0, result.stderr
+    args = (tmp_path / "build-args.log").read_text()
+    candidate_root = next(
+        value.removeprefix("CONFIGURATION_BUILD_DIR=")
+        for value in args.split()
+        if value.startswith("CONFIGURATION_BUILD_DIR=")
+    )
+    for setting in ("OBJROOT", "SYMROOT", "SHARED_PRECOMPS_DIR"):
+        assert f"{setting}={candidate_root}/BuildRoot/" in args
+    # The wrapper removes the candidate root on exit, which is the whole point.
+    assert not Path(candidate_root).exists()
+
+
 def test_stamp_is_long_and_accounts_for_untracked_synchronized_sources() -> None:
     """Two ways a stamp can name a build it did not come from.
 

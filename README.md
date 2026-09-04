@@ -551,7 +551,15 @@ Editable masters and usage rules live in [`design/brand/`](design/brand/).
 Each capture creates a sibling `.wav.incomplete` marker before audio starts. The marker remains through interruption, route change, suspension, or crash, and is cleared only after the worker flushes, patches, synchronizes, and closes the WAV. Recovery offers explicit resume, finalize, or discard; no reader may consume an artifact while its marker exists.
 
 Every native `xcodebuild` invocation must include
-`-project native/ScarecrowMVP.xcodeproj`. Signing, entitlements, Production,
+`-project native/ScarecrowMVP.xcodeproj` and an explicit `-derivedDataPath`
+inside the tree being built, including ad-hoc invocations typed at a shell.
+Xcode keys its shared `~/Library/Developer/Xcode/DerivedData` on the project's
+absolute path, so an invocation without the flag mints a permanent entry for
+every copy of the tree it is ever run from; a mutation-testing campaign against
+throwaway copies once left 86 uncollectable entries holding 11 GiB.
+`xcodebuild -list` rejects `-derivedDataPath` unless `-scheme` is also given,
+so the gate's preflight passes both. `tests/test_xcodebuild_derived_data_policy.py`
+enforces this for everything under `scripts/`. Signing, entitlements, Production,
 TestFlight, and physical-device acceptance remain separate owner gates.
 
 #### Install a signed Mac candidate

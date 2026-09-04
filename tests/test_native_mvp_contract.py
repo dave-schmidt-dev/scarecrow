@@ -1498,7 +1498,12 @@ def test_gate_has_finite_timeout_and_project_argument() -> None:
     assert "SCARECROW_NATIVE_XCODE_TIMEOUT_SECONDS" in source
     assert "native gate TIMEOUT" in source
     assert "native gate COMMAND_FAILED" in source
-    assert '"-project", str(PROJECT)' in source
+    # Both xcodebuild calls -- the preflight and run_tests -- name the project
+    # and a DerivedData path.  Counted rather than matched as one line, because
+    # the argument lists are wrapped.
+    assert source.count('"-project",') == 2
+    assert source.count("str(PROJECT),") == 2
+    assert source.count('"-derivedDataPath",') == 2
     assert '"ScarecrowSharedTests"' in source
     assert '"ScarecrowiOSTests"' in source
     assert "first_available_simulator()" in source

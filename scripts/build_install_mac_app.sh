@@ -62,10 +62,24 @@ if [[ "$build_stamp" != unknown ]] &&
 fi
 status "build stamp=$build_stamp"
 status 'build start'
+# OBJROOT, SYMROOT and SHARED_PRECOMPS_DIR keep the build directories inside the
+# candidate root, which the EXIT trap removes.  Left at their defaults they land
+# under the shared ~/Library/Developer/Xcode/DerivedData, which xcodebuild keys
+# on the project's absolute path -- so every copy of this tree a harness ever
+# builds from leaves a permanent ~130 MB entry naming a directory that no longer
+# exists.  Redirected, a copied tree leaves a 24 KB log stub instead.
+#
+# -derivedDataPath would say the same thing in one flag, but xcodebuild rejects
+# it unless -scheme, -testProductsPath or -xctestrun is also given, and this is
+# a -target build: there is no ScarecrowMac scheme, only test schemes.  The gate
+# uses the flag because it does pass -scheme.
 "$xcodebuild_command" build -quiet \
   -project "$repo_root/native/ScarecrowMVP.xcodeproj" \
   -target ScarecrowMac \
   -configuration Debug \
+  "OBJROOT=$candidate_root/BuildRoot/Intermediates" \
+  "SYMROOT=$candidate_root/BuildRoot/Products" \
+  "SHARED_PRECOMPS_DIR=$candidate_root/BuildRoot/PrecompiledHeaders" \
   "CONFIGURATION_BUILD_DIR=$candidate_root" \
   "SCARECROW_BUILD_STAMP=$build_stamp"
 [[ -d "$candidate" ]] || {
