@@ -71,6 +71,8 @@ history.md
 tasks.md
 overnight-log.md
 overnight-report.html
+# One-shot session pointer written by the handoff closeout and deleted on ingest.
+handoff.md
 # Phase 0 TCC spike run artifacts
 tcc_spike_result.json
 scripts/tcc_spike/*.health.json
