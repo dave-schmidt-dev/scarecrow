@@ -1096,3 +1096,104 @@ def test_real_aec3_attenuates_synthetic_echo() -> None:
         "expected >= 20 dB — a collapse toward 0 dB means the far reference "
         "is no longer reaching the canceller."
     )
+
+
+# ---------------------------------------------------------------------------
+# Residual-echo discount on the stored chunk energy (TASKS.md row 0t)
+# ---------------------------------------------------------------------------
+
+
+def _rms(frame: np.ndarray) -> float:
+    return float(np.sqrt(np.mean(frame.astype(np.float64) ** 2)))
+
+
+def test_process_frame_stores_far_discounted_energy(aec_env) -> None:
+    """The energy appended alongside each cleaned chunk is
+    ``max(0, cleaned_rms - LEAK * trailing_max(far_rms))``, not the raw
+    cleaned RMS. FakeAPM passes the near frame through unchanged, so
+    cleaned == near here (to int16 rounding)."""
+    cfg = Config(SAMPLE_RATE=16000, AEC_RESIDUAL_LEAK_RATIO=0.5)
+    cap = EchoCancelledCapture(cfg=cfg)
+    cap.start()
+
+    near = np.full(FRAME_SAMPLES, 0.10, dtype=np.float32)
+    far = np.full(FRAME_SAMPLES, 0.04, dtype=np.float32)
+    cap._process_frame(near, far)
+    # Far goes quiet, but the 200 ms trailing max still holds 0.04.
+    cap._process_frame(near, np.zeros(FRAME_SAMPLES, dtype=np.float32))
+    # Bleed weaker than the discount clamps to zero energy.
+    cap._process_frame(np.full(FRAME_SAMPLES, 0.01, dtype=np.float32), far)
+
+    result = cap.drain_buffer_with_energies()
+    assert result is not None
+    audio, energies = result
+    assert len(audio) == 3 * FRAME_SAMPLES, "audio samples are never modified"
+    assert energies[0] == pytest.approx(_rms(near) - 0.5 * _rms(far), abs=1e-4)
+    assert energies[1] == pytest.approx(_rms(near) - 0.5 * _rms(far), abs=1e-4)
+    assert energies[2] == 0.0
+    cap.stop()
+
+
+def test_process_frame_energy_is_unchanged_without_far_signal(aec_env) -> None:
+    """Regression guard for every non-echo session: with a silent far end
+    the stored energy is exactly the cleaned RMS the pre-0t code stored."""
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
+    cap.start()
+    rng = np.random.default_rng(7)
+    silent_far = np.zeros(FRAME_SAMPLES, dtype=np.float32)
+    frames = [
+        (rng.uniform(-0.3, 0.3, size=FRAME_SAMPLES)).astype(np.float32)
+        for _ in range(5)
+    ]
+    for near in frames:
+        cap._process_frame(near, silent_far)
+    result = cap.drain_buffer_with_energies()
+    assert result is not None
+    _audio, energies = result
+    for stored, near in zip(energies, frames, strict=True):
+        assert stored == pytest.approx(_rms(near), abs=1e-4)
+    cap.stop()
+
+
+def test_process_frame_leak_zero_disables_the_discount(aec_env) -> None:
+    cap = EchoCancelledCapture(
+        cfg=Config(SAMPLE_RATE=16000, AEC_RESIDUAL_LEAK_RATIO=0.0)
+    )
+    cap.start()
+    near = np.full(FRAME_SAMPLES, 0.05, dtype=np.float32)
+    far = np.full(FRAME_SAMPLES, 0.5, dtype=np.float32)
+    cap._process_frame(near, far)
+    result = cap.drain_buffer_with_energies()
+    assert result is not None
+    assert result[1][0] == pytest.approx(_rms(near), abs=1e-4)
+    cap.stop()
+
+
+def test_force_flush_paths_accept_a_live_aec_capture(aec_env) -> None:
+    """``BatchCoordinator.pause_drain`` / ``boundary_drain`` call
+    ``drain_buffer_with_energies()`` on the STT mic source, which is this
+    class whenever AEC is live. Regression: the method did not exist here
+    (only on AudioRecorder), so pausing with AEC live raised AttributeError
+    (found 2026-09-05; the app-level tests stub the capture with a
+    MagicMock, which silently grows any attribute)."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    from efficacy_hallucination_corpus import _build_gated_coordinator
+
+    cfg = Config(SAMPLE_RATE=16000)
+    cap = EchoCancelledCapture(cfg=cfg)
+    cap.start()
+    loud = np.full(FRAME_SAMPLES, 0.3, dtype=np.float32)
+    silent_far = np.zeros(FRAME_SAMPLES, dtype=np.float32)
+    for _ in range(100):  # 1 s of clear speech-level audio
+        cap._process_frame(loud, silent_far)
+
+    coordinator, submissions = _build_gated_coordinator(cfg)
+    coordinator.pause_drain(cap, None, 1000)
+    assert len(submissions) == 1, "the paused buffer must be flushed and submitted"
+    assert cap.drain_buffer_with_energies() is None, "flush empties the buffer"
+
+    for _ in range(100):
+        cap._process_frame(loud, silent_far)
+    coordinator.boundary_drain(cap, None, 2000)
+    assert len(submissions) == 2
+    cap.stop()

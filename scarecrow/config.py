@@ -126,6 +126,36 @@ def _parse_vad_mic_abs_energy_floor(value: str) -> float:
     return floor
 
 
+def _parse_aec_residual_leak_ratio(value: str) -> float:
+    try:
+        ratio = float(value)
+    except ValueError as exc:
+        raise ValueError(
+            f"SCARECROW_AEC_RESIDUAL_LEAK_RATIO must be a number, got {value!r}"
+        ) from exc
+    if not math.isfinite(ratio) or ratio < 0:
+        raise ValueError(
+            "SCARECROW_AEC_RESIDUAL_LEAK_RATIO must be a non-negative, finite "
+            f"number, got {value!r}"
+        )
+    return ratio
+
+
+def _parse_aec_residual_tail_ms(value: str) -> int:
+    try:
+        tail = int(value)
+    except ValueError as exc:
+        raise ValueError(
+            f"SCARECROW_AEC_RESIDUAL_TAIL_MS must be an integer, got {value!r}"
+        ) from exc
+    if tail < 10:
+        raise ValueError(
+            "SCARECROW_AEC_RESIDUAL_TAIL_MS must be at least 10 (one AEC frame), "
+            f"got {value!r}"
+        )
+    return tail
+
+
 def _parse_pdf_render_timeout_seconds(value: str) -> float:
     try:
         seconds = float(value)
@@ -211,6 +241,38 @@ class Config:
     VAD_MIC_ABS_ENERGY_FLOOR: float = field(
         default_factory=lambda: _parse_vad_mic_abs_energy_floor(
             os.environ.get("SCARECROW_VAD_MIC_ABS_ENERGY_FLOOR", "0.002")
+        )
+    )
+
+    # Residual-echo discount for the mic VAD energy (TASKS.md row 0t,
+    # 2026-09-05; ``ResidualEchoReference`` in audio_util.py). Only the AEC
+    # path uses these: each post-AEC chunk is scored by
+    # ``max(0, cleaned_rms - LEAK_RATIO * trailing_max(far_rms, TAIL_MS))``
+    # before it reaches the silence scan and the gates above, so residual
+    # speaker bleed that AEC3 leaves behind no longer counts as speech.
+    # Provenance of 0.5 / 200 ms: an OFFLINE AEC3 replay of session
+    # 2026-09-04_12-51-29 (drift-corrected, 71.8 ppm, 117 ms bulk delay)
+    # through the real ChunkBuffer + gate logic. Measured residual/far
+    # ratio while playback was loud: p10 0.026, p50 0.174, p90 0.366. With
+    # 0.5 / 200 ms the bleed-only session went from a 30 s hard drain every
+    # time to 142 pause drains and 0 submissions; 0.4 also gave 0
+    # submissions; a 10 ms tail (no smoothing) still let 2 through at 0.4.
+    # Synthetic speech at -20 dBFS mixed in at four points produced exactly
+    # four submissions. Offline ERLE was only ~4 dB, so the live residual
+    # is expected to be smaller than the replay's, which makes 0.5 a
+    # conservative choice; the live check is a session captured with
+    # SCARECROW_AEC_CAPTURE_CORPUS=true and re-simulated (row 0t's
+    # hardware gate). ``0.0`` disables the discount (pre-0t behaviour).
+    AEC_RESIDUAL_LEAK_RATIO: float = field(
+        default_factory=lambda: _parse_aec_residual_leak_ratio(
+            os.environ.get("SCARECROW_AEC_RESIDUAL_LEAK_RATIO", "0.5")
+        )
+    )
+    # Trailing window (ms) over which the far-end envelope is held. Must
+    # cover the acoustic delay plus reverberant tail; 200 ms = 20 AEC frames.
+    AEC_RESIDUAL_TAIL_MS: int = field(
+        default_factory=lambda: _parse_aec_residual_tail_ms(
+            os.environ.get("SCARECROW_AEC_RESIDUAL_TAIL_MS", "200")
         )
     )
 

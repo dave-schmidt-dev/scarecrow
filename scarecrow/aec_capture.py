@@ -39,7 +39,7 @@ import numpy as np
 
 from scarecrow import config
 from scarecrow.audio_tap import create_mic_tap_aggregate, destroy_mic_tap_aggregate
-from scarecrow.audio_util import ChunkBuffer
+from scarecrow.audio_util import ChunkBuffer, ResidualEchoReference, frame_rms
 from scarecrow.config import Config
 
 if TYPE_CHECKING:
@@ -229,6 +229,15 @@ class EchoCancelledCapture:
         # safe (empty-buffer None) even if start() never succeeds (INV-4).
         self._buffer = ChunkBuffer(
             APM_SAMPLE_RATE, self._cfg.SAMPLE_RATE, input_format="float32"
+        )
+        # Residual-echo discount for the per-chunk VAD energy (row 0t): the
+        # far-end frame is in hand inside _process_frame, so the energy
+        # stored alongside each cleaned chunk is the part NOT explained by
+        # speaker playback. See ResidualEchoReference for the measurement
+        # behind it. Only the energy is adjusted; the audio is untouched.
+        self._residual = ResidualEchoReference(
+            leak_ratio=self._cfg.AEC_RESIDUAL_LEAK_RATIO,
+            tail_chunks=max(1, round(self._cfg.AEC_RESIDUAL_TAIL_MS / FRAME_MS)),
         )
 
         self._handle: MicTapHandle | None = None
@@ -755,8 +764,11 @@ class EchoCancelledCapture:
         cleaned_f32 = cleaned_i16.astype(np.float32) / 32768.0
 
         # RMS from the pre-gain cleaned signal, mirroring AudioRecorder's
-        # pre-gain RMS convention (recorder.py's _callback_inner).
-        rms = float(np.sqrt(np.mean(cleaned_f32.astype(np.float64) ** 2)))
+        # pre-gain RMS convention (recorder.py's _callback_inner), then
+        # discounted by the far-end level so residual speaker bleed does not
+        # score as speech (row 0t). With no far signal (no system audio)
+        # this is exactly the cleaned RMS.
+        rms = self._residual.near_energy(frame_rms(cleaned_f32), frame_rms(far_f32))
 
         # cfg.MIC_GAIN applied exactly as the recorder applies it (PM-8),
         # adapted to this path's float32 domain (recorder gains in int16).
@@ -836,6 +848,19 @@ class EchoCancelledCapture:
         the INV-4 dead-capture case (nothing was ever buffered).
         """
         return self._buffer.drain_buffer()
+
+    def drain_buffer_with_energies(self) -> tuple[np.ndarray, list[float]] | None:
+        """Flush everything buffered, returning ``(audio, chunk_energies)``.
+
+        Same contract as ``AudioRecorder.drain_buffer_with_energies`` (A1.1):
+        the force-flush call sites in ``BatchCoordinator`` (``pause_drain``
+        Stage 2, both ``boundary_drain`` variants) call this on whichever
+        object ``ScarecrowApp._stt_mic_source()`` returns, and that is this
+        class whenever AEC is live. It was missing here until 2026-09-05
+        (row 0t work): those sites raised ``AttributeError`` against a live
+        AEC capture. ``None`` when empty.
+        """
+        return self._buffer.drain_buffer_with_energies()
 
     def drain_to_silence(
         self,

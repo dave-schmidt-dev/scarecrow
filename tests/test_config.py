@@ -395,3 +395,43 @@ def test_from_import_of_mirrored_name_still_works() -> None:
 def test_module_getattr_raises_attribute_error_for_unknown_name() -> None:
     with pytest.raises(AttributeError, match="has no attribute 'NOT_A_REAL_SETTING'"):
         scarecrow_config.NOT_A_REAL_SETTING  # noqa: B018
+
+
+# ---------------------------------------------------------------------------
+# Residual-echo discount knobs (TASKS.md row 0t)
+# ---------------------------------------------------------------------------
+
+
+def test_aec_residual_defaults() -> None:
+    """Shipped defaults (row 0t, 2026-09-05): leak 0.5 over a 200 ms tail,
+    chosen from an offline AEC3 replay of session 2026-09-04_12-51-29."""
+    cfg = Config()
+    assert cfg.AEC_RESIDUAL_LEAK_RATIO == 0.5
+    assert cfg.AEC_RESIDUAL_TAIL_MS == 200
+    assert Config(AEC_RESIDUAL_LEAK_RATIO=0.0).AEC_RESIDUAL_LEAK_RATIO == 0.0
+
+
+def test_aec_residual_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SCARECROW_AEC_RESIDUAL_LEAK_RATIO", "0.35")
+    monkeypatch.setenv("SCARECROW_AEC_RESIDUAL_TAIL_MS", "300")
+    cfg = Config()
+    assert cfg.AEC_RESIDUAL_LEAK_RATIO == 0.35
+    assert cfg.AEC_RESIDUAL_TAIL_MS == 300
+
+
+@pytest.mark.parametrize("value", ["abc", "-0.1", "inf", "nan"])
+def test_aec_residual_leak_ratio_rejects_bad_values(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("SCARECROW_AEC_RESIDUAL_LEAK_RATIO", value)
+    with pytest.raises(ValueError, match="SCARECROW_AEC_RESIDUAL_LEAK_RATIO must be"):
+        Config()
+
+
+@pytest.mark.parametrize("value", ["abc", "0", "9", "-200"])
+def test_aec_residual_tail_ms_rejects_bad_values(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("SCARECROW_AEC_RESIDUAL_TAIL_MS", value)
+    with pytest.raises(ValueError, match="SCARECROW_AEC_RESIDUAL_TAIL_MS must be"):
+        Config()

@@ -100,6 +100,7 @@ TEST_FILES=(
   tests/test_audio_util.py
   tests/test_chunk_buffer.py
   tests/test_aec_capture.py
+  tests/test_mic_residual_echo_drain.py
   tests/test_aec_far_tee.py
   tests/test_sys_tee_rotation.py
   tests/test_app_aec_routing.py

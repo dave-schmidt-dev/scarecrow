@@ -18,7 +18,9 @@ relying on callers to remember which dtype convention applies.
 
 from __future__ import annotations
 
+import math
 import threading
+from collections import deque
 
 import numpy as np
 
@@ -70,6 +72,91 @@ def finalize_audio(
         audio = np.interp(new_times, old_times, audio).astype(np.float32)
 
     return audio
+
+
+def frame_rms(samples: np.ndarray) -> float:
+    """RMS of one float32 frame, computed in float64 (the convention every
+    per-chunk energy in this codebase follows: ``AudioRecorder``'s callback,
+    ``EchoCancelledCapture._process_frame``, ``CorpusReplayMic``)."""
+    return float(np.sqrt(np.mean(samples.astype(np.float64) ** 2)))
+
+
+class ResidualEchoReference:
+    """Convert a post-AEC chunk energy into the energy attributable to the
+    near end (the person at the mic), by discounting the part explained by
+    what the speakers were playing.
+
+    Why (TASKS.md row 0t, 2026-09-05): AEC3 does not cancel speaker
+    playback completely. Measured on a real session (offline AEC3 replay
+    of ``2026-09-04_12-51-29``, drift-corrected), the cleaned mic's 200 ms
+    envelope still correlates 0.72 with the system-audio envelope, and the
+    residual sits at 3-37% of the far-end level (p10-p90 of the
+    cleaned/far ratio while playback is loud). That residual is far above
+    the 0.003 mic silence threshold, so while a podcast plays the mic VAD
+    never finds a 1250 ms pause, falls through to the 30 s hard drain, and
+    hands Whisper 30 s of echo residue, which it transcribes as "mm",
+    "yeah", "yes". When playback pauses the same mic sits at about
+    -56 dBFS: the room itself is quiet. An ambient noise-floor estimator
+    would therefore land at the existing threshold and change nothing.
+
+    The far-end signal is available in ``_process_frame`` at the moment
+    the energy is computed, so the fix is to score each chunk by
+    ``max(0, cleaned_rms - leak_ratio * far_env)`` where ``far_env`` is a
+    causal trailing maximum of the far-end RMS over the last
+    ``tail_chunks`` frames. The trailing max covers the acoustic path
+    delay plus reverberant tail (117 ms bulk delay measured on the same
+    session), so an echo that arrives after the far-end frame that caused
+    it is still discounted. Every downstream consumer (``ChunkBuffer``'s
+    silence scan, the speech-ratio gate, the low-floor rescue, the
+    absolute-energy floor) keeps working unchanged on the adjusted energy;
+    the audio samples themselves are never modified.
+
+    A ``leak_ratio`` of ``0.0`` is the disable override: the cleaned
+    energy passes through untouched, which is also what happens whenever
+    the far end is silent (no system audio, or a quiet passage) -- so the
+    non-echo case is byte-for-byte the pre-0t behaviour.
+
+    Not thread-safe by design: exactly one caller (the aec-processing
+    thread) feeds it, in frame order.
+    """
+
+    def __init__(self, *, leak_ratio: float, tail_chunks: int) -> None:
+        if not math.isfinite(leak_ratio) or leak_ratio < 0:
+            raise ValueError(
+                f"leak_ratio must be a non-negative, finite number, got {leak_ratio!r}"
+            )
+        if tail_chunks < 1:
+            raise ValueError(f"tail_chunks must be >= 1, got {tail_chunks!r}")
+        self._leak_ratio = float(leak_ratio)
+        self._far_history: deque[float] = deque(maxlen=int(tail_chunks))
+
+    @property
+    def leak_ratio(self) -> float:
+        return self._leak_ratio
+
+    @property
+    def tail_chunks(self) -> int:
+        return self._far_history.maxlen or 1
+
+    def far_envelope(self) -> float:
+        """Trailing maximum of the far-end energies seen so far (0.0 before
+        the first frame)."""
+        return max(self._far_history) if self._far_history else 0.0
+
+    def near_energy(self, cleaned_energy: float, far_energy: float) -> float:
+        """Record *far_energy* for this frame and return the near-end
+        attributable energy for *cleaned_energy*.
+
+        Args:
+            cleaned_energy: RMS of the post-AEC near-end frame.
+            far_energy: RMS of the far-end (speaker reference) frame that
+                was fed to the AEC alongside it.
+        """
+        self._far_history.append(float(far_energy))
+        if self._leak_ratio == 0.0:
+            return float(cleaned_energy)
+        discounted = float(cleaned_energy) - self._leak_ratio * self.far_envelope()
+        return discounted if discounted > 0.0 else 0.0
 
 
 # Buffers shorter than this are never eligible for a drain_to_silence() call,
