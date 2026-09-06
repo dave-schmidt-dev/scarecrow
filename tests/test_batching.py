@@ -396,6 +396,36 @@ def test_poll_drain_low_speech_ratio_is_skipped() -> None:
     assert order == []
 
 
+def test_zero_abs_floor_does_not_rescue_silence() -> None:
+    """Disabling the absolute floor must not disable the speech-ratio gate."""
+    bindings, *_ = _bindings(cfg=Config(VAD_MIC_ABS_ENERGY_FLOOR=0.0))
+    coordinator = BatchCoordinator(bindings)
+    order = _track_submit_order(coordinator)
+    mic = FakeRecorder(drain_to_silence_result=(AUDIO, [0.0] * 10))
+
+    coordinator.poll_drain(mic, None, elapsed=5)
+
+    assert order == []
+
+
+def test_poll_drain_rescues_short_high_energy_mic_burst() -> None:
+    """A brief, energetic utterance must survive the ratio gate.
+
+    The 2026-09-06 owner replay measured 9.5% primary speech frames but mean
+    adjusted energy 0.00286. Playback-only drains stayed below the existing
+    0.002 absolute floor, so that floor is the safe second signal.
+    """
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    order = _track_submit_order(coordinator)
+    energies = [0.03] + [0.0] * 9  # 10% speech, mean 0.003
+    mic = FakeRecorder(drain_to_silence_result=(AUDIO, energies))
+
+    coordinator.poll_drain(mic, None, elapsed=5)
+
+    assert order == ["mic"]
+
+
 # ---------------------------------------------------------------------------
 # _soft_drain_mic — low-floor rescue streak (VAD_LOW_FLOOR_STREAK)
 #

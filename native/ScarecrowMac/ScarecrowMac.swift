@@ -3087,6 +3087,7 @@ public struct ScarecrowMacContentView: View {
                 .frame(width: 30, height: 30)
                 .contentShape(Rectangle())
         }
+        .offset(y: Self.trafficLightControlOffset)
         .buttonStyle(.plain)
         .help(sidebarExpanded ? "Hide the sidebar" : "Show the sidebar")
         .accessibilityLabel(sidebarExpanded ? "Hide sidebar" : "Show sidebar")
@@ -3950,6 +3951,9 @@ public struct ScarecrowMacContentView: View {
     /// draws flush to the top of the window, so the header's leading edge would
     /// otherwise sit underneath them. The three buttons end around x=68 on macOS.
     static let trafficLightInset: CGFloat = 78
+    /// Align the custom sidebar control with the standard traffic-light centers.
+    /// The brand row is taller than the titlebar controls, leaving it 5pt low.
+    static let trafficLightControlOffset: CGFloat = -5
     static let sidebarWidth: CGFloat = 208
 
     /// Width of the transcript's time column. Sized for "H:MM:SS" in the

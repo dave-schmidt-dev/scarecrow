@@ -464,7 +464,11 @@ class BatchCoordinator:
         if len(audio) == 0:
             return
 
-        # Speech-frame-ratio gate: skip if too few chunks have speech.
+        # Speech-frame-ratio gate: skip if too few chunks have speech, except
+        # for a short burst whose mean adjusted energy clears the same absolute
+        # floor used by force drains. The owner replay measured a real utterance
+        # at 9.5% speech frames / 0.00286 mean while playback-only drains stayed
+        # below the 0.002 floor; the burst rescue preserves that separation.
         # Uses half the silence threshold to avoid filtering quiet-but-real
         # speech (peak at "norm" level ≈ RMS near the silence threshold).
         # Secondary low-floor check handles reduced-level audio environments
@@ -492,7 +496,12 @@ class BatchCoordinator:
             energy_floor = cfg.VAD_SILENCE_THRESHOLD * 0.5
             speech_chunks = sum(1 for e in chunk_energies if e >= energy_floor)
             speech_ratio = speech_chunks / len(chunk_energies)
-            if speech_ratio < cfg.VAD_MIN_SPEECH_RATIO:
+            mean_energy = sum(chunk_energies) / len(chunk_energies)
+            high_energy_burst_rescue = (
+                cfg.VAD_MIC_ABS_ENERGY_FLOOR > 0.0
+                and mean_energy >= cfg.VAD_MIC_ABS_ENERGY_FLOOR
+            )
+            if speech_ratio < cfg.VAD_MIN_SPEECH_RATIO and not high_energy_burst_rescue:
                 low_floor = cfg.VAD_SILENCE_THRESHOLD * 0.15
                 low_speech_ratio = cfg.VAD_MIN_SPEECH_RATIO * 2
                 low_chunks = sum(1 for e in chunk_energies if e >= low_floor)
@@ -542,6 +551,14 @@ class BatchCoordinator:
                     )
                     self.submit("mic", pending_audio, pending_elapsed)
                 return
+            if speech_ratio < cfg.VAD_MIN_SPEECH_RATIO:
+                log.debug(
+                    "Rescuing short high-energy mic burst "
+                    "(speech=%.0f%%, mean=%.6f >= floor=%.6f)",
+                    speech_ratio * 100,
+                    mean_energy,
+                    cfg.VAD_MIC_ABS_ENERGY_FLOOR,
+                )
 
         # Primary gate passed, or chunk_energies was empty so no gate
         # applies at all. Consecutive drains are CONTIGUOUS in the

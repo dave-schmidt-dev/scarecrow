@@ -250,7 +250,10 @@ def test_owner_calibrated_ratio_preserves_quiet_double_talk() -> None:
     playback window has 12% residual peaks and the spoken window has 20%,
     straddling the production 15% speech-ratio gate. The old 0.5 discount
     zeros both profiles; 0.25 rejects playback and admits the spoken window
-    through both the ratio and absolute-energy gates.
+    through both the ratio and absolute-energy gates. A second profile models
+    the owner's normal-distance speech: only 10% of frames survive the safe
+    0.25 discount, but their mean adjusted energy clears the independently
+    calibrated 0.002 absolute floor and rescues the utterance.
     """
 
     class OneDrainMic:
@@ -261,12 +264,12 @@ def test_owner_calibrated_ratio_preserves_quiet_double_talk() -> None:
             result, self.result = self.result, None
             return result
 
-    def scored_profile(*, peak_count: int, ratio: float):
+    def scored_profile(*, peak_count: int, ratio: float, cleaned_peak: float = 0.04):
         far = np.full(100 * FRAME_SAMPLES, 0.1, dtype=np.float64)
         cleaned = np.full_like(far, 0.0017)
         for index in range(peak_count):
             start = index * FRAME_SAMPLES
-            cleaned[start : start + FRAME_SAMPLES] = 0.04
+            cleaned[start : start + FRAME_SAMPLES] = cleaned_peak
         frames = _score(cleaned, far, Config(AEC_RESIDUAL_LEAK_RATIO=ratio))
         return np.concatenate([frame for frame, _ in frames]), [
             energy for _, energy in frames
@@ -281,6 +284,12 @@ def test_owner_calibrated_ratio_preserves_quiet_double_talk() -> None:
         OneDrainMic(scored_profile(peak_count=20, ratio=0.25)), None, elapsed=20
     )
     assert len(submissions) == 1
+    coordinator.poll_drain(
+        OneDrainMic(scored_profile(peak_count=10, ratio=0.25, cleaned_peak=0.055)),
+        None,
+        elapsed=30,
+    )
+    assert len(submissions) == 2
 
     old, old_submissions = _build_gated_coordinator(Config(AEC_RESIDUAL_LEAK_RATIO=0.5))
     old.poll_drain(
