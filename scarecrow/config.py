@@ -250,22 +250,16 @@ class Config:
     # ``max(0, cleaned_rms - LEAK_RATIO * trailing_max(far_rms, TAIL_MS))``
     # before it reaches the silence scan and the gates above, so residual
     # speaker bleed that AEC3 leaves behind no longer counts as speech.
-    # Provenance of 0.5 / 200 ms: an OFFLINE AEC3 replay of session
-    # 2026-09-04_12-51-29 (drift-corrected, 71.8 ppm, 117 ms bulk delay)
-    # through the real ChunkBuffer + gate logic. Measured residual/far
-    # ratio while playback was loud: p10 0.026, p50 0.174, p90 0.366. With
-    # 0.5 / 200 ms the bleed-only session went from a 30 s hard drain every
-    # time to 142 pause drains and 0 submissions; 0.4 also gave 0
-    # submissions; a 10 ms tail (no smoothing) still let 2 through at 0.4.
-    # Synthetic speech at -20 dBFS mixed in at four points produced exactly
-    # four submissions. Offline ERLE was only ~4 dB, so the live residual
-    # is expected to be smaller than the replay's, which makes 0.5 a
-    # conservative choice; the live check is a session captured with
-    # SCARECROW_AEC_CAPTURE_CORPUS=true and re-simulated (row 0t's
-    # hardware gate). ``0.0`` disables the discount (pre-0t behaviour).
+    # The 200 ms envelope covers the 117 ms acoustic delay measured in the
+    # 2026-09-04 replay. The ratio was recalibrated from the 2026-09-06 owner
+    # acceptance session: at 0.25, playback-only frames cleared the 15%
+    # speech-ratio gate (12.0%) while the owner's speech over playback stayed
+    # eligible (19.6%). The original delayed, time-varying 3-37% residual
+    # fixture also remains fully suppressed. This replaces 0.5, which erased
+    # the owner's speech along with the echo. ``0.0`` disables the discount.
     AEC_RESIDUAL_LEAK_RATIO: float = field(
         default_factory=lambda: _parse_aec_residual_leak_ratio(
-            os.environ.get("SCARECROW_AEC_RESIDUAL_LEAK_RATIO", "0.5")
+            os.environ.get("SCARECROW_AEC_RESIDUAL_LEAK_RATIO", "0.25")
         )
     )
     # Trailing window (ms) over which the far-end envelope is held. Must

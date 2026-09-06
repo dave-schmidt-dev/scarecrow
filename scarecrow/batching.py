@@ -281,6 +281,7 @@ class BatchCoordinator:
             # still submits via the merge branches below (see
             # _mic_abs_floor_gate_helper's docstring).
             mic_result = mic.drain_buffer_with_energies()
+            fresh_mic_drained = mic_result is not None
             if mic_result is not None:
                 audio, chunk_energies = mic_result
                 audio = self._mic_abs_floor_gate_helper(audio, chunk_energies)
@@ -309,6 +310,8 @@ class BatchCoordinator:
                 batch_elapsed = self._batch_window_start
                 self._batch_window_start = elapsed
                 self.submit("mic", audio, batch_elapsed)
+            elif fresh_mic_drained:
+                self._batch_window_start = elapsed
 
     def _boundary_drain_unconditional(
         self,
@@ -335,6 +338,7 @@ class BatchCoordinator:
             # low-floor pending merge below, same reasoning as pause_drain
             # Stage 2 (see _mic_abs_floor_gate_helper's docstring).
             mic_result = mic.drain_buffer_with_energies()
+            fresh_mic_drained = mic_result is not None
             if mic_result is not None:
                 audio, chunk_energies = mic_result
                 audio = self._mic_abs_floor_gate_helper(audio, chunk_energies)
@@ -367,6 +371,8 @@ class BatchCoordinator:
                 batch_elapsed = self._batch_window_start
                 self._batch_window_start = elapsed
                 self.submit("mic", audio, batch_elapsed)
+            elif fresh_mic_drained:
+                self._batch_window_start = elapsed
 
     def _boundary_drain_checked(
         self,
@@ -407,6 +413,7 @@ class BatchCoordinator:
             # low-floor pending merge below, same reasoning as pause_drain
             # Stage 2 (see _mic_abs_floor_gate_helper's docstring).
             mic_result = mic.drain_buffer_with_energies()
+            fresh_mic_drained = mic_result is not None
             if mic_result is not None:
                 audio, chunk_energies = mic_result
                 audio = self._mic_abs_floor_gate_helper(audio, chunk_energies)
@@ -432,6 +439,8 @@ class BatchCoordinator:
                 batch_elapsed = self._batch_window_start
                 self._batch_window_start = elapsed
                 self.submit("mic", audio, batch_elapsed)
+            elif fresh_mic_drained:
+                self._batch_window_start = elapsed
 
     def _soft_drain_mic(
         self,
@@ -498,6 +507,9 @@ class BatchCoordinator:
                     # accumulating — same reasoning as the real-speech
                     # clear below, in reverse.
                     self._clear_low_floor_accumulator()
+                    # This window was destructively drained and cannot be
+                    # merged into a later batch, so advance its boundary.
+                    self._batch_window_start = elapsed
                     return
 
                 if self._low_floor_streak == 0:
@@ -567,6 +579,11 @@ class BatchCoordinator:
             batch_elapsed = self._batch_window_start
             self._batch_window_start = elapsed
             self.submit("mic", audio, batch_elapsed)
+        elif audio is None:
+            # The abs-floor gate rejected a destructively drained window.
+            # Pending low-floor audio was handled above; this increment
+            # cannot be merged later, so the next batch starts here.
+            self._batch_window_start = elapsed
 
     def _clear_low_floor_accumulator(self) -> None:
         """Discard any in-progress low-floor rescue streak (mic-only).
@@ -844,10 +861,9 @@ class BatchCoordinator:
         docstring in config.py.
 
         Returns *audio* unchanged if it should be submitted, or ``None``
-        if it should be suppressed — callers must treat a ``None`` return
-        exactly like ``drain_buffer()`` returning empty (no submit, no
-        window-start advance; the existing pending-merge branches at each
-        call site already handle a None/empty `audio` correctly).
+        if it should be suppressed. Because the input was already drained,
+        callers advance the window start when there is no pending low-floor
+        audio to submit; otherwise a later utterance inherits stale timing.
 
         B1-confirmed INV-6 design (mirrors ``_sys_gate_helper``): AGGREGATE
         surfacing only, never per-drop. A suppression increments

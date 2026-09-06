@@ -1425,7 +1425,8 @@ def test_mic_abs_floor_gate_helper_default_floor_is_true_noop() -> None:
 # ---------------------------------------------------------------------------
 # A1.3 — site wiring. Each of the 4 gated sites (poll/_soft_drain_mic's
 # primary-gate-passed branch, pause Stage 2, both boundary variants): a
-# near-silence mic buffer suppresses (no submit, window-start unchanged,
+# near-silence mic buffer suppresses (no submit, window-start advances because
+# the drained audio cannot belong to a later batch),
 # counter increments, exactly one on_status) and a real-speech mic buffer
 # still submits exactly as before this change. flush_final is covered
 # separately below (deliberately NOT gated).
@@ -1470,6 +1471,43 @@ def test_poll_drain_mic_abs_floor_gate_still_submits_real_speech() -> None:
     assert coordinator._mic_abs_floor_suppressed_count == 0
 
 
+def test_soft_drain_discarded_windows_advance_next_mic_timestamp() -> None:
+    """Both destructive suppression exits consume audio permanently, so a
+    later real utterance starts at the newest discarded boundary rather than
+    the stale initial window start."""
+    transcriber = FakeTranscriber()
+    bindings, *_ = _bindings(
+        transcriber=transcriber, cfg=_cfg_with_mic_abs_floor(0.003)
+    )
+    coordinator = BatchCoordinator(bindings)
+    audio = np.full(10, 0.1, dtype=np.float32)
+
+    # Primary and low-floor gates reject this drain outright.
+    coordinator.poll_drain(
+        FakeRecorder(drain_to_silence_result=(audio, [0.0] * 10)),
+        None,
+        elapsed=3,
+    )
+    assert coordinator._batch_window_start == 3
+
+    # This drain clears the ratio gate but is rejected by the abs floor.
+    coordinator.poll_drain(
+        FakeRecorder(drain_to_silence_result=(audio, [0.002] * 10)),
+        None,
+        elapsed=7,
+    )
+    assert coordinator._batch_window_start == 7
+
+    coordinator.poll_drain(
+        FakeRecorder(drain_to_silence_result=(audio, [0.01] * 10)),
+        None,
+        elapsed=12,
+    )
+    assert coordinator._mic_future is not None
+    _wait(coordinator._mic_future)
+    assert transcriber.calls[0]["batch_elapsed"] == 7
+
+
 def test_pause_drain_mic_suppresses_near_silence_buffer() -> None:
     bindings, _, _, _, statuses = _bindings(cfg=_cfg_with_mic_abs_floor(0.002))
     coordinator = BatchCoordinator(bindings)
@@ -1486,8 +1524,7 @@ def test_pause_drain_mic_suppresses_near_silence_buffer() -> None:
     assert "mic" not in order
     assert coordinator._mic_abs_floor_suppressed_count == 1
     assert statuses == [("Suppressed 1 near-silence mic buffer(s)", False)]
-    # Suppressed — window-start must NOT advance.
-    assert coordinator._batch_window_start == 4
+    assert coordinator._batch_window_start == 20
 
 
 def test_pause_drain_mic_still_submits_real_speech() -> None:
@@ -1519,7 +1556,7 @@ def test_boundary_drain_unconditional_mic_suppresses_near_silence_buffer() -> No
     assert "mic" not in order
     assert coordinator._mic_abs_floor_suppressed_count == 1
     assert statuses == [("Suppressed 1 near-silence mic buffer(s)", False)]
-    assert coordinator._batch_window_start == 4
+    assert coordinator._batch_window_start == 10
 
 
 def test_boundary_drain_unconditional_mic_still_submits_real_speech() -> None:
@@ -1549,7 +1586,7 @@ def test_boundary_drain_checked_mic_suppresses_near_silence_buffer() -> None:
     assert "mic" not in order
     assert coordinator._mic_abs_floor_suppressed_count == 1
     assert statuses == [("Suppressed 1 near-silence mic buffer(s)", False)]
-    assert coordinator._batch_window_start == 4
+    assert coordinator._batch_window_start == 10
 
 
 def test_boundary_drain_checked_mic_still_submits_real_speech() -> None:

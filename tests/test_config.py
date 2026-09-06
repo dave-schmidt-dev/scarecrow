@@ -403,10 +403,9 @@ def test_module_getattr_raises_attribute_error_for_unknown_name() -> None:
 
 
 def test_aec_residual_defaults() -> None:
-    """Shipped defaults (row 0t, 2026-09-05): leak 0.5 over a 200 ms tail,
-    chosen from an offline AEC3 replay of session 2026-09-04_12-51-29."""
+    """Owner-calibrated default: leak 0.25 over a 200 ms tail."""
     cfg = Config()
-    assert cfg.AEC_RESIDUAL_LEAK_RATIO == 0.5
+    assert cfg.AEC_RESIDUAL_LEAK_RATIO == 0.25
     assert cfg.AEC_RESIDUAL_TAIL_MS == 200
     assert Config(AEC_RESIDUAL_LEAK_RATIO=0.0).AEC_RESIDUAL_LEAK_RATIO == 0.0
 

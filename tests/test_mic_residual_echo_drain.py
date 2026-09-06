@@ -241,3 +241,49 @@ def test_speech_over_bleed_submits_each_utterance_and_nothing_else(rng) -> None:
         assert any(start <= stamp <= end + DRAIN_SLACK_S for stamp in stamps), (
             f"utterance {start}-{end}s was never submitted"
         )
+
+
+def test_owner_calibrated_ratio_preserves_quiet_double_talk() -> None:
+    """Regression for the 2026-09-06 Mac acceptance failure.
+
+    This models the measured distribution rather than only its median: the
+    playback window has 12% residual peaks and the spoken window has 20%,
+    straddling the production 15% speech-ratio gate. The old 0.5 discount
+    zeros both profiles; 0.25 rejects playback and admits the spoken window
+    through both the ratio and absolute-energy gates.
+    """
+
+    class OneDrainMic:
+        def __init__(self, result):
+            self.result = result
+
+        def drain_to_silence(self, **_kwargs):
+            result, self.result = self.result, None
+            return result
+
+    def scored_profile(*, peak_count: int, ratio: float):
+        far = np.full(100 * FRAME_SAMPLES, 0.1, dtype=np.float64)
+        cleaned = np.full_like(far, 0.0017)
+        for index in range(peak_count):
+            start = index * FRAME_SAMPLES
+            cleaned[start : start + FRAME_SAMPLES] = 0.04
+        frames = _score(cleaned, far, Config(AEC_RESIDUAL_LEAK_RATIO=ratio))
+        return np.concatenate([frame for frame, _ in frames]), [
+            energy for _, energy in frames
+        ]
+
+    coordinator, submissions = _build_gated_coordinator(Config())
+    coordinator.poll_drain(
+        OneDrainMic(scored_profile(peak_count=12, ratio=0.25)), None, elapsed=10
+    )
+    assert submissions == []
+    coordinator.poll_drain(
+        OneDrainMic(scored_profile(peak_count=20, ratio=0.25)), None, elapsed=20
+    )
+    assert len(submissions) == 1
+
+    old, old_submissions = _build_gated_coordinator(Config(AEC_RESIDUAL_LEAK_RATIO=0.5))
+    old.poll_drain(
+        OneDrainMic(scored_profile(peak_count=20, ratio=0.5)), None, elapsed=20
+    )
+    assert old_submissions == []

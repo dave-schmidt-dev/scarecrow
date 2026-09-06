@@ -1730,17 +1730,12 @@ def test_mac_decision_card_renders_markdown_prompt_and_tasks() -> None:
     assert 'Text("• \\(task)")' not in card
 
 
-def test_mac_transcript_lanes_are_unbroken_streams_with_a_time_ruler() -> None:
-    """Four columns, but streams rather than aligned rows.
+def test_mac_transcript_is_a_four_column_time_aligned_table() -> None:
+    """A late first mic batch must render beside its recording timestamp.
 
-    Three passes with the owner on 2026-09-04. He asked for four columns with a
-    shared timestamp, then rejected the result twice: first for splitting the
-    width four ways and boxing every line, then for the breaks themselves --
-    "even the flushed chunks do not need linebreaks, just give me a stream of
-    text here". A chunk boundary is an artifact of how the decoder drains, not a
-    pause in speech, and row alignment is precisely what forced a break at every
-    boundary. Asked to choose, he kept the TIME column and gave up its alignment,
-    so the lanes are joined runs and the column is an overlaid ruler.
+    The 2026-09-06 owner test exposed the failure in independent prose streams:
+    a mic line captured near the end of playback appeared at the top of the mic
+    column. Shared rows preserve the actual time relationship across lanes.
     """
     mac = MAC_APP.read_text()
     pane = mac[
@@ -1748,34 +1743,18 @@ def test_mac_transcript_lanes_are_unbroken_streams_with_a_time_ruler() -> None:
             "    private func transcriptLaneForeground"
         )
     ]
-    # No table: rows are what broke the streams.
-    assert "Grid(" not in pane
-    assert "GridRow" not in pane
+    assert "Grid(" in pane
+    assert "GridRow" in pane
     assert "containerRelativeFrame(" not in pane
-    # Four columns, in the owner's order, with the gutter placeholder first.
-    assert "Color.clear.frame(width: Self.transcriptTimeColumnWidth)" in pane
-    order = [
-        pane.index(f"transcript{name}")
-        for name in (
-            "StreamCell(rows.flatMap(\\.microphone)",
-            "EventCell(rows.flatMap(\\.events)",
-            "StreamCell(rows.flatMap(\\.system)",
-        )
-    ]
+    assert "transcriptTimeCell(row)" in pane
+    assert "transcriptLaneCell(row.microphone, lane: .microphone)" in pane
+    assert "transcriptLaneCell(row.events, lane: .event)" in pane
+    assert "transcriptLaneCell(row.system, lane: .system)" in pane
+    order = [pane.index(f"row.{name}") for name in ("microphone", "events", "system")]
     assert order == sorted(order)
-    # Speech lanes are one run of text, not a view per chunk.
-    stream = pane[pane.index("private func transcriptStreamCell") :]
-    assert 'texts.joined(separator: " ")' in stream
-    assert ".fixedSize(horizontal: false, vertical: true)" in stream
-    # The ruler is overlaid so the lanes drive the height, not the marks.
-    assert ".overlay(alignment: .topLeading) { transcriptTimeRuler(rows) }" in pane
-    ruler = pane[pane.index("private func transcriptTimeRuler") :]
-    assert "Spacer(minLength: 6)" in ruler
     assert "ScarecrowTranscriptBucket.elapsedLabel(row.startElapsed)" in pane
     assert "ScarecrowTranscriptBucket.clockLabel(" in pane
-    # System messages are banners and notices; they stay discrete.
-    event = pane[pane.index("private func transcriptEventCell") :]
-    assert "ForEach(texts.indices" in event
+    assert ".fixedSize(horizontal: false, vertical: true)" in pane
     # No per-line card: padding and bubbles are what broke the vertical flow.
     assert ".padding(.vertical, 5)" not in pane
     assert "transcriptLaneBackground" not in pane
@@ -1800,11 +1779,9 @@ def test_mac_transcript_gives_the_speech_lanes_the_width() -> None:
         )
     ]
     assert "static let transcriptEventColumnWidth: CGFloat = 168" in pane
-    # Fixed, so the pinned header stays aligned with a gutter that is empty.
-    event = pane[pane.index("private func transcriptEventCell") :]
+    cell = pane[pane.index("private func transcriptLaneCell") :]
     assert (
-        ".frame(width: Self.transcriptEventColumnWidth, alignment: .topLeading)"
-        in event
+        "maxWidth: lane == .event ? Self.transcriptEventColumnWidth : .infinity" in cell
     )
     header = pane[pane.index("private var transcriptColumnHeader") :]
     assert (
