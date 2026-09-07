@@ -9,6 +9,7 @@ from typing import NamedTuple
 
 import pytest
 
+from scarecrow.annotations import project_annotations
 from scarecrow.native_runtime import (
     CommandName,
     DecisionKind,
@@ -821,6 +822,105 @@ def test_annotations_are_persisted_with_provenance(tmp_path) -> None:
     assert all(isinstance(event["elapsed"], int) for event in notes)
     assert all("T" in event["timestamp"] for event in notes)
     assert session.flushes == 5
+
+
+def test_annotation_projector_preserves_creation_and_safe_noops() -> None:
+    """Projection is append-only, deterministic, and safe on hostile history."""
+    history = [
+        {"type": "transcript", "text": "keep this", "elapsed": 1},
+        {
+            "type": "note",
+            "tag": "TASK",
+            "text": "original",
+            "annotation_id": "task-1",
+            "timestamp": "created",
+            "elapsed": 2,
+            "source": "native",
+        },
+        {"type": "note", "tag": "NOTE", "text": "legacy"},
+        {
+            "type": "annotation_update",
+            "annotation_id": "task-1",
+            "operation_id": "update-1",
+            "text": "edited",
+            "timestamp": "edited-at",
+            "elapsed": 3,
+            "source": "mac",
+            "tag": "NOTE",
+        },
+        {
+            "type": "annotation_update",
+            "annotation_id": "task-1",
+            "operation_id": "update-1",
+            "text": "duplicate must not apply",
+        },
+        {
+            "type": "annotation_update",
+            "annotation_id": "missing",
+            "operation_id": "missing-1",
+            "text": "missing target",
+        },
+        {"type": "annotation_delete", "annotation_id": "task-1"},
+    ]
+
+    projected = project_annotations(history)
+    task = next(event for event in projected if event.get("annotation_id") == "task-1")
+    assert [event["type"] for event in projected] == ["transcript", "note", "note"]
+    assert task["tag"] == "TASK"
+    assert task["text"] == "edited"
+    assert task["timestamp"] == "created"
+    assert task["elapsed"] == 2
+    assert task["source"] == "native"
+    assert task["mutation"] == {
+        "type": "annotation_update",
+        "operation_id": "update-1",
+        "source": "mac",
+        "timestamp": "edited-at",
+        "elapsed": 3,
+    }
+    assert projected[-1]["text"] == "legacy"
+    assert project_annotations(projected) == projected
+
+
+def test_annotation_projector_deletes_and_rejects_malformed_creates() -> None:
+    history = [
+        {"type": "note", "tag": "NAME", "text": "first", "annotation_id": "one"},
+        {"type": "note", "tag": "NAME", "text": "second", "annotation_id": "two"},
+        {"type": "annotation_delete", "annotation_id": "two", "operation_id": "d2"},
+        {"type": "annotation_delete", "annotation_id": "two", "operation_id": "d3"},
+        {"type": "annotation_delete", "annotation_id": "one", "operation_id": "d1"},
+        {"type": "note", "tag": "TASK", "annotation_id": "bad"},
+    ]
+    assert project_annotations(history) == []
+
+
+def test_runtime_annotation_mutations_refresh_pending_name(tmp_path) -> None:
+    session = _HeadlessSession(tmp_path)
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: _HeadlessResource(),
+        aec_factory=lambda **_kwargs: _HeadlessResource(),
+        batch_factory=lambda **_kwargs: _HeadlessBatch(),
+        sys_audio=False,
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    assert runtime.dispatch(command("start")).ok
+    assert runtime.dispatch(command("name", text="First", annotation_id="name-1")).ok
+    assert runtime.dispatch(command("name", text="Second", annotation_id="name-2")).ok
+    assert session.pending_name == "Second"
+    assert runtime.dispatch(
+        command("annotation_delete", annotation_id="name-2", operation_id="delete-2")
+    ).ok
+    assert session.pending_name == "First"
+    assert runtime.dispatch(
+        command("annotation_delete", annotation_id="name-1", operation_id="delete-1")
+    ).ok
+    assert session.pending_name is None
+    assert [event["type"] for event in session.events[-2:]] == [
+        "annotation_delete",
+        "annotation_delete",
+    ]
 
 
 def test_operator_notices_reach_the_event_lane(tmp_path) -> None:

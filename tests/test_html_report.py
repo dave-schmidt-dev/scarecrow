@@ -124,6 +124,30 @@ def test_extract_participants_parses_speakers_note() -> None:
     assert _extract_participants(_SAMPLE_EVENTS) == ["Alice", "Bob", "Carol"]
 
 
+def test_render_report_ignores_deleted_task_annotation(tmp_path: Path) -> None:
+    events = [
+        {"type": "transcript", "elapsed": 1, "text": "Discussed plan."},
+        {
+            "type": "note",
+            "tag": "TASK",
+            "elapsed": 2,
+            "text": "Delete me",
+            "annotation_id": "task-1",
+        },
+        {
+            "type": "annotation_delete",
+            "annotation_id": "task-1",
+            "operation_id": "delete-1",
+        },
+    ]
+    output = render_session_report(
+        tmp_path,
+        summary_md_text="## Summary\nPlan\n\n## Key Points\n\n## Action Items\n",
+        events=events,
+    )
+    assert "Delete me" not in output.read_text(encoding="utf-8")
+
+
 def test_bucket_events_by_minute_groups_and_orders() -> None:
     minutes = _bucket_events_by_minute(_SAMPLE_EVENTS)
     by_minute = {m["minute"]: m["items"] for m in minutes}

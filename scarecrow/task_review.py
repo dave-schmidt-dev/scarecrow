@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from scarecrow import config
+from scarecrow.annotations import project_annotations
 from scarecrow.pipeline import NativePipelineIncompleteError
 
 TASK_REVIEW_FILENAME = "task_review.json"
@@ -429,7 +430,7 @@ def _extract_explicit_task_notes(session_dir: Path) -> list[dict[str, str]]:
     if not transcript.exists():
         return []
 
-    items: list[dict[str, str]] = []
+    events: list[dict] = []
     try:
         with transcript.open(encoding="utf-8") as fh:
             for line in fh:
@@ -440,20 +441,18 @@ def _extract_explicit_task_notes(session_dir: Path) -> list[dict[str, str]]:
                     event = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if event.get("type") != "note":
-                    continue
-                if event.get("tag", "").upper() != "TASK":
-                    continue
-                text = event.get("text", "").strip()
-                if not text:
-                    continue
-                items.append(
-                    {
-                        "text": text,
-                        "normalized": _normalize_action_item(text),
-                    }
-                )
+                events.append(event)
     except OSError:
         return []
 
+    items: list[dict[str, str]] = []
+    for event in project_annotations(events):
+        if event.get("type") != "note":
+            continue
+        if event.get("tag", "").upper() != "TASK":
+            continue
+        text = event.get("text", "").strip()
+        if not text:
+            continue
+        items.append({"text": text, "normalized": _normalize_action_item(text)})
     return items

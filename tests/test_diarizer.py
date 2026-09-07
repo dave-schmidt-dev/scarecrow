@@ -45,6 +45,22 @@ class TestParseSpeakersNote:
         assert info.mic_speakers == ["Dave"]
         assert info.sys_speakers == ["Mike", "Justin"]
 
+    def test_deleted_speakers_annotation_is_not_a_diarization_hint(self) -> None:
+        events = [
+            {
+                "type": "note",
+                "tag": "SPEAKERS",
+                "text": "mic:Alice",
+                "annotation_id": "speakers-1",
+            },
+            {
+                "type": "annotation_delete",
+                "annotation_id": "speakers-1",
+                "operation_id": "delete-speakers-1",
+            },
+        ]
+        assert find_last_speakers_note_text(events) is None
+
     def test_sys_only(self) -> None:
         info = parse_speakers_note("sys:Mike,Justin")
         assert info.mic_speakers == []

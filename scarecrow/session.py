@@ -485,7 +485,7 @@ class Session:
         slug = re.sub(r"[^a-z0-9-]", "", name.lower().replace(" ", "-"))
         return re.sub(r"-+", "-", slug).strip("-")[:60]
 
-    def set_pending_name(self, name: str) -> None:
+    def set_pending_name(self, name: str | None) -> None:
         """Record *name* to be applied at ``finalize_rename()`` time.
 
         Deliberately does NOT move the session directory — the live
@@ -495,9 +495,14 @@ class Session:
         move happens once via ``finalize_rename()`` after recording has
         durably stopped. A later call replaces the pending name rather than
         stacking, mirroring ``rename()``'s "twice replaces the slug"
-        behavior.
+        behavior.  Passing ``None`` clears a previously pending name after its
+        active Name annotation is deleted.
         """
         with self._mutation_lock:
+            if name is None:
+                self._pending_name = None
+                self._pending_slug = None
+                return
             slug = self._slugify(name)
             if not slug:
                 return

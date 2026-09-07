@@ -21,6 +21,7 @@ from pathlib import Path
 import numpy as np
 
 from scarecrow import config
+from scarecrow.annotations import project_annotations
 from scarecrow.session import resolve_audio_path
 
 log = logging.getLogger(__name__)
@@ -123,7 +124,7 @@ def find_last_speakers_note_text(events: list[dict]) -> str | None:
     Returns None if no /speakers command was used in the session.
     """
     last_text: str | None = None
-    for event in events:
+    for event in project_annotations(events):
         if event.get("type") == "note" and event.get("tag") == "SPEAKERS":
             last_text = event.get("text", "")
     return last_text
@@ -699,6 +700,7 @@ def label_events(
     If ``speakers.json`` exists in the session dir, its per-cluster mappings
     override the position-order fallback derived from the /sp note.
     """
+    events = project_annotations(events)
     diar = _load_diarization(session_dir, segment)
     if diar is None:
         return events

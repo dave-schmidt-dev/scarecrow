@@ -25,6 +25,7 @@ from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 
+from scarecrow.annotations import project_annotations
 from scarecrow.summarizer import FOOTER_MARKER
 
 log = logging.getLogger(__name__)
@@ -1085,6 +1086,7 @@ def render_session_report(
             When False (default), output is byte-identical to the previous
             behaviour and existing tests pass unmodified.
     """
+    events = project_annotations(events)
     stats = stats or {}
     sections = _split_sections(summary_md_text)
 

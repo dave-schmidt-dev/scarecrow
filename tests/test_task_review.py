@@ -52,6 +52,28 @@ def test_collect_task_candidates_merges_explicit_and_generated(tmp_path: Path) -
     assert send_recap["sources"] == ["explicit", "generated"]
 
 
+def test_collect_task_candidates_ignores_deleted_task_note(tmp_path: Path) -> None:
+    _write_transcript(
+        tmp_path,
+        [
+            {
+                "type": "note",
+                "tag": "TASK",
+                "text": "Delete me",
+                "annotation_id": "task-1",
+            },
+            {
+                "type": "annotation_delete",
+                "annotation_id": "task-1",
+                "operation_id": "delete-1",
+            },
+        ],
+    )
+    summary = tmp_path / "summary.md"
+    summary.write_text("## Summary\nNothing\n", encoding="utf-8")
+    assert collect_task_candidates(tmp_path, summary) == []
+
+
 def test_rewrite_summary_action_items_replaces_section(tmp_path: Path) -> None:
     summary = tmp_path / "summary.md"
     summary.write_text(

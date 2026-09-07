@@ -22,6 +22,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from scarecrow import config
+from scarecrow.annotations import project_annotations
 from scarecrow.task_review import load_task_review
 
 log = logging.getLogger(__name__)
@@ -126,7 +127,7 @@ def render_html_and_pdf_from_disk(
 
         events: list[dict] = []
         if transcript_path.exists():
-            events = _read_events(transcript_path)
+            events = project_annotations(_read_events(transcript_path))
             # Re-apply diarization speaker labels (sidecar-driven, cheap) so
             # the re-rendered HTML keeps the same labels as the original.
             events = _apply_speaker_labels(events, session_dir, segment=1)
@@ -668,6 +669,8 @@ def _fmt_duration(seconds: int) -> str:
 
 
 def _build_prompt(events: list[dict]) -> tuple[str, str, int]:
+    """Build a summary prompt from active transcript semantics only."""
+    events = project_annotations(events)
     context_items: list[str] = []
     content_parts: list[str] = []
     elapsed_seconds = 0
@@ -1339,7 +1342,7 @@ def summarize_session(
                 session_dir, "No transcript.jsonl found", output_name
             )
 
-        events = _read_events(transcript_path)
+        events = project_annotations(_read_events(transcript_path))
         if not events:
             return _write_error_summary(session_dir, "Transcript is empty", output_name)
 
@@ -1535,7 +1538,7 @@ def summarize_session_segments(
                 session_dir, "No transcript.jsonl found", output_name
             )
 
-        events = _read_events(transcript_path)
+        events = project_annotations(_read_events(transcript_path))
         if not events:
             return _write_error_summary(session_dir, "Transcript is empty", output_name)
 
@@ -1835,7 +1838,7 @@ def apply_targeted_edits(
         transcript_path = session_dir / "transcript.jsonl"
         events: list[dict] = []
         if transcript_path.exists():
-            events = _read_events(transcript_path)
+            events = project_annotations(_read_events(transcript_path))
             events = _apply_speaker_labels(events, session_dir, segment=1)
 
         _sync_to_obsidian(summary_path, session_dir.name, obsidian_dir)

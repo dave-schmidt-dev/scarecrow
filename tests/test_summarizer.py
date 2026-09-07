@@ -66,6 +66,26 @@ def test_discover_gguf_finds_model(tmp_path: Path) -> None:
     assert result == gguf_file
 
 
+def test_build_prompt_ignores_deleted_annotation_text() -> None:
+    events = [
+        {"type": "transcript", "text": "Meeting discussion", "elapsed": 1},
+        {
+            "type": "note",
+            "tag": "TASK",
+            "text": "deleted task",
+            "annotation_id": "task-1",
+        },
+        {
+            "type": "annotation_delete",
+            "annotation_id": "task-1",
+            "operation_id": "delete-task-1",
+        },
+    ]
+    _system, prompt, _elapsed = _build_prompt(events)
+    assert "Meeting discussion" in prompt
+    assert "deleted task" not in prompt
+
+
 def test_discover_gguf_finds_google_lowercase_repo(tmp_path: Path) -> None:
     """The fallback glob is case-insensitive: the default uppercase '-GGUF'
     pattern must match Google's lowercase '…-gguf' repo directory, and the

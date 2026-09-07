@@ -25,6 +25,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
+from scarecrow.annotations import active_annotations, project_annotations
+
 log = logging.getLogger(__name__)
 
 RUNTIME_PROTOCOL = "scarecrow.native.runtime"
@@ -65,6 +67,8 @@ class CommandName(StrEnum):
     CONTEXT = "context"
     TASK = "task"
     SPEAKER = "speaker"
+    ANNOTATION_UPDATE = "annotation_update"
+    ANNOTATION_DELETE = "annotation_delete"
     SPEAKER_RECALL = "speaker_recall"
     FLUSH = "flush"
     MUTE = "mute"
@@ -345,7 +349,17 @@ class CaptureOwner(Protocol):
 
     def discard(self) -> object: ...
 
-    def append_annotation(self, kind: str, text: str, *, source: str) -> object: ...
+    def append_annotation(
+        self, kind: str, text: str, *, source: str, annotation_id: str | None = None
+    ) -> object: ...
+
+    def update_annotation(
+        self, annotation_id: str, text: str, *, operation_id: str, source: str
+    ) -> object: ...
+
+    def delete_annotation(
+        self, annotation_id: str, *, operation_id: str, source: str
+    ) -> object: ...
 
     def recall_speaker_hint(self) -> object: ...
 
@@ -387,8 +401,34 @@ class NullCaptureOwner:
     def discard(self) -> object:
         return None
 
-    def append_annotation(self, kind: str, text: str, *, source: str) -> object:
-        return {"kind": kind, "text": text, "source": source}
+    def append_annotation(
+        self, kind: str, text: str, *, source: str, annotation_id: str | None = None
+    ) -> object:
+        return {
+            "kind": kind,
+            "text": text,
+            "source": source,
+            "annotation_id": annotation_id,
+        }
+
+    def update_annotation(
+        self, annotation_id: str, text: str, *, operation_id: str, source: str
+    ) -> object:
+        return {
+            "annotation_id": annotation_id,
+            "operation_id": operation_id,
+            "text": text,
+            "source": source,
+        }
+
+    def delete_annotation(
+        self, annotation_id: str, *, operation_id: str, source: str
+    ) -> object:
+        return {
+            "annotation_id": annotation_id,
+            "operation_id": operation_id,
+            "source": source,
+        }
 
     def recall_speaker_hint(self) -> object:
         return _null_speaker_recall()
@@ -492,6 +532,7 @@ class ScarecrowHeadlessCaptureOwner:
         self._recovery_warning: str | None = None
         self._skip_summary: bool = False
         self._word_count: int = 0
+        self._annotation_history: list[dict[str, object]] = []
 
     def _event_provenance(self, source: str) -> dict[str, object]:
         return {
@@ -500,12 +541,40 @@ class ScarecrowHeadlessCaptureOwner:
             "elapsed": self.elapsed,
         }
 
-    def append_annotation(self, kind: str, text: str, *, source: str) -> object:
+    @staticmethod
+    def _annotation_id(
+        value: object | None = None, *, field_name: str = "annotation_id"
+    ) -> str:
+        """Validate a client ID, generating one only for legacy create callers."""
+        if value is None:
+            return uuid.uuid4().hex
+        if not isinstance(value, str):
+            raise ValueError(f"{field_name} must be a string")
+        result = value.strip()
+        if not result or len(result) > 128:
+            raise ValueError(
+                f"{field_name} must be non-empty and at most 128 characters"
+            )
+        return result
+
+    def _refresh_active_annotations(self, session: object) -> list[dict]:
+        """Project history and keep pending filename aligned with active Names."""
+        active = active_annotations(self._annotation_history)
+        names = [note.get("text") for note in active if note.get("tag") == "NAME"]
+        pending_name = names[-1] if names else None
+        setter = getattr(session, "set_pending_name", None)
+        if callable(setter):
+            setter(pending_name)
+        return active
+
+    def append_annotation(
+        self, kind: str, text: str, *, source: str, annotation_id: str | None = None
+    ) -> object:
         """Persist one presentation-neutral annotation in canonical JSONL."""
         if self._backend is not None:
             method = getattr(self._backend, "append_annotation", None)
             if callable(method):
-                return method(kind, text, source=source)
+                return method(kind, text, source=source, annotation_id=annotation_id)
         with self._lock:
             session = self._session
             if not self._recording or session is None:
@@ -514,13 +583,63 @@ class ScarecrowHeadlessCaptureOwner:
                 "type": "note",
                 "tag": ANNOTATION_TAGS[kind],
                 "text": text,
+                "annotation_id": self._annotation_id(annotation_id),
                 **self._event_provenance(source),
             }
-            if kind == "name":
-                session.set_pending_name(text)
             session.append_event(event)
             session.force_flush()
+            self._annotation_history.append(event)
+            self._refresh_active_annotations(session)
         return event
+
+    def update_annotation(
+        self, annotation_id: str, text: str, *, operation_id: str, source: str
+    ) -> object:
+        """Append an update control event and return its projected outcome."""
+        with self._lock:
+            session = self._session
+            if not self._recording or session is None:
+                raise RuntimeError("capture is not active")
+            event = {
+                "type": "annotation_update",
+                "annotation_id": self._annotation_id(annotation_id),
+                "operation_id": self._annotation_id(
+                    operation_id, field_name="operation_id"
+                ),
+                "text": text,
+                **self._event_provenance(source),
+            }
+            before = project_annotations(self._annotation_history)
+            self._annotation_history.append(event)
+            after = project_annotations(self._annotation_history)
+            session.append_event(event)
+            session.force_flush()
+            self._refresh_active_annotations(session)
+            return {"event": event, "applied": before != after}
+
+    def delete_annotation(
+        self, annotation_id: str, *, operation_id: str, source: str
+    ) -> object:
+        """Append a delete control event and return its projected outcome."""
+        with self._lock:
+            session = self._session
+            if not self._recording or session is None:
+                raise RuntimeError("capture is not active")
+            event = {
+                "type": "annotation_delete",
+                "annotation_id": self._annotation_id(annotation_id),
+                "operation_id": self._annotation_id(
+                    operation_id, field_name="operation_id"
+                ),
+                **self._event_provenance(source),
+            }
+            before = project_annotations(self._annotation_history)
+            self._annotation_history.append(event)
+            after = project_annotations(self._annotation_history)
+            session.append_event(event)
+            session.force_flush()
+            self._refresh_active_annotations(session)
+            return {"event": event, "applied": before != after}
 
     def recall_speaker_hint(self) -> object:
         """Recall the prior same-tag session's ``/sp`` names for this session.
@@ -1012,6 +1131,7 @@ class ScarecrowHeadlessCaptureOwner:
                 raise RuntimeError("capture is already active")
             self._discarded = False
             self._post_processing_pending = False
+            self._annotation_history = []
             self._postprocessing_resumable = True
             self._recovery_warning = None
             self._skip_summary = False
@@ -1966,10 +2086,23 @@ class CallbackCaptureOwner:
     def discard(self) -> object:
         return self._discard()
 
-    def append_annotation(self, kind: str, text: str, *, source: str) -> object:
+    def append_annotation(
+        self, kind: str, text: str, *, source: str, annotation_id: str | None = None
+    ) -> object:
+        """Call a legacy TUI annotation callback without changing its contract."""
         if self._append_annotation is None:
             raise RuntimeError("annotations are unavailable")
         return self._append_annotation(kind, text, source=source)
+
+    def update_annotation(
+        self, annotation_id: str, text: str, *, operation_id: str, source: str
+    ) -> object:
+        raise RuntimeError("annotation updates are unavailable")
+
+    def delete_annotation(
+        self, annotation_id: str, *, operation_id: str, source: str
+    ) -> object:
+        raise RuntimeError("annotation deletes are unavailable")
 
     def recall_speaker_hint(self) -> object:
         return _null_speaker_recall()
@@ -2619,6 +2752,54 @@ class RuntimeCoordinator:
         if name is CommandName.SHUTDOWN:
             self.shutdown()
             return {"state": self.state.value}
+        if name in {CommandName.ANNOTATION_UPDATE, CommandName.ANNOTATION_DELETE}:
+            self._require_state(
+                {RuntimeState.RECORDING, RuntimeState.PAUSED}, name.value
+            )
+            try:
+                annotation_id = ScarecrowHeadlessCaptureOwner._annotation_id(
+                    payload.get("annotation_id")
+                )
+                operation_id = ScarecrowHeadlessCaptureOwner._annotation_id(
+                    payload.get("operation_id"), field_name="operation_id"
+                )
+                source = (
+                    _bounded_text(
+                        payload.get(
+                            "source", self._active_payload.get("surface", "native")
+                        ),
+                        field_name="source",
+                    )
+                    or "native"
+                )
+                if name is CommandName.ANNOTATION_UPDATE:
+                    text = _bounded_text(payload.get("text", payload.get("value", "")))
+                    if not text:
+                        raise ValueError("annotation_update text is empty")
+            except ValueError as exc:
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.INVALID_COMMAND, str(exc)
+                ) from exc
+            if name is CommandName.ANNOTATION_UPDATE:
+                result = self._call_capture_with(
+                    "update_annotation",
+                    annotation_id,
+                    text,
+                    operation_id=operation_id,
+                    source=source,
+                )
+            else:
+                result = self._call_capture_with(
+                    "delete_annotation",
+                    annotation_id,
+                    operation_id=operation_id,
+                    source=source,
+                )
+            return {
+                "annotation_id": annotation_id,
+                "operation_id": operation_id,
+                "result": result,
+            }
         if name in {
             CommandName.NAME,
             CommandName.NOTE,
@@ -2644,19 +2825,31 @@ class RuntimeCoordinator:
             )
             try:
                 source = _bounded_text(raw_source, field_name="source") or "native"
+                annotation_id = ScarecrowHeadlessCaptureOwner._annotation_id(
+                    payload.get("annotation_id")
+                )
             except ValueError as exc:
                 raise RuntimeCommandError(
                     RuntimeErrorCode.INVALID_COMMAND, str(exc)
                 ) from exc
             result = self._call_capture_with(
-                "append_annotation", name.value, text, source=source
+                "append_annotation",
+                name.value,
+                text,
+                source=source,
+                annotation_id=annotation_id,
             )
             self._emit(
                 EventName.STATUS, annotation=name.value, text=text, source=source
             )
             for line in self._annotation_event_lines(name.value, text):
                 self._emit_event_line(line)
-            return {"text": text, "source": source, "result": result}
+            return {
+                "text": text,
+                "source": source,
+                "annotation_id": annotation_id,
+                "result": result,
+            }
         if name is CommandName.SPEAKER_RECALL:
             self._require_state(
                 {RuntimeState.RECORDING, RuntimeState.PAUSED}, "recall speakers"
