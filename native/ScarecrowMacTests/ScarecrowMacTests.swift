@@ -359,6 +359,35 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertNil(ringAction())
     }
 
+    func testAnnotationsAreMutableOnlyDuringRecordingOrPause() {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true))
+
+        XCTAssertFalse(model.canAnnotate)
+
+        bridge.emit(.init(
+            name: "state", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+        XCTAssertTrue(model.canAnnotate)
+
+        bridge.emit(.init(
+            name: "state", state: .paused, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+        XCTAssertTrue(model.canAnnotate)
+
+        bridge.emit(.init(
+            name: "state", state: .processing, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+        XCTAssertFalse(model.canAnnotate)
+
+        bridge.emit(.init(
+            name: "state", state: .stopped, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+        XCTAssertFalse(model.canAnnotate)
+    }
+
     func testCaptureRingActionTitlesAndSymbolsNeverOfferStop() {
         XCTAssertEqual(ScarecrowMacCaptureRingAction.start.title, "Start")
         XCTAssertEqual(ScarecrowMacCaptureRingAction.pause.title, "Pause")

@@ -295,6 +295,24 @@ def test_annotation_pane_preserves_category_behavior_and_readable_guidance() -> 
     assert "resetAnnotationPaneForSessionBoundary()" in source
 
 
+def test_annotation_pane_disables_mutations_without_an_active_session() -> None:
+    """Idle and processing panes explain why annotations cannot be saved."""
+    source = MAC_SOURCE.read_text()
+    annotation = annotation_section(source)
+
+    assert (
+        "public var canAnnotate: Bool { runtimeState == .recording "
+        "|| runtimeState == .paused }" in source
+    )
+    assert 'Text("Start a recording to add annotations.")' in annotation
+    assert 'accessibilityIdentifier("scarecrow.annotation-pane.inactive")' in annotation
+    assert annotation.count(".disabled(!model.canAnnotate)") == 5
+    assert ".disabled(!model.canAnnotate || (!isNew && isEmpty))" in annotation
+    assert (
+        "if model.canAnnotate && category.flagsMomentWhenEmpty && isNew" in annotation
+    )
+
+
 def test_annotation_model_uses_durable_ids_and_append_only_mutations() -> None:
     """The local projection changes only after its matching bridge command succeeds."""
     source = MAC_SOURCE.read_text()

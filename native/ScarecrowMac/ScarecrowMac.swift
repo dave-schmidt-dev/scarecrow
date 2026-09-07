@@ -1054,6 +1054,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     public var canPause: Bool { runtimeState == .recording }
     public var canResume: Bool { runtimeState == .paused }
     public var canStop: Bool { runtimeState == .recording || runtimeState == .paused }
+    public var canAnnotate: Bool { runtimeState == .recording || runtimeState == .paused }
     public var canChangeRecordingsDirectory: Bool {
         ![.recording, .paused, .processing].contains(runtimeState)
     }
@@ -4435,6 +4436,7 @@ public struct ScarecrowMacContentView: View {
                     Image(systemName: "plus")
                 }
                 .buttonStyle(.plain)
+                .disabled(!model.canAnnotate)
                 .accessibilityLabel("New annotation")
                 .accessibilityIdentifier("scarecrow.annotation-pane.add")
             }
@@ -4496,6 +4498,13 @@ public struct ScarecrowMacContentView: View {
                 .foregroundStyle(Color.scarecrowTextSecondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("scarecrow.annotation-pane.guidance")
+            if !model.canAnnotate {
+                Text("Start a recording to add annotations.")
+                    .font(ScarecrowDesign.Typography.body)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("scarecrow.annotation-pane.inactive")
+            }
             if let hint = category.formatHint {
                 Text(hint)
                     .font(.callout.monospaced())
@@ -4503,7 +4512,7 @@ public struct ScarecrowMacContentView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("scarecrow.annotation-pane.formatHint")
             }
-            if category.flagsMomentWhenEmpty && isNew {
+            if model.canAnnotate && category.flagsMomentWhenEmpty && isNew {
                 Text("Save an empty draft to flag this moment without text.")
                     .font(.callout)
                     .foregroundStyle(Color.scarecrowTextSecondary)
@@ -4524,6 +4533,7 @@ public struct ScarecrowMacContentView: View {
                 TextField(category.prompt, text: $annotationDraft)
                     .font(ScarecrowDesign.Typography.body)
                     .textFieldStyle(.roundedBorder)
+                    .disabled(!model.canAnnotate)
                     .accessibilityIdentifier("scarecrow.annotation-pane.editor")
             } else {
                 TextEditor(text: $annotationDraft)
@@ -4539,6 +4549,7 @@ public struct ScarecrowMacContentView: View {
                                 .allowsHitTesting(false)
                         }
                     }
+                    .disabled(!model.canAnnotate)
                     .accessibilityLabel("\(category.title) editor")
                     .accessibilityIdentifier("scarecrow.annotation-pane.editor")
             }
@@ -4562,18 +4573,20 @@ public struct ScarecrowMacContentView: View {
                 if category == .speakers && model.supportsSpeakerRecall {
                     Button("Recall") { model.recallSpeakers() }
                         .buttonStyle(.bordered)
+                        .disabled(!model.canAnnotate)
                         .accessibilityIdentifier("scarecrow.speaker-recall.button")
                 }
                 Spacer()
                 if selected != nil {
                     Button("Delete", role: .destructive) { confirmsAnnotationDelete = true }
                         .buttonStyle(.bordered)
+                        .disabled(!model.canAnnotate)
                         .accessibilityIdentifier("scarecrow.annotation-pane.delete")
                 }
                 Button(isNew && category.flagsMomentWhenEmpty && isEmpty ? "Flag This Moment" : "Save") {
                     saveAnnotation(category, selected: selected)
                 }
-                .disabled(!isNew && isEmpty)
+                .disabled(!model.canAnnotate || (!isNew && isEmpty))
                 .buttonStyle(.borderedProminent)
                 .accessibilityIdentifier("scarecrow.annotation-pane.save")
             }
