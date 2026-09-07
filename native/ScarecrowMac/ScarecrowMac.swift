@@ -2941,12 +2941,22 @@ public struct ScarecrowMacContentView: View {
         VStack(spacing: 0) {
             destinationSwitcher
             HStack(spacing: 0) {
-                if sidebarExpanded {
+                HStack(spacing: 0) {
                     destinationSidebar
                     Rectangle()
                         .fill(Color.scarecrowBorder)
                         .frame(width: 1)
                 }
+                .frame(width: Self.sidebarWidth + 1)
+                .offset(x: sidebarExpanded ? 0 : -Self.sidebarWidth)
+                .frame(
+                    width: sidebarExpanded ? Self.sidebarWidth + 1 : 0,
+                    alignment: .leading)
+                .clipped()
+                .opacity(sidebarExpanded ? 1 : 0)
+                .allowsHitTesting(sidebarExpanded)
+                .accessibilityHidden(!sidebarExpanded)
+
                 Group {
                     switch selection ?? .capture {
                     case .capture: captureScreen
@@ -2958,6 +2968,7 @@ public struct ScarecrowMacContentView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            .animation(.easeInOut(duration: 0.22), value: sidebarExpanded)
         }
         .background(Color.scarecrowBackground.ignoresSafeArea())
         .ignoresSafeArea(.container, edges: .top)
@@ -3035,20 +3046,18 @@ public struct ScarecrowMacContentView: View {
 
     private var destinationSwitcher: some View {
         HStack(spacing: 0) {
-            if sidebarExpanded {
-                HStack(spacing: 0) {
-                    Spacer(minLength: ScarecrowMacContentView.trafficLightInset)
-                    sidebarToggle
-                }
-                .padding(.trailing, 10)
-                .frame(width: Self.sidebarWidth, alignment: .trailing)
+            HStack(spacing: 0) {
+                Spacer(minLength: ScarecrowMacContentView.trafficLightInset)
+                sidebarToggle
             }
+            .padding(.trailing, sidebarExpanded ? 10 : 0)
+            .frame(
+                width: sidebarExpanded
+                    ? Self.sidebarWidth
+                    : ScarecrowMacContentView.trafficLightInset + 30,
+                alignment: .trailing)
 
             HStack(spacing: 10) {
-                if !sidebarExpanded {
-                    sidebarToggle
-                        .padding(.leading, ScarecrowMacContentView.trafficLightInset)
-                }
                 Image("BrandMark")
                     .resizable()
                     .scaledToFit()
@@ -3077,16 +3086,19 @@ public struct ScarecrowMacContentView: View {
         .padding(.vertical, 10)
         .background(Color.scarecrowSurface)
         .overlay(alignment: .leading) {
-            if sidebarExpanded {
-                Rectangle()
-                    .fill(Color.scarecrowBorder)
-                    .frame(width: 1)
-                    .offset(x: Self.sidebarWidth)
-            }
+            Rectangle()
+                .fill(Color.scarecrowBorder)
+                .frame(width: 1)
+                .offset(
+                    x: sidebarExpanded
+                        ? Self.sidebarWidth
+                        : ScarecrowMacContentView.trafficLightInset + 30)
+                .opacity(sidebarExpanded ? 1 : 0)
         }
         .overlay(alignment: .bottom) {
             Rectangle().fill(Color.scarecrowBorder).frame(height: 1)
         }
+        .animation(.easeInOut(duration: 0.22), value: sidebarExpanded)
     }
 
     /// Opens and closes the destination sidebar.
@@ -3097,7 +3109,7 @@ public struct ScarecrowMacContentView: View {
     /// expanded sidebar header or beside the brand when collapsed.
     private var sidebarToggle: some View {
         Button {
-            withAnimation(.easeInOut(duration: 0.16)) { sidebarExpanded.toggle() }
+            withAnimation(.easeInOut(duration: 0.22)) { sidebarExpanded.toggle() }
         } label: {
             Image(systemName: "sidebar.leading")
                 .font(.system(.body, design: .default, weight: .semibold))
@@ -3142,7 +3154,6 @@ public struct ScarecrowMacContentView: View {
         .padding(.vertical, 12)
         .frame(width: Self.sidebarWidth, alignment: .topLeading)
         .background(Color.scarecrowSurface)
-        .transition(.move(edge: .leading).combined(with: .opacity))
         .accessibilityIdentifier("scarecrow.sidebar")
     }
 

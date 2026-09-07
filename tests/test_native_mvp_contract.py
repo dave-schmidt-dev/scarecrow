@@ -1105,46 +1105,41 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert ".safeAreaInset(edge: .bottom" in mac
     assert "static let trafficLightControlOffset: CGFloat = -12" in mac
     assert ".offset(y: Self.trafficLightControlOffset)" in mac
-    switcher = mac[
-        mac.index("    private var destinationSwitcher: some View") : mac.index(
-            "    private var sidebarToggle: some View"
+    content_view = mac[
+        mac.index("public struct ScarecrowMacContentView") : mac.index(
+            "@main\nstruct ScarecrowMacApp"
         )
     ]
-    assert "HStack(spacing: 0)" in switcher
-    expanded_header = switcher[
-        switcher.index("if sidebarExpanded {") : switcher.index("if !sidebarExpanded {")
+    switcher = content_view[
+        content_view.index(
+            "    private var destinationSwitcher: some View"
+        ) : content_view.index("    private var sidebarToggle: some View")
     ]
-    assert "sidebarToggle" in expanded_header
-    assert (
-        "Spacer(minLength: ScarecrowMacContentView.trafficLightInset)"
-        in expanded_header
-    )
-    assert ".padding(.trailing, 10)" in expanded_header
-    assert ".frame(width: Self.sidebarWidth, alignment: .trailing)" in expanded_header
-    assert expanded_header.index(".padding(.trailing, 10)") < expanded_header.index(
-        ".frame(width: Self.sidebarWidth"
-    )
-    assert "Rectangle()" not in expanded_header
-    assert expanded_header.index("sidebarToggle") < expanded_header.index(
-        ".frame(width: Self.sidebarWidth"
-    )
+    assert switcher.count("sidebarToggle") == 1
+    assert "Spacer(minLength: ScarecrowMacContentView.trafficLightInset)" in switcher
+    assert ".padding(.trailing, sidebarExpanded ? 10 : 0)" in switcher
+    assert "? Self.sidebarWidth" in switcher
+    assert ": ScarecrowMacContentView.trafficLightInset + 30" in switcher
+    assert switcher.index("sidebarToggle") < switcher.index('Image("BrandMark")')
     assert ".overlay(alignment: .leading)" in switcher
-    divider_overlay = switcher[switcher.index(".overlay(alignment: .leading)") :]
-    assert "if sidebarExpanded" in divider_overlay
-    assert "Rectangle()" in divider_overlay
-    assert ".frame(width: 1)" in divider_overlay
-    assert ".offset(x: Self.sidebarWidth)" in divider_overlay
-    collapsed_header = switcher[switcher.index("if !sidebarExpanded {") :]
-    assert "sidebarToggle" in collapsed_header
-    assert collapsed_header.index("sidebarToggle") < collapsed_header.index(
-        'Image("BrandMark")'
-    )
-    assert (
-        ".padding(.leading, ScarecrowMacContentView.trafficLightInset)"
-        in collapsed_header
-    )
-    assert "destinationSidebar" in mac
-    assert ".frame(width: Self.sidebarWidth, alignment: .topLeading)" in mac
+    assert ".opacity(sidebarExpanded ? 1 : 0)" in switcher
+    assert ".animation(.easeInOut(duration: 0.22), value: sidebarExpanded)" in switcher
+    assert "withAnimation(.easeInOut(duration: 0.22))" in content_view
+    shell = content_view[
+        content_view.index("    public var body: some View") : content_view.index(
+            "    private var destinationSwitcher: some View"
+        )
+    ]
+    assert "destinationSidebar" in shell
+    assert ".frame(width: Self.sidebarWidth + 1)" in shell
+    assert ".offset(x: sidebarExpanded ? 0 : -Self.sidebarWidth)" in shell
+    assert "width: sidebarExpanded ? Self.sidebarWidth + 1 : 0" in shell
+    assert ".clipped()" in shell
+    assert ".allowsHitTesting(sidebarExpanded)" in shell
+    assert ".accessibilityHidden(!sidebarExpanded)" in shell
+    assert ".animation(.easeInOut(duration: 0.22), value: sidebarExpanded)" in shell
+    assert ".transition(.move(edge: .leading)" not in content_view
+    assert ".frame(width: Self.sidebarWidth, alignment: .topLeading)" in content_view
     assert '"recording-rail"' in mac
     assert 'accessibilityIdentifier: "scarecrow.captureRing"' in mac
     assert "destination.navigationIdentifier" in mac
@@ -1155,11 +1150,6 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert "private var connectionsScreen" not in mac
     assert "private var inputsScreen" not in mac
     assert "private var header" not in mac
-    content_view = mac[
-        mac.index("public struct ScarecrowMacContentView") : mac.index(
-            "@main\nstruct ScarecrowMacApp"
-        )
-    ]
     app = mac[mac.index("@main\nstruct ScarecrowMacApp") :]
     assert "@StateObject private var recorder" in app
     assert "ScarecrowMacContentView(model: recorder)" in app
