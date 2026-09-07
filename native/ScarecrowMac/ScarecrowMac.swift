@@ -3042,9 +3042,6 @@ public struct ScarecrowMacContentView: View {
                 }
                 .padding(.trailing, 10)
                 .frame(width: Self.sidebarWidth, alignment: .trailing)
-                Rectangle()
-                    .fill(Color.scarecrowBorder)
-                    .frame(width: 1)
             }
 
             HStack(spacing: 10) {
@@ -3079,6 +3076,14 @@ public struct ScarecrowMacContentView: View {
         .padding(.trailing, 16)
         .padding(.vertical, 10)
         .background(Color.scarecrowSurface)
+        .overlay(alignment: .leading) {
+            if sidebarExpanded {
+                Rectangle()
+                    .fill(Color.scarecrowBorder)
+                    .frame(width: 1)
+                    .offset(x: Self.sidebarWidth)
+            }
+        }
         .overlay(alignment: .bottom) {
             Rectangle().fill(Color.scarecrowBorder).frame(height: 1)
         }

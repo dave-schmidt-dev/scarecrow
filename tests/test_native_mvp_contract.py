@@ -1124,11 +1124,16 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert expanded_header.index(".padding(.trailing, 10)") < expanded_header.index(
         ".frame(width: Self.sidebarWidth"
     )
-    assert "Rectangle()" in expanded_header
-    assert ".frame(width: 1)" in expanded_header
+    assert "Rectangle()" not in expanded_header
     assert expanded_header.index("sidebarToggle") < expanded_header.index(
         ".frame(width: Self.sidebarWidth"
     )
+    assert ".overlay(alignment: .leading)" in switcher
+    divider_overlay = switcher[switcher.index(".overlay(alignment: .leading)") :]
+    assert "if sidebarExpanded" in divider_overlay
+    assert "Rectangle()" in divider_overlay
+    assert ".frame(width: 1)" in divider_overlay
+    assert ".offset(x: Self.sidebarWidth)" in divider_overlay
     collapsed_header = switcher[switcher.index("if !sidebarExpanded {") :]
     assert "sidebarToggle" in collapsed_header
     assert collapsed_header.index("sidebarToggle") < collapsed_header.index(
