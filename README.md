@@ -381,7 +381,7 @@ Each line in `transcript.jsonl` is a JSON object with a `type` field:
 {"type":"session_end","timestamp":"2026-03-28T14:32:00"}
 ```
 
-Event types: `session_start`, `session_end`, `recording_start`, `transcript`, `divider`, `pause`, `resume`, `note`, `warning`, `session_metrics`, `session_renamed`, `segment_boundary`, `input_device_changed`. All events carry a `timestamp`; most carry `elapsed`. `transcript` events may include an optional `source` field (`"mic"` or `"sys"`). This format is designed for automated processing (summarization, task extraction) — filter by type, parse fields, no regex needed.
+Event types: `session_start`, `session_end`, `recording_start`, `transcript`, `divider`, `pause`, `resume`, `note`, `annotation_update`, `annotation_delete`, `warning`, `session_metrics`, `session_renamed`, `segment_boundary`, `input_device_changed`. All events carry a `timestamp`; most carry `elapsed`. `transcript` events may include an optional `source` field (`"mic"` or `"sys"`). This format is designed for automated processing (summarization, task extraction) — filter by type, parse fields, no regex needed.
 
 ### Long sessions (auto-segmentation)
 
@@ -478,7 +478,10 @@ Scarecrow mark and product name lead, destinations stay centered, and recorder
 state remains visible at the trailing edge. Capture is
 transcript-first: idle shows telemetry and Name / Context / Task / Speakers /
 Notes with a prominent 112-point Start that collapses to a 64-point active
-control; the always-visible meter, timer, word-count, and metadata labels use
+control. Those annotation controls open a persistent right-side workspace for
+the current session: select an item from its list, edit it in the larger detail
+area, add another item, or delete the selected item without obscuring the
+transcript. The always-visible meter, timer, word-count, and metadata labels use
 scalable semantic type, and Mic/System labels stay on one line. Recording reveals a responsive second row of audio controls;
 processing substitutes its Skip and Discard actions. The transcript begins
 immediately below with no bottom control band. Settings fills the desktop with
@@ -533,6 +536,14 @@ does. The Mac Capture screen exposes each of these behind the advertised
 capability: Stop Without Summary, Flag This Moment for empty Task/Context
 drafts, an `N words` label, Recall in the Speakers editor, segment banners,
 and Accept Suggestion on the speaker decision card.
+
+New annotations receive stable IDs before they are sent to the recorder. Edits
+and deletes append `annotation_update` and `annotation_delete` events to the raw
+session history; the active projection feeds summaries, task review, reports,
+speaker recall, and the pending recording name. Editing preserves the original
+creation timestamp and source, while deleting removes the item from those
+derived views without erasing its audit history. Legacy notes without IDs remain
+readable and are intentionally immutable.
 
 The Mac Recordings catalog opens saved Transcript and Summary artifacts inside
 the app with bounded loading and visible failure state. Saved summaries are

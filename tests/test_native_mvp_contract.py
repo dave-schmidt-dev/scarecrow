@@ -1230,10 +1230,10 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert "ProgressView" not in utility_strip
     for annotation in ("context", "task", "speakers", "notes"):
         assert f"case {annotation}" in mac
-        assert '"annotation-\\(editor.rawValue)"' in utility_strip
+        assert '"annotation-\\(category.rawValue)"' in utility_strip
     level_gauge = content_view[
         content_view.index("private func levelGauge") : content_view.index(
-            "private func annotationEditorSheet"
+            "private var annotationPaneView"
         )
     ]
     assert ".frame(width: 10, height: 42)" in level_gauge
@@ -1241,17 +1241,22 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert ".accessibilityValue(" in level_gauge
 
     editor = content_view[
-        content_view.index("private func annotationEditorSheet") : content_view.index(
+        content_view.index("private var annotationPaneView") : content_view.index(
             "private func formatElapsed"
         )
     ]
-    for required in ('Button("Cancel")', 'Button("Save")', "TextEditor"):
+    for required in (
+        'Button("Close")',
+        'Button("Delete", role: .destructive)',
+        '"Flag This Moment" : "Save"',
+        "TextEditor",
+        "List(selection: $selectedAnnotationID)",
+    ):
         assert required in editor
     for command in (
-        "model.submitContext()",
-        "model.submitTask()",
-        "model.submitSpeakerHints()",
-        "model.submitNote()",
+        "model.createAnnotation(category, text: annotationDraft)",
+        "model.updateAnnotation(selected, text: annotationDraft)",
+        "model.deleteAnnotation(annotation)",
     ):
         assert command in editor
 
