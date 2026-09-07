@@ -1202,22 +1202,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     public func submitTask() { submitAnnotation(.task) }
     public func submitSpeakerHints() { submitAnnotation(.speakers) }
     public func submitNote() { submitAnnotation(.notes) }
-    public func submitName() {
-        guard runtimeState == .recording || runtimeState == .paused else { return }
-        let value = sessionName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else { return }
-        // Awaited rather than fire-and-forget so the saved-annotation record is
-        // written only when the recorder actually took the name.
-        Task {
-            do {
-                try await bridge.send(command: "name", payload: ["text": value])
-                savedAnnotations.append(
-                    .init(command: "name", text: value, elapsed: elapsed))
-            } catch {
-                record(error)
-            }
-        }
-    }
+    public func submitName() { submitAnnotation(.name) }
 
     public func resolveDecision(accepted: Bool) {
         guard let request = pendingDecision else { return }
@@ -1301,61 +1286,115 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         }
     }
 
-    private enum AnnotationKind {
-        case context, task, speakers, notes
-
-        var command: String {
-            switch self {
-            case .context: return "context"
-            case .task: return "task"
-            case .speakers: return "speaker"
-            case .notes: return "note"
-            }
-        }
-        var label: String {
-            switch self {
-            case .context: return "Context"
-            case .task: return "Task"
-            case .speakers: return "Speakers"
-            case .notes: return "Notes"
-            }
-        }
-        var allowsEmpty: Bool {
-            switch self {
-            case .context, .task: return true
-            case .speakers, .notes: return false
-            }
-        }
-    }
-
-    private func submitAnnotation(_ kind: AnnotationKind) {
+    private func submitAnnotation(_ kind: ScarecrowMacAnnotationCategory) {
         let draft: String
         switch kind {
         case .context: draft = contextText
         case .task: draft = taskText
         case .speakers: draft = speakerHints
         case .notes: draft = noteText
+        case .name: draft = sessionName
         }
-        let value = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if value.isEmpty && !kind.allowsEmpty { return }
+        createAnnotation(kind, text: draft) { [weak self] _ in
+            guard let self else { return }
+            switch kind {
+            case .context: if self.contextText == draft { self.contextText = "" }
+            case .task: if self.taskText == draft { self.taskText = "" }
+            case .speakers: if self.speakerHints == draft { self.speakerHints = "" }
+            case .notes: if self.noteText == draft { self.noteText = "" }
+            // Session name is also the start payload, so it remains available
+            // for the active recording after its annotation is confirmed.
+            case .name: break
+            }
+        }
+    }
+
+    /// Creates a durable annotation before revealing it in the local session list.
+    public func createAnnotation(
+        _ category: ScarecrowMacAnnotationCategory,
+        text: String,
+        onSuccess: @escaping @MainActor (ScarecrowMacSavedAnnotation) -> Void = { _ in }
+    ) {
+        guard runtimeState == .recording || runtimeState == .paused else { return }
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty || category.flagsMomentWhenEmpty else { return }
         annotationNotice = nil
         let payloadValue = value.isEmpty ? "" : value
+        let annotation = ScarecrowMacSavedAnnotation(
+            command: category.command,
+            text: payloadValue,
+            elapsed: elapsed,
+            source: "mac")
         Task {
             do {
-                try await bridge.send(command: kind.command, payload: ["text": payloadValue])
-                switch kind {
-                case .context: if contextText == draft { contextText = "" }
-                case .task: if taskText == draft { taskText = "" }
-                case .speakers: if speakerHints == draft { speakerHints = "" }
-                case .notes: if noteText == draft { noteText = "" }
-                }
-                savedAnnotations.append(
-                    .init(command: kind.command, text: payloadValue, elapsed: elapsed))
+                try await bridge.send(command: category.command, payload: [
+                    "annotation_id": annotation.id.uuidString,
+                    "source": annotation.source,
+                    "text": payloadValue,
+                ])
+                savedAnnotations.append(annotation)
                 annotationNoticeIsError = false
-                annotationNotice = "\(kind.label) saved."
+                annotationNotice = "\(category.title) saved."
+                onSuccess(annotation)
             } catch {
                 annotationNoticeIsError = true
-                annotationNotice = "Couldn’t save \(kind.label.lowercased()). Check the recorder and try Save again."
+                annotationNotice = "Couldn’t save \(category.title.lowercased()). Check the recorder and try Save again."
+                record(error)
+            }
+        }
+    }
+
+    /// Appends an update event, then replaces the local projection on success.
+    public func updateAnnotation(
+        _ annotation: ScarecrowMacSavedAnnotation,
+        text: String,
+        onSuccess: @escaping @MainActor (ScarecrowMacSavedAnnotation) -> Void = { _ in }
+    ) {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return }
+        annotationNotice = nil
+        let updated = annotation.updating(text: value)
+        Task {
+            do {
+                try await bridge.send(command: "annotation_update", payload: [
+                    "annotation_id": annotation.id.uuidString,
+                    "operation_id": UUID().uuidString,
+                    "source": annotation.source,
+                    "text": value,
+                ])
+                guard let index = savedAnnotations.firstIndex(where: { $0.id == annotation.id }) else { return }
+                savedAnnotations[index] = updated
+                annotationNoticeIsError = false
+                annotationNotice = "\(annotation.categoryTitle) updated."
+                onSuccess(updated)
+            } catch {
+                annotationNoticeIsError = true
+                annotationNotice = "Couldn’t update \(annotation.categoryTitle.lowercased()). Check the recorder and try Save again."
+                record(error)
+            }
+        }
+    }
+
+    /// Appends a delete event, then removes the local projection on success.
+    public func deleteAnnotation(
+        _ annotation: ScarecrowMacSavedAnnotation,
+        onSuccess: @escaping @MainActor () -> Void = {}
+    ) {
+        annotationNotice = nil
+        Task {
+            do {
+                try await bridge.send(command: "annotation_delete", payload: [
+                    "annotation_id": annotation.id.uuidString,
+                    "operation_id": UUID().uuidString,
+                    "source": annotation.source,
+                ])
+                savedAnnotations.removeAll { $0.id == annotation.id }
+                annotationNoticeIsError = false
+                annotationNotice = "\(annotation.categoryTitle) deleted."
+                onSuccess()
+            } catch {
+                annotationNoticeIsError = true
+                annotationNotice = "Couldn’t delete \(annotation.categoryTitle.lowercased()). Check the recorder and try Delete again."
                 record(error)
             }
         }
@@ -2398,28 +2437,49 @@ private struct ScarecrowMacSharePayload: Identifiable {
 /// screen's short memory of it, so an editor can show what has already been
 /// said instead of reopening as a blank box every time.
 public struct ScarecrowMacSavedAnnotation: Identifiable, Equatable, Sendable {
-    public let id = UUID()
+    /// Stable client identity supplied to the recorder with the create command.
+    public let id: UUID
     /// Bridge command name: `context`, `task`, `speaker`, `note` or `name`.
     public let command: String
     public let text: String
     public let elapsed: Double
+    public let source: String
 
-    public init(command: String, text: String, elapsed: Double) {
+    public init(
+        id: UUID = UUID(), command: String, text: String, elapsed: Double, source: String = "mac"
+    ) {
+        self.id = id
         self.command = command
         self.text = text
         self.elapsed = elapsed
+        self.source = source
+    }
+
+    public var categoryTitle: String {
+        ScarecrowMacAnnotationCategory(command: command)?.title ?? "Annotation"
+    }
+
+    public func updating(text: String) -> ScarecrowMacSavedAnnotation {
+        .init(id: id, command: command, text: text, elapsed: elapsed, source: source)
     }
 }
 
-private enum ScarecrowMacAnnotationEditor: String, CaseIterable, Identifiable {
+public enum ScarecrowMacAnnotationCategory: String, CaseIterable, Identifiable, Sendable {
     case context
     case task
     case speakers
     case notes
     case name
 
-    var id: String { rawValue }
-    var title: String {
+    public init?(command: String) {
+        guard let category = Self.allCases.first(where: { $0.command == command }) else {
+            return nil
+        }
+        self = category
+    }
+
+    public var id: String { rawValue }
+    public var title: String {
         switch self {
         case .context: return "Context"
         case .task: return "Task"
@@ -2428,7 +2488,7 @@ private enum ScarecrowMacAnnotationEditor: String, CaseIterable, Identifiable {
         case .name: return "Name"
         }
     }
-    var symbolName: String {
+    public var symbolName: String {
         switch self {
         case .context: return "text.bubble"
         case .task: return "checkmark.circle"
@@ -2438,7 +2498,7 @@ private enum ScarecrowMacAnnotationEditor: String, CaseIterable, Identifiable {
         }
     }
     /// Bridge command name, and the key the saved-annotation store is grouped by.
-    var command: String {
+    public var command: String {
         switch self {
         case .context: return "context"
         case .task: return "task"
@@ -2449,7 +2509,7 @@ private enum ScarecrowMacAnnotationEditor: String, CaseIterable, Identifiable {
     }
     /// What this annotation does to the finished recording. The editors used to
     /// open as unlabelled text boxes, which said nothing about which one to use.
-    var purpose: String {
+    public var purpose: String {
         switch self {
         case .context:
             return "Background for the summary: what this meeting is, who called it, what matters."
@@ -2464,7 +2524,7 @@ private enum ScarecrowMacAnnotationEditor: String, CaseIterable, Identifiable {
         }
     }
     /// Concrete syntax, where the field has any. Nil means plain prose.
-    var formatHint: String? {
+    public var formatHint: String? {
         switch self {
         case .speakers:
             return "mic:Dave sys:Mike,Justin  —  bare names are treated as mic. Quote a name to keep its spaces: sys:\"Dr. Smith\""
@@ -2473,7 +2533,7 @@ private enum ScarecrowMacAnnotationEditor: String, CaseIterable, Identifiable {
         }
     }
     /// Placeholder shown while the editor is empty.
-    var prompt: String {
+    public var prompt: String {
         switch self {
         case .context: return "Quarterly planning with the platform team…"
         case .task: return "Send the revised timeline to Mike…"
@@ -2483,7 +2543,7 @@ private enum ScarecrowMacAnnotationEditor: String, CaseIterable, Identifiable {
         }
     }
     /// Plural label for the saved-entry list.
-    var savedLabel: String {
+    public var savedLabel: String {
         switch self {
         case .context: return "Context saved this session"
         case .task: return "Tasks flagged this session"
@@ -2493,7 +2553,23 @@ private enum ScarecrowMacAnnotationEditor: String, CaseIterable, Identifiable {
         }
     }
     /// Whether an empty save is meaningful (it flags the moment, no body text).
-    var flagsMomentWhenEmpty: Bool { self == .task || self == .context }
+    public var flagsMomentWhenEmpty: Bool { self == .task || self == .context }
+}
+
+/// The pane's category selection is independent of visibility, so a close and
+/// reopen keeps the current draft in the Capture view.
+public struct ScarecrowMacAnnotationPaneState: Equatable, Sendable {
+    public private(set) var selectedCategory: ScarecrowMacAnnotationCategory?
+
+    public init(selectedCategory: ScarecrowMacAnnotationCategory? = nil) {
+        self.selectedCategory = selectedCategory
+    }
+
+    public mutating func open(_ category: ScarecrowMacAnnotationCategory) {
+        selectedCategory = category
+    }
+
+    public mutating func close() { selectedCategory = nil }
 }
 
 @MainActor
@@ -2912,7 +2988,11 @@ public struct ScarecrowMacContentView: View {
     @State private var detailsTarget: ScarecrowMacRecordingRow?
     @State private var editDraft = ""
     @State private var sharedAudio: ScarecrowMacSharePayload?
-    @State private var annotationEditor: ScarecrowMacAnnotationEditor?
+    @State private var annotationPane = ScarecrowMacAnnotationPaneState()
+    @State private var selectedAnnotationID: UUID?
+    @State private var annotationDraft = ""
+    @State private var draftCategory: ScarecrowMacAnnotationCategory?
+    @State private var confirmsAnnotationDelete = false
     @State private var artifactViewer: ScarecrowMacArtifactViewerSelection?
     @State private var recordingsDirectory: URL
     @State private var shareExporter: ScarecrowMacShareExporter
@@ -2980,6 +3060,14 @@ public struct ScarecrowMacContentView: View {
             nearby.setForegroundEligible(phase == .active)
             if phase == .active { model.refreshMicrophonePermission() }
         }
+        .onChange(of: model.runtimeState) { previous, state in
+            let startsFreshSession = state == .recording
+                && previous != .recording
+                && previous != .paused
+            if startsFreshSession || [.idle, .stopped, .discarded].contains(state) {
+                resetAnnotationPaneForSessionBoundary()
+            }
+        }
         .onDisappear { model.disconnect() }
         .alert(
             model.runtimeState == .processing
@@ -3033,8 +3121,11 @@ public struct ScarecrowMacContentView: View {
             }
             .padding(24)
         }
-        .sheet(item: $annotationEditor) { editor in
-            annotationEditorSheet(editor)
+        .alert("Delete annotation?", isPresented: $confirmsAnnotationDelete) {
+            Button("Keep", role: .cancel) {}
+            Button("Delete", role: .destructive) { deleteSelectedAnnotation() }
+        } message: {
+            Text("This removes the item from the active session after the recorder confirms it.")
         }
         .sheet(item: $artifactViewer) { selection in
             ScarecrowMacArtifactViewer(
@@ -3160,6 +3251,22 @@ public struct ScarecrowMacContentView: View {
     private var currentDestination: ScarecrowDesign.Destination { selection ?? .capture }
 
     private var captureScreen: some View {
+        HStack(spacing: 0) {
+            captureWorkspace
+            if annotationPane.selectedCategory != nil {
+                Divider()
+                annotationPaneView
+                    .frame(width: 390)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.18), value: annotationPane.selectedCategory)
+        .background(Color.scarecrowBackground.ignoresSafeArea())
+        .safeAreaInset(edge: .bottom, spacing: 0) { Color.clear.frame(height: 0) }
+        .accessibilityIdentifier(ScarecrowDesign.Destination.capture.pageIdentifier)
+    }
+
+    private var captureWorkspace: some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .center, spacing: 12) {
@@ -3211,9 +3318,7 @@ public struct ScarecrowMacContentView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .padding(.horizontal, 12)
         }
-        .background(Color.scarecrowBackground.ignoresSafeArea())
-        .safeAreaInset(edge: .bottom, spacing: 0) { Color.clear.frame(height: 0) }
-        .accessibilityIdentifier(ScarecrowDesign.Destination.capture.pageIdentifier)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var recordingRail: some View {
@@ -3872,14 +3977,14 @@ public struct ScarecrowMacContentView: View {
 
     private var captureAnnotationStrip: some View {
         HStack(spacing: 8) {
-            ForEach(ScarecrowMacAnnotationEditor.allCases) { editor in
+            ForEach(ScarecrowMacAnnotationCategory.allCases) { category in
                 Button {
-                    annotationEditor = editor
+                    openAnnotationPane(category)
                 } label: {
                     VStack(spacing: 3) {
-                        Image(systemName: editor.symbolName)
+                        Image(systemName: category.symbolName)
                             .font(.system(.headline, design: .default, weight: .medium))
-                        Text(editor.title)
+                        Text(category.title)
                             .font(.system(.body, design: .default, weight: .semibold))
                     }
                     .frame(
@@ -3887,8 +3992,8 @@ public struct ScarecrowMacContentView: View {
                         minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(editor.title)
-                .accessibilityIdentifier("annotation-\(editor.rawValue)")
+                .accessibilityLabel(category.title)
+                .accessibilityIdentifier("annotation-\(category.rawValue)")
             }
         }
         .fixedSize(horizontal: true, vertical: false)
@@ -4308,197 +4413,237 @@ public struct ScarecrowMacContentView: View {
         .accessibilityIdentifier(identifier)
     }
 
-    private func annotationEditorSheet(_ editor: ScarecrowMacAnnotationEditor) -> some View {
-        let draft = annotationDraft(for: editor)
-        let isDraftEmpty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let isMomentFlagEditor = editor.flagsMomentWhenEmpty
-        let flagsMoment = isMomentFlagEditor && isDraftEmpty
-        let canSubmit = editor == .name || isMomentFlagEditor || !isDraftEmpty
-        let saved = model.savedAnnotations.filter { $0.command == editor.command }
-        return VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Label(editor.title, systemImage: editor.symbolName)
-                        .font(.headline)
-                    if !saved.isEmpty {
-                        Text("\(saved.count)")
-                            .font(.caption.monospacedDigit())
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Color.scarecrowSurface, in: Capsule())
-                            .foregroundStyle(Color.scarecrowTextSecondary)
-                            .accessibilityLabel("\(saved.count) saved")
-                            .accessibilityIdentifier("scarecrow.annotation.count")
+    private var annotationPaneView: some View {
+        let category = annotationPane.selectedCategory ?? .notes
+        return HStack(spacing: 0) {
+            annotationItemList
+                .frame(width: 150)
+            Divider()
+            annotationDetail(category)
+        }
+        .background(Color.scarecrowSurface)
+        .accessibilityIdentifier("scarecrow.annotation-pane")
+    }
+
+    private var annotationItemList: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("This session")
+                    .font(ScarecrowDesign.Typography.section)
+                Spacer()
+                Button { beginNewAnnotation() } label: {
+                    Image(systemName: "plus")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("New annotation")
+                .accessibilityIdentifier("scarecrow.annotation-pane.add")
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 12)
+            if model.savedAnnotations.isEmpty {
+                Text("No saved items yet.")
+                    .font(ScarecrowDesign.Typography.body)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                    .padding(12)
+                    .accessibilityIdentifier("scarecrow.annotation-pane.empty")
+                Spacer()
+            } else {
+                List(selection: $selectedAnnotationID) {
+                    ForEach(model.savedAnnotations) { annotation in
+                        Button { selectAnnotation(annotation) } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(annotation.categoryTitle)
+                                    .font(.callout.weight(.semibold))
+                                Text(annotation.text.isEmpty ? "Moment flagged" : annotation.text)
+                                    .font(.callout)
+                                    .lineLimit(2)
+                                Text(formatElapsed(annotation.elapsed))
+                                    .font(.callout.monospacedDigit())
+                                    .foregroundStyle(Color.scarecrowTextSecondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .tag(annotation.id)
+                        .accessibilityIdentifier("scarecrow.annotation-pane.item.\(annotation.id.uuidString)")
                     }
                 }
-                Text(editor.purpose)
-                    .font(.caption)
+                .listStyle(.sidebar)
+                .accessibilityIdentifier("scarecrow.annotation-pane.list")
+            }
+        }
+    }
+
+    private func annotationDetail(_ category: ScarecrowMacAnnotationCategory) -> some View {
+        let selected = model.savedAnnotations.first { $0.id == selectedAnnotationID }
+        let isNew = selected == nil
+        let isEmpty = annotationDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                Picker("Category", selection: categoryBinding) {
+                    ForEach(ScarecrowMacAnnotationCategory.allCases) { option in
+                        Text(option.title).tag(option)
+                    }
+                }
+                .pickerStyle(.menu)
+                .accessibilityIdentifier("scarecrow.annotation-pane.category")
+                Spacer()
+                Button("Close") { annotationPane.close() }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("scarecrow.annotation-pane.close")
+            }
+            Text(category.purpose)
+                .font(ScarecrowDesign.Typography.body)
+                .foregroundStyle(Color.scarecrowTextSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("scarecrow.annotation-pane.guidance")
+            if let hint = category.formatHint {
+                Text(hint)
+                    .font(.callout.monospaced())
                     .foregroundStyle(Color.scarecrowTextSecondary)
                     .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("scarecrow.annotation.purpose")
-                if let hint = editor.formatHint {
-                    Text(hint)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(Color.scarecrowTextSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("scarecrow.annotation.formatHint")
-                }
-                if isMomentFlagEditor {
-                    Text("Saving with the box empty flags this moment without any text.")
-                        .font(.caption)
-                        .foregroundStyle(Color.scarecrowTextSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                    .accessibilityIdentifier("scarecrow.annotation-pane.formatHint")
             }
-            if editor == .speakers, let notice = model.speakerRecallNotice {
+            if category.flagsMomentWhenEmpty && isNew {
+                Text("Save an empty draft to flag this moment without text.")
+                    .font(.callout)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+            }
+            if category == .speakers, let notice = model.speakerRecallNotice {
                 HStack {
-                    Text(notice)
-                        .font(.caption)
-                        .foregroundStyle(Color.scarecrowTextSecondary)
+                    Text(notice).font(.callout)
                     Spacer()
-                    Button("Dismiss") {
-                        model.speakerRecallNotice = nil
-                    }
-                    .buttonStyle(.plain)
-                    .font(.caption)
-                    .foregroundStyle(Color.scarecrowAccent)
-                    .accessibilityIdentifier("scarecrow.speaker-recall.dismiss")
+                    Button("Dismiss") { model.speakerRecallNotice = nil }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("scarecrow.speaker-recall.dismiss")
                 }
                 .padding(8)
-                .background(Color.scarecrowSurface, in: RoundedRectangle(cornerRadius: 6))
+                .background(Color.scarecrowBackground, in: RoundedRectangle(cornerRadius: 6))
                 .accessibilityIdentifier("scarecrow.speaker-recall.notice")
             }
-            if editor == .name {
-                TextField(editor.prompt, text: annotationBinding(for: editor))
+            if category == .name {
+                TextField(category.prompt, text: $annotationDraft)
                     .font(ScarecrowDesign.Typography.body)
                     .textFieldStyle(.roundedBorder)
-                    .frame(minWidth: 360)
-                    .accessibilityIdentifier("session-name")
+                    .accessibilityIdentifier("scarecrow.annotation-pane.editor")
             } else {
-                TextEditor(text: annotationBinding(for: editor))
+                TextEditor(text: $annotationDraft)
                     .font(ScarecrowDesign.Typography.body)
-                    .frame(minWidth: 360, minHeight: 150)
+                    .frame(minHeight: 180)
                     .overlay(alignment: .topLeading) {
-                        // TextEditor has no placeholder of its own, and an empty
-                        // one is exactly what read as a box with no purpose.
-                        if isDraftEmpty {
-                            Text(editor.prompt)
+                        if isEmpty {
+                            Text(category.prompt)
                                 .font(ScarecrowDesign.Typography.body)
                                 .foregroundStyle(Color.scarecrowTextSecondary)
                                 .padding(.horizontal, 5)
-                                // TextEditor starts its first line at the top
-                                // edge on macOS; do not push the prompt below
-                                // the insertion cursor.
                                 .padding(.top, 0)
                                 .allowsHitTesting(false)
                         }
                     }
-                    .accessibilityLabel("\(editor.title) editor")
-                    .accessibilityIdentifier("annotation-\(editor.rawValue)-editor")
+                    .accessibilityLabel("\(category.title) editor")
+                    .accessibilityIdentifier("scarecrow.annotation-pane.editor")
             }
-            annotationHistory(editor, saved: saved)
+            if let selected {
+                Text("\(selected.categoryTitle) • \(formatElapsed(selected.elapsed))")
+                    .font(.callout)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                    .accessibilityIdentifier("scarecrow.annotation-pane.metadata")
+            } else {
+                Text("New \(category.title.lowercased()) item")
+                    .font(.callout)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                    .accessibilityIdentifier("scarecrow.annotation-pane.metadata")
+            }
+            if let notice = model.annotationNotice, model.annotationNoticeIsError {
+                annotationStatusNotice(notice, isError: true)
+                    .accessibilityIdentifier("scarecrow.annotation-pane.error")
+            }
+            Spacer(minLength: 0)
             HStack {
-                if editor == .speakers && model.supportsSpeakerRecall {
-                    Button("Recall") {
-                        model.recallSpeakers()
-                    }
-                    .buttonStyle(.bordered)
-                    .accessibilityIdentifier("scarecrow.speaker-recall.button")
+                if category == .speakers && model.supportsSpeakerRecall {
+                    Button("Recall") { model.recallSpeakers() }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("scarecrow.speaker-recall.button")
                 }
                 Spacer()
-                Button("Cancel") { annotationEditor = nil }
-                if flagsMoment {
-                    Button("Flag This Moment") {
-                        submitAnnotation(editor)
-                        annotationEditor = nil
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .accessibilityIdentifier("scarecrow.annotation.submit")
-                } else {
-                    Button("Save") {
-                        submitAnnotation(editor)
-                        annotationEditor = nil
-                    }
-                    .disabled(!canSubmit)
-                    .buttonStyle(.borderedProminent)
-                    .accessibilityIdentifier("scarecrow.annotation.submit")
+                if selected != nil {
+                    Button("Delete", role: .destructive) { confirmsAnnotationDelete = true }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("scarecrow.annotation-pane.delete")
                 }
+                Button(isNew && category.flagsMomentWhenEmpty && isEmpty ? "Flag This Moment" : "Save") {
+                    saveAnnotation(category, selected: selected)
+                }
+                .disabled(!isNew && isEmpty)
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("scarecrow.annotation-pane.save")
             }
         }
-        .padding(20)
+        .padding(16)
+        .frame(maxHeight: .infinity, alignment: .topLeading)
+        .accessibilityIdentifier("scarecrow.annotation-pane.detail")
     }
 
-    /// What has already been saved in this editor's category this session.
-    ///
-    /// The recorder keeps the durable copy; this is the screen's short memory,
-    /// so reopening an editor shows the entries it already took rather than a
-    /// box that looks like nothing happened.
-    @ViewBuilder
-    private func annotationHistory(
-        _ editor: ScarecrowMacAnnotationEditor,
-        saved: [ScarecrowMacSavedAnnotation]
-    ) -> some View {
-        if saved.isEmpty {
-            Text("Nothing saved yet this session.")
-                .font(.caption)
-                .foregroundStyle(Color.scarecrowTextSecondary)
-                .accessibilityIdentifier("scarecrow.annotation.history.empty")
+    private var categoryBinding: Binding<ScarecrowMacAnnotationCategory> {
+        Binding(
+            get: { annotationPane.selectedCategory ?? .notes },
+            set: { openAnnotationPane($0) })
+    }
+
+    private func openAnnotationPane(_ category: ScarecrowMacAnnotationCategory) {
+        let reopeningDraft = annotationPane.selectedCategory == nil && draftCategory == category
+        annotationPane.open(category)
+        guard !reopeningDraft else { return }
+        if let annotation = model.savedAnnotations.last(where: { $0.command == category.command }) {
+            selectAnnotation(annotation)
         } else {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(editor.savedLabel)
-                    .font(ScarecrowDesign.Typography.eyebrow)
-                    .foregroundStyle(Color.scarecrowTextSecondary)
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(saved.reversed()) { entry in
-                            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                Text(formatElapsed(entry.elapsed))
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(Color.scarecrowTextSecondary)
-                                Text(entry.text.isEmpty ? "moment flagged" : entry.text)
-                                    .font(.caption)
-                                    .foregroundStyle(Color.scarecrowTextPrimary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(maxHeight: 96)
+            beginNewAnnotation(category)
+        }
+    }
+
+    private func beginNewAnnotation(_ category: ScarecrowMacAnnotationCategory? = nil) {
+        let selection = category ?? annotationPane.selectedCategory ?? .notes
+        annotationPane.open(selection)
+        selectedAnnotationID = nil
+        draftCategory = selection
+        annotationDraft = ""
+    }
+
+    private func selectAnnotation(_ annotation: ScarecrowMacSavedAnnotation) {
+        guard let category = ScarecrowMacAnnotationCategory(command: annotation.command) else { return }
+        annotationPane.open(category)
+        selectedAnnotationID = annotation.id
+        draftCategory = category
+        annotationDraft = annotation.text
+    }
+
+    private func saveAnnotation(
+        _ category: ScarecrowMacAnnotationCategory,
+        selected: ScarecrowMacSavedAnnotation?
+    ) {
+        if let selected {
+            model.updateAnnotation(selected, text: annotationDraft) { updated in
+                selectAnnotation(updated)
             }
-            .accessibilityIdentifier("scarecrow.annotation.history")
+        } else {
+            model.createAnnotation(category, text: annotationDraft) { annotation in
+                selectAnnotation(annotation)
+            }
         }
     }
 
-    private func annotationDraft(for editor: ScarecrowMacAnnotationEditor) -> String {
-        switch editor {
-        case .context: return model.contextText
-        case .task: return model.taskText
-        case .speakers: return model.speakerHints
-        case .notes: return model.noteText
-        case .name: return model.sessionName
+    private func deleteSelectedAnnotation() {
+        guard let annotation = model.savedAnnotations.first(where: { $0.id == selectedAnnotationID }) else { return }
+        model.deleteAnnotation(annotation) {
+            beginNewAnnotation(annotationPane.selectedCategory)
         }
     }
 
-    private func annotationBinding(for editor: ScarecrowMacAnnotationEditor) -> Binding<String> {
-        switch editor {
-        case .context: return $model.contextText
-        case .task: return $model.taskText
-        case .speakers: return $model.speakerHints
-        case .notes: return $model.noteText
-        case .name: return $model.sessionName
-        }
-    }
-
-    private func submitAnnotation(_ editor: ScarecrowMacAnnotationEditor) {
-        switch editor {
-        case .context: model.submitContext()
-        case .task: model.submitTask()
-        case .speakers: model.submitSpeakerHints()
-        case .notes: model.submitNote()
-        case .name: model.submitName()
-        }
+    private func resetAnnotationPaneForSessionBoundary() {
+        annotationPane.close()
+        selectedAnnotationID = nil
+        annotationDraft = ""
+        draftCategory = nil
+        confirmsAnnotationDelete = false
     }
 
     private func formatElapsed(_ value: Double) -> String {

@@ -488,6 +488,13 @@ final class ScarecrowMacTests: XCTestCase {
         }
     }
 
+    private func waitForCommandCount(_ count: Int, on bridge: FakeBridge) async {
+        for _ in 0..<100 {
+            if bridge.commands.count >= count { return }
+            await Task.yield()
+        }
+    }
+
     private func waitForPermission(on permission: FakeMicrophonePermission) async {
         for _ in 0..<100 {
             if permission.requestCount == 1 { return }
@@ -498,8 +505,7 @@ final class ScarecrowMacTests: XCTestCase {
     func testFailedAnnotationSendPreservesDraftAndShowsActionableNotice() async {
         let bridge = FakeBridge()
         bridge.commandError = ScarecrowBridgeClientError.commandFailed("socket closed")
-        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
-        bridge.emitConnection(.connected)
+        let model = modelWithLiveSession(bridge)
         model.noteText = "Keep this draft"
         model.submitNote()
         await Task.yield()
@@ -509,6 +515,95 @@ final class ScarecrowMacTests: XCTestCase {
             "Couldn’t save notes. Check the recorder and try Save again.")
         XCTAssertTrue(model.annotationNoticeIsError)
         XCTAssertEqual(model.connectionState, .connected)
+    }
+
+    func testAnnotationsUseStableCreateIDsAndTargetUpdatesAndDeletes() async throws {
+        let bridge = FakeBridge()
+        let model = modelWithLiveSession(bridge)
+
+        model.createAnnotation(.notes, text: "First draft")
+        await waitForCommandCount(1, on: bridge)
+        let created = try XCTUnwrap(model.savedAnnotations.first)
+        let create = try XCTUnwrap(bridge.commands.first)
+        XCTAssertEqual(create.name, "note")
+        XCTAssertEqual(create.payload["annotation_id"], created.id.uuidString)
+        XCTAssertEqual(create.payload["source"], "mac")
+        XCTAssertEqual(created.text, "First draft")
+
+        model.updateAnnotation(created, text: "Edited draft")
+        await waitForCommandCount(2, on: bridge)
+        let update = try XCTUnwrap(bridge.commands.last)
+        XCTAssertEqual(update.name, "annotation_update")
+        XCTAssertEqual(update.payload["annotation_id"], created.id.uuidString)
+        XCTAssertNotEqual(update.payload["operation_id"], created.id.uuidString)
+        XCTAssertEqual(update.payload["text"], "Edited draft")
+        XCTAssertEqual(model.savedAnnotations, [created.updating(text: "Edited draft")])
+
+        let edited = try XCTUnwrap(model.savedAnnotations.first)
+        model.deleteAnnotation(edited)
+        await waitForCommandCount(3, on: bridge)
+        let delete = try XCTUnwrap(bridge.commands.last)
+        XCTAssertEqual(delete.name, "annotation_delete")
+        XCTAssertEqual(delete.payload["annotation_id"], created.id.uuidString)
+        XCTAssertNotNil(delete.payload["operation_id"])
+        XCTAssertTrue(model.savedAnnotations.isEmpty)
+    }
+
+    func testAnnotationProjectionDoesNotChangeUntilBridgeSucceeds() async {
+        let bridge = FakeBridge()
+        bridge.commandError = ScarecrowBridgeClientError.commandFailed("socket closed")
+        let model = modelWithLiveSession(bridge)
+
+        model.createAnnotation(.notes, text: "Keep local state durable")
+        await waitForCommandCount(1, on: bridge)
+        XCTAssertTrue(model.savedAnnotations.isEmpty)
+
+        bridge.commandError = nil
+        model.createAnnotation(.notes, text: "Durable item")
+        await waitForCommandCount(2, on: bridge)
+        guard let created = model.savedAnnotations.first else {
+            return XCTFail("the successful command should create one local item")
+        }
+
+        bridge.commandError = ScarecrowBridgeClientError.commandFailed("socket closed")
+        model.updateAnnotation(created, text: "Should not replace")
+        await waitForCommandCount(3, on: bridge)
+        XCTAssertEqual(model.savedAnnotations, [created])
+        model.deleteAnnotation(created)
+        await waitForCommandCount(4, on: bridge)
+        XCTAssertEqual(model.savedAnnotations, [created])
+    }
+
+    func testAnnotationPaneCategoryStateAndMomentFlagsRemainAvailable() async throws {
+        var pane = ScarecrowMacAnnotationPaneState()
+        pane.open(.name)
+        XCTAssertEqual(pane.selectedCategory, .name)
+        pane.close()
+        XCTAssertNil(pane.selectedCategory)
+        pane.open(.speakers)
+        XCTAssertEqual(pane.selectedCategory, .speakers)
+        XCTAssertTrue(ScarecrowMacAnnotationCategory.context.flagsMomentWhenEmpty)
+        XCTAssertTrue(ScarecrowMacAnnotationCategory.task.flagsMomentWhenEmpty)
+        XCTAssertFalse(ScarecrowMacAnnotationCategory.notes.flagsMomentWhenEmpty)
+
+        let bridge = FakeBridge()
+        let model = modelWithLiveSession(bridge)
+        model.createAnnotation(.context, text: "")
+        await waitForCommandCount(1, on: bridge)
+        XCTAssertEqual(bridge.commands.last?.name, "context")
+        XCTAssertEqual(bridge.commands.last?.payload["text"], "")
+        model.createAnnotation(.task, text: "")
+        await waitForCommandCount(2, on: bridge)
+        XCTAssertEqual(bridge.commands.last?.name, "task")
+        XCTAssertEqual(bridge.commands.last?.payload["text"], "")
+
+        bridge.emit(.init(
+            name: "capabilities", state: nil, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            capabilities: ["speaker_recall"]))
+        model.recallSpeakers()
+        await waitForCommandCount(3, on: bridge)
+        XCTAssertEqual(bridge.commands.last?.name, "speaker_recall")
     }
 
     func testRetryConnectionDisconnectsBeforeConnecting() async {

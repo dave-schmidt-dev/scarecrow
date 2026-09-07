@@ -24,8 +24,8 @@ def capture_section(source: str) -> str:
 
 
 def annotation_section(source: str) -> str:
-    """Return annotation-editor behavior, including the session-name path."""
-    start = source.index("private enum ScarecrowMacAnnotationEditor")
+    """Return annotation pane behavior and durable annotation model."""
+    start = source.index("public enum ScarecrowMacAnnotationCategory")
     end = source.index("    private func formatElapsed")
     return source[start:end]
 
@@ -195,7 +195,7 @@ def test_idle_capture_control_labels_do_not_use_caption_type() -> None:
     utility_end = source.index("    private var audioControlStrip", utility_start)
     utility = source[utility_start:utility_end]
     gauge_start = source.index("    private func levelGauge")
-    gauge_end = source.index("    private func annotationEditorSheet", gauge_start)
+    gauge_end = source.index("    private var annotationPaneView", gauge_start)
     gauge = source[gauge_start:gauge_end]
 
     assert ".font(.caption)" not in utility
@@ -235,69 +235,36 @@ def test_text_size_is_persisted_and_applied_once_for_every_destination() -> None
     assert 'accessibilityIdentifier("scarecrow.settings.textSize")' in source
 
 
-def test_annotation_editors_say_what_they_are_for_and_show_what_was_saved() -> None:
-    """Each editor carries purpose, prompt, format and this session's entries.
-
-    The owner opened Context, Task, Speakers and Notes and got an unlabelled
-    text box in every case, with no way to tell them apart or to see that an
-    earlier save had landed.
-    """
+def test_annotation_pane_is_persistent_and_has_the_required_controls() -> None:
+    """Capture keeps annotation list/detail controls in its reachable layout."""
     source = MAC_SOURCE.read_text()
+    capture = capture_section(source)
     annotation = annotation_section(source)
 
-    # Purpose, prompt and saved-entry label exist for every editor, so no case
-    # can be added later without copy.
-    for field in (
-        "var purpose: String",
-        "var prompt: String",
-        "var savedLabel: String",
+    assert "annotationEditorSheet" not in source
+    assert ".sheet(item: $annotation" not in source
+    assert "annotationPaneView" in capture
+    for identifier in (
+        "scarecrow.annotation-pane",
+        "scarecrow.annotation-pane.list",
+        "scarecrow.annotation-pane.detail",
+        "scarecrow.annotation-pane.add",
+        "scarecrow.annotation-pane.editor",
+        "scarecrow.annotation-pane.save",
+        "scarecrow.annotation-pane.delete",
+        "scarecrow.annotation-pane.close",
+        "scarecrow.annotation-pane.category",
+        "scarecrow.annotation-pane.empty",
+        "scarecrow.annotation-pane.error",
     ):
-        assert field in annotation
-        block = annotation[annotation.index(field) :]
-        block = block[: block.index("\n    }")]
-        for case in (".context", ".task", ".speakers", ".notes", ".name"):
-            assert f"case {case}:" in block or f"case {case}," in block
-
-    # Speakers is the only field with a grammar, and the hint states it. The
-    # parser itself stays in scarecrow/diarizer.py -- the confirmation the owner
-    # reads comes back on the event lane, from the code that will diarize.
-    assert "var formatHint: String?" in annotation
-    assert "mic:Dave sys:Mike,Justin" in annotation
-    assert 'accessibilityIdentifier("scarecrow.annotation.formatHint")' in annotation
-
-    sheet_start = source.index("    private func annotationEditorSheet(")
-    sheet_end = source.index("    private func annotationHistory(")
-    sheet = source[sheet_start:sheet_end]
-    assert "model.savedAnnotations.filter { $0.command == editor.command }" in sheet
-    assert 'accessibilityIdentifier("scarecrow.annotation.purpose")' in sheet
-    assert 'accessibilityIdentifier("scarecrow.annotation.count")' in sheet
-    assert "annotationHistory(editor, saved: saved)" in sheet
-    # TextEditor has no placeholder of its own; the overlay is what stops it
-    # rendering as an empty box.
-    assert "if isDraftEmpty {" in sheet
-    assert "Text(editor.prompt)" in sheet
-
-    history_start = source.index("    private func annotationHistory(")
-    history = source[history_start : source.index("    private func annotationDraft(")]
-    assert 'Text("Nothing saved yet this session.")' in history
-    assert "ForEach(saved.reversed())" in history
-    assert 'Text(entry.text.isEmpty ? "moment flagged" : entry.text)' in history
-
-    # The store itself: appended only on a confirmed save, cleared with the
-    # transcript so one session never shows another's entries.
-    assert "public struct ScarecrowMacSavedAnnotation" in source
-    assert "var savedAnnotations: [ScarecrowMacSavedAnnotation] = []" in source
-    assert "transcriptLines = []\n        savedAnnotations = []" in source
-    appended = (
-        "savedAnnotations.append(\n"
-        "                    .init(command: kind.command, text: payloadValue,"
-        " elapsed: elapsed))"
-    )
-    assert appended in source
+        assert identifier in annotation
+    assert "List(selection: $selectedAnnotationID)" in annotation
+    assert "TextEditor(text: $annotationDraft)" in annotation
+    assert "confirmsAnnotationDelete" in annotation
 
 
-def test_name_is_the_fifth_metadata_editor_and_submits_when_active() -> None:
-    """Name follows the existing metadata workflow and retains the start payload."""
+def test_annotation_pane_preserves_category_behavior_and_readable_guidance() -> None:
+    """All utility categories remain reachable without caption-sized explanations."""
     source = MAC_SOURCE.read_text()
     annotation = annotation_section(source)
     utility = source[
@@ -306,61 +273,42 @@ def test_name_is_the_fifth_metadata_editor_and_submits_when_active() -> None:
         )
     ]
 
-    assert "case name" in annotation
-    assert 'case .name: return "Name"' in annotation
-    assert "case .name: return model.sessionName" in annotation
-    assert "case .name: return $model.sessionName" in annotation
-    assert "case .name: model.submitName()" in annotation
-    assert 'TextField("Session name (optional)"' not in utility
-    assert "ForEach(ScarecrowMacAnnotationEditor.allCases)" in utility
-    # The placeholder moved onto the editor enum, where every field's prompt now
-    # lives, so an empty box says what belongs in it.
-    assert 'case .name: return "Session name (optional)"' in annotation
+    assert "ForEach(ScarecrowMacAnnotationCategory.allCases)" in utility
+    assert "openAnnotationPane(category)" in utility
+    for case in (".context", ".task", ".speakers", ".notes", ".name"):
+        assert f"case {case}:" in annotation
     assert (
-        "TextField(editor.prompt, text: annotationBinding(for: editor))" in annotation
+        "var flagsMomentWhenEmpty: Bool { self == .task || self == .context }"
+        in annotation
     )
-    assert '.accessibilityIdentifier("session-name")' in annotation
-    empty_name_submit = (
-        "let canSubmit = editor == .name || isMomentFlagEditor || !isDraftEmpty"
-    )
-    assert empty_name_submit in annotation
-    assert "TextEditor(text: annotationBinding(for: editor))" in annotation
-    optional_name_payload = (
-        'let payload = sessionName.isEmpty ? [:] : ["session_name": sessionName]'
-    )
-    assert optional_name_payload in source
-    active_recording_guard = (
-        "guard runtimeState == .recording || runtimeState == .paused else { return }"
-    )
-    assert active_recording_guard in source
-    # Awaited, not fire-and-forget: the saved-annotation record is written only
-    # once the recorder has taken the name.
-    assert 'try await bridge.send(command: "name", payload: ["text": value])' in source
+    assert "model.recallSpeakers()" in annotation
+    assert 'accessibilityIdentifier("scarecrow.speaker-recall.button")' in annotation
+    assert ".font(ScarecrowDesign.Typography.body)" in annotation
+    pane_start = source.index("    private var annotationPaneView")
+    pane_end = source.index("    private func formatElapsed", pane_start)
+    pane = source[pane_start:pane_end]
+    assert ".font(.caption)" not in pane
+    assert ".font(.caption2)" not in pane
+    assert "draftCategory" in pane
+    assert "reopeningDraft" in pane
+    assert "startsFreshSession" in source
+    assert "resetAnnotationPaneForSessionBoundary()" in source
 
 
-def test_annotation_editors_use_readable_dynamic_body_text_and_editor_origin() -> None:
-    """Input text and its placeholder share a readable font and first-line origin."""
+def test_annotation_model_uses_durable_ids_and_append_only_mutations() -> None:
+    """The local projection changes only after its matching bridge command succeeds."""
     source = MAC_SOURCE.read_text()
-    sheet_start = source.index("    private func annotationEditorSheet(")
-    sheet_end = source.index("    private func annotationHistory(")
-    sheet = source[sheet_start:sheet_end]
+    model_start = source.index("public final class ScarecrowLocalRecorderViewModel")
+    model_end = source.index("public struct ScarecrowMacRecordingRow", model_start)
+    model = source[model_start:model_end]
 
-    body_font = ".font(ScarecrowDesign.Typography.body)"
-    assert sheet.count(body_font) == 3
-    assert (
-        "TextField(editor.prompt, text: annotationBinding(for: editor))\n"
-        f"                    {body_font}"
-    ) in sheet
-    assert (
-        "TextEditor(text: annotationBinding(for: editor))\n"
-        f"                    {body_font}"
-    ) in sheet
-    assert (
-        f"Text(editor.prompt)\n                                {body_font}"
-    ) in sheet
-
-    placeholder = sheet[sheet.index("Text(editor.prompt)") :]
-    placeholder = placeholder[: placeholder.index(".allowsHitTesting(false)")]
-    assert ".padding(.horizontal, 5)" in placeholder
-    assert ".padding(.top, 0)" in placeholder
-    assert ".padding(.vertical, 8)" not in placeholder
+    assert "public let id: UUID" in source
+    assert '"annotation_id": annotation.id.uuidString' in model
+    assert 'try await bridge.send(command: "annotation_update"' in model
+    assert 'try await bridge.send(command: "annotation_delete"' in model
+    assert '"operation_id": UUID().uuidString' in model
+    assert '"source": annotation.source' in model
+    assert "savedAnnotations.append(annotation)" in model
+    assert "savedAnnotations[index] = updated" in model
+    assert "savedAnnotations.removeAll { $0.id == annotation.id }" in model
+    assert "transcriptLines = []\n        savedAnnotations = []" in model
