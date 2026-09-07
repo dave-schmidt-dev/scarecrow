@@ -3952,8 +3952,8 @@ public struct ScarecrowMacContentView: View {
     /// otherwise sit underneath them. The three buttons end around x=68 on macOS.
     static let trafficLightInset: CGFloat = 78
     /// Align the custom sidebar control with the standard traffic-light centers.
-    /// The brand row is taller than the titlebar controls, leaving it 5pt low.
-    static let trafficLightControlOffset: CGFloat = -5
+    /// The brand row is taller than the titlebar controls, leaving it 12pt low.
+    static let trafficLightControlOffset: CGFloat = -12
     static let sidebarWidth: CGFloat = 208
 
     /// Width of the transcript's time column. Sized for "H:MM:SS" in the

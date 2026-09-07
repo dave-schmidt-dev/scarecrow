@@ -1103,7 +1103,7 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
 
     assert "NavigationSplitView" not in mac
     assert ".safeAreaInset(edge: .bottom" in mac
-    assert "static let trafficLightControlOffset: CGFloat = -5" in mac
+    assert "static let trafficLightControlOffset: CGFloat = -12" in mac
     assert ".offset(y: Self.trafficLightControlOffset)" in mac
     assert mac.index("sidebarToggle") < mac.index('Image("BrandMark")')
     assert '"recording-rail"' in mac
