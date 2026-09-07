@@ -524,6 +524,15 @@ final class ScarecrowMacTests: XCTestCase {
         }
     }
 
+    private func waitForAnnotationMutationToFinish(
+        on model: ScarecrowLocalRecorderViewModel
+    ) async {
+        for _ in 0..<100 {
+            if !model.isAnnotationMutationInFlight { return }
+            await Task.yield()
+        }
+    }
+
     private func waitForPermission(on permission: FakeMicrophonePermission) async {
         for _ in 0..<100 {
             if permission.requestCount == 1 { return }
@@ -601,6 +610,83 @@ final class ScarecrowMacTests: XCTestCase {
         model.deleteAnnotation(created)
         await waitForCommandCount(4, on: bridge)
         XCTAssertEqual(model.savedAnnotations, [created])
+    }
+
+    func testDelayedAnnotationMutationsFenceDuplicatesAndRecoverAfterSuccess() async throws {
+        let bridge = FakeBridge()
+        bridge.delaysCommands = true
+        let model = modelWithLiveSession(bridge)
+
+        model.createAnnotation(.notes, text: "First draft")
+        XCTAssertTrue(model.isAnnotationMutationInFlight)
+        XCTAssertEqual(model.annotationMutationLabel, "Saving…")
+        model.createAnnotation(.notes, text: "Duplicate")
+        await waitForCommandCount(1, on: bridge)
+        XCTAssertEqual(bridge.commands.count, 1)
+        bridge.resumeCommand()
+        await waitForAnnotationMutationToFinish(on: model)
+        XCTAssertFalse(model.isAnnotationMutationInFlight)
+        XCTAssertNil(model.annotationMutationLabel)
+        let created = try XCTUnwrap(model.savedAnnotations.first)
+
+        model.updateAnnotation(created, text: "Edited draft")
+        XCTAssertEqual(model.annotationMutationLabel, "Updating…")
+        model.updateAnnotation(created, text: "Duplicate edit")
+        await waitForCommandCount(2, on: bridge)
+        XCTAssertEqual(bridge.commands.count, 2)
+        bridge.resumeCommand()
+        await waitForAnnotationMutationToFinish(on: model)
+        let edited = try XCTUnwrap(model.savedAnnotations.first)
+        XCTAssertEqual(edited.text, "Edited draft")
+
+        model.deleteAnnotation(edited)
+        XCTAssertEqual(model.annotationMutationLabel, "Deleting…")
+        model.deleteAnnotation(edited)
+        await waitForCommandCount(3, on: bridge)
+        XCTAssertEqual(bridge.commands.count, 3)
+        bridge.resumeCommand()
+        await waitForAnnotationMutationToFinish(on: model)
+        XCTAssertTrue(model.savedAnnotations.isEmpty)
+        XCTAssertFalse(model.isAnnotationMutationInFlight)
+    }
+
+    func testDelayedAnnotationMutationsRecoverAfterEveryFailure() async throws {
+        let bridge = FakeBridge()
+        let model = modelWithLiveSession(bridge)
+        model.createAnnotation(.notes, text: "Durable item")
+        await waitForCommandCount(1, on: bridge)
+        await waitForAnnotationMutationToFinish(on: model)
+        let created = try XCTUnwrap(model.savedAnnotations.first)
+
+        bridge.delaysCommands = true
+        bridge.commandError = ScarecrowBridgeClientError.commandFailed("socket closed")
+
+        model.createAnnotation(.notes, text: "Failed create")
+        model.createAnnotation(.notes, text: "Duplicate create")
+        await waitForCommandCount(2, on: bridge)
+        XCTAssertEqual(bridge.commands.count, 2)
+        bridge.resumeCommand()
+        await waitForAnnotationMutationToFinish(on: model)
+        XCTAssertEqual(model.savedAnnotations, [created])
+
+        model.updateAnnotation(created, text: "Failed update")
+        model.updateAnnotation(created, text: "Duplicate update")
+        await waitForCommandCount(3, on: bridge)
+        XCTAssertEqual(bridge.commands.count, 3)
+        bridge.resumeCommand()
+        await waitForAnnotationMutationToFinish(on: model)
+        XCTAssertEqual(model.savedAnnotations, [created])
+
+        model.deleteAnnotation(created)
+        model.deleteAnnotation(created)
+        await waitForCommandCount(4, on: bridge)
+        XCTAssertEqual(bridge.commands.count, 4)
+        bridge.resumeCommand()
+        await waitForAnnotationMutationToFinish(on: model)
+        XCTAssertEqual(model.savedAnnotations, [created])
+        XCTAssertFalse(model.isAnnotationMutationInFlight)
+        XCTAssertNil(model.annotationMutationLabel)
+        XCTAssertTrue(model.annotationNoticeIsError)
     }
 
     func testAnnotationPaneCategoryStateAndMomentFlagsRemainAvailable() async throws {
@@ -1340,6 +1426,8 @@ private final class FakeBridge: ScarecrowBridgeServing {
     var connectionCalls: [String] = []
     var reconfiguredDirectories: [String] = []
     var commandError: Error?
+    var delaysCommands = false
+    private var commandContinuation: CheckedContinuation<Void, Never>?
 
     func connect() async { connectionCalls.append("connect") }
     func disconnect() { connectionCalls.append("disconnect") }
@@ -1348,7 +1436,17 @@ private final class FakeBridge: ScarecrowBridgeServing {
     }
     func send(command: String, payload: [String: String]) async throws {
         commands.append(.init(name: command, payload: payload))
+        if delaysCommands {
+            await withCheckedContinuation { continuation in
+                commandContinuation = continuation
+            }
+        }
         if let commandError { throw commandError }
+    }
+    func resumeCommand() {
+        let continuation = commandContinuation
+        commandContinuation = nil
+        continuation?.resume()
     }
     func sendDecision(_ request: ScarecrowBridgeDecisionRequest, value: String, accepted: Bool, note: String?) async throws {
         decisions.append(.init(request: request, value: value, accepted: accepted, note: note))

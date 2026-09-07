@@ -543,7 +543,10 @@ session history; the active projection feeds summaries, task review, reports,
 speaker recall, and the pending recording name. Editing preserves the original
 creation timestamp and source, while deleting removes the item from those
 derived views without erasing its audit history. Legacy notes without IDs remain
-readable and are intentionally immutable.
+readable and are intentionally immutable. While a create, edit, or delete is
+waiting for recorder acknowledgement, the pane shows Saving, Updating, or
+Deleting progress and disables annotation mutations so one click produces one
+append-only operation.
 
 When no recording is active, an annotation utility shows a `Start a recording`
 alert explaining that annotations attach to the active recording; the pane

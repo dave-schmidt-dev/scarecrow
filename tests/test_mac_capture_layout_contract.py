@@ -313,8 +313,11 @@ def test_annotation_pane_stays_closed_without_an_active_session() -> None:
     )
     assert 'Text("Annotations are attached to the active recording.")' in source
     assert "|| state == .processing" in source
-    assert annotation.count(".disabled(!model.canAnnotate)") == 5
-    assert ".disabled(!model.canAnnotate || (!isNew && isEmpty))" in annotation
+    busy_disabled = (
+        ".disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)"
+    )
+    assert annotation.count(busy_disabled) == 5
+    assert "|| model.isAnnotationMutationInFlight" in annotation
     assert (
         "if model.canAnnotate && category.flagsMomentWhenEmpty && isNew" in annotation
     )
@@ -337,3 +340,34 @@ def test_annotation_model_uses_durable_ids_and_append_only_mutations() -> None:
     assert "savedAnnotations[index] = updated" in model
     assert "savedAnnotations.removeAll { $0.id == annotation.id }" in model
     assert "transcriptLines = []\n        savedAnnotations = []" in model
+
+
+def test_annotation_mutations_show_progress_and_disable_every_mutation_control() -> (
+    None
+):
+    """One model-owned busy state fences commands and every pane mutation control."""
+    source = MAC_SOURCE.read_text()
+    annotation = annotation_section(source)
+    model_start = source.index("public final class ScarecrowLocalRecorderViewModel")
+    model_end = source.index("public struct ScarecrowMacRecordingRow", model_start)
+    model = source[model_start:model_end]
+
+    assert "@Published public private(set) var isAnnotationMutationInFlight" in model
+    assert "@Published public private(set) var annotationMutationLabel" in model
+    assert 'guard beginAnnotationMutation(label: "Saving…") else { return }' in model
+    assert 'guard beginAnnotationMutation(label: "Updating…") else { return }' in model
+    assert 'guard beginAnnotationMutation(label: "Deleting…") else { return }' in model
+    assert model.count("defer { finishAnnotationMutation() }") == 3
+    assert "guard !isAnnotationMutationInFlight else { return false }" in model
+
+    assert "if let label = model.annotationMutationLabel" in annotation
+    assert "ProgressView().controlSize(.small)" in annotation
+    assert 'accessibilityIdentifier("scarecrow.annotation-pane.progress")' in annotation
+    assert (
+        annotation.count(
+            ".disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)"
+        )
+        == 5
+    )
+    assert annotation.count(".disabled(model.isAnnotationMutationInFlight)") >= 3
+    assert "|| model.isAnnotationMutationInFlight" in annotation

@@ -1007,6 +1007,8 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public private(set) var errorMessage: String?
     @Published public private(set) var annotationNotice: String?
     @Published public private(set) var annotationNoticeIsError = false
+    @Published public private(set) var isAnnotationMutationInFlight = false
+    @Published public private(set) var annotationMutationLabel: String?
     /// Annotations saved since this session started, oldest first.
     @Published public private(set) var savedAnnotations: [ScarecrowMacSavedAnnotation] = []
     @Published public private(set) var isRetrying = false
@@ -1319,6 +1321,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         guard runtimeState == .recording || runtimeState == .paused else { return }
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty || category.flagsMomentWhenEmpty else { return }
+        guard beginAnnotationMutation(label: "Saving…") else { return }
         annotationNotice = nil
         let payloadValue = value.isEmpty ? "" : value
         let annotation = ScarecrowMacSavedAnnotation(
@@ -1327,6 +1330,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             elapsed: elapsed,
             source: "mac")
         Task {
+            defer { finishAnnotationMutation() }
             do {
                 try await bridge.send(command: category.command, payload: [
                     "annotation_id": annotation.id.uuidString,
@@ -1353,9 +1357,11 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     ) {
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return }
+        guard beginAnnotationMutation(label: "Updating…") else { return }
         annotationNotice = nil
         let updated = annotation.updating(text: value)
         Task {
+            defer { finishAnnotationMutation() }
             do {
                 try await bridge.send(command: "annotation_update", payload: [
                     "annotation_id": annotation.id.uuidString,
@@ -1381,8 +1387,10 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         _ annotation: ScarecrowMacSavedAnnotation,
         onSuccess: @escaping @MainActor () -> Void = {}
     ) {
+        guard beginAnnotationMutation(label: "Deleting…") else { return }
         annotationNotice = nil
         Task {
+            defer { finishAnnotationMutation() }
             do {
                 try await bridge.send(command: "annotation_delete", payload: [
                     "annotation_id": annotation.id.uuidString,
@@ -1399,6 +1407,18 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
                 record(error)
             }
         }
+    }
+
+    private func beginAnnotationMutation(label: String) -> Bool {
+        guard !isAnnotationMutationInFlight else { return false }
+        isAnnotationMutationInFlight = true
+        annotationMutationLabel = label
+        return true
+    }
+
+    private func finishAnnotationMutation() {
+        isAnnotationMutationInFlight = false
+        annotationMutationLabel = nil
     }
 
     private func command(
@@ -4004,6 +4024,7 @@ public struct ScarecrowMacContentView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(category.title)
                 .accessibilityIdentifier("annotation-\(category.rawValue)")
+                .disabled(model.isAnnotationMutationInFlight)
             }
         }
         .fixedSize(horizontal: true, vertical: false)
@@ -4445,7 +4466,7 @@ public struct ScarecrowMacContentView: View {
                     Image(systemName: "plus")
                 }
                 .buttonStyle(.plain)
-                .disabled(!model.canAnnotate)
+                .disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)
                 .accessibilityLabel("New annotation")
                 .accessibilityIdentifier("scarecrow.annotation-pane.add")
             }
@@ -4496,10 +4517,12 @@ public struct ScarecrowMacContentView: View {
                     }
                 }
                 .pickerStyle(.menu)
+                .disabled(model.isAnnotationMutationInFlight)
                 .accessibilityIdentifier("scarecrow.annotation-pane.category")
                 Spacer()
                 Button("Close") { annotationPane.close() }
                     .buttonStyle(.plain)
+                    .disabled(model.isAnnotationMutationInFlight)
                     .accessibilityIdentifier("scarecrow.annotation-pane.close")
             }
             Text(category.purpose)
@@ -4535,7 +4558,7 @@ public struct ScarecrowMacContentView: View {
                 TextField(category.prompt, text: $annotationDraft)
                     .font(ScarecrowDesign.Typography.body)
                     .textFieldStyle(.roundedBorder)
-                    .disabled(!model.canAnnotate)
+                    .disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)
                     .accessibilityIdentifier("scarecrow.annotation-pane.editor")
             } else {
                 TextEditor(text: $annotationDraft)
@@ -4551,7 +4574,7 @@ public struct ScarecrowMacContentView: View {
                                 .allowsHitTesting(false)
                         }
                     }
-                    .disabled(!model.canAnnotate)
+                    .disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)
                     .accessibilityLabel("\(category.title) editor")
                     .accessibilityIdentifier("scarecrow.annotation-pane.editor")
             }
@@ -4570,25 +4593,37 @@ public struct ScarecrowMacContentView: View {
                 annotationStatusNotice(notice, isError: true)
                     .accessibilityIdentifier("scarecrow.annotation-pane.error")
             }
+            if let label = model.annotationMutationLabel {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(label)
+                        .font(.callout)
+                        .foregroundStyle(Color.scarecrowTextSecondary)
+                }
+                .accessibilityIdentifier("scarecrow.annotation-pane.progress")
+            }
             Spacer(minLength: 0)
             HStack {
                 if category == .speakers && model.supportsSpeakerRecall {
                     Button("Recall") { model.recallSpeakers() }
                         .buttonStyle(.bordered)
-                        .disabled(!model.canAnnotate)
+                        .disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)
                         .accessibilityIdentifier("scarecrow.speaker-recall.button")
                 }
                 Spacer()
                 if selected != nil {
                     Button("Delete", role: .destructive) { confirmsAnnotationDelete = true }
                         .buttonStyle(.bordered)
-                        .disabled(!model.canAnnotate)
+                        .disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)
                         .accessibilityIdentifier("scarecrow.annotation-pane.delete")
                 }
                 Button(isNew && category.flagsMomentWhenEmpty && isEmpty ? "Flag This Moment" : "Save") {
                     saveAnnotation(category, selected: selected)
                 }
-                .disabled(!model.canAnnotate || (!isNew && isEmpty))
+                .disabled(
+                    !model.canAnnotate
+                        || model.isAnnotationMutationInFlight
+                        || (!isNew && isEmpty))
                 .buttonStyle(.borderedProminent)
                 .accessibilityIdentifier("scarecrow.annotation-pane.save")
             }

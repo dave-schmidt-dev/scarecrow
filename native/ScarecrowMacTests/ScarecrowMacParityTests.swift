@@ -4,6 +4,15 @@ import ScarecrowMac
 
 @MainActor
 final class ScarecrowMacParityTests: XCTestCase {
+    private func waitForAnnotationMutation(
+        on model: ScarecrowLocalRecorderViewModel
+    ) async {
+        for _ in 0..<100 {
+            if !model.isAnnotationMutationInFlight { return }
+            await Task.yield()
+        }
+    }
+
     func testNegotiatedControlsInventoryMuteGainFlushAndSwitchRoundTrip() async throws {
         let bridge = ParityBridge()
         let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
@@ -207,7 +216,9 @@ final class ScarecrowMacParityTests: XCTestCase {
         model.sessionName = ""
 
         model.submitTask()
+        await waitForAnnotationMutation(on: model)
         model.submitContext()
+        await waitForAnnotationMutation(on: model)
         model.submitNote()
         model.submitSpeakerHints()
         model.submitName()
@@ -232,8 +243,11 @@ final class ScarecrowMacParityTests: XCTestCase {
         model.speakerHints = "Alice, Bob"
         model.sessionName = "Meeting 1"
         model.submitNote()
+        await waitForAnnotationMutation(on: model)
         model.submitSpeakerHints()
+        await waitForAnnotationMutation(on: model)
         model.submitName()
+        await waitForAnnotationMutation(on: model)
 
         try await Task.sleep(for: .milliseconds(40))
 
