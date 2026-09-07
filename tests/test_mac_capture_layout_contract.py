@@ -295,8 +295,8 @@ def test_annotation_pane_preserves_category_behavior_and_readable_guidance() -> 
     assert "resetAnnotationPaneForSessionBoundary()" in source
 
 
-def test_annotation_pane_disables_mutations_without_an_active_session() -> None:
-    """Idle and processing panes explain why annotations cannot be saved."""
+def test_annotation_pane_stays_closed_without_an_active_session() -> None:
+    """Idle annotation actions show an alert instead of opening the pane."""
     source = MAC_SOURCE.read_text()
     annotation = annotation_section(source)
 
@@ -304,8 +304,15 @@ def test_annotation_pane_disables_mutations_without_an_active_session() -> None:
         "public var canAnnotate: Bool { runtimeState == .recording "
         "|| runtimeState == .paused }" in source
     )
-    assert 'Text("Start a recording to add annotations.")' in annotation
-    assert 'accessibilityIdentifier("scarecrow.annotation-pane.inactive")' in annotation
+    assert "guard model.canAnnotate else {" in annotation
+    assert "annotationPane.close()" in annotation
+    assert "showsInactiveAnnotationAlert = true" in annotation
+    assert (
+        '.alert("Start a recording", isPresented: $showsInactiveAnnotationAlert)'
+        in source
+    )
+    assert 'Text("Annotations are attached to the active recording.")' in source
+    assert "|| state == .processing" in source
     assert annotation.count(".disabled(!model.canAnnotate)") == 5
     assert ".disabled(!model.canAnnotate || (!isNew && isEmpty))" in annotation
     assert (

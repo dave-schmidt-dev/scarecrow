@@ -545,10 +545,10 @@ creation timestamp and source, while deleting removes the item from those
 derived views without erasing its audit history. Legacy notes without IDs remain
 readable and are intentionally immutable.
 
-The annotation pane is read-only when no recording is active and while the
-runtime is processing. It says `Start a recording to add annotations.` and
-disables its editor, New, Save/Flag, Delete, and Recall controls. Recording and
-paused states keep those controls available.
+When no recording is active, an annotation utility shows a `Start a recording`
+alert explaining that annotations attach to the active recording; the pane
+stays closed. Entering processing also closes an open pane. Recording and paused
+states keep the annotation workspace available.
 
 The Mac Recordings catalog opens saved Transcript and Summary artifacts inside
 the app with bounded loading and visible failure state. Saved summaries are

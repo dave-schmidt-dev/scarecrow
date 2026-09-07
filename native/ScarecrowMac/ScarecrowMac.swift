@@ -2994,6 +2994,7 @@ public struct ScarecrowMacContentView: View {
     @State private var annotationDraft = ""
     @State private var draftCategory: ScarecrowMacAnnotationCategory?
     @State private var confirmsAnnotationDelete = false
+    @State private var showsInactiveAnnotationAlert = false
     @State private var artifactViewer: ScarecrowMacArtifactViewerSelection?
     @State private var recordingsDirectory: URL
     @State private var shareExporter: ScarecrowMacShareExporter
@@ -3065,7 +3066,10 @@ public struct ScarecrowMacContentView: View {
             let startsFreshSession = state == .recording
                 && previous != .recording
                 && previous != .paused
-            if startsFreshSession || [.idle, .stopped, .discarded].contains(state) {
+            if startsFreshSession
+                || state == .processing
+                || [.idle, .stopped, .discarded].contains(state)
+            {
                 resetAnnotationPaneForSessionBoundary()
             }
         }
@@ -3121,6 +3125,11 @@ public struct ScarecrowMacContentView: View {
                 Button("Done") { sharedAudio = nil }
             }
             .padding(24)
+        }
+        .alert("Start a recording", isPresented: $showsInactiveAnnotationAlert) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Annotations are attached to the active recording.")
         }
         .alert("Delete annotation?", isPresented: $confirmsAnnotationDelete) {
             Button("Keep", role: .cancel) {}
@@ -4498,13 +4507,6 @@ public struct ScarecrowMacContentView: View {
                 .foregroundStyle(Color.scarecrowTextSecondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("scarecrow.annotation-pane.guidance")
-            if !model.canAnnotate {
-                Text("Start a recording to add annotations.")
-                    .font(ScarecrowDesign.Typography.body)
-                    .foregroundStyle(Color.scarecrowTextSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("scarecrow.annotation-pane.inactive")
-            }
             if let hint = category.formatHint {
                 Text(hint)
                     .font(.callout.monospaced())
@@ -4603,6 +4605,11 @@ public struct ScarecrowMacContentView: View {
     }
 
     private func openAnnotationPane(_ category: ScarecrowMacAnnotationCategory) {
+        guard model.canAnnotate else {
+            annotationPane.close()
+            showsInactiveAnnotationAlert = true
+            return
+        }
         let reopeningDraft = annotationPane.selectedCategory == nil && draftCategory == category
         annotationPane.open(category)
         guard !reopeningDraft else { return }
@@ -4657,6 +4664,7 @@ public struct ScarecrowMacContentView: View {
         annotationDraft = ""
         draftCategory = nil
         confirmsAnnotationDelete = false
+        showsInactiveAnnotationAlert = false
     }
 
     private func formatElapsed(_ value: Double) -> String {
