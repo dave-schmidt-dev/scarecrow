@@ -1105,7 +1105,41 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert ".safeAreaInset(edge: .bottom" in mac
     assert "static let trafficLightControlOffset: CGFloat = -12" in mac
     assert ".offset(y: Self.trafficLightControlOffset)" in mac
-    assert mac.index("sidebarToggle") < mac.index('Image("BrandMark")')
+    switcher = mac[
+        mac.index("    private var destinationSwitcher: some View") : mac.index(
+            "    private var sidebarToggle: some View"
+        )
+    ]
+    assert "HStack(spacing: 0)" in switcher
+    expanded_header = switcher[
+        switcher.index("if sidebarExpanded {") : switcher.index("if !sidebarExpanded {")
+    ]
+    assert "sidebarToggle" in expanded_header
+    assert (
+        "Spacer(minLength: ScarecrowMacContentView.trafficLightInset)"
+        in expanded_header
+    )
+    assert ".padding(.trailing, 10)" in expanded_header
+    assert ".frame(width: Self.sidebarWidth, alignment: .trailing)" in expanded_header
+    assert expanded_header.index(".padding(.trailing, 10)") < expanded_header.index(
+        ".frame(width: Self.sidebarWidth"
+    )
+    assert "Rectangle()" in expanded_header
+    assert ".frame(width: 1)" in expanded_header
+    assert expanded_header.index("sidebarToggle") < expanded_header.index(
+        ".frame(width: Self.sidebarWidth"
+    )
+    collapsed_header = switcher[switcher.index("if !sidebarExpanded {") :]
+    assert "sidebarToggle" in collapsed_header
+    assert collapsed_header.index("sidebarToggle") < collapsed_header.index(
+        'Image("BrandMark")'
+    )
+    assert (
+        ".padding(.leading, ScarecrowMacContentView.trafficLightInset)"
+        in collapsed_header
+    )
+    assert "destinationSidebar" in mac
+    assert ".frame(width: Self.sidebarWidth, alignment: .topLeading)" in mac
     assert '"recording-rail"' in mac
     assert 'accessibilityIdentifier: "scarecrow.captureRing"' in mac
     assert "destination.navigationIdentifier" in mac

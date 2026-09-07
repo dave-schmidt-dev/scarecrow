@@ -3034,9 +3034,24 @@ public struct ScarecrowMacContentView: View {
     }
 
     private var destinationSwitcher: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 0) {
+            if sidebarExpanded {
+                HStack(spacing: 0) {
+                    Spacer(minLength: ScarecrowMacContentView.trafficLightInset)
+                    sidebarToggle
+                }
+                .padding(.trailing, 10)
+                .frame(width: Self.sidebarWidth, alignment: .trailing)
+                Rectangle()
+                    .fill(Color.scarecrowBorder)
+                    .frame(width: 1)
+            }
+
             HStack(spacing: 10) {
-                sidebarToggle
+                if !sidebarExpanded {
+                    sidebarToggle
+                        .padding(.leading, ScarecrowMacContentView.trafficLightInset)
+                }
                 Image("BrandMark")
                     .resizable()
                     .scaledToFit()
@@ -3061,7 +3076,6 @@ public struct ScarecrowMacContentView: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .accessibilityIdentifier("scarecrow.header.recorderStatus")
         }
-        .padding(.leading, ScarecrowMacContentView.trafficLightInset)
         .padding(.trailing, 16)
         .padding(.vertical, 10)
         .background(Color.scarecrowSurface)
@@ -3074,8 +3088,8 @@ public struct ScarecrowMacContentView: View {
     ///
     /// The window runs with a hidden title bar and no toolbar -- an empty
     /// toolbar band was rejected once already, and hiding the band takes the
-    /// close/minimize/zoom buttons with it -- so the toggle lives in the header
-    /// beside the brand instead of in the system's sidebar-toggle slot.
+    /// close/minimize/zoom buttons with it -- so the toggle lives in the
+    /// expanded sidebar header or beside the brand when collapsed.
     private var sidebarToggle: some View {
         Button {
             withAnimation(.easeInOut(duration: 0.16)) { sidebarExpanded.toggle() }
