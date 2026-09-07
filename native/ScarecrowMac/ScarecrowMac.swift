@@ -4370,20 +4370,26 @@ public struct ScarecrowMacContentView: View {
             }
             if editor == .name {
                 TextField(editor.prompt, text: annotationBinding(for: editor))
+                    .font(ScarecrowDesign.Typography.body)
                     .textFieldStyle(.roundedBorder)
                     .frame(minWidth: 360)
                     .accessibilityIdentifier("session-name")
             } else {
                 TextEditor(text: annotationBinding(for: editor))
+                    .font(ScarecrowDesign.Typography.body)
                     .frame(minWidth: 360, minHeight: 150)
                     .overlay(alignment: .topLeading) {
                         // TextEditor has no placeholder of its own, and an empty
                         // one is exactly what read as a box with no purpose.
                         if isDraftEmpty {
                             Text(editor.prompt)
+                                .font(ScarecrowDesign.Typography.body)
                                 .foregroundStyle(Color.scarecrowTextSecondary)
                                 .padding(.horizontal, 5)
-                                .padding(.vertical, 8)
+                                // TextEditor starts its first line at the top
+                                // edge on macOS; do not push the prompt below
+                                // the insertion cursor.
+                                .padding(.top, 0)
                                 .allowsHitTesting(false)
                         }
                     }

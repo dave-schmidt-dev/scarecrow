@@ -336,3 +336,31 @@ def test_name_is_the_fifth_metadata_editor_and_submits_when_active() -> None:
     # Awaited, not fire-and-forget: the saved-annotation record is written only
     # once the recorder has taken the name.
     assert 'try await bridge.send(command: "name", payload: ["text": value])' in source
+
+
+def test_annotation_editors_use_readable_dynamic_body_text_and_editor_origin() -> None:
+    """Input text and its placeholder share a readable font and first-line origin."""
+    source = MAC_SOURCE.read_text()
+    sheet_start = source.index("    private func annotationEditorSheet(")
+    sheet_end = source.index("    private func annotationHistory(")
+    sheet = source[sheet_start:sheet_end]
+
+    body_font = ".font(ScarecrowDesign.Typography.body)"
+    assert sheet.count(body_font) == 3
+    assert (
+        "TextField(editor.prompt, text: annotationBinding(for: editor))\n"
+        f"                    {body_font}"
+    ) in sheet
+    assert (
+        "TextEditor(text: annotationBinding(for: editor))\n"
+        f"                    {body_font}"
+    ) in sheet
+    assert (
+        f"Text(editor.prompt)\n                                {body_font}"
+    ) in sheet
+
+    placeholder = sheet[sheet.index("Text(editor.prompt)") :]
+    placeholder = placeholder[: placeholder.index(".allowsHitTesting(false)")]
+    assert ".padding(.horizontal, 5)" in placeholder
+    assert ".padding(.top, 0)" in placeholder
+    assert ".padding(.vertical, 8)" not in placeholder
