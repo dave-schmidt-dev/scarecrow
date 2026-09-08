@@ -1380,7 +1380,7 @@ def test_debug_is_requested_by_flag_or_environment(monkeypatch) -> None:
     monkeypatch.delenv("SCARECROW_DEBUG", raising=False)
     assert native_bridge_module._debug_requested(False) is False
     assert native_bridge_module._debug_requested(True) is True
-    for falsey in ("", "0", "false", "no"):
+    for falsey in ("", "0", "false", "no", "off"):
         monkeypatch.setenv("SCARECROW_DEBUG", falsey)
         assert native_bridge_module._debug_requested(False) is False, falsey
     monkeypatch.setenv("SCARECROW_DEBUG", "1")

@@ -98,7 +98,10 @@ def _debug_requested(argv_debug: bool) -> bool:
     if argv_debug:
         return True
     value = os.environ.get("SCARECROW_DEBUG", "").strip().lower()
-    return value not in ("", "0", "false", "no")
+    # Same falsey vocabulary as config.py's boolean variables, minus the raise:
+    # an unparsable value here costs log verbosity, not a bridge that refuses
+    # to serve.
+    return value not in ("", "0", "false", "no", "off")
 
 
 BRIDGE_PROTOCOL = "scarecrow.native.bridge"
