@@ -724,7 +724,7 @@ If the mic fails to open, grant Terminal or iTerm2 microphone access:
 
 Detailed error output is written to `.logs/scarecrow.log`. Check this file if Scarecrow exits unexpectedly or transcription stops producing output. On first migration from the legacy `~/.cache/scarecrow/debug.log*` location, the full rotation is copied into `.logs/` and every source is left in place.
 
-The Mac app runs its Python half as a separate bridge process whose stderr the app discards, so it writes its own logs: `.logs/scarecrow-bridge.log` (the worker, which owns capture) and `.logs/scarecrow-bridge-supervisor.log`. They are separate files because two rotating handlers on one path race on rotation. WARNING and above are always recorded; set `SCARECROW_DEBUG=1` in the app's environment (or pass `--debug` when running the bridge directly) to add the verbose watchdog lines — a GUI launch has no command line of its own, so the environment variable is the only channel.
+The Mac app runs its Python half as a separate bridge process whose stderr the app discards, so it writes its own logs: `.logs/scarecrow-bridge.log` (the worker, which owns capture) and `.logs/scarecrow-bridge-supervisor.log`. They are separate files because two rotating handlers on one path race on rotation. WARNING and above are always recorded; set `SCARECROW_DEBUG=1` in the app's environment (or pass `--debug` when running the bridge directly) to add the verbose watchdog lines — a GUI launch has no command line of its own, so the environment variable is the only channel. `SCARECROW_DEBUG=1 ./scripts/build_install_mac_app.sh` forwards it to the launch, so an attended debug session still starts the app the way a Dock click does.
 
 ## Architecture
 

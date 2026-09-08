@@ -84,6 +84,25 @@ def test_happy_path_builds_installs_then_launches_and_cleans(tmp_path: Path) -> 
     assert_clean(tmp_path)
 
 
+def test_debug_launch_forwards_the_environment_to_the_gui_app(
+    tmp_path: Path,
+) -> None:
+    """A Dock-equivalent launch is the only launch worth debugging.
+
+    The bridge takes its debug flag from the environment because a GUI launch
+    has no command line, so an attended --debug session that ran the binary by
+    path would be testing a launch the user never performs.
+    """
+    env = environment(tmp_path)
+    env["SCARECROW_DEBUG"] = "1"
+
+    result = run_wrapper(env)
+
+    assert result.returncode == 0, result.stderr
+    calls = (tmp_path / "calls.log").read_text().splitlines()
+    assert calls[2] == ("open -b com.zerodelta.scarecrow.mac --env SCARECROW_DEBUG=1")
+
+
 def test_build_failure_prevents_install_and_launch(tmp_path: Path) -> None:
     result = run_wrapper(environment(tmp_path, build_exit=7))
 

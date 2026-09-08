@@ -96,5 +96,14 @@ SCARECROW_USER_TEMP_ROOT="$candidate_root/.skip-user-temp" \
 status 'install complete'
 
 status 'launch canonical'
-"$open_command" -b com.zerodelta.scarecrow.mac
+# A GUI launch has no command line of its own, so the environment variable is
+# the only way to ask the bridge for debug logging. Forward it when set rather
+# than making an attended --debug session launch the binary by path, which
+# would prove nothing about what a Dock click resolves to.
+if [[ -n "${SCARECROW_DEBUG:-}" ]]; then
+  status 'launch debug'
+  "$open_command" -b com.zerodelta.scarecrow.mac --env "SCARECROW_DEBUG=$SCARECROW_DEBUG"
+else
+  "$open_command" -b com.zerodelta.scarecrow.mac
+fi
 status 'complete'
