@@ -26,6 +26,12 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
+from scarecrow.aec_recovery import (
+    AECObservation,
+    AECRecoveryDecision,
+    AECRecoveryOutcome,
+    AECRecoveryPolicy,
+)
 from scarecrow.annotations import active_annotations, project_annotations
 
 log = logging.getLogger(__name__)
@@ -578,9 +584,12 @@ class ScarecrowHeadlessCaptureOwner:
         # pause (which freezes ``elapsed`` while wall time keeps running).
         self._session_started_at = 0.0
         self._elapsed = 0
-        self._next_recovery = 0.0
-        self._recovery_attempts = 0
-        self._recovery_abandoned = False
+        self._aec_policy = AECRecoveryPolicy()
+        # Last reading of the RAW mic's health, published by
+        # _monitor_capture_liveness. Recovery needs it to tell an idle
+        # aggregate from a dead one, and _progress_health is not idempotent
+        # (it emits incidents), so the value is cached rather than recomputed.
+        self._raw_mic_healthy: bool | None = None
         self._last_meter = 0.0
         self._segment = 1
         self._rebuild_guard = RebuildGenerationGuard()
@@ -1239,6 +1248,7 @@ class ScarecrowHeadlessCaptureOwner:
             mic_muted = self._mic_muted
             sys_muted = self._sys_muted
         raw_healthy = self._progress_health("mic", mic, muted=mic_muted)
+        self._raw_mic_healthy = raw_healthy
         self._progress_health("sys", system, muted=sys_muted)
 
         if aec is None or mic_muted or raw_healthy is not True:
@@ -1505,9 +1515,8 @@ class ScarecrowHeadlessCaptureOwner:
             self._aggregate_sample_rate = int(
                 getattr(handle, "sample_rate", None) or cfg.RECORDING_SAMPLE_RATE
             )
-            self._next_recovery = 0.0
-            self._recovery_attempts = 0
-            self._recovery_abandoned = False
+            self._aec_policy.reset_for_new_session()
+            self._raw_mic_healthy = None
             self._reset_liveness()
             self._poll_thread = threading.Thread(
                 target=self._poll_loop, name="scarecrow-headless-poll", daemon=True
@@ -1833,11 +1842,20 @@ class ScarecrowHeadlessCaptureOwner:
                 self._rebuild_busy = False
 
     def recover_aec_if_dead(self) -> bool:
-        """Degrade to raw-mic STT when the AEC stream stops delivering frames.
+        """Two-tier AEC recovery, at parity with ``ScarecrowApp``.
 
-        Restarting an aggregate/AEC stream can tear down a healthy raw
-        recorder. The raw recorder remains the durable archive and safe STT
-        source, so an AEC callback failure is terminal for AEC only.
+        Until TASKS.md row 0a this method gave up on its first dead-AEC
+        observation, so the Mac app degraded permanently to the raw mic where
+        the TUI would have recovered on identical hardware. The decision now
+        lives in ``scarecrow.aec_recovery``; only the effects are here.
+
+        Tier 1 reopens the AEC's own stream against the aggregate that already
+        exists. Tier 2 replaces the instance, transferring that same live
+        handle. Neither creates an aggregate while the raw recorder is open —
+        that is the reverted ``sd._terminate``/``sd._initialize`` regression
+        guarded by ``scripts/repro_25_raw_mic_dies_on_aec_tier2_reinit.py``.
+
+        Returns True when this tick actually touched a capture.
         """
         with self._capture_operation_lock:
             with self._lock:
@@ -1845,25 +1863,166 @@ class ScarecrowHeadlessCaptureOwner:
                     not self._recording
                     or self._paused
                     or self._rebuild_busy
-                    or self._aec_capture is None
-                    or self._recovery_abandoned
+                    or self._mic_muted
                 ):
                     return False
                 aec = self._aec_capture
-                now = self._monotonic()
-                if now - self._aec_liveness_started_at < self._WARMUP_SECONDS:
-                    return False
-                if bool(getattr(aec, "is_alive", False)) and bool(
-                    getattr(aec, "has_received_callback", False)
-                ):
-                    self._recovery_attempts = 0
-                    return False
-                self._recovery_abandoned = True
+                obs = AECObservation(
+                    now=self._monotonic(),
+                    aec_present=aec is not None,
+                    aec_alive=bool(getattr(aec, "is_alive", False)),
+                    aec_has_callback=bool(getattr(aec, "has_received_callback", False)),
+                    # EchoCancelledCapture has no start clock of its own, and
+                    # this stamp is the only one resume() and tier 1 re-arm.
+                    # Reading the capture's own age instead would skip the
+                    # warm-up grace after every resume.
+                    aec_started_at=self._aec_liveness_started_at,
+                    raw_healthy=self._raw_mic_healthy is True,
+                    raw_unsettled=self._raw_mic_healthy is False,
+                )
+            outcome = self._aec_policy.evaluate(obs)
+            self._log_aec_outcome(outcome, obs)
+            if outcome.warning is not None:
+                self._runtime_status(outcome.warning, warning=True)
+            if outcome.decision is AECRecoveryDecision.TIER1_RESTART:
+                return self._aec_tier1_restart(aec, obs)
+            if outcome.decision is AECRecoveryDecision.TIER2_REPLACE:
+                return self._aec_tier2_replace()
+            return False
+
+    def _log_aec_outcome(
+        self, outcome: AECRecoveryOutcome, obs: AECObservation
+    ) -> None:
+        """Emit the watchdog lines the attended ``--debug`` gate reads.
+
+        Same schema as the TUI's, so one analyzer covers both owners.
+        """
+        if outcome.alive_flipped:
+            log.debug(
+                "watchdog tag=aec event=alive_flip from=%s to=%s t=%.3f",
+                outcome.alive_flipped_from,
+                outcome.alive_flipped_to,
+                obs.now,
+            )
+        if outcome.decision is not AECRecoveryDecision.NONE:
+            log.debug(
+                "watchdog tag=aec event=%s t=%.3f",
+                outcome.decision.value,
+                obs.now,
+            )
+
+    def _aec_tier1_restart(self, aec: object, obs: AECObservation) -> bool:
+        """Reopen the existing capture's stream; fall through to tier 2."""
+        log.debug("watchdog tag=aec event=restart_call t=%.3f", obs.now)
+        try:
+            aec.restart_stream()
+        except Exception:
+            log.exception(
+                "AEC tier-1 restart_stream failed — falling back to an AEC replacement"
+            )
+            outcome = self._aec_policy.after_tier1_failure(obs)
+            self._log_aec_outcome(outcome, obs)
+            if outcome.warning is not None:
+                self._runtime_status(outcome.warning, warning=True)
+            if outcome.decision is AECRecoveryDecision.TIER2_REPLACE:
+                return self._aec_tier2_replace()
+            return False
+        self._aec_policy.note_tier1_restarted()
+        with self._lock:
+            # The reopened stream is entitled to its own cold-start allowance;
+            # without this re-stamp the next tick judges it against the dead
+            # instance's age and restarts it again immediately.
+            self._aec_liveness_started_at = self._monotonic()
+        return True
+
+    def _aec_tier2_replace(self) -> bool:
+        """Replace the AEC instance on the poll thread, under _rebuild_busy.
+
+        The TUI dispatches this off its event loop because there the poll IS
+        the UI loop. Here poll() already runs on a background thread and holds
+        ``_capture_operation_lock`` for its whole body, so a worker would buy
+        nothing but the generation-stamping needed to discard a stale install.
+        ``_rotate_segment`` blocks this same thread for up to
+        ``_ROTATION_POLL_LIMIT`` under the same flag; this follows it.
+        """
+        with self._lock:
+            if self._rebuild_busy:
+                return False
+            self._rebuild_busy = True
+            old_aec = self._aec_capture
+            mic_muted = self._mic_muted
+            # Fall back to raw for the replacement window: _stt_source must
+            # never hand a half-torn-down capture to the batcher.
+            self._aec_capture = None
+        fresh = None
+        try:
+            fresh = self._build_fresh_aec(old_aec, mic_muted=mic_muted)
+        except Exception:
+            # Not abandonment: a later tick retries once the tier-2 backoff
+            # elapses, and the give-up counter already advanced.
+            log.exception("AEC tier-2 replacement failed — remaining on raw mic")
+        finally:
+            with self._lock:
+                if fresh is not None:
+                    self._aec_capture = fresh
+                    self._aec_liveness_started_at = self._monotonic()
+                self._rebuild_busy = False
+        if fresh is None:
             self._runtime_status(
-                "AEC unavailable; continuing with raw mic",
-                warning=True,
+                self._aec_policy.note_tier2_unavailable(), warning=True
             )
             return False
+        # A fresh instance inherits no alive run, so it cannot clear the
+        # give-up budget on its very first alive tick.
+        self._aec_policy.note_fresh_capture()
+        return True
+
+    def _build_fresh_aec(self, old_aec: object, *, mic_muted: bool) -> object | None:
+        """Transfer the live aggregate handle into a brand-new AEC instance.
+
+        A new object, not stop()/start(): the resampler carriers and AEC3
+        adaptive-filter state are stale for a reopened device. Mirrors
+        ``ScarecrowApp._build_fresh_aec(reuse_old_handle=True)``, but builds
+        through ``_make_aec`` so an injected factory still applies. Returning
+        None means stay degraded — never create a second aggregate here.
+        """
+        if old_aec is None:
+            log.warning(
+                "AEC tier-2 recovery has no old capture/aggregate — "
+                "remaining on raw mic"
+            )
+            return None
+        try:
+            handle = old_aec.detach_mic_tap_handle()
+        except Exception:
+            # A failed handoff leaves the old capture still owning the
+            # aggregate; tear it down rather than orphan the stream.
+            with contextlib.suppress(Exception):
+                old_aec.stop()
+            raise
+        if handle is None:
+            log.warning(
+                "AEC tier-2 recovery has no aggregate handle — remaining on raw mic"
+            )
+            return None
+        fresh = self._make_aec(handle)
+        try:
+            fresh.start()
+            if not bool(getattr(fresh, "is_alive", False)):
+                log.warning(
+                    "AEC tier-2 replacement did not open a live stream — "
+                    "remaining on raw mic"
+                )
+                with contextlib.suppress(Exception):
+                    fresh.stop()
+                return None
+            if mic_muted:
+                fresh.pause(mic=True, far=False)
+        except Exception:
+            with contextlib.suppress(Exception):
+                fresh.stop()
+            raise
+        return fresh
 
     def pause(self) -> object:
         """Flush the current VAD window, then pause all active sources."""
@@ -1929,6 +2088,10 @@ class ScarecrowHeadlessCaptureOwner:
             self._paused = False
             self._started_at = self._monotonic() - self._elapsed
             self._aec_liveness_started_at = self._monotonic()
+            # Same instance, restarted clock: drop its alive run so the
+            # warm-up grace actually applies on the way back, without
+            # forgetting that it was alive before the pause.
+            self._aec_policy.note_warmup_restarted()
             self._reset_liveness()
         for resource in (self._audio_recorder, self._aec_capture, self._sys_capture):
             resume = getattr(resource, "resume", None)

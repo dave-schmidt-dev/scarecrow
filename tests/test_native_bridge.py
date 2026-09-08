@@ -1356,3 +1356,87 @@ def test_response_frames_name_the_command_over_the_socket() -> None:
         server.close()
         thread.join(timeout=1.0)
         path.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Bridge file logging (TASKS.md row 0a). The Mac app routes this process's
+# stderr to FileHandle.nullDevice, so without a file handler the whole Python
+# half of the app is silent — including which AEC failure branch fired, which
+# is exactly what the attended --debug hardware gate has to read.
+# ---------------------------------------------------------------------------
+
+
+def test_supervisor_and_worker_log_to_separate_files() -> None:
+    """One RotatingFileHandler per process; two on one path race on rotation."""
+    worker = native_bridge_module._bridge_log_path(worker=True)
+    supervisor = native_bridge_module._bridge_log_path(worker=False)
+    assert worker != supervisor
+    assert worker.parent == supervisor.parent
+    assert worker.parent.name == ".logs"
+
+
+def test_debug_is_requested_by_flag_or_environment(monkeypatch) -> None:
+    """A GUI launch has no command line of its own, only the ambient env."""
+    monkeypatch.delenv("SCARECROW_DEBUG", raising=False)
+    assert native_bridge_module._debug_requested(False) is False
+    assert native_bridge_module._debug_requested(True) is True
+    for falsey in ("", "0", "false", "no"):
+        monkeypatch.setenv("SCARECROW_DEBUG", falsey)
+        assert native_bridge_module._debug_requested(False) is False, falsey
+    monkeypatch.setenv("SCARECROW_DEBUG", "1")
+    assert native_bridge_module._debug_requested(False) is True
+
+
+def test_worker_command_propagates_debug() -> None:
+    """The worker runs the capture code, so the flag has to reach it."""
+    plain = native_bridge_module._worker_command(Path("/tmp/scarecrow.sock"))
+    assert "--debug" not in plain
+    debugged = native_bridge_module._worker_command(
+        Path("/tmp/scarecrow.sock"), debug=True
+    )
+    assert debugged[-1] == "--debug"
+
+
+def test_configure_bridge_logging_writes_warnings(tmp_path, monkeypatch) -> None:
+    import logging
+
+    log_path = tmp_path / ".logs" / "scarecrow-bridge.log"
+    monkeypatch.setattr(
+        native_bridge_module, "_bridge_log_path", lambda *, worker: log_path
+    )
+    previous = logging.root.handlers[:]
+    previous_level = logging.root.level
+    try:
+        assert (
+            native_bridge_module._configure_bridge_logging(worker=True, debug=False)
+            == log_path
+        )
+        logging.getLogger("scarecrow.test").warning("aec branch marker")
+        logging.getLogger("scarecrow.test").debug("verbose marker")
+        for handler in logging.root.handlers:
+            handler.flush()
+        contents = log_path.read_text()
+    finally:
+        for handler in logging.root.handlers:
+            handler.close()
+        logging.root.handlers = previous
+        logging.root.setLevel(previous_level)
+    assert "aec branch marker" in contents
+    assert "verbose marker" not in contents, "DEBUG is opt-in"
+    assert oct(log_path.stat().st_mode)[-3:] == "600"
+
+
+def test_configure_bridge_logging_survives_an_unwritable_location(
+    tmp_path, monkeypatch
+) -> None:
+    """Losing diagnostics must never stop the bridge from serving."""
+    blocked = tmp_path / "not-a-dir"
+    blocked.write_text("")
+    monkeypatch.setattr(
+        native_bridge_module,
+        "_bridge_log_path",
+        lambda *, worker: blocked / ".logs" / "scarecrow-bridge.log",
+    )
+    assert (
+        native_bridge_module._configure_bridge_logging(worker=True, debug=False) is None
+    )

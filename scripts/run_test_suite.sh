@@ -103,6 +103,7 @@ TEST_FILES=(
   tests/test_mic_residual_echo_drain.py
   tests/test_aec_far_tee.py
   tests/test_sys_tee_rotation.py
+  tests/test_aec_recovery_policy.py
   tests/test_app_aec_routing.py
   tests/test_app_aec_start_stamp.py
   tests/test_app_warmup_threshold.py
