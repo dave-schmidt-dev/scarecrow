@@ -79,6 +79,35 @@ def test_sys_capture_writes_mono_aggregate_frames(output_path: Path, mock_sf) ->
     assert np.all(written == 8192)
 
 
+def test_sys_capture_progress_separates_ingest_from_successful_write(
+    output_path: Path, mock_sf
+) -> None:
+    capture = _make_capture(output_path)
+    capture.start()
+    capture.ingest_frames(np.zeros(32, dtype=np.float32))
+    capture.stop()
+
+    progress = capture.capture_progress
+    assert progress["frame_count"] == 1
+    assert progress["first_frame_at"] > 0
+    assert progress["write_count"] == 1
+    assert progress["last_write_at"] > 0
+
+
+def test_sys_failed_write_does_not_advance_successful_progress(
+    output_path: Path, mock_sf
+) -> None:
+    capture = _make_capture(output_path)
+    capture._sound_file = mock_sf[1]
+    mock_sf[1].write.side_effect = OSError("disk full")
+
+    capture._write_chunk(np.zeros(8, dtype="int16"))
+
+    progress = capture.capture_progress
+    assert progress["write_count"] == 0
+    assert progress["write_failed"] is True
+
+
 def test_sys_capture_pause_resume_gates_ingestion(output_path: Path, mock_sf) -> None:
     capture = _make_capture(output_path)
     capture.start()

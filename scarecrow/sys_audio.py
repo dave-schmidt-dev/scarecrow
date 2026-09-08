@@ -83,6 +83,13 @@ class SystemAudioCapture:
         self._incomplete_marker_path: Path | None = None
         self._disk_write_failed: bool = False
         self._frames_dropped: int = 0
+        self._progress_lock = threading.Lock()
+        self._progress_started_at = 0.0
+        self._first_ingest_at = 0.0
+        self._last_ingest_at = 0.0
+        self._ingest_count = 0
+        self._last_write_at = 0.0
+        self._write_count = 0
 
         # Tee AEC tier-2 rebuild accounting. Far frames are intentionally not
         # buffered across an aggregate rebuild: the old AEC is being torn down
@@ -123,6 +130,14 @@ class SystemAudioCapture:
         self._writer_crashed = False
         self._disk_write_failed = False
         self._frames_dropped = 0
+        now = time.monotonic()
+        with self._progress_lock:
+            self._progress_started_at = now
+            self._first_ingest_at = 0.0
+            self._last_ingest_at = 0.0
+            self._ingest_count = 0
+            self._last_write_at = 0.0
+            self._write_count = 0
 
         # Create incomplete marker — present means WAV has NOT been durably closed
         self._incomplete_marker_path = self._output_path.with_name(
@@ -213,6 +228,14 @@ class SystemAudioCapture:
         """Resume ingestion after a prior pause."""
         with self._lock:
             self._paused = False
+        now = time.monotonic()
+        with self._progress_lock:
+            self._progress_started_at = now
+            self._first_ingest_at = 0.0
+            self._last_ingest_at = 0.0
+            self._ingest_count = 0
+            self._last_write_at = 0.0
+            self._write_count = 0
 
     @property
     def peak_level(self) -> float:
@@ -542,6 +565,12 @@ class SystemAudioCapture:
             # stop() returns with nothing still running against this object.
             self._ingest_inflight += 1
             paused = self._paused
+            now = time.monotonic()
+            with self._progress_lock:
+                if self._ingest_count == 0:
+                    self._first_ingest_at = now
+                self._last_ingest_at = now
+                self._ingest_count += 1
             if paused:
                 archive_data = np.zeros_like(archive_data)
             # raw holds pre-gain audio and is written to disk so replaying the
@@ -642,6 +671,23 @@ class SystemAudioCapture:
         try:
             if self._sound_file is not None:
                 self._sound_file.write(data)
+                with self._progress_lock:
+                    self._write_count += 1
+                    self._last_write_at = time.monotonic()
         except OSError:
             self._disk_write_failed = True
             log.exception("Failed to write sys audio to file")
+
+    @property
+    def capture_progress(self) -> dict[str, int | float | bool]:
+        """Return lock-safe ingest and successful archive-write progress."""
+        with self._progress_lock:
+            return {
+                "started_at": self._progress_started_at,
+                "first_frame_at": self._first_ingest_at,
+                "last_frame_at": self._last_ingest_at,
+                "frame_count": self._ingest_count,
+                "last_write_at": self._last_write_at,
+                "write_count": self._write_count,
+                "write_failed": self._disk_write_failed,
+            }

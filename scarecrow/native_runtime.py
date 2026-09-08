@@ -461,6 +461,10 @@ class ScarecrowHeadlessCaptureOwner:
     """
 
     _WARMUP_SECONDS = 10.0
+    _CAPTURE_STALE_SECONDS = 2.0
+    # Writers get twice the callback deadline so normal queue scheduling and
+    # short filesystem flushes cannot outpace a healthy capture false-positive.
+    _WRITER_STALE_SECONDS = 4.0
     _RECOVERY_BACKOFF_SECONDS = 3.0
     _MAX_RECOVERY_ATTEMPTS = 3
 
@@ -481,6 +485,7 @@ class ScarecrowHeadlessCaptureOwner:
         device_provider: Callable[[], object] | None = None,
         input_switcher: Callable[[int], object] | None = None,
         backend: CaptureOwner | None = None,
+        monotonic_clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._cfg = cfg
         self._transcriber = transcriber
@@ -499,6 +504,7 @@ class ScarecrowHeadlessCaptureOwner:
         # during the migration window.  The object is still this same owner;
         # the backend is a resource provider, never a second command router.
         self._backend = backend
+        self._monotonic = monotonic_clock
 
         self._runtime: RuntimeCoordinator | None = None
         self._session = None
@@ -533,6 +539,10 @@ class ScarecrowHeadlessCaptureOwner:
         self._skip_summary: bool = False
         self._word_count: int = 0
         self._annotation_history: list[dict[str, object]] = []
+        self._liveness_alerts: set[str] = set()
+        self._liveness_source_ids: dict[str, int] = {}
+        self._liveness_rearm: dict[str, float] = {}
+        self._aec_liveness_started_at = 0.0
 
     def _event_provenance(self, source: str) -> dict[str, object]:
         return {
@@ -746,6 +756,9 @@ class ScarecrowHeadlessCaptureOwner:
                 )
                 if callable(aec_action):
                     aec_action(mic=source == "mic", far=source == "sys")
+            self._reset_liveness(source, "aec")
+            if source == "mic" and not muted:
+                self._aec_liveness_started_at = self._monotonic()
             self._session.append_event(
                 {
                     "type": "mute" if muted else "unmute",
@@ -822,6 +835,8 @@ class ScarecrowHeadlessCaptureOwner:
                     if isinstance(result, _PreparedInputSwitch):
                         self._audio_recorder = result.mic_recorder
                         self._aec_capture = result.aec_capture
+                        self._aec_liveness_started_at = self._monotonic()
+                        self._reset_liveness("mic", "aec")
                         self._segment += 1
                         device_id = result.actual_device_id
                         self._mic_device_id = device_id
@@ -949,10 +964,128 @@ class ScarecrowHeadlessCaptureOwner:
         with self._lock:
             return self._post_processing_pending
 
-    def _runtime_status(self, message: str, *, warning: bool = False) -> None:
+    def _runtime_status(
+        self, message: str, *, warning: bool = False, error: bool = False
+    ) -> None:
         runtime = self._runtime
         if runtime is not None:
-            runtime.emit_status(message, warning=warning)
+            runtime.emit_status(message, warning=warning, error=error)
+
+    def _clear_liveness_alerts(self, *sources: str) -> None:
+        """Forget outstanding incidents for the named sources."""
+        selected = set(sources or ("mic", "sys", "aec"))
+        self._liveness_alerts = {
+            key for key in self._liveness_alerts if key.split(":", 1)[0] not in selected
+        }
+
+    def _reset_liveness(self, *sources: str) -> None:
+        """Rearm checks and restart their grace after a capture boundary."""
+        selected = set(sources or ("mic", "sys", "aec"))
+        self._clear_liveness_alerts(*selected)
+        # The owner keeps its own rearm stamp rather than trusting a resource
+        # to rebase its published start: pause, mute and rebuild are owner
+        # events, and a resource that survives one may keep an older clock.
+        now = self._monotonic()
+        for source in selected:
+            self._liveness_source_ids.pop(source, None)
+            self._liveness_rearm[source] = now
+
+    def _liveness_event(
+        self, key: str, message: str | None, *, error: bool = False
+    ) -> None:
+        """Emit an incident once, then rearm it after observed recovery."""
+        if message is None:
+            self._liveness_alerts.discard(key)
+            return
+        if key in self._liveness_alerts:
+            return
+        self._liveness_alerts.add(key)
+        self._runtime_status(message, warning=not error, error=error)
+
+    def _progress_health(
+        self, source: str, resource: object | None, *, muted: bool
+    ) -> bool | None:
+        """Check public frame and archive progress without inspecting internals."""
+        if resource is None or muted:
+            self._reset_liveness(source)
+            return None
+        snapshot = getattr(resource, "capture_progress", None)
+        if not isinstance(snapshot, Mapping):
+            return None
+        identity = id(resource)
+        if self._liveness_source_ids.get(source) != identity:
+            # A replacement source publishes its own fresh start, so only the
+            # stale incidents are dropped; the grace is not extended here.
+            self._clear_liveness_alerts(source)
+            self._liveness_source_ids[source] = identity
+        now = self._monotonic()
+        rearmed = self._liveness_rearm.get(source, 0.0)
+        started = max(float(snapshot.get("started_at", now) or now), rearmed)
+        frame_count = int(snapshot.get("frame_count", 0) or 0)
+        last_frame = max(float(snapshot.get("last_frame_at", 0.0) or 0.0), rearmed)
+        write_count = int(snapshot.get("write_count", 0) or 0)
+        last_write = float(snapshot.get("last_write_at", 0.0) or 0.0)
+        first_frame = float(snapshot.get("first_frame_at", 0.0) or 0.0)
+
+        frame_problem: str | None = None
+        if frame_count == 0 and now - started >= self._WARMUP_SECONDS:
+            frame_problem = (
+                f"Capture failure: {source} delivered no frames within "
+                f"{self._WARMUP_SECONDS:.0f}s"
+            )
+        elif frame_count and now - last_frame >= self._CAPTURE_STALE_SECONDS:
+            frame_problem = (
+                f"Capture failure: {source} frames stalled for "
+                f"{self._CAPTURE_STALE_SECONDS:.0f}s"
+            )
+        self._liveness_event(f"{source}:frames", frame_problem, error=True)
+
+        writer_problem: str | None = None
+        if bool(snapshot.get("write_failed", False)):
+            writer_problem = f"Archive failure: {source} audio file write failed"
+        elif frame_count > write_count:
+            writer_baseline = max(last_write or first_frame or started, rearmed)
+            if now - writer_baseline >= self._WRITER_STALE_SECONDS:
+                writer_problem = (
+                    f"Archive failure: {source} writer made no progress for "
+                    f"{self._WRITER_STALE_SECONDS:.0f}s"
+                )
+        self._liveness_event(f"{source}:writer", writer_problem, error=True)
+        return frame_problem is None
+
+    def _monitor_capture_liveness(self) -> None:
+        """Monitor raw/AEC ingress and archive writers while capture is expected."""
+        with self._lock:
+            if not self._recording or self._paused or self._rebuild_busy:
+                self._reset_liveness()
+                return
+            mic = self._audio_recorder
+            system = self._sys_capture
+            aec = self._aec_capture
+            mic_muted = self._mic_muted
+            sys_muted = self._sys_muted
+        raw_healthy = self._progress_health("mic", mic, muted=mic_muted)
+        self._progress_health("sys", system, muted=sys_muted)
+
+        if aec is None or mic_muted or raw_healthy is not True:
+            self._liveness_event("aec:frames", None)
+            return
+        now = self._monotonic()
+        received = bool(getattr(aec, "has_received_callback", False))
+        age = float(getattr(aec, "seconds_since_last_callback", 0.0) or 0.0)
+        started = float(
+            getattr(aec, "started_at", self._aec_liveness_started_at)
+            or self._aec_liveness_started_at
+        )
+        degraded = (not received and now - started >= self._WARMUP_SECONDS) or (
+            received and age >= self._CAPTURE_STALE_SECONDS
+        )
+        self._liveness_event(
+            "aec:frames",
+            "AEC degraded: cleaned microphone frames stalled; continuing with raw mic"
+            if degraded
+            else None,
+        )
 
     def _runtime_transcript(
         self, text: str, *, source: str, elapsed: int, final: bool = False
@@ -1123,7 +1256,7 @@ class ScarecrowHeadlessCaptureOwner:
             with self._lock:
                 self._recording = True
                 self._paused = False
-                self._started_at = time.monotonic()
+                self._started_at = self._monotonic()
                 self._elapsed = 0
             return result
         with self._lock:
@@ -1170,7 +1303,8 @@ class ScarecrowHeadlessCaptureOwner:
                 raise
             self._recording = True
             self._paused = False
-            self._started_at = time.monotonic()
+            self._started_at = self._monotonic()
+            self._aec_liveness_started_at = self._started_at
             self._elapsed = 0
             self._segment = 1
             self._mic_device_id = None
@@ -1181,6 +1315,7 @@ class ScarecrowHeadlessCaptureOwner:
             self._next_recovery = 0.0
             self._recovery_attempts = 0
             self._recovery_abandoned = False
+            self._reset_liveness()
             self._poll_thread = threading.Thread(
                 target=self._poll_loop, name="scarecrow-headless-poll", daemon=True
             )
@@ -1262,6 +1397,7 @@ class ScarecrowHeadlessCaptureOwner:
                         _should_rotate = True
             if _should_rotate:
                 self._rotate_segment(now_elapsed)
+            self._monitor_capture_liveness()
             self.recover_aec_if_dead()
             self._runtime_meter()
 
@@ -1418,6 +1554,7 @@ class ScarecrowHeadlessCaptureOwner:
                 self._segment = next_segment
                 self._audio_recorder = new_mic_recorder
                 self._sys_capture = new_sys_capture
+                self._reset_liveness("mic", "sys")
 
                 # Re-target far sink holder.
                 if far_sink_holder is not None and new_sys_capture is not None:
@@ -1487,8 +1624,8 @@ class ScarecrowHeadlessCaptureOwner:
                 ):
                     return False
                 aec = self._aec_capture
-                now = time.monotonic()
-                if now - self._started_at < self._WARMUP_SECONDS:
+                now = self._monotonic()
+                if now - self._aec_liveness_started_at < self._WARMUP_SECONDS:
                     return False
                 if bool(getattr(aec, "is_alive", False)) and bool(
                     getattr(aec, "has_received_callback", False)
@@ -1543,6 +1680,7 @@ class ScarecrowHeadlessCaptureOwner:
         with self._lock:
             self._elapsed = elapsed
             self._paused = True
+            self._reset_liveness()
         self._runtime_status("Paused")
         return None
 
@@ -1563,7 +1701,9 @@ class ScarecrowHeadlessCaptureOwner:
             if not self._paused:
                 return None
             self._paused = False
-            self._started_at = time.monotonic() - self._elapsed
+            self._started_at = self._monotonic() - self._elapsed
+            self._aec_liveness_started_at = self._monotonic()
+            self._reset_liveness()
         for resource in (self._audio_recorder, self._aec_capture, self._sys_capture):
             resume = getattr(resource, "resume", None)
             if not callable(resume):

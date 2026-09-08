@@ -142,6 +142,37 @@ def test_callback_writes_audio_when_recording(
     assert written.shape == (1024, 1)
 
 
+def test_capture_progress_separates_callbacks_from_successful_writes(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    _, mock_file = mock_sf
+    recorder = AudioRecorder(output_path)
+    recorder.start()
+    recorder._callback(np.zeros((32, 1), dtype="int16"), 32, None, None)
+    recorder.stop()
+
+    progress = recorder.capture_progress
+    assert progress["frame_count"] == 1
+    assert progress["first_frame_at"] > 0
+    assert progress["write_count"] == 1
+    assert progress["last_write_at"] > 0
+    mock_file.write.assert_called_once()
+
+
+def test_failed_write_does_not_advance_successful_progress(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    recorder = AudioRecorder(output_path)
+    recorder._sound_file = mock_sf[1]
+    mock_sf[1].write.side_effect = OSError("disk full")
+
+    recorder._write_chunk(np.zeros((8, 1), dtype="int16"), MagicMock())
+
+    progress = recorder.capture_progress
+    assert progress["write_count"] == 0
+    assert progress["write_failed"] is True
+
+
 def test_callback_writes_silence_when_paused(
     output_path: Path, mock_sd, mock_sf
 ) -> None:

@@ -83,6 +83,12 @@ class AudioRecorder:
         )
         self._writer_thread: threading.Thread | None = None
         self._cfg = _cfg
+        self._progress_lock = threading.Lock()
+        self._progress_started_at = 0.0
+        self._first_callback_at = 0.0
+        self._callback_count = 0
+        self._last_write_at = 0.0
+        self._write_count = 0
         # Heartbeat: track last callback time to detect device loss
         self._last_callback_time: float = 0.0
         self._first_callback_received: bool = False
@@ -134,8 +140,13 @@ class AudioRecorder:
 
     def _callback_inner(self, indata, _frames, _time, status):
         """Inner body of PortAudio callback (separated for safety-net wrapping)."""
-        self._last_callback_time = time.monotonic()
+        now = time.monotonic()
+        self._last_callback_time = now
         self._first_callback_received = True
+        with self._progress_lock:
+            if self._callback_count == 0:
+                self._first_callback_at = now
+            self._callback_count += 1
         if status:
             status_str = str(status).lower()
             if "input overflow" in status_str:
@@ -237,6 +248,9 @@ class AudioRecorder:
         try:
             if self._sound_file is not None:
                 self._sound_file.write(data)
+                with self._progress_lock:
+                    self._write_count += 1
+                    self._last_write_at = time.monotonic()
         except OSError:
             if not self._disk_write_failed:
                 self._disk_write_failed = True
@@ -325,6 +339,12 @@ class AudioRecorder:
                 self._paused = False
 
             self._start_monotonic = time.monotonic()
+            with self._progress_lock:
+                self._progress_started_at = self._start_monotonic
+                self._first_callback_at = 0.0
+                self._callback_count = 0
+                self._last_write_at = 0.0
+                self._write_count = 0
             self._buffer.clear()
             self._stream.start()
         except Exception:
@@ -443,6 +463,16 @@ class AudioRecorder:
     def resume(self) -> None:
         with self._lock:
             self._paused = False
+        now = time.monotonic()
+        self._start_monotonic = now
+        self._first_callback_received = False
+        self._last_callback_time = 0.0
+        with self._progress_lock:
+            self._progress_started_at = now
+            self._first_callback_at = 0.0
+            self._callback_count = 0
+            self._last_write_at = 0.0
+            self._write_count = 0
         # Restart the stream to re-acquire the microphone
         if self._stream is not None:
             self._stream.start()
@@ -503,6 +533,20 @@ class AudioRecorder:
     def has_received_callback(self) -> bool:
         """True if at least one audio callback has been received since start."""
         return self._first_callback_received
+
+    @property
+    def capture_progress(self) -> dict[str, int | float | bool]:
+        """Return lock-safe callback and successful archive-write progress."""
+        with self._progress_lock:
+            return {
+                "started_at": self._progress_started_at,
+                "first_frame_at": self._first_callback_at,
+                "last_frame_at": self._last_callback_time,
+                "frame_count": self._callback_count,
+                "last_write_at": self._last_write_at,
+                "write_count": self._write_count,
+                "write_failed": self._disk_write_failed,
+            }
 
     @property
     def is_stream_dead(self) -> bool:
@@ -632,6 +676,12 @@ class AudioRecorder:
         self._default_at_open = current_default
         self._first_callback_received = False
         self._start_monotonic = time.monotonic()
+        with self._progress_lock:
+            self._progress_started_at = self._start_monotonic
+            self._first_callback_at = 0.0
+            self._callback_count = 0
+            self._last_write_at = 0.0
+            self._write_count = 0
         stream.start()
         self._last_callback_time = time.monotonic()
 
