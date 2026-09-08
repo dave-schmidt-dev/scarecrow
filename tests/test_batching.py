@@ -2424,3 +2424,166 @@ def test_reap_source_future_reaps_done_future() -> None:
     assert coordinator._mic_future is None
     assert done not in coordinator._batch_futures
     assert done not in coordinator._batch_meta
+
+
+# ---------------------------------------------------------------------------
+# Task 1.7 — bounded STT execution
+# (reports/functionality-recovery-contract.md §3.3, §3.4, §3.5)
+# ---------------------------------------------------------------------------
+
+
+class _FailingTranscriber(FakeTranscriber):
+    """A transcriber whose failure count the test drives directly."""
+
+    def __init__(self, *, failures: int = 0) -> None:
+        super().__init__()
+        self.consecutive_failures = failures
+        self.unavailable_until = 0.0
+        self.probe_calls = 0
+
+    # Mirrors the real Transcriber: a completed call clears the failure
+    # streak, which is what the coordinator's probe reads to decide whether
+    # the breaker may close.
+    recovers: bool = False
+
+    def transcribe_batch(self, audio, batch_elapsed, **kwargs):
+        self.probe_calls += 1
+        if self.recovers:
+            self.consecutive_failures = 0
+        return super().transcribe_batch(audio, batch_elapsed, **kwargs)
+
+
+def test_inflight_skip_is_accounted_and_surfaced() -> None:
+    """A batch dropped because its source is still busy must not be silent.
+
+    Before this, ``submit`` returned False after a bare ``log.warning``: the
+    audio was gone, nothing counted it, and no surface said so (INV-1).
+    """
+    busy: list[str] = []
+    bindings, *_ = _bindings(on_busy=busy.append)
+    coordinator = BatchCoordinator(bindings)
+    blocked = Future()
+    coordinator._mic_future = blocked  # not done -> slot busy
+
+    audio = np.zeros(32000, dtype=np.float32)
+    assert coordinator.submit("mic", audio, 10) is False
+
+    assert coordinator.loss.inflight_skips == 1
+    assert coordinator.loss.dropped_audio_seconds == 2.0  # 32000 / 16000
+    assert busy == ["mic"]
+    blocked.set_result(None)
+
+
+def test_breaker_half_opens_after_the_cooldown_and_closes_on_success() -> None:
+    """The breaker must be able to close again.
+
+    It used to open permanently ("Restart Scarecrow to retry"), which was
+    survivable only while the STT deadline was 600 s. With a 30 s deadline,
+    three slow ticks would otherwise end transcription for the session.
+    """
+    transcriber = _FailingTranscriber(failures=3)
+    bindings, _t, warnings, _e, statuses = _bindings(transcriber=transcriber)
+    coordinator = BatchCoordinator(bindings)
+    now = [1000.0]
+    coordinator._monotonic = lambda: now[0]  # type: ignore[method-assign]
+    audio = np.zeros(16000, dtype=np.float32)
+
+    # First refusal opens the breaker and warns exactly once.
+    assert coordinator.submit("mic", audio, 1) is False
+    assert coordinator.submit("mic", audio, 2) is False
+    assert len(warnings) == 1
+    assert coordinator.loss.breaker_skips == 2
+
+    # Still inside the cooldown.
+    now[0] += 59.0
+    assert coordinator.submit("mic", audio, 3) is False
+
+    # Cooldown elapsed: exactly one probe is admitted, and it succeeds.
+    now[0] += 2.0
+    transcriber.recovers = True
+    assert coordinator.submit("mic", audio, 4) is True
+    _wait(coordinator._mic_future)
+    coordinator.shutdown(wait=False)
+
+    assert coordinator._breaker_opened_at is None
+    assert coordinator._circuit_breaker_shown is False
+    assert ("Transcription restored", False) in statuses
+
+
+def test_breaker_backs_off_on_a_failed_probe() -> None:
+    transcriber = _FailingTranscriber(failures=3)
+    bindings, *_ = _bindings(transcriber=transcriber)
+    coordinator = BatchCoordinator(bindings)
+    now = [0.0]
+    coordinator._monotonic = lambda: now[0]  # type: ignore[method-assign]
+    audio = np.zeros(16000, dtype=np.float32)
+
+    coordinator.submit("mic", audio, 1)  # opens
+    seen = []
+    for _ in range(3):
+        now[0] += coordinator._breaker_cooldown + 1.0
+        assert coordinator.submit("mic", audio, 2) is True  # probe admitted
+        _wait(coordinator._mic_future)
+        coordinator._reap_source_future("mic")
+        seen.append(coordinator._breaker_cooldown)
+    coordinator.shutdown(wait=False)
+
+    # Doubling, capped — never a permanent open, never a hot retry loop.
+    assert seen == [120.0, 240.0, 300.0]  # doubles, then caps
+    assert coordinator._breaker_cooldown <= coordinator._BREAKER_COOLDOWN_MAX
+
+
+def test_daemon_unavailable_backoff_skips_without_opening_the_breaker() -> None:
+    transcriber = _FailingTranscriber(failures=0)
+    transcriber.unavailable_until = 500.0
+    bindings, _t, warnings, *_ = _bindings(transcriber=transcriber)
+    coordinator = BatchCoordinator(bindings)
+    coordinator._monotonic = lambda: 499.0  # type: ignore[method-assign]
+
+    assert coordinator.submit("mic", np.zeros(16000, dtype=np.float32), 1) is False
+    assert coordinator.loss.unavailable_drops == 1
+    assert warnings == []  # an availability blip is not a breaker trip
+
+
+def test_late_result_from_a_previous_generation_is_dropped() -> None:
+    """The core stale-result defect: app.py reuses ONE coordinator and re-arms
+    the fence at every session start, so a boolean alone lets a result
+    submitted before a discard land in the NEXT session."""
+    bindings, transcripts, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+
+    coordinator._result_token.value = coordinator.generation  # in flight now
+    coordinator.set_ignore_results(True)  # session ends (discard)
+    coordinator.set_ignore_results(False)  # next session starts, fence re-armed
+
+    coordinator.on_batch_result("stale text", 12)
+    coordinator.on_sys_batch_result("stale sys text", 12)
+
+    assert transcripts == []
+    assert coordinator.loss.stale_drops == 2
+
+    # Control: a result submitted in the current generation still lands.
+    coordinator._result_token.value = coordinator.generation
+    coordinator.on_batch_result("live text", 13)
+    assert [t[0] for t in transcripts] == ["live text"]
+
+
+def test_worker_drain_timeout_fences_the_abandoned_worker() -> None:
+    """wait_for_workers deliberately does NOT shut the executor down, so the
+    abandoned worker stays alive and will still call back."""
+    bindings, transcripts, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    before = coordinator.generation
+    stuck = Future()
+    coordinator._batch_futures.add(stuck)
+    coordinator._batch_meta[stuck] = ("mic", 5)
+
+    coordinator._WORKER_DRAIN_TIMEOUT = 0.01  # type: ignore[misc]
+    ok, captured = coordinator.wait_for_workers()
+
+    assert ok is False and captured == []
+    assert coordinator.generation > before
+    coordinator._result_token.value = before
+    coordinator.on_batch_result("abandoned", 5)
+    assert transcripts == []
+    stuck.set_result(None)

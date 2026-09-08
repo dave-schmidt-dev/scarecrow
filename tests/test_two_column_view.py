@@ -468,8 +468,12 @@ _ABSOLUTE_CEILING_MS = 150.0
 _MAX_BUILD_COST_RATIO = 6.5
 
 
-def _populate(bucket_count: int, lines_per_side: int = 5) -> TwoColumnView:
-    view = TwoColumnView(bucket_seconds=5)
+def _populate(
+    bucket_count: int,
+    lines_per_side: int = 5,
+    view_cls: type[TwoColumnView] = TwoColumnView,
+) -> TwoColumnView:
+    view = view_cls(bucket_seconds=5)
     for b in range(bucket_count):
         base_elapsed = b * 5
         for i in range(lines_per_side):
@@ -522,6 +526,73 @@ def _median_build_ms(view: TwoColumnView, iterations: int = 200) -> float:
     return statistics.median(durations_ms)
 
 
+_RATIO_REPEATS = 5
+# A pure-quadratic injection whose per-render work is 8*n^2 trivial operations.
+# At the cap that is 8*125^2 = 125_000 operations against 8*25^2 = 5_000 for the
+# reference, so the injected term alone scales at 25x while the real render
+# scales at 5x. The multiplier exists only to make the injected term dominate
+# the genuine build cost on a fast host; the ratio it produces is a property of
+# the exponent, not of the machine.
+_INJECTED_WORK_MULTIPLIER = 8
+
+
+class _SuperlinearView(TwoColumnView):
+    """A view whose render() costs O(buckets^2), for calibrating the gate.
+
+    The mutation the benchmark exists to catch is a re-walk of every bucket per
+    bucket. Injecting it here turns "this threshold caught a hand-run mutation
+    once" into a check that runs on every suite.
+    """
+
+    def render(self):
+        result = super().render()
+        total = 0
+        buckets = self.bucket_count
+        for _ in range(_INJECTED_WORK_MULTIPLIER * buckets * buckets):
+            total += 1
+        assert total >= 0
+        return result
+
+
+def _distribution(ratios: list[float]) -> str:
+    """Render the measured ratio spread for an assertion message.
+
+    The benchmark's own noise is the thing that decides whether its limit can
+    discriminate, so every failure reports the distribution it was read from
+    rather than a single quotient the reader cannot place.
+    """
+    low, high = min(ratios), max(ratios)
+    median = statistics.median(ratios)
+    spread = (high - low) / median * 100.0 if median else float("inf")
+    return (
+        f"n={len(ratios)} min={low:.2f}x med={median:.2f}x max={high:.2f}x "
+        f"spread={spread:.1f}% of median, samples="
+        f"[{', '.join(f'{value:.2f}' for value in sorted(ratios))}]"
+    )
+
+
+def _build_ratio_samples(
+    cap_view: TwoColumnView,
+    ref_view: TwoColumnView,
+    *,
+    repeats: int = _RATIO_REPEATS,
+    iterations: int = 200,
+) -> list[float]:
+    """Measure the cap/reference build ratio ``repeats`` times.
+
+    Each sample brackets the cap run with a reference run on both sides so that
+    load drifting across the sample lands on both terms and cancels; repeating
+    the whole sample is what exposes the residual spread.
+    """
+    ratios: list[float] = []
+    for _ in range(repeats):
+        ref_before = _median_build_ms(ref_view, iterations)
+        cap_median = _median_build_ms(cap_view, iterations)
+        ref_after = _median_build_ms(ref_view, iterations)
+        ratios.append(_ratio(cap_median, (ref_before + ref_after) / 2.0, "build"))
+    return ratios
+
+
 def _ratio(cap_ms: float, ref_ms: float, what: str) -> float:
     """Divide, refusing a reference too small for the host clock to resolve.
 
@@ -554,19 +625,55 @@ def test_render_build_cost_scales_acceptably_to_the_bucket_cap() -> None:
     cap_view = _populate(_CAP_BUCKETS)
     ref_view = _populate(_REF_BUCKETS)
 
-    ref_before = _median_build_ms(ref_view)
-    cap_median = _median_build_ms(cap_view)
-    ref_after = _median_build_ms(ref_view)
-    ref_median = (ref_before + ref_after) / 2.0
-
-    ratio = _ratio(cap_median, ref_median, "build")
+    ratios = _build_ratio_samples(cap_view, ref_view)
+    ratio = statistics.median(ratios)
     assert ratio < _MAX_BUILD_COST_RATIO, (
         f"render() build cost grew disproportionately at the {_CAP_BUCKETS}-"
-        f"bucket cap: {ratio:.1f}x a {_REF_BUCKETS}-bucket build "
-        f"({cap_median:.3f}ms vs {ref_median:.3f}ms), limit "
+        f"bucket cap: {ratio:.1f}x a {_REF_BUCKETS}-bucket build, limit "
         f"{_MAX_BUILD_COST_RATIO}x, linear would be "
         f"{_CAP_BUCKETS / _REF_BUCKETS:.1f}x. "
+        f"Measured {_distribution(ratios)}. "
         f"See plan §7 fallback (per-cell incremental update)."
+    )
+
+
+def test_render_build_benchmark_separates_clean_and_superlinear_processing() -> None:
+    """The gate above is only worth its threshold if the threshold sits between
+    the benchmark's own noise and a real regression. Measure both on this host,
+    in this run, rather than trusting numbers hand-recorded on 2026-09-04:
+
+    * every clean sample must land below the limit, so the gate does not flake;
+    * every injected O(buckets^2) sample must land above it, so the gate is not
+      merely passing because it cannot see anything.
+
+    Failing the first half means take more samples, not more headroom. Failing
+    the second half means the limit has been raised past the point of catching
+    the mutation it exists for.
+    """
+    clean = _build_ratio_samples(
+        _populate(_CAP_BUCKETS), _populate(_REF_BUCKETS), iterations=60
+    )
+    injected = _build_ratio_samples(
+        _populate(_CAP_BUCKETS, view_cls=_SuperlinearView),
+        _populate(_REF_BUCKETS, view_cls=_SuperlinearView),
+        iterations=60,
+    )
+
+    assert max(clean) < _MAX_BUILD_COST_RATIO, (
+        f"the clean build benchmark's own noise reaches the "
+        f"{_MAX_BUILD_COST_RATIO}x limit, so the gate cannot discriminate: "
+        f"{_distribution(clean)}. Take more samples, not more headroom."
+    )
+    assert min(injected) > _MAX_BUILD_COST_RATIO, (
+        f"an injected O(buckets^2) render was not rejected at "
+        f"{_MAX_BUILD_COST_RATIO}x: injected {_distribution(injected)} against "
+        f"clean {_distribution(clean)}. The limit no longer catches the "
+        f"quadratic re-walk it was set for."
+    )
+    # The separation, not either distribution alone, is what the gate rests on.
+    assert min(injected) > max(clean) * 2.0, (
+        f"clean and superlinear builds are not separable on this host: "
+        f"clean {_distribution(clean)} vs injected {_distribution(injected)}"
     )
 
 
@@ -605,12 +712,19 @@ def test_render_cost_scales_acceptably_to_the_bucket_cap() -> None:
     ref_median = (ref_before + ref_after) / 2.0
 
     ratio = _ratio(cap_median, ref_median, "frame")
+    # The two bracketing reference runs are this measurement's own noise
+    # sample: report the drift between them so a failure can be placed against
+    # the spread it was read from instead of being one bare quotient.
+    reference_drift = abs(ref_after - ref_before) / ref_median * 100.0
     assert ratio < _MAX_COST_RATIO, (
         f"render() cost grew disproportionately at the {_CAP_BUCKETS}-bucket "
         f"cap: {ratio:.1f}x a {_REF_BUCKETS}-bucket render ({cap_median:.2f}ms "
         f"vs {ref_median:.2f}ms), limit {_MAX_COST_RATIO}x, linear would be "
-        f"{_CAP_BUCKETS / _REF_BUCKETS:.1f}x. "
-        f"See plan §7 fallback (per-cell incremental update)."
+        f"{_CAP_BUCKETS / _REF_BUCKETS:.1f}x. Reference drift across the cap "
+        f"run was {reference_drift:.1f}% ({ref_before:.2f}ms then "
+        f"{ref_after:.2f}ms); the build gate's full noise distribution is in "
+        f"test_render_build_benchmark_separates_clean_and_superlinear_"
+        f"processing. See plan §7 fallback (per-cell incremental update)."
     )
 
     # Backstop: a ratio cannot see a uniform slowdown that drags both renders

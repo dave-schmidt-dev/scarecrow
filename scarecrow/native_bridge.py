@@ -496,7 +496,7 @@ class NativeBridgeServer:
             return True
         if frame_type == "decision":
             if self._stop_finalizing.is_set():
-                self._send_stop_busy(frame)
+                self._send_stop_busy(frame, CommandName.DECISION.value)
                 return True
             body = dict(frame)
             body["command"] = CommandName.DECISION.value
@@ -523,14 +523,26 @@ class NativeBridgeServer:
         )
         return False
 
-    def _send_stop_busy(self, frame: Mapping[str, object]) -> None:
-        """Reject command concurrency while durable Stop closure is running."""
+    def _send_stop_busy(
+        self, frame: Mapping[str, object], command: str | None = None
+    ) -> None:
+        """Reject command concurrency while durable Stop closure is running.
+
+        A refusal carries no payload, so a client cannot recognise it by shape
+        the way it recognises a device list or an annotation snapshot.  Name
+        the command it answers, exactly as :meth:`RuntimeResponse.to_message`
+        does for every routed reply.
+        """
         request_id = frame.get("request_id", frame.get("id", ""))
+        if command is None:
+            raw = frame.get("command", frame.get("name", ""))
+            command = raw.strip()[:64] if isinstance(raw, str) else ""
         self._safe_send(
             {
                 "protocol": BRIDGE_PROTOCOL,
                 "version": self._version or BRIDGE_VERSION,
                 "type": "response",
+                "command": command,
                 "request_id": str(request_id),
                 "ok": False,
                 "state": self.runtime.state.value,

@@ -37,6 +37,7 @@ from __future__ import annotations
 import functools
 import logging
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
@@ -101,6 +102,53 @@ class BatchCoordinatorBindings:
     # circuit breaker and by boundary_drain's check_busy "queued" status.
     # Optional: callers that don't need it may pass None.
     on_status: Callable[..., None] | None = None
+    # Fired with the batch source when a tick is skipped because that source's
+    # previous transcription is still running (contract §3.5). Mirrors
+    # TranscriberBindings.on_busy, which covers daemon-side backpressure; this
+    # one covers coordinator-side backpressure. Optional.
+    on_busy: Callable[[str], None] | None = None
+
+
+@dataclass
+class BatchLossLedger:
+    """Per-session accounting of every batch this coordinator did not deliver.
+
+    Task 1.5 contract §3.5. Before this existed the in-flight skip in
+    ``submit`` was a bare ``log.warning``: audio was dropped with no counter
+    and no surface, which is a silent loss (INV-1). Every discard path now
+    lands in exactly one bucket, and ``dropped_audio_seconds`` is the number
+    a human actually cares about.
+    """
+
+    busy_skips: int = 0
+    inflight_skips: int = 0
+    breaker_skips: int = 0
+    stale_drops: int = 0
+    timeout_drops: int = 0
+    transport_drops: int = 0
+    unavailable_drops: int = 0
+    gpu_drops: int = 0
+    worker_drops: int = 0
+    protocol_drops: int = 0
+    failed_drops: int = 0
+    dropped_audio_seconds: float = 0.0
+
+    def record(self, bucket: str, samples: int = 0, *, sample_rate: int) -> None:
+        """Increment *bucket* and, when audio was lost with it, the seconds."""
+        setattr(self, bucket, getattr(self, bucket, 0) + 1)
+        if samples and sample_rate > 0:
+            self.dropped_audio_seconds += samples / sample_rate
+
+    @property
+    def total_drops(self) -> int:
+        return sum(
+            value
+            for name, value in vars(self).items()
+            if name != "dropped_audio_seconds" and isinstance(value, int)
+        )
+
+    def as_dict(self) -> dict[str, float]:
+        return dict(vars(self))
 
 
 class BatchCoordinator:
@@ -113,6 +161,18 @@ class BatchCoordinator:
     # app.py origin: 3383 (ClassVar[int] = 3, moved with submit()'s circuit
     # breaker per phase3-touchpoints.md finding #1).
     _MAX_CONSECUTIVE_FAILURES: ClassVar[int] = 3
+    # Half-open breaker lease (contract §3.3). The breaker used to open
+    # permanently — "Restart Scarecrow to retry" — which was survivable only
+    # because the deadline was 600 s and a trip was rare. With a 30 s deadline
+    # three slow ticks would end transcription for the session, so shortening
+    # the deadline REQUIRES the breaker to be able to close again.
+    _BREAKER_COOLDOWN_START: ClassVar[float] = 60.0
+    _BREAKER_COOLDOWN_MAX: ClassVar[float] = 300.0
+    # Shutdown drain bound, named so a test can shorten it. The worker that
+    # exceeds it is abandoned, never joined: shutting the executor down would
+    # join a live Metal thread and a later _ensure_executor() would then run
+    # a SECOND thread against the Metal Device singleton (SIGSEGV).
+    _WORKER_DRAIN_TIMEOUT: ClassVar[float] = 10.0
 
     def __init__(self, bindings: BatchCoordinatorBindings) -> None:
         self._bindings = bindings
@@ -126,6 +186,21 @@ class BatchCoordinator:
         self._sys_batch_window_start: int = 0
         self._ignore_batch_results: bool = False
         self._circuit_breaker_shown: bool = False
+        # Late-result fencing (contract §3.4). ``_ignore_batch_results`` alone
+        # carries no identity: app.py builds ONE coordinator for the process
+        # and re-arms it with set_ignore_results(False) at every session start,
+        # so a result submitted before a discard could land after the fence
+        # re-opened and attach to the next session. Every submission closes
+        # over the generation live at submit time and is refused if it has
+        # moved on. (The native runtime builds a fresh coordinator per session
+        # and was already fenced by object identity; this makes both surfaces
+        # correct for the same reason.)
+        self._generation: int = 0
+        self._result_token = threading.local()
+        self._loss = BatchLossLedger()
+        self._breaker_opened_at: float | None = None
+        self._breaker_cooldown: float = self._BREAKER_COOLDOWN_START
+        self._breaker_probe_inflight: bool = False
         # Low-floor rescue streak accumulator (mic-only — see
         # _soft_drain_mic). AudioRecorder.drain_to_silence() is destructive,
         # so audio that qualifies for the low-floor rescue but hasn't yet
@@ -1010,16 +1085,39 @@ class BatchCoordinator:
         if transcriber is None or len(audio) == 0:
             return False
 
-        # Circuit breaker: stop submitting after repeated consecutive failures.
+        # Circuit breaker with a half-open lease (contract §3.3).
+        is_probe = False
+        if (
+            self._breaker_opened_at is not None
+            and transcriber.consecutive_failures == 0
+            and not self._breaker_probe_inflight
+        ):
+            # The count was cleared by some path other than our probe (a
+            # shutdown drain, a device switch). Leaving the lease armed would
+            # keep charging a cooldown against a transcriber that is fine.
+            self._settle_breaker_probe()
         if transcriber.consecutive_failures >= self._MAX_CONSECUTIVE_FAILURES:
-            if not self._circuit_breaker_shown:
-                self._circuit_breaker_shown = True
-                self._bindings.on_warning(
-                    "Transcription unavailable — audio is still recording. "
-                    "Restart Scarecrow to retry."
+            admitted = self._admit_breaker_probe()
+            if not admitted:
+                self._loss.record(
+                    "breaker_skips", len(audio), sample_rate=self._sample_rate()
                 )
-                if self._bindings.on_status is not None:
-                    self._bindings.on_status("Transcription unavailable", error=True)
+                return False
+            is_probe = True
+
+        # A DaemonUnavailable is not a failure, so it does not reach the
+        # breaker; it parks a short re-probe backoff instead. Connect
+        # fast-fails in 250 ms, so this costs at most one or two ticks.
+        # Duck-typed transcribers (and test doubles) need not carry the
+        # attribute at all, so a non-numeric value means "no backoff" rather
+        # than an error on the submission path.
+        until = getattr(transcriber, "unavailable_until", 0.0)
+        if not isinstance(until, int | float) or isinstance(until, bool):
+            until = 0.0
+        if until and self._monotonic() < until:
+            self._loss.record(
+                "unavailable_drops", len(audio), sample_rate=self._sample_rate()
+            )
             return False
 
         # Per-source busy check — mic and sys can run concurrently.
@@ -1030,9 +1128,15 @@ class BatchCoordinator:
                 source,
                 source,
             )
+            # Was log-only: a dropped batch with no counter and no surface.
+            self._loss.record(
+                "inflight_skips", len(audio), sample_rate=self._sample_rate()
+            )
+            if self._bindings.on_busy is not None:
+                self._bindings.on_busy(source)
             return False
 
-        fn = functools.partial(transcriber.transcribe_batch, source=source)
+        fn = functools.partial(self._run_batch, self._generation, source, is_probe)
         future = self._ensure_executor().submit(fn, audio, elapsed)
         if source == "mic":
             self._mic_future = future
@@ -1100,6 +1204,101 @@ class BatchCoordinator:
         del futures  # accepted for symmetry with pending(); clear is total.
         self._batch_futures.clear()
         self._batch_meta.clear()
+
+    @staticmethod
+    def _monotonic() -> float:
+        """Seam for tests; the breaker lease is the only wall-clock consumer."""
+        return time.monotonic()
+
+    def _sample_rate(self) -> int:
+        cfg = self._bindings.cfg
+        return int(getattr(cfg, "SAMPLE_RATE", 16000) or 16000)
+
+    def _admit_breaker_probe(self) -> bool:
+        """Return True when this submission may run as the half-open probe."""
+        now = self._monotonic()
+        if self._breaker_opened_at is None:
+            self._breaker_opened_at = now
+            self._breaker_cooldown = self._BREAKER_COOLDOWN_START
+            if not self._circuit_breaker_shown:
+                self._circuit_breaker_shown = True
+                self._bindings.on_warning(
+                    "Transcription unavailable — audio is still recording. "
+                    "Retrying automatically."
+                )
+                if self._bindings.on_status is not None:
+                    self._bindings.on_status("Transcription unavailable", error=True)
+            return False
+        if self._breaker_probe_inflight:
+            return False
+        if now - self._breaker_opened_at < self._breaker_cooldown:
+            return False
+        self._breaker_probe_inflight = True
+        return True
+
+    def _settle_breaker_probe(self) -> None:
+        """Close the breaker on a successful probe, or back off and stay open."""
+        self._breaker_probe_inflight = False
+        transcriber = self._bindings.transcriber
+        failures = getattr(transcriber, "consecutive_failures", 0)
+        if failures == 0:
+            self._breaker_opened_at = None
+            self._breaker_cooldown = self._BREAKER_COOLDOWN_START
+            self._circuit_breaker_shown = False
+            if self._bindings.on_status is not None:
+                self._bindings.on_status("Transcription restored")
+            return
+        self._breaker_opened_at = self._monotonic()
+        self._breaker_cooldown = min(
+            self._breaker_cooldown * 2, self._BREAKER_COOLDOWN_MAX
+        )
+
+    def _run_batch(
+        self,
+        token: int,
+        source: str,
+        is_probe: bool,
+        audio,
+        elapsed: int,
+    ):
+        """Worker entry point: tag the call with its submit-time generation.
+
+        The transcriber fires its result callbacks from inside
+        ``transcribe_batch`` on this thread, so the token has to be reachable
+        from those callbacks without changing the shared transcriber contract.
+        A thread local is exact here and stays correct if the executor ever
+        grows past one worker.
+        """
+        self._result_token.value = token
+        try:
+            return self._bindings.transcriber.transcribe_batch(
+                audio, elapsed, source=source
+            )
+        finally:
+            self._result_token.value = None
+            if is_probe:
+                self._settle_breaker_probe()
+
+    def _accepts_result(self) -> bool:
+        """False when this result belongs to a superseded session/generation."""
+        if self._ignore_batch_results:
+            return False
+        token = getattr(self._result_token, "value", None)
+        return token is None or token == self._generation
+
+    def advance_generation(self) -> int:
+        """Fence every in-flight submission; later results are refused."""
+        self._generation += 1
+        return self._generation
+
+    @property
+    def generation(self) -> int:
+        return self._generation
+
+    @property
+    def loss(self) -> BatchLossLedger:
+        """Accounting for every batch this coordinator did not deliver."""
+        return self._loss
 
     def _reap_source_future(self, source: str) -> bool:
         """Reap the per-source future. Returns True if the slot is free.
@@ -1286,7 +1485,7 @@ class BatchCoordinator:
         for future in list(self._batch_futures):
             source, elapsed = self._batch_meta.get(future, ("mic", 0))
             try:
-                result = future.result(timeout=10)
+                result = future.result(timeout=self._WORKER_DRAIN_TIMEOUT)
                 if result:
                     captured.append((result, source, elapsed))
             except FuturesTimeoutError:
@@ -1301,6 +1500,8 @@ class BatchCoordinator:
         self._batch_meta.clear()
         if timed_out:
             self._ignore_batch_results = True
+            # The abandoned worker is still running and will still call back.
+            self.advance_generation()
             # Do NOT shutdown/recreate the executor. shutdown(wait=False) leaves
             # the old thread alive doing MLX Metal work; the next
             # _ensure_executor() creates a NEW thread, and two threads
@@ -1315,8 +1516,16 @@ class BatchCoordinator:
     def set_ignore_results(self, value: bool) -> None:
         """app.py origin: ``_ignore_batch_results`` discard-path setter
         (``cleanup_after_exit`` 3001, ``_cleanup_flush_audio`` 3283,
-        ``_wait_for_batch_workers``'s timeout branch 1540)."""
+        ``_wait_for_batch_workers``'s timeout branch 1540).
+
+        Both edges advance the generation (contract §3.4). Arming the fence
+        must strand the work already in flight; RE-arming it at the next
+        session start must strand it too, which the boolean alone could not
+        do — that is the defect this fixes, and it is fixed here rather than
+        at the call site so app.py inherits it unchanged.
+        """
         self._ignore_batch_results = value
+        self.advance_generation()
 
     def reset_windows(self, elapsed: int) -> None:
         """app.py origin: ``_finalize_rotation._done`` (889-890) and
@@ -1406,8 +1615,9 @@ class BatchCoordinator:
         Mic bleed is cancelled upstream at the signal level (AEC3, see
         ``scarecrow.aec_capture``), so there is no transcript-level echo
         suppression here — the mic result is emitted as-is."""
-        if self._ignore_batch_results:
-            log.debug("Ignoring late batch result during shutdown")
+        if not self._accepts_result():
+            log.debug("Dropping late/stale mic batch result")
+            self._loss.record("stale_drops", sample_rate=self._sample_rate())
             return
         self._bindings.post_to_ui(
             functools.partial(self._bindings.on_transcript, source="mic"),
@@ -1417,7 +1627,9 @@ class BatchCoordinator:
 
     def on_sys_batch_result(self, text: str, elapsed: int) -> None:
         """app.py origin: ``_on_sys_batch_result`` (1268-1280)."""
-        if self._ignore_batch_results:
+        if not self._accepts_result():
+            log.debug("Dropping late/stale sys batch result")
+            self._loss.record("stale_drops", sample_rate=self._sample_rate())
             return
         self._bindings.post_to_ui(
             functools.partial(self._bindings.on_transcript, source="sys"),

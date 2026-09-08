@@ -129,6 +129,28 @@ public struct ScarecrowBridgeInputDevice: Equatable, Sendable, Identifiable {
     }
 }
 
+/// One durable annotation as the recorder projects it.
+///
+/// The recorder owns the canonical create/update/delete history; this is what
+/// a (re)connecting client is told that history currently means. The tag ->
+/// command mapping is done by the recorder, not here, so the two surfaces
+/// cannot drift.
+public struct ScarecrowBridgeAnnotation: Equatable, Sendable {
+    public let id: String
+    public let command: String
+    public let text: String
+    public let elapsed: Double
+    public let source: String
+
+    public init(id: String, command: String, text: String, elapsed: Double, source: String) {
+        self.id = id
+        self.command = command
+        self.text = text
+        self.elapsed = elapsed
+        self.source = source
+    }
+}
+
 public struct ScarecrowBridgeEvent: Equatable, Sendable {
     public let name: String
     public let state: ScarecrowBridgeRuntimeState?
@@ -149,6 +171,25 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
     public let discarded: Bool?
     public let recallHint: String?
     public let recallPriorSession: String?
+    /// Non-nil only on an `annotation_snapshot` reply. An EMPTY array is
+    /// meaningful — it means every annotation was deleted — so this must stay
+    /// optional rather than defaulting to `[]`.
+    public let annotations: [ScarecrowBridgeAnnotation]?
+    public let annotationRevision: Int?
+    public let annotationSessionID: String?
+    /// The command a response answers, as the recorder named it. Nil on live
+    /// events, and on replies from a recorder too old to send it.
+    public let responseCommand: String?
+    /// The recorder's own wall clock for this frame.
+    public let timestamp: Date?
+    /// The recorder's canonical session start. Nil when nothing is recording,
+    /// or when the peer does not send one.
+    public let sessionStartedAt: Date?
+    /// Counters the recorder actually measured. Nil means "not measured" --
+    /// which is not the same as measured zeroes.
+    public let telemetry: [String: Double]?
+    /// True only when a speaker recall gave up part-way through its scan.
+    public let recallTimedOut: Bool?
 
     public init(
         name: String,
@@ -169,7 +210,15 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
         processingSkipped: Bool? = nil,
         discarded: Bool? = nil,
         recallHint: String? = nil,
-        recallPriorSession: String? = nil
+        recallPriorSession: String? = nil,
+        annotations: [ScarecrowBridgeAnnotation]? = nil,
+        annotationRevision: Int? = nil,
+        annotationSessionID: String? = nil,
+        responseCommand: String? = nil,
+        timestamp: Date? = nil,
+        sessionStartedAt: Date? = nil,
+        telemetry: [String: Double]? = nil,
+        recallTimedOut: Bool? = nil
     ) {
         self.name = name
         self.state = state
@@ -190,6 +239,14 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
         self.discarded = discarded
         self.recallHint = recallHint
         self.recallPriorSession = recallPriorSession
+        self.responseCommand = responseCommand
+        self.timestamp = timestamp
+        self.sessionStartedAt = sessionStartedAt
+        self.telemetry = telemetry
+        self.recallTimedOut = recallTimedOut
+        self.annotations = annotations
+        self.annotationRevision = annotationRevision
+        self.annotationSessionID = annotationSessionID
     }
 }
 
@@ -359,12 +416,35 @@ public enum ScarecrowBridgeFrameParser {
                 return .init(id: id, name: name)
             }
             let isRecall = payload.keys.contains("hint") || payload.keys.contains("prior_session")
+            let annotationPayload = payload["annotations"] as? [[String: Any]]
+            let annotations = annotationPayload.map { items in
+                items.compactMap { item -> ScarecrowBridgeAnnotation? in
+                    guard let id = item["annotation_id"] as? String,
+                          let command = item["command"] as? String else { return nil }
+                    return .init(
+                        id: id,
+                        command: command,
+                        text: item["text"] as? String ?? "",
+                        elapsed: (item["elapsed"] as? NSNumber)?.doubleValue ?? 0,
+                        source: item["source"] as? String ?? "")
+                }
+            }
             let recallHint = payload["hint"] as? String
             let recallPriorSession = payload["prior_session"] as? String
             let ok = object["ok"] as? Bool
+            // The recorder names the command it is answering. A refused reply
+            // carries no payload at all, so without that name the only way to
+            // identify one is to guess from contents that are not there.
+            let responseCommand = object["command"] as? String
             let eventName: String
-            if devicePayload != nil {
+            if let responseCommand, let named = responseEventName(for: responseCommand, ok: ok) {
+                eventName = named
+            } else if devicePayload != nil {
+                // No command field: an older recorder, so fall back to the
+                // previous shape-based guess rather than dropping the reply.
                 eventName = "input_devices"
+            } else if annotationPayload != nil {
+                eventName = "annotation_snapshot"
             } else if isRecall {
                 eventName = "speaker_recall"
             } else if ok == false {
@@ -380,7 +460,15 @@ public enum ScarecrowBridgeFrameParser {
                 inputDevices: devices, success: ok, errorCode: object["error_code"] as? String,
                 requestID: object["request_id"] as? String,
                 recallHint: recallHint,
-                recallPriorSession: recallPriorSession)
+                recallPriorSession: recallPriorSession,
+                annotations: annotations,
+                annotationRevision: (payload["revision"] as? NSNumber)?.intValue,
+                annotationSessionID: payload["session_id"] as? String,
+                responseCommand: responseCommand,
+                timestamp: date(object["timestamp"]),
+                sessionStartedAt: date(payload["started_at"]),
+                telemetry: telemetry(payload["telemetry"]),
+                recallTimedOut: payload["timed_out"] as? Bool)
         }
         guard object["type"] as? String == "event", let name = object["event"] as? String else { return nil }
         let payload = object["payload"] as? [String: Any] ?? [:]
@@ -428,7 +516,42 @@ public enum ScarecrowBridgeFrameParser {
             wordCount: wordCount,
             summarySkipped: summarySkipped,
             processingSkipped: processingSkipped,
-            discarded: discarded)
+            discarded: discarded,
+            // Carried on every event so a client can tell which session a
+            // reply it is holding actually belongs to.
+            annotationSessionID: payload["session_id"] as? String,
+            timestamp: date(object["timestamp"]),
+            sessionStartedAt: date(payload["started_at"]))
+    }
+
+    /// The canonical reply name for a command, or nil when the command is not
+    /// one whose reply the UI routes by kind.
+    private static func responseEventName(for command: String, ok: Bool?) -> String? {
+        switch command {
+        case "input_devices": return "input_devices"
+        case "annotations": return "annotation_snapshot"
+        case "speaker_recall": return "speaker_recall"
+        default: return ok == false ? "command_error" : "command_response"
+        }
+    }
+
+    /// Epoch seconds to a `Date`. Zero means "nothing is recording", which is
+    /// not the same as 1970 and must not be rendered as a clock.
+    private static func date(_ value: Any?) -> Date? {
+        guard let seconds = (value as? NSNumber)?.doubleValue, seconds > 0 else { return nil }
+        return Date(timeIntervalSince1970: seconds)
+    }
+
+    /// Measured counters, or nil when the recorder reported none. An empty
+    /// dictionary would claim the recorder measured nothing; nil says it did
+    /// not measure at all.
+    private static func telemetry(_ value: Any?) -> [String: Double]? {
+        guard let raw = value as? [String: Any] else { return nil }
+        var counters: [String: Double] = [:]
+        for (key, item) in raw {
+            if let number = item as? NSNumber { counters[key] = number.doubleValue }
+        }
+        return counters
     }
 
     public static func response(from data: Data) throws -> ScarecrowBridgeResponse? {
@@ -771,6 +894,9 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
     public static let defaultSocketConnectTimeout: TimeInterval = 5
     /// Finite budget for Stop to flush, synchronize, and close durable audio.
     public static let durableCloseResponseTimeout: TimeInterval = 120
+    /// Matches `scarecrow.speaker_recall.RECALL_SCAN_DEADLINE` (3s) plus room
+    /// for the round trip, so a bounded scan always outlives the client's wait.
+    public static let recallResponseTimeout: TimeInterval = 6
 
     public var onEvent: ((ScarecrowBridgeEvent) -> Void)?
     public var onConnectionState: ((ScarecrowBridgeConnectionState) -> Void)?
@@ -874,6 +1000,11 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
             return max(defaultTimeout, 30)
         case "stop", "stop_without_summary":
             return max(defaultTimeout, durableCloseResponseTimeout)
+        case "speaker_recall":
+            // The recorder bounds the library scan itself and dispatches it
+            // inline on its reader thread. Abandoning the request earlier than
+            // that would report a timeout for a reply still on its way.
+            return max(defaultTimeout, recallResponseTimeout)
         default:
             return defaultTimeout
         }

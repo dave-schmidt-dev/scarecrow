@@ -404,6 +404,11 @@ def test_stop_in_flight_rejects_commands_and_decisions_but_pongs() -> None:
         assert by_id["pause"]["error_code"] == "busy"
         assert by_id["duplicate"]["error_code"] == "busy"
         assert by_id["decision"]["error_code"] == "busy"
+        # A refusal carries no payload, so the client cannot tell what was
+        # refused from its shape; it has to be told.
+        assert by_id["pause"]["command"] == "pause"
+        assert by_id["duplicate"]["command"] == "stop"
+        assert by_id["decision"]["command"] == "decision"
         assert by_id["heartbeat"]["type"] == "pong"
         assert runtime.commands == ["start", "stop"]
 
@@ -1300,3 +1305,54 @@ def test_production_bridge_constructs_switch_capable_capture_owner(tmp_path) -> 
     assert isinstance(capture, ScarecrowHeadlessCaptureOwner)
     assert capture._input_switcher.__self__ is capture
     assert capture._input_switcher.__name__ == "_prepare_input_switch"
+
+
+def test_response_frames_name_the_command_over_the_socket() -> None:
+    """Correlation survives serialization, for successes and refusals alike.
+
+    A client holding several in-flight requests needs more than
+    ``request_id`` to route a reply into the right piece of UI -- it needs to
+    know what kind of answer it is looking at, including when the answer is
+    an error and carries no payload to infer it from.
+    """
+    path = Path("/tmp") / f"scarecrow-test-{time.time_ns()}.sock"
+    server = NativeBridgeServer(path, handshake_timeout=1.0)
+    server.start()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(2.0)
+    client.connect(str(path))
+    try:
+        client.sendall(
+            encode_frame(
+                {
+                    "protocol": BRIDGE_PROTOCOL,
+                    "versions": [BRIDGE_VERSION],
+                    "type": "hello",
+                }
+            )
+        )
+        assert recv_frame(client)["type"] == "hello_ack"
+
+        client.sendall(
+            encode_frame({"type": "command", "command": "status", "request_id": "s1"})
+        )
+        ok = recv_until(client, lambda frame: frame.get("request_id") == "s1")
+        assert ok["ok"] is True
+        assert ok["command"] == "status"
+
+        # Nothing is recording, so this one is refused -- and still named.
+        client.sendall(
+            encode_frame(
+                {"type": "command", "command": "annotations", "request_id": "s2"}
+            )
+        )
+        refused = recv_until(client, lambda frame: frame.get("request_id") == "s2")
+        assert refused["ok"] is False
+        assert refused["command"] == "annotations"
+    finally:
+        client.close()
+        server.close()
+        thread.join(timeout=1.0)
+        path.unlink(missing_ok=True)

@@ -563,6 +563,122 @@ final class ScarecrowBridgeClientTests: XCTestCase {
         XCTAssertEqual(event.success, true)
     }
 
+    func testAnnotationSnapshotResponseParsesProjectionRevisionAndSession() throws {
+        let event = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
+            #"{"type":"response","ok":true,"state":"recording","payload":{"session_id":"/r/2026-01-08_10-00-00_call","revision":4,"annotations":[{"annotation_id":"A1","command":"note","tag":"NOTE","text":"one","elapsed":12,"source":"mac"},{"annotation_id":"A2","command":"speaker","tag":"SPEAKERS","text":"mic:Dave","elapsed":30,"source":"mac"}]}}"#.utf8)))
+        XCTAssertEqual(event.name, "annotation_snapshot")
+        XCTAssertEqual(event.annotationRevision, 4)
+        XCTAssertEqual(event.annotationSessionID, "/r/2026-01-08_10-00-00_call")
+        XCTAssertEqual(event.annotations?.count, 2)
+        XCTAssertEqual(event.annotations?.first, .init(
+            id: "A1", command: "note", text: "one", elapsed: 12, source: "mac"))
+        XCTAssertEqual(event.annotations?.last?.command, "speaker")
+    }
+
+    func testEmptyAnnotationSnapshotIsDistinctFromNoSnapshot() throws {
+        // An empty projection means "everything was deleted", which must not
+        // read the same as a reply that carries no projection at all.
+        let empty = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
+            #"{"type":"response","ok":true,"state":"recording","payload":{"session_id":"s","revision":9,"annotations":[]}}"#.utf8)))
+        XCTAssertEqual(empty.name, "annotation_snapshot")
+        XCTAssertEqual(empty.annotations, [])
+
+        let other = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
+            #"{"type":"response","ok":true,"state":"recording","payload":{}}"#.utf8)))
+        XCTAssertEqual(other.name, "command_response")
+        XCTAssertNil(other.annotations)
+    }
+
+    func testAnnotationSnapshotSkipsRowsWithoutAnAddressableIdentity() throws {
+        let event = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
+            #"{"type":"response","ok":true,"payload":{"session_id":"s","revision":1,"annotations":[{"text":"legacy"},{"annotation_id":"A1","command":"note","text":"kept"}]}}"#.utf8)))
+        XCTAssertEqual(event.annotations?.map(\.id), ["A1"])
+    }
+
+    func testResponseCommandNamesTheReplyInsteadOfItsPayloadShape() throws {
+        // A refused command carries no payload, so shape sniffing can only
+        // call it an anonymous error. The annotation pane then never learns
+        // that its own request failed and stays waiting forever.
+        let refused = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
+            #"{"type":"response","command":"annotations","ok":false,"state":"idle","error_code":"invalid-state","error":"nope","request_id":"r1","payload":{}}"#.utf8)))
+        XCTAssertEqual(refused.name, "annotation_snapshot")
+        XCTAssertEqual(refused.responseCommand, "annotations")
+        XCTAssertEqual(refused.success, false)
+        XCTAssertEqual(refused.errorCode, "invalid-state")
+
+        // A different command failing the same way stays distinguishable.
+        let unrelated = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
+            #"{"type":"response","command":"pause","ok":false,"state":"idle","error_code":"invalid-state","request_id":"r2","payload":{}}"#.utf8)))
+        XCTAssertEqual(unrelated.name, "command_error")
+        XCTAssertEqual(unrelated.responseCommand, "pause")
+
+        // And a success is named by its command, not by what it happens to carry.
+        let recall = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
+            #"{"type":"response","command":"speaker_recall","ok":true,"state":"recording","payload":{"hint":null,"prior_session":null}}"#.utf8)))
+        XCTAssertEqual(recall.name, "speaker_recall")
+        XCTAssertEqual(recall.responseCommand, "speaker_recall")
+    }
+
+    func testResponseWithoutACommandStillFallsBackToPayloadShape() throws {
+        // An older recorder sends no command field. Correlation degrades to
+        // the previous guess rather than losing the reply entirely.
+        let legacy = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
+            #"{"type":"response","ok":true,"state":"recording","payload":{"session_id":"s","revision":2,"annotations":[]}}"#.utf8)))
+        XCTAssertEqual(legacy.name, "annotation_snapshot")
+        XCTAssertNil(legacy.responseCommand)
+    }
+
+    func testEventCarriesTheRecorderWallClockAndSessionAnchor() throws {
+        let event = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
+            #"{"type":"event","event":"state","state":"recording","timestamp":1767225600.5,"payload":{"session_id":"/r/live","started_at":1767225000.25,"elapsed":600}}"#.utf8)))
+        XCTAssertEqual(event.timestamp?.timeIntervalSince1970 ?? 0, 1767225600.5, accuracy: 0.001)
+        XCTAssertEqual(event.sessionStartedAt?.timeIntervalSince1970 ?? 0, 1767225000.25, accuracy: 0.001)
+
+        // An older recorder sends neither, and the client must be able to see that.
+        let legacy = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
+            #"{"type":"event","event":"state","state":"recording","payload":{"elapsed":600}}"#.utf8)))
+        XCTAssertNil(legacy.timestamp)
+        XCTAssertNil(legacy.sessionStartedAt)
+
+        // A zero anchor means "nothing is recording", not "the epoch".
+        let idle = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
+            #"{"type":"event","event":"state","state":"idle","payload":{"started_at":0}}"#.utf8)))
+        XCTAssertNil(idle.sessionStartedAt)
+    }
+
+    func testTimedOutSpeakerRecallIsDistinctFromAnEmptyOne() throws {
+        let timedOut = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
+            #"{"type":"response","command":"speaker_recall","ok":true,"state":"recording","payload":{"hint":null,"prior_session":null,"timed_out":true}}"#.utf8)))
+        XCTAssertEqual(timedOut.recallTimedOut, true)
+
+        let empty = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
+            #"{"type":"response","command":"speaker_recall","ok":true,"state":"recording","payload":{"hint":null,"prior_session":null}}"#.utf8)))
+        XCTAssertNil(empty.recallTimedOut)
+    }
+
+    func testStatusTelemetryIsAbsentRatherThanZeroWhenUnmeasured() throws {
+        let measured = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
+            #"{"type":"response","command":"status","ok":true,"state":"recording","payload":{"started_at":1767225000,"telemetry":{"segment":2,"elapsed":90,"dropped_audio_seconds":1.5,"busy_skips":3}}}"#.utf8)))
+        XCTAssertEqual(measured.telemetry?["segment"], 2)
+        XCTAssertEqual(measured.telemetry?["dropped_audio_seconds"], 1.5)
+        XCTAssertEqual(measured.telemetry?["busy_skips"], 3)
+
+        let unmeasured = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
+            #"{"type":"response","command":"status","ok":true,"state":"recording","payload":{"started_at":1767225000}}"#.utf8)))
+        XCTAssertNil(unmeasured.telemetry)
+        XCTAssertEqual(unmeasured.sessionStartedAt?.timeIntervalSince1970 ?? 0, 1767225000, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testSpeakerRecallWaitsForTheBoundedBackendScan() {
+        // The recorder dispatches inline on its socket reader thread and
+        // bounds the scan itself; a 2s client deadline would abandon a reply
+        // that is still coming, and then report a timeout that never happened.
+        let recall = ScarecrowBridgeClient.responseTimeout(for: "speaker_recall", defaultTimeout: 2)
+        XCTAssertGreaterThanOrEqual(recall, 5)
+        XCTAssertEqual(ScarecrowBridgeClient.responseTimeout(for: "pause", defaultTimeout: 2), 2)
+    }
+
     func testSpeakerDecisionRequestWithSuggestionAndPrefillParses() throws {
         let event = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
             #"{"type":"event","event":"decision_request","state":"processing","payload":{"request_id":"d1","kind":"speaker","prompt":"Name speaker","options":[],"context":{"suggestion":{"name":"Mike","confidence":"looks like","score":0.9412},"prefill":"Justin"}}}"#.utf8)))

@@ -164,21 +164,53 @@ class TestBusyTickSkip:
 
 
 class TestTypedErrorsSurface:
+    """INV-6 plus the task 1.5 per-exception policy (contract §3.2).
+
+    The blanket "every typed error costs 3 attempts and counts toward the
+    breaker" behavior this class used to assert is exactly what the contract
+    replaces: a Timeout at three full deadlines was the dominant stall, and
+    counting a DaemonUnavailable turned a 2 s daemon blip into a 60 s cooldown.
+    The retry counts below are the client's own documented contract, not a
+    local preference — see the ``_ERROR_POLICY`` comment.
+    """
+
     @pytest.mark.parametrize(
-        "daemon_exc",
+        ("daemon_exc", "calls", "counts", "bucket"),
         [
-            client.Timeout("daemon worker timed out"),
-            client.GpuAborted("daemon worker died: SIGABRT"),
-            client.GpuSegfault("daemon worker died: SIGSEGV"),
-            client.WorkerError("daemon worker failed: ValueError"),
-            client.ConnectionLost("broker died mid-request"),
-            client.DaemonUnavailable("broker vanished mid-session"),
+            (client.Timeout("daemon worker timed out"), 2, True, "timeout_drops"),
+            (client.GpuAborted("worker died: SIGABRT"), 1, True, "gpu_drops"),
+            (client.GpuSegfault("worker died: SIGSEGV"), 1, True, "gpu_drops"),
+            (client.WorkerError("worker failed: ValueError"), 3, True, "worker_drops"),
+            (
+                client.ConnectionLost("broker died mid-request"),
+                2,
+                True,
+                "transport_drops",
+            ),
+            (
+                client.DaemonUnavailable("broker vanished"),
+                1,
+                False,
+                "unavailable_drops",
+            ),
+            (
+                client.ProtocolMismatch("client 3 != daemon 4"),
+                1,
+                True,
+                "protocol_drops",
+            ),
         ],
     )
-    def test_typed_error_uses_existing_retry_and_failure_path(self, daemon_exc) -> None:
+    def test_typed_error_follows_the_per_exception_policy(
+        self, daemon_exc, calls: int, counts: bool, bucket: str
+    ) -> None:
         errors: list[tuple[str, str]] = []
+        losses: list[tuple[str, str, int]] = []
         t = _daemon_transcriber(
-            TranscriberBindings(on_error=lambda s, m: errors.append((s, m)))
+            TranscriberBindings(
+                on_error=lambda s, m: errors.append((s, m)),
+                on_loss=lambda s, b, n: losses.append((s, b, n)),
+            )
         )
 
         with (
@@ -187,15 +219,79 @@ class TestTypedErrorsSurface:
         ):
             result = t.transcribe_batch(np.zeros(16000, dtype=np.float32), 30)
 
-        # Retried three times, then surfaced and counted so the breaker can
-        # eventually trip.
         assert result is None
-        assert mock_pcm.call_count == 3  # 1 initial + 2 retries (not a Busy skip)
-        assert t.consecutive_failures == 1
+        assert mock_pcm.call_count == calls
+        assert t.consecutive_failures == (1 if counts else 0)
         assert errors and "after retries" in errors[0][1]
+        # Every discarded batch is accounted, never only logged (INV-1).
+        assert losses == [("mic", bucket, 16000)]
+
+    def test_daemon_unavailable_sets_a_short_reprobe_backoff(self) -> None:
+        """A blip must cost one skipped tick, not a breaker cooldown."""
+        t = _daemon_transcriber()
+        with (
+            patch.object(
+                client, "stt_pcm", side_effect=client.DaemonUnavailable("gone")
+            ),
+            patch("scarecrow.transcriber.time.sleep"),
+            patch("scarecrow.transcriber.time.monotonic", return_value=100.0),
+        ):
+            t.transcribe_batch(np.zeros(16000, dtype=np.float32), 30)
+        assert t.unavailable_until == 100.0 + transcriber_module.UNAVAILABLE_BACKOFF
+
+    def test_explicit_max_retries_still_caps_the_policy(self) -> None:
+        """Shutdown passes max_retries=0; the policy may not out-vote it."""
+        t = _daemon_transcriber()
+        with (
+            patch.object(
+                client, "stt_pcm", side_effect=client.WorkerError("boom")
+            ) as mock_pcm,
+            patch("scarecrow.transcriber.time.sleep"),
+        ):
+            t.transcribe_batch(np.zeros(160, dtype=np.float32), 30, max_retries=0)
+        assert mock_pcm.call_count == 1
 
 
-# ---------------------------------------------------------------------------
+class TestBoundedDeadline:
+    """Contract §3.1: the caller sets the deadline, never the 600 s default."""
+
+    def test_first_call_gets_the_warmup_deadline_then_steady_state(self) -> None:
+        t = _daemon_transcriber()
+        seen: list[float] = []
+
+        def _fake(audio, **kwargs):
+            seen.append(kwargs["timeout"])
+            return {"text": "ok"}
+
+        with patch.object(client, "stt_pcm", side_effect=_fake):
+            t.transcribe_batch(np.zeros(160, dtype=np.float32), 1)
+            t.transcribe_batch(np.zeros(160, dtype=np.float32), 2)
+
+        assert seen == [
+            transcriber_module.STT_WARMUP_DEADLINE,
+            transcriber_module.STT_DEADLINE,
+        ]
+        assert transcriber_module.STT_DEADLINE < 600.0  # not the client default
+
+    def test_a_failed_first_call_does_not_spend_the_warmup_allowance(self) -> None:
+        """The failure may have BEEN the model load; the next call still needs
+        the wider allowance."""
+        t = _daemon_transcriber()
+        seen: list[float] = []
+
+        def _fake(audio, **kwargs):
+            seen.append(kwargs["timeout"])
+            raise client.Timeout("still loading")
+
+        with (
+            patch.object(client, "stt_pcm", side_effect=_fake),
+            patch("scarecrow.transcriber.time.sleep"),
+        ):
+            t.transcribe_batch(np.zeros(160, dtype=np.float32), 1)
+
+        assert set(seen) == {transcriber_module.STT_WARMUP_DEADLINE}
+
+
 # 5. Preload — warm ping; DaemonUnavailable fails loudly.
 # ---------------------------------------------------------------------------
 
@@ -327,3 +423,36 @@ def test_daemon_stt_failure_is_surfaced() -> None:
 
     assert result is None
     assert errors and "after retries" in errors[0][1]
+
+
+class TestContractConstants:
+    """The numbers in reports/functionality-recovery-contract.md §3.1-§3.3 and
+    the code must not drift apart. Values are asserted literally so that
+    changing one without re-deriving it from a measurement fails here."""
+
+    def test_stt_deadlines(self) -> None:
+        assert transcriber_module.STT_DEADLINE == 30.0
+        assert transcriber_module.STT_WARMUP_DEADLINE == 60.0
+        assert transcriber_module.STT_TIMEOUT_RETRIES == 1
+        assert transcriber_module.UNAVAILABLE_BACKOFF == 2.0
+        # Worst case per batch, warm: deadline + retry delay + deadline.
+        retries = transcriber_module.STT_TIMEOUT_RETRIES
+        worst = transcriber_module.STT_DEADLINE * (retries + 1) + (
+            transcriber_module._RETRY_DELAY * retries
+        )
+        assert worst < 90.0
+
+    def test_breaker_lease(self) -> None:
+        from scarecrow.batching import BatchCoordinator
+
+        assert BatchCoordinator._BREAKER_COOLDOWN_START == 60.0
+        assert BatchCoordinator._BREAKER_COOLDOWN_MAX == 300.0
+        assert BatchCoordinator._MAX_CONSECUTIVE_FAILURES == 3
+
+    def test_every_policy_row_names_a_real_loss_bucket(self) -> None:
+        from scarecrow.batching import BatchLossLedger
+
+        ledger = BatchLossLedger()
+        for _kind, retries, _counts, bucket in transcriber_module._ERROR_POLICY:
+            assert hasattr(ledger, bucket), bucket
+            assert 0 <= retries <= transcriber_module._MAX_RETRIES

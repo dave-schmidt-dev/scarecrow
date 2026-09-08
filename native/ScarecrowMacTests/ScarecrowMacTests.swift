@@ -236,6 +236,196 @@ final class ScarecrowMacTests: XCTestCase {
         return model
     }
 
+    // MARK: - Task 2.1: annotation reconnect replay
+
+    private func snapshotEvent(
+        revision: Int, session: String, _ items: [ScarecrowBridgeAnnotation]
+    ) -> ScarecrowBridgeEvent {
+        .init(
+            name: "annotation_snapshot", state: nil, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            annotations: items, annotationRevision: revision,
+            annotationSessionID: session)
+    }
+
+    private static let noteA = ScarecrowBridgeAnnotation(
+        id: "3F2504E0-4F89-11D3-9A0C-0305E82C3301", command: "note",
+        text: "durable one", elapsed: 12, source: "mac")
+    private static let noteB = ScarecrowBridgeAnnotation(
+        id: "3F2504E0-4F89-11D3-9A0C-0305E82C3302", command: "speaker",
+        text: "mic:Dave", elapsed: 30, source: "mac")
+
+    private func stateEvent(
+        _ state: ScarecrowBridgeRuntimeState,
+        elapsed: Double?,
+        startedAt: Date?,
+        session: String = "/r/session-a"
+    ) -> ScarecrowBridgeEvent {
+        .init(
+            name: "state", state: state, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: elapsed, decision: nil,
+            annotationSessionID: session, sessionStartedAt: startedAt)
+    }
+
+    func testRecorderSessionAnchorSurvivesPauseAndResume() {
+        // `elapsed` excludes paused time while wall time keeps running, so a
+        // client that derives its anchor as `now - elapsed` slides it forward
+        // by the whole pause — relabelling every line recorded before it.
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        let anchor = Date(timeIntervalSince1970: 1_767_225_000)
+        bridge.emitConnection(.connected)
+        bridge.emit(stateEvent(.recording, elapsed: 600, startedAt: anchor))
+        XCTAssertEqual(model.sessionStart, anchor)
+        XCTAssertEqual(model.elapsed, 600)
+
+        bridge.emit(stateEvent(.paused, elapsed: 600, startedAt: anchor))
+        XCTAssertEqual(model.sessionStart, anchor)
+        // A long pause: the recorder's anchor is unchanged and elapsed is frozen.
+        bridge.emit(stateEvent(.recording, elapsed: 600, startedAt: anchor))
+        XCTAssertEqual(model.sessionStart, anchor)
+        XCTAssertEqual(model.elapsed, 600)
+
+        // Ordinary progress after the resume still advances only elapsed.
+        bridge.emit(stateEvent(.recording, elapsed: 640, startedAt: anchor))
+        XCTAssertEqual(model.sessionStart, anchor)
+        XCTAssertEqual(model.elapsed, 640)
+    }
+
+    func testReconnectRestoresTheSameSessionAnchor() {
+        // A client that attaches to a capture already in progress gets the
+        // recorder's own anchor, not one reconstructed from its own clock.
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        let anchor = Date(timeIntervalSince1970: 1_767_225_000)
+        bridge.emitConnection(.connected)
+        bridge.emit(stateEvent(.recording, elapsed: 4_000, startedAt: anchor))
+        XCTAssertEqual(model.sessionStart, anchor)
+    }
+
+    func testWithoutARecorderAnchorTheDerivedOneIsStillUsed() {
+        // Older recorders send no anchor. The previous reconstruction stays,
+        // so a mixed-version pair degrades instead of showing no clock at all.
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        bridge.emitConnection(.connected)
+        bridge.emit(stateEvent(.recording, elapsed: 600, startedAt: nil))
+        let derived = try? XCTUnwrap(model.sessionStart)
+        XCTAssertEqual(
+            derived?.timeIntervalSinceNow ?? 0, -600, accuracy: 5)
+    }
+
+    func testAFailedAnnotationRequestIsSurfacedInsteadOfSilentlyIgnored() {
+        // A refused reply carries no projection, so before response
+        // correlation it was indistinguishable from any other command error
+        // and the pane kept showing a list it could no longer vouch for.
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        bridge.emitConnection(.connected)
+        bridge.emit(stateEvent(.recording, elapsed: 0, startedAt: nil))
+        bridge.emit(snapshotEvent(revision: 1, session: "/r/session-a", [Self.noteA]))
+        XCTAssertEqual(model.savedAnnotations.count, 1)
+
+        bridge.emit(.init(
+            name: "annotation_snapshot", state: nil, text: "capture is not active",
+            source: nil, micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            success: false, errorCode: "invalid-state", responseCommand: "annotations"))
+        XCTAssertTrue(
+            model.status.localizedCaseInsensitiveContains("annotation"),
+            "expected the failure to reach the status line, got \(model.status)")
+        // The list it could not refresh is left alone rather than emptied.
+        XCTAssertEqual(model.savedAnnotations.count, 1)
+    }
+
+    func testEnteringRecordingRequestsTheAnnotationProjection() async {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        bridge.emitConnection(.connected)
+        bridge.emit(.init(
+            name: "state", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+        await waitForAnnotationRequest(on: bridge)
+
+        XCTAssertTrue(bridge.commands.contains { $0.name == "annotations" })
+        XCTAssertEqual(model.runtimeState, .recording)
+    }
+
+    func testReconnectSnapshotReplacesTheOptimisticAnnotationList() {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        bridge.emitConnection(.connected)
+        bridge.emit(.init(
+            name: "state", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+
+        bridge.emit(snapshotEvent(
+            revision: 3, session: "/r/session-a", [Self.noteA, Self.noteB]))
+
+        XCTAssertEqual(model.savedAnnotations.map(\.text), ["durable one", "mic:Dave"])
+        XCTAssertEqual(model.savedAnnotations.map(\.command), ["note", "speaker"])
+        // A later, emptier snapshot for the same session is a real delete, and
+        // must be honored rather than treated as "no data".
+        bridge.emit(snapshotEvent(revision: 4, session: "/r/session-a", []))
+        XCTAssertTrue(model.savedAnnotations.isEmpty)
+    }
+
+    func testSnapshotOlderThanAnAppliedRevisionIsDiscarded() {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        bridge.emitConnection(.connected)
+        bridge.emit(.init(
+            name: "state", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+
+        bridge.emit(snapshotEvent(revision: 7, session: "/r/session-a", [Self.noteA]))
+        // A slower reply from an earlier request must not revert the newer one.
+        bridge.emit(snapshotEvent(revision: 2, session: "/r/session-a", []))
+
+        XCTAssertEqual(model.savedAnnotations.map(\.text), ["durable one"])
+    }
+
+    func testSnapshotFromASupersededSessionIsDiscarded() {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        bridge.emitConnection(.connected)
+        bridge.emit(.init(
+            name: "state", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            annotationSessionID: "/r/session-a"))
+        // Session ends, a new one starts, and only THEN does the first
+        // session's snapshot arrive.
+        bridge.emit(.init(
+            name: "state", state: .stopped, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            annotationSessionID: ""))
+        bridge.emit(.init(
+            name: "state", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            annotationSessionID: "/r/session-b"))
+
+        bridge.emit(snapshotEvent(
+            revision: 9, session: "/r/session-a", [Self.noteA, Self.noteB]))
+
+        XCTAssertTrue(
+            model.savedAnnotations.isEmpty,
+            "a previous session's annotations were rendered into the live one")
+    }
+
+    func testSnapshotForADifferentSessionNeverOverwritesTheCurrentList() {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        bridge.emitConnection(.connected)
+        bridge.emit(.init(
+            name: "state", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            annotationSessionID: "/r/session-a"))
+        bridge.emit(snapshotEvent(revision: 1, session: "/r/session-a", [Self.noteA]))
+
+        bridge.emit(snapshotEvent(revision: 5, session: "/r/session-b", [Self.noteB]))
+
+        XCTAssertEqual(model.savedAnnotations.map(\.text), ["durable one"])
+    }
+
     func testEndingASessionClearsTranscriptLevelsAndDrafts() {
         let bridge = FakeBridge()
         let model = modelWithLiveSession(bridge)
@@ -519,7 +709,14 @@ final class ScarecrowMacTests: XCTestCase {
 
     private func waitForCommandCount(_ count: Int, on bridge: FakeBridge) async {
         for _ in 0..<100 {
-            if bridge.commands.count >= count { return }
+            if bridge.actionCommands.count >= count { return }
+            await Task.yield()
+        }
+    }
+
+    private func waitForAnnotationRequest(on bridge: FakeBridge) async {
+        for _ in 0..<100 {
+            if bridge.commands.contains(where: { $0.name == "annotations" }) { return }
             await Task.yield()
         }
     }
@@ -562,7 +759,7 @@ final class ScarecrowMacTests: XCTestCase {
         model.createAnnotation(.notes, text: "First draft")
         await waitForCommandCount(1, on: bridge)
         let created = try XCTUnwrap(model.savedAnnotations.first)
-        let create = try XCTUnwrap(bridge.commands.first)
+        let create = try XCTUnwrap(bridge.actionCommands.first)
         XCTAssertEqual(create.name, "note")
         XCTAssertEqual(create.payload["annotation_id"], created.id.uuidString)
         XCTAssertEqual(create.payload["source"], "mac")
@@ -570,7 +767,7 @@ final class ScarecrowMacTests: XCTestCase {
 
         model.updateAnnotation(created, text: "Edited draft")
         await waitForCommandCount(2, on: bridge)
-        let update = try XCTUnwrap(bridge.commands.last)
+        let update = try XCTUnwrap(bridge.actionCommands.last)
         XCTAssertEqual(update.name, "annotation_update")
         XCTAssertEqual(update.payload["annotation_id"], created.id.uuidString)
         XCTAssertNotEqual(update.payload["operation_id"], created.id.uuidString)
@@ -580,7 +777,7 @@ final class ScarecrowMacTests: XCTestCase {
         let edited = try XCTUnwrap(model.savedAnnotations.first)
         model.deleteAnnotation(edited)
         await waitForCommandCount(3, on: bridge)
-        let delete = try XCTUnwrap(bridge.commands.last)
+        let delete = try XCTUnwrap(bridge.actionCommands.last)
         XCTAssertEqual(delete.name, "annotation_delete")
         XCTAssertEqual(delete.payload["annotation_id"], created.id.uuidString)
         XCTAssertNotNil(delete.payload["operation_id"])
@@ -622,7 +819,7 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(model.annotationMutationLabel, "Saving…")
         model.createAnnotation(.notes, text: "Duplicate")
         await waitForCommandCount(1, on: bridge)
-        XCTAssertEqual(bridge.commands.count, 1)
+        XCTAssertEqual(bridge.actionCommands.count, 1)
         bridge.resumeCommand()
         await waitForAnnotationMutationToFinish(on: model)
         XCTAssertFalse(model.isAnnotationMutationInFlight)
@@ -633,7 +830,7 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(model.annotationMutationLabel, "Updating…")
         model.updateAnnotation(created, text: "Duplicate edit")
         await waitForCommandCount(2, on: bridge)
-        XCTAssertEqual(bridge.commands.count, 2)
+        XCTAssertEqual(bridge.actionCommands.count, 2)
         bridge.resumeCommand()
         await waitForAnnotationMutationToFinish(on: model)
         let edited = try XCTUnwrap(model.savedAnnotations.first)
@@ -643,7 +840,7 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(model.annotationMutationLabel, "Deleting…")
         model.deleteAnnotation(edited)
         await waitForCommandCount(3, on: bridge)
-        XCTAssertEqual(bridge.commands.count, 3)
+        XCTAssertEqual(bridge.actionCommands.count, 3)
         bridge.resumeCommand()
         await waitForAnnotationMutationToFinish(on: model)
         XCTAssertTrue(model.savedAnnotations.isEmpty)
@@ -664,7 +861,7 @@ final class ScarecrowMacTests: XCTestCase {
         model.createAnnotation(.notes, text: "Failed create")
         model.createAnnotation(.notes, text: "Duplicate create")
         await waitForCommandCount(2, on: bridge)
-        XCTAssertEqual(bridge.commands.count, 2)
+        XCTAssertEqual(bridge.actionCommands.count, 2)
         bridge.resumeCommand()
         await waitForAnnotationMutationToFinish(on: model)
         XCTAssertEqual(model.savedAnnotations, [created])
@@ -672,7 +869,7 @@ final class ScarecrowMacTests: XCTestCase {
         model.updateAnnotation(created, text: "Failed update")
         model.updateAnnotation(created, text: "Duplicate update")
         await waitForCommandCount(3, on: bridge)
-        XCTAssertEqual(bridge.commands.count, 3)
+        XCTAssertEqual(bridge.actionCommands.count, 3)
         bridge.resumeCommand()
         await waitForAnnotationMutationToFinish(on: model)
         XCTAssertEqual(model.savedAnnotations, [created])
@@ -680,7 +877,7 @@ final class ScarecrowMacTests: XCTestCase {
         model.deleteAnnotation(created)
         model.deleteAnnotation(created)
         await waitForCommandCount(4, on: bridge)
-        XCTAssertEqual(bridge.commands.count, 4)
+        XCTAssertEqual(bridge.actionCommands.count, 4)
         bridge.resumeCommand()
         await waitForAnnotationMutationToFinish(on: model)
         XCTAssertEqual(model.savedAnnotations, [created])
@@ -1422,6 +1619,10 @@ private final class FakeBridge: ScarecrowBridgeServing {
     var onEvent: ((ScarecrowBridgeEvent) -> Void)?
     var onConnectionState: ((ScarecrowBridgeConnectionState) -> Void)?
     var commands: [SentCommand] = []
+    /// Everything except the read-only annotation snapshot request, which the
+    /// model now issues on its own whenever it attaches to a live session.
+    /// Tests that count or index the owner's ACTIONS want this one.
+    var actionCommands: [SentCommand] { commands.filter { $0.name != "annotations" } }
     var decisions: [SentDecision] = []
     var connectionCalls: [String] = []
     var reconfiguredDirectories: [String] = []

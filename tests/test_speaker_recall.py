@@ -492,3 +492,69 @@ class TestQuoteName:
         from scarecrow.speaker_recall import _quote_name
 
         assert _quote_name('Big "Doc"') == '"Big ""Doc"""'
+
+
+# ---------------------------------------------------------------------------
+# Bounded scan
+# ---------------------------------------------------------------------------
+
+
+def test_scan_is_bounded_and_reports_that_it_did_not_finish(tmp_path, monkeypatch):
+    """A slow library scan gives up instead of stalling the bridge reader.
+
+    ``recall_speaker_hint`` runs inline on the native bridge's socket reader
+    thread, so an unbounded scan over a large library stops heartbeats being
+    answered and the Mac client tears the bridge down as unresponsive.  The
+    deadline turns that into a bounded, reportable failure.
+    """
+    import time
+
+    from scarecrow import speaker_recall
+
+    base = tmp_path / "recordings"
+    base.mkdir()
+    for index in range(6):
+        _make_session(
+            base,
+            f"2026-01-1{index}_09-00-00_itn260-week{index}",
+            speakers_note="mic:Dave",
+        )
+    current = base / "2026-02-01_10-00-00_itn260-live"
+    current.mkdir()
+
+    scanned: list[Path] = []
+
+    def _slow(session_dir: Path):
+        scanned.append(session_dir)
+        time.sleep(0.05)
+        return None  # never a usable hint, so every candidate is visited
+
+    monkeypatch.setattr(speaker_recall, "_hint_for_session", _slow)
+    monkeypatch.setattr(speaker_recall, "RECALL_SCAN_DEADLINE", 0.12)
+
+    started = time.monotonic()
+    try:
+        speaker_recall.recall_speaker_hint(base, current)
+    except speaker_recall.RecallScanTimeoutError as exc:
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.5, "the scan ran well past its deadline"
+        assert 0 < exc.scanned < 6
+        assert exc.candidates == 6
+    else:
+        raise AssertionError("an over-deadline scan must not report a clean miss")
+
+
+def test_a_scan_that_finishes_in_time_never_reports_a_timeout(tmp_path):
+    """The deadline must not turn an ordinary library into a failure."""
+    from scarecrow import speaker_recall
+
+    base = tmp_path / "recordings"
+    base.mkdir()
+    _make_session(base, "2026-01-10_09-00-00_itn260-week1", speakers_note="mic:Dave")
+    current = base / "2026-02-01_10-00-00_itn260-live"
+    current.mkdir()
+
+    assert speaker_recall.recall_speaker_hint(base, current) == (
+        "/sp mic:Dave",
+        "2026-01-10_09-00-00_itn260-week1",
+    )

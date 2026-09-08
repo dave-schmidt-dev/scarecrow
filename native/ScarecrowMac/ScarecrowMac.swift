@@ -1011,6 +1011,19 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public private(set) var annotationMutationLabel: String?
     /// Annotations saved since this session started, oldest first.
     @Published public private(set) var savedAnnotations: [ScarecrowMacSavedAnnotation] = []
+    /// Local session counter, bumped at every session boundary. A snapshot
+    /// reply is adopted only if no boundary happened between the request and
+    /// the reply — otherwise a reply about the PREVIOUS session would repaint
+    /// the new one's (empty) list with the old one's annotations.
+    private var annotationEpoch = 0
+    private var requestedAnnotationEpoch: Int?
+    /// Highest revision already applied, so a snapshot that raced past a newer
+    /// edit is discarded instead of overwriting it.
+    private var appliedAnnotationRevision = 0
+    private var annotationSessionID: String?
+    /// True once the recorder has sent its own session start. From then on the
+    /// locally derived anchor is never used, so a pause cannot move it.
+    private var hasAuthoritativeSessionStart = false
     @Published public private(set) var isRetrying = false
     @Published public private(set) var capabilities: Set<String> = []
     @Published public private(set) var inputDevices: [ScarecrowBridgeInputDevice] = []
@@ -1151,6 +1164,18 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     public func skipProcessing() { requestProcessingControl("skip") }
     public func flush() { command("flush") }
     public func refreshInputDevices() { command("input_devices") }
+    /// Asks the recorder what the durable annotation history currently means.
+    ///
+    /// The saved-annotation list is maintained optimistically, so a client
+    /// that connects to a capture already in progress, or reconnects after a
+    /// dropped socket, would otherwise show an empty pane over a session full
+    /// of notes. Replaying the projection is the only correct repair:
+    /// reissuing the create/update/delete commands would duplicate operations.
+    public func refreshAnnotations() {
+        guard Self.activeRuntimeStates.contains(runtimeState) else { return }
+        requestedAnnotationEpoch = annotationEpoch
+        command("annotations")
+    }
     public func switchInput(to id: Int) {
         let previous = selectedInputID
         selectedInputID = id
@@ -1493,11 +1518,61 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         }
     }
 
+    /// Replaces the local annotation list with the recorder's projection.
+    ///
+    /// Three snapshots must be refused, and each one is a real failure mode
+    /// rather than a hypothetical: a reply about a session that has since
+    /// ended (it would repaint the new session with the old one's notes), a
+    /// reply older than an edit already applied locally (it would silently
+    /// revert that edit), and a reply for a different session id than the one
+    /// this list is already showing.
+    private func applyAnnotationSnapshot(_ event: ScarecrowBridgeEvent) {
+        guard let annotations = event.annotations else { return }
+        guard requestedAnnotationEpoch == annotationEpoch else {
+            ScarecrowLog.shared.debug(
+                ScarecrowLogCategory.bridge,
+                "Discarding annotation snapshot from a previous session")
+            return
+        }
+        let revision = event.annotationRevision ?? 0
+        if revision < appliedAnnotationRevision {
+            ScarecrowLog.shared.debug(
+                ScarecrowLogCategory.bridge,
+                "Discarding annotation snapshot older than a local edit")
+            return
+        }
+        // The live session id arrives on the state event, so a reply from a
+        // session that has since ended is refused even though the local list
+        // was cleared at the boundary and no longer remembers it.
+        if let known = annotationSessionID, let incoming = event.annotationSessionID,
+           known != incoming {
+            ScarecrowLog.shared.debug(
+                ScarecrowLogCategory.bridge,
+                "Discarding annotation snapshot for a different session")
+            return
+        }
+        annotationSessionID = event.annotationSessionID ?? annotationSessionID
+        appliedAnnotationRevision = revision
+        savedAnnotations = annotations.compactMap { item in
+            // An id the client cannot parse cannot be targeted by a later
+            // edit or delete, so it is dropped rather than shown as editable.
+            guard let id = UUID(uuidString: item.id) else { return nil }
+            return ScarecrowMacSavedAnnotation(
+                id: id, command: item.command, text: item.text,
+                elapsed: item.elapsed, source: item.source)
+        }
+    }
+
     /// Clears what the live capture screen displays about the current session.
     private func resetSessionTelemetry() {
         transcriptLines = []
         savedAnnotations = []
+        annotationEpoch += 1
+        requestedAnnotationEpoch = nil
+        appliedAnnotationRevision = 0
+        annotationSessionID = nil
         sessionStart = nil
+        hasAuthoritativeSessionStart = false
         micLevel = 0
         systemLevel = 0
         elapsed = 0
@@ -1528,10 +1603,39 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             if capabilities.contains("input_devices") { refreshInputDevices() }
         }
         if event.name == "input_devices" { inputDevices = event.inputDevices }
+        let previousState = runtimeState
         if let state = event.state { applyRuntimeState(state) }
+        // After the state, so a snapshot is judged against the session that is
+        // live now rather than the one that was live a line ago.
+        if event.name == "annotation_snapshot" {
+            if event.success == false {
+                // Correlation is what makes this reachable: a refused reply
+                // carries no projection, so before it this was just another
+                // anonymous error and the pane went on showing a list it
+                // could no longer vouch for.
+                status = "Could not refresh annotations — \(event.text ?? "the recorder refused")"
+            } else {
+                applyAnnotationSnapshot(event)
+            }
+        } else if let live = event.annotationSessionID, !live.isEmpty {
+            annotationSessionID = live
+        }
+        if runtimeState == .recording && previousState != .recording {
+            // A client that attached mid-session, or reconnected, learns the
+            // durable annotations here rather than showing an empty pane.
+            refreshAnnotations()
+        }
         if let mic = event.micLevel { micLevel = mic }
         if let system = event.systemLevel { systemLevel = system }
-        if let elapsed = event.elapsed {
+        // The recorder's own session start, when it sends one. `elapsed`
+        // excludes paused time while wall time keeps running, so deriving the
+        // anchor locally slides it forward by the length of every pause and
+        // relabels every transcript line recorded before it.
+        if let authoritative = event.sessionStartedAt {
+            hasAuthoritativeSessionStart = true
+            if sessionStart != authoritative { sessionStart = authoritative }
+        }
+        if let elapsed = event.elapsed, !hasAuthoritativeSessionStart {
             self.elapsed = elapsed
             let anchor = Date().addingTimeInterval(-elapsed)
             // Re-anchor only when unset or materially adrift. Recomputing every
@@ -1543,6 +1647,8 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             } else {
                 sessionStart = anchor
             }
+        } else if let elapsed = event.elapsed {
+            self.elapsed = elapsed
         }
         if let count = event.wordCount { wordCount = count }
         if event.name == "transcript", let text = event.text {
@@ -1620,7 +1726,14 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             }
         }
         if event.name == "command_error" { errorMessage = event.text ?? "The recorder rejected this action." }
-        if let text = event.text, event.name != "transcript", event.name != "command_error" { status = text }
+        // A refused annotation refresh already got a message naming what
+        // failed; the bare recorder error would replace it with something the
+        // owner cannot act on.
+        let hasSpecificFailureMessage = event.name == "annotation_snapshot" && event.success == false
+        if let text = event.text, event.name != "transcript", event.name != "command_error",
+           !hasSpecificFailureMessage {
+            status = text
+        }
         if event.name == "warning" || event.name == "error" { errorMessage = event.text }
     }
 

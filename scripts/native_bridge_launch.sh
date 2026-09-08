@@ -28,4 +28,19 @@ if [[ "${1:-}" == "--check" ]]; then
   exit 0
 fi
 
+# The Mac client launches this wrapper with its own "--socket <path>", and
+# this script used to append its default as well: the bridge then received
+# --socket twice and bound whichever argparse resolved last, so the endpoint
+# the client polled and the one the bridge created could differ. Supply the
+# default ONLY when the caller named no socket.
+bridge_socket_supplied=0
+for arg in "$@"; do
+  case "$arg" in
+    --socket|--socket=*) bridge_socket_supplied=1; break ;;
+  esac
+done
+
+if [[ "$bridge_socket_supplied" -eq 1 ]]; then
+  exec /usr/bin/arch -arm64 "$PYTHON" -m scarecrow.native_bridge "$@"
+fi
 exec /usr/bin/arch -arm64 "$PYTHON" -m scarecrow.native_bridge --socket "$SOCKET_PATH" "$@"

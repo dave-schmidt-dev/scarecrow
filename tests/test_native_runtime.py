@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from pathlib import Path
 from typing import NamedTuple
 
 import pytest
@@ -1104,6 +1105,148 @@ def test_runtime_annotation_mutations_refresh_pending_name(tmp_path) -> None:
     ]
 
 
+def test_annotation_snapshot_replays_the_durable_projection(tmp_path) -> None:
+    """Task 2.1 / reconnect replay.
+
+    A Mac client keeps its annotation list optimistically, so a client that
+    attaches mid-session — or reconnects after a dropped socket — knows
+    nothing about what is durable. The snapshot is the only correct answer:
+    reissuing the mutation commands would duplicate operations, and trusting
+    the client's local list would resurrect deleted notes.
+    """
+    session = _HeadlessSession(tmp_path)
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: _HeadlessResource(),
+        aec_factory=lambda **_kwargs: _HeadlessResource(),
+        batch_factory=lambda **_kwargs: _HeadlessBatch(),
+        sys_audio=False,
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    assert runtime.dispatch(command("start")).ok
+
+    empty = runtime.dispatch(command("annotations"))
+    assert empty.ok and empty.payload["annotations"] == []
+    assert empty.payload["revision"] == 0
+
+    assert runtime.dispatch(command("note", text="one", annotation_id="a1")).ok
+    assert runtime.dispatch(command("note", text="two", annotation_id="a2")).ok
+    assert runtime.dispatch(command("note", text="three", annotation_id="a3")).ok
+    assert runtime.dispatch(
+        command(
+            "annotation_update",
+            annotation_id="a2",
+            text="two edited",
+            operation_id="op-1",
+        )
+    ).ok
+    assert runtime.dispatch(
+        command("annotation_delete", annotation_id="a3", operation_id="op-2")
+    ).ok
+
+    snapshot = runtime.dispatch(command("annotations"))
+    assert snapshot.ok
+    items = snapshot.payload["annotations"]
+    # Matches durable create/update/delete history: the edit is applied, the
+    # delete is honored, and nothing is duplicated.
+    assert [(i["annotation_id"], i["text"]) for i in items] == [
+        ("a1", "one"),
+        ("a2", "two edited"),
+    ]
+    assert snapshot.payload["revision"] == 5
+    assert snapshot.payload["session_id"] == str(session.session_dir)
+
+
+def test_annotation_snapshot_revision_only_advances_on_applied_changes(
+    tmp_path,
+) -> None:
+    """A rejected duplicate must not look like fresh state.
+
+    The revision is what a reconnecting client uses to decide whether a
+    snapshot is newer than its own edit. If a no-op mutation bumped it, a
+    stale snapshot would out-rank a real local change.
+    """
+    session = _HeadlessSession(tmp_path)
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: _HeadlessResource(),
+        aec_factory=lambda **_kwargs: _HeadlessResource(),
+        batch_factory=lambda **_kwargs: _HeadlessBatch(),
+        sys_audio=False,
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    assert runtime.dispatch(command("start")).ok
+    assert runtime.dispatch(command("note", text="one", annotation_id="a1")).ok
+    first = runtime.dispatch(command("annotations")).payload["revision"]
+
+    # Replayed operation id — the projector already treats it as a no-op.
+    assert runtime.dispatch(
+        command(
+            "annotation_update", annotation_id="a1", text="edited", operation_id="op-1"
+        )
+    ).ok
+    applied = runtime.dispatch(command("annotations")).payload["revision"]
+    assert applied == first + 1
+
+    replay = runtime.dispatch(
+        command(
+            "annotation_update",
+            annotation_id="a1",
+            text="edited again",
+            operation_id="op-1",
+        )
+    )
+    assert replay.ok
+    assert replay.payload["result"]["applied"] is False
+    assert runtime.dispatch(command("annotations")).payload["revision"] == applied
+    # And the duplicate created no second item.
+    assert len(runtime.dispatch(command("annotations")).payload["annotations"]) == 1
+
+
+def test_annotation_snapshot_is_scoped_to_the_live_session(tmp_path) -> None:
+    """A snapshot names its session so a reply from the previous one can be
+    discarded instead of rendered as cross-session state."""
+    sessions: list[_HeadlessSession] = []
+
+    def _make_session(**_kwargs):
+        root = tmp_path / f"run-{len(sessions)}"
+        root.mkdir()
+        session = _HeadlessSession(root)
+        sessions.append(session)
+        return session
+
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        session_factory=_make_session,
+        recorder_factory=lambda **_kwargs: _HeadlessResource(),
+        aec_factory=lambda **_kwargs: _HeadlessResource(),
+        batch_factory=lambda **_kwargs: _HeadlessBatch(),
+        sys_audio=False,
+    )
+    owner.start({"surface": "native"})
+    owner.append_annotation(
+        "note", "first session", source="native", annotation_id="a1"
+    )
+    first = owner.annotation_snapshot()
+    owner.stop()
+
+    owner.start({"surface": "native"})
+    second = owner.annotation_snapshot()
+
+    assert first["session_id"] != second["session_id"]
+    assert second["annotations"] == []
+    assert second["revision"] == 0  # not carried across sessions
+
+
+def test_annotation_snapshot_requires_an_active_capture() -> None:
+    runtime = RuntimeCoordinator()
+    response = runtime.dispatch(command("annotations"))
+    assert response.ok is False
+    assert response.error_code is RuntimeErrorCode.INVALID_STATE
+
+
 def test_operator_notices_reach_the_event_lane(tmp_path) -> None:
     """Saves and control changes echo into the native surface's event lane.
 
@@ -1866,6 +2009,188 @@ def test_pause_during_rotation_is_refused_so_replacements_never_run_unpaused(
     assert replacement_mic.paused and replacement_sys.paused
 
 
+def test_discard_during_rotation_never_renames_an_active_writer(
+    tmp_path, monkeypatch
+) -> None:
+    """Regression: discard() bypassed the capture operation owner. It tore down
+    sources and renamed the session directory to .discarded while a rotation
+    still held the recorders and was about to build replacements into that same
+    directory, so the move could land on top of a live writer."""
+    fixture = _rotating_owner(tmp_path)
+    fixture.batch.both_done_result = False
+    entered_flush = threading.Event()
+    blocked_both_done = fixture.batch.both_done
+
+    def both_done() -> bool:
+        entered_flush.set()
+        return blocked_both_done()
+
+    fixture.batch.both_done = both_done
+
+    observed: dict[str, object] = {}
+    real_rename = Path.rename
+
+    def observing_rename(self, target):
+        observed["rebuild_busy"] = fixture.owner._rebuild_busy
+        observed["live"] = [
+            resource
+            for resource in fixture.mic_factory.made + fixture.sys_factory.made
+            if resource.started and not resource.stopped
+        ]
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", observing_rename)
+    assert fixture.runtime.dispatch(command("start")).ok
+
+    poll_thread = threading.Thread(target=lambda: fixture.owner.poll(elapsed=30))
+    poll_thread.start()
+    assert entered_flush.wait(2.0)
+
+    assert fixture.runtime.dispatch(command("discard", "discard-mid-rotation")).ok
+    poll_thread.join(5.0)
+    assert not poll_thread.is_alive()
+
+    # The rename is the destructive step: no rotation may still own the
+    # recorders and no writer may still be open when the directory moves.
+    assert observed["rebuild_busy"] is False
+    assert observed["live"] == []
+    built = fixture.mic_factory.made + fixture.sys_factory.made
+    assert len(built) == 4
+    assert all(resource.stopped for resource in built)
+    assert fixture.owner._segment == 1
+    assert not (tmp_path / "session").exists()
+    assert (tmp_path / ".discarded" / "session").exists()
+
+
+def test_blocked_rotation_flush_still_reports_progress_and_meters(tmp_path) -> None:
+    """Regression: poll() ran the whole rotation while holding the capture
+    operation lock, so a flush that waited the full ten seconds emitted no
+    meter and no status at all — the surface looked frozen (INV-1)."""
+    fixture = _rotating_owner(tmp_path)
+    blocked_polls = [3]
+
+    def both_done() -> bool:
+        fixture.batch.calls.append("both-done")
+        if blocked_polls[0] > 0:
+            blocked_polls[0] -= 1
+            return False
+        return True
+
+    fixture.batch.both_done = both_done
+    assert fixture.runtime.dispatch(command("start")).ok
+
+    meter_busy: list[bool] = []
+    status_busy: list[tuple[str, bool]] = []
+    real_emit_meter = fixture.runtime.emit_meter
+    real_emit_status = fixture.runtime.emit_status
+
+    def emit_meter(*args, **kwargs):
+        meter_busy.append(fixture.owner._rebuild_busy)
+        return real_emit_meter(*args, **kwargs)
+
+    def emit_status(message, **kwargs):
+        status_busy.append((str(message), fixture.owner._rebuild_busy))
+        return real_emit_status(message, **kwargs)
+
+    fixture.runtime.emit_meter = emit_meter
+    fixture.runtime.emit_status = emit_status
+
+    fixture.owner.poll(elapsed=30)
+
+    assert fixture.owner._segment == 2
+    assert any(meter_busy), "no meter was emitted while the flush was blocked"
+    during_flush = [
+        message for message, busy in status_busy if busy and "Segment 2" not in message
+    ]
+    # Bounded: one progress notice for the blocked flush, not one per poll.
+    assert during_flush == ["Finishing segment 1"]
+    warnings = [event for event in fixture.events if event.name is EventName.WARNING]
+    assert warnings == []
+
+
+def test_rotation_stops_replacements_when_the_commit_step_fails(tmp_path) -> None:
+    """Regression: only the stale-generation branch stopped the recorders it
+    built. An exception raised after the build — a session boundary write
+    against a directory a concurrent discard had already moved — left both
+    replacement writers running and unreferenced."""
+    fixture = _rotating_owner(tmp_path)
+
+    def failing_boundary(_segment: int, _elapsed: int) -> None:
+        raise OSError("session directory moved")
+
+    fixture.session.write_segment_boundary = failing_boundary
+    assert fixture.runtime.dispatch(command("start")).ok
+
+    fixture.owner.poll(elapsed=30)
+
+    assert len(fixture.mic_factory.made) == 2
+    assert len(fixture.sys_factory.made) == 2
+    assert fixture.mic_factory.made[1].stopped
+    assert fixture.sys_factory.made[1].stopped
+    assert fixture.owner.audio_recorder is fixture.mic_factory.made[0]
+    assert fixture.owner.sys_capture is fixture.sys_factory.made[0]
+    assert fixture.owner._segment == 1
+    assert fixture.session.boundaries == []
+    assert fixture.owner._rebuild_busy is False
+    warnings = [event for event in fixture.events if event.name is EventName.WARNING]
+    assert [event.payload["message"] for event in warnings] == [
+        "Segment rotation failed"
+    ]
+
+
+def test_late_transcript_never_attaches_to_a_superseded_session(tmp_path) -> None:
+    """Task 1.7 / contract §3.4.
+
+    The owner outlives every session it opens, so a transcript that lands
+    after a session ended must not be written into whichever session happens
+    to be current. Binding the callback to the session that was live when the
+    coordinator was built makes that structurally impossible; reading
+    ``self._session`` at callback time would silently mis-file it.
+    """
+    sessions: list[_HeadlessSession] = []
+
+    def _make_session(**_kwargs):
+        root = tmp_path / f"run-{len(sessions)}"
+        root.mkdir()
+        session = _HeadlessSession(root)
+        sessions.append(session)
+        return session
+
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        session_factory=_make_session,
+        recorder_factory=lambda **_kwargs: _HeadlessResource(),
+        aec_factory=lambda **_kwargs: _HeadlessResource(),
+        batch_factory=lambda **_kwargs: _HeadlessBatch(),
+        sys_audio=False,
+    )
+    # Driven at the owner, not through the coordinator: the coordinator parks
+    # in PROCESSING awaiting a summary decision after stop, and the behavior
+    # under test is the owner's session binding, not that lifecycle.
+    owner.start({"surface": "native"})
+    first = sessions[0]
+    owner.stop()
+    owner.start({"surface": "native"})
+    second = sessions[1]
+    assert first is not second
+
+    # A worker from session one finally returns.
+    owner._on_batch_transcript(
+        "late words", 5, include_ui=False, source="mic", session=first
+    )
+
+    assert not any(event.get("type") == "transcript" for event in second.events), (
+        "a superseded session's transcript was written into the live one"
+    )
+    # The live session still accepts its own results.
+    owner._on_batch_transcript(
+        "live words", 6, include_ui=False, source="mic", session=second
+    )
+    assert [e["text"] for e in second.events if e.get("type") == "transcript"] == [
+        "live words"
+    ]
+
+
 def test_stop_without_summary_lifecycle_and_pipeline(tmp_path) -> None:
     session = Session(base_dir=tmp_path)
     owner = ScarecrowHeadlessCaptureOwner(
@@ -2181,3 +2506,169 @@ def test_speaker_recall_is_state_gated_and_null_on_the_null_owner() -> None:
     assert runtime.dispatch(command("stop", "stop-recall")).ok
     stopped = runtime.dispatch(command("speaker_recall", "recall-stopped"))
     assert not stopped.ok and stopped.error_code.value == "invalid_state"
+
+
+def test_response_names_the_command_it_answers() -> None:
+    """Replies carry their originating command so a client never has to guess.
+
+    Without this the Mac client sniffs the payload's shape to decide what a
+    reply is, so any command whose payload is empty -- or that failed, and so
+    has no payload at all -- becomes an anonymous ``command_response``.  A
+    failed ``annotations`` reply then looks exactly like a failed ``pause``,
+    and the annotation pane's in-flight request is never released.
+    """
+    runtime = RuntimeCoordinator(capture=FakeCapture())
+
+    ok = runtime.dispatch(command("start", session="a"))
+    assert ok.ok is True
+    assert ok.command == "start"
+    assert ok.to_message()["command"] == "start"
+
+    # A rejected command still names itself.
+    refused = runtime.dispatch(command("annotations"))
+    assert refused.ok is False
+    assert refused.command == "annotations"
+    assert refused.to_message()["command"] == "annotations"
+
+
+def test_unparseable_command_response_still_names_what_was_attempted() -> None:
+    """Even a frame that fails validation reports the command it claimed to be.
+
+    The client correlates on ``request_id``; naming the command as well keeps
+    an unroutable error attributable instead of anonymous.
+    """
+    runtime = RuntimeCoordinator(capture=FakeCapture())
+    response = runtime.dispatch({"command": "annotations", "request_id": "r9"})
+    assert response.ok is False
+    assert response.error_code is RuntimeErrorCode.INVALID_STATE
+    assert response.command == "annotations"
+
+    unknown = runtime.dispatch({"command": "no_such_command", "request_id": "r10"})
+    assert unknown.ok is False
+    assert unknown.error_code is RuntimeErrorCode.INVALID_COMMAND
+    # Not a CommandName, so it is reported verbatim rather than invented.
+    assert unknown.command == "no_such_command"
+
+
+def test_state_events_carry_a_canonical_session_start_wall_clock(tmp_path) -> None:
+    """The recorder owns the session's wall clock, and a pause does not move it.
+
+    ``elapsed`` deliberately excludes paused time, so a client that derives the
+    anchor as ``now - elapsed`` slides it forward by the whole pause duration
+    on resume -- and every transcript line recorded before the pause is then
+    relabelled with a later clock time.  Transporting the real start instead
+    makes the anchor a fact rather than a reconstruction.
+    """
+    session = _HeadlessSession(tmp_path)
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: _HeadlessResource(),
+        aec_factory=lambda **_kwargs: _HeadlessResource(),
+        batch_factory=lambda **_kwargs: _HeadlessBatch(),
+        sys_audio=False,
+    )
+    events: list = []
+    runtime = RuntimeCoordinator(capture=owner, event_sink=events.append)
+
+    before = time.time()
+    assert runtime.dispatch(command("start", surface="native")).ok
+    after = time.time()
+
+    def _started_at(name: str) -> float:
+        for event in reversed(events):
+            if event.name is EventName.STATE and event.state.value == name:
+                return float(event.payload["started_at"])
+        raise AssertionError(f"no {name} state event")
+
+    recording = _started_at("recording")
+    assert before <= recording <= after
+
+    assert runtime.dispatch(command("pause")).ok
+    assert _started_at("paused") == recording
+    assert runtime.dispatch(command("resume")).ok
+    assert _started_at("recording") == recording
+
+    # A reconnecting client asks for status and gets the same anchor.
+    assert runtime.dispatch(command("status")).payload["started_at"] == recording
+
+    assert runtime.dispatch(command("stop")).ok
+    # Nothing is recording, so there is no anchor to report.
+    assert runtime.dispatch(command("status")).payload["started_at"] == 0.0
+
+
+def test_status_reports_real_capture_telemetry_or_omits_it(tmp_path) -> None:
+    """Status carries measured buffer/processing counters, never invented ones.
+
+    A capture owner that cannot measure them omits the key entirely, which is
+    what lets a client say "unavailable" instead of rendering a zero it has no
+    reason to believe.
+    """
+    session = _HeadlessSession(tmp_path)
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: _HeadlessResource(),
+        aec_factory=lambda **_kwargs: _HeadlessResource(),
+        batch_factory=lambda **_kwargs: _HeadlessBatch(),
+        sys_audio=False,
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    assert runtime.dispatch(command("start", surface="native")).ok
+
+    telemetry = runtime.dispatch(command("status")).payload["telemetry"]
+    assert telemetry["segment"] == 1
+    assert telemetry["elapsed"] >= 0
+    # The fake batch keeps no ledger, so no loss counters are claimed.
+    assert "dropped_audio_seconds" not in telemetry
+
+    # An owner with no telemetry at all reports none, rather than zeroes.
+    assert (
+        "telemetry"
+        not in RuntimeCoordinator(capture=FakeCapture())
+        .dispatch(command("status"))
+        .payload
+    )
+
+
+def test_a_timed_out_speaker_recall_is_reported_not_reported_as_empty(
+    tmp_path, monkeypatch
+) -> None:
+    """An unfinished library scan is distinguishable from a clean miss.
+
+    Both answers carry no hint, but only one of them is worth retrying, and a
+    client that cannot tell them apart shows "no prior speakers" for what was
+    really a timeout.
+    """
+    from scarecrow import speaker_recall
+
+    session = _HeadlessSession(tmp_path)
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: _HeadlessResource(),
+        aec_factory=lambda **_kwargs: _HeadlessResource(),
+        batch_factory=lambda **_kwargs: _HeadlessBatch(),
+        sys_audio=False,
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    assert runtime.dispatch(command("start", surface="native")).ok
+
+    def _timeout(_base, _current):
+        raise speaker_recall.RecallScanTimeoutError(scanned=2, candidates=90)
+
+    monkeypatch.setattr(speaker_recall, "recall_speaker_hint", _timeout)
+    timed_out = runtime.dispatch(command("speaker_recall"))
+    assert timed_out.ok is True
+    assert timed_out.payload == {
+        "hint": None,
+        "prior_session": None,
+        "timed_out": True,
+    }
+
+    def _miss(_base, _current):
+        return None
+
+    monkeypatch.setattr(speaker_recall, "recall_speaker_hint", _miss)
+    missed = runtime.dispatch(command("speaker_recall"))
+    assert missed.payload == {"hint": None, "prior_session": None}

@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import os
 import re
 import struct
 import subprocess
@@ -189,10 +190,77 @@ def test_native_brand_assets_are_owned_and_catalog_complete() -> None:
 def test_native_bridge_launcher_uses_system_signed_arm64_transport() -> None:
     """The repository launcher must force the native bridge through arm64 Python."""
     launcher = NATIVE_BRIDGE_LAUNCHER.read_text()
-    assert (
+    for exact in (
+        'exec /usr/bin/arch -arm64 "$PYTHON" -m scarecrow.native_bridge "$@"',
         'exec /usr/bin/arch -arm64 "$PYTHON" -m scarecrow.native_bridge '
-        '--socket "$SOCKET_PATH" "$@"'
-    ) in launcher
+        '--socket "$SOCKET_PATH" "$@"',
+    ):
+        assert exact in launcher
+
+
+def _launcher_argv(*args: str) -> list[str]:
+    """Return the argv the launcher would exec, without executing anything.
+
+    ``exec`` is replaced by ``printf`` so the script's own resolution logic is
+    what is measured — a test that re-implemented the branch here would pass
+    against a launcher that had none.
+    """
+    # ``exec`` would replace this shell; printing and exiting keeps the
+    # script's own branch selection intact while making argv observable.
+    # The trailing exit matters: without it the first branch prints and then
+    # falls through to the second, which is exactly the duplicate this test
+    # exists to detect.
+    source = re.sub(
+        r"^(\s*)exec (/usr/bin/arch.*)$",
+        r"\1printf '%s\\n' \2; exit 0",
+        NATIVE_BRIDGE_LAUNCHER.read_text(),
+        flags=re.M,
+    )
+    # Written beside the real launcher: the script resolves ROOT from its own
+    # path and refuses to run outside the repository venv, so a copy in the
+    # system temp directory would exit 78 before reaching the argv branch.
+    script = NATIVE_BRIDGE_LAUNCHER.with_name(
+        f".native_bridge_launch_argv_{os.getpid()}.sh"
+    )
+    try:
+        script.write_text(source, encoding="utf-8")
+        result = subprocess.run(
+            ["bash", str(script), *args],
+            capture_output=True,
+            text=True,
+            check=True,
+            env={
+                **os.environ,
+                "SCARECROW_BRIDGE_SOCKET": "/tmp/scarecrow-test-default.sock",
+            },
+        )
+    finally:
+        script.unlink(missing_ok=True)
+    return result.stdout.split()
+
+
+def test_launcher_supplies_the_default_socket_when_none_is_given() -> None:
+    argv = _launcher_argv()
+    assert argv.count("--socket") == 1
+    assert argv[argv.index("--socket") + 1] == "/tmp/scarecrow-test-default.sock"
+
+
+def test_launcher_passes_one_explicit_socket_through_unduplicated() -> None:
+    """The Mac client launches this wrapper with its own --socket.
+
+    The wrapper used to append its default as well, so the bridge received the
+    flag twice and bound whichever argparse resolved last — the endpoint the
+    client polled and the one the bridge created could then differ.
+    """
+    argv = _launcher_argv("--socket", "/tmp/scarecrow-client.sock")
+    assert argv.count("--socket") == 1
+    assert argv[argv.index("--socket") + 1] == "/tmp/scarecrow-client.sock"
+    assert "/tmp/scarecrow-test-default.sock" not in argv
+
+    joined = _launcher_argv("--socket=/tmp/scarecrow-joined.sock")
+    assert joined.count("--socket") == 0
+    assert "--socket=/tmp/scarecrow-joined.sock" in joined
+    assert "/tmp/scarecrow-test-default.sock" not in joined
 
 
 def test_shared_contract_symbols() -> None:
@@ -1851,3 +1919,23 @@ def test_mac_capture_ring_is_pause_primary_with_no_standalone_stop() -> None:
     assert "case .pause: model.pause()" in ring
     assert "case .resume: model.resume()" in ring
     assert "model.stop()" not in ring
+
+
+def test_the_client_outwaits_the_bounded_recall_scan() -> None:
+    """The two deadlines are coupled by nothing but a comment, so pin them.
+
+    The recorder scans the library for a speaker hint on the socket reader
+    thread and gives up after ``RECALL_SCAN_DEADLINE``.  If the client's own
+    wait were the shorter of the two it would declare the request lost while
+    a scan that was about to answer was still running, and the user would see
+    a failure the recorder never reported.
+    """
+    from scarecrow.speaker_recall import RECALL_SCAN_DEADLINE
+
+    bridge = (
+        ROOT / "native" / "ScarecrowMac" / "ScarecrowBridgeClient.swift"
+    ).read_text()
+    match = re.search(r"recallResponseTimeout:\s*TimeInterval\s*=\s*([0-9.]+)", bridge)
+    assert match is not None, "the client no longer declares a recall timeout"
+    assert float(match.group(1)) > RECALL_SCAN_DEADLINE
+    assert 'case "speaker_recall":' in bridge

@@ -24,13 +24,65 @@ log = logging.getLogger(__name__)
 _MAX_RETRIES = 2  # total attempts = 3 (1 initial + 2 retries)
 _RETRY_DELAY = 0.5  # seconds between retries
 
+# Bounded STT deadlines (task 1.5 contract, reports/functionality-recovery-
+# contract.md §3.1). ``client.stt_pcm``'s own default is 600 s, which is ~3400x
+# the measured cost of the largest batch this app can produce (0.176 s for a
+# 30 s buffer, warm; see reports/functionality-stt-latency-2026-09-07.json).
+# One stalled call at that default occupies the single Metal worker for ten
+# minutes and suppresses transcription for BOTH sources while audio keeps
+# archiving, so the deadline is the caller's to set, not the daemon's.
+STT_DEADLINE = 30.0  # steady state: ~170x the measured 30 s-buffer cost
+# The first call after connect may load the model. Measured cold: 1.93 s on an
+# idle machine with resident_models=0. Model load is the one step whose cost is
+# set by disk and memory pressure rather than audio length, so it gets its own,
+# wider allowance rather than sharing the steady-state number.
+STT_WARMUP_DEADLINE = 60.0
+STT_TIMEOUT_RETRIES = 1  # worst case per batch: 60.5 s, down from ~1800 s
+# ``DaemonUnavailable`` is an availability condition, not a transcription
+# failure: it must not count toward the circuit breaker (a 2 s daemon blip
+# would otherwise cost three dropped batches plus a 60 s cooldown). Connect
+# fast-fails in 250 ms, so re-probing on the next tick is nearly free.
+UNAVAILABLE_BACKOFF = 2.0
+
 # Daemon backpressure signal (PM-3): a Busy is a non-retryable "try the next
 # tick" skip, never a transcription failure.
 _BUSY: tuple[type[BaseException], ...] = (client.Busy,)
 
+# Per-exception policy, contract §3.2. Ordered most-specific-first because
+# ``ConnectionLost`` subclasses ``WorkerError``: a dict keyed on the class
+# would resolve the wrong entry. Each row is (exception, in-call retries,
+# counts toward the circuit breaker, loss bucket).
+#
+# The retry counts for Busy, DaemonUnavailable and the Gpu* pair are set by
+# the client's own exception docstrings, not chosen here: DaemonUnavailable is
+# documented "Non-retryable by contract", Busy likewise, and Gpu* mean the
+# WORKER died (SIGABRT 134 / SIGSEGV 139) — resubmitting the same audio
+# immediately can re-trigger the same fault, so the delayed retry comes from
+# the coordinator's breaker lease instead.
+_ERROR_POLICY: tuple[tuple[type[BaseException], int, bool, str], ...] = (
+    (client.ProtocolMismatch, 0, True, "protocol_drops"),
+    (client.DaemonUnavailable, 0, False, "unavailable_drops"),
+    (client.Timeout, STT_TIMEOUT_RETRIES, True, "timeout_drops"),
+    (client.GpuAborted, 0, True, "gpu_drops"),
+    (client.GpuSegfault, 0, True, "gpu_drops"),
+    (client.ConnectionLost, 1, True, "transport_drops"),
+    (client.WorkerError, _MAX_RETRIES, True, "worker_drops"),
+)
+
+
+def _policy_for(exc: BaseException) -> tuple[int, bool, str]:
+    """Return (retries, counts_toward_breaker, loss_bucket) for *exc*."""
+    for kind, retries, counts, bucket in _ERROR_POLICY:
+        if isinstance(exc, kind):
+            return retries, counts, bucket
+    return _MAX_RETRIES, True, "failed_drops"
+
+
 BatchCallback = Callable[[str, int], None]
 ErrorCallback = Callable[[str, str], None]
 BusyCallback = Callable[[str], None]
+# (source, loss bucket, sample count) — see TranscriberBindings.on_loss.
+LossCallback = Callable[[str, str, int], None]
 
 
 @dataclass(slots=True)
@@ -51,6 +103,11 @@ class TranscriberBindings:
     # "sys") whenever a tick is skipped for Busy. Not a failure — but must
     # stay visible rather than vanish as an indistinguishable silent tick.
     on_busy: BusyCallback | None = None
+    # Loss accounting (contract §3.5). Fired once per batch that is discarded
+    # after retries, with the source, the contract's loss bucket, and the
+    # sample count so the coordinator can total dropped seconds. A drop that
+    # is only logged is a silent drop (INV-1).
+    on_loss: LossCallback | None = None
 
 
 class Transcriber:
@@ -68,6 +125,12 @@ class Transcriber:
         self._cfg = cfg or _config_module.config
         self._ready = False
         self._consecutive_failures = 0
+        # False until a daemon call has completed, so the first call may
+        # include a model load and gets STT_WARMUP_DEADLINE.
+        self._warmed = False
+        # Monotonic instant before which submissions should not re-probe after
+        # a DaemonUnavailable. Read by BatchCoordinator; never a hard gate here.
+        self.unavailable_until: float = 0.0
 
     def bind(self, bindings: TranscriberBindings) -> None:
         """Attach UI/runtime callbacks."""
@@ -93,7 +156,9 @@ class Transcriber:
                 np.zeros(self._cfg.SAMPLE_RATE, dtype=np.float32),
                 sample_rate=self._cfg.SAMPLE_RATE,
                 model=self._cfg.PARAKEET_MODEL,
+                timeout=STT_WARMUP_DEADLINE,
             )
+            self._warmed = True
         except client.DaemonUnavailable as exc:
             raise RuntimeError(
                 "The speech daemon is not running. Install/start it "
@@ -109,12 +174,24 @@ class Transcriber:
         """Run Parakeet TDT via the resident speech daemon (M1: daemon-only).
 
         Never loads a model in this process — the daemon owns it.
+
+        The deadline is passed explicitly rather than inherited: ``stt_pcm``
+        defaults to 600 s, and the client exposes no cancellation, so an
+        unbounded call is an unbounded occupancy of the single Metal worker.
+        The first call after connect gets the wider warm-up allowance because
+        it may include a model load.
         """
-        return client.stt_pcm(
+        timeout = STT_DEADLINE if self._warmed else STT_WARMUP_DEADLINE
+        text = client.stt_pcm(
             audio,
             sample_rate=self._cfg.SAMPLE_RATE,
             model=self._cfg.PARAKEET_MODEL,
+            timeout=timeout,
         )["text"]
+        # Only a completed call proves the model is resident; a failure may
+        # well have been the load itself, so the allowance must not be spent.
+        self._warmed = True
+        return text
 
     # Narrow, closed list of full-transcript hallucination fragments on
     # low-signal audio. Deliberately excludes "two" (a real word, a
@@ -164,8 +241,14 @@ class Transcriber:
         failure path below and is surfaced via ``on_error`` (INV-6: never
         masked, never silently dropped).
         """
-        retries = max_retries if max_retries is not None else _MAX_RETRIES
-        for attempt in range(retries + 1):
+        # ``retries`` is now a CEILING, not the count: the per-exception policy
+        # (contract §3.2) may allow fewer. An explicit max_retries=0 (shutdown)
+        # still means zero. A Timeout no longer costs three full deadlines.
+        ceiling = max_retries if max_retries is not None else _MAX_RETRIES
+        attempt = 0
+        counts_toward_breaker = True
+        bucket = "failed_drops"
+        while True:
             try:
                 text = self._transcribe_parakeet(audio)
                 # Success — reset failure tracking
@@ -196,17 +279,27 @@ class Transcriber:
                 if self._bindings.on_busy is not None:
                     self._bindings.on_busy(source)
                 return ""
-            except Exception:
+            except Exception as exc:
+                policy_retries, counts_toward_breaker, bucket = _policy_for(exc)
+                allowed = min(policy_retries, ceiling)
                 log.exception(
-                    "Batch transcription failed (attempt %d/%d)",
+                    "Batch transcription failed (attempt %d/%d, %s)",
                     attempt + 1,
-                    retries + 1,
+                    allowed + 1,
+                    bucket,
                 )
-                if attempt < retries:
-                    time.sleep(_RETRY_DELAY)
+                if isinstance(exc, client.DaemonUnavailable):
+                    self.unavailable_until = time.monotonic() + UNAVAILABLE_BACKOFF
+                if attempt >= allowed:
+                    break
+                attempt += 1
+                time.sleep(_RETRY_DELAY)
 
-        # All retries exhausted
-        self._consecutive_failures += 1
+        # Retries exhausted (or the policy allowed none).
+        if counts_toward_breaker:
+            self._consecutive_failures += 1
+        if self._bindings.on_loss is not None:
+            self._bindings.on_loss(source, bucket, len(audio))
         self._emit_error(
             "batch",
             "Batch transcription failed after retries. Audio is still recording.",

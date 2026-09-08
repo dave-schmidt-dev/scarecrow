@@ -10,6 +10,7 @@ module can be tested without a microphone, terminal, or speech model.
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import logging
 import os
@@ -69,6 +70,7 @@ class CommandName(StrEnum):
     SPEAKER = "speaker"
     ANNOTATION_UPDATE = "annotation_update"
     ANNOTATION_DELETE = "annotation_delete"
+    ANNOTATIONS = "annotations"
     SPEAKER_RECALL = "speaker_recall"
     FLUSH = "flush"
     MUTE = "mute"
@@ -169,6 +171,21 @@ def _request_id(value: object | None = None) -> str:
     return result
 
 
+def _attempted_command(command: object) -> str:
+    """The command name a rejected frame claimed to be, or "".
+
+    Reported verbatim rather than validated: an unroutable error should still
+    be attributable to whatever the sender said it was sending.
+    """
+    if isinstance(command, RuntimeCommand):
+        return command.name.value
+    if isinstance(command, Mapping):
+        raw = command.get("command", command.get("name"))
+        if isinstance(raw, str):
+            return raw.strip()[:64]
+    return ""
+
+
 @dataclass(frozen=True, slots=True)
 class RuntimeCommand:
     """Validated command crossing the TUI/native boundary."""
@@ -266,6 +283,11 @@ class RuntimeResponse:
     error_code: RuntimeErrorCode | None = None
     error: str | None = None
     version: int = RUNTIME_VERSION
+    #: The command this answers.  A client correlates on ``request_id``, but
+    #: it also has to know *what kind* of answer it is holding: an error
+    #: carries no payload, and several payloads are shaped alike, so without
+    #: this a reply can only be identified by guessing at its contents.
+    command: str = ""
 
     def to_message(self) -> dict[str, object]:
         body: dict[str, object] = {
@@ -276,6 +298,8 @@ class RuntimeResponse:
             "state": self.state.value,
             "payload": dict(self.payload),
         }
+        if self.command:
+            body["command"] = self.command
         if self.error_code is not None:
             body["error_code"] = self.error_code.value
         if self.error is not None:
@@ -329,6 +353,31 @@ ANNOTATION_TAGS: dict[str, str] = {
     "speaker": "SPEAKERS",
 }
 
+#: Reverse of :data:`ANNOTATION_TAGS`, for replaying a projection to a client
+#: that addresses annotations by their create command.
+_COMMAND_FOR_TAG: dict[str, str] = {tag: kind for kind, tag in ANNOTATION_TAGS.items()}
+
+
+def _annotation_snapshot_item(note: Mapping[str, object]) -> dict[str, object]:
+    """Shape one projected note for a client, with its create command name.
+
+    The tag -> command mapping is done here rather than in the client: the
+    canonical tags are defined in this module, and two implementations of the
+    same mapping is one implementation too many. Legacy notes with no
+    ``annotation_id`` are filtered out by the caller — the client cannot target
+    what it cannot address, and offering it an unaddressable row would invite
+    an edit that can never be applied.
+    """
+    tag = str(note.get("tag", ""))
+    return {
+        "annotation_id": note.get("annotation_id"),
+        "command": _COMMAND_FOR_TAG.get(tag, "note"),
+        "tag": tag,
+        "text": note.get("text", ""),
+        "elapsed": note.get("elapsed", 0),
+        "source": note.get("source", ""),
+    }
+
 
 def _null_speaker_recall() -> dict[str, object]:
     """The "no prior session" speaker-recall answer shared by every owner."""
@@ -360,6 +409,8 @@ class CaptureOwner(Protocol):
     def delete_annotation(
         self, annotation_id: str, *, operation_id: str, source: str
     ) -> object: ...
+
+    def annotation_snapshot(self) -> object: ...
 
     def recall_speaker_hint(self) -> object: ...
 
@@ -522,6 +573,10 @@ class ScarecrowHeadlessCaptureOwner:
         self._stop_event = threading.Event()
         self._poll_thread: threading.Thread | None = None
         self._started_at = 0.0
+        # Wall clock, not the monotonic capture clock: it is the anchor a
+        # client labels transcript lines against, and it must survive a
+        # pause (which freezes ``elapsed`` while wall time keeps running).
+        self._session_started_at = 0.0
         self._elapsed = 0
         self._next_recovery = 0.0
         self._recovery_attempts = 0
@@ -539,6 +594,11 @@ class ScarecrowHeadlessCaptureOwner:
         self._skip_summary: bool = False
         self._word_count: int = 0
         self._annotation_history: list[dict[str, object]] = []
+        # Monotonic within a session, bumped on every APPLIED annotation
+        # change. A reconnecting client uses it to reject a snapshot that
+        # raced past a newer local edit; a no-op mutation must not bump it,
+        # or every rejected duplicate would look like fresh state.
+        self._annotation_revision: int = 0
         self._liveness_alerts: set[str] = set()
         self._liveness_source_ids: dict[str, int] = {}
         self._liveness_rearm: dict[str, float] = {}
@@ -599,6 +659,7 @@ class ScarecrowHeadlessCaptureOwner:
             session.append_event(event)
             session.force_flush()
             self._annotation_history.append(event)
+            self._annotation_revision += 1
             self._refresh_active_annotations(session)
         return event
 
@@ -624,8 +685,15 @@ class ScarecrowHeadlessCaptureOwner:
             after = project_annotations(self._annotation_history)
             session.append_event(event)
             session.force_flush()
+            applied = before != after
+            if applied:
+                self._annotation_revision += 1
             self._refresh_active_annotations(session)
-            return {"event": event, "applied": before != after}
+            return {
+                "event": event,
+                "applied": applied,
+                **self._annotation_snapshot_locked(session),
+            }
 
     def delete_annotation(
         self, annotation_id: str, *, operation_id: str, source: str
@@ -648,8 +716,105 @@ class ScarecrowHeadlessCaptureOwner:
             after = project_annotations(self._annotation_history)
             session.append_event(event)
             session.force_flush()
+            applied = before != after
+            if applied:
+                self._annotation_revision += 1
             self._refresh_active_annotations(session)
-            return {"event": event, "applied": before != after}
+            return {
+                "event": event,
+                "applied": applied,
+                **self._annotation_snapshot_locked(session),
+            }
+
+    def _annotation_snapshot_locked(self, session: object) -> dict[str, object]:
+        """Snapshot fields for a caller that already holds ``self._lock``."""
+        return {
+            "session_id": str(getattr(session, "session_dir", "") or ""),
+            "revision": self._annotation_revision,
+        }
+
+    @property
+    def session_id(self) -> str:
+        """Identity of the live session, or "" when nothing is recording.
+
+        Carried on the state event so a client can tell whether a reply it is
+        holding belongs to the session currently on screen.
+        """
+        with self._lock:
+            session = self._session
+            if not self._recording or session is None:
+                return ""
+            return str(getattr(session, "session_dir", "") or "")
+
+    @property
+    def session_started_at(self) -> float:
+        """Wall-clock epoch seconds this session began, or 0.0 when idle.
+
+        ``elapsed`` deliberately excludes paused time, so a client deriving
+        its anchor as ``now - elapsed`` moves it forward by the length of
+        every pause -- relabelling transcript lines that were recorded before
+        the pause.  This is the recorder's own answer, so it does not move.
+        """
+        with self._lock:
+            if not self._recording:
+                return 0.0
+            return self._session_started_at
+
+    @property
+    def capture_telemetry(self) -> dict[str, object]:
+        """Counters this owner actually measures, and nothing else.
+
+        The batch loss ledger is merged in only when the live coordinator
+        keeps one.  A caller that finds no loss keys has been told the truth
+        -- that nothing counted them -- rather than being handed zeroes.
+        """
+        with self._lock:
+            telemetry: dict[str, object] = {
+                "segment": self._segment,
+                "paused": self._paused,
+            }
+            batch = self._batch
+        telemetry["elapsed"] = self.elapsed
+        ledger = getattr(batch, "loss", None)
+        as_dict = getattr(ledger, "as_dict", None)
+        if callable(as_dict):
+            with contextlib.suppress(Exception):
+                counters = as_dict()
+                if isinstance(counters, Mapping):
+                    telemetry.update(counters)
+        return telemetry
+
+    def annotation_snapshot(self) -> object:
+        """Return the canonical annotation projection for a (re)connecting UI.
+
+        A Mac client keeps its annotation list optimistically, so a client that
+        attaches to a capture already in progress — or one that reconnects
+        after a dropped socket — has no way to learn what is actually durable.
+        Replaying the projection is the only correct answer: reissuing the
+        mutation commands would duplicate operations, and trusting the client's
+        local list would resurrect deleted notes.
+
+        The reply carries ``session_id`` and ``revision`` so the client can
+        fence it. A snapshot for a different session, or one older than an
+        edit the client has already applied, must be discarded rather than
+        rendered — otherwise a reply that arrives late overwrites a newer edit.
+        """
+        if self._backend is not None:
+            method = getattr(self._backend, "annotation_snapshot", None)
+            if callable(method):
+                return method()
+        with self._lock:
+            session = self._session
+            if not self._recording or session is None:
+                raise RuntimeError("capture is not active")
+            return {
+                "annotations": [
+                    _annotation_snapshot_item(note)
+                    for note in active_annotations(self._annotation_history)
+                    if note.get("annotation_id")
+                ],
+                **self._annotation_snapshot_locked(session),
+            }
 
     def recall_speaker_hint(self) -> object:
         """Recall the prior same-tag session's ``/sp`` names for this session.
@@ -674,9 +839,18 @@ class ScarecrowHeadlessCaptureOwner:
         # The lookup walks every sibling session directory and may read a
         # transcript, so it runs outside the owner lock that poll/meter share.
         try:
-            from scarecrow.speaker_recall import recall_speaker_hint
+            from scarecrow.speaker_recall import (
+                RecallScanTimeoutError,
+                recall_speaker_hint,
+            )
 
             recalled = recall_speaker_hint(Path(base_dir), Path(session_dir))
+        except RecallScanTimeoutError as exc:
+            # Reported, not swallowed: "the library was too slow to finish"
+            # is worth retrying and "there is nothing to recall" is not, so
+            # the client must be able to tell them apart.
+            log.warning("speaker recall timed out for %s: %s", session_dir, exc)
+            return {**_null_speaker_recall(), "timed_out": True}
         except Exception:
             log.exception("speaker recall failed for %s", session_dir)
             return _null_speaker_recall()
@@ -1133,10 +1307,23 @@ class ScarecrowHeadlessCaptureOwner:
             return self._batch_factory(transcriber=transcriber, owner=self)
         from scarecrow.batching import BatchCoordinator, BatchCoordinatorBindings
 
+        # Bind the transcript callback to THIS session (contract §3.4). The
+        # coordinator's generation fence already refuses a superseded
+        # submission, but the owner outlives every session it opens, so
+        # reading ``self._session`` when the result lands would attach a late
+        # transcript to whichever session happened to be current. Capturing it
+        # at build time makes that impossible rather than unlikely.
+        session = self._session
         batch = BatchCoordinator(
             BatchCoordinatorBindings(
                 transcriber=transcriber,
-                on_transcript=self._on_batch_transcript,
+                on_transcript=functools.partial(
+                    self._on_batch_transcript, session=session
+                ),
+                on_busy=lambda source: self._runtime_status(
+                    f"Transcription backlog on {source}; skipped a batch",
+                    warning=True,
+                ),
                 on_warning=lambda message, **_kw: self._runtime_status(
                     str(message), warning=True
                 ),
@@ -1157,6 +1344,9 @@ class ScarecrowHeadlessCaptureOwner:
             TranscriberBindings(
                 on_batch_result=batch.on_batch_result,
                 on_sys_batch_result=batch.on_sys_batch_result,
+                on_loss=lambda source, bucket, samples: batch.loss.record(
+                    bucket, samples, sample_rate=self._default_cfg().SAMPLE_RATE
+                ),
                 on_error=lambda source, message: self._runtime_status(
                     f"{source}: {message}", warning=True
                 ),
@@ -1257,6 +1447,7 @@ class ScarecrowHeadlessCaptureOwner:
                 self._recording = True
                 self._paused = False
                 self._started_at = self._monotonic()
+                self._session_started_at = time.time()
                 self._elapsed = 0
             return result
         with self._lock:
@@ -1265,6 +1456,7 @@ class ScarecrowHeadlessCaptureOwner:
             self._discarded = False
             self._post_processing_pending = False
             self._annotation_history = []
+            self._annotation_revision = 0
             self._postprocessing_resumable = True
             self._recovery_warning = None
             self._skip_summary = False
@@ -1304,6 +1496,7 @@ class ScarecrowHeadlessCaptureOwner:
             self._recording = True
             self._paused = False
             self._started_at = self._monotonic()
+            self._session_started_at = time.time()
             self._aec_liveness_started_at = self._started_at
             self._elapsed = 0
             self._segment = 1
@@ -1340,6 +1533,7 @@ class ScarecrowHeadlessCaptureOwner:
         *,
         include_ui: bool = True,
         source: str = "mic",
+        session: object | None = None,
     ) -> None:
         """Persist and emit live or final transcript callbacks.
 
@@ -1353,7 +1547,14 @@ class ScarecrowHeadlessCaptureOwner:
         with self._lock:
             self._word_count += len(text.split())
         elapsed = self.elapsed if batch_elapsed is None else int(batch_elapsed)
-        session = self._session
+        # ``session`` is the one bound at _build_batch time; fall back to the
+        # live one only for callers that predate the binding (tests, the
+        # _batch_factory seam).
+        if session is None:
+            session = self._session
+        elif session is not self._session:
+            log.info("Dropping transcript from a superseded session")
+            return
         if session is not None:
             session.append_event(
                 {
@@ -1455,9 +1656,20 @@ class ScarecrowHeadlessCaptureOwner:
             if batch is not None:
                 both_done = getattr(batch, "both_done", None)
                 if callable(both_done):
+                    announced = False
                     for _ in range(self._ROTATION_POLL_LIMIT):
                         if both_done() or self._stop_event.is_set():
                             break
+                        if not announced:
+                            # One bounded notice, not one per poll.
+                            announced = True
+                            self._runtime_status(
+                                f"Finishing segment {next_segment - 1}"
+                            )
+                        # The rotation holds the capture operation lock for the
+                        # whole wait, so poll() cannot drive the meter: keep the
+                        # surface live rather than silent for up to 10 s (INV-1).
+                        self._runtime_meter()
                         time.sleep(0.1)
                     else:
                         log.warning(
@@ -1530,70 +1742,84 @@ class ScarecrowHeadlessCaptureOwner:
             new_sys_capture = built.sys_capture
 
             # 5. Under _lock, commit the swap if the generation is still valid
-            #    and the session is still open.
-            with self._lock:
-                if not self._rebuild_guard.accepts(generation) or not self._recording:
-                    log.info(
-                        "Segment rotation result stale (generation %d != %d,"
-                        " recording=%s) — discarding install",
-                        generation,
-                        self._rebuild_guard.current,
-                        self._recording,
+            #    and the session is still open. Anything that leaves this step
+            #    without committing owns the recorders it built: a stale
+            #    generation, a closed session, or a raise between the build and
+            #    the swap (a boundary write against a directory a concurrent
+            #    discard already moved). Stopping them here is what keeps a
+            #    failed rotation from leaking an unreferenced segment writer.
+            committed = False
+            try:
+                with self._lock:
+                    if (
+                        not self._rebuild_guard.accepts(generation)
+                        or not self._recording
+                    ):
+                        log.info(
+                            "Segment rotation result stale (generation %d != %d,"
+                            " recording=%s) — discarding install",
+                            generation,
+                            self._rebuild_guard.current,
+                            self._recording,
+                        )
+                        return
+
+                    # Write segment boundary event BEFORE committing the bump.
+                    session.write_segment_boundary(self._segment, elapsed)
+
+                    # Commit: bump segment, swap recorders.
+                    self._segment = next_segment
+                    self._audio_recorder = new_mic_recorder
+                    self._sys_capture = new_sys_capture
+                    committed = True
+                    self._reset_liveness("mic", "sys")
+
+                    # Re-target far sink holder.
+                    if far_sink_holder is not None and new_sys_capture is not None:
+                        far_sink_holder.target = new_sys_capture.ingest_frames
+
+                    # Stop the old sys capture after the swap (the worker
+                    # already stopped the old mic).
+                    if old_sys is not None and old_sys is not new_sys_capture:
+                        stop_old = getattr(old_sys, "stop", None)
+                        if callable(stop_old):
+                            with contextlib.suppress(Exception):
+                                stop_old()
+
+                    # Re-apply mute state to new recorders.
+                    if self._mic_muted and new_mic_recorder is not None:
+                        pause_fn = getattr(new_mic_recorder, "pause", None)
+                        if callable(pause_fn):
+                            with contextlib.suppress(Exception):
+                                pause_fn()
+                    if self._sys_muted and new_sys_capture is not None:
+                        pause_fn = getattr(new_sys_capture, "pause", None)
+                        if callable(pause_fn):
+                            with contextlib.suppress(Exception):
+                                pause_fn()
+
+                    # Reset batch window starts.
+                    if batch is not None:
+                        reset_windows = getattr(batch, "reset_windows", None)
+                        if callable(reset_windows):
+                            reset_windows(elapsed)
+
+                    # Emit segment marker transcript line.
+                    _min = elapsed // 60
+                    self._runtime_transcript(
+                        f"segment {next_segment} ({_min}m)",
+                        source="event",
+                        elapsed=elapsed,
                     )
+                    self._runtime_status(f"Segment {next_segment}")
+                    log.info("Segment rotation complete → segment %d", next_segment)
+            finally:
+                if not committed:
                     for resource in (new_mic_recorder, new_sys_capture):
                         stop = getattr(resource, "stop", None)
                         if callable(stop):
                             with contextlib.suppress(Exception):
                                 stop()
-                    return
-
-                # Write segment boundary event BEFORE committing the bump.
-                session.write_segment_boundary(self._segment, elapsed)
-
-                # Commit: bump segment, swap recorders.
-                self._segment = next_segment
-                self._audio_recorder = new_mic_recorder
-                self._sys_capture = new_sys_capture
-                self._reset_liveness("mic", "sys")
-
-                # Re-target far sink holder.
-                if far_sink_holder is not None and new_sys_capture is not None:
-                    far_sink_holder.target = new_sys_capture.ingest_frames
-
-                # Stop the old sys capture after the swap (mic was stopped by worker).
-                if old_sys is not None and old_sys is not new_sys_capture:
-                    stop_old = getattr(old_sys, "stop", None)
-                    if callable(stop_old):
-                        with contextlib.suppress(Exception):
-                            stop_old()
-
-                # Re-apply mute state to new recorders.
-                if self._mic_muted and new_mic_recorder is not None:
-                    pause_fn = getattr(new_mic_recorder, "pause", None)
-                    if callable(pause_fn):
-                        with contextlib.suppress(Exception):
-                            pause_fn()
-                if self._sys_muted and new_sys_capture is not None:
-                    pause_fn = getattr(new_sys_capture, "pause", None)
-                    if callable(pause_fn):
-                        with contextlib.suppress(Exception):
-                            pause_fn()
-
-                # Reset batch window starts.
-                if batch is not None:
-                    reset_windows = getattr(batch, "reset_windows", None)
-                    if callable(reset_windows):
-                        reset_windows(elapsed)
-
-                # Emit segment marker transcript line.
-                _min = elapsed // 60
-                self._runtime_transcript(
-                    f"segment {next_segment} ({_min}m)",
-                    source="event",
-                    elapsed=elapsed,
-                )
-                self._runtime_status(f"Segment {next_segment}")
-                log.info("Segment rotation complete → segment %d", next_segment)
 
         except Exception:
             # The old recorders stay installed (the shared worker may already
@@ -1749,6 +1975,17 @@ class ScarecrowHeadlessCaptureOwner:
         thread = self._poll_thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2.0)
+        # A rotation can still own the recorders here: the join is bounded and
+        # the poll thread may be inside finalize_rotation_worker. Take the
+        # capture operation lock so teardown and session finalization never run
+        # against a writer the rotation is still building or has just started.
+        # _stop_event is already set, so the rotation's flush wait releases
+        # promptly and this acquisition stays bounded.
+        with self._capture_operation_lock:
+            return self._stop_locked(session, batch, mic, system, elapsed)
+
+    def _stop_locked(self, session, batch, mic, system, elapsed: int) -> object:
+        """Finish stop() with the capture operation lock held."""
         flush_error: Exception | None = None
         if batch is not None:
             try:
@@ -2145,6 +2382,18 @@ class ScarecrowHeadlessCaptureOwner:
             session = self._session
             self._recording = False
             self._stop_event.set()
+        thread = self._poll_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+        # Renaming the session directory under a rotation that is still
+        # building replacement writers into it moves the tree out from under a
+        # live writer. Serialize on the capture operation owner; the rotation's
+        # flush wait already breaks on _stop_event.
+        with self._capture_operation_lock:
+            return self._discard_locked(batch, session)
+
+    def _discard_locked(self, batch, session) -> object:
+        """Finish discard() with the capture operation lock held."""
         if batch is not None:
             with contextlib.suppress(Exception):
                 batch.set_ignore_results(True)
@@ -2243,6 +2492,15 @@ class CallbackCaptureOwner:
         self, annotation_id: str, *, operation_id: str, source: str
     ) -> object:
         raise RuntimeError("annotation deletes are unavailable")
+
+    def annotation_snapshot(self) -> object:
+        """No durable history behind this delegate, so an empty projection.
+
+        Returned rather than raised: a client that asks for the snapshot on
+        every connect must not be told the whole surface is broken just
+        because this backend keeps no annotations.
+        """
+        return {"annotations": [], "session_id": "", "revision": 0}
 
     def recall_speaker_hint(self) -> object:
         return _null_speaker_recall()
@@ -2685,8 +2943,50 @@ class RuntimeCoordinator:
     def drain_events(self, limit: int | None = None) -> list[RuntimeEvent]:
         return self.events.drain(limit)
 
+    def _capture_session_id(self) -> str:
+        """The capture owner's live session id, or "" if it exposes none."""
+        try:
+            value = getattr(self.capture, "session_id", "")
+        except Exception:
+            return ""
+        return str(value or "")
+
+    def _capture_session_started_at(self) -> float:
+        """The capture owner's canonical session wall clock, or 0.0."""
+        try:
+            value = getattr(self.capture, "session_started_at", 0.0)
+        except Exception:
+            return 0.0
+        try:
+            return float(value or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _capture_telemetry(self) -> dict[str, object] | None:
+        """Measured capture counters, or None when the owner has none.
+
+        Returning None rather than an empty dict is the point: a client must
+        be able to say "unavailable" instead of rendering a zero that nothing
+        actually measured.
+        """
+        try:
+            value = getattr(self.capture, "capture_telemetry", None)
+        except Exception:
+            return None
+        if callable(value):
+            try:
+                value = value()
+            except Exception:
+                log.debug("capture telemetry unavailable", exc_info=True)
+                return None
+        if not isinstance(value, Mapping):
+            return None
+        return dict(value)
+
     def _transition(self, state: RuntimeState, **payload: object) -> None:
         self._state = state
+        payload.setdefault("session_id", self._capture_session_id())
+        payload.setdefault("started_at", self._capture_session_started_at())
         self._emit(EventName.STATE, state=state.value, **payload)
 
     def _call_capture(
@@ -2743,10 +3043,17 @@ class RuntimeCoordinator:
                 state=self.state,
                 error_code=RuntimeErrorCode.INVALID_COMMAND,
                 error=str(exc),
+                command=_attempted_command(command),
             )
         try:
             payload = self._dispatch_validated(parsed)
-            return RuntimeResponse(parsed.request_id, True, self.state, payload=payload)
+            return RuntimeResponse(
+                parsed.request_id,
+                True,
+                self.state,
+                payload=payload,
+                command=parsed.name.value,
+            )
         except RuntimeCommandError as exc:
             return RuntimeResponse(
                 parsed.request_id,
@@ -2754,6 +3061,7 @@ class RuntimeCoordinator:
                 self.state,
                 error_code=exc.code,
                 error=str(exc),
+                command=parsed.name.value,
             )
         except Exception as exc:
             log.exception("runtime command %s failed", parsed.name.value)
@@ -2770,6 +3078,7 @@ class RuntimeCoordinator:
                 self.state,
                 error_code=RuntimeErrorCode.CAPTURE_FAILURE,
                 error=str(exc),
+                command=parsed.name.value,
             )
 
     def _dispatch_validated(self, command: RuntimeCommand) -> dict[str, object]:
@@ -2885,7 +3194,16 @@ class RuntimeCoordinator:
                 "decisions_unblocked": unblocked,
             }
         if name is CommandName.STATUS:
-            return {"state": self.state.value, "writer": self.writer_lease.owner}
+            status: dict[str, object] = {
+                "state": self.state.value,
+                "writer": self.writer_lease.owner,
+                "session_id": self._capture_session_id(),
+                "started_at": self._capture_session_started_at(),
+            }
+            telemetry = self._capture_telemetry()
+            if telemetry is not None:
+                status["telemetry"] = telemetry
+            return status
         if name is CommandName.HEARTBEAT:
             self._emit(EventName.STATUS, status="alive")
             return {"state": self.state.value}
@@ -2940,6 +3258,16 @@ class RuntimeCoordinator:
                 "operation_id": operation_id,
                 "result": result,
             }
+        if name is CommandName.ANNOTATIONS:
+            # Read-only replay for a (re)connecting client. Deliberately NOT
+            # gated on RECORDING/PAUSED alone being "safe to mutate": it
+            # mutates nothing, and a client that attaches mid-session needs it
+            # before it can render anything truthful.
+            self._require_state(
+                {RuntimeState.RECORDING, RuntimeState.PAUSED}, name.value
+            )
+            snapshot = self._call_capture_with("annotation_snapshot")
+            return dict(snapshot) if isinstance(snapshot, Mapping) else {}
         if name in {
             CommandName.NAME,
             CommandName.NOTE,
@@ -3000,10 +3328,16 @@ class RuntimeCoordinator:
             prior = recalled.get("prior_session")
             if recalled.get("hint") and prior:
                 self._emit_event_line(f"\u21bb recalled speakers from {prior}")
-            return {
+            reply: dict[str, object] = {
                 "hint": recalled.get("hint"),
                 "prior_session": prior,
             }
+            if recalled.get("timed_out"):
+                self._emit_event_line(
+                    "\u21bb speaker recall timed out \u2014 try again"
+                )
+                reply["timed_out"] = True
+            return reply
         if name is CommandName.FLUSH:
             self._require_state({RuntimeState.RECORDING, RuntimeState.PAUSED}, "flush")
             result = self._call_capture_with("force_flush")

@@ -25,6 +25,7 @@ current session itself is excluded.
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 
 from scarecrow.diarizer import (
@@ -38,6 +39,32 @@ log = logging.getLogger(__name__)
 # Session directory names are always at least 19 characters: YYYY-MM-DD_HH-MM-SS
 _TIMESTAMP_LEN = 19
 _SLUG_SEP = "_"
+
+#: Wall-clock budget for one recall scan, in seconds.
+#:
+#: The native bridge dispatches commands inline on its socket reader thread,
+#: so a scan that runs long stops heartbeats being answered and the Mac
+#: client tears the bridge down as unresponsive.  Well under the client's
+#: 10 s heartbeat interval, so a slow library costs a failed recall rather
+#: than a dropped connection.
+RECALL_SCAN_DEADLINE = 3.0
+
+
+class RecallScanTimeoutError(Exception):
+    """Raised when a recall scan hits :data:`RECALL_SCAN_DEADLINE`.
+
+    Distinct from returning ``None``: "we looked everywhere and found no
+    prior speakers" and "we ran out of time" are different answers, and only
+    the second one is worth retrying.
+    """
+
+    def __init__(self, scanned: int, candidates: int) -> None:
+        super().__init__(
+            f"speaker recall scan exceeded {RECALL_SCAN_DEADLINE:.1f}s "
+            f"after {scanned} of {candidates} candidate(s)"
+        )
+        self.scanned = scanned
+        self.candidates = candidates
 
 
 def _extract_tag(session_dir: Path) -> str | None:
@@ -215,7 +242,16 @@ def recall_speaker_hint(
         [c.name for c in candidates[:5]],
     )
 
-    for candidate in candidates:
+    deadline = time.monotonic() + RECALL_SCAN_DEADLINE
+    for scanned, candidate in enumerate(candidates):
+        if time.monotonic() >= deadline:
+            log.warning(
+                "recall_speaker_hint: gave up after %d of %d candidate(s) in %s",
+                scanned,
+                len(candidates),
+                base_dir,
+            )
+            raise RecallScanTimeoutError(scanned, len(candidates))
         hint = _hint_for_session(candidate)
         if hint is not None:
             log.debug("recall_speaker_hint: matched %s → %r", candidate.name, hint)
