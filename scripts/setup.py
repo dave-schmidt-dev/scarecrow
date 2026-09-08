@@ -145,39 +145,43 @@ def install_hooks():
     # generated runner calls that legacy hook first, then performs its own run
     # under staged_files_only, which reverts the working tree for the duration.
     # This checkout carries a hand-written non-stashing commit hook precisely to
-    # avoid that revert, so refuse rather than replace it.
+    # avoid that revert, so keep an unrecognized hook and skip the install.
+    # Deleting it and rerunning would restore the reverting runner, so this
+    # path deliberately does not ask for that.
     commit_hook, reason = _resolve_hook_path("pre-commit")
     if commit_hook is None:
         print(f"  ✗ Could not resolve the Git pre-commit hook path: {reason}")
         print()
         return False
+    install_commit_hook = True
     if commit_hook.exists():
         existing = commit_hook.read_text(encoding="utf-8")
-        if not _is_generated_pre_commit_hook(existing):
-            print(f"  ✗ Preserved unrecognized pre-commit hook: {commit_hook}")
-            print("    Review it, back it up, then remove it before rerunning setup.")
+        install_commit_hook = _is_generated_pre_commit_hook(existing)
+    if not install_commit_hook:
+        print(f"  • Kept the existing pre-commit hook: {commit_hook}")
+        print("    Not replaced: pre-commit's generated runner reverts the tree.")
+        print("    Confirm it still runs every .pre-commit-config.yaml commit hook.")
+    if install_commit_hook:
+        try:
+            result = subprocess.run(
+                [
+                    str(venv_precommit),
+                    "install",
+                    "--hook-type",
+                    "pre-commit",
+                ],
+                cwd=PROJECT_ROOT,
+                check=False,
+                timeout=HOOK_COMMAND_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            print(f"  ✗ Pre-commit hook install could not complete: {exc}")
             print()
             return False
-    try:
-        result = subprocess.run(
-            [
-                str(venv_precommit),
-                "install",
-                "--hook-type",
-                "pre-commit",
-            ],
-            cwd=PROJECT_ROOT,
-            check=False,
-            timeout=HOOK_COMMAND_TIMEOUT_SECONDS,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        print(f"  ✗ Pre-commit hook install could not complete: {exc}")
-        print()
-        return False
-    if result.returncode != 0:
-        print("  ✗ Pre-commit hook install failed")
-        print()
-        return False
+        if result.returncode != 0:
+            print("  ✗ Pre-commit hook install failed")
+            print()
+            return False
 
     push_hook, reason = _resolve_hook_path("pre-push")
     if push_hook is None:
@@ -197,7 +201,10 @@ def install_hooks():
     push_hook.chmod(
         push_hook.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
     )
-    print("  ✓ Pre-commit and non-stashing pre-push hooks installed")
+    if install_commit_hook:
+        print("  ✓ Pre-commit and non-stashing pre-push hooks installed")
+    else:
+        print("  ✓ Non-stashing pre-push hook installed; commit hook kept")
     print()
     return True
 

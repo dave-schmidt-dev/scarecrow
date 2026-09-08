@@ -686,9 +686,11 @@ Install the repo hooks after syncing the environment:
 
 Run `python scripts/setup.py`. It installs pre-commit's generated commit hook
 and a custom pre-push launcher that does not stash or temporarily revert the
-shared working tree. If an unrecognized commit or push hook already exists,
-setup preserves it and stops with backup instructions rather than migrating it
-behind pre-commit's tree-reverting runner.
+shared working tree. An unrecognized commit hook is kept and the install is
+skipped, because `pre-commit install` would migrate it behind the generated
+tree-reverting runner; confirm such a hook still runs every commit-stage entry
+in `.pre-commit-config.yaml`. An unrecognized pre-push hook is preserved and
+setup stops with backup instructions.
 
 The hooks enforce these repo rules:
 

@@ -254,16 +254,21 @@ def test_install_hooks_preserves_hand_written_pre_commit_hook(
     monkeypatch.setattr(setup_script, "PROJECT_ROOT", root)
     monkeypatch.setattr(setup_script.subprocess, "run", _fake_hook_runner(calls))
 
-    assert setup_script.install_hooks() is False
+    assert setup_script.install_hooks() is True
     assert hook.read_text() == owner_content
-    # The refusal happens before pre-commit can migrate the hook to .legacy.
+    # `pre-commit install` is never reached, so the hook is not migrated to
+    # .legacy behind the generated tree-reverting runner. Setup still installs
+    # the push launcher rather than failing, because deleting this hook and
+    # rerunning is exactly the remedy that would restore that runner.
     assert [command for command, _ in calls] == [
-        ["git", "rev-parse", "--git-path", "hooks/pre-commit"]
+        ["git", "rev-parse", "--git-path", "hooks/pre-commit"],
+        ["git", "rev-parse", "--git-path", "hooks/pre-push"],
     ]
     assert not (root / ".git/hooks/pre-commit.legacy").exists()
     output = capsys.readouterr().out
-    assert "Preserved unrecognized pre-commit hook" in output
-    assert "back it up" in output
+    assert "Kept the existing pre-commit hook" in output
+    assert "Not replaced" in output
+    assert "back it up" not in output
 
 
 def test_install_hooks_replaces_a_generated_pre_commit_hook(
@@ -299,9 +304,9 @@ def test_install_hooks_preserves_a_hook_that_disclaims_the_marker(
     monkeypatch.setattr(setup_script, "PROJECT_ROOT", root)
     monkeypatch.setattr(setup_script.subprocess, "run", _fake_hook_runner())
 
-    assert setup_script.install_hooks() is False
+    assert setup_script.install_hooks() is True
     assert hook.read_text() == owner_content
-    assert "Preserved unrecognized pre-commit hook" in capsys.readouterr().out
+    assert "Kept the existing pre-commit hook" in capsys.readouterr().out
 
 
 def test_install_hooks_ignores_the_marker_outside_the_header(
@@ -320,7 +325,7 @@ def test_install_hooks_ignores_the_marker_outside_the_header(
     monkeypatch.setattr(setup_script, "PROJECT_ROOT", root)
     monkeypatch.setattr(setup_script.subprocess, "run", _fake_hook_runner())
 
-    assert setup_script.install_hooks() is False
+    assert setup_script.install_hooks() is True
     assert hook.read_text() == body
 
 
