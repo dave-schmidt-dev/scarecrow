@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 from pathlib import Path
+
+import pytest
 
 
 def test_runner_script_runs_isolated_processes_for_files() -> None:
@@ -112,9 +116,182 @@ def test_manifest_allowlist_does_not_rot() -> None:
 
 def test_pre_push_uses_shell_test_runner() -> None:
     config = Path(".pre-commit-config.yaml").read_text(encoding="utf-8")
-    assert "bash scripts/run_test_suite.sh" in config
+    assert config.count("stages: [pre-push]") == 1
+    assert "bash scripts/run_native_publication_gate.sh" in config
     # Tests run on pre-push, not pre-commit (lint-only on commit)
     assert "pre-push" in config
+
+
+def _publication_fixture(tmp_path: Path) -> tuple[Path, Path]:
+    root = tmp_path / "repo"
+    (root / "scripts").mkdir(parents=True)
+    (root / ".venv/bin").mkdir(parents=True)
+    (root / "scripts/run_native_publication_gate.sh").write_text(
+        Path("scripts/run_native_publication_gate.sh").read_text(encoding="utf-8")
+    )
+    log = root / "calls.log"
+    (root / "scripts/check_sensitive_content_pre_push.sh").write_text(
+        '#!/usr/bin/env bash\ncat >"$CALL_LOG.stdin"\necho sensitive >>"$CALL_LOG"\n'
+    )
+    (root / "scripts/run_test_suite.sh").write_text(
+        '#!/usr/bin/env bash\necho python >>"$CALL_LOG"\n'
+    )
+    (root / ".venv/bin/python").write_text(
+        '#!/usr/bin/env bash\necho "native:${@: -1}" >>"$CALL_LOG"\n'
+        '[[ "${FAIL_MODE:-}" != "${@: -1}" ]]\n'
+    )
+    for path in (
+        root / "scripts/check_sensitive_content_pre_push.sh",
+        root / "scripts/run_test_suite.sh",
+        root / ".venv/bin/python",
+    ):
+        path.chmod(0o755)
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(
+        ["git", "-C", str(root), "config", "user.email", "fixture@example.test"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(root), "config", "user.name", "Fixture"], check=True
+    )
+    subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-qm", "base"], check=True)
+    return root, log
+
+
+def _commit_fixture_path(root: Path, relative: str) -> tuple[str, str]:
+    before = subprocess.check_output(
+        ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
+    ).strip()
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("changed\n")
+    subprocess.run(["git", "-C", str(root), "add", relative], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-qm", "change"], check=True)
+    after = subprocess.check_output(
+        ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
+    ).strip()
+    return before, after
+
+
+def _run_publication_fixture(
+    root: Path, log: Path, refs: str, **extra_env: str
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", "scripts/run_native_publication_gate.sh"],
+        cwd=root,
+        input=refs,
+        text=True,
+        env={**os.environ, "CALL_LOG": str(log), **extra_env},
+        capture_output=True,
+        check=False,
+    )
+
+
+def test_publication_hook_replays_refs_and_selects_mac_only(tmp_path: Path) -> None:
+    root, log = _publication_fixture(tmp_path)
+    before, after = _commit_fixture_path(root, "native/ScarecrowMac/View.swift")
+    refs = f"refs/heads/main {after} refs/heads/main {before}\n"
+    result = _run_publication_fixture(root, log, refs)
+    assert result.returncode == 0
+    assert (Path(str(log) + ".stdin")).read_text() == refs
+    assert log.read_text().splitlines() == ["sensitive", "python", "native:mac"]
+
+
+def test_publication_hook_first_push_propagates_injected_swift_gate_failure(
+    tmp_path: Path,
+) -> None:
+    root, log = _publication_fixture(tmp_path)
+    after = subprocess.check_output(
+        ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
+    ).strip()
+    refs = f"refs/heads/main {after} refs/heads/main {'0' * 40}\n"
+    result = _run_publication_fixture(root, log, refs, FAIL_MODE="ios")
+    assert result.returncode != 0
+    assert log.read_text().splitlines() == [
+        "sensitive",
+        "python",
+        "native:shared",
+        "native:ios",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("changed_path", "native_calls"),
+    [
+        ("scarecrow/session.py", []),
+        (
+            "native/ScarecrowShared/Model.swift",
+            ["native:shared", "native:ios", "native:mac"],
+        ),
+        ("native/ScarecrowiOS/View.swift", ["native:ios"]),
+        ("native/ScarecrowMac/View.swift", ["native:mac"]),
+        ("native/ScarecrowMac-Info.plist", ["native:mac"]),
+        ("companion/Info.plist", ["native:companion"]),
+        (
+            "native/ScarecrowMVP.xcodeproj/project.pbxproj",
+            ["native:shared", "native:ios", "native:mac"],
+        ),
+        (
+            "native/UnexpectedBuildConfig.xcconfig",
+            ["native:shared", "native:ios", "native:mac"],
+        ),
+        (
+            ".pre-commit-config.yaml",
+            ["native:shared", "native:ios", "native:mac", "native:companion"],
+        ),
+    ],
+)
+def test_publication_hook_path_map(
+    tmp_path: Path, changed_path: str, native_calls: list[str]
+) -> None:
+    root, log = _publication_fixture(tmp_path)
+    before, after = _commit_fixture_path(root, changed_path)
+    refs = f"refs/heads/main {after} refs/heads/main {before}\n"
+    result = _run_publication_fixture(root, log, refs)
+    assert result.returncode == 0, result.stderr
+    assert log.read_text().splitlines() == ["sensitive", "python", *native_calls]
+
+
+def test_publication_hook_selects_deleted_paths_and_rejects_partial_refs(
+    tmp_path: Path,
+) -> None:
+    root, log = _publication_fixture(tmp_path)
+    _, with_mac = _commit_fixture_path(root, "native/ScarecrowMac/Deleted.swift")
+    (root / "native/ScarecrowMac/Deleted.swift").unlink()
+    subprocess.run(["git", "-C", str(root), "commit", "-qam", "delete"], check=True)
+    after = subprocess.check_output(
+        ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
+    ).strip()
+    refs = f"refs/heads/main {after} refs/heads/main {with_mac}\n"
+    result = _run_publication_fixture(root, log, refs)
+    assert result.returncode == 0, result.stderr
+    assert log.read_text().splitlines() == ["sensitive", "python", "native:mac"]
+
+    log.unlink()
+    partial = _run_publication_fixture(
+        root, log, "", PRE_COMMIT_FROM_REF=with_mac, PRE_COMMIT_TO_REF=""
+    )
+    assert partial.returncode == 2
+    assert "incomplete pre-commit ref environment" in partial.stderr
+    assert log.read_text().splitlines() == ["sensitive"]
+
+
+def test_publication_hook_uses_complete_pre_commit_ref_fallback(
+    tmp_path: Path,
+) -> None:
+    root, log = _publication_fixture(tmp_path)
+    before, after = _commit_fixture_path(root, "native/ScarecrowiOS/View.swift")
+    result = _run_publication_fixture(
+        root,
+        log,
+        "",
+        PRE_COMMIT_FROM_REF=before,
+        PRE_COMMIT_TO_REF=after,
+    )
+    assert result.returncode == 0, result.stderr
+    assert Path(str(log) + ".stdin").read_bytes() == b""
+    assert log.read_text().splitlines() == ["sensitive", "python", "native:ios"]
 
 
 def test_conftest_registers_portaudio_cleanup() -> None:

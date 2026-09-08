@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,7 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT = ROOT / "native" / "ScarecrowMVP.xcodeproj"
-MODES = {"shared", "ios", "mac", "all"}
+MODES = {"shared", "ios", "mac", "companion", "all"}
 DEFAULT_XCODE_TIMEOUT_SECONDS = 600.0
 SIMULATOR_DISCOVERY_TIMEOUT_SECONDS = 30.0
 
@@ -53,6 +54,34 @@ def run(command: list[str], timeout: float) -> None:
     if result.returncode:
         raise SystemExit(
             f"native gate COMMAND_FAILED exit={result.returncode}: {command[0]}"
+        )
+
+
+def require_tools(*names: str) -> None:
+    """Fail before a gate when its host toolchain is unavailable."""
+    missing = [name for name in names if shutil.which(name) is None]
+    if missing:
+        raise SystemExit(
+            "native gate preflight: missing required tool(s): "
+            + ", ".join(missing)
+            + "; install/select full Xcode command-line tools on the publication host"
+        )
+
+
+def run_companion_gate(*, timeout: float) -> None:
+    """Build and ad-hoc verify the companion in a disposable output root."""
+    require_tools("xcrun", "plutil", "codesign")
+    with tempfile.TemporaryDirectory(prefix="scarecrow-companion-gate-") as output:
+        run(
+            [
+                "env",
+                "SIGN_IDENTITY=-",
+                "bash",
+                str(ROOT / "scripts" / "tcc_spike" / "build.sh"),
+                "--output-root",
+                output,
+            ],
+            timeout=timeout,
         )
 
 
@@ -130,8 +159,14 @@ def main() -> int:
         f"mode={args.mode}; xcode timeout={xcode_timeout:g}s; "
         f"simulator discovery timeout={SIMULATOR_DISCOVERY_TIMEOUT_SECONDS:g}s"
     )
-    if not PROJECT.exists():
+    if args.mode != "companion" and not PROJECT.exists():
         raise SystemExit("missing native/ScarecrowMVP.xcodeproj")
+    if args.mode in {"companion", "all"}:
+        run_companion_gate(timeout=xcode_timeout)
+    if args.mode == "companion":
+        progress("pass")
+        return 0
+    require_tools("xcodebuild")
     with tempfile.TemporaryDirectory(prefix="scarecrow-native-mvp-") as derived_data:
         # Inside the temporary directory, and after it exists, so the preflight
         # cannot mint a shared DerivedData entry.  xcodebuild keys that shared

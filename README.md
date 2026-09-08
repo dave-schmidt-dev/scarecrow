@@ -684,9 +684,11 @@ Changes that affect **observable behavior** — audio quality, TUI rendering, ha
 
 Install the repo hooks after syncing the environment:
 
-```bash
-uv run pre-commit install --hook-type pre-commit --hook-type pre-push
-```
+Run `python scripts/setup.py`. It installs pre-commit's generated commit hook
+and a custom pre-push launcher that does not stash or temporarily revert the
+shared working tree. If an unrecognized commit or push hook already exists,
+setup preserves it and stops with backup instructions rather than migrating it
+behind pre-commit's tree-reverting runner.
 
 The hooks enforce these repo rules:
 
@@ -694,8 +696,8 @@ The hooks enforce these repo rules:
 - validate `HISTORY.md` bug entries when that local-only file is present
 - run the local sensitive-content provenance/path gate on staged files at commit time
 - run `ruff` and `vulture` on pre-commit
-- run the same sensitive-content provenance/path gate across every commit and path in the push range
-- run the full test suite on pre-push
+- run the sensitive-content provenance/path gate across every commit and path in the push range
+- run the full Python suite and only the native lanes selected by changed paths on pre-push
 
 The sensitive-content gate is a local provenance and path-enforcement check. It
 does not decode audio or semantically determine whether a recording contains

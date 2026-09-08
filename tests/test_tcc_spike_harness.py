@@ -1,5 +1,8 @@
 """Pure-logic tests for the TCC spike harness; no TCC or audio hardware."""
 
+import os
+import subprocess
+
 from scripts.tcc_spike.harness import (
     LAUNCH_LABELS,
     c10_trap,
@@ -218,3 +221,48 @@ def test_render_raw_t_b_fills_placeholders(tmp_path) -> None:
     assert str(repo_root() / ".venv/bin/python") in rendered
     assert "/tmp/scarecrow-tcc-T-b.health.json" in rendered
     assert "__" not in rendered
+
+
+def test_companion_build_uses_isolated_output_and_lints_plists(tmp_path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "calls.log"
+    tool = bin_dir / "tool"
+    tool.write_text(
+        "#!/usr/bin/env bash\n"
+        'echo "$(basename "$0") $*" >>"$CALL_LOG"\n'
+        'if [[ "$1" == "--show-sdk-path" ]]; then echo /fixture/sdk; exit 0; fi\n'
+        "out=''\n"
+        "for ((i=1; i<=$#; i++)); do\n"
+        '  [[ "${!i}" == \'-o\' ]] && { j=$((i+1)); out="${!j}"; }\n'
+        "done\n"
+        '[[ -z "$out" ]] || { mkdir -p "$(dirname "$out")"; : >"$out"; }\n'
+    )
+    tool.chmod(0o755)
+    for name in ("xcrun", "plutil", "codesign"):
+        (bin_dir / name).symlink_to(tool)
+    output_root = tmp_path / "output"
+    result = subprocess.run(
+        ["bash", "scripts/tcc_spike/build.sh", "--output-root", str(output_root)],
+        cwd=repo_root(),
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "CALL_LOG": str(calls),
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    bundle = output_root / "Scarecrow Companion.app"
+    assert (bundle / "Contents/MacOS/ScarecrowCompanion").is_file()
+    helper = bundle / (
+        "Contents/Resources/CaptureHelper.app/Contents/MacOS/CaptureHelper"
+    )
+    assert helper.is_file()
+    logged = calls.read_text()
+    assert "plutil -lint" in logged
+    assert logged.count("TapCapture.m") == 1
+    assert logged.count("swiftc") == 2
+    assert "codesign --verify --deep --strict" in logged

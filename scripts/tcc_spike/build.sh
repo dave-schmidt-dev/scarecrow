@@ -3,7 +3,22 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SOURCE="$ROOT/companion"
-OUT="$ROOT/companion/build/Scarecrow Companion.app"
+OUTPUT_ROOT="$ROOT/companion/build"
+if [[ "${1:-}" == "--output-root" ]]; then
+  if [[ -z "${2:-}" || -n "${3:-}" ]]; then
+    echo "Usage: $0 [--output-root DIRECTORY]" >&2
+    exit 2
+  fi
+  OUTPUT_ROOT="$2"
+elif [[ -n "${1:-}" ]]; then
+  echo "Usage: $0 [--output-root DIRECTORY]" >&2
+  exit 2
+fi
+if [[ -z "$OUTPUT_ROOT" || "$OUTPUT_ROOT" == "/" ]]; then
+  echo "Refusing unsafe output root" >&2
+  exit 2
+fi
+OUT="$OUTPUT_ROOT/Scarecrow Companion.app"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 ENTITLEMENT_VARIANT="${ENTITLEMENT_VARIANT:-default}"
 ENTITLEMENTS="$SOURCE/entitlements/$ENTITLEMENT_VARIANT.plist"
@@ -17,26 +32,31 @@ if [[ ! -x "$ROOT/.venv/bin/python" || ! -f "$ROOT/scripts/tcc_spike/capture_stu
   exit 2
 fi
 
+mkdir -p "$OUTPUT_ROOT"
 rm -rf "$OUT"
 mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources" "$OUT/Contents/Library/LaunchAgents" \
   "$OUT/Contents/Resources/CaptureHelper.app/Contents/MacOS"
 cp "$SOURCE/Info.plist" "$OUT/Contents/Info.plist"
 cp "$SOURCE/launchagents/dev.zdelta.scarecrow.companion."*.plist "$OUT/Contents/Library/LaunchAgents/"
 cp "$SOURCE/CaptureHelper-Info.plist" "$OUT/Contents/Resources/CaptureHelper.app/Contents/Info.plist"
+plutil -lint "$SOURCE/Info.plist" "$SOURCE/CaptureHelper-Info.plist" \
+  "$ENTITLEMENTS" "$SOURCE/launchagents/dev.zdelta.scarecrow.companion.helper.plist" \
+  "$SOURCE/launchagents/dev.zdelta.scarecrow.companion.python.plist"
 cat > "$OUT/Contents/Resources/PythonCaptureLauncher" <<EOF
 #!/usr/bin/env bash
 exec "$ROOT/.venv/bin/python" "$ROOT/scripts/tcc_spike/capture_stub.py" --output /tmp/scarecrow-tcc-T-b.health.json
 EOF
 chmod 0755 "$OUT/Contents/Resources/PythonCaptureLauncher"
 
+BRIDGE_OBJECT="$OUTPUT_ROOT/TapCapture.o"
+xcrun clang -fobjc-arc -isysroot "$(xcrun --show-sdk-path)" -target arm64-apple-macosx14.2 \
+  -c "$SOURCE/Sources/TapCapture.m" -o "$BRIDGE_OBJECT"
+
 compile() {
   local source="$1" output="$2"
-  local bridge_object="$ROOT/companion/build/TapCapture.o"
-  xcrun clang -fobjc-arc -isysroot "$(xcrun --show-sdk-path)" -target arm64-apple-macosx14.2 \
-    -c "$SOURCE/Sources/TapCapture.m" -o "$bridge_object"
   xcrun swiftc -sdk "$(xcrun --show-sdk-path)" -target arm64-apple-macosx14.2 \
     -framework AppKit -framework AVFoundation -framework CoreAudio -framework ServiceManagement \
-    "$bridge_object" "$source" -o "$output"
+    "$BRIDGE_OBJECT" "$source" -o "$output"
 }
 
 compile "$SOURCE/Sources/ScarecrowCompanion.swift" "$OUT/Contents/MacOS/ScarecrowCompanion"

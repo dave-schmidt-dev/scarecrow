@@ -13,15 +13,11 @@ repos:
         language: system
         pass_filenames: false
         stages: [pre-commit]
-      - id: sensitive-content-pre-push
-        name: sensitive-content-pre-push
-        entry: bash scripts/check_sensitive_content_pre_push.sh
-        language: system
-        pass_filenames: false
-        stages: [pre-push]
-      - id: pre-push-pytest
-        name: pre-push-pytest
-        entry: bash scripts/run_test_suite.sh
+      # scripts/setup.py installs a custom non-stashing pre-push launcher for
+      # this entry; never install pre-commit's generated pre-push runner.
+      - id: native-publication-gate
+        name: native-publication-gate
+        entry: bash scripts/run_native_publication_gate.sh
         language: system
         pass_filenames: false
         stages: [pre-push]
