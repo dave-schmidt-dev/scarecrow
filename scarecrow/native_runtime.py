@@ -123,6 +123,16 @@ class RuntimeErrorCode(StrEnum):
     STALE = "stale"
 
 
+class AECReplacementError(RuntimeError):
+    """A tier-2 rebuild that a later attempt could still win.
+
+    Distinct from ``_build_fresh_aec`` returning None, which means the
+    aggregate itself is gone and no retry can succeed. Conflating the two
+    abandons echo cancellation for the session on the first transient
+    failure, which is the defect tiered recovery exists to avoid.
+    """
+
+
 class RebuildGenerationGuard:
     """Thread-safe epoch guard for asynchronous capture rebuilds."""
 
@@ -1955,11 +1965,14 @@ class ScarecrowHeadlessCaptureOwner:
             # never hand a half-torn-down capture to the batcher.
             self._aec_capture = None
         fresh = None
+        retryable = False
         try:
             fresh = self._build_fresh_aec(old_aec, mic_muted=mic_muted)
         except Exception:
             # Not abandonment: a later tick retries once the tier-2 backoff
-            # elapses, and the give-up counter already advanced.
+            # elapses, and the give-up counter already advanced at dispatch,
+            # so MAX_REBUILD_ATTEMPTS still bounds the retries.
+            retryable = True
             log.exception("AEC tier-2 replacement failed — remaining on raw mic")
         finally:
             with self._lock:
@@ -1968,9 +1981,11 @@ class ScarecrowHeadlessCaptureOwner:
                     self._aec_liveness_started_at = self._monotonic()
                 self._rebuild_busy = False
         if fresh is None:
-            self._runtime_status(
-                self._aec_policy.note_tier2_unavailable(), warning=True
-            )
+            if not retryable:
+                # The aggregate is gone; no later attempt can rebuild on it.
+                self._runtime_status(
+                    self._aec_policy.note_tier2_unavailable(), warning=True
+                )
             return False
         # A fresh instance inherits no alive run, so it cannot clear the
         # give-up budget on its very first alive tick.
@@ -2009,13 +2024,11 @@ class ScarecrowHeadlessCaptureOwner:
         try:
             fresh.start()
             if not bool(getattr(fresh, "is_alive", False)):
-                log.warning(
-                    "AEC tier-2 replacement did not open a live stream — "
-                    "remaining on raw mic"
-                )
                 with contextlib.suppress(Exception):
                     fresh.stop()
-                return None
+                raise AECReplacementError(
+                    "tier-2 replacement did not open a live stream"
+                )
             if mic_muted:
                 fresh.pause(mic=True, far=False)
         except Exception:

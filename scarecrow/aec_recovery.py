@@ -1,4 +1,10 @@
-"""Shared tiered-AEC-recovery policy for both capture owners.
+"""Tiered-AEC-recovery policy, extracted for both capture owners to share.
+
+Only ``ScarecrowHeadlessCaptureOwner`` consumes it today. The TUI still runs
+its own copy of this logic, so the two can drift until that swap lands;
+TASKS.md row 0a records why it was deferred (four TUI test files assert
+against ``ScarecrowApp``'s private recovery attributes and log lines, so the
+swap cannot be shown behavior-preserving by running them unmodified).
 
 The TUI (``ScarecrowApp._recover_aec_if_dead``) and the native capture owner
 (``ScarecrowHeadlessCaptureOwner.recover_aec_if_dead``) both watch the same

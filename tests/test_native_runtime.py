@@ -1658,6 +1658,72 @@ def test_tier2_with_no_handle_abandons_with_the_unavailable_message(tmp_path) ->
     assert UNAVAILABLE_WARNING in messages
 
 
+def test_a_transient_tier2_failure_does_not_abandon_the_session(tmp_path) -> None:
+    """A rebuild that raises must stay retryable.
+
+    Abandoning on the first transient failure makes MAX_REBUILD_ATTEMPTS
+    unreachable and reproduces the single-shot degrade this row replaced.
+    """
+    session = _HeadlessSession(tmp_path)
+
+    class _ExplodingAEC(_HeadlessResource):
+        def detach_mic_tap_handle(self):
+            raise OSError("device busy")
+
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: _HeadlessResource(),
+        aec_factory=lambda **_kwargs: _ExplodingAEC(),
+        batch_factory=lambda **_kwargs: _HeadlessBatch(),
+        sys_audio=False,
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    assert runtime.dispatch(command("start")).ok
+
+    assert owner._aec_tier2_replace() is False
+    assert owner._aec_policy.abandoned is False, "a retryable failure gave up"
+    assert owner._rebuild_busy is False
+    messages = [
+        event.payload["message"]
+        for event in runtime.drain_events()
+        if event.name is EventName.WARNING
+    ]
+    assert UNAVAILABLE_WARNING not in messages
+
+
+def test_a_replacement_that_opens_dead_stays_retryable(tmp_path) -> None:
+    """A fresh instance that starts but never goes alive is transient too."""
+    session = _HeadlessSession(tmp_path)
+    handle = object()
+
+    class _DeadOnArrivalAEC(_HeadlessResource):
+        def __init__(self, alive: bool) -> None:
+            super().__init__(alive=alive)
+
+        def detach_mic_tap_handle(self):
+            return handle
+
+    dead = _DeadOnArrivalAEC(False)
+    captures = [_DeadOnArrivalAEC(True), dead]
+
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: _HeadlessResource(),
+        aec_factory=lambda **_kwargs: captures.pop(0),
+        batch_factory=lambda **_kwargs: _HeadlessBatch(),
+        sys_audio=False,
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    assert runtime.dispatch(command("start")).ok
+
+    assert owner._aec_tier2_replace() is False
+    assert dead.stopped is True, "the replacement branch under test never ran"
+    assert owner._aec_policy.abandoned is False
+    assert owner._rebuild_busy is False
+
+
 def test_new_session_clears_a_previous_sessions_abandon_latch(tmp_path) -> None:
     owner, _runtime, _raw_mic, _aec = _warmed_up_dead_aec_owner(tmp_path)
     owner._aec_policy.abandoned = True
