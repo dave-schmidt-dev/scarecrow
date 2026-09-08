@@ -46,6 +46,8 @@ DEFAULT_CLIENT_IDLE_TIMEOUT = 30.0
 DEFAULT_OUTBOUND_CAPACITY = 256
 DEFAULT_RESTART_LIMIT = 3
 DEFAULT_RESTART_WINDOW = 60.0
+SHUTDOWN_WAIT_TIMEOUT = 1.0
+WRITER_JOIN_TIMEOUT = 1.0
 
 T = TypeVar("T")
 
@@ -139,12 +141,15 @@ class _SocketWriter:
         self.queue: Queue[bytes | None] = Queue(maxsize=capacity)
         self.dropped = 0
         self._stop = threading.Event()
+        self._close_lock = threading.Lock()
         self._thread = threading.Thread(
             target=self._run, name="scarecrow-bridge-writer", daemon=True
         )
 
     def start(self) -> None:
-        self._thread.start()
+        with self._close_lock:
+            if not self._stop.is_set():
+                self._thread.start()
 
     def send(
         self, message: Mapping[str, object], *, event_name: str | None = None
@@ -175,11 +180,21 @@ class _SocketWriter:
                 return False
 
     def close(self) -> None:
-        self._stop.set()
-        if self._thread.is_alive():
-            with contextlib.suppress(Full):
-                self.queue.put_nowait(None)
-            self._thread.join(timeout=1.0)
+        """Stop the writer without attempting to join its own thread."""
+        with self._close_lock:
+            self._stop.set()
+            join_writer = self._thread.is_alive()
+            if join_writer:
+                with contextlib.suppress(Full):
+                    self.queue.put_nowait(None)
+        if join_writer and self._thread is not threading.current_thread():
+            self._thread.join(timeout=WRITER_JOIN_TIMEOUT)
+            if self._thread.is_alive():
+                raise TimeoutError("bridge writer did not stop before the deadline")
+
+    def runs_on_current_thread(self) -> bool:
+        """Return whether a caller is executing in this writer's thread."""
+        return self._thread is threading.current_thread()
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -253,6 +268,17 @@ class NativeBridgeServer:
         self._version: int | None = None
         self._owner_watchdog: threading.Thread | None = None
         self._stop_finalizing = threading.Event()
+        # ``stop`` only ends transport service.  ``close`` owns the terminal
+        # runtime/writer/path teardown below, and concurrent callers either
+        # observe that completed teardown or the same explicit cleanup error.
+        self._shutdown_condition = threading.Condition(threading.RLock())
+        self._shutdown_in_progress = False
+        self._shutdown_owner: int | None = None
+        self._shutdown_generation = 0
+        self._shutdown_error: BaseException | None = None
+        self._runtime_shutdown = False
+        self._fully_stopped = False
+        self._serving_thread: int | None = None
 
     @property
     def endpoint(self) -> str:
@@ -262,37 +288,53 @@ class NativeBridgeServer:
     def running(self) -> bool:
         return not self._stop.is_set()
 
+    @property
+    def stopped(self) -> bool:
+        """Whether terminal teardown, including endpoint removal, completed."""
+        with self._shutdown_condition:
+            return self._fully_stopped
+
     def start(self) -> None:
         """Bind the endpoint with owner-only permissions."""
-        if self._server is not None:
-            return
-        self.socket_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        try:
-            os.chmod(self.socket_path.parent, 0o700)
-        except OSError:
-            log.warning("could not restrict bridge directory permissions")
-        self.socket_path.unlink(missing_ok=True)
-        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            server.bind(str(self.socket_path))
-            os.chmod(self.socket_path, 0o600)
-            server.listen(1)
-            server.settimeout(0.5)
-        except Exception:
-            server.close()
+        with self._shutdown_condition:
+            if self._stop.is_set():
+                raise RuntimeError("bridge cannot start after shutdown begins")
+            if self._server is not None:
+                return
+            self.socket_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            try:
+                os.chmod(self.socket_path.parent, 0o700)
+            except OSError:
+                log.warning("could not restrict bridge directory permissions")
             self.socket_path.unlink(missing_ok=True)
-            raise
-        self._server = server
-        if self.owner_pids:
-            self._owner_watchdog = threading.Thread(
-                target=self._watch_owners,
-                name="scarecrow-bridge-owner-watchdog",
-                daemon=True,
-            )
-            self._owner_watchdog.start()
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                server.bind(str(self.socket_path))
+                os.chmod(self.socket_path, 0o600)
+                server.listen(1)
+                server.settimeout(0.5)
+                if self._stop.is_set():
+                    raise RuntimeError("bridge cannot start after shutdown begins")
+                self._server = server
+                if self.owner_pids:
+                    watchdog = threading.Thread(
+                        target=self._watch_owners,
+                        name="scarecrow-bridge-owner-watchdog",
+                        daemon=True,
+                    )
+                    watchdog.start()
+                    self._owner_watchdog = watchdog
+            except Exception:
+                if self._server is server:
+                    self._server = None
+                server.close()
+                self.socket_path.unlink(missing_ok=True)
+                raise
 
     def serve_forever(self) -> None:
         self.start()
+        with self._shutdown_condition:
+            self._serving_thread = threading.get_ident()
         try:
             while not self._stop.is_set():
                 try:
@@ -321,15 +363,23 @@ class NativeBridgeServer:
                     with self._client_lock:
                         self._connection = None
         finally:
-            self.close()
+            try:
+                self.close()
+            finally:
+                with self._shutdown_condition:
+                    if self._serving_thread == threading.get_ident():
+                        self._serving_thread = None
 
     def serve_connection(self, conn: socket.socket) -> None:
         """Serve a connected socket; exposed for socketpair tests."""
         conn.settimeout(self.handshake_timeout)
         reader = conn.makefile("rb")
         writer = _SocketWriter(conn, capacity=self.outbound_capacity)
-        self._writer = writer
         try:
+            with self._shutdown_condition:
+                if self._stop.is_set():
+                    raise OSError("bridge shutdown is already in progress")
+                self._writer = writer
             # Start before the handshake so a protocol error can still be
             # returned as a framed response before the connection closes.
             writer.start()
@@ -390,7 +440,9 @@ class NativeBridgeServer:
             with contextlib.suppress(OSError):
                 reader.close()
             writer.close()
-            self._writer = None
+            with self._shutdown_condition:
+                if self._writer is writer:
+                    self._writer = None
             with contextlib.suppress(OSError):
                 conn.shutdown(socket.SHUT_RDWR)
             with contextlib.suppress(OSError):
@@ -501,7 +553,8 @@ class NativeBridgeServer:
             self._stop_finalizing.clear()
 
     def _on_runtime_event(self, event: RuntimeEvent) -> None:
-        writer = self._writer
+        with self._shutdown_condition:
+            writer = self._writer
         if writer is None:
             return
         writer.send(
@@ -520,28 +573,153 @@ class NativeBridgeServer:
         return decision_ids
 
     def _safe_send(self, message: Mapping[str, object]) -> None:
-        writer = self._writer
+        with self._shutdown_condition:
+            writer = self._writer
         if writer is not None:
             writer.send(message)
 
     def stop(self) -> None:
+        """Request transport shutdown without claiming terminal cleanup.
+
+        ``running`` becomes false immediately, but :attr:`stopped` remains
+        false until ``close`` has shut down the runtime and removed the socket.
+        """
         self._stop.set()
-        if self._connection is not None:
+        with self._shutdown_condition:
+            connection = self._connection
+            server = self._server
+        if connection is not None:
             with contextlib.suppress(OSError):
-                self._connection.shutdown(socket.SHUT_RDWR)
-        if self._server is not None:
+                connection.shutdown(socket.SHUT_RDWR)
+        if server is not None:
             with contextlib.suppress(OSError):
-                self._server.close()
+                server.close()
 
     def close(self) -> None:
+        """Perform one serialized terminal teardown.
+
+        A caller on the serving, writer, or owner-watchdog thread must never
+        wait for a teardown it can itself unblock.  Those callers request the
+        shutdown and return when another owner is already finalizing it.
+        """
         self.stop()
-        self.runtime.shutdown()
-        if self._writer is not None:
-            self._writer.close()
-            self._writer = None
-        self._server = None
-        self._connection = None
-        self.socket_path.unlink(missing_ok=True)
+        caller = threading.get_ident()
+        with self._shutdown_condition:
+            observed_generation = self._shutdown_generation
+            wait_deadline = time.monotonic() + SHUTDOWN_WAIT_TIMEOUT
+            while self._shutdown_in_progress:
+                if self._shutdown_owner == caller or self._is_lifecycle_thread_locked():
+                    return
+                remaining = wait_deadline - time.monotonic()
+                if remaining <= 0 or not self._shutdown_condition.wait(
+                    timeout=remaining
+                ):
+                    raise TimeoutError(
+                        "bridge shutdown did not complete before the deadline"
+                    )
+            if self._fully_stopped:
+                return
+            if (
+                self._shutdown_generation != observed_generation
+                and self._shutdown_error is not None
+            ):
+                raise self._shutdown_error
+            if self._needs_async_shutdown_locked():
+                self._shutdown_in_progress = True
+                self._shutdown_owner = None
+                shutdown_thread = threading.Thread(
+                    target=self._finish_shutdown_from_lifecycle,
+                    name="scarecrow-bridge-close",
+                    daemon=True,
+                )
+                try:
+                    shutdown_thread.start()
+                except BaseException as exc:
+                    self._shutdown_error = exc
+                    self._shutdown_generation += 1
+                    self._shutdown_in_progress = False
+                    self._shutdown_owner = None
+                    self._shutdown_condition.notify_all()
+                    raise
+                return
+            self._shutdown_in_progress = True
+            self._shutdown_owner = caller
+            self._shutdown_error = None
+
+        self._finish_shutdown()
+
+    def _finish_shutdown_from_lifecycle(self) -> None:
+        """Run terminal teardown asynchronously for a lifecycle caller."""
+        try:
+            self._finish_shutdown()
+        except BaseException:
+            # The original lifecycle caller cannot receive an asynchronous
+            # cleanup failure; it remains visible to a later close caller and
+            # is already logged by ``_finish_shutdown``.
+            return
+
+    def _finish_shutdown(self) -> None:
+        """Finish a close claimed by :meth:`close` and wake waiting callers."""
+        with self._shutdown_condition:
+            self._shutdown_owner = threading.get_ident()
+        try:
+            # Runtime shutdown owns capture/writer lifecycle and must finish
+            # before the bridge writer and discovery endpoint are released.
+            with self._shutdown_condition:
+                runtime_shutdown = self._runtime_shutdown
+            if not runtime_shutdown:
+                self.runtime.shutdown()
+                with self._shutdown_condition:
+                    self._runtime_shutdown = True
+            with self._shutdown_condition:
+                writer = self._writer
+                connection = self._connection
+            if writer is not None:
+                writer.close()
+                with self._shutdown_condition:
+                    if self._writer is writer:
+                        self._writer = None
+            if connection is not None:
+                with contextlib.suppress(OSError):
+                    connection.close()
+            try:
+                self.socket_path.unlink(missing_ok=True)
+            except OSError as exc:
+                log.error(
+                    "could not remove bridge socket %s: %s", self.socket_path, exc
+                )
+                raise
+        except BaseException as exc:
+            log.error("bridge terminal cleanup failed: %s", exc)
+            with self._shutdown_condition:
+                self._shutdown_error = exc
+                self._shutdown_generation += 1
+                self._shutdown_in_progress = False
+                self._shutdown_owner = None
+                self._shutdown_condition.notify_all()
+            raise
+        else:
+            with self._shutdown_condition:
+                self._server = None
+                self._connection = None
+                self._fully_stopped = True
+                self._shutdown_generation += 1
+                self._shutdown_in_progress = False
+                self._shutdown_owner = None
+                self._shutdown_condition.notify_all()
+
+    def _is_lifecycle_thread_locked(self) -> bool:
+        """Return whether waiting here could deadlock bridge teardown."""
+        current = threading.current_thread()
+        return (
+            self._serving_thread == threading.get_ident()
+            or self._owner_watchdog is current
+            or (self._writer is not None and self._writer.runs_on_current_thread())
+        )
+
+    def _needs_async_shutdown_locked(self) -> bool:
+        """Return whether terminal teardown must leave the current thread."""
+        return self._writer is not None and self._writer.runs_on_current_thread()
 
     def _watch_owners(self) -> None:
         while not self._stop.wait(0.25):
