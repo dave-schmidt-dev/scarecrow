@@ -1574,14 +1574,20 @@ class BatchCoordinator:
                     )
 
     def wait_for_workers(self) -> tuple[bool, list[tuple[str, str, int]]]:
-        """app.py origin: ``_wait_for_batch_workers`` (1520-1546), verbatim
-        (except the ``self._elapsed`` fallback default — see the extraction
+        """app.py origin: ``_wait_for_batch_workers`` (1520-1546).
+
+        Uses the ``self._elapsed`` fallback default — see the extraction
         report; this coordinator has no notion of "current elapsed" outside
-        a call argument, so the fallback default is ``0`` instead)."""
+        a call argument, so the fallback default is ``0`` instead."""
         timed_out = False
         captured: list[tuple[str, str, int]] = []
         deadline = self._monotonic() + self._WORKER_DRAIN_TIMEOUT
-        for future in list(self._batch_futures):
+        futures = list(self._batch_meta)
+        futures.extend(
+            future for future in self._batch_futures if future not in self._batch_meta
+        )
+        futures.sort(key=lambda future: self._batch_meta.get(future, ("mic", 0))[1])
+        for future in futures:
             source, elapsed = self._batch_meta.get(future, ("mic", 0))
             remaining = max(0.0, deadline - self._monotonic())
             try:

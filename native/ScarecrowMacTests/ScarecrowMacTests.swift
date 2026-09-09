@@ -512,6 +512,22 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(model.errorMessage, "venv missing")
     }
 
+    func testTerminalTransitionRestoresConnectionDegradedReasonAfterSessionWarning() {
+        let bridge = FakeBridge()
+        let model = modelWithLiveSession(bridge)
+        bridge.emitConnection(.degraded("venv missing"))
+        bridge.emit(.init(
+            name: "warning", state: .recording, text: "AEC degraded",
+            source: nil, micLevel: nil, systemLevel: nil, elapsed: nil,
+            decision: nil))
+
+        bridge.emit(.init(
+            name: "state", state: .stopped, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+
+        XCTAssertEqual(model.errorMessage, "venv missing")
+    }
+
     /// A new session never inherits telemetry, even when no terminal event arrived.
     func testStartingASessionDoesNotInheritPriorTelemetry() {
         let bridge = FakeBridge()

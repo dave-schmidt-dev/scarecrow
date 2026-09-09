@@ -1519,7 +1519,8 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             // attached to the next idle capture card. Connection degradation
             // is independent state and remains visible until the bridge
             // reports recovery.
-            if case .degraded = connectionState {
+            if case .degraded(let reason) = connectionState {
+                errorMessage = reason
                 return
             }
             errorMessage = nil

@@ -2457,6 +2457,48 @@ def test_wait_for_workers_captures_completed_text() -> None:
     assert coordinator._mic_queue == []
 
 
+def test_wait_for_workers_captures_multiple_results_in_elapsed_order() -> None:
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    latest = Future()
+    first_equal = Future()
+    second_equal = Future()
+    earlier = Future()
+    missing_metadata = Future()
+    for future, result in [
+        (latest, "latest"),
+        (first_equal, "first equal"),
+        (second_equal, "second equal"),
+        (earlier, "earlier"),
+        (missing_metadata, "missing metadata"),
+    ]:
+        future.set_result(result)
+    coordinator._batch_futures = {
+        latest,
+        first_equal,
+        second_equal,
+        earlier,
+        missing_metadata,
+    }
+    coordinator._batch_meta = {
+        latest: ("mic", 30),
+        first_equal: ("sys", 20),
+        second_equal: ("mic", 20),
+        earlier: ("sys", 10),
+    }
+
+    completed, captured = coordinator.wait_for_workers()
+
+    assert completed is True
+    assert captured == [
+        ("missing metadata", "mic", 0),
+        ("earlier", "sys", 10),
+        ("first equal", "sys", 20),
+        ("second equal", "mic", 20),
+        ("latest", "mic", 30),
+    ]
+
+
 def test_wait_for_workers_survives_timeout() -> None:
     from concurrent.futures import TimeoutError as FuturesTimeoutError
 
