@@ -6,10 +6,12 @@ import threading
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
 from textual.containers import VerticalScroll
 
 from scarecrow import config
 from scarecrow.app import BATCH_INTERVAL_SECONDS, AppState, InfoBar, ScarecrowApp
+from scarecrow.config import Config
 from tests.helpers import _app, _mock_recorder
 
 # ---------------------------------------------------------------------------
@@ -110,7 +112,7 @@ def test_info_bar_renders_elapsed_time() -> None:
 
 
 def test_info_bar_renders_batch_countdown_when_recording() -> None:
-    """InfoBar must show the batch countdown only when in RECORDING state."""
+    """InfoBar shows the batch countdown as a distinct status chip."""
     bar = InfoBar()
     bar._reactive_state = AppState.RECORDING
     bar._reactive_elapsed = 0
@@ -119,8 +121,7 @@ def test_info_bar_renders_batch_countdown_when_recording() -> None:
     bar._reactive_peak_level = 0.0
 
     text = bar.render().plain
-    assert "17s" in text
-    assert "batch" in text or "buf" in text
+    assert "[buf 17s]" in text
 
 
 def test_info_bar_hides_batch_countdown_when_idle() -> None:
@@ -209,7 +210,7 @@ def test_info_bar_hides_busy_indicator_by_default() -> None:
 
 
 def test_info_bar_shows_busy_indicator_after_skip() -> None:
-    """A recorded daemon Busy skip renders a visible counter."""
+    """A recorded daemon Busy skip renders a visible counter chip."""
     bar = InfoBar()
     bar._reactive_state = AppState.IDLE
     bar._reactive_elapsed = 0
@@ -218,8 +219,25 @@ def test_info_bar_shows_busy_indicator_after_skip() -> None:
     bar._reactive_daemon_busy_count = 3
 
     text = bar.render().plain
-    assert "busy" in text
-    assert "3" in text
+    assert "[daemon busy x3]" in text
+
+
+@pytest.mark.parametrize("terminal_width", (60, 120))
+async def test_info_bar_status_chips_render_at_narrow_and_wide_widths(
+    terminal_width: int,
+) -> None:
+    """Both transient recorder signals remain visible in responsive layouts."""
+    app = ScarecrowApp(cfg=Config())
+    async with app.run_test(size=(terminal_width, 24)) as pilot:
+        bar = app.query_one(InfoBar)
+        bar.state = AppState.RECORDING
+        bar.batch_countdown = 17
+        bar.daemon_busy_count = 3
+        await pilot.pause()
+
+        text = bar.render().plain
+        assert "[buf 17s]" in text
+        assert "[daemon busy x3]" in text
 
 
 async def test_daemon_busy_tick_is_visible_in_info_bar() -> None:

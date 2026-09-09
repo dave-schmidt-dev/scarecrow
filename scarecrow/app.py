@@ -205,9 +205,10 @@ class InfoBar(Static):
             text.append("  ")
 
         if self.state in (AppState.RECORDING, AppState.PAUSED) and width >= 50:
-            label = "buf "
-            text.append(label, style="dim")
+            text.append("[", style="dim")
+            text.append("buf ", style="dim")
             text.append(f"{self.batch_countdown}s", style="bold")
+            text.append("]", style="dim")
 
         if self.status_message:
             text.append("  ")
@@ -220,7 +221,10 @@ class InfoBar(Static):
         # happened, so the default (no backpressure) bar is unchanged.
         if self.daemon_busy_count:
             text.append("  ")
-            text.append(f"daemon busy x{self.daemon_busy_count}", style="yellow")
+            text.append("[", style="dim")
+            text.append("daemon busy ", style="yellow")
+            text.append(f"x{self.daemon_busy_count}", style="bold yellow")
+            text.append("]", style="dim")
 
         return text
 
@@ -2487,7 +2491,12 @@ class ScarecrowApp(App[None]):
             self._last_divider_elapsed = elapsed
 
         if include_ui:
-            self._view.add_transcript(text, source=source, elapsed=elapsed)
+            self._view.add_transcript(
+                text,
+                source=source,
+                elapsed=elapsed,
+                show_divider=show_divider,
+            )
             self._refresh_grid()
 
         if self._session is not None:

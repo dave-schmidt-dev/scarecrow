@@ -28,6 +28,7 @@ class _Bucket:
     idx: int
     mic: list[str] = field(default_factory=list)
     sys: list[str] = field(default_factory=list)
+    divider_before: bool = False
 
 
 @dataclass
@@ -41,7 +42,7 @@ class TwoColumnView:
     """Live transcript view: time-bucketed two-column rendering.
 
     Public API:
-        add_transcript(text, *, source, elapsed, speaker=None)
+        add_transcript(text, *, source, elapsed, speaker=None, show_divider=False)
         add_banner(text, *, elapsed)
         reset()
         prune_oldest(keep_buckets: int)
@@ -79,6 +80,7 @@ class TwoColumnView:
         source: str,
         elapsed: int | float,
         speaker: str | None = None,
+        show_divider: bool = False,
     ) -> None:
         """Add a transcript segment to the timeline.
 
@@ -86,7 +88,8 @@ class TwoColumnView:
         in transcript content (e.g. ``[laughter]``) are not interpreted as
         styling tags in the live display.  Coerces ``elapsed`` to ``int``
         defensively — callers may pass floats.  Empty or whitespace-only text is
-        silently dropped.
+        silently dropped. ``show_divider`` is the app's canonical batch-window
+        decision and starts a visual section before this bucket.
         """
         text = text.strip()
         if not text:
@@ -97,6 +100,10 @@ class TwoColumnView:
         text = escape(text)
         idx = int(elapsed) // self._bucket_seconds
         bucket = self._get_or_create_bucket(idx)
+        # The app owns the session divider cadence and reset points. Keep this
+        # pure rendering state in lockstep with that explicit decision rather
+        # than maintaining another elapsed-time clock in the view.
+        bucket.divider_before = bucket.divider_before or show_divider
         line = f"[{escape(speaker)}] {text}" if speaker else text
         (bucket.sys if source == "sys" else bucket.mic).append(line)
 
@@ -196,7 +203,7 @@ class TwoColumnView:
             cell.append(wall_label, style="grey42")
             return cell
 
-        for _idx, _kind, _seq, item in items:
+        for item_index, (_idx, _kind, _seq, item) in enumerate(items):
             if isinstance(item, _Banner):
                 if current_table is not None and current_table.row_count > 0:
                     chunks.append(current_table)
@@ -222,10 +229,19 @@ class TwoColumnView:
                     current_table = new_table()
                 mic_text = " ".join(item.mic)
                 sys_text = " ".join(item.sys)
+                next_item = (
+                    items[item_index + 1][3] if item_index + 1 < len(items) else None
+                )
                 current_table.add_row(
                     _time_label(item.idx),
                     mic_text or "",
                     Text(sys_text, style="italic") if sys_text else "",
+                    # The next batch's row begins a fresh time window. Rich
+                    # draws the rule after this row, preserving both lanes'
+                    # independent wrapping and the single scrolling surface.
+                    end_section=(
+                        isinstance(next_item, _Bucket) and next_item.divider_before
+                    ),
                 )
 
         if current_table is not None and current_table.row_count > 0:

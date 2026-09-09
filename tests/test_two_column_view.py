@@ -265,6 +265,41 @@ def test_render_groups_consecutive_buckets_into_one_table() -> None:
     assert tables[0].row_count == 3
 
 
+def test_explicit_divider_starts_a_new_table_section() -> None:
+    """The app-provided divider signal adds a visible rule before its batch."""
+    view = TwoColumnView(bucket_seconds=5)
+    view.add_transcript("first batch", source="mic", elapsed=0)
+    view.add_transcript("still first batch", source="sys", elapsed=5)
+    view.add_transcript("second batch", source="mic", elapsed=10, show_divider=True)
+
+    table = _tables_from_render(view)[0]
+    assert table.row_count == 3
+    assert table.rows[0].end_section is False
+    assert table.rows[1].end_section is True
+    assert table.rows[2].end_section is False
+
+
+def test_divider_is_not_inferred_from_elapsed_time() -> None:
+    """The view renders only the app's divider decision, not its own timer."""
+    view = TwoColumnView(bucket_seconds=5)
+    for elapsed in (0, 60, 120):
+        view.add_transcript(f"batch at {elapsed}", source="mic", elapsed=elapsed)
+
+    table = _tables_from_render(view)[0]
+    assert [row.end_section for row in table.rows] == [False, False, False]
+
+
+def test_explicit_divider_survives_multiple_results_in_one_bucket() -> None:
+    """A later source result cannot erase an explicit divider on its bucket."""
+    view = TwoColumnView(bucket_seconds=5)
+    view.add_transcript("before divider", source="mic", elapsed=0)
+    view.add_transcript("divider batch mic", source="mic", elapsed=5, show_divider=True)
+    view.add_transcript("divider batch sys", source="sys", elapsed=5)
+
+    table = _tables_from_render(view)[0]
+    assert [row.end_section for row in table.rows] == [True, False]
+
+
 def test_render_banner_between_buckets_splits_tables() -> None:
     """bucket / banner / bucket renders as Table / Padding(Align(Text)) / Table.
 

@@ -127,6 +127,20 @@ async def test_record_transcript_routes_to_view() -> None:
         assert app._view.bucket_count == 1
 
 
+async def test_record_transcript_keeps_post_resume_divider_in_live_grid() -> None:
+    """A short post-resume batch still follows the app's explicit divider reset."""
+    app = ScarecrowApp(cfg=_make_cfg())
+    async with app.run_test():
+        app._record_transcript("first batch", batch_elapsed=0, source="mic")
+        # Mirrors the pause/resume path: app.py resets this canonical divider
+        # decision point before the next short elapsed batch arrives.
+        app._last_divider_elapsed = -app._cfg.DIVIDER_INTERVAL
+        app._record_transcript("post resume", batch_elapsed=5, source="sys")
+
+        table = app._view.render().renderables[0]
+        assert table.rows[0].end_section is True
+
+
 async def test_emit_banner_appends_to_view() -> None:
     """_emit_banner registers a banner in the view."""
     app = ScarecrowApp(cfg=_make_cfg())
