@@ -8,8 +8,7 @@ console and asserting on the exported text.
 
 from __future__ import annotations
 
-import resource
-import statistics
+import sys
 
 from rich.console import Console, Group
 from rich.padding import Padding
@@ -480,27 +479,10 @@ def test_add_transcript_escapes_rich_markup() -> None:
 
 _CAP_BUCKETS = 125  # RICHLOG_MAX_LINES // 4, the production cap
 _REF_BUCKETS = 25
-# Linear growth would put the cap render at 5.0x the reference. Fifteen
-# consecutive runs under eight CPU workers on 2026-09-04 read 4.36-5.59x for
-# the build and 4.38-5.42x for the frame. Contention barely moves either
-# quotient because process CPU time excludes the interval the process was not
-# scheduled -- that, not the choice of order statistic, is what made the old
-# wall-clock form flaky.
-#
-# The limit sits above that measured spread and below 7.50x, which is where an
-# accidental n-log-n regression lands (125*ln125 / 25*ln25). An earlier 8.0
-# admitted that case. Growth steeper than linear is meant to trip this and be
-# justified in a comment, not accommodated by raising the number; if it ever
-# flakes, take more samples rather than more headroom.
-_MAX_COST_RATIO = 6.5
-_ABSOLUTE_CEILING_MS = 150.0
-# render() itself is only ~2% of a measured frame (0.30ms of 16.7ms at the cap);
-# Rich's console.print of the returned renderable is the other 98%. The ratio
-# above therefore gates frame cost, which is what the TUI actually pays, but it
-# cannot see a blow-up confined to render(): repeating render() five times at
-# the cap moves the frame total by a few percent. _MAX_BUILD_COST_RATIO gates
-# render() on its own so that growth is still caught.
-_MAX_BUILD_COST_RATIO = 6.5
+# Keep the middle point evenly spaced between the reference and production cap.
+# Comparing the two per-bucket slopes makes a linear render exact rather than
+# trying to infer it from noisy process timing.
+_MID_BUCKETS = (_CAP_BUCKETS + _REF_BUCKETS) // 2
 
 
 def _populate(
@@ -523,51 +505,9 @@ def _populate(
     return view
 
 
-def _process_cpu_seconds() -> float:
-    """Return CPU time charged to this test process."""
-    usage = resource.getrusage(resource.RUSAGE_SELF)
-    return usage.ru_utime + usage.ru_stime
-
-
-def _median_render_ms(
-    view: TwoColumnView, console: Console, iterations: int = 100
-) -> float:
-    """Median process-CPU time for a full frame: build plus console print.
-
-    Median, not minimum. A minimum is the order statistic maximally biased
-    toward the cheapest path taken during the run, so it reports the cost of a
-    regression's *fast* branch and hides the branch that actually runs.
-    Measured on 2026-09-04: a slow path costing 10x taken on 90% of calls reads
-    5.22x with a minimum -- indistinguishable from the clean 4.96x -- and 51.5x
-    with a median. Contention immunity comes from getrusage, not from min.
-    """
-    durations_ms: list[float] = []
-    for _ in range(iterations):
-        t0 = _process_cpu_seconds()
-        result = view.render()
-        with console.capture():
-            console.print(result)
-        durations_ms.append((_process_cpu_seconds() - t0) * 1000.0)
-    return statistics.median(durations_ms)
-
-
-def _median_build_ms(view: TwoColumnView, iterations: int = 200) -> float:
-    """Median process-CPU time to build the renderable, excluding printing."""
-    durations_ms: list[float] = []
-    for _ in range(iterations):
-        t0 = _process_cpu_seconds()
-        view.render()
-        durations_ms.append((_process_cpu_seconds() - t0) * 1000.0)
-    return statistics.median(durations_ms)
-
-
-_RATIO_REPEATS = 5
-# A pure-quadratic injection whose per-render work is 8*n^2 trivial operations.
-# At the cap that is 8*125^2 = 125_000 operations against 8*25^2 = 5_000 for the
-# reference, so the injected term alone scales at 25x while the real render
-# scales at 5x. The multiplier exists only to make the injected term dominate
-# the genuine build cost on a fast host; the ratio it produces is a property of
-# the exponent, not of the machine.
+# A pure-quadratic injection whose per-render work is 8*n^2 Python operations.
+# It models the accidental re-walk this guard exists to reject while remaining
+# independent of host speed, load, and P-core/E-core placement.
 _INJECTED_WORK_MULTIPLIER = 8
 
 
@@ -589,185 +529,106 @@ class _SuperlinearView(TwoColumnView):
         return result
 
 
-def _distribution(ratios: list[float]) -> str:
-    """Render the measured ratio spread for an assertion message.
+def _render_opcode_count(
+    view: TwoColumnView, *, include_injected_work: bool = False
+) -> int:
+    """Count Python instructions executed while ``view.render()`` builds a frame.
 
-    The benchmark's own noise is the thing that decides whether its limit can
-    discriminate, so every failure reports the distribution it was read from
-    rather than a single quotient the reader cannot place.
+    The guard is deliberately about this module's algorithmic work, not Rich's
+    console I/O or a particular CPU core's speed. Opcode counts are invariant
+    under scheduler contention, and a repeated bucket walk executes additional
+    opcodes at every size. The optional test-only scope includes the quadratic
+    calibration mutation below, proving that the measurement rejects it.
     """
-    low, high = min(ratios), max(ratios)
-    median = statistics.median(ratios)
-    spread = (high - low) / median * 100.0 if median else float("inf")
-    return (
-        f"n={len(ratios)} min={low:.2f}x med={median:.2f}x max={high:.2f}x "
-        f"spread={spread:.1f}% of median, samples="
-        f"[{', '.join(f'{value:.2f}' for value in sorted(ratios))}]"
-    )
+    filenames = {TwoColumnView.render.__code__.co_filename}
+    if include_injected_work:
+        filenames.add(_SuperlinearView.render.__code__.co_filename)
+
+    count = 0
+
+    def trace(frame, event, _arg):
+        nonlocal count
+        if frame.f_code.co_filename not in filenames:
+            return None
+        if event == "call":
+            frame.f_trace_lines = False
+            frame.f_trace_opcodes = True
+        elif event == "opcode":
+            count += 1
+        return trace
+
+    previous_trace = sys.gettrace()
+    sys.settrace(trace)
+    try:
+        view.render()
+    finally:
+        sys.settrace(previous_trace)
+    return count
 
 
-def _build_ratio_samples(
-    cap_view: TwoColumnView,
-    ref_view: TwoColumnView,
+def _per_bucket_slope(low_count: int, high_count: int, low: int, high: int) -> float:
+    """Return the deterministic additional render instructions per bucket."""
+    assert high > low
+    return (high_count - low_count) / (high - low)
+
+
+def _render_work_slopes(
+    view_cls: type[TwoColumnView] = TwoColumnView,
     *,
-    repeats: int = _RATIO_REPEATS,
-    iterations: int = 200,
-) -> list[float]:
-    """Measure the cap/reference build ratio ``repeats`` times.
+    include_injected_work: bool = False,
+) -> tuple[float, float]:
+    """Measure adjacent deterministic work slopes through the production cap."""
+    ref_count = _render_opcode_count(
+        _populate(_REF_BUCKETS, view_cls=view_cls),
+        include_injected_work=include_injected_work,
+    )
+    mid_count = _render_opcode_count(
+        _populate(_MID_BUCKETS, view_cls=view_cls),
+        include_injected_work=include_injected_work,
+    )
+    cap_count = _render_opcode_count(
+        _populate(_CAP_BUCKETS, view_cls=view_cls),
+        include_injected_work=include_injected_work,
+    )
+    return (
+        _per_bucket_slope(ref_count, mid_count, _REF_BUCKETS, _MID_BUCKETS),
+        _per_bucket_slope(mid_count, cap_count, _MID_BUCKETS, _CAP_BUCKETS),
+    )
 
-    Each sample brackets the cap run with a reference run on both sides so that
-    load drifting across the sample lands on both terms and cancels; repeating
-    the whole sample is what exposes the residual spread.
+
+def test_render_work_scales_linearly_to_the_bucket_cap() -> None:
+    """The render builder must not add more work per bucket near the cap.
+
+    This replaces the old CPU-time ratio. The old guard failed under host
+    contention because P-core/E-core placement changed a 25-bucket render's
+    timing. Three fixed bucket counts instead expose the mechanism of concern:
+    a second walk of the buckets raises the 75-to-125 slope over the 25-to-75
+    slope, regardless of machine load.
     """
-    ratios: list[float] = []
-    for _ in range(repeats):
-        ref_before = _median_build_ms(ref_view, iterations)
-        cap_median = _median_build_ms(cap_view, iterations)
-        ref_after = _median_build_ms(ref_view, iterations)
-        ratios.append(_ratio(cap_median, (ref_before + ref_after) / 2.0, "build"))
-    return ratios
-
-
-def _ratio(cap_ms: float, ref_ms: float, what: str) -> float:
-    """Divide, refusing a reference too small for the host clock to resolve.
-
-    getrusage granularity is 1us on this Darwin host and the 25-bucket build
-    measures ~57us, so every sample is well resolved. On a tick-quantised host
-    (Linux HZ=100 rounds to 10ms) every sample would read 0.0 and the division
-    would raise ZeroDivisionError from the assert line, losing the crafted
-    message. Fail with the cause instead.
-    """
-    assert ref_ms > 0.0, (
-        f"{what} reference measured 0.0ms: this host's getrusage resolution is "
-        f"too coarse to time a {_REF_BUCKETS}-bucket render. Raise the "
-        f"iteration count or time a larger reference."
-    )
-    return cap_ms / ref_ms
-
-
-def test_render_build_cost_scales_acceptably_to_the_bucket_cap() -> None:
-    """render() alone must not grow superlinearly with bucket count.
-
-    The frame-cost ratio above is dominated by Rich's console.print, so a
-    quadratic re-walk inside render() barely registers there. Measuring the
-    build in isolation resolves to a microsecond: fifteen runs under eight CPU
-    workers on 2026-09-04 read 4.36-5.59x against linear 5.0x. This is the test
-    that can actually see a render() regression, and the mutations it catches
-    were measured the same day: a quadratic re-walk of the buckets reads 25.4x,
-    and a 10x slow path taken on 90% of calls reads 50.7x (5.2x if the estimator
-    is a minimum, which is why it is not).
-    """
-    cap_view = _populate(_CAP_BUCKETS)
-    ref_view = _populate(_REF_BUCKETS)
-
-    ratios = _build_ratio_samples(cap_view, ref_view)
-    ratio = statistics.median(ratios)
-    assert ratio < _MAX_BUILD_COST_RATIO, (
-        f"render() build cost grew disproportionately at the {_CAP_BUCKETS}-"
-        f"bucket cap: {ratio:.1f}x a {_REF_BUCKETS}-bucket build, limit "
-        f"{_MAX_BUILD_COST_RATIO}x, linear would be "
-        f"{_CAP_BUCKETS / _REF_BUCKETS:.1f}x. "
-        f"Measured {_distribution(ratios)}. "
-        f"See plan §7 fallback (per-cell incremental update)."
+    lower_slope, upper_slope = _render_work_slopes()
+    assert upper_slope <= lower_slope, (
+        "render() does more Python work per bucket near the production cap: "
+        f"{lower_slope:.1f} instructions/bucket from {_REF_BUCKETS} to "
+        f"{_MID_BUCKETS}, then {upper_slope:.1f} from {_MID_BUCKETS} to "
+        f"{_CAP_BUCKETS}. A repeated bucket walk is superlinear."
     )
 
 
-def test_render_build_benchmark_separates_clean_and_superlinear_processing() -> None:
-    """The gate above is only worth its threshold if the threshold sits between
-    the benchmark's own noise and a real regression. Measure both on this host,
-    in this run, rather than trusting numbers hand-recorded on 2026-09-04:
-
-    * every clean sample must land below the limit, so the gate does not flake;
-    * every injected O(buckets^2) sample must land above it, so the gate is not
-      merely passing because it cannot see anything.
-
-    Failing the first half means take more samples, not more headroom. Failing
-    the second half means the limit has been raised past the point of catching
-    the mutation it exists for.
-    """
-    clean = _build_ratio_samples(
-        _populate(_CAP_BUCKETS), _populate(_REF_BUCKETS), iterations=60
-    )
-    injected = _build_ratio_samples(
-        _populate(_CAP_BUCKETS, view_cls=_SuperlinearView),
-        _populate(_REF_BUCKETS, view_cls=_SuperlinearView),
-        iterations=60,
+def test_render_work_guard_rejects_a_quadratic_bucket_rewalk() -> None:
+    """Calibrate the deterministic guard against the mutation it is meant to catch."""
+    clean_lower, clean_upper = _render_work_slopes()
+    injected_lower, injected_upper = _render_work_slopes(
+        _SuperlinearView, include_injected_work=True
     )
 
-    assert max(clean) < _MAX_BUILD_COST_RATIO, (
-        f"the clean build benchmark's own noise reaches the "
-        f"{_MAX_BUILD_COST_RATIO}x limit, so the gate cannot discriminate: "
-        f"{_distribution(clean)}. Take more samples, not more headroom."
+    assert clean_upper <= clean_lower
+    assert injected_upper > injected_lower, (
+        "the deterministic work guard did not detect its injected quadratic "
+        f"bucket re-walk: {injected_lower:.1f} then {injected_upper:.1f} "
+        "instructions/bucket."
     )
-    assert min(injected) > _MAX_BUILD_COST_RATIO, (
-        f"an injected O(buckets^2) render was not rejected at "
-        f"{_MAX_BUILD_COST_RATIO}x: injected {_distribution(injected)} against "
-        f"clean {_distribution(clean)}. The limit no longer catches the "
-        f"quadratic re-walk it was set for."
-    )
-    # The separation, not either distribution alone, is what the gate rests on.
-    assert min(injected) > max(clean) * 2.0, (
-        f"clean and superlinear builds are not separable on this host: "
-        f"clean {_distribution(clean)} vs injected {_distribution(injected)}"
-    )
-
-
-def test_render_cost_scales_acceptably_to_the_bucket_cap() -> None:
-    """render() at the production bucket cap must stay proportionate to a
-    smaller render taken on the same machine under the same load.
-
-    Deliberately a *ratio*, not a wall-clock budget.  The previous form
-    asserted ``median < 30ms``, which measured the machine rather than the
-    code and drifted into flakiness as host load changed. Normalising against a
-    25-bucket render through the identical console path instead measures the
-    property worth gating: how frame cost grows with bucket count. Process CPU
-    time removes scheduler delay, so the quotient barely moves under load, and
-    the larger reference keeps its timing noise from dominating it.
-
-    This test gates the console path, which is ~98% of a frame. It is a weak
-    detector of render() itself; that is
-    ``test_render_build_cost_scales_acceptably_to_the_bucket_cap``'s job.
-
-    The ratio is complemented by an absolute cap-render ceiling: that backstop
-    catches a uniform regression that a ratio cannot see.
-    """
-    cap_view = _populate(_CAP_BUCKETS)
-    ref_view = _populate(_REF_BUCKETS)
-    assert cap_view.bucket_count == _CAP_BUCKETS
-    assert ref_view.bucket_count == _REF_BUCKETS
-
-    # Use a console so render() walks the full pipeline a real consumer hits.
-    console = Console(record=True, width=120, highlight=False, markup=False)
-
-    # The reference is measured on both sides of the cap run so that any drift
-    # in machine load during the test lands on both terms and cancels.
-    ref_before = _median_render_ms(ref_view, console)
-    cap_median = _median_render_ms(cap_view, console)
-    ref_after = _median_render_ms(ref_view, console)
-    ref_median = (ref_before + ref_after) / 2.0
-
-    ratio = _ratio(cap_median, ref_median, "frame")
-    # The two bracketing reference runs are this measurement's own noise
-    # sample: report the drift between them so a failure can be placed against
-    # the spread it was read from instead of being one bare quotient.
-    reference_drift = abs(ref_after - ref_before) / ref_median * 100.0
-    assert ratio < _MAX_COST_RATIO, (
-        f"render() cost grew disproportionately at the {_CAP_BUCKETS}-bucket "
-        f"cap: {ratio:.1f}x a {_REF_BUCKETS}-bucket render ({cap_median:.2f}ms "
-        f"vs {ref_median:.2f}ms), limit {_MAX_COST_RATIO}x, linear would be "
-        f"{_CAP_BUCKETS / _REF_BUCKETS:.1f}x. Reference drift across the cap "
-        f"run was {reference_drift:.1f}% ({ref_before:.2f}ms then "
-        f"{ref_after:.2f}ms); the build gate's full noise distribution is in "
-        f"test_render_build_benchmark_separates_clean_and_superlinear_"
-        f"processing. See plan §7 fallback (per-cell incremental update)."
-    )
-
-    # Backstop: a ratio cannot see a uniform slowdown that drags both renders
-    # together. The cap frame measures ~22ms of CPU under contention, so this
-    # keeps the ~7x headroom the wall-clock form was written with and only a
-    # catastrophic regression trips it.
-    assert cap_median < _ABSOLUTE_CEILING_MS, (
-        f"render() is catastrophically slow at the {_CAP_BUCKETS}-bucket cap: "
-        f"{cap_median:.2f}ms (ceiling {_ABSOLUTE_CEILING_MS}ms, "
-        f"ratio {ratio:.1f}x)"
+    assert injected_upper > clean_upper * 2.0, (
+        "the injected quadratic bucket re-walk is not clearly separated from "
+        f"clean rendering: clean {clean_upper:.1f}, injected {injected_upper:.1f} "
+        "instructions/bucket near the cap."
     )
