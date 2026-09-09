@@ -45,7 +45,12 @@ class FakeRecorder:
 
     def drain_to_silence(self, **kwargs):
         self.drain_to_silence_calls.append(kwargs)
-        return self.drain_to_silence_result
+        result = self.drain_to_silence_result
+        # Real recorder drains are destructive. Consume the static fixture
+        # result too, so pause_drain's repeated drain loop cannot spin on a
+        # non-consuming fake.
+        self.drain_to_silence_result = None
+        return result
 
     def drain_buffer(self):
         self.drain_buffer_calls += 1
@@ -77,6 +82,20 @@ class FakeRecorder:
 
     def resume(self) -> None:
         self.paused = False
+
+
+class SequencedRecorder(FakeRecorder):
+    """Recorder fake that exposes multiple silence-delimited segments."""
+
+    def __init__(self, segments) -> None:
+        super().__init__(drain_buffer_with_energies_result=None)
+        self.segments = list(segments)
+
+    def drain_to_silence(self, **kwargs):
+        self.drain_to_silence_calls.append(kwargs)
+        if not self.segments:
+            return None
+        return self.segments.pop(0)
 
 
 class FakeTranscriber:
@@ -114,6 +133,35 @@ class FakeTranscriber:
             }
         )
         return self.text or f"{source} text"
+
+
+class BlockingFirstTranscriber(FakeTranscriber):
+    """Block the first real executor invocation until explicitly released."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.invocations: list[tuple[str, object]] = []
+
+    def transcribe_batch(self, audio, batch_elapsed, *, source="mic", **kwargs):
+        self.invocations.append((source, audio))
+        if len(self.invocations) == 1:
+            self.started.set()
+            assert self.release.wait(timeout=2.0)
+        return super().transcribe_batch(audio, batch_elapsed, source=source, **kwargs)
+
+
+class RecordingHungFuture(Future):
+    """Future double that records the timeout budget without sleeping."""
+
+    def __init__(self, timeouts: list[float | None]) -> None:
+        super().__init__()
+        self.timeouts = timeouts
+
+    def result(self, timeout=None):
+        self.timeouts.append(timeout)
+        raise TimeoutError()
 
 
 def _bindings(**overrides) -> BatchCoordinatorBindings:
@@ -163,9 +211,9 @@ def _track_submit_order(coordinator: BatchCoordinator) -> list[str]:
     order: list[str] = []
     original = coordinator.submit
 
-    def tracked(source, audio, elapsed):
+    def tracked(source, audio, elapsed, **kwargs):
         order.append(source)
-        return original(source, audio, elapsed)
+        return original(source, audio, elapsed, **kwargs)
 
     coordinator.submit = tracked  # type: ignore[method-assign]
     return order
@@ -326,6 +374,8 @@ def test_has_pending_pending_and_drop_pending() -> None:
     coordinator._batch_meta = {f1: ("mic", 0), f2: ("sys", 0)}
     coordinator._mic_future = f1
     coordinator._sys_future = f2
+    coordinator._mic_queue = [Future()]
+    coordinator._sys_queue = [Future()]
 
     assert coordinator.has_pending() is True
     snapshot = coordinator.pending()
@@ -335,6 +385,8 @@ def test_has_pending_pending_and_drop_pending() -> None:
 
     assert coordinator._batch_futures == set()
     assert coordinator._batch_meta == {}
+    assert coordinator._mic_queue == []
+    assert coordinator._sys_queue == []
     # Matches _switch_input_device's _done/_err verbatim: only the shared set
     # + meta are cleared. Per-source future refs are NOT touched (finding #6).
     assert coordinator._mic_future is f1
@@ -1093,23 +1145,182 @@ def test_pause_drain_runs_soft_drain_then_force_flush_sys_before_mic() -> None:
     assert order == ["sys", "mic"]
 
 
-def test_pause_drain_still_submits_sys_when_mic_slot_busy() -> None:
-    """Regression pin (test_pause_still_submits_sys_when_mic_slot_busy)."""
+def test_pause_drain_queues_all_busy_mic_segments_and_keeps_sys_independent() -> None:
+    """Pause queues each accepted mic segment behind existing mic work.
+
+    The two silence-delimited mic segments must remain separate submissions;
+    the system lane is still admitted while the mic lane is logically busy.
+    """
     bindings, *_ = _bindings()
     coordinator = BatchCoordinator(bindings)
     busy = Future()
     coordinator._mic_future = busy
     coordinator._batch_futures.add(busy)
     order = _track_submit_order(coordinator)
-    mic = FakeRecorder(drain_to_silence_result=None, drain_buffer_result=AUDIO)
-    sys_cap = FakeRecorder(drain_to_silence_result=None, drain_buffer_result=AUDIO)
+    mic_audio_1 = np.full(5, 0.1, dtype=np.float32)
+    mic_audio_2 = np.full(7, 0.2, dtype=np.float32)
+    sys_audio = np.full(3, 0.3, dtype=np.float32)
+    mic = SequencedRecorder(
+        [
+            (mic_audio_1, [0.05] * len(mic_audio_1)),
+            (mic_audio_2, [0.05] * len(mic_audio_2)),
+        ]
+    )
+    sys_cap = SequencedRecorder([(sys_audio, [0.05] * len(sys_audio))])
 
     coordinator.pause_drain(mic, sys_cap, elapsed=20)
 
-    assert "sys" in order
-    assert coordinator._sys_future is not None
-    assert coordinator._mic_future is busy  # untouched — mic slot stayed busy
+    assert order == ["sys", "mic", "mic"]
+    assert coordinator._mic_future is busy
+    assert len(coordinator._mic_queue) == 2
+    assert (
+        sum(source == "mic" for source, _elapsed in coordinator._batch_meta.values())
+        == 2
+    )
+
+    # The original in-flight job is the source-level queue predecessor.
+    queued_mic = tuple(coordinator._mic_queue)
     busy.set_result("")
+    _wait(*queued_mic)
+    assert coordinator._reap_source_future("mic") is True
+    coordinator.reap()
+    assert coordinator.has_pending() is False
+
+    transcriber = bindings.transcriber
+    assert transcriber is not None
+    assert [call["source"] for call in transcriber.calls] == [
+        "sys",
+        "mic",
+        "mic",
+    ]
+    assert np.array_equal(transcriber.calls[1]["audio"], mic_audio_1)
+    assert np.array_equal(transcriber.calls[2]["audio"], mic_audio_2)
+
+
+def test_pause_drain_preserves_observed_below_floor_tail_while_mic_busy() -> None:
+    """The attended 0.001145-mean tail reaches the busy-source queue.
+
+    Its ratio clears the ordinary speech-frame gate but its long-window mean
+    falls below the 0.002 absolute floor. At a busy Pause boundary there is no
+    later drain that could recover it, so dropping it recreates the observed
+    loss even when queueing itself is correct.
+    """
+    bindings, *_ = _bindings(cfg=_cfg_with_mic_abs_floor(0.002))
+    coordinator = BatchCoordinator(bindings)
+    busy = Future()
+    coordinator._mic_future = busy
+    coordinator._batch_futures.add(busy)
+    audio = np.full(10, 0.1, dtype=np.float32)
+    energies = [0.002] * 2 + [0.00093125] * 8
+    assert abs(sum(energies) / len(energies) - 0.001145) < 1e-12
+    mic = FakeRecorder(drain_to_silence_result=(audio, energies))
+
+    coordinator.pause_drain(mic, None, elapsed=40)
+
+    assert coordinator._mic_abs_floor_suppressed_count == 0
+    assert coordinator._mic_future is busy
+    assert len(coordinator._mic_queue) == 1
+    queued = coordinator._mic_queue[0]
+    busy.set_result("")
+    _wait(queued)
+    assert coordinator._reap_source_future("mic") is True
+    transcriber = bindings.transcriber
+    assert transcriber is not None
+    assert len(transcriber.calls) == 1
+    assert np.array_equal(transcriber.calls[0]["audio"], audio)
+
+    # The exception is scoped to the observed busy-source condition. The
+    # identical profile remains suppressed on an ordinary non-busy Pause.
+    idle_bindings, *_ = _bindings(cfg=_cfg_with_mic_abs_floor(0.002))
+    idle_coordinator = BatchCoordinator(idle_bindings)
+    idle_mic = FakeRecorder(drain_to_silence_result=(audio, energies))
+    idle_coordinator.pause_drain(idle_mic, None, elapsed=40)
+    assert idle_coordinator._mic_future is None
+    assert idle_coordinator._mic_abs_floor_suppressed_count == 1
+
+
+def test_pause_drain_queues_all_busy_sys_segments_and_keeps_mic_independent() -> None:
+    """The queueing guarantee is symmetric for a busy system lane."""
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    busy = Future()
+    coordinator._sys_future = busy
+    coordinator._batch_futures.add(busy)
+    order = _track_submit_order(coordinator)
+    sys_audio_1 = np.full(5, 0.1, dtype=np.float32)
+    sys_audio_2 = np.full(7, 0.2, dtype=np.float32)
+    mic_audio = np.full(3, 0.3, dtype=np.float32)
+    sys_cap = SequencedRecorder(
+        [
+            (sys_audio_1, [0.05] * len(sys_audio_1)),
+            (sys_audio_2, [0.05] * len(sys_audio_2)),
+        ]
+    )
+    mic = SequencedRecorder([(mic_audio, [0.05] * len(mic_audio))])
+
+    coordinator.pause_drain(mic, sys_cap, elapsed=20)
+
+    assert order == ["sys", "sys", "mic"]
+    assert coordinator._sys_future is busy
+    assert len(coordinator._sys_queue) == 2
+    queued_sys = tuple(coordinator._sys_queue)
+    mic_future = coordinator._mic_future
+    assert mic_future is not None
+
+    busy.set_result("")
+    _wait(*queued_sys, mic_future)
+    assert coordinator._reap_source_future("sys") is True
+    coordinator.reap()
+    assert coordinator.has_pending() is False
+
+    transcriber = bindings.transcriber
+    assert transcriber is not None
+    assert [call["source"] for call in transcriber.calls] == ["sys", "sys", "mic"]
+    assert np.array_equal(transcriber.calls[0]["audio"], sys_audio_1)
+    assert np.array_equal(transcriber.calls[1]["audio"], sys_audio_2)
+    assert np.array_equal(transcriber.calls[2]["audio"], mic_audio)
+
+
+def test_pause_drain_real_executor_queues_until_first_mic_job_releases() -> None:
+    """A blocked first job cannot let pause segments run or be duplicated."""
+    transcriber = BlockingFirstTranscriber()
+    bindings, *_ = _bindings(transcriber=transcriber)
+    coordinator = BatchCoordinator(bindings)
+    first_audio = np.full(2, 0.01, dtype=np.float32)
+    mic_audio_1 = np.full(3, 0.02, dtype=np.float32)
+    mic_audio_2 = np.full(4, 0.03, dtype=np.float32)
+    first = coordinator.submit("mic", first_audio, 1)
+    assert first is True
+    assert coordinator._mic_future is not None
+    first_future = coordinator._mic_future
+    assert transcriber.started.wait(timeout=2.0)
+
+    mic = SequencedRecorder(
+        [
+            (mic_audio_1, [0.05] * len(mic_audio_1)),
+            (mic_audio_2, [0.05] * len(mic_audio_2)),
+        ]
+    )
+    coordinator.pause_drain(mic, None, elapsed=20)
+
+    queued = tuple(coordinator._mic_queue)
+    assert len(queued) == 2
+    assert all(not future.done() for future in queued)
+    assert transcriber.invocations == [("mic", first_audio)]
+
+    transcriber.release.set()
+    _wait(first_future, *queued)
+    assert coordinator._reap_source_future("mic") is True
+    coordinator.reap()
+    assert coordinator.has_pending() is False
+    assert [source for source, _audio in transcriber.invocations] == [
+        "mic",
+        "mic",
+        "mic",
+    ]
+    assert np.array_equal(transcriber.calls[0]["audio"], first_audio)
+    assert np.array_equal(transcriber.calls[1]["audio"], mic_audio_1)
+    assert np.array_equal(transcriber.calls[2]["audio"], mic_audio_2)
 
 
 def test_pause_drain_ignores_mute() -> None:
@@ -2235,6 +2446,7 @@ def test_wait_for_workers_captures_completed_text() -> None:
     done.set_result("captured text")
     coordinator._batch_futures = {done}
     coordinator._batch_meta = {done: ("mic", 30)}
+    coordinator._mic_queue = [done]
 
     completed, captured = coordinator.wait_for_workers()
 
@@ -2242,6 +2454,7 @@ def test_wait_for_workers_captures_completed_text() -> None:
     assert captured == [("captured text", "mic", 30)]
     assert coordinator._batch_futures == set()
     assert coordinator._batch_meta == {}
+    assert coordinator._mic_queue == []
 
 
 def test_wait_for_workers_survives_timeout() -> None:
@@ -2252,13 +2465,39 @@ def test_wait_for_workers_survives_timeout() -> None:
     hung = Future()
     hung.result = MagicMock(side_effect=FuturesTimeoutError())  # type: ignore[method-assign]
     coordinator._batch_futures = {hung}
+    coordinator._mic_queue = [hung]
 
     completed, captured = coordinator.wait_for_workers()
 
     assert completed is False
     assert captured == []
     assert coordinator._batch_futures == set()
+    assert coordinator._mic_queue == []
     assert coordinator._ignore_batch_results is True
+
+
+def test_wait_for_workers_uses_one_shared_deadline_for_queued_workers() -> None:
+    """Each queued future receives only the remaining shared drain budget."""
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    timeouts: list[float | None] = []
+    hung = [RecordingHungFuture(timeouts) for _ in range(3)]
+    coordinator._batch_futures = set(hung)
+    coordinator._batch_meta = {
+        future: ("mic", index) for index, future in enumerate(hung)
+    }
+    # Start at 100; the first future consumes five seconds of the synthetic
+    # clock, then the deadline is exceeded before the remaining two futures.
+    clock = iter([100.0, 105.0, 111.0, 112.0])
+    coordinator._monotonic = lambda: next(clock)  # type: ignore[method-assign]
+
+    completed, captured = coordinator.wait_for_workers()
+
+    assert completed is False
+    assert captured == []
+    assert timeouts[0] == 5.0
+    assert timeouts[1:] == [0.0, 0.0]
+    assert sum(timeout or 0.0 for timeout in timeouts) == 5.0
 
 
 # ---------------------------------------------------------------------------
@@ -2269,9 +2508,13 @@ def test_wait_for_workers_survives_timeout() -> None:
 def test_set_ignore_results() -> None:
     bindings, *_ = _bindings()
     coordinator = BatchCoordinator(bindings)
+    coordinator._mic_queue = [Future()]
+    coordinator._sys_queue = [Future()]
 
     coordinator.set_ignore_results(True)
     assert coordinator._ignore_batch_results is True
+    assert coordinator._mic_queue == []
+    assert coordinator._sys_queue == []
     coordinator.set_ignore_results(False)
     assert coordinator._ignore_batch_results is False
 
@@ -2342,11 +2585,15 @@ def test_shutdown_wait_false_is_fire_and_forget() -> None:
     coordinator = BatchCoordinator(bindings)
     mock_executor = MagicMock()
     coordinator._executor = mock_executor
+    coordinator._mic_queue = [Future()]
+    coordinator._sys_queue = [Future()]
 
     coordinator.shutdown(wait=False)
 
     mock_executor.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
     assert coordinator._executor is None
+    assert coordinator._mic_queue == []
+    assert coordinator._sys_queue == []
 
 
 def test_shutdown_wait_true_blocks_until_grace_then_clears_executor() -> None:

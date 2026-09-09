@@ -348,6 +348,11 @@ class _HeadlessBatch:
         self.calls.append("shutdown")
 
 
+class _FailingPauseBatch(_HeadlessBatch):
+    def pause_drain(self, _mic, _system, _elapsed) -> None:
+        raise RuntimeError("pause drain failed")
+
+
 class _RotatingHeadlessBatch(_HeadlessBatch):
     """Batch fake exposing the TUI rotation seams (`BatchCoordinator`)."""
 
@@ -2247,6 +2252,39 @@ def test_pause_during_rotation_is_refused_so_replacements_never_run_unpaused(
     assert fixture.runtime.dispatch(command("pause", "pause-after")).ok
     assert fixture.runtime.state is RuntimeState.PAUSED
     assert replacement_mic.paused and replacement_sys.paused
+
+
+def test_pause_drain_failure_is_surfaced_before_hardware_pauses(tmp_path) -> None:
+    """A failed transcript boundary cannot be hidden behind a Paused state."""
+    session = _HeadlessSession(tmp_path)
+    mic = _HeadlessResource()
+    system = _HeadlessResource()
+    aec = _HeadlessResource()
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        mic_tap_handle=type("Tap", (), {"sample_rate": 48_000})(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: mic,
+        sys_capture_factory=lambda **_kwargs: system,
+        aec_factory=lambda **_kwargs: aec,
+        batch_factory=lambda **_kwargs: _FailingPauseBatch(),
+    )
+    events = []
+    runtime = RuntimeCoordinator(capture=owner, event_sink=events.append)
+    assert runtime.dispatch(command("start")).ok
+
+    result = runtime.dispatch(command("pause", "pause-fails"))
+
+    assert not result.ok
+    assert result.error_code is RuntimeErrorCode.CAPTURE_FAILURE
+    assert result.state is RuntimeState.ERROR
+    assert owner._paused is False
+    assert not mic.paused and not system.paused and not aec.paused
+    assert any(
+        event.name is EventName.ERROR
+        and event.payload.get("message") == "pause drain failed"
+        for event in events
+    )
 
 
 def test_discard_during_rotation_never_renames_an_active_writer(

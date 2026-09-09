@@ -1515,6 +1515,14 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         if wasActive && Self.terminalRuntimeStates.contains(state) {
             resetSessionTelemetry()
             resetSessionDrafts()
+            // A warning/error raised during the ended session must not remain
+            // attached to the next idle capture card. Connection degradation
+            // is independent state and remains visible until the bridge
+            // reports recovery.
+            if case .degraded = connectionState {
+                return
+            }
+            errorMessage = nil
         }
     }
 

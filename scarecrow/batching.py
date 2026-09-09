@@ -182,6 +182,11 @@ class BatchCoordinator:
         self._batch_meta: dict[Future[str | None], tuple[str, int]] = {}
         self._mic_future: Future[str | None] | None = None
         self._sys_future: Future[str | None] | None = None
+        self._mic_queue: list[Future[str | None]] = []
+        self._sys_queue: list[Future[str | None]] = []
+        # Scoped by _submit_drain for pause-boundary segments. Keeping this
+        # internal avoids changing submit()'s call shape for app/test hooks.
+        self._allow_busy_submit: bool = False
         self._batch_window_start: int = 0
         self._sys_batch_window_start: int = 0
         self._ignore_batch_results: bool = False
@@ -333,9 +338,22 @@ class BatchCoordinator:
         provably inert, so it's additive complexity, not a backstop for
         anything reachable.
         """
-        # Stage 1: soft drain (unconditional — no mute check).
-        self._soft_drain_sys(sys_cap, elapsed)
-        self._soft_drain_mic(mic, elapsed)
+        # Stage 1: soft drain (unconditional — no mute check). Pause is a
+        # terminal boundary for the currently captured audio, so a source
+        # that already has work in flight must still drain every available
+        # silence-delimited segment. Accepted segments are queued behind the
+        # existing source job on the same executor; ordinary poll/boundary
+        # drains retain their per-source busy behavior.
+        mic_was_busy = self.has_inflight("mic")
+        while self._soft_drain_sys(sys_cap, elapsed, allow_busy=True):
+            pass
+        while self._soft_drain_mic(
+            mic,
+            elapsed,
+            allow_busy=True,
+            preserve_below_floor=mic_was_busy,
+        ):
+            pass
 
         # Stage 2: force-flush. Sys before mic.
         if sys_cap is not None:
@@ -346,7 +364,7 @@ class BatchCoordinator:
                 if sys_audio is not None and len(sys_audio) > 0:
                     sys_elapsed = self._sys_batch_window_start
                     self._sys_batch_window_start = elapsed
-                    self.submit("sys", sys_audio, sys_elapsed)
+                    self._submit_drain("sys", sys_audio, sys_elapsed, allow_busy=True)
         if mic is not None:
             # A1.3: drain_buffer_with_energies() (not the plain
             # drain_buffer()) so the abs-floor gate below has chunk
@@ -359,7 +377,11 @@ class BatchCoordinator:
             fresh_mic_drained = mic_result is not None
             if mic_result is not None:
                 audio, chunk_energies = mic_result
-                audio = self._mic_abs_floor_gate_helper(audio, chunk_energies)
+                audio = self._mic_abs_floor_gate_helper(
+                    audio,
+                    chunk_energies,
+                    preserve_below_floor=mic_was_busy,
+                )
             else:
                 audio = None
             # Stage 1 (_soft_drain_mic above) may have left a low-floor
@@ -380,11 +402,11 @@ class BatchCoordinator:
                 )
                 batch_elapsed = pending_elapsed
                 self._batch_window_start = elapsed
-                self.submit("mic", audio, batch_elapsed)
+                self._submit_drain("mic", audio, batch_elapsed, allow_busy=True)
             elif audio is not None and len(audio) > 0:
                 batch_elapsed = self._batch_window_start
                 self._batch_window_start = elapsed
-                self.submit("mic", audio, batch_elapsed)
+                self._submit_drain("mic", audio, batch_elapsed, allow_busy=True)
             elif fresh_mic_drained:
                 self._batch_window_start = elapsed
 
@@ -521,23 +543,26 @@ class BatchCoordinator:
         self,
         mic: AudioRecorder | None,
         elapsed: int,
-    ) -> None:
+        *,
+        allow_busy: bool = False,
+        preserve_below_floor: bool = False,
+    ) -> bool:
         """app.py origin: ``_vad_transcribe`` (1568-1626), less the
         force-drain phase-lock and sys-active buffer-cap shrink (retired —
         both were EchoFilter-era vestiges; see ``VAD_MAX_BUFFER_SECONDS`` in
         config.py)."""
         if mic is None or self._bindings.transcriber is None:
-            return
-        if not self._reap_source_future("mic"):
-            return
+            return False
+        if not self._reap_source_future("mic") and not allow_busy:
+            return False
 
         max_buf = self._bindings.cfg.VAD_MAX_BUFFER_SECONDS
         result = mic.drain_to_silence(max_buffer_seconds=max_buf)
         if result is None:
-            return
+            return False
         audio, chunk_energies = result
         if len(audio) == 0:
-            return
+            return False
 
         # Speech-frame-ratio gate: skip if too few chunks have speech, except
         # for a short burst whose mean adjusted energy clears the same absolute
@@ -594,7 +619,7 @@ class BatchCoordinator:
                     # This window was destructively drained and cannot be
                     # merged into a later batch, so advance its boundary.
                     self._batch_window_start = elapsed
-                    return
+                    return True
 
                 if self._low_floor_streak == 0:
                     # First qualifying drain of a new streak: capture the
@@ -624,8 +649,10 @@ class BatchCoordinator:
                         "— submitting concatenated buffer",
                         streak,
                     )
-                    self.submit("mic", pending_audio, pending_elapsed)
-                return
+                    self._submit_drain(
+                        "mic", pending_audio, pending_elapsed, allow_busy=allow_busy
+                    )
+                return True
             if speech_ratio < cfg.VAD_MIN_SPEECH_RATIO:
                 log.debug(
                     "Rescuing short high-energy mic burst "
@@ -655,7 +682,11 @@ class BatchCoordinator:
         # already treat a None/empty `audio` correctly (pending-alone
         # submit, or no submit at all if nothing is pending either) — see
         # _mic_abs_floor_gate_helper's docstring.
-        audio = self._mic_abs_floor_gate_helper(audio, chunk_energies)
+        audio = self._mic_abs_floor_gate_helper(
+            audio,
+            chunk_energies,
+            preserve_below_floor=preserve_below_floor,
+        )
         pending = self._take_low_floor_pending()
         if pending is not None:
             pending_audio, pending_elapsed = pending
@@ -666,16 +697,17 @@ class BatchCoordinator:
             )
             batch_elapsed = pending_elapsed
             self._batch_window_start = elapsed
-            self.submit("mic", audio, batch_elapsed)
+            self._submit_drain("mic", audio, batch_elapsed, allow_busy=allow_busy)
         elif audio is not None and len(audio) > 0:
             batch_elapsed = self._batch_window_start
             self._batch_window_start = elapsed
-            self.submit("mic", audio, batch_elapsed)
+            self._submit_drain("mic", audio, batch_elapsed, allow_busy=allow_busy)
         elif audio is None:
             # The abs-floor gate rejected a destructively drained window.
             # Pending low-floor audio was handled above; this increment
             # cannot be merged later, so the next batch starts here.
             self._batch_window_start = elapsed
+        return True
 
     def _clear_low_floor_accumulator(self) -> None:
         """Discard any in-progress low-floor rescue streak (mic-only).
@@ -801,19 +833,29 @@ class BatchCoordinator:
         the mute gap to be incorrectly glued to post-unmute audio later."""
         self._clear_low_floor_accumulator()
 
-    def _soft_drain_sys(self, sys_cap: SystemAudioCapture | None, elapsed: int) -> None:
+    def _soft_drain_sys(
+        self,
+        sys_cap: SystemAudioCapture | None,
+        elapsed: int,
+        *,
+        allow_busy: bool = False,
+    ) -> bool:
         """app.py origin: ``_sys_vad_transcribe`` (1628-1682), less the
         sys-active-timestamp bookkeeping and force-drain flag (retired —
         both were EchoFilter-era vestiges)."""
         if sys_cap is None or self._bindings.transcriber is None:
-            return
-        if not self._reap_source_future("sys"):
-            return
-        self._drain_sys_gate_and_submit(sys_cap, elapsed)
+            return False
+        if not self._reap_source_future("sys") and not allow_busy:
+            return False
+        return self._drain_sys_gate_and_submit(sys_cap, elapsed, allow_busy=allow_busy)
 
     def _drain_sys_gate_and_submit(
-        self, sys_cap: SystemAudioCapture, elapsed: int
-    ) -> None:
+        self,
+        sys_cap: SystemAudioCapture,
+        elapsed: int,
+        *,
+        allow_busy: bool = False,
+    ) -> bool:
         """Shared drain_to_silence + speech-ratio-gate + submit tail for sys.
 
         Factored out of ``_soft_drain_sys`` (behavior-preserving — same
@@ -830,10 +872,10 @@ class BatchCoordinator:
             min_buffer_seconds=cfg.SYS_VAD_MIN_BUFFER_SECONDS,
         )
         if result is None:
-            return
+            return False
         audio, chunk_energies = result
         if len(audio) == 0:
-            return
+            return False
 
         if chunk_energies:
             energy_floor = cfg.SYS_VAD_SILENCE_THRESHOLD * 0.5
@@ -850,11 +892,12 @@ class BatchCoordinator:
                     max_e,
                     energy_floor,
                 )
-                return
+                return True
 
         batch_elapsed = self._sys_batch_window_start
         self._sys_batch_window_start = elapsed
-        self.submit("sys", audio, batch_elapsed)
+        self._submit_drain("sys", audio, batch_elapsed, allow_busy=allow_busy)
+        return True
 
     def _sys_gate_helper(
         self, audio: np.ndarray, chunk_energies: list[float]
@@ -917,7 +960,11 @@ class BatchCoordinator:
         return audio
 
     def _mic_abs_floor_gate_helper(
-        self, audio: np.ndarray, chunk_energies: list[float]
+        self,
+        audio: np.ndarray,
+        chunk_energies: list[float],
+        *,
+        preserve_below_floor: bool = False,
     ) -> np.ndarray | None:
         """Binary near-silence gate for the mic force-flush/boundary call sites.
 
@@ -973,6 +1020,14 @@ class BatchCoordinator:
         cfg = self._bindings.cfg
         mean_energy = sum(chunk_energies) / len(chunk_energies)
         if mean_energy < cfg.VAD_MIC_ABS_ENERGY_FLOOR:
+            if preserve_below_floor:
+                log.debug(
+                    "Preserving below-floor mic buffer at busy pause boundary "
+                    "(mean=%.6f < floor=%.6f)",
+                    mean_energy,
+                    cfg.VAD_MIC_ABS_ENERGY_FLOOR,
+                )
+                return audio
             self._mic_abs_floor_suppressed_count += 1
             log.debug(
                 "Suppressing near-silence mic buffer via abs-floor gate "
@@ -1074,6 +1129,25 @@ class BatchCoordinator:
     # Submit / reap / future-state
     # ------------------------------------------------------------------
 
+    def _submit_drain(
+        self, source: str, audio, elapsed: int, *, allow_busy: bool = False
+    ) -> bool:
+        """Submit a drained segment, optionally queueing behind source work.
+
+        The normal submission API keeps its per-source backpressure contract.
+        Pause is the one terminal boundary that may queue accepted segments
+        behind an in-flight source job; keeping that choice at this narrow
+        helper avoids widening poll/boundary behavior.
+        """
+        if not allow_busy:
+            return self.submit(source, audio, elapsed)
+        previous = self._allow_busy_submit
+        self._allow_busy_submit = True
+        try:
+            return self.submit(source, audio, elapsed)
+        finally:
+            self._allow_busy_submit = previous
+
     def submit(self, source: str, audio, elapsed: int) -> bool:
         """app.py origin: ``_submit_batch_transcription`` (1358-1394), verbatim.
 
@@ -1120,8 +1194,11 @@ class BatchCoordinator:
             )
             return False
 
-        # Per-source busy check — mic and sys can run concurrently.
-        if not self._reap_source_future(source):
+        # Per-source busy check — mic and sys can run concurrently. Pause
+        # explicitly opts into queueing accepted boundary segments behind an
+        # in-flight job on the same source; all other callers retain the
+        # existing skip-on-busy behavior.
+        if not self._allow_busy_submit and not self._reap_source_future(source):
             log.warning(
                 "Skipping %s batch tick while previous %s "
                 "transcription is still running",
@@ -1135,13 +1212,23 @@ class BatchCoordinator:
             if self._bindings.on_busy is not None:
                 self._bindings.on_busy(source)
             return False
+        if self._allow_busy_submit:
+            # Reap a completed prior job before replacing its per-source
+            # reference; leave a still-running job tracked in the shared set.
+            self._reap_source_future(source)
 
         fn = functools.partial(self._run_batch, self._generation, source, is_probe)
         future = self._ensure_executor().submit(fn, audio, elapsed)
         if source == "mic":
-            self._mic_future = future
+            if self._allow_busy_submit and self._mic_future is not None:
+                self._mic_queue.append(future)
+            else:
+                self._mic_future = future
         else:
-            self._sys_future = future
+            if self._allow_busy_submit and self._sys_future is not None:
+                self._sys_queue.append(future)
+            else:
+                self._sys_future = future
         # Keep in shared set for shutdown drain, with metadata for correct
         # attribution.
         self._batch_futures.add(future)
@@ -1170,7 +1257,10 @@ class BatchCoordinator:
         checks (811-812), inverted.
         """
         future = self._mic_future if source == "mic" else self._sys_future
-        return future is not None and not future.done()
+        queue = self._mic_queue if source == "mic" else self._sys_queue
+        return (future is not None and not future.done()) or any(
+            not queued.done() for queued in queue
+        )
 
     def both_done(self) -> bool:
         """Convenience wrapper: neither source has an in-flight future."""
@@ -1204,6 +1294,8 @@ class BatchCoordinator:
         del futures  # accepted for symmetry with pending(); clear is total.
         self._batch_futures.clear()
         self._batch_meta.clear()
+        self._mic_queue.clear()
+        self._sys_queue.clear()
 
     @staticmethod
     def _monotonic() -> float:
@@ -1301,29 +1393,35 @@ class BatchCoordinator:
         return self._loss
 
     def _reap_source_future(self, source: str) -> bool:
-        """Reap the per-source future. Returns True if the slot is free.
+        """Reap the per-source future and promote queued pause work.
 
         app.py origin: ``_reap_source_future`` (1336-1356), verbatim.
         """
-        future = self._mic_future if source == "mic" else self._sys_future
-        if future is None:
-            return True
-        if not future.done():
-            return False
-        # Reap it.
-        try:
-            future.result(timeout=0)
-        except Exception as exc:
-            log.exception("Batch worker failed (%s)", source)
-            self._bindings.on_warning(f"Batch transcription failed: {exc}")
-        if source == "mic":
-            self._mic_future = None
-        else:
-            self._sys_future = None
-        # Also remove from the shared set used by shutdown.
-        self._batch_futures.discard(future)
-        self._batch_meta.pop(future, None)
-        return True
+        queue = self._mic_queue if source == "mic" else self._sys_queue
+        while True:
+            future = self._mic_future if source == "mic" else self._sys_future
+            if future is None:
+                if not queue:
+                    return True
+                future = queue.pop(0)
+                if source == "mic":
+                    self._mic_future = future
+                else:
+                    self._sys_future = future
+            if not future.done():
+                return False
+            try:
+                future.result(timeout=0)
+            except Exception as exc:
+                log.exception("Batch worker failed (%s)", source)
+                self._bindings.on_warning(f"Batch transcription failed: {exc}")
+            if source == "mic":
+                self._mic_future = None
+            else:
+                self._sys_future = None
+            # Also remove from the shared set used by shutdown.
+            self._batch_futures.discard(future)
+            self._batch_meta.pop(future, None)
 
     # ------------------------------------------------------------------
     # Final flush / shutdown wait
@@ -1482,10 +1580,12 @@ class BatchCoordinator:
         a call argument, so the fallback default is ``0`` instead)."""
         timed_out = False
         captured: list[tuple[str, str, int]] = []
+        deadline = self._monotonic() + self._WORKER_DRAIN_TIMEOUT
         for future in list(self._batch_futures):
             source, elapsed = self._batch_meta.get(future, ("mic", 0))
+            remaining = max(0.0, deadline - self._monotonic())
             try:
-                result = future.result(timeout=self._WORKER_DRAIN_TIMEOUT)
+                result = future.result(timeout=remaining)
                 if result:
                     captured.append((result, source, elapsed))
             except FuturesTimeoutError:
@@ -1498,6 +1598,8 @@ class BatchCoordinator:
                 log.exception("Batch worker raised during shutdown")
         self._batch_futures.clear()
         self._batch_meta.clear()
+        self._mic_queue.clear()
+        self._sys_queue.clear()
         if timed_out:
             self._ignore_batch_results = True
             # The abandoned worker is still running and will still call back.
@@ -1525,6 +1627,12 @@ class BatchCoordinator:
         at the call site so app.py inherits it unchanged.
         """
         self._ignore_batch_results = value
+        # Queued pause-boundary jobs are already represented in the shared
+        # future set, which discard/shutdown will reap or fence. Drop their
+        # source-queue references at the generation boundary so they cannot
+        # be promoted into a later capture or keep has_inflight() true.
+        self._mic_queue.clear()
+        self._sys_queue.clear()
         self.advance_generation()
 
     def reset_windows(self, elapsed: int) -> None:
@@ -1603,6 +1711,8 @@ class BatchCoordinator:
         else:
             self._executor.shutdown(wait=False, cancel_futures=True)
         self._executor = None
+        self._mic_queue.clear()
+        self._sys_queue.clear()
 
     # ------------------------------------------------------------------
     # Transcriber result callbacks (bound into TranscriberBindings by

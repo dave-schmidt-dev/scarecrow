@@ -2064,8 +2064,11 @@ class ScarecrowHeadlessCaptureOwner:
             system = self._sys_capture
             elapsed = self.elapsed
         if batch is not None:
-            with contextlib.suppress(Exception):
-                batch.pause_drain(mic, system, elapsed)
+            # Pause is a transcript-commit boundary. If draining fails, do
+            # not silently proceed into a state that claims capture paused
+            # after potentially losing its last buffered segment. Let the
+            # coordinator surface a typed capture failure instead.
+            batch.pause_drain(mic, system, elapsed)
         for resource in (self._aec_capture, self._audio_recorder, self._sys_capture):
             pause = getattr(resource, "pause", None)
             if not callable(pause):

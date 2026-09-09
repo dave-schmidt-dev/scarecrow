@@ -463,6 +463,55 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(model.wordCount, 0)
     }
 
+    func testSuccessfulTerminalTransitionsClearEndedSessionError() {
+        for terminal in [ScarecrowBridgeRuntimeState.idle,
+                         .stopped, .discarded] {
+            let bridge = FakeBridge()
+            let model = modelWithLiveSession(bridge)
+            bridge.emit(.init(
+                name: "warning", state: .recording, text: "AEC degraded",
+                source: nil, micLevel: nil, systemLevel: nil, elapsed: nil,
+                decision: nil))
+            XCTAssertEqual(model.errorMessage, "AEC degraded")
+
+            bridge.emit(.init(
+                name: "state", state: terminal, text: nil, source: nil,
+                micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+
+            XCTAssertNil(model.errorMessage)
+        }
+    }
+
+    func testActiveAndFailedRuntimeStatesPreserveSessionError() {
+        for state in [ScarecrowBridgeRuntimeState.paused,
+                      .recording, .processing, .error] {
+            let bridge = FakeBridge()
+            let model = modelWithLiveSession(bridge)
+            bridge.emit(.init(
+                name: "warning", state: .recording, text: "AEC degraded",
+                source: nil, micLevel: nil, systemLevel: nil, elapsed: nil,
+                decision: nil))
+
+            bridge.emit(.init(
+                name: "state", state: state, text: nil, source: nil,
+                micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+
+            XCTAssertEqual(model.errorMessage, "AEC degraded")
+        }
+    }
+
+    func testTerminalTransitionPreservesConnectionDegradedError() {
+        let bridge = FakeBridge()
+        let model = modelWithLiveSession(bridge)
+        bridge.emitConnection(.degraded("venv missing"))
+
+        bridge.emit(.init(
+            name: "state", state: .stopped, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+
+        XCTAssertEqual(model.errorMessage, "venv missing")
+    }
+
     /// A new session never inherits telemetry, even when no terminal event arrived.
     func testStartingASessionDoesNotInheritPriorTelemetry() {
         let bridge = FakeBridge()
