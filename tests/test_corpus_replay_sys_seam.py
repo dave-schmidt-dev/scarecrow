@@ -33,6 +33,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 from corpus_replay import CorpusReplaySysCapture  # noqa: E402
 
 from scarecrow.aec_capture import APM_SAMPLE_RATE  # noqa: E402
+from scarecrow.audio_util import ChunkBuffer  # noqa: E402
 from scarecrow.config import Config  # noqa: E402
 from scarecrow.sys_audio import SystemAudioCapture  # noqa: E402
 
@@ -78,6 +79,10 @@ def test_is_a_real_system_audio_capture() -> None:
     never a reimplementation."""
     cap = CorpusReplaySysCapture(_loud_clip(0.5), cfg=Config())
     assert isinstance(cap, SystemAudioCapture)
+    assert isinstance(cap._transcription_buffer, ChunkBuffer)
+    assert not hasattr(cap, "_audio_chunks")
+    assert not hasattr(cap, "_chunk_energies")
+    assert not hasattr(cap, "_buffer_lock")
 
 
 def test_construction_does_not_touch_hardware() -> None:
@@ -205,6 +210,23 @@ def test_drain_buffer_with_energies_matches_real_callback_rms_formula() -> None:
         assert e == pytest.approx(expected, abs=0.02)
 
 
+def test_corpus_replay_has_identical_shared_chunk_buffer_bytes_and_energies() -> None:
+    audio = _loud_clip(1.0)
+    cap = CorpusReplaySysCapture(audio, cfg=Config())
+    expected = ChunkBuffer(APM_SAMPLE_RATE, APM_SAMPLE_RATE, input_format="int16")
+    for chunk, rms in cap._frames:
+        expected.append(chunk, rms)
+
+    actual = cap.drain_buffer_with_energies()
+    expected_result = expected.drain_buffer_with_energies()
+    assert actual is not None
+    assert expected_result is not None
+    actual_audio, actual_energies = actual
+    expected_audio, expected_energies = expected_result
+    assert np.array_equal(actual_audio, expected_audio)
+    assert actual_energies == expected_energies
+
+
 # ---------------------------------------------------------------------------
 # drain_to_silence -- 4-param signature + min_buffer_seconds guard
 # ---------------------------------------------------------------------------
@@ -253,8 +275,8 @@ def test_drain_to_silence_custom_min_buffer_seconds_lets_a_short_buffer_through(
 
 def test_drain_to_silence_finds_boundary() -> None:
     """Mirrors tests/test_sys_audio.py's own
-    test_drain_to_silence_finds_boundary, driven through the replay seam
-    instead of manual _audio_chunks manipulation."""
+    test_drain_to_silence_finds_boundary, driven through the replay seam's
+    shared ChunkBuffer."""
     speech = _loud_clip(1.5)  # well above SYS_VAD_MIN_BUFFER_SECONDS
     silence = np.zeros(int(1.0 * APM_SAMPLE_RATE), dtype=np.float32)
     audio = np.concatenate([speech, silence])

@@ -22,6 +22,7 @@ from pathlib import Path
 from threading import Event, Thread
 
 import numpy as np
+import pytest
 import soundfile as sf
 
 from scarecrow.aec_capture import EchoCancelledCapture, FarFrameSinkHolder
@@ -106,6 +107,18 @@ def _tags(path: Path) -> list[int]:
     return [int(block[0]) // TAG_STEP for block in blocks]
 
 
+def _drain_tags(capture: SystemAudioCapture) -> tuple[list[int], list[float]]:
+    """Recover tag and energy parity from a terminal transcription drain."""
+    result = capture.drain_buffer_with_energies()
+    assert result is not None
+    audio, energies = result
+    samples = np.rint(audio * 32768.0).astype(np.int16)
+    assert samples.size % (FRAME_SAMPLES // 3) == 0
+    blocks = samples.reshape(-1, FRAME_SAMPLES // 3)
+    assert all(np.all(block == block[0]) for block in blocks)
+    return [int(block[0]) // TAG_STEP for block in blocks], energies
+
+
 def test_holder_rotation_routes_each_block_to_exactly_one_writer(
     tmp_path: Path,
 ) -> None:
@@ -127,6 +140,12 @@ def test_holder_rotation_routes_each_block_to_exactly_one_writer(
 
     assert _tags(tmp_path / "audio_sys.wav") == [1, 2, 3]
     assert _tags(tmp_path / "audio_sys_seg2.wav") == [4, 5, 6, 7]
+    old_tags, old_energies = _drain_tags(old)
+    new_tags, new_energies = _drain_tags(new)
+    assert old_tags == [1, 2, 3]
+    assert new_tags == [4, 5, 6, 7]
+    assert old_energies == pytest.approx([tag * TAG_STEP / 32768 for tag in old_tags])
+    assert new_energies == pytest.approx([tag * TAG_STEP / 32768 for tag in new_tags])
 
 
 def test_rotation_under_live_callbacks_conserves_every_far_frame(

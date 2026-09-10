@@ -10,6 +10,8 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 
+from scarecrow.audio_util import ChunkBuffer
+
 
 @pytest.fixture()
 def output_path(tmp_path: Path) -> Path:
@@ -29,6 +31,12 @@ def _make_capture(output_path: Path, sample_rate: int = 48000):
     from scarecrow.sys_audio import SystemAudioCapture
 
     return SystemAudioCapture(output_path, sample_rate=sample_rate)
+
+
+def _append_buffer_chunks(capture, *chunks: tuple[np.ndarray, float]) -> None:
+    """Populate the production ChunkBuffer through its one supported seam."""
+    for chunk, energy in chunks:
+        capture._transcription_buffer.append(chunk, energy)
 
 
 def test_sys_capture_start_stop_uses_aggregate_format(
@@ -112,17 +120,17 @@ def test_sys_capture_pause_resume_gates_ingestion(output_path: Path, mock_sf) ->
     capture = _make_capture(output_path)
     capture.start()
     capture.ingest_frames(np.ones(1024, dtype=np.float32))
-    before_pause = len(capture._audio_chunks)
+    before_pause = capture.buffer_seconds
 
     capture.pause()
     capture.ingest_frames(np.ones(1024, dtype=np.float32))
     assert capture._paused is True
-    assert len(capture._audio_chunks) == before_pause
+    assert capture.buffer_seconds == before_pause
 
     capture.resume()
     capture.ingest_frames(np.ones(1024, dtype=np.float32))
     assert capture._paused is False
-    assert len(capture._audio_chunks) == before_pause + 1
+    assert capture.buffer_seconds == pytest.approx(before_pause * 2)
     capture.stop()
 
 
@@ -134,7 +142,7 @@ def test_sys_capture_ingestion_ignored_after_recording_gate_closes(
     capture._recording = False
     capture.ingest_frames(np.ones(1024, dtype=np.float32))
     assert capture._write_queue.empty()
-    assert capture._audio_chunks == []
+    assert capture.buffer_seconds == 0.0
     capture.stop()
 
 
@@ -180,9 +188,7 @@ def test_compress_sys_audio_independent_of_mic(tmp_path: Path) -> None:
 def test_drain_buffer_returns_float32_16khz(output_path: Path, mock_sf) -> None:
     capture = _make_capture(output_path)
     chunk = np.zeros(48000, dtype=np.int16)
-    with capture._buffer_lock:
-        capture._audio_chunks.append(chunk)
-        capture._chunk_energies.append(0.05)
+    _append_buffer_chunks(capture, (chunk, 0.05))
 
     result = capture.drain_buffer()
 
@@ -195,11 +201,11 @@ def test_drain_buffer_with_energies_returns_audio_and_energies(
     output_path: Path, mock_sf
 ) -> None:
     capture = _make_capture(output_path)
-    with capture._buffer_lock:
-        capture._audio_chunks.extend(
-            [np.ones(4800, dtype=np.int16), np.zeros(4800, dtype=np.int16)]
-        )
-        capture._chunk_energies.extend([0.5, 0.0])
+    _append_buffer_chunks(
+        capture,
+        (np.ones(4800, dtype=np.int16), 0.5),
+        (np.zeros(4800, dtype=np.int16), 0.0),
+    )
 
     result = capture.drain_buffer_with_energies()
 
@@ -207,7 +213,7 @@ def test_drain_buffer_with_energies_returns_audio_and_energies(
     audio, energies = result
     assert audio.dtype == np.float32
     assert energies == [0.5, 0.0]
-    assert capture._audio_chunks == []
+    assert capture.buffer_seconds == 0.0
 
 
 def test_drain_buffer_returns_none_when_empty(output_path: Path, mock_sf) -> None:
@@ -216,11 +222,11 @@ def test_drain_buffer_returns_none_when_empty(output_path: Path, mock_sf) -> Non
 
 def test_buffer_seconds_tracks_accumulation(output_path: Path, mock_sf) -> None:
     capture = _make_capture(output_path)
-    with capture._buffer_lock:
-        capture._audio_chunks.extend(
-            [np.zeros(24000, dtype=np.int16), np.zeros(24000, dtype=np.int16)]
-        )
-        capture._chunk_energies.extend([0.0, 0.0])
+    _append_buffer_chunks(
+        capture,
+        (np.zeros(24000, dtype=np.int16), 0.0),
+        (np.zeros(24000, dtype=np.int16), 0.0),
+    )
     assert capture.buffer_seconds == pytest.approx(1.0)
 
 
@@ -233,10 +239,13 @@ def test_ingest_is_mono_and_rms_is_pre_gain(output_path: Path, mock_sf) -> None:
     tag, queued = capture._write_queue.get_nowait()
     assert tag == "audio"
     assert np.all(queued == 1000)
-    assert capture._audio_chunks[0].ndim == 1
-    assert np.all(capture._audio_chunks[0] == 500)
     expected = 1000 / 32768.0
-    assert capture._chunk_energies[0] == pytest.approx(expected, rel=1e-5)
+    result = capture.drain_buffer_with_energies()
+    assert result is not None
+    buffered_audio, energies = result
+    assert buffered_audio.ndim == 1
+    assert np.all(buffered_audio == pytest.approx(500 / 32768.0))
+    assert energies == pytest.approx([expected], rel=1e-5)
 
 
 def test_ingest_does_not_block_when_queue_is_full(output_path: Path, mock_sf) -> None:
@@ -257,10 +266,11 @@ def test_drain_to_silence_finds_boundary(output_path: Path, mock_sf) -> None:
     speech = np.full(4800, 8000, dtype=np.int16)
     silence = np.zeros(4800, dtype=np.int16)
     speech_rms = float(np.sqrt(np.mean((speech.astype(np.float32) / 32768.0) ** 2)))
-    with capture._buffer_lock:
-        capture._audio_chunks.extend([speech.copy() for _ in range(10)])
-        capture._audio_chunks.extend([silence.copy() for _ in range(5)])
-        capture._chunk_energies.extend([speech_rms] * 10 + [0.0] * 5)
+    _append_buffer_chunks(
+        capture,
+        *([(speech.copy(), speech_rms)] * 10),
+        *([(silence.copy(), 0.0)] * 5),
+    )
 
     result = capture.drain_to_silence(
         silence_threshold=0.01, min_silence_ms=400, max_buffer_seconds=30
@@ -280,13 +290,67 @@ def test_drain_to_silence_keeps_speech_after_leading_silence(
     silence = np.zeros(4800, dtype=np.int16)
     speech = np.full(4800, 8000, dtype=np.int16)
     speech_rms = float(np.sqrt(np.mean((speech.astype(np.float32) / 32768.0) ** 2)))
-    with capture._buffer_lock:
-        capture._audio_chunks.extend([silence.copy() for _ in range(4)])
-        capture._audio_chunks.extend([speech.copy() for _ in range(2)])
-        capture._chunk_energies.extend([0.0] * 4 + [speech_rms] * 2)
+    _append_buffer_chunks(
+        capture,
+        *([(silence.copy(), 0.0)] * 4),
+        *([(speech.copy(), speech_rms)] * 2),
+    )
 
     assert capture.drain_to_silence(silence_threshold=0.01, min_silence_ms=400) is None
-    assert len(capture._audio_chunks) == 2
+    assert capture.buffer_seconds == pytest.approx(0.2)
+
+
+def test_sys_transcription_buffer_matches_shared_chunk_buffer(
+    output_path: Path, mock_sf
+) -> None:
+    """The capture has one shared buffer owner, with byte and RMS parity."""
+    capture = _make_capture(output_path)
+    expected = ChunkBuffer(48000, 16000, input_format="int16")
+    frames = [
+        np.linspace(-0.5, 0.5, 4800, dtype=np.float32),
+        np.full(4800, 0.25, dtype=np.float32),
+    ]
+
+    capture._recording = True
+    for frame in frames:
+        raw = np.clip(frame * 32768.0, -32768.0, 32767.0).astype(np.int16)
+        rms = float(np.sqrt(np.mean((raw.astype(np.float32) / 32768.0) ** 2)))
+        expected.append(raw, rms)
+        capture.ingest_frames(frame)
+
+    assert isinstance(capture._transcription_buffer, ChunkBuffer)
+    assert not hasattr(capture, "_audio_chunks")
+    assert not hasattr(capture, "_chunk_energies")
+    assert not hasattr(capture, "_buffer_lock")
+    actual = capture.drain_buffer_with_energies()
+    expected_result = expected.drain_buffer_with_energies()
+    assert actual is not None
+    assert expected_result is not None
+    actual_audio, actual_energies = actual
+    expected_audio, expected_energies = expected_result
+    assert np.array_equal(actual_audio, expected_audio)
+    assert actual_energies == expected_energies
+
+
+def test_start_resets_shared_buffer_and_stop_preserves_terminal_drain(
+    output_path: Path, mock_sf
+) -> None:
+    capture = _make_capture(output_path)
+    capture.start()
+    capture.ingest_frames(np.full(4800, 0.5, dtype=np.float32))
+    capture.stop()
+
+    # Starting a new session drops the previous session's undrained buffer.
+    capture.start()
+    capture.ingest_frames(np.full(4800, 0.25, dtype=np.float32))
+    capture.stop()
+
+    result = capture.drain_buffer_with_energies()
+    assert result is not None
+    audio, energies = result
+    assert np.all(audio == pytest.approx(0.25))
+    assert len(energies) == 1
+    assert energies[0] == pytest.approx(0.25)
 
 
 def test_sys_soundfile_closed_once_by_writer(output_path: Path, mock_sf) -> None:

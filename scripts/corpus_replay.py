@@ -72,7 +72,6 @@ algorithms, unmodified.
 
 from __future__ import annotations
 
-import threading
 import wave
 from collections.abc import Iterator
 from pathlib import Path
@@ -341,7 +340,7 @@ class CorpusReplayMic:
 
 
 # Sys-side callback "block" convention this replay uses for chunking fed
-# audio into ``_audio_chunks``/``_chunk_energies``. Unlike mic
+# audio into ``SystemAudioCapture``'s shared ``ChunkBuffer``. Unlike mic
 # (``scarecrow.aec_capture.FRAME_SAMPLES`` — a fixed 10ms/160-sample AEC
 # frame constant), ``SystemAudioCapture`` has NO fixed chunk-size constant
 # of its own: its real chunks are whatever the aggregate callback supplies,
@@ -367,36 +366,13 @@ class CorpusReplaySysCapture(SystemAudioCapture):
     — sibling to ``CorpusReplayMic`` above, same PM-3 faithfulness goal
     (drive the REAL production drain algorithm, never reimplement it here).
 
-    UNLIKE ``CorpusReplayMic`` (which composes over a real ``ChunkBuffer`` —
-    the shared component ``AudioRecorder``/``EchoCancelledCapture`` both
-    delegate to), ``SystemAudioCapture`` owns its transcription buffer
-    directly: ``_audio_chunks``/``_chunk_energies``/``_buffer_lock`` are
-    plain instance attributes, and ``drain_buffer``/
-    ``drain_buffer_with_energies``/``drain_to_silence``/``_finalize_audio``
-    are ordinary bound methods on ``SystemAudioCapture`` itself (see
-    ``sys_audio.py``'s own "TODO: extract shared AudioBuffer with
-    recorder.py" — this class predates that refactor). There is no
-    ``ChunkBuffer``-equivalent component to compose over here.
-
-    So this class SUBCLASSES ``SystemAudioCapture`` instead, and
+    This class SUBCLASSES ``SystemAudioCapture`` and
     deliberately never calls ``SystemAudioCapture.__init__`` (which creates
     the real writer lifecycle — hardware and disk this harness must never
-    touch). ``__init__`` below hand-sets
-    only the five instance attributes ``drain_buffer``/
-    ``drain_buffer_with_energies``/``drain_to_silence``/``_finalize_audio``
-    actually read, confirmed by reading every line of those four methods in
-    ``sys_audio.py``: ``_audio_chunks``, ``_chunk_energies``,
-    ``_buffer_lock``, ``_sample_rate``, ``_stt_sample_rate`` — no stream, no
-    device, no writer thread, no output path is ever touched. Every drain
-    call on an instance of this class is then LITERALLY
-    ``SystemAudioCapture``'s own inherited bound method — zero
-    reimplementation, zero drift risk if ``sys_audio.py``'s drain logic
-    changes (a future signature/behavior change either still works
-    unmodified here, via inheritance, or breaks loudly with an
-    ``AttributeError`` on a genuinely new dependency, never a silent
-    divergence). This also means ``drain_to_silence``'s ``min_buffer_seconds``
-    guard (and its other three params) need no manual forwarding at all —
-    inheritance carries the exact real signature and defaults verbatim.
+    touch). ``__init__`` below supplies its one required
+    ``_transcription_buffer`` seam, so every inherited drain call delegates
+    to the same shared ``ChunkBuffer`` as production. It has no independent
+    compatibility lists or lock to drift from that owner.
 
     Import-safety note: ``scarecrow.sys_audio`` only imports ``soundfile``
     inside ``start``; this class never calls that method — see its
@@ -447,9 +423,8 @@ class CorpusReplaySysCapture(SystemAudioCapture):
                 ``scarecrow.config.config``.
             sample_rate: Both the assumed input rate AND the internal
                 ``_sample_rate``/``_stt_sample_rate`` this replay reports —
-                keeping them equal means ``_finalize_audio``'s own
-                ``if self._sample_rate != self._stt_sample_rate`` guard
-                never resamples, the same "src == dst, no resample" trick
+                keeping them equal means the shared ``ChunkBuffer`` never
+                resamples, the same "src == dst, no resample" trick
                 ``CorpusReplayMic`` uses and for the identical reason:
                 resampling here would corrupt the very samples a
                 downstream efficacy measurement depends on. Defaults to
@@ -476,11 +451,11 @@ class CorpusReplaySysCapture(SystemAudioCapture):
         """
         # Deliberately NOT calling SystemAudioCapture.__init__ — see the
         # class docstring's import-safety / no-hardware rationale.
-        self._audio_chunks: list[np.ndarray] = []
-        self._chunk_energies: list[float] = []
-        self._buffer_lock = threading.Lock()
         self._sample_rate = sample_rate
         self._stt_sample_rate = sample_rate
+        self._transcription_buffer = ChunkBuffer(
+            self._sample_rate, self._stt_sample_rate, input_format="int16"
+        )
 
         self._cfg = cfg or _config_module.config
         self._chunk_samples = max(1, round(sample_rate * chunk_ms / 1000))
@@ -513,9 +488,8 @@ class CorpusReplaySysCapture(SystemAudioCapture):
         real callback does (``sys_audio.py``'s ``_callback_inner``: RMS of
         the int16-quantized mono samples normalized to ``[-1, 1]``, not the
         raw float32 clip's own RMS) — so int16 quantization noise is
-        captured identically to a live recording, matching what
-        ``_audio_chunks``/``_chunk_energies`` actually hold in production
-        (int16 arrays, RMS of their float32-normalized form).
+        captured identically to a live recording, matching the shared
+        ``ChunkBuffer``'s int16 chunks and RMS values.
 
         A trailing partial chunk (fewer than ``chunk_samples`` samples) is
         dropped, mirroring ``CorpusReplayMic._split_frames``'s "no
@@ -534,14 +508,9 @@ class CorpusReplaySysCapture(SystemAudioCapture):
         return frames
 
     def _append_frames(self, frames: list[tuple[np.ndarray, float]]) -> None:
-        """Append pre-split ``(chunk, rms)`` pairs to the buffer, one at a
-        time under ``_buffer_lock`` — mirrors ``_callback_inner``'s own
-        per-callback ``with self._buffer_lock: self._audio_chunks.append(...)``
-        pattern rather than a single bulk-locked extend."""
+        """Append pre-split ``(chunk, rms)`` pairs through the shared buffer."""
         for chunk, rms in frames:
-            with self._buffer_lock:
-                self._audio_chunks.append(chunk)
-                self._chunk_energies.append(rms)
+            self._transcription_buffer.append(chunk, rms)
 
     def feed_next_interval(self, poll_interval_ms: float | None = None) -> bool:
         """Append the next poll-interval's worth of pre-split chunks.

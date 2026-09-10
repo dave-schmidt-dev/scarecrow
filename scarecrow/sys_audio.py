@@ -3,8 +3,6 @@
 Captures system audio for archival (WAV) and exposes drain methods for
 VAD-driven transcription, mirroring AudioRecorder's buffer interface.
 Frames arrive from the single mic+tap aggregate through ``ingest_frames``.
-
-# TODO: extract shared AudioBuffer with recorder.py
 """
 
 from __future__ import annotations
@@ -19,6 +17,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
+
+from scarecrow.audio_util import ChunkBuffer
 
 if TYPE_CHECKING:
     import soundfile as sf
@@ -103,11 +103,11 @@ class SystemAudioCapture:
         self._aec_gap_duration_seconds = 0.0
         self._aec_gap_events: list[dict[str, object]] = []
 
-        # Transcription buffer — mono int16 chunks + per-chunk RMS
-        self._audio_chunks: list[np.ndarray] = []
-        self._chunk_energies: list[float] = []
-        self._buffer_lock = threading.Lock()
         self._stt_sample_rate: int = 16000
+        # Shared transcription buffer — mono int16 chunks + pre-gain RMS.
+        self._transcription_buffer = ChunkBuffer(
+            self._sample_rate, self._stt_sample_rate, input_format="int16"
+        )
 
     def start(self) -> None:
         """Start the writer and accept aggregate frames."""
@@ -152,10 +152,8 @@ class SystemAudioCapture:
             except queue.Empty:
                 break
 
-        # Clear transcription buffer from any prior run
-        with self._buffer_lock:
-            self._audio_chunks.clear()
-            self._chunk_energies.clear()
+        # Clear transcription buffer from any prior run.
+        self._transcription_buffer.clear()
 
         self._writer_thread = threading.Thread(
             target=self._writer_loop,
@@ -183,7 +181,7 @@ class SystemAudioCapture:
     def stop(self) -> Path:
         """Stop recording and durably drain the writer.
 
-        NOTE: Does NOT clear _audio_chunks — shutdown code may still need
+        NOTE: Does NOT clear the transcription buffer — shutdown code may still need
         to drain the transcription buffer after stopping the stream.
 
         The ingestion fence runs FIRST, before the writer is signalled: no
@@ -370,31 +368,12 @@ class SystemAudioCapture:
 
     # -- Transcription buffer -------------------------------------------------
 
-    def _finalize_audio(self, chunks: list[np.ndarray]) -> np.ndarray:
-        """Concatenate mono int16 chunks → float32, downsampled to STT rate."""
-        combined = np.concatenate(chunks, axis=0).reshape(-1)
-        audio = combined.astype(np.float32) / 32768.0
-        if self._sample_rate != self._stt_sample_rate:
-            duration = len(audio) / self._sample_rate
-            new_length = int(duration * self._stt_sample_rate)
-            old_times = np.linspace(0, duration, num=len(audio), endpoint=False)
-            new_times = np.linspace(0, duration, num=new_length, endpoint=False)
-            audio = np.interp(new_times, old_times, audio).astype(np.float32)
-        return audio
-
     def drain_buffer(self) -> np.ndarray | None:
         """Return accumulated audio since last drain, or None if empty.
 
         Audio is returned as float32 normalized to [-1, 1] at 16kHz.
         """
-        with self._buffer_lock:
-            if not self._audio_chunks:
-                return None
-            chunks = self._audio_chunks.copy()
-            self._audio_chunks.clear()
-            self._chunk_energies.clear()
-
-        return self._finalize_audio(chunks)
+        return self._transcription_buffer.drain_buffer()
 
     def drain_buffer_with_energies(self) -> tuple[np.ndarray, list[float]] | None:
         """Flush-all drain, same as ``drain_buffer``, but also returns the
@@ -405,15 +384,7 @@ class SystemAudioCapture:
         returned as float32 normalized to [-1, 1] at 16kHz, matching
         ``drain_buffer``.
         """
-        with self._buffer_lock:
-            if not self._audio_chunks:
-                return None
-            chunks = self._audio_chunks.copy()
-            energies = list(self._chunk_energies)
-            self._audio_chunks.clear()
-            self._chunk_energies.clear()
-
-        return self._finalize_audio(chunks), energies
+        return self._transcription_buffer.drain_buffer_with_energies()
 
     def drain_to_silence(
         self,
@@ -428,64 +399,17 @@ class SystemAudioCapture:
         Thresholds are passed as params (not read from config) since
         sys audio may use different values than mic.
         """
-        with self._buffer_lock:
-            if not self._audio_chunks:
-                return None
-
-            n_chunks = len(self._audio_chunks)
-            samples_per_chunk = len(self._audio_chunks[0])
-            total_samples = sum(len(c) for c in self._audio_chunks)
-            total_seconds = total_samples / self._sample_rate
-
-            if total_seconds < min_buffer_seconds:
-                return None
-
-            min_silence_samples = int(self._sample_rate * min_silence_ms / 1000)
-            _denom = max(samples_per_chunk, 1)
-            min_silent_chunks = max(1, -(-min_silence_samples // _denom))
-
-            silence_end = None
-            consecutive_silent = 0
-            for i in range(n_chunks - 1, -1, -1):
-                if self._chunk_energies[i] < silence_threshold:
-                    consecutive_silent += 1
-                    if consecutive_silent >= min_silent_chunks:
-                        silence_end = i
-                        break
-                else:
-                    consecutive_silent = 0
-
-            if silence_end is not None:
-                if silence_end == 0:
-                    # The silence run reaches the start of the buffer.
-                    # Trim only the leading silent chunks; keep any speech
-                    # that follows so we don't drop the user's first words.
-                    drain_end = min(consecutive_silent, n_chunks)
-                    self._audio_chunks = self._audio_chunks[drain_end:]
-                    self._chunk_energies = self._chunk_energies[drain_end:]
-                    return None
-                drain_end = min(silence_end + consecutive_silent, n_chunks)
-                chunks = self._audio_chunks[:drain_end]
-                energies = list(self._chunk_energies[:drain_end])
-                self._audio_chunks = self._audio_chunks[drain_end:]
-                self._chunk_energies = self._chunk_energies[drain_end:]
-            elif total_seconds >= max_buffer_seconds:
-                chunks = self._audio_chunks.copy()
-                energies = list(self._chunk_energies)
-                self._audio_chunks.clear()
-                self._chunk_energies.clear()
-            else:
-                return None
-
-        return self._finalize_audio(chunks), energies
+        return self._transcription_buffer.drain_to_silence(
+            silence_threshold,
+            min_silence_ms,
+            max_buffer_seconds,
+            min_buffer_seconds,
+        )
 
     @property
     def buffer_seconds(self) -> float:
         """Current buffer duration in seconds."""
-        with self._buffer_lock:
-            if not self._audio_chunks:
-                return 0.0
-            return sum(len(c) for c in self._audio_chunks) / self._sample_rate
+        return self._transcription_buffer.buffer_seconds
 
     def ingest_frames(self, mono_f32: np.ndarray) -> None:
         """Ingest mono aggregate frames without performing blocking I/O.
@@ -624,9 +548,7 @@ class SystemAudioCapture:
         # The aggregate is mono, so no channel downmix is required.
         mono = data_copy.reshape(-1)
 
-        with self._buffer_lock:
-            self._audio_chunks.append(mono)
-            self._chunk_energies.append(rms)
+        self._transcription_buffer.append(mono, rms)
 
     def _writer_loop(self) -> None:
         """Dedicated thread: pulls audio from queue, writes to SoundFile."""
