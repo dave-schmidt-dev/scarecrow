@@ -167,56 +167,63 @@ final class ScarecrowiOSTests: XCTestCase {
         XCTAssertTrue(source.contains(".frame(maxWidth: .infinity, maxHeight: .infinity)"))
     }
 
-    func testStartControlCollapsesBeforeSingleRecorderStartAndHonorsReduceMotion() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("ScarecrowiOS/ScarecrowiOS.swift")
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
-        let action = try XCTUnwrap(source.range(of: "private func primaryCaptureAction()"))
-        let actionSource = String(source[action.lowerBound...])
-            .components(separatedBy: "\n    private var accessCard")[0]
+    func testStartPolicyRejectsDuplicateStartsAndStaleAnimationCompletion() {
+        var policy = ScarecrowCaptureActionPolicy()
+        let deadline = Date(timeIntervalSinceReferenceDate: 100)
 
-        XCTAssertTrue(source.contains("@State private var isStartControlExpanded: Bool"))
-        XCTAssertTrue(source.contains("@Environment(\\.accessibilityReduceMotion) private var reduceMotion"))
-        XCTAssertTrue(source.contains("isExpanded: isStartControlExpanded"))
-        XCTAssertTrue(source.contains("if state == .idle, !isStartControlCollapsePending"))
-        XCTAssertTrue(actionSource.contains("guard !reduceMotion else"))
-        XCTAssertTrue(actionSource.contains("withAnimation("))
-        XCTAssertTrue(actionSource.contains(".smooth(duration: 0.35)"))
-        XCTAssertTrue(actionSource.contains("completionCriteria: .logicallyComplete"))
-        XCTAssertFalse(actionSource.contains(".spring("))
-        XCTAssertEqual(actionSource.components(separatedBy: "model.startRecording()").count - 1, 1)
-        let reducedMotion = try XCTUnwrap(actionSource.range(of: "guard !reduceMotion else"))
-        let animation = try XCTUnwrap(actionSource.range(of: "withAnimation("))
-        XCTAssertLessThan(reducedMotion.lowerBound, animation.lowerBound)
-        // The collapse hands off to the recorder through the animation's own
-        // completion handler, not a fixed delay. Match the handoff without
-        // pinning indentation so reformatting cannot read as a behavior change.
-        let completion = try XCTUnwrap(
-            actionSource.range(of: "} completion: {", range: animation.upperBound..<actionSource.endIndex))
-        let handoff = try XCTUnwrap(
-            actionSource.range(of: "completeStart()", range: completion.upperBound..<actionSource.endIndex))
-        XCTAssertTrue(
-            actionSource[completion.upperBound..<handoff.lowerBound]
-                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        // A dropped completion handler must not strand the pending flag, so the
-        // only sleep in this path is the recovery watchdog after the animation,
-        // scoped to its own attempt so it cannot start a later tap mid-collapse.
-        let watchdog = try XCTUnwrap(actionSource.range(of: "Task.sleep"))
-        XCTAssertGreaterThan(watchdog.lowerBound, completion.lowerBound)
-        XCTAssertTrue(actionSource.contains("Self.startControlWatchdogNanoseconds"))
-        XCTAssertTrue(
-            actionSource.contains("guard startControlAttempt == attempt, isStartControlCollapsePending"))
-        // A suspended app can hold the watchdog past its deadline, so a late
-        // resume must clear the flag instead of opening a microphone without
-        // a gesture.
-        XCTAssertTrue(actionSource.contains("guard Date() < watchdogDeadline else"))
-        XCTAssertTrue(source.contains("@State private var startControlAttempt = 0"))
-        XCTAssertTrue(
-            source.contains("private static let startControlWatchdogNanoseconds: UInt64 = 1_200_000_000"))
-        XCTAssertTrue(
-            source.contains("private static let startControlWatchdogDeadline: TimeInterval = 2"))
+        XCTAssertEqual(policy.handle(.startTapped(reduceMotion: false, watchdogDeadline: deadline)), [
+            .beginCollapseAnimation(attempt: 1),
+            .scheduleWatchdog(attempt: 1),
+        ])
+        XCTAssertTrue(policy.isPending)
+        XCTAssertEqual(policy.currentAttempt, 1)
+        XCTAssertEqual(policy.handle(.startTapped(reduceMotion: false, watchdogDeadline: deadline)), [])
+        XCTAssertEqual(policy.handle(.animationCompleted(attempt: 99)), [])
+        XCTAssertEqual(policy.handle(.animationCompleted(attempt: 1)), [
+            .requestRecorderHandoff(attempt: 1),
+        ])
+        XCTAssertEqual(policy.handle(.animationCompleted(attempt: 1)), [])
+        XCTAssertEqual(policy.handle(.recorderHandoff(attempt: 1, captureIsIdle: true)), [.startRecorder])
+        XCTAssertFalse(policy.isPending)
+    }
+
+    func testStartPolicyReduceMotionHandsOffWithoutAnimation() {
+        var policy = ScarecrowCaptureActionPolicy()
+        let deadline = Date(timeIntervalSinceReferenceDate: 100)
+
+        XCTAssertEqual(policy.handle(.startTapped(reduceMotion: true, watchdogDeadline: deadline)), [
+            .collapseImmediately,
+            .requestRecorderHandoff(attempt: 1),
+        ])
+        XCTAssertEqual(policy.handle(.recorderHandoff(attempt: 1, captureIsIdle: true)), [.startRecorder])
+        XCTAssertFalse(policy.isPending)
+    }
+
+    func testStartPolicyWatchdogOnlyRecoversItsCurrentAttemptBeforeDeadline() {
+        var policy = ScarecrowCaptureActionPolicy()
+        let deadline = Date(timeIntervalSinceReferenceDate: 100)
+        _ = policy.handle(.startTapped(reduceMotion: false, watchdogDeadline: deadline))
+
+        XCTAssertEqual(policy.handle(.watchdogExpired(attempt: 0, now: deadline.addingTimeInterval(-1))), [])
+        XCTAssertTrue(policy.isPending)
+        XCTAssertEqual(policy.handle(.watchdogExpired(attempt: 1, now: deadline.addingTimeInterval(-1))), [
+            .requestRecorderHandoff(attempt: 1),
+        ])
+        XCTAssertEqual(policy.handle(.recorderHandoff(attempt: 1, captureIsIdle: true)), [.startRecorder])
+        XCTAssertFalse(policy.isPending)
+
+        _ = policy.handle(.startTapped(reduceMotion: false, watchdogDeadline: deadline))
+        XCTAssertEqual(policy.handle(.watchdogExpired(attempt: 2, now: deadline)), [])
+        XCTAssertFalse(policy.isPending)
+    }
+
+    func testStartPolicyDoesNotStartWhenRecorderHandoffFindsCaptureActive() {
+        var policy = ScarecrowCaptureActionPolicy()
+        let deadline = Date(timeIntervalSinceReferenceDate: 100)
+        _ = policy.handle(.startTapped(reduceMotion: true, watchdogDeadline: deadline))
+
+        XCTAssertEqual(policy.handle(.recorderHandoff(attempt: 1, captureIsIdle: false)), [])
+        XCTAssertFalse(policy.isPending)
     }
 
     final class Account: ScarecrowiOSAccountProviding {

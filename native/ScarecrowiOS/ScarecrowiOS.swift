@@ -1119,8 +1119,7 @@ public struct ScarecrowiOSContentView: View {
     @State private var sharedAudio: SharePayload?
     @State private var shareError: String?
     @State private var isStartControlExpanded: Bool
-    @State private var isStartControlCollapsePending = false
-    @State private var startControlAttempt = 0
+    @State private var startControlPolicy = ScarecrowCaptureActionPolicy()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .largeTitle) private var idleGuidanceBaseSize: CGFloat = 56
     private let shareExporter = ScarecrowShareExporter()
@@ -1152,7 +1151,7 @@ public struct ScarecrowiOSContentView: View {
         .tint(Color.scarecrowAccent)
         .preferredColorScheme(.dark)
         .onChange(of: model.captureState) { _, state in
-            if state == .idle, !isStartControlCollapsePending {
+            if state == .idle, !startControlPolicy.isPending {
                 isStartControlExpanded = true
             }
             if case .success = state {
@@ -1261,7 +1260,7 @@ public struct ScarecrowiOSContentView: View {
             isRecording: model.captureState == .recording,
             isExpanded: isStartControlExpanded,
             isEnabled: (model.captureState == .recording || model.isReadyToRecord || isSuccessful)
-                && !isStartControlCollapsePending,
+                && !startControlPolicy.isPending,
             elapsed: timerText,
             accessibilityIdentifier: "scarecrow.captureRing",
             action: primaryCaptureAction
@@ -1292,53 +1291,38 @@ public struct ScarecrowiOSContentView: View {
         if model.captureState == .recording {
             Task { await model.stopRecordingAndUpload() }
         } else {
-            guard !isStartControlCollapsePending else { return }
             if isSuccessful { model.refreshForNewCapture() }
-            isStartControlCollapsePending = true
-            startControlAttempt &+= 1
-            let attempt = startControlAttempt
-            let watchdogDeadline = Date().addingTimeInterval(Self.startControlWatchdogDeadline)
-            let completeStart = {
-                guard isStartControlCollapsePending, model.captureState == .idle else {
-                    isStartControlCollapsePending = false
-                    return
+            handleStartPolicy(.startTapped(
+                reduceMotion: reduceMotion,
+                watchdogDeadline: Date().addingTimeInterval(Self.startControlWatchdogDeadline)))
+        }
+    }
+
+    private func handleStartPolicy(_ event: ScarecrowCaptureActionPolicy.Event) {
+        for effect in startControlPolicy.handle(event) {
+            switch effect {
+            case .collapseImmediately:
+                isStartControlExpanded = false
+            case let .beginCollapseAnimation(attempt):
+                withAnimation(
+                    .smooth(duration: 0.35),
+                    completionCriteria: .logicallyComplete
+                ) {
+                    isStartControlExpanded = false
+                } completion: {
+                    handleStartPolicy(.animationCompleted(attempt: attempt))
                 }
+            case let .scheduleWatchdog(attempt):
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: Self.startControlWatchdogNanoseconds)
+                    handleStartPolicy(.watchdogExpired(attempt: attempt, now: Date()))
+                }
+            case let .requestRecorderHandoff(attempt):
+                handleStartPolicy(.recorderHandoff(
+                    attempt: attempt,
+                    captureIsIdle: model.captureState == .idle))
+            case .startRecorder:
                 model.startRecording()
-                isStartControlCollapsePending = false
-            }
-            guard !reduceMotion else {
-                isStartControlExpanded = false
-                completeStart()
-                return
-            }
-            withAnimation(
-                .smooth(duration: 0.35),
-                completionCriteria: .logicallyComplete
-            ) {
-                isStartControlExpanded = false
-            } completion: {
-                completeStart()
-            }
-            // SwiftUI does not promise the completion handler runs when the
-            // animation is torn down with the view or the scene. Without a
-            // recovery path a dropped handler leaves the collapse pending for
-            // the rest of the session, which silently disables Start. The
-            // watchdog never gates the normal path: it honours only its own
-            // attempt, and only when the completion handler never arrived.
-            Task { @MainActor in
-                try? await Task.sleep(
-                    nanoseconds: Self.startControlWatchdogNanoseconds
-                )
-                guard startControlAttempt == attempt, isStartControlCollapsePending else { return }
-                // Backgrounding the app mid-collapse suspends this task, so the
-                // resume can land long after the tap. Clearing the flag is the
-                // whole recovery; starting the recorder that far from the
-                // gesture would open a microphone nobody asked for.
-                guard Date() < watchdogDeadline else {
-                    isStartControlCollapsePending = false
-                    return
-                }
-                completeStart()
             }
         }
     }

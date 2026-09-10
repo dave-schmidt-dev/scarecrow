@@ -38,6 +38,9 @@ IOS_SPEECH_ENGINE_TESTS = (
 )
 IOS_AUDIO_WORKER = ROOT / "native" / "ScarecrowiOS" / "ScarecrowAudioWorker.swift"
 IOS_APP = ROOT / "native" / "ScarecrowiOS" / "ScarecrowiOS.swift"
+IOS_CAPTURE_ACTION_POLICY = (
+    ROOT / "native" / "ScarecrowiOS" / "ScarecrowCaptureActionPolicy.swift"
+)
 IOS_NEARBY_SENDER = ROOT / "native" / "ScarecrowiOS" / "ScarecrowNearbySender.swift"
 IOS_RECORDING_LIBRARY = (
     ROOT / "native" / "ScarecrowiOS" / "ScarecrowRecordingLibrary.swift"
@@ -759,41 +762,9 @@ def test_ios_idle_capture_guide_contract() -> None:
             "private var accessCard"
         )
     ]
-    assert "@State private var isStartControlExpanded: Bool" in app
-    assert "@Environment(\\.accessibilityReduceMotion) private var reduceMotion" in app
-    assert "isExpanded: isStartControlExpanded" in app
-    assert "guard !reduceMotion else" in action
-    assert "withAnimation(" in action
-    assert ".smooth(duration: 0.35)" in action
-    assert "completionCriteria: .logicallyComplete" in action
-    assert ".spring(" not in action
-    assert action.count("model.startRecording()") == 1
-    reduced_motion = action.index("guard !reduceMotion else")
-    animation = action.index("withAnimation(")
-    assert reduced_motion < animation
-    # The collapse hands off to the recorder through the animation's own
-    # completion handler, not a fixed delay. Match the handoff without pinning
-    # indentation so reformatting the body does not read as a behavior change.
-    completion = action.index("} completion: {", animation)
-    handoff = action.index("completeStart()", completion)
-    assert not action[completion + len("} completion: {") : handoff].strip()
-    # A dropped completion handler must not strand the pending flag, so the
-    # only sleep in this path is the recovery watchdog after the animation,
-    # scoped to its own attempt so it cannot start a later tap mid-collapse.
-    assert action.index("Task.sleep") > completion
-    assert "Self.startControlWatchdogNanoseconds" in action
-    assert (
-        "guard startControlAttempt == attempt, isStartControlCollapsePending" in action
-    )
-    # A suspended app can hold the watchdog past its deadline, so a late resume
-    # must clear the flag instead of opening a microphone without a gesture.
-    assert "guard Date() < watchdogDeadline else" in action
-    assert "@State private var startControlAttempt = 0" in app
-    assert (
-        "private static let startControlWatchdogNanoseconds: UInt64 = 1_200_000_000"
-        in app
-    )
-    assert "private static let startControlWatchdogDeadline: TimeInterval = 2" in app
+    assert IOS_CAPTURE_ACTION_POLICY.exists()
+    # SwiftUI completion must forward the same attempt identity to the policy.
+    assert "handleStartPolicy(.animationCompleted(attempt: attempt))" in action
 
     sender = IOS_NEARBY_SENDER.read_text()
     connecting = sender.index('message: "Connecting to the paired Mac"')
