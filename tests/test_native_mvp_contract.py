@@ -20,6 +20,7 @@ PROJECT = ROOT / "native" / "ScarecrowMVP.xcodeproj" / "project.pbxproj"
 GATE = ROOT / "scripts" / "native_mvp_gate.py"
 NATIVE_BRIDGE_LAUNCHER = ROOT / "scripts" / "native_bridge_launch.sh"
 CONTRACT_DOC = ROOT / "docs" / "native" / "mvp-cloudkit-contract.md"
+CAPTURE_LIFECYCLE_CONTRACT = ROOT / "docs" / "capture-lifecycle-owner-contract.md"
 INVARIANTS_DOC = ROOT / "INVARIANTS.md"
 README_DOC = ROOT / "README.md"
 SHARED_TEST_SCHEME = (
@@ -500,6 +501,19 @@ def test_inv10_invariants_and_documentation() -> None:
     )
     legacy_digest = hashlib.sha256(canonical_legacy_json.encode("utf-8")).hexdigest()
     assert len(legacy_digest) == 64
+
+
+def test_native_capture_owner_boundary_points_to_future_contract() -> None:
+    """Native command ownership stays singular across the migration seam."""
+    contract = CAPTURE_LIFECYCLE_CONTRACT.read_text(encoding="utf-8")
+    invariants = INVARIANTS_DOC.read_text(encoding="utf-8")
+    assert "The required singular lifecycle owner is `RuntimeCoordinator`" in contract
+    assert (
+        "`CallbackCaptureOwner` remains a resource-execution adapter only" in contract
+    )
+    assert "Native bridge clients continue to send commands to" in contract
+    assert "`RuntimeCoordinator.dispatch`" in contract
+    assert "docs/capture-lifecycle-owner-contract.md" in invariants
 
 
 def test_project_is_signing_neutral_and_uses_synchronized_groups() -> None:

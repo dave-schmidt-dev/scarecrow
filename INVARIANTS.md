@@ -9,6 +9,11 @@
 > whole-project reviews (recording-integrity data loss, UI-thread freezes,
 > failure-path leaks, silent failures). They are NOT any single plan's feature
 > requirements; they hold across every future change.
+>
+> The future ownership and lease enforcement shared by the TUI and native
+> runtime is bounded in `docs/capture-lifecycle-owner-contract.md`. That document
+> maps INV-1 through INV-6 and INV-9 but does not claim the future architecture
+> is implemented or hardware-verified.
 
 ### INV-1 — A recording's audio file is never read (compressed, summarized, diarized) until its writer thread has flushed and durably closed it; an unclean close marks the segment incomplete, never silently truncated.
 area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/__main__.py", "scarecrow/segments.py", "scarecrow/app.py", "scarecrow/capture.py", "scarecrow/shutdown.py"]
