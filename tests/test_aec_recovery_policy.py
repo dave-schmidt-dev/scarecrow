@@ -295,10 +295,20 @@ class TestAbandonLatch:
         policy.abandoned = True
         policy.recovery_failures = MAX_RECOVERY_ATTEMPTS
         policy.full_rebuild_failures = MAX_REBUILD_ATTEMPTS
+        policy.last_recovery_time = START + 1.0
+        policy.last_full_rebuild_time = START + 2.0
+        policy.recovery_failing = True
+        policy.alive_since = START + 3.0
+        policy.last_alive_state = False
         policy.reset_for_new_session()
         assert policy.abandoned is False
         assert policy.recovery_failures == 0
         assert policy.full_rebuild_failures == 0
+        assert policy.last_recovery_time == 0.0
+        assert policy.last_full_rebuild_time == 0.0
+        assert policy.recovery_failing is False
+        assert policy.alive_since is None
+        assert policy.last_alive_state is None
         assert (
             policy.evaluate(dead(START + WARMUP_GRACE + 1.0)).decision
             is AECRecoveryDecision.TIER1_RESTART

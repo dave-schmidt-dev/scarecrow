@@ -1747,14 +1747,9 @@ async def test_recover_aec_if_dead_alive_flip_log_transition_only(
         _install_sync_teardown(app)
 
         with caplog.at_level(logging.DEBUG, logger="scarecrow.app"):
-            # First-ever tick: no prior recorded state, so this is NOT a
-            # flip (nothing to flip FROM) even though a real recovery
-            # attempt (restart_call) fires.
-            app._recover_aec_if_dead()
-            assert not any("event=alive_flip" in r.getMessage() for r in caplog.records)
-
-            # Revives: False->True IS a real flip -- exactly one line.
-            dead_aec.is_alive = True
+            # The shared policy makes every first observation diagnostic,
+            # including an already-dead capture, so hardware logs distinguish
+            # it from a watchdog that never ran at all.
             app._recover_aec_if_dead()
             flip_lines = [
                 r.getMessage()
@@ -1762,8 +1757,20 @@ async def test_recover_aec_if_dead_alive_flip_log_transition_only(
                 if "event=alive_flip" in r.getMessage()
             ]
             assert len(flip_lines) == 1, flip_lines
-            assert _watchdog_field(flip_lines[0], "from") == "False"
-            assert _watchdog_field(flip_lines[0], "to") == "True"
+            assert _watchdog_field(flip_lines[0], "from") == "None"
+            assert _watchdog_field(flip_lines[0], "to") == "False"
+
+            # Revives: False->True is the second real edge.
+            dead_aec.is_alive = True
+            app._recover_aec_if_dead()
+            flip_lines = [
+                r.getMessage()
+                for r in caplog.records
+                if "event=alive_flip" in r.getMessage()
+            ]
+            assert len(flip_lines) == 2, flip_lines
+            assert _watchdog_field(flip_lines[-1], "from") == "False"
+            assert _watchdog_field(flip_lines[-1], "to") == "True"
 
             # Repeated steady-state ticks, still alive, no state change:
             # must NOT add any more alive_flip or restart_call lines.
@@ -1780,7 +1787,7 @@ async def test_recover_aec_if_dead_alive_flip_log_transition_only(
                 for r in caplog.records
                 if "event=restart_call" in r.getMessage()
             ]
-            assert len(flip_lines_after) == 1  # unchanged from above
+            assert len(flip_lines_after) == 2  # unchanged from above
             assert len(restart_lines_after) == 1  # only the very first attempt
 
 

@@ -1,17 +1,9 @@
 """Tiered-AEC-recovery policy, extracted for both capture owners to share.
 
-Only ``ScarecrowHeadlessCaptureOwner`` consumes it today. The TUI still runs
-its own copy of this logic, so the two can drift until that swap lands;
-TASKS.md row 0a records why it was deferred (four TUI test files assert
-against ``ScarecrowApp``'s private recovery attributes and log lines, so the
-swap cannot be shown behavior-preserving by running them unmodified).
-
-The TUI (``ScarecrowApp._recover_aec_if_dead``) and the native capture owner
+The TUI (``ScarecrowApp._recover_aec_if_dead``) and native capture owner
 (``ScarecrowHeadlessCaptureOwner.recover_aec_if_dead``) both watch the same
-``EchoCancelledCapture`` for the same failure, but until now only the TUI knew
-how to act on it: the native owner degraded to the raw mic on its first
-dead-AEC observation and never retried, so the Mac app was strictly worse than
-the TUI on identical hardware (TASKS.md row 0a).
+``EchoCancelledCapture`` for the same failure. Both owners consume this policy
+and keep their distinct UI, runtime, and hardware effects in their adapters.
 
 This module owns the *decision*; each owner keeps its own *effects*. Nothing
 here performs IO, touches CoreAudio, or reads a clock of its own — the caller

@@ -1632,6 +1632,7 @@ def test_absent_aec_replaces_the_instance_on_the_existing_handle(tmp_path) -> No
     assert built[-1] is handle, "the replacement reused the live handle"
     assert owner._aec_capture is not original
     assert owner._rebuild_busy is False
+    assert raw_mic.started and not raw_mic.stopped, "raw-mic fallback survived tier 2"
 
 
 def test_tier2_with_no_handle_abandons_with_the_unavailable_message(tmp_path) -> None:
