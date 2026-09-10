@@ -129,11 +129,27 @@ final class ScarecrowOutboxTests: XCTestCase {
     final class MockNearbySender: ScarecrowNearbySending, @unchecked Sendable {
         let shouldFail: Bool
         let shouldCancel: Bool
-        private(set) var attempts = 0
+        let waitForConcurrentAttempts: Int?
+        let retainProgressCallbackAfterFailure: Bool
+        private let attemptsLock = NSLock()
+        private var attemptCount = 0
+        private var waitingAttemptContinuations: [CheckedContinuation<Void, Never>] = []
+        private var retainedProgressCallback: (@Sendable (ScarecrowProgress) -> Void)?
 
-        init(shouldFail: Bool = false, shouldCancel: Bool = false) {
+        var attempts: Int {
+            attemptsLock.withLock { attemptCount }
+        }
+
+        init(
+            shouldFail: Bool = false,
+            shouldCancel: Bool = false,
+            waitForConcurrentAttempts: Int? = nil,
+            retainProgressCallbackAfterFailure: Bool = false
+        ) {
             self.shouldFail = shouldFail
             self.shouldCancel = shouldCancel
+            self.waitForConcurrentAttempts = waitForConcurrentAttempts
+            self.retainProgressCallbackAfterFailure = retainProgressCallbackAfterFailure
         }
 
         func send(
@@ -141,9 +157,14 @@ final class ScarecrowOutboxTests: XCTestCase {
             packageDirectory: URL,
             onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
         ) async throws -> ScarecrowNearbyReceiptEnvelope {
-            attempts += 1
+            await registerAttempt()
             if shouldCancel { throw CancellationError() }
             if shouldFail {
+                if retainProgressCallbackAfterFailure {
+                    attemptsLock.withLock {
+                        retainedProgressCallback = onProgress
+                    }
+                }
                 onProgress(.init(
                     phase: .savingChunk,
                     message: "Sending recording directly",
@@ -164,6 +185,38 @@ final class ScarecrowOutboxTests: XCTestCase {
                 sessionID: record.sessionID,
                 receiptDigest: try receipt.receiptDigest(),
                 receipt: data)
+        }
+
+        func emitRetainedProgress() {
+            let callback = attemptsLock.withLock { retainedProgressCallback }
+            callback?(.init(
+                phase: .savingChunk,
+                message: "Retained direct transfer progress",
+                fraction: 0.2))
+        }
+
+        private func registerAttempt() async {
+            guard let waitForConcurrentAttempts else {
+                attemptsLock.withLock { attemptCount += 1 }
+                return
+            }
+
+            await withCheckedContinuation { continuation in
+                let waiting = attemptsLock.withLock { () -> [CheckedContinuation<Void, Never>]? in
+                    attemptCount += 1
+                    guard attemptCount >= waitForConcurrentAttempts else {
+                        waitingAttemptContinuations.append(continuation)
+                        return nil
+                    }
+                    let waiting = waitingAttemptContinuations
+                    waitingAttemptContinuations.removeAll()
+                    return waiting
+                }
+                if let waiting {
+                    waiting.forEach { $0.resume() }
+                    continuation.resume()
+                }
+            }
         }
     }
 
@@ -533,6 +586,71 @@ final class ScarecrowOutboxTests: XCTestCase {
         XCTAssertEqual(retryFractions, retryFractions.sorted(), "retry moved backwards: \(retryFractions)")
         XCTAssertEqual(retryProgress.values.last?.phase, .complete)
         XCTAssertEqual(retryFractions.last, 1, "retry stream stalled at \(retryFractions)")
+    }
+
+    func testConcurrentDirectAttemptsAreCountedExactly() async throws {
+        let root = createTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("concurrent-fallback.wav")
+        _ = try createSampleAudio(at: source)
+        let cloud = MockOutboxCloudTransport()
+        let nearby = MockNearbySender(waitForConcurrentAttempts: 2)
+        let outbox = ScarecrowOutbox(
+            outboxDirectory: root.appendingPathComponent("outbox"),
+            transport: cloud,
+            nearbySender: nearby,
+            autoPublish: false)
+        try await outbox.start()
+        let firstID = "00000000-0000-4000-8000-0000000000d1"
+        let secondID = "00000000-0000-4000-8000-0000000000d2"
+        _ = try await outbox.journalPackage(
+            sessionID: firstID, createdAt: Date(), audioSourceURL: source)
+        _ = try await outbox.journalPackage(
+            sessionID: secondID, createdAt: Date(), audioSourceURL: source)
+
+        async let first = outbox.deliver(sessionID: firstID)
+        async let second = outbox.deliver(sessionID: secondID)
+        _ = try await (first, second)
+
+        XCTAssertEqual(nearby.attempts, 2)
+        XCTAssertTrue(cloud.saved.isEmpty)
+    }
+
+    func testRetainedDirectProgressAfterFallbackIsIgnored() async throws {
+        let root = createTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("retained-progress.wav")
+        _ = try createSampleAudio(at: source)
+        let nearby = MockNearbySender(
+            shouldFail: true,
+            retainProgressCallbackAfterFailure: true)
+        let outbox = ScarecrowOutbox(
+            outboxDirectory: root.appendingPathComponent("outbox"),
+            transport: MockOutboxCloudTransport(),
+            nearbySender: nearby,
+            autoPublish: false)
+        try await outbox.start()
+        let sessionID = "00000000-0000-4000-8000-0000000000d3"
+        _ = try await outbox.journalPackage(
+            sessionID: sessionID, createdAt: Date(), audioSourceURL: source)
+
+        let progress = SafeArray<ScarecrowProgress>()
+        _ = try await outbox.deliver(
+            sessionID: sessionID,
+            onProgress: { progress.append($0) })
+        let fallbackProgress = progress.values
+        XCTAssertTrue(fallbackProgress.contains {
+            $0.message == "Direct transfer unavailable; using iCloud"
+        })
+        XCTAssertEqual(fallbackProgress.last?.fraction, 1)
+
+        nearby.emitRetainedProgress()
+
+        XCTAssertEqual(progress.values, fallbackProgress)
+        XCTAssertEqual(
+            progress.values.map(\.fraction),
+            progress.values.map(\.fraction).sorted(),
+            "retained direct progress moved fallback progress backwards")
     }
 
     func testCancelledDirectAttemptDoesNotFallThroughToCloudKit() async throws {

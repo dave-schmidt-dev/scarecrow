@@ -35,15 +35,24 @@ public enum ScarecrowOutboxError: Error, Equatable, LocalizedError, Sendable {
 private final class ScarecrowProgressTracker: @unchecked Sendable {
     private let lock = NSLock()
     private var highestFraction = 0.0
+    private var acceptsDirectProgress = true
 
-    func observe(_ progress: ScarecrowProgress) {
+    func observeAndForwardIfActive(
+        _ progress: ScarecrowProgress,
+        onProgress: (@Sendable (ScarecrowProgress) -> Void)?
+    ) {
         lock.withLock {
+            guard acceptsDirectProgress else { return }
             highestFraction = max(highestFraction, progress.fraction)
+            onProgress?(progress)
         }
     }
 
-    var highest: Double {
-        lock.withLock { highestFraction }
+    func beginFallback() -> Double {
+        lock.withLock {
+            acceptsDirectProgress = false
+            return highestFraction
+        }
     }
 }
 
@@ -379,14 +388,15 @@ public actor ScarecrowOutbox {
                 envelope = try await nearbySender.send(
                     record: record,
                     packageDirectory: packageDirectory,
-                    onProgress: {
-                        directProgress.observe($0)
-                        onProgress?($0)
+                    onProgress: { progress in
+                        directProgress.observeAndForwardIfActive(
+                            progress,
+                            onProgress: onProgress)
                     })
             } catch let cancellation as CancellationError {
                 throw cancellation
             } catch {
-                let directFloor = directProgress.highest
+                let directFloor = directProgress.beginFallback()
                 onProgress?(.init(
                     phase: .validating,
                     message: "Direct transfer unavailable; using iCloud",

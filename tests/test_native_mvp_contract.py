@@ -788,7 +788,7 @@ def test_ios_idle_capture_guide_contract() -> None:
     fallback = outbox.index('message: "Direct transfer unavailable; using iCloud"')
     cloud_fallback = outbox.index(
         "return try await publishCloudKit("
-        "sessionID: sessionID, onProgress: onProgress)",
+        "sessionID: sessionID, onProgress: fallbackProgress)",
         fallback,
     )
     assert fallback < cloud_fallback
@@ -808,6 +808,36 @@ def test_ios_idle_capture_guide_contract() -> None:
     ):
         call = source.rindex("ScarecrowLog.shared.", 0, source.index(boundary))
         assert source.startswith("ScarecrowLog.shared.warning(", call)
+
+
+def test_ios_outbox_fences_retained_direct_progress_and_counts_attempts_safely() -> (
+    None
+):
+    """The direct-to-CloudKit hand-off must reject stale direct callbacks."""
+    outbox = IOS_OUTBOX.read_text()
+    tests = (
+        ROOT / "native" / "ScarecrowiOSTests" / "ScarecrowOutboxTests.swift"
+    ).read_text()
+
+    assert "private var acceptsDirectProgress = true" in outbox
+    assert "func observeAndForwardIfActive(" in outbox
+    assert "func beginFallback() -> Double" in outbox
+    assert "guard acceptsDirectProgress else { return }" in outbox
+    assert "acceptsDirectProgress = false" in outbox
+    assert "directProgress.observeAndForwardIfActive(" in outbox
+    assert "let directFloor = directProgress.beginFallback()" in outbox
+
+    assert "private let attemptsLock = NSLock()" in tests
+    assert "private var attemptCount = 0" in tests
+    assert "attemptsLock.withLock { attemptCount }" in tests
+    assert "func testConcurrentDirectAttemptsAreCountedExactly() async throws" in tests
+    assert "waitForConcurrentAttempts: 2" in tests
+    assert "XCTAssertEqual(nearby.attempts, 2)" in tests
+    assert (
+        "func testRetainedDirectProgressAfterFallbackIsIgnored() async throws" in tests
+    )
+    assert "nearby.emitRetainedProgress()" in tests
+    assert "XCTAssertEqual(progress.values, fallbackProgress)" in tests
 
 
 def test_ios_local_display_name_draft_survives_mid_edit_and_commits_normalized() -> (
