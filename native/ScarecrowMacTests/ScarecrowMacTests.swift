@@ -734,6 +734,66 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(rows.last?.microphone, ["line 399"])
     }
 
+    // MARK: - Transcript retention and incremental row projection (GitHub issue #1, F5 / row 26)
+
+    /// A long session must not accumulate `transcriptLines` without limit; the
+    /// durable record is `transcript.jsonl` on disk, so trimming in-memory
+    /// history loses nothing real.
+    func testTranscriptLinesAreBoundedToARetentionWindow() {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true))
+        bridge.emitConnection(.connected)
+        let span = ScarecrowTranscriptBucket.span
+        let totalLines = 5000
+        for i in 0..<totalLines {
+            bridge.emit(.init(
+                name: "transcript", state: nil, text: "line \(i)", source: "mic",
+                micLevel: nil, systemLevel: nil, elapsed: Double(i) * span, decision: nil))
+        }
+        XCTAssertLessThan(model.transcriptLines.count, totalLines)
+        guard let oldest = model.transcriptLines.first, let newest = model.transcriptLines.last else {
+            return XCTFail("expected retained transcript lines")
+        }
+        // The display window's oldest bucket (125 rows * 5s each) must never be
+        // starved of lines mid-slice, so retention must cover at least that span.
+        let displayWindow = Double(ScarecrowTranscriptBucket.retainedRows) * span
+        XCTAssertGreaterThanOrEqual(newest.elapsed - oldest.elapsed, displayWindow - span)
+    }
+
+    /// The row projection is maintained by the model as lines arrive, not
+    /// recomputed by the view on every render.
+    func testTranscriptRowsUpdateIncrementallyAsLinesArrive() {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true))
+        bridge.emitConnection(.connected)
+        let span = ScarecrowTranscriptBucket.span
+
+        bridge.emit(.init(
+            name: "transcript", state: nil, text: "first", source: "mic",
+            micLevel: nil, systemLevel: nil, elapsed: 1, decision: nil))
+        XCTAssertEqual(model.transcriptRows.map(\.microphone), [["first"]])
+
+        bridge.emit(.init(
+            name: "transcript", state: nil, text: "second", source: "sys",
+            micLevel: nil, systemLevel: nil, elapsed: 2, decision: nil))
+        XCTAssertEqual(model.transcriptRows.count, 1)
+        XCTAssertEqual(model.transcriptRows[0].system, ["second"])
+
+        bridge.emit(.init(
+            name: "transcript", state: nil, text: "third", source: "mic",
+            micLevel: nil, systemLevel: nil, elapsed: span + 1, decision: nil))
+        XCTAssertEqual(model.transcriptRows.count, 2)
+        XCTAssertEqual(model.transcriptRows[1].microphone, ["third"])
+
+        XCTAssertEqual(
+            model.transcriptRows,
+            ScarecrowTranscriptBucket.rows(from: model.transcriptLines))
+    }
+
     func testTranscriptElapsedLabelMatchesTheTuiFormat() {
         XCTAssertEqual(ScarecrowTranscriptBucket.elapsedLabel(0), "00:00")
         XCTAssertEqual(ScarecrowTranscriptBucket.elapsedLabel(65), "01:05")

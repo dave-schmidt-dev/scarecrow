@@ -945,6 +945,15 @@ public struct ScarecrowTranscriptBucket: Equatable, Identifiable {
         self.system = system
     }
 
+    /// Files one line into this row's lane.
+    public mutating func append(_ line: ScarecrowTranscriptLine) {
+        switch line.lane {
+        case .microphone: microphone.append(line.text)
+        case .event: events.append(line.text)
+        case .system: system.append(line.text)
+        }
+    }
+
     /// Groups transcript lines into fixed time slices, keeping the newest rows.
     public static func rows(
         from lines: [ScarecrowTranscriptLine],
@@ -954,11 +963,7 @@ public struct ScarecrowTranscriptBucket: Equatable, Identifiable {
         for line in lines {
             let index = max(0, Int((line.elapsed / span).rounded(.down)))
             var row = byIndex[index] ?? ScarecrowTranscriptBucket(index: index)
-            switch line.lane {
-            case .microphone: row.microphone.append(line.text)
-            case .event: row.events.append(line.text)
-            case .system: row.system.append(line.text)
-            }
+            row.append(line)
             byIndex[index] = row
         }
         let ordered = byIndex.keys.sorted().compactMap { byIndex[$0] }
@@ -996,6 +1001,11 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public private(set) var runtimeState: ScarecrowBridgeRuntimeState = .idle
     @Published public private(set) var status = "Preparing local recorder"
     @Published public private(set) var transcriptLines: [ScarecrowTranscriptLine] = []
+    /// The transcript table's rows, maintained incrementally as lines arrive
+    /// rather than rebuilt from `transcriptLines` on every SwiftUI body pass
+    /// (which, before this, meant every `micLevel`/`systemLevel` meter tick
+    /// re-bucketed the whole session).
+    @Published public private(set) var transcriptRows: [ScarecrowTranscriptBucket] = []
     /// Wall-clock instant the current recording started, used to label the
     /// transcript's time column. Nil outside a session.
     @Published public private(set) var sessionStart: Date?
@@ -1625,10 +1635,46 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         }
     }
 
+    /// Seconds of transcript history retained in memory: the 125-bucket,
+    /// 5s-per-bucket display window plus one full bucket of slack so the
+    /// oldest row on screen is never starved of lines mid-slice. The durable
+    /// record is `transcript.jsonl` on disk, so trimming older in-memory
+    /// lines loses nothing real.
+    private static let transcriptRetentionSeconds: Double =
+        Double(ScarecrowTranscriptBucket.retainedRows + 1) * ScarecrowTranscriptBucket.span
+
+    /// Appends one transcript line, trims lines older than the retention
+    /// window, and folds the line into `transcriptRows` in place -- so the
+    /// row projection is maintained as data arrives instead of being
+    /// rebuilt from the full line history on every SwiftUI body pass.
+    private func appendTranscriptLine(_ line: ScarecrowTranscriptLine) {
+        transcriptLines.append(line)
+        let cutoff = line.elapsed - Self.transcriptRetentionSeconds
+        if cutoff > 0, transcriptLines.first?.elapsed ?? .infinity < cutoff {
+            transcriptLines.removeAll { $0.elapsed < cutoff }
+        }
+
+        let index = max(0, Int((line.elapsed / ScarecrowTranscriptBucket.span).rounded(.down)))
+        if let last = transcriptRows.indices.last, transcriptRows[last].index == index {
+            transcriptRows[last].append(line)
+        } else if let position = transcriptRows.firstIndex(where: { $0.index == index }) {
+            transcriptRows[position].append(line)
+        } else {
+            var bucket = ScarecrowTranscriptBucket(index: index)
+            bucket.append(line)
+            let insertAt = transcriptRows.firstIndex(where: { $0.index > index }) ?? transcriptRows.count
+            transcriptRows.insert(bucket, at: insertAt)
+        }
+        if transcriptRows.count > ScarecrowTranscriptBucket.retainedRows {
+            transcriptRows.removeFirst(transcriptRows.count - ScarecrowTranscriptBucket.retainedRows)
+        }
+    }
+
     /// Clears what the live capture screen displays about the current session.
     private func resetSessionTelemetry() {
         transcriptLines = []
         savedAnnotations = []
+        transcriptRows = []
         isFollowingTranscript = true
         annotationEpoch += 1
         requestedAnnotationEpoch = nil
@@ -1715,7 +1761,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         }
         if let count = event.wordCount { wordCount = count }
         if event.name == "transcript", let text = event.text {
-            transcriptLines.append(
+            appendTranscriptLine(
                 .init(lane: .init(source: event.source), text: text, elapsed: elapsed))
         }
         if let decision = event.decision {
@@ -4445,7 +4491,7 @@ public struct ScarecrowMacContentView: View {
     /// them a late first mic line renders at the top of its independent column,
     /// detached from its timestamp.
     private var transcriptRows: some View {
-        let rows = ScarecrowTranscriptBucket.rows(from: model.transcriptLines)
+        let rows = model.transcriptRows
         return Grid(
             alignment: .topLeading,
             horizontalSpacing: Self.transcriptColumnSpacing,
