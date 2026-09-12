@@ -1038,6 +1038,10 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public private(set) var isAwaitingSummaryRevision = false
     @Published public private(set) var pendingProcessingControl: String?
     @Published public var speakerRecallNotice: String?
+    /// Whether the live transcript should auto-scroll to new lines. True by
+    /// default; false once the owner has scrolled up to read history, so a
+    /// new line arriving mid-recording does not yank them back to the bottom.
+    @Published public private(set) var isFollowingTranscript = true
 
     @Published public var sessionName = ""
     @Published public var contextText = ""
@@ -1164,6 +1168,15 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     public func skipProcessing() { requestProcessingControl("skip") }
     public func flush() { command("flush") }
     public func refreshInputDevices() { command("input_devices") }
+    /// The transcript view reports whether its bottom sentinel is visible,
+    /// i.e. whether the owner is at the live edge or has scrolled up.
+    public func setIsFollowingTranscript(_ following: Bool) {
+        isFollowingTranscript = following
+    }
+    /// "Jump to latest" -- resumes auto-scroll on the next appended line.
+    public func jumpToLatestTranscript() {
+        isFollowingTranscript = true
+    }
     /// Asks the recorder what the durable annotation history currently means.
     ///
     /// The saved-annotation list is maintained optimistically, so a client
@@ -1616,6 +1629,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     private func resetSessionTelemetry() {
         transcriptLines = []
         savedAnnotations = []
+        isFollowingTranscript = true
         annotationEpoch += 1
         requestedAnnotationEpoch = nil
         appliedAnnotationRevision = 0
@@ -3182,6 +3196,8 @@ public struct ScarecrowMacContentView: View {
     @State private var artifactViewer: ScarecrowMacArtifactViewerSelection?
     @State private var recordingsDirectory: URL
     @State private var shareExporter: ScarecrowMacShareExporter
+    @State private var liveTranscriptBottomSentinelFrame: CGRect = .zero
+    @State private var liveTranscriptViewportHeight: CGFloat = .zero
     @AppStorage(ScarecrowMacTextSize.userDefaultsKey)
     private var textSizeRawValue = ScarecrowMacTextSize.defaultChoice.rawValue
     /// Collapsed by default and remembered across launches. Reclaiming the
@@ -4302,6 +4318,20 @@ public struct ScarecrowMacContentView: View {
 
     private static let transcriptColumnSpacing: CGFloat = 12
 
+    private struct ScarecrowTranscriptBottomFrameKey: PreferenceKey {
+        nonisolated(unsafe) static var defaultValue: CGRect = .zero
+        static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+            value = nextValue()
+        }
+    }
+
+    private struct ScarecrowTranscriptViewportHeightKey: PreferenceKey {
+        nonisolated(unsafe) static var defaultValue: CGFloat = .zero
+        static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+            value = nextValue()
+        }
+    }
+
     private var transcript: some View {
         ScarecrowSessionCard {
             VStack(alignment: .leading, spacing: 8) {
@@ -4309,26 +4339,66 @@ public struct ScarecrowMacContentView: View {
                     .font(ScarecrowDesign.Typography.eyebrow)
                     .foregroundStyle(Color.scarecrowAccent)
                 transcriptColumnHeader
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 0) {
-                            if model.transcriptLines.isEmpty {
-                                Text("Transcript will appear while this Mac records.")
-                                    .font(ScarecrowDesign.Typography.body)
-                                    .foregroundStyle(Color.scarecrowTextPrimary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            } else {
-                                transcriptRows
+                ZStack(alignment: .bottom) {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 0) {
+                                if model.transcriptLines.isEmpty {
+                                    Text("Transcript will appear while this Mac records.")
+                                        .font(ScarecrowDesign.Typography.body)
+                                        .foregroundStyle(Color.scarecrowTextPrimary)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                } else {
+                                    transcriptRows
+                                }
+                            }
+                            .accessibilityIdentifier("live-transcript")
+                            Color.clear
+                                .frame(height: 1)
+                                .id("scarecrow.mac.liveTranscript.bottom")
+                                .background(
+                                    GeometryReader { geometry in
+                                        Color.clear.preference(
+                                            key: ScarecrowTranscriptBottomFrameKey.self,
+                                            value: geometry.frame(in: .named("scarecrowLiveTranscriptViewport")))
+                                    })
+                        }
+                        .background(
+                            GeometryReader { geometry in
+                                Color.clear.preference(
+                                    key: ScarecrowTranscriptViewportHeightKey.self,
+                                    value: geometry.size.height)
+                            })
+                        .coordinateSpace(name: "scarecrowLiveTranscriptViewport")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .onPreferenceChange(ScarecrowTranscriptBottomFrameKey.self) { frame in
+                            liveTranscriptBottomSentinelFrame = frame
+                        }
+                        .onPreferenceChange(ScarecrowTranscriptViewportHeightKey.self) { height in
+                            liveTranscriptViewportHeight = height
+                        }
+                        .onChange(of: liveTranscriptBottomSentinelFrame) { _, frame in
+                            // The sentinel is a 1pt marker just past the last row. Its
+                            // top edge lands inside the viewport only when the owner
+                            // is at (or very near) the live edge.
+                            model.setIsFollowingTranscript(frame.minY < liveTranscriptViewportHeight + 24)
+                        }
+                        .onChange(of: model.transcriptLines.count) { _, _ in
+                            if model.isFollowingTranscript {
+                                proxy.scrollTo("scarecrow.mac.liveTranscript.bottom", anchor: .bottom)
                             }
                         }
-                        .accessibilityIdentifier("live-transcript")
-                        Color.clear
-                            .frame(height: 1)
-                            .id("scarecrow.mac.liveTranscript.bottom")
+                        .onChange(of: model.isFollowingTranscript) { _, following in
+                            if following {
+                                proxy.scrollTo("scarecrow.mac.liveTranscript.bottom", anchor: .bottom)
+                            }
+                        }
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .onChange(of: model.transcriptLines.count) { _, _ in
-                        proxy.scrollTo("scarecrow.mac.liveTranscript.bottom", anchor: .bottom)
+                    if !model.isFollowingTranscript {
+                        Button("Jump to latest") { model.jumpToLatestTranscript() }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .offset(y: -8)
                     }
                 }
             }

@@ -1073,6 +1073,47 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertTrue(model.annotationNoticeIsError)
     }
 
+    // MARK: - Live transcript follow-vs-read state (GitHub issue #1, F4 / row 25)
+
+    func testTranscriptFollowsByDefaultAndStopsOnScrollUp() {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true))
+
+        XCTAssertTrue(model.isFollowingTranscript)
+
+        model.setIsFollowingTranscript(false)
+        XCTAssertFalse(model.isFollowingTranscript)
+    }
+
+    func testJumpToLatestTranscriptResumesFollowing() {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true))
+
+        model.setIsFollowingTranscript(false)
+        XCTAssertFalse(model.isFollowingTranscript)
+
+        model.jumpToLatestTranscript()
+        XCTAssertTrue(model.isFollowingTranscript)
+    }
+
+    func testTranscriptFollowStateResetsToTrueOnNewSession() {
+        let bridge = FakeBridge()
+        let model = modelWithLiveSession(bridge)
+
+        model.setIsFollowingTranscript(false)
+        XCTAssertFalse(model.isFollowingTranscript)
+
+        bridge.emit(.init(
+            name: "state", state: .stopped, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+
+        XCTAssertTrue(model.isFollowingTranscript)
+    }
+
     func testAnnotationPaneCategoryStateAndMomentFlagsRemainAvailable() async throws {
         var pane = ScarecrowMacAnnotationPaneState()
         pane.open(.name)
