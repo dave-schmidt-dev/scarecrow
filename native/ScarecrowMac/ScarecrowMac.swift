@@ -1301,10 +1301,17 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         note: String?,
         keepPendingForSummaryRevision: Bool = false
     ) {
+        let requestID = request.id
         Task {
             do {
                 try await bridge.sendDecision(request, value: value, accepted: accepted, note: note)
                 errorMessage = nil
+                guard pendingDecision?.id == requestID else {
+                    ScarecrowLog.shared.debug(
+                        ScarecrowLogCategory.bridge,
+                        "Discarding decision ack for a request no longer on screen")
+                    return
+                }
                 if keepPendingForSummaryRevision {
                     isAwaitingSummaryRevision = true
                     summaryRevisionInstructions = ""
@@ -1314,7 +1321,9 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
                     summaryRevisionInstructions = ""
                 }
             } catch {
-                isAwaitingSummaryRevision = false
+                if pendingDecision?.id == requestID {
+                    isAwaitingSummaryRevision = false
+                }
                 record(error)
             }
         }
@@ -1355,6 +1364,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         guard beginAnnotationMutation(label: "Saving…") else { return }
         annotationNotice = nil
         let payloadValue = value.isEmpty ? "" : value
+        let requestEpoch = annotationEpoch
         let annotation = ScarecrowMacSavedAnnotation(
             command: category.command,
             text: payloadValue,
@@ -1368,13 +1378,21 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
                     "source": annotation.source,
                     "text": payloadValue,
                 ])
+                guard requestEpoch == annotationEpoch else {
+                    ScarecrowLog.shared.debug(
+                        ScarecrowLogCategory.bridge,
+                        "Discarding annotation create from a previous session")
+                    return
+                }
                 savedAnnotations.append(annotation)
                 annotationNoticeIsError = false
                 annotationNotice = "\(category.title) saved."
                 onSuccess(annotation)
             } catch {
-                annotationNoticeIsError = true
-                annotationNotice = "Couldn’t save \(category.title.lowercased()). Check the recorder and try Save again."
+                if requestEpoch == annotationEpoch {
+                    annotationNoticeIsError = true
+                    annotationNotice = "Couldn’t save \(category.title.lowercased()). Check the recorder and try Save again."
+                }
                 record(error)
             }
         }
@@ -1390,6 +1408,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         guard !value.isEmpty else { return }
         guard beginAnnotationMutation(label: "Updating…") else { return }
         annotationNotice = nil
+        let requestEpoch = annotationEpoch
         let updated = annotation.updating(text: value)
         Task {
             defer { finishAnnotationMutation() }
@@ -1400,14 +1419,29 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
                     "source": annotation.source,
                     "text": value,
                 ])
-                guard let index = savedAnnotations.firstIndex(where: { $0.id == annotation.id }) else { return }
+                guard requestEpoch == annotationEpoch else {
+                    ScarecrowLog.shared.debug(
+                        ScarecrowLogCategory.bridge,
+                        "Discarding annotation update from a previous session")
+                    return
+                }
+                guard let index = savedAnnotations.firstIndex(where: { $0.id == annotation.id }) else {
+                    // The update reached the recorder, but this id is no longer
+                    // in the local list (e.g. deleted from elsewhere). Silence
+                    // here would look like the edit vanished with no cause.
+                    annotationNoticeIsError = true
+                    annotationNotice = "\(annotation.categoryTitle) was updated, but is no longer in this session’s list."
+                    return
+                }
                 savedAnnotations[index] = updated
                 annotationNoticeIsError = false
                 annotationNotice = "\(annotation.categoryTitle) updated."
                 onSuccess(updated)
             } catch {
-                annotationNoticeIsError = true
-                annotationNotice = "Couldn’t update \(annotation.categoryTitle.lowercased()). Check the recorder and try Save again."
+                if requestEpoch == annotationEpoch {
+                    annotationNoticeIsError = true
+                    annotationNotice = "Couldn’t update \(annotation.categoryTitle.lowercased()). Check the recorder and try Save again."
+                }
                 record(error)
             }
         }

@@ -814,6 +814,13 @@ final class ScarecrowMacTests: XCTestCase {
         }
     }
 
+    private func waitForDecisionCount(_ count: Int, on bridge: FakeBridge) async {
+        for _ in 0..<100 {
+            if bridge.decisions.count >= count { return }
+            await Task.yield()
+        }
+    }
+
     private func waitForAnnotationMutationToFinish(
         on model: ScarecrowLocalRecorderViewModel
     ) async {
@@ -938,6 +945,93 @@ final class ScarecrowMacTests: XCTestCase {
         await waitForAnnotationMutationToFinish(on: model)
         XCTAssertTrue(model.savedAnnotations.isEmpty)
         XCTAssertFalse(model.isAnnotationMutationInFlight)
+    }
+
+    // MARK: - Async continuations fenced to their originating session (GitHub issue #1, F3 / row 24)
+
+    func testDelayedCreateAnnotationIsDiscardedAfterSessionResetButStillReenablesControls() async throws {
+        let bridge = FakeBridge()
+        bridge.delaysCommands = true
+        let model = modelWithLiveSession(bridge)
+
+        model.createAnnotation(.notes, text: "Stale draft")
+        XCTAssertTrue(model.isAnnotationMutationInFlight)
+        await waitForCommandCount(1, on: bridge)
+
+        bridge.emit(.init(
+            name: "state", state: .stopped, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+        XCTAssertTrue(model.savedAnnotations.isEmpty)
+
+        bridge.resumeCommand()
+        await waitForAnnotationMutationToFinish(on: model)
+
+        XCTAssertFalse(model.isAnnotationMutationInFlight)
+        XCTAssertNil(model.annotationMutationLabel)
+        XCTAssertTrue(model.savedAnnotations.isEmpty)
+        XCTAssertNil(model.annotationNotice)
+    }
+
+    func testUpdateAnnotationOnVanishedIDSurfacesANoticeInsteadOfSilentNoOp() async throws {
+        let bridge = FakeBridge()
+        let model = modelWithLiveSession(bridge)
+
+        model.createAnnotation(.notes, text: "Original")
+        await waitForCommandCount(1, on: bridge)
+        await waitForAnnotationMutationToFinish(on: model)
+        let created = try XCTUnwrap(model.savedAnnotations.first)
+
+        model.refreshAnnotations()
+        await waitForAnnotationRequest(on: bridge)
+
+        bridge.delaysCommands = true
+        model.updateAnnotation(created, text: "Edited")
+        await waitForCommandCount(2, on: bridge)
+
+        // The id vanishes from the local projection while the update is still
+        // in flight -- e.g. a replayed snapshot that no longer includes it.
+        bridge.emit(.init(
+            name: "annotation_snapshot", state: nil, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            success: true, annotations: [], annotationRevision: 1))
+        XCTAssertTrue(model.savedAnnotations.isEmpty)
+
+        bridge.resumeCommand()
+        await waitForAnnotationMutationToFinish(on: model)
+
+        XCTAssertTrue(model.annotationNoticeIsError)
+        XCTAssertEqual(
+            model.annotationNotice,
+            "\(created.categoryTitle) was updated, but is no longer in this session’s list.")
+        XCTAssertTrue(model.savedAnnotations.isEmpty)
+    }
+
+    func testDelayedSubmitDecisionDoesNotClearANewerReplacementDecision() async throws {
+        let bridge = FakeBridge()
+        let model = modelWithLiveSession(bridge)
+
+        let firstRequest = ScarecrowBridgeDecisionRequest(
+            id: "decision-1", kind: "task", prompt: "Review tasks", options: ["accept", "replace"])
+        bridge.emit(.init(
+            name: "decision", state: nil, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: firstRequest))
+        XCTAssertEqual(model.pendingDecision?.id, "decision-1")
+
+        bridge.delaysDecisions = true
+        model.acceptTasks()
+        await waitForDecisionCount(1, on: bridge)
+
+        let secondRequest = ScarecrowBridgeDecisionRequest(
+            id: "decision-2", kind: "task", prompt: "Review newer tasks", options: ["accept", "replace"])
+        bridge.emit(.init(
+            name: "decision", state: nil, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: secondRequest))
+        XCTAssertEqual(model.pendingDecision?.id, "decision-2")
+
+        bridge.resumeDecision()
+        for _ in 0..<100 { await Task.yield() }
+
+        XCTAssertEqual(model.pendingDecision?.id, "decision-2")
     }
 
     func testDelayedAnnotationMutationsRecoverAfterEveryFailure() async throws {
@@ -1759,7 +1853,9 @@ private final class FakeBridge: ScarecrowBridgeServing {
     var reconfiguredDirectories: [String] = []
     var commandError: Error?
     var delaysCommands = false
+    var delaysDecisions = false
     private var commandContinuation: CheckedContinuation<Void, Never>?
+    private var decisionContinuation: CheckedContinuation<Void, Never>?
 
     func connect() async { connectionCalls.append("connect") }
     func disconnect() { connectionCalls.append("disconnect") }
@@ -1782,6 +1878,16 @@ private final class FakeBridge: ScarecrowBridgeServing {
     }
     func sendDecision(_ request: ScarecrowBridgeDecisionRequest, value: String, accepted: Bool, note: String?) async throws {
         decisions.append(.init(request: request, value: value, accepted: accepted, note: note))
+        if delaysDecisions {
+            await withCheckedContinuation { continuation in
+                decisionContinuation = continuation
+            }
+        }
+    }
+    func resumeDecision() {
+        let continuation = decisionContinuation
+        decisionContinuation = nil
+        continuation?.resume()
     }
     func emit(_ event: ScarecrowBridgeEvent) { onEvent?(event) }
     func emitConnection(_ state: ScarecrowBridgeConnectionState) { onConnectionState?(state) }
