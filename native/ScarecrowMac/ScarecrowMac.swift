@@ -1736,6 +1736,8 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
                 }
             } else if let prior = event.recallPriorSession, !prior.isEmpty {
                 speakerRecallNotice = "Recalled from \(prior)"
+            } else if event.recallTimedOut == true {
+                speakerRecallNotice = "Speaker recall timed out — try again"
             } else {
                 speakerRecallNotice = "No prior speakers found"
             }

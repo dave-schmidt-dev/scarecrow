@@ -1011,6 +1011,44 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(bridge.commands.last?.name, "speaker_recall")
     }
 
+    // MARK: - Speaker recall timeout outcome (GitHub issue #1, F6a / row 23)
+
+    func testSpeakerRecallTimeoutIsDistinctFromNoMatch() {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true))
+        bridge.emitConnection(.connected)
+
+        bridge.emit(.init(
+            name: "speaker_recall", state: nil, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            recallTimedOut: true))
+        XCTAssertEqual(model.speakerRecallNotice, "Speaker recall timed out — try again")
+
+        bridge.emit(.init(
+            name: "speaker_recall", state: nil, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            recallTimedOut: false))
+        XCTAssertEqual(model.speakerRecallNotice, "No prior speakers found")
+    }
+
+    func testSpeakerRecallHintTakesPrecedenceOverTimeout() {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true))
+        bridge.emitConnection(.connected)
+
+        bridge.emit(.init(
+            name: "speaker_recall", state: nil, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            recallHint: "mic:Dave", recallPriorSession: "old-session",
+            recallTimedOut: true))
+        XCTAssertEqual(model.speakerRecallNotice, "Recalled from old-session")
+        XCTAssertEqual(model.speakerHints, "mic:Dave")
+    }
+
     func testRetryConnectionDisconnectsBeforeConnecting() async {
         let bridge = FakeBridge()
         let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
