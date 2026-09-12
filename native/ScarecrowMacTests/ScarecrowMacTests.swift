@@ -2107,3 +2107,40 @@ private func temporaryDirectory() throws -> URL {
 private extension String {
     func repeated(_ count: Int) -> String { String(repeating: self, count: count) }
 }
+
+final class ScarecrowCaptureSidebarCollapseTests: XCTestCase {
+    func testSidebarStaysVisibleWhenPaneClosed() {
+        XCTAssertTrue(
+            ScarecrowMacContentView.showsSidebar(
+                expanded: true, annotationPaneOpen: false, captureContentWidth: 720))
+    }
+
+    func testSidebarStaysVisibleWhenWideEnoughWithPaneOpen() {
+        XCTAssertTrue(
+            ScarecrowMacContentView.showsSidebar(
+                expanded: true, annotationPaneOpen: true, captureContentWidth: 1000))
+    }
+
+    func testSidebarAutoCollapsesWhenPaneOpenAndNarrow() {
+        XCTAssertFalse(
+            ScarecrowMacContentView.showsSidebar(
+                expanded: true, annotationPaneOpen: true, captureContentWidth: 720))
+    }
+
+    func testAutoCollapseDoesNotOverrideAnAlreadyCollapsedPreference() {
+        XCTAssertFalse(
+            ScarecrowMacContentView.showsSidebar(
+                expanded: false, annotationPaneOpen: true, captureContentWidth: 1000))
+    }
+
+    func testThresholdIsExclusiveAtTheBoundary() {
+        XCTAssertTrue(
+            ScarecrowMacContentView.showsSidebar(
+                expanded: true, annotationPaneOpen: true,
+                captureContentWidth: ScarecrowMacContentView.annotationPaneCollapseThreshold))
+        XCTAssertFalse(
+            ScarecrowMacContentView.showsSidebar(
+                expanded: true, annotationPaneOpen: true,
+                captureContentWidth: ScarecrowMacContentView.annotationPaneCollapseThreshold - 1))
+    }
+}

@@ -118,7 +118,7 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     assert "static let trafficLightInset: CGFloat = 78" in source
     assert "Spacer(minLength: ScarecrowMacContentView.trafficLightInset)" in switcher
     assert ": ScarecrowMacContentView.trafficLightInset + 30" in switcher
-    assert ".animation(.easeInOut(duration: 0.22), value: sidebarExpanded)" in switcher
+    assert ".animation(.easeInOut(duration: 0.22), value: showsSidebar)" in switcher
     assert ".padding(.horizontal, 16)" not in switcher
     assert ".padding(.top, -" not in source
     assert "List(ScarecrowDesign.Destination.allCases" not in source
@@ -149,9 +149,16 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     assert "if sidebarExpanded {" not in shell
     assert "destinationSidebar" in shell
     assert ".frame(width: Self.sidebarWidth + 1)" in shell
-    assert "width: sidebarExpanded ? Self.sidebarWidth + 1 : 0" in shell
-    assert ".offset(x: sidebarExpanded ? 0 : -Self.sidebarWidth)" in shell
-    assert ".accessibilityHidden(!sidebarExpanded)" in shell
+    assert "width: showsSidebar ? Self.sidebarWidth + 1 : 0" in shell
+    assert ".offset(x: showsSidebar ? 0 : -Self.sidebarWidth)" in shell
+    assert ".accessibilityHidden(!showsSidebar)" in shell
+    # Auto-collapse (annotation pane open + narrow window) hides the sidebar
+    # without touching the persisted preference -- it derives visibility
+    # instead of writing sidebarExpanded, so the user's choice reappears once
+    # the pane closes or the window widens.
+    assert "private var showsSidebar: Bool {" in source
+    assert "static func showsSidebar(" in source
+    assert "static let annotationPaneCollapseThreshold: CGFloat = 900" in source
     assert "ViewThatFits(in: .horizontal)" in source
     assert "VStack(spacing: 6)" in source
     assert capture.index("captureUtilityStrip") < capture.index("transcript")

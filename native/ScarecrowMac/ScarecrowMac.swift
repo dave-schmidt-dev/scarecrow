@@ -3244,6 +3244,12 @@ public struct ScarecrowMacContentView: View {
     @State private var shareExporter: ScarecrowMacShareExporter
     @State private var liveTranscriptBottomSentinelFrame: CGRect = .zero
     @State private var liveTranscriptViewportHeight: CGFloat = .zero
+    /// The window's actual content width. Measured outside `.frame(minWidth:)`
+    /// via a `.background(GeometryReader)` on the whole view -- measuring
+    /// anywhere inside reports the overflowed intrinsic width of the sidebar
+    /// and workspace content instead of the width the window is actually
+    /// constrained to, which never reads as narrow.
+    @State private var captureContentWidth: CGFloat = .infinity
     @AppStorage(ScarecrowMacTextSize.userDefaultsKey)
     private var textSizeRawValue = ScarecrowMacTextSize.defaultChoice.rawValue
     /// Collapsed by default and remembered across launches. Reclaiming the
@@ -3251,6 +3257,13 @@ public struct ScarecrowMacContentView: View {
     /// came out; the toggle makes that a choice again rather than a removal.
     @AppStorage("ScarecrowMacSidebarExpanded")
     private var sidebarExpanded = false
+
+    private var showsSidebar: Bool {
+        Self.showsSidebar(
+            expanded: sidebarExpanded,
+            annotationPaneOpen: annotationPane.selectedCategory != nil,
+            captureContentWidth: captureContentWidth)
+    }
 
     public init(model: ScarecrowLocalRecorderViewModel, recordingsDirectory: URL? = nil) {
         self.model = model
@@ -3276,14 +3289,14 @@ public struct ScarecrowMacContentView: View {
                         .frame(width: 1)
                 }
                 .frame(width: Self.sidebarWidth + 1)
-                .offset(x: sidebarExpanded ? 0 : -Self.sidebarWidth)
+                .offset(x: showsSidebar ? 0 : -Self.sidebarWidth)
                 .frame(
-                    width: sidebarExpanded ? Self.sidebarWidth + 1 : 0,
+                    width: showsSidebar ? Self.sidebarWidth + 1 : 0,
                     alignment: .leading)
                 .clipped()
-                .opacity(sidebarExpanded ? 1 : 0)
-                .allowsHitTesting(sidebarExpanded)
-                .accessibilityHidden(!sidebarExpanded)
+                .opacity(showsSidebar ? 1 : 0)
+                .allowsHitTesting(showsSidebar)
+                .accessibilityHidden(!showsSidebar)
 
                 Group {
                     switch selection ?? .capture {
@@ -3296,13 +3309,21 @@ public struct ScarecrowMacContentView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .animation(.easeInOut(duration: 0.22), value: sidebarExpanded)
+            .animation(.easeInOut(duration: 0.22), value: showsSidebar)
         }
         .background(Color.scarecrowBackground.ignoresSafeArea())
         .ignoresSafeArea(.container, edges: .top)
         .preferredColorScheme(.dark)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .frame(minWidth: 720, minHeight: 620)
+        .background(
+            GeometryReader { geometry in
+                Color.clear.preference(
+                    key: ScarecrowContentWidthKey.self, value: geometry.size.width)
+            })
+        .onPreferenceChange(ScarecrowContentWidthKey.self) { width in
+            captureContentWidth = width
+        }
         .task { await model.connect() }
         .onChange(of: scenePhase, initial: true) { _, phase in
             nearby.setForegroundEligible(phase == .active)
@@ -3397,9 +3418,9 @@ public struct ScarecrowMacContentView: View {
                 Spacer(minLength: ScarecrowMacContentView.trafficLightInset)
                 sidebarToggle
             }
-            .padding(.trailing, sidebarExpanded ? 10 : 0)
+            .padding(.trailing, showsSidebar ? 10 : 0)
             .frame(
-                width: sidebarExpanded
+                width: showsSidebar
                     ? Self.sidebarWidth
                     : ScarecrowMacContentView.trafficLightInset + 30,
                 alignment: .trailing)
@@ -3437,15 +3458,15 @@ public struct ScarecrowMacContentView: View {
                 .fill(Color.scarecrowBorder)
                 .frame(width: 1)
                 .offset(
-                    x: sidebarExpanded
+                    x: showsSidebar
                         ? Self.sidebarWidth
                         : ScarecrowMacContentView.trafficLightInset + 30)
-                .opacity(sidebarExpanded ? 1 : 0)
+                .opacity(showsSidebar ? 1 : 0)
         }
         .overlay(alignment: .bottom) {
             Rectangle().fill(Color.scarecrowBorder).frame(height: 1)
         }
-        .animation(.easeInOut(duration: 0.22), value: sidebarExpanded)
+        .animation(.easeInOut(duration: 0.22), value: showsSidebar)
     }
 
     /// Opens and closes the destination sidebar.
@@ -4351,6 +4372,24 @@ public struct ScarecrowMacContentView: View {
     static let trafficLightControlOffset: CGFloat = -12
     static let sidebarWidth: CGFloat = 208
 
+    /// Below this capture-content width, an open annotation pane (390pt fixed)
+    /// leaves too little room for the workspace alongside an expanded sidebar,
+    /// so the sidebar auto-collapses rather than the workspace clipping.
+    static let annotationPaneCollapseThreshold: CGFloat = 900
+
+    /// Whether the sidebar should actually be drawn. Auto-collapse never writes
+    /// to the persisted `sidebarExpanded` preference -- it only hides the
+    /// sidebar while the annotation pane has forced a squeeze, so the user's
+    /// choice reappears once the pane closes or the window widens.
+    static func showsSidebar(
+        expanded: Bool, annotationPaneOpen: Bool, captureContentWidth: CGFloat
+    ) -> Bool {
+        if annotationPaneOpen && captureContentWidth < annotationPaneCollapseThreshold {
+            return false
+        }
+        return expanded
+    }
+
     /// Width of the transcript's time column. Sized for "H:MM:SS" in the
     /// monospaced caption face, which is the widest label it ever holds.
     static let transcriptTimeColumnWidth: CGFloat = 62
@@ -4363,6 +4402,13 @@ public struct ScarecrowMacContentView: View {
     static let transcriptEventColumnWidth: CGFloat = 168
 
     private static let transcriptColumnSpacing: CGFloat = 12
+
+    private struct ScarecrowContentWidthKey: PreferenceKey {
+        nonisolated(unsafe) static var defaultValue: CGFloat = .infinity
+        static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+            value = nextValue()
+        }
+    }
 
     private struct ScarecrowTranscriptBottomFrameKey: PreferenceKey {
         nonisolated(unsafe) static var defaultValue: CGRect = .zero

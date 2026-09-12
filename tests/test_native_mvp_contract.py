@@ -1200,13 +1200,13 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     ]
     assert switcher.count("sidebarToggle") == 1
     assert "Spacer(minLength: ScarecrowMacContentView.trafficLightInset)" in switcher
-    assert ".padding(.trailing, sidebarExpanded ? 10 : 0)" in switcher
+    assert ".padding(.trailing, showsSidebar ? 10 : 0)" in switcher
     assert "? Self.sidebarWidth" in switcher
     assert ": ScarecrowMacContentView.trafficLightInset + 30" in switcher
     assert switcher.index("sidebarToggle") < switcher.index('Image("BrandMark")')
     assert ".overlay(alignment: .leading)" in switcher
-    assert ".opacity(sidebarExpanded ? 1 : 0)" in switcher
-    assert ".animation(.easeInOut(duration: 0.22), value: sidebarExpanded)" in switcher
+    assert ".opacity(showsSidebar ? 1 : 0)" in switcher
+    assert ".animation(.easeInOut(duration: 0.22), value: showsSidebar)" in switcher
     assert "withAnimation(.easeInOut(duration: 0.22))" in content_view
     shell = content_view[
         content_view.index("    public var body: some View") : content_view.index(
@@ -1215,12 +1215,17 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     ]
     assert "destinationSidebar" in shell
     assert ".frame(width: Self.sidebarWidth + 1)" in shell
-    assert ".offset(x: sidebarExpanded ? 0 : -Self.sidebarWidth)" in shell
-    assert "width: sidebarExpanded ? Self.sidebarWidth + 1 : 0" in shell
+    assert ".offset(x: showsSidebar ? 0 : -Self.sidebarWidth)" in shell
+    assert "width: showsSidebar ? Self.sidebarWidth + 1 : 0" in shell
     assert ".clipped()" in shell
-    assert ".allowsHitTesting(sidebarExpanded)" in shell
-    assert ".accessibilityHidden(!sidebarExpanded)" in shell
-    assert ".animation(.easeInOut(duration: 0.22), value: sidebarExpanded)" in shell
+    assert ".allowsHitTesting(showsSidebar)" in shell
+    assert ".accessibilityHidden(!showsSidebar)" in shell
+    assert ".animation(.easeInOut(duration: 0.22), value: showsSidebar)" in shell
+    # Auto-collapse derives visibility rather than writing the persisted
+    # preference, so the user's choice reappears once the pane closes or the
+    # window widens.
+    assert "private var showsSidebar: Bool {" in content_view
+    assert "static func showsSidebar(" in content_view
     assert ".transition(.move(edge: .leading)" not in content_view
     assert ".frame(width: Self.sidebarWidth, alignment: .topLeading)" in content_view
     assert '"recording-rail"' in mac
