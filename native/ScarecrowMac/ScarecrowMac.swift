@@ -1197,7 +1197,13 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             if source == "mic" { self?.micGain = previous } else { self?.systemGain = previous }
         }
     }
-    public func recoverProcessing() { retryConnection() }
+    public func recoverProcessing() {
+        // Recovery reconnects the bridge, which disconnects the child first.
+        // While a session is actively post-processing, that reconnect would
+        // kill the very work Reprocess/Resume Decision claims to resume.
+        guard runtimeState != .processing else { return }
+        retryConnection()
+    }
 
     private func requestProcessingControl(_ action: String) {
         guard runtimeState == .processing,
@@ -3611,7 +3617,9 @@ public struct ScarecrowMacContentView: View {
                                             .foregroundStyle(Color.scarecrowTextSecondary)
                                     }
                                     if row.processingState != .complete {
-                                        Text(row.processingState == .awaitingDecision ? "Awaiting a decision" : "Processing interrupted")
+                                        Text(row.processingState == .awaitingDecision
+                                             ? "Awaiting a decision"
+                                             : (model.runtimeState == .processing ? "Processing" : "Processing interrupted"))
                                             .font(.caption)
                                             .foregroundStyle(Color.scarecrowError)
                                     }
@@ -3672,6 +3680,7 @@ public struct ScarecrowMacContentView: View {
                                 Button("Share Audio", systemImage: "square.and.arrow.up") { share(row) }
                             }
                             if row.processingState != .complete,
+                               model.runtimeState != .processing,
                                row.enabledActions.contains(.reprocess) || row.enabledActions.contains(.recover) {
                                 Button(row.processingState == .awaitingDecision ? "Resume Decision" : "Reprocess") {
                                     selection = .capture

@@ -579,6 +579,34 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(model.elapsed, 12)
     }
 
+    func testRecoverProcessingRefusesToReconnectWhileActivelyProcessing() {
+        // Reprocess/Resume Decision on the Recordings list calls
+        // recoverProcessing(). It must never kill a session the backend is
+        // currently post-processing — retryConnection() disconnects first.
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true))
+        bridge.emitConnection(.connected)
+        bridge.emit(.init(
+            name: "state", state: .processing, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+
+        model.recoverProcessing()
+
+        XCTAssertFalse(model.isRetrying)
+        XCTAssertFalse(bridge.connectionCalls.contains("disconnect"))
+
+        bridge.emit(.init(
+            name: "state", state: .stopped, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+
+        model.recoverProcessing()
+
+        XCTAssertTrue(model.isRetrying)
+        XCTAssertTrue(bridge.connectionCalls.contains("disconnect"))
+    }
+
     // MARK: - Capture ring interaction model (row 0p)
 
     func testCaptureRingOffersPauseWhileRecordingAndResumeWhilePaused() {
