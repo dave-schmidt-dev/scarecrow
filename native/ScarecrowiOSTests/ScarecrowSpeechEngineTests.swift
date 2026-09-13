@@ -492,6 +492,81 @@ final class ScarecrowSpeechEngineTests: XCTestCase {
         XCTAssertEqual(outcome.audioCoverage?.uncoveredAudioRange, captured)
     }
 
+    func testInjectedSessionAndAnalyzerFinalizeWithoutMicrophoneHardware() async throws {
+        let session = FakeSpeechAudioSession()
+        let analyzer = FakeSpeechAnalyzer()
+        let engine = ScarecrowSpeechEngine(
+            url: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
+            audioSession: session,
+            analyzerFactory: { _ in analyzer }
+        )
+
+        try engine.configureSession()
+        engine.deactivateAudioSession()
+        _ = engine.makeAnalyzer(modules: [])
+        let capturedAudioRange = try await makeCapturedAudioRange()
+        let outcome = await engine.close(capturedAudioRange: capturedAudioRange)
+
+        XCTAssertEqual(session.activationCount, 1)
+        XCTAssertEqual(session.deactivationCount, 1)
+        XCTAssertEqual(analyzer.finalizationCount, 1)
+        XCTAssertEqual(outcome.speech, .finalized)
+        XCTAssertEqual(outcome.microphone, .stopped)
+        XCTAssertEqual(outcome.audio, .durablyClosed)
+    }
+
+    func testInjectedAnalyzerFinalizationFailureMarksActualCapturedRangeUnavailable() async throws {
+        let analyzer = FakeSpeechAnalyzer(finalizationError: FakeSpeechAnalyzerError.forcedFinalization)
+        let engine = ScarecrowSpeechEngine(
+            url: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
+            audioSession: FakeSpeechAudioSession(),
+            analyzerFactory: { _ in analyzer }
+        )
+        _ = engine.makeAnalyzer(modules: [])
+        let capturedAudioRange = try await makeCapturedAudioRange()
+
+        let outcome = await engine.close(capturedAudioRange: capturedAudioRange)
+
+        XCTAssertEqual(analyzer.finalizationCount, 1)
+        XCTAssertEqual(outcome.speech, .incomplete(reason: FakeSpeechAnalyzerError.forcedFinalization.localizedDescription))
+        XCTAssertEqual(
+            outcome.audioCoverage,
+            .analyzerUnavailable(capturedAudioRange: capturedAudioRange)
+        )
+        XCTAssertGreaterThan(capturedAudioRange.endSeconds, capturedAudioRange.startSeconds)
+    }
+
+    private func makeCapturedAudioRange() async throws -> ScarecrowSpeechAudioRange {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let wav = directory.appendingPathComponent("capture.wav")
+        let marker = wav.appendingPathExtension("incomplete")
+        try Data("capture in progress\n".utf8).write(to: marker)
+        let writer = ScarecrowWAVWriter(url: wav)
+        try writer.open()
+
+        let handoff = ScarecrowPCMBufferHandoff()
+        let drained = expectation(description: "captured range frame drained")
+        let worker = ScarecrowAudioWorker(
+            handoff: handoff,
+            counters: ScarecrowTapCounters(),
+            onPeak: { _ in drained.fulfill() },
+            onFailure: { _ in }
+        )
+        worker.start(writer: writer)
+        let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 160)!
+        buffer.frameLength = 160
+        for index in 0..<160 { buffer.floatChannelData![0][index] = 0.5 }
+        XCTAssertNil(handoff.copyFromTap(buffer))
+        await fulfillment(of: [drained], timeout: 5)
+        let capturedAudioRange = worker.capturedAudioRange()
+        worker.finish(clearingMarkerAt: marker)
+        return capturedAudioRange
+    }
+
     func testStopWaitsForSlowAnalyzerFinalizationBeforePackaging() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -521,6 +596,43 @@ final class ScarecrowSpeechEngineTests: XCTestCase {
         recorder.releaseFinalization()
         await stopping.value
         XCTAssertTrue(uploader.didCommitRecording)
+    }
+}
+
+@MainActor
+private final class FakeSpeechAudioSession: ScarecrowAudioSession {
+    var sampleRate = 48_000.0
+    var inputNumberOfChannels = 1
+    var ioBufferDuration = 0.02
+    var currentInputPortTypes = ["BuiltInMic"]
+    private(set) var activationCount = 0
+    private(set) var deactivationCount = 0
+
+    func activateForRecording() throws { activationCount += 1 }
+    func deactivate() throws { deactivationCount += 1 }
+}
+
+private enum FakeSpeechAnalyzerError: LocalizedError {
+    case forcedFinalization
+
+    var errorDescription: String? { "Forced analyzer finalization failure." }
+}
+
+@MainActor
+private final class FakeSpeechAnalyzer: ScarecrowSpeechAnalyzing {
+    private let finalizationError: Error?
+    private(set) var finalizationCount = 0
+
+    init(finalizationError: Error? = nil) {
+        self.finalizationError = finalizationError
+    }
+
+    func prepareToAnalyze(in format: AVAudioFormat?) async throws {}
+    func start(inputSequence: AsyncStream<AnalyzerInput>) async throws {}
+
+    func finalizeAndFinishThroughEndOfInput() async throws {
+        finalizationCount += 1
+        if let finalizationError { throw finalizationError }
     }
 }
 

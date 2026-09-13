@@ -412,6 +412,69 @@ final class ScarecrowWAVWriter: @unchecked Sendable {
 
 /// Foreground-only microphone capture with a single AVAudioEngine input tap.
 @MainActor
+protocol ScarecrowAudioSession: AnyObject {
+    var sampleRate: Double { get }
+    var inputNumberOfChannels: Int { get }
+    var ioBufferDuration: TimeInterval { get }
+    var currentInputPortTypes: [String] { get }
+
+    func activateForRecording() throws
+    func deactivate() throws
+}
+
+@MainActor
+private final class ScarecrowSystemAudioSession: ScarecrowAudioSession {
+    private let session = AVAudioSession.sharedInstance()
+
+    var sampleRate: Double { session.sampleRate }
+    var inputNumberOfChannels: Int { session.inputNumberOfChannels }
+    var ioBufferDuration: TimeInterval { session.ioBufferDuration }
+    var currentInputPortTypes: [String] {
+        session.currentRoute.inputs.map(\.portType.rawValue)
+    }
+
+    func activateForRecording() throws {
+        try session.setCategory(.record, mode: .measurement, options: [])
+        try? session.setPreferredIOBufferDuration(0.02)
+        try session.setActive(true)
+    }
+
+    func deactivate() throws {
+        try session.setActive(false, options: .notifyOthersOnDeactivation)
+    }
+}
+
+@MainActor
+protocol ScarecrowSpeechAnalyzing: AnyObject {
+    func prepareToAnalyze(in format: AVAudioFormat?) async throws
+    func start(inputSequence: AsyncStream<AnalyzerInput>) async throws
+    func finalizeAndFinishThroughEndOfInput() async throws
+}
+
+@MainActor
+private final class ScarecrowSystemSpeechAnalyzer: ScarecrowSpeechAnalyzing {
+    private let analyzer: SpeechAnalyzer
+
+    init(modules: [any SpeechModule]) {
+        analyzer = SpeechAnalyzer(modules: modules)
+    }
+
+    func prepareToAnalyze(in format: AVAudioFormat?) async throws {
+        try await analyzer.prepareToAnalyze(in: format)
+    }
+
+    func start(inputSequence: AsyncStream<AnalyzerInput>) async throws {
+        try await analyzer.start(inputSequence: inputSequence)
+    }
+
+    func finalizeAndFinishThroughEndOfInput() async throws {
+        try await analyzer.finalizeAndFinishThroughEndOfInput()
+    }
+}
+
+typealias ScarecrowSpeechAnalyzerFactory = @MainActor ([any SpeechModule]) -> any ScarecrowSpeechAnalyzing
+
+@MainActor
 public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     public private(set) var isRecording = false
     public private(set) var captureState: ScarecrowSpeechCaptureState = .idle
@@ -424,6 +487,8 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     private let outputURL: URL
     private let incompleteURL: URL
     private let resumesExistingCapture: Bool
+    private let audioSession: any ScarecrowAudioSession
+    private let analyzerFactory: ScarecrowSpeechAnalyzerFactory
     private let engine = AVAudioEngine()
     /// Floor for the handoff slots, independent of what the session reports.
     ///
@@ -438,7 +503,7 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     private let transcriptStore = ScarecrowSpeechTranscriptStore()
     private let lifecycle = ScarecrowSpeechLifecycle()
     private var worker: ScarecrowAudioWorker?
-    private var analyzer: SpeechAnalyzer?
+    private var analyzer: (any ScarecrowSpeechAnalyzing)?
     private var transcriber: SpeechTranscriber?
     private var analysisTask: Task<Void, Never>?
     private var resultTask: Task<Void, Never>?
@@ -452,6 +517,22 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
         outputURL = url
         incompleteURL = url.appendingPathExtension("incomplete")
         self.resumesExistingCapture = resumesExistingCapture
+        audioSession = ScarecrowSystemAudioSession()
+        analyzerFactory = { ScarecrowSystemSpeechAnalyzer(modules: $0) }
+        super.init()
+    }
+
+    init(
+        url: URL,
+        resumesExistingCapture: Bool = false,
+        audioSession: any ScarecrowAudioSession,
+        analyzerFactory: @escaping ScarecrowSpeechAnalyzerFactory
+    ) {
+        outputURL = url
+        incompleteURL = url.appendingPathExtension("incomplete")
+        self.resumesExistingCapture = resumesExistingCapture
+        self.audioSession = audioSession
+        self.analyzerFactory = analyzerFactory
         super.init()
     }
 
@@ -549,6 +630,14 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     /// result before reporting that the capture is ready to package.
     public func close() async -> ScarecrowSpeechCloseOutcome {
         guard let capturedAudioRange = stopMicrophoneAndCloseAudio() else { return .complete }
+        return await close(capturedAudioRange: capturedAudioRange)
+    }
+
+    /// Completes the speech half of close after the microphone and durable WAV
+    /// have independently acknowledged shutdown.
+    func close(
+        capturedAudioRange: ScarecrowSpeechAudioRange
+    ) async -> ScarecrowSpeechCloseOutcome {
         let speechAcknowledgement: ScarecrowSpeechCloseOutcome.SpeechAcknowledgement
         if let analyzer {
             do {
@@ -590,8 +679,12 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
         currentWorker?.finish(clearingMarkerAt: incompleteURL)
         let capturedAudioRange = currentWorker?.capturedAudioRange()
         worker = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        deactivateAudioSession()
         return capturedAudioRange
+    }
+
+    func deactivateAudioSession() {
+        try? audioSession.deactivate()
     }
 
     private func finishClose(_ speechAcknowledgement: ScarecrowSpeechCloseOutcome.SpeechAcknowledgement) {
@@ -606,21 +699,18 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
         }
     }
 
-    private func configureSession() throws {
-        let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.record, mode: .measurement, options: [])
+    func configureSession() throws {
+        try audioSession.activateForRecording()
         // Ask for a delivery size rather than discovering one. The system
         // default is roughly 0.1s, which is 4800 frames at 48 kHz; asking for
         // 20ms brings the callback close to the tap's requested 1024. This is
         // a preference, not a contract, which is why the handoff is also sized
         // from what the session actually reports below.
-        try? session.setPreferredIOBufferDuration(0.02)
-        try session.setActive(true)
         ScarecrowLog.shared.info(
             ScarecrowLogCategory.audio,
-            "session active rate=\(session.sampleRate) inputs=\(session.inputNumberOfChannels)"
-                + " ioBuffer=\(session.ioBufferDuration)s"
-                + " route=\(session.currentRoute.inputs.map(\.portType.rawValue).joined(separator: ","))"
+            "session active rate=\(audioSession.sampleRate) inputs=\(audioSession.inputNumberOfChannels)"
+                + " ioBuffer=\(audioSession.ioBufferDuration)s"
+                + " route=\(audioSession.currentInputPortTypes.joined(separator: ","))"
         )
     }
 
@@ -632,7 +722,7 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
         // IO buffer duration. Size the slots from what the session actually
         // reports, with headroom, so a route change to a longer buffer or a
         // higher rate cannot silently start dropping every callback again.
-        let session = AVAudioSession.sharedInstance()
+        let session = audioSession
         let expectedFrames = Int((session.ioBufferDuration * format.sampleRate).rounded(.up))
         handoff.reserve(
             frames: max(ScarecrowSpeechEngine.minimumTapFrames, expectedFrames * 2),
@@ -688,7 +778,7 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
         onModelState?(.checking)
         let transcriber = SpeechTranscriber(locale: .current, preset: .timeIndexedProgressiveTranscription)
         self.transcriber = transcriber
-        analysisTask = Task { [weak self, transcriber] in
+        analysisTask = Task { @MainActor [weak self, transcriber] in
             guard let self else { return }
             let modules: [any SpeechModule] = [transcriber]
             switch await AssetInventory.status(forModules: modules) {
@@ -706,8 +796,7 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
             @unknown default:
                 self.publishModelState(.unavailable(message: "On-device transcription status is unknown.")); return
             }
-            let analyzer = SpeechAnalyzer(modules: modules)
-            self.analyzer = analyzer
+            let analyzer = self.makeAnalyzer(modules: modules)
             do {
                 try await analyzer.prepareToAnalyze(in: AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: false))
                 self.analyzerInputIsAvailable = true
@@ -723,6 +812,13 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
                 self.fail("Transcription could not start: \(error.localizedDescription)")
             }
         }
+    }
+
+    @discardableResult
+    func makeAnalyzer(modules: [any SpeechModule]) -> any ScarecrowSpeechAnalyzing {
+        let analyzer = analyzerFactory(modules)
+        self.analyzer = analyzer
+        return analyzer
     }
 
     private func reportInstallProgress(_ progress: Progress) {
