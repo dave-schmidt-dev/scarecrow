@@ -80,7 +80,7 @@ scarecrow_wait_for_bundle_exit() {
   [[ -z "$(scarecrow_running_bundle_pids "$identifier")" ]]
 }
 
-# Hide a trashed bundle's identity while retaining all of its contents for recovery.
+# Hide a quarantined bundle's identity while retaining all of its contents for recovery.
 scarecrow_disable_bundle_metadata() {
   local plist="$1/Contents/Info.plist"
   local disabled="$1/Contents/Info.plist.scarecrow-disabled"
@@ -101,74 +101,28 @@ scarecrow_restore_bundle_metadata() {
   fi
 }
 
-# Move one bundle to Trash without overwriting an existing Trash item.
-scarecrow_move_bundle_to_trash() {
-  local app="$1" trash_dir="$2" destination basename stem suffix=0
-  SCARECROW_TRASHED_PATH=''
-  mkdir -p "$trash_dir" || return 1
+# Move one bundle to the repository-local quarantine without overwriting an
+# existing quarantine item. The non-.app name and disabled metadata keep the
+# recoverable directory from being launchable or identified by LaunchServices.
+scarecrow_move_bundle_to_quarantine() {
+  local app="$1" quarantine_dir="$2" destination basename stem suffix=0
+  SCARECROW_QUARANTINED_PATH=''
+  mkdir -p "$quarantine_dir" || return 1
   basename="$(basename "$app")"
   stem="${basename//.app/}"
-  destination="$trash_dir/$stem.scarecrow-bundle"
+  destination="$quarantine_dir/$stem.scarecrow-bundle"
   while [[ -e "$destination" ]]; do
     suffix=$((suffix + 1))
-    destination="$trash_dir/$stem.scarecrow-bundle.$suffix"
+    destination="$quarantine_dir/$stem.scarecrow-bundle.$suffix"
   done
   mv "$app" "$destination" || return 1
   scarecrow_disable_bundle_metadata "$destination" || return 1
-  SCARECROW_TRASHED_PATH="$destination"
+  SCARECROW_QUARANTINED_PATH="$destination"
 }
 
-# Rename exact-identifier app bundles already in Trash so LaunchServices no
-# longer treats the recoverable directories as launchable applications.
-scarecrow_neutralize_trash_bundles() {
-  local trash_dir="$1" identifier="$2" app raw listing failed
-  printf 'install.trash scan=%s\n' "$trash_dir" >&2
-  [[ -d "$trash_dir" ]] || return 0
-  raw="$(mktemp "${TMPDIR:-/tmp}/scarecrow-trash-bundles-raw.XXXXXX")" || return 1
-  listing="$(mktemp "${TMPDIR:-/tmp}/scarecrow-trash-bundles.XXXXXX")" || {
-    rm -f "$raw"
-    return 1
-  }
-  if ! find "$trash_dir" -type d \
-    \( -name '*.app' -o -name '*.app.*' -o -name '*.scarecrow-bundle*' \) \
-    -prune -print >"$raw" 2>/dev/null; then
-    rm -f "$raw" "$listing"
-    printf 'install.error trash scan-failed root=%s\n' "$trash_dir" >&2
-    return 1
-  fi
-  if ! sort "$raw" >"$listing"; then
-    rm -f "$raw" "$listing"
-    return 1
-  fi
-  rm -f "$raw"
-  failed=0
-  while IFS= read -r app; do
-    [[ -n "$app" && -d "$app" ]] || continue
-    if [[ "$(scarecrow_bundle_identifier "$app")" != "$identifier" ]]; then
-      continue
-    fi
-    if [[ "$app" == *.scarecrow-bundle* ]]; then
-      SCARECROW_TRASHED_PATH="$app"
-      scarecrow_disable_bundle_metadata "$app" || {
-        printf 'install.error trash neutralize-failed bundle=%s\n' "$app" >&2
-        failed=1
-        break
-      }
-    elif ! scarecrow_move_bundle_to_trash "$app" "$trash_dir"; then
-      printf 'install.error trash neutralize-failed bundle=%s\n' "$app" >&2
-      failed=1
-      break
-    fi
-    printf 'install.trash neutralized=%s destination=%s\n' \
-      "$app" "$SCARECROW_TRASHED_PATH" >&2
-  done <"$listing"
-  rm -f "$listing"
-  ((failed == 0))
-}
-
-# Move exact-identifier bundles under the supplied roots to Trash, preserving keep.
+# Move exact-identifier bundles under the supplied roots to quarantine, preserving keep.
 scarecrow_prune_duplicate_bundles() {
-  local identifier="$1" keep="$2" trash_dir="$3" root app raw listing failed scan_partial
+  local identifier="$1" keep="$2" quarantine_dir="$3" root app raw listing failed scan_partial
   shift 3
   for root in "$@"; do
     printf 'install.prune scan=%s\n' "$root" >&2
@@ -201,14 +155,14 @@ scarecrow_prune_duplicate_bundles() {
       if [[ "$(scarecrow_bundle_identifier "$app")" != "$identifier" ]]; then
         continue
       fi
-      if ! scarecrow_move_bundle_to_trash "$app" "$trash_dir"; then
-        printf 'install.error prune move-failed root=%s bundle=%s trash=%s\n' \
-          "$root" "$app" "$trash_dir" >&2
+      if ! scarecrow_move_bundle_to_quarantine "$app" "$quarantine_dir"; then
+        printf 'install.error prune move-failed root=%s bundle=%s quarantine=%s\n' \
+          "$root" "$app" "$quarantine_dir" >&2
         failed=1
         break
       fi
-      printf 'install.prune moved=%s trash=%s\n' \
-        "$app" "$SCARECROW_TRASHED_PATH" >&2
+      printf 'install.prune moved=%s quarantine=%s\n' \
+        "$app" "$SCARECROW_QUARANTINED_PATH" >&2
     done <"$listing"
     rm -f "$listing"
     ((failed == 0)) || return 1

@@ -126,7 +126,9 @@ def _installer_env(
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "SCARECROW_APPLICATIONS_DIR": str(applications),
         "SCARECROW_REPOSITORY_ROOT": str(tmp_path / "repo"),
-        "SCARECROW_TRASH_DIR": str(tmp_path / "Trash"),
+        "SCARECROW_MAC_APP_QUARANTINE_DIR": str(
+            tmp_path / "repo/.logs/mac-app-quarantine"
+        ),
         "SCARECROW_DERIVED_DATA_ROOT": str(tmp_path / "DerivedData"),
         "SCARECROW_PRIVATE_TMP_ROOT": str(tmp_path / "private-tmp"),
         "SCARECROW_USER_TEMP_ROOT": str(tmp_path / "user-tmp"),
@@ -136,50 +138,40 @@ def _installer_env(
     }
 
 
-def test_trash_neutralization_preserves_unrelated_items_and_removes_app_suffix(
-    tmp_path: Path,
-) -> None:
-    trash = tmp_path / "Trash"
-    duplicate = trash / "ScarecrowMac.app"
-    numbered_duplicate = trash / "ScarecrowMac.app.1"
-    unrelated = trash / "Other.app"
-    numbered_unrelated = trash / "Other.app.1"
-    _plant_bundle(duplicate)
-    _plant_bundle(numbered_duplicate)
-    _plant_bundle(unrelated, "com.example.other")
-    _plant_bundle(numbered_unrelated, "com.example.other")
+def test_quarantine_retains_recoverable_non_launchable_bundle(tmp_path: Path) -> None:
+    quarantine = tmp_path / "repo/.logs/mac-app-quarantine"
+    first = tmp_path / "one/ScarecrowMac.app"
+    duplicate_name = tmp_path / "two/ScarecrowMac.app"
+    _plant_bundle(first, marker="first")
+    _plant_bundle(duplicate_name, marker="second")
 
     result = _bash(
-        f'source "{LIBRARY}"; scarecrow_neutralize_trash_bundles '
-        f'"{trash}" "{BUNDLE_ID}"'
+        f'source "{LIBRARY}"; '
+        f'scarecrow_move_bundle_to_quarantine "{first}" "{quarantine}"; '
+        f'scarecrow_move_bundle_to_quarantine "{duplicate_name}" "{quarantine}"'
     )
 
     assert result.returncode == 0, result.stderr
-    assert not duplicate.exists()
-    assert not numbered_duplicate.exists()
-    assert unrelated.is_dir()
-    assert numbered_unrelated.is_dir()
-    renamed = [
-        item for item in trash.iterdir() if item not in {unrelated, numbered_unrelated}
-    ]
-    assert {item.name for item in renamed} == {
+    quarantined = sorted(quarantine.iterdir())
+    assert [item.name for item in quarantined] == [
         "ScarecrowMac.scarecrow-bundle",
-        "ScarecrowMac.1.scarecrow-bundle",
-    }
-    assert all(".app" not in item.name for item in renamed)
-    assert all(not (item / "Contents/Info.plist").exists() for item in renamed)
+        "ScarecrowMac.scarecrow-bundle.1",
+    ]
+    assert all(".app" not in item.name for item in quarantined)
+    assert all(not (item / "Contents/Info.plist").exists() for item in quarantined)
     assert all(
-        (item / "Contents/Info.plist.scarecrow-disabled").is_file() for item in renamed
+        (item / "Contents/Info.plist.scarecrow-disabled").is_file()
+        for item in quarantined
     )
-    assert f"install.trash neutralized={duplicate}" in result.stderr
-    assert f"install.trash neutralized={numbered_duplicate}" in result.stderr
 
 
-def test_cleanup_removes_production_identity_from_app_and_neutralized_containers(
+def test_cleanup_removes_production_identity_from_app_and_quarantine_containers(
     tmp_path: Path,
 ) -> None:
     app_bundle = tmp_path / "one/ScarecrowMac.app"
-    neutralized = tmp_path / "Trash/ScarecrowMac.scarecrow-bundle"
+    neutralized = (
+        tmp_path / "repo/.logs/mac-app-quarantine/ScarecrowMac.scarecrow-bundle"
+    )
     unrelated = tmp_path / "Other.app"
     _plant_bundle(app_bundle)
     _plant_bundle(neutralized)
@@ -198,7 +190,7 @@ def test_duplicate_bundle_pruning_preserves_keep_and_unrelated(tmp_path: Path) -
     derived = tmp_path / "DerivedData"
     private_tmp = tmp_path / "private-tmp"
     user_tmp = tmp_path / "user-tmp"
-    trash = tmp_path / "Trash"
+    quarantine = tmp_path / "repo/.logs/mac-app-quarantine"
     keep = private_tmp / "keep/ScarecrowMac.app"
     duplicate_paths = [
         build / "one/ScarecrowMac.app",
@@ -213,7 +205,7 @@ def test_duplicate_bundle_pruning_preserves_keep_and_unrelated(tmp_path: Path) -
 
     result = _bash(
         f'source "{LIBRARY}"; scarecrow_prune_duplicate_bundles '
-        f'"{BUNDLE_ID}" "{keep}" "{trash}" "{build}" "{native_build}" '
+        f'"{BUNDLE_ID}" "{keep}" "{quarantine}" "{build}" "{native_build}" '
         f'"{derived}" '
         f'"{private_tmp}" "{user_tmp}"'
     )
@@ -222,9 +214,11 @@ def test_duplicate_bundle_pruning_preserves_keep_and_unrelated(tmp_path: Path) -
     assert keep.is_dir()
     assert unrelated.is_dir()
     assert all(not path.exists() for path in duplicate_paths)
-    assert len(list(trash.iterdir())) == len(duplicate_paths)
-    assert all(".app" not in item.name for item in trash.iterdir())
-    assert all(not (item / "Contents/Info.plist").exists() for item in trash.iterdir())
+    assert len(list(quarantine.iterdir())) == len(duplicate_paths)
+    assert all(".app" not in item.name for item in quarantine.iterdir())
+    assert all(
+        not (item / "Contents/Info.plist").exists() for item in quarantine.iterdir()
+    )
     assert str(keep) not in result.stderr
     for root in (build, native_build, derived, private_tmp, user_tmp):
         assert f"install.prune scan={root}" in result.stderr
@@ -232,24 +226,24 @@ def test_duplicate_bundle_pruning_preserves_keep_and_unrelated(tmp_path: Path) -
         assert f"install.prune moved={duplicate}" in result.stderr
 
 
-def test_duplicate_bundle_pruning_propagates_trash_failure(tmp_path: Path) -> None:
+def test_duplicate_bundle_pruning_propagates_quarantine_failure(tmp_path: Path) -> None:
     build = tmp_path / "repo/native/build"
     duplicate = build / "product/ScarecrowMac.app"
     keep = tmp_path / "Applications/ScarecrowMac.app"
-    invalid_trash = tmp_path / "not-a-directory"
+    invalid_quarantine = tmp_path / "not-a-directory"
     _plant_bundle(duplicate)
     _plant_bundle(keep)
-    invalid_trash.write_text("occupied", encoding="utf-8")
+    invalid_quarantine.write_text("occupied", encoding="utf-8")
 
     result = _bash(
         f'source "{LIBRARY}"; scarecrow_prune_duplicate_bundles '
-        f'"{BUNDLE_ID}" "{keep}" "{invalid_trash}" "{build}"'
+        f'"{BUNDLE_ID}" "{keep}" "{invalid_quarantine}" "{build}"'
     )
 
     assert result.returncode != 0
     assert duplicate.is_dir()
     assert f"install.error prune move-failed root={build}" in result.stderr
-    assert f"trash={invalid_trash}" in result.stderr
+    assert f"quarantine={invalid_quarantine}" in result.stderr
 
 
 def test_duplicate_prune_reports_prior_move_before_later_failure(
@@ -259,7 +253,7 @@ def test_duplicate_prune_reports_prior_move_before_later_failure(
     first = build / "a-first/ScarecrowMac.app"
     second = build / "z-second/ScarecrowMac.app"
     keep = tmp_path / "Applications/ScarecrowMac.app"
-    trash = tmp_path / "Trash"
+    quarantine = tmp_path / "repo/.logs/mac-app-quarantine"
     _plant_bundle(first)
     _plant_bundle(second)
     _plant_bundle(keep)
@@ -277,7 +271,7 @@ exec /bin/mv "$@"
 
     result = _bash(
         f'source "{LIBRARY}"; scarecrow_prune_duplicate_bundles '
-        f'"{BUNDLE_ID}" "{keep}" "{trash}" "{build}"',
+        f'"{BUNDLE_ID}" "{keep}" "{quarantine}" "{build}"',
         env={"PATH": f"{bin_dir}:{os.environ['PATH']}"},
     )
 
@@ -296,7 +290,7 @@ def test_duplicate_prune_keeps_accessible_results_from_partial_scan(
     build = tmp_path / "build"
     duplicate = build / "accessible/ScarecrowMac.app"
     keep = tmp_path / "Applications/ScarecrowMac.app"
-    trash = tmp_path / "Trash"
+    quarantine = tmp_path / "repo/.logs/mac-app-quarantine"
     _plant_bundle(duplicate)
     _plant_bundle(keep)
     bin_dir = tmp_path / "bin"
@@ -310,7 +304,7 @@ def test_duplicate_prune_keeps_accessible_results_from_partial_scan(
 
     result = _bash(
         f'source "{LIBRARY}"; scarecrow_prune_duplicate_bundles '
-        f'"{BUNDLE_ID}" "{keep}" "{trash}" "{build}"',
+        f'"{BUNDLE_ID}" "{keep}" "{quarantine}" "{build}"',
         env={"PATH": f"{bin_dir}:{os.environ['PATH']}"},
     )
 
@@ -370,6 +364,7 @@ def test_installer_happy_path_replaces_prunes_and_registers_once(
         encoding="utf-8",
     )
     env = _installer_env(tmp_path, applications, ls_state)
+    env.pop("SCARECROW_MAC_APP_QUARANTINE_DIR")
 
     result = subprocess.run(
         [str(INSTALLER), "--candidate", str(candidate), "--replace"],
@@ -385,27 +380,26 @@ def test_installer_happy_path_replaces_prunes_and_registers_once(
     assert not candidate.exists()
     assert not derived_duplicate.exists()
     assert not user_tmp_duplicate.exists()
-    trashed_markers = {
-        path.read_text(encoding="utf-8")
-        for path in (tmp_path / "Trash").rglob("build-marker")
+    quarantine = tmp_path / "repo/.logs/mac-app-quarantine"
+    quarantined_markers = {
+        path.read_text(encoding="utf-8") for path in quarantine.rglob("build-marker")
     }
     assert {
         "old-target",
         "candidate",
         "derived-duplicate",
         "user-tmp-duplicate",
-    } <= trashed_markers
-    assert all(".app" not in item.name for item in (tmp_path / "Trash").iterdir())
+    } <= quarantined_markers
+    assert all(".app" not in item.name for item in quarantine.iterdir())
     assert all(
-        not (item / "Contents/Info.plist").exists()
-        for item in (tmp_path / "Trash").iterdir()
+        not (item / "Contents/Info.plist").exists() for item in quarantine.iterdir()
     )
     assert "install.copy stage-candidate" in result.stderr
     assert f"install.prune scan={tmp_path / 'DerivedData'}" in result.stderr
     assert f"install.prune moved={derived_duplicate}" in result.stderr
     assert "install.register verify-exactly-one" in result.stderr
     assert "install.neutralize previous-target" in result.stderr
-    assert "install.trash previous-target" in result.stderr
+    assert "install.quarantine previous-target" in result.stderr
     assert f"install.complete path={target}" in result.stderr
     assert result.stdout == ""
 

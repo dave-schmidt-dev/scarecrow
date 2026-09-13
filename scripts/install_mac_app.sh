@@ -9,7 +9,7 @@ bundle_id='com.zerodelta.scarecrow.mac'
 applications_dir="${SCARECROW_APPLICATIONS_DIR:-/Applications}"
 repository_root="${SCARECROW_REPOSITORY_ROOT:-$repo_root}"
 target="$applications_dir/ScarecrowMac.app"
-trash_dir="${SCARECROW_TRASH_DIR:-$HOME/.Trash}"
+quarantine_dir="${SCARECROW_MAC_APP_QUARANTINE_DIR:-$repository_root/.logs/mac-app-quarantine}"
 derived_data_root="${SCARECROW_DERIVED_DATA_ROOT:-$HOME/Library/Developer/Xcode/DerivedData}"
 private_tmp_root="${SCARECROW_PRIVATE_TMP_ROOT:-/private/tmp}"
 user_tmp_root="${SCARECROW_USER_TEMP_ROOT:-$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)}"
@@ -126,15 +126,15 @@ install_complete=0
 target_installed=0
 backup_metadata_disabled=0
 cleanup() {
-  [[ ! -e "$staging" ]] || scarecrow_move_bundle_to_trash "$staging" "$trash_dir" >/dev/null 2>&1 || true
+  [[ ! -e "$staging" ]] || scarecrow_move_bundle_to_quarantine "$staging" "$quarantine_dir" >/dev/null 2>&1 || true
   if [[ -e "$backup" && "$install_complete" -eq 0 ]]; then
     if [[ "$backup_metadata_disabled" -eq 1 ]]; then
       scarecrow_restore_bundle_metadata "$backup" >/dev/null 2>&1 || true
     fi
-    [[ ! -e "$target" ]] || scarecrow_move_bundle_to_trash "$target" "$trash_dir" >/dev/null 2>&1 || true
+    [[ ! -e "$target" ]] || scarecrow_move_bundle_to_quarantine "$target" "$quarantine_dir" >/dev/null 2>&1 || true
     mv "$backup" "$target" 2>/dev/null || true
   elif [[ "$target_installed" -eq 1 && "$install_complete" -eq 0 && -e "$target" ]]; then
-    scarecrow_move_bundle_to_trash "$target" "$trash_dir" >/dev/null 2>&1 || true
+    scarecrow_move_bundle_to_quarantine "$target" "$quarantine_dir" >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
@@ -159,10 +159,6 @@ codesign --verify --deep --strict "$target" >/dev/null 2>&1 || {
   status 'install.error installed app failed strict signature verification'
   exit 1
 }
-scarecrow_neutralize_trash_bundles "$trash_dir" "$bundle_id" || {
-  status 'install.error could not neutralize existing Trash bundles'
-  exit 1
-}
 prune_roots=(
   "$repository_root/build"
   "$repository_root/.build"
@@ -173,8 +169,8 @@ prune_roots=(
 )
 [[ -z "$user_tmp_root" ]] || prune_roots+=("$user_tmp_root")
 if ! scarecrow_prune_duplicate_bundles \
-  "$bundle_id" "$target" "$trash_dir" "${prune_roots[@]}"; then
-  status 'install.error could not move every duplicate bundle to Trash'
+  "$bundle_id" "$target" "$quarantine_dir" "${prune_roots[@]}"; then
+  status 'install.error could not quarantine every duplicate bundle'
   exit 1
 fi
 
@@ -210,8 +206,8 @@ if ((${#registered[@]} != 1)) || ! scarecrow_same_path "${registered[0]:-}" "$ta
 fi
 
 if [[ -e "$backup" ]]; then
-  status 'install.trash previous-target'
-  scarecrow_move_bundle_to_trash "$backup" "$trash_dir" >/dev/null
+  status 'install.quarantine previous-target'
+  scarecrow_move_bundle_to_quarantine "$backup" "$quarantine_dir" >/dev/null
 fi
 install_complete=1
 trap - EXIT
