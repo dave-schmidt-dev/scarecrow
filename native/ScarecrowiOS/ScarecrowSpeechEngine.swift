@@ -346,6 +346,7 @@ final class ScarecrowWAVWriter: @unchecked Sendable {
     private let url: URL
     private var handle: FileHandle?
     private var pcmByteCount: UInt32 = 0
+    private(set) var preexistingSampleCount = 0
 
     init(url: URL) { self.url = url }
 
@@ -355,11 +356,14 @@ final class ScarecrowWAVWriter: @unchecked Sendable {
             let length = (attributes[.size] as? NSNumber)?.uint32Value ?? 0
             guard length >= 44 else { throw CocoaError(.fileReadCorruptFile) }
             pcmByteCount = length - 44
+            preexistingSampleCount = Int(pcmByteCount) / MemoryLayout<Int16>.size
             let handle = try FileHandle(forUpdating: url)
             try handle.seekToEnd()
             self.handle = handle
             return
         }
+        pcmByteCount = 0
+        preexistingSampleCount = 0
         FileManager.default.createFile(atPath: url.path, contents: nil)
         let handle = try FileHandle(forWritingTo: url)
         self.handle = handle

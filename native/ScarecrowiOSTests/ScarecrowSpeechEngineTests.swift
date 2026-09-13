@@ -324,6 +324,45 @@ final class ScarecrowSpeechEngineTests: XCTestCase {
         XCTAssertGreaterThan(contents.count, 44, "Converted 16 kHz samples must reach the WAV data chunk.")
     }
 
+    func testRecoveredWAVRangeIncludesPreexistingAndNewAudioDurations() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let wav = directory.appendingPathComponent("capture.wav")
+        let marker = wav.appendingPathExtension("incomplete")
+        try Data("capture in progress\n".utf8).write(to: marker)
+        let writer = ScarecrowWAVWriter(url: wav)
+        try writer.open()
+        XCTAssertEqual(writer.preexistingSampleCount, 0)
+        let recoveredSamples = [Int16](repeating: 1, count: 24_000)
+        try recoveredSamples.withUnsafeBufferPointer { try writer.append($0) }
+        try writer.closeDurably()
+
+        let resumedWriter = ScarecrowWAVWriter(url: wav)
+        try resumedWriter.open(resuming: true)
+        XCTAssertEqual(resumedWriter.preexistingSampleCount, 24_000)
+        let handoff = ScarecrowPCMBufferHandoff()
+        let appended = expectation(description: "resumed audio appended")
+        let worker = ScarecrowAudioWorker(
+            handoff: handoff,
+            counters: ScarecrowTapCounters(),
+            onPeak: { _ in appended.fulfill() },
+            onFailure: { _ in })
+        worker.start(writer: resumedWriter)
+
+        XCTAssertEqual(worker.capturedAudioRange().startSeconds, 1.5, accuracy: 0.001)
+
+        let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 160)!
+        buffer.frameLength = 160
+        for index in 0..<160 { buffer.floatChannelData![0][index] = 0.5 }
+        XCTAssertNil(handoff.copyFromTap(buffer))
+
+        await fulfillment(of: [appended], timeout: 5)
+        XCTAssertEqual(worker.capturedAudioRange().endSeconds, 1.51, accuracy: 0.001)
+        worker.finish(clearingMarkerAt: marker)
+    }
+
     /// The stream continuation must be installed synchronously before the
     /// immediate drain timer can consume the first handoff frame. The same
     /// converted samples are both appended to the WAV and yielded to analysis.

@@ -322,6 +322,37 @@ final class ScarecrowiOSTests: XCTestCase {
         }
     }
 
+    final class RecoveredRecorder: ScarecrowiOSLiveAudioRecording {
+        private(set) var isRecording = false
+        private let url: URL
+        private let marker: URL
+        var onTranscripts: (@Sendable ([ScarecrowSpeechTranscript]) -> Void)?
+        var onPeak: (@Sendable (Double) -> Void)?
+
+        init(url: URL) {
+            self.url = url
+            marker = url.appendingPathExtension("incomplete")
+        }
+
+        func start() throws { isRecording = true }
+        func pause() {}
+        func resume() throws {}
+
+        func stop() {
+            isRecording = false
+        }
+
+        func close() async -> ScarecrowSpeechCloseOutcome {
+            isRecording = false
+            let handle = try? FileHandle(forWritingTo: url)
+            try? handle?.seekToEnd()
+            try? handle?.write(contentsOf: Data([5, 6, 7, 8]))
+            try? handle?.close()
+            try? FileManager.default.removeItem(at: marker)
+            return .complete
+        }
+    }
+
     final class RecorderFactory: ScarecrowiOSAudioRecorderProviding {
         private(set) var lastRecorder: Recorder?
         private let writesAudio: Bool
@@ -515,6 +546,10 @@ final class ScarecrowiOSTests: XCTestCase {
                 details: details,
                 isIncomplete: isIncomplete)
         }
+
+        func recordingAssetURL(sessionID: String) async throws -> URL {
+            try await library.validatedAssetURL(for: sessionID)
+        }
     }
 
     private func makeModel(
@@ -625,6 +660,43 @@ final class ScarecrowiOSTests: XCTestCase {
         XCTAssertTrue(records.isEmpty)
         XCTAssertTrue(model.recordings.isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: captureURL.path))
+    }
+
+    func testLaunchRecoveryResumeStopsIntoOneValidatedLibraryRecordAtCurrentClock() async throws {
+        let directory = try makeRecoveryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sessionID = UUID().uuidString.lowercased()
+        let captureURL = try makeIncompleteCapture(in: directory, sessionID: sessionID)
+        let uploader = RecordingLibraryUploader(
+            libraryDirectory: directory.appendingPathComponent("RecordingLibrary", isDirectory: true))
+        let recoveredRecorder = RecoveredRecorder(url: captureURL)
+        var now = Date(timeIntervalSince1970: 10_000)
+        let model = ScarecrowiOSViewModel(
+            account: Account(.available),
+            microphone: Microphone(.authorized),
+            recorderFactory: RecorderFactory(),
+            uploader: uploader,
+            fileDirectory: directory,
+            dateProvider: { now },
+            recoveredRecorderProvider: { _ in recoveredRecorder })
+
+        model.discoverIncompleteCaptureAtLaunch()
+        await model.recoverIncompleteCapture(.resume)
+        XCTAssertEqual(model.elapsedSeconds, 0, accuracy: 0.001)
+        let uncommittedRecords = try await uploader.recordingLibraryRecords() ?? []
+        XCTAssertTrue(uncommittedRecords.isEmpty)
+
+        now = now.addingTimeInterval(3.25)
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(model.elapsedSeconds, 3.25, accuracy: 0.001)
+        await model.stopRecordingAndUpload()
+
+        let libraryRecords = try await uploader.recordingLibraryRecords()
+        let records = try XCTUnwrap(libraryRecords)
+        XCTAssertEqual(records.map(\.sessionID), [sessionID])
+        let validatedAssetURL = try await uploader.recordingAssetURL(sessionID: sessionID)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: validatedAssetURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: captureURL.appendingPathExtension("incomplete").path))
     }
 
     private func makeRecoveryDirectory() throws -> URL {

@@ -61,6 +61,7 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
     private var converter: AVAudioConverter?
     private var convertedFrames = 0
     private var writtenSamples = 0
+    private var preexistingSamples = 0
     private var drainTicks = 0
     private var analysisInput: AsyncStream<AnalyzerInput>.Continuation?
     /// Touched only by the owning engine, on the main actor.
@@ -85,6 +86,7 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
             self.writer = writer
             self.convertedFrames = 0
             self.writtenSamples = 0
+            self.preexistingSamples = writer.preexistingSampleCount
             self.drainTicks = 0
         }
         counters.reset()
@@ -107,7 +109,10 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
     /// durably converted. It remains meaningful for a zero-length capture.
     func capturedAudioRange() -> ScarecrowSpeechAudioRange {
         queue.sync {
-            .init(startSeconds: 0, endSeconds: Double(writtenSamples) / 16_000)
+            let startSeconds = Double(preexistingSamples) / 16_000
+            return .init(
+                startSeconds: startSeconds,
+                endSeconds: startSeconds + Double(writtenSamples) / 16_000)
         }
     }
 
