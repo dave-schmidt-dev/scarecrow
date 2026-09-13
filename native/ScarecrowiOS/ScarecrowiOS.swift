@@ -1084,9 +1084,12 @@ public final class LiveScarecrowiOSAudioRecorderProvider: ScarecrowiOSAudioRecor
 
 @MainActor
 public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUploadProviding {
-    private let outbox: ScarecrowOutbox
+    private let outbox: ScarecrowOutbox?
     private let recordingLibrary: ScarecrowRecordingLibrary
-    private var isPrepared = false
+    private let startRecordingLibrary: @Sendable () async throws -> Void
+    private let startOutbox: @Sendable () async throws -> Void
+    private var isRecordingLibraryPrepared = false
+    private var isOutboxPrepared = false
 
     public init(
         container: CKContainer = CKContainer(identifier: "iCloud.com.zerodelta.scarecrow.ios"),
@@ -1098,23 +1101,36 @@ public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUp
         let resolvedOutboxDirectory = outboxDirectory ?? scarecrowDirectory
             .appendingPathComponent("Outbox", isDirectory: true)
         let keychain = ScarecrowNearbyKeychain(service: "com.zerodelta.scarecrow.ios.nearby")
-        recordingLibrary = ScarecrowRecordingLibrary(
+        let recordingLibrary = ScarecrowRecordingLibrary(
             libraryDirectory: resolvedOutboxDirectory.deletingLastPathComponent()
                 .appendingPathComponent("RecordingLibrary", isDirectory: true),
             migratingOutboxDirectory: resolvedOutboxDirectory)
-        outbox = ScarecrowOutbox(
+        let outbox = ScarecrowOutbox(
             outboxDirectory: resolvedOutboxDirectory,
             transport: ScarecrowCloudKitDatabase(database: container.privateCloudDatabase),
             connectivity: ScarecrowNetworkConnectivityProvider(),
             nearbySender: ScarecrowKeychainNearbySender(keychain: keychain),
             recordingLibrary: recordingLibrary)
+        self.recordingLibrary = recordingLibrary
+        self.outbox = outbox
+        startRecordingLibrary = { try await recordingLibrary.start() }
+        startOutbox = { try await outbox.start() }
+    }
+
+    @_spi(Testing) public init(
+        recordingLibrary: ScarecrowRecordingLibrary,
+        startRecordingLibrary: @escaping @Sendable () async throws -> Void,
+        startOutbox: @escaping @Sendable () async throws -> Void
+    ) {
+        self.recordingLibrary = recordingLibrary
+        self.outbox = nil
+        self.startRecordingLibrary = startRecordingLibrary
+        self.startOutbox = startOutbox
     }
 
     public func prepare() async throws {
-        guard !isPrepared else { return }
-        try await recordingLibrary.start()
-        try await outbox.start()
-        isPrepared = true
+        try await prepareRecordingLibrary()
+        try await prepareOutbox()
     }
 
     public func upload(
@@ -1128,6 +1144,7 @@ public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUp
         onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
     ) async throws -> ScarecrowUploadResult {
         try await prepare()
+        let outbox = try deliveryOutbox()
         _ = try await outbox.journalPackage(
             sessionID: sessionID,
             createdAt: createdAt,
@@ -1138,11 +1155,12 @@ public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUp
 
     public func recordingPackages() async throws -> [ScarecrowOutboxRecord] {
         try await prepare()
+        let outbox = try deliveryOutbox()
         return await outbox.allPackages()
     }
 
     public func recordingLibraryRecords() async throws -> [ScarecrowRecordingLibraryRecord]? {
-        try await prepare()
+        try await prepareRecordingLibrary()
         return await recordingLibrary.allRecords()
     }
 
@@ -1153,7 +1171,7 @@ public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUp
         displayTitle: String?,
         details: String?
     ) async throws {
-        try await prepare()
+        try await prepareRecordingLibrary()
         _ = try await recordingLibrary.commitLocalRecording(
             sessionID: sessionID,
             createdAt: createdAt,
@@ -1179,7 +1197,27 @@ public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUp
         onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
     ) async throws -> ScarecrowUploadResult? {
         try await prepare()
+        let outbox = try deliveryOutbox()
         return try await outbox.deliver(sessionID: sessionID, onProgress: onProgress)
+    }
+
+    private func prepareRecordingLibrary() async throws {
+        guard !isRecordingLibraryPrepared else { return }
+        try await startRecordingLibrary()
+        isRecordingLibraryPrepared = true
+    }
+
+    private func prepareOutbox() async throws {
+        guard !isOutboxPrepared else { return }
+        try await startOutbox()
+        isOutboxPrepared = true
+    }
+
+    private func deliveryOutbox() throws -> ScarecrowOutbox {
+        guard let outbox else {
+            throw ScarecrowOutboxError.storage("Delivery outbox is unavailable")
+        }
+        return outbox
     }
 }
 

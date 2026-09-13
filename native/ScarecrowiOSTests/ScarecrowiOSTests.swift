@@ -560,6 +560,66 @@ final class ScarecrowiOSTests: XCTestCase {
         return captureURL
     }
 
+    func testLocalLibraryCommitSurvivesOutboxStartFailure() async throws {
+        let directory = try makeRecoveryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sessionID = "00000000-0000-4000-8000-000000000201"
+        let audioURL = directory.appendingPathComponent("source.wav")
+        try Data(repeating: 7, count: 128).write(to: audioURL, options: .atomic)
+        let library = ScarecrowRecordingLibrary(
+            libraryDirectory: directory.appendingPathComponent("RecordingLibrary", isDirectory: true))
+        let uploader = LiveScarecrowiOSUploader(
+            recordingLibrary: library,
+            startRecordingLibrary: { try await library.start() },
+            startOutbox: { throw ScarecrowOutboxError.storage("outbox unavailable") })
+
+        do {
+            try await uploader.prepare()
+            XCTFail("delivery preparation must surface the outbox failure")
+        } catch {
+            XCTAssertEqual(error as? ScarecrowOutboxError, .storage("outbox unavailable"))
+        }
+
+        try await uploader.commitRecordingToLibrary(
+            sessionID: sessionID,
+            createdAt: Date(timeIntervalSince1970: 1),
+            audioURL: audioURL,
+            displayTitle: "Offline recording",
+            details: nil)
+
+        let records = await library.allRecords()
+        XCTAssertEqual(records.map(\.sessionID), [sessionID])
+    }
+
+    func testLocalLibraryCommitIsBlockedWhenLibraryStartFails() async throws {
+        let directory = try makeRecoveryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sessionID = "00000000-0000-4000-8000-000000000202"
+        let audioURL = directory.appendingPathComponent("source.wav")
+        try Data(repeating: 7, count: 128).write(to: audioURL, options: .atomic)
+        let library = ScarecrowRecordingLibrary(
+            libraryDirectory: directory.appendingPathComponent("RecordingLibrary", isDirectory: true))
+        let uploader = LiveScarecrowiOSUploader(
+            recordingLibrary: library,
+            startRecordingLibrary: { throw ScarecrowRecordingLibraryError.storage("library unavailable") },
+            startOutbox: {})
+
+        do {
+            try await uploader.commitRecordingToLibrary(
+                sessionID: sessionID,
+                createdAt: Date(timeIntervalSince1970: 1),
+                audioURL: audioURL,
+                displayTitle: nil,
+                details: nil)
+            XCTFail("local commits must not continue after library startup fails")
+        } catch {
+            XCTAssertEqual(error as? ScarecrowRecordingLibraryError, .storage("library unavailable"))
+        }
+
+        let remainingRecords = await library.allRecords()
+        XCTAssertTrue(remainingRecords.isEmpty)
+    }
+
     func testUnavailableAccountAndOfflineDeliveryDoNotBlockLocalRecording() async {
         let uploader = Uploader(.failOnce)
         let (model, _, directory) = makeModel(accountState: .unavailable, uploader: uploader)
