@@ -4,6 +4,28 @@ import Foundation
 import XCTest
 @_spi(Testing) import ScarecrowiOS
 
+private actor UploadGate {
+    private var heldSessionIDs: Set<String> = []
+    private var continuations: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+    func hold(sessionID: String) {
+        heldSessionIDs.insert(sessionID)
+    }
+
+    func release(sessionID: String) {
+        heldSessionIDs.remove(sessionID)
+        let waiters = continuations.removeValue(forKey: sessionID) ?? []
+        for waiter in waiters { waiter.resume() }
+    }
+
+    func waitIfHeld(sessionID: String) async {
+        guard heldSessionIDs.contains(sessionID) else { return }
+        await withCheckedContinuation { continuation in
+            continuations[sessionID, default: []].append(continuation)
+        }
+    }
+}
+
 @MainActor
 final class ScarecrowiOSTests: XCTestCase {
     final class PairingClient: ScarecrowNearbyPairing, @unchecked Sendable {
@@ -151,7 +173,7 @@ final class ScarecrowiOSTests: XCTestCase {
     func testIdleCaptureGuideLeavesTheViewportWhenCaptureStarts() {
         XCTAssertTrue(ScarecrowiOSContentView.showsIdleCaptureGuide(for: .idle))
         XCTAssertFalse(ScarecrowiOSContentView.showsIdleCaptureGuide(for: .recording))
-        XCTAssertFalse(ScarecrowiOSContentView.showsIdleCaptureGuide(for: .uploading))
+        XCTAssertFalse(ScarecrowiOSContentView.showsIdleCaptureGuide(for: .failure(message: "Capture failed")))
     }
 
     func testIdleCaptureGuideUsesViewportFillingResponsiveLargeType() throws {
@@ -329,8 +351,18 @@ final class ScarecrowiOSTests: XCTestCase {
         private(set) var persistedRetrySessionIDs: [String] = []
         private(set) var calls: [(sessionID: String, byteCount: Int64, digest: String, recorderWasClosed: Bool, events: ScarecrowEventsAsset?)] = []
         private(set) var progressPhases: [ScarecrowProgress.Phase] = []
+        private(set) var completedUploadSessionIDs: [String] = []
+        private let uploadGate = UploadGate()
 
         init(_ behavior: Behavior) { self.behavior = behavior }
+
+        func holdUpload(sessionID: String) async {
+            await uploadGate.hold(sessionID: sessionID)
+        }
+
+        func releaseUpload(sessionID: String) async {
+            await uploadGate.release(sessionID: sessionID)
+        }
 
         func prepare() async throws {
             prepareCount += 1
@@ -349,6 +381,7 @@ final class ScarecrowiOSTests: XCTestCase {
             let data = try Data(contentsOf: audioURL)
             let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
             calls.append((sessionID, byteCount, audioSHA256, true, eventsAsset))
+            await uploadGate.waitIfHeld(sessionID: sessionID)
             let phases = ScarecrowiOSTests.expectedProgressPhases
             for phase in phases {
                 progressPhases.append(phase)
@@ -360,10 +393,12 @@ final class ScarecrowiOSTests: XCTestCase {
             }
             if behavior == .failOnce {
                 behavior = .succeed
+                completedUploadSessionIDs.append(sessionID)
                 throw ScarecrowCloudError.transport("offline")
             }
             XCTAssertEqual(Int64(data.count), byteCount)
             XCTAssertEqual(actual, audioSHA256)
+            completedUploadSessionIDs.append(sessionID)
             return .init(
                 sessionID: sessionID,
                 manifestDigest: actual,
@@ -662,12 +697,15 @@ final class ScarecrowiOSTests: XCTestCase {
         await model.refreshPreflight()
         model.startRecording()
         await model.stopRecordingAndUpload()
+        await waitForDeliveryToFinish(on: model)
         account.state = .unavailable
         await model.refreshPreflight()
         await model.retryUpload()
 
         XCTAssertEqual(uploader.calls.count, 1)
-        XCTAssertEqual(model.captureState, .failure(message: "Sign in to iCloud before retrying this upload."))
+        XCTAssertEqual(
+            model.deliveryState,
+            .failure(sessionID: "stable-session", message: "Sign in to iCloud before retrying this upload."))
         XCTAssertTrue(model.canRetry)
     }
 
@@ -688,12 +726,132 @@ final class ScarecrowiOSTests: XCTestCase {
         model.startRecording()
         XCTAssertEqual(model.captureState, .recording)
         await model.stopRecordingAndUpload()
+        await waitForDeliveryToFinish(on: model)
         XCTAssertEqual(factory.lastRecorder?.stopCount, 1)
         XCTAssertFalse(factory.lastRecorder?.isRecording ?? true)
-        XCTAssertEqual(model.captureState, .success(sessionID: "stable-session"))
+        XCTAssertEqual(model.deliveryState, .success(sessionID: "stable-session"))
         XCTAssertEqual(uploader.calls.count, 1)
         XCTAssertEqual(uploader.calls.first?.sessionID, "stable-session")
         XCTAssertEqual(model.progress?.message, "Transferred directly to the paired Mac")
+    }
+
+    func testNewRecordingCanStartWhilePriorUploadIsStalled() async {
+        let uploader = Uploader(.succeed)
+        await uploader.holdUpload(sessionID: "session-a")
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scarecrow-ios-delivery-overlap-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sessionIDs = ["session-a", "session-b"]
+        var nextSessionIndex = 0
+        let model = ScarecrowiOSViewModel(
+            account: Account(.available),
+            microphone: Microphone(.authorized),
+            recorderFactory: RecorderFactory(),
+            uploader: uploader,
+            fileDirectory: directory,
+            sessionIDProvider: {
+                defer { nextSessionIndex += 1 }
+                return sessionIDs[nextSessionIndex]
+            })
+
+        await model.refreshPreflight()
+        model.startRecording()
+        await model.stopRecordingAndUpload()
+        for _ in 0..<100 where uploader.calls.isEmpty { await Task.yield() }
+        XCTAssertEqual(uploader.calls.map(\.sessionID), ["session-a"])
+        XCTAssertEqual(model.captureState, .idle)
+
+        model.startRecording()
+        XCTAssertEqual(model.captureState, .recording)
+        await uploader.releaseUpload(sessionID: "session-a")
+    }
+
+    func testLateSuccessfulUploadIsFencedFromNewCaptureState() async {
+        let uploader = Uploader(.succeed)
+        await uploader.holdUpload(sessionID: "session-a")
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scarecrow-ios-delivery-success-fence-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sessionIDs = ["session-a", "session-b"]
+        var nextSessionIndex = 0
+        let model = ScarecrowiOSViewModel(
+            account: Account(.available),
+            microphone: Microphone(.authorized),
+            recorderFactory: RecorderFactory(),
+            uploader: uploader,
+            fileDirectory: directory,
+            sessionIDProvider: {
+                defer { nextSessionIndex += 1 }
+                return sessionIDs[nextSessionIndex]
+            })
+
+        await model.refreshPreflight()
+        model.startRecording()
+        await model.stopRecordingAndUpload()
+        for _ in 0..<100 where uploader.calls.isEmpty { await Task.yield() }
+        model.startRecording()
+        let refreshCountBeforeRelease = uploader.recordingPackagesCount
+        await uploader.releaseUpload(sessionID: "session-a")
+        await waitForStaleUploadResolution(
+            sessionID: "session-a",
+            uploader: uploader,
+            refreshCountBeforeRelease: refreshCountBeforeRelease)
+
+        XCTAssertEqual(model.captureState, .recording)
+        XCTAssertEqual(model.deliveryState, .idle)
+    }
+
+    func testLateFailedUploadIsFencedFromNewCaptureState() async {
+        let uploader = Uploader(.failOnce)
+        await uploader.holdUpload(sessionID: "session-a")
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scarecrow-ios-delivery-failure-fence-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sessionIDs = ["session-a", "session-b"]
+        var nextSessionIndex = 0
+        let model = ScarecrowiOSViewModel(
+            account: Account(.available),
+            microphone: Microphone(.authorized),
+            recorderFactory: RecorderFactory(),
+            uploader: uploader,
+            fileDirectory: directory,
+            sessionIDProvider: {
+                defer { nextSessionIndex += 1 }
+                return sessionIDs[nextSessionIndex]
+            })
+
+        await model.refreshPreflight()
+        model.startRecording()
+        await model.stopRecordingAndUpload()
+        for _ in 0..<100 where uploader.calls.isEmpty { await Task.yield() }
+        model.startRecording()
+        let refreshCountBeforeRelease = uploader.recordingPackagesCount
+        await uploader.releaseUpload(sessionID: "session-a")
+        await waitForStaleUploadResolution(
+            sessionID: "session-a",
+            uploader: uploader,
+            refreshCountBeforeRelease: refreshCountBeforeRelease)
+
+        XCTAssertEqual(model.captureState, .recording)
+        XCTAssertEqual(model.deliveryState, .idle)
+    }
+
+    func testRefreshForNewCaptureResetsCaptureStateToIdle() async {
+        let uploader = Uploader(.succeed)
+        let (model, _, directory) = makeModel(uploader: uploader)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await model.refreshPreflight()
+        model.startRecording()
+        await model.stopRecordingAndUpload()
+        await waitForDeliveryToFinish(on: model)
+        XCTAssertEqual(model.deliveryState, .success(sessionID: "stable-session"))
+
+        model.refreshForNewCapture()
+
+        XCTAssertEqual(model.captureState, .idle)
     }
 
     func testRetryUsesStableSessionIDAndSurfacesProgress() async {
@@ -703,10 +861,12 @@ final class ScarecrowiOSTests: XCTestCase {
         await model.refreshPreflight()
         model.startRecording()
         await model.stopRecordingAndUpload()
+        await waitForDeliveryToFinish(on: model)
         XCTAssertTrue(model.canRetry)
         XCTAssertEqual(model.progress?.phase, .complete)
         await model.retryUpload()
-        XCTAssertEqual(model.captureState, .success(sessionID: "stable-session"))
+        await waitForDeliveryToFinish(on: model)
+        XCTAssertEqual(model.deliveryState, .success(sessionID: "stable-session"))
         XCTAssertEqual(uploader.calls.map(\.sessionID), ["stable-session", "stable-session"])
         XCTAssertEqual(uploader.progressPhases, Self.expectedProgressPhases + Self.expectedProgressPhases)
     }
@@ -754,10 +914,11 @@ final class ScarecrowiOSTests: XCTestCase {
 
         XCTAssertGreaterThan(model.elapsedSeconds, 30)
         await model.stopRecordingAndUpload()
+        await waitForDeliveryToFinish(on: model)
 
         XCTAssertGreaterThan(model.elapsedSeconds, 30)
         XCTAssertEqual(factory.lastRecorder?.stopCount, 1)
-        XCTAssertEqual(model.captureState, .success(sessionID: "stable-session"))
+        XCTAssertEqual(model.deliveryState, .success(sessionID: "stable-session"))
         XCTAssertNil(model.errorMessage)
         XCTAssertEqual(uploader.calls.count, 1)
     }
@@ -828,7 +989,8 @@ final class ScarecrowiOSTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(250))
         XCTAssertEqual(model.elapsedSeconds, 14.75, accuracy: 0.001)
         await model.stopRecordingAndUpload()
-        XCTAssertEqual(model.captureState, .success(sessionID: "pause-time-session"))
+        await waitForDeliveryToFinish(on: model)
+        XCTAssertEqual(model.deliveryState, .success(sessionID: "pause-time-session"))
     }
 
     func testFinalSpokenCommandsApplyOnceAndAreHiddenFromDisplay() async throws {
@@ -903,6 +1065,7 @@ final class ScarecrowiOSTests: XCTestCase {
         XCTAssertEqual(model.annotationSpeakerHints, "Alice\nBob")
 
         await model.stopRecordingAndUpload()
+        await waitForDeliveryToFinish(on: model)
 
         let events = try XCTUnwrap(uploader.calls.first?.events?.events)
         XCTAssertEqual(events.map(\.kind), [
@@ -928,6 +1091,7 @@ final class ScarecrowiOSTests: XCTestCase {
         populateDrafts(on: uploadModel)
         uploadModel.startRecording()
         await uploadModel.stopRecordingAndUpload()
+        await waitForDeliveryToFinish(on: uploadModel)
         assertDraftsAreRetained(on: uploadModel)
     }
 
@@ -980,6 +1144,25 @@ final class ScarecrowiOSTests: XCTestCase {
         XCTAssertEqual(model.annotationContext, "Client site")
         XCTAssertEqual(model.annotationTasks, "Send summary\n\nArchive audio")
         XCTAssertEqual(model.annotationSpeakerHints, "Alice\nBob")
+    }
+
+    private func waitForDeliveryToFinish(on model: ScarecrowiOSViewModel) async {
+        for _ in 0..<100 {
+            guard case .uploading = model.deliveryState else { return }
+            await Task.yield()
+        }
+    }
+
+    private func waitForStaleUploadResolution(
+        sessionID: String,
+        uploader: Uploader,
+        refreshCountBeforeRelease: Int
+    ) async {
+        for _ in 0..<100 where
+            !uploader.completedUploadSessionIDs.contains(sessionID) ||
+                uploader.recordingPackagesCount == refreshCountBeforeRelease {
+            await Task.yield()
+        }
     }
 
     func testDecibelMeterMakesSpeechVisibleWithoutInflatingSilence() {
@@ -1040,7 +1223,7 @@ final class ScarecrowiOSTests: XCTestCase {
         await model.retryUpload()
 
         XCTAssertEqual(uploader.persistedRetrySessionIDs, [failed.sessionID])
-        XCTAssertEqual(model.captureState, .success(sessionID: failed.sessionID))
+        XCTAssertEqual(model.deliveryState, .success(sessionID: failed.sessionID))
     }
 
     func testRecordingCatalogFailureIsUnavailableRatherThanEmpty() async {
