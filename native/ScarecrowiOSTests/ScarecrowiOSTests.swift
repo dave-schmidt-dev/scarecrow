@@ -337,6 +337,36 @@ final class ScarecrowiOSTests: XCTestCase {
         }
     }
 
+    final class IncompleteRecorder: ScarecrowiOSAudioRecording {
+        private(set) var isRecording = false
+        private let url: URL
+
+        init(url: URL) { self.url = url }
+
+        func start() throws { isRecording = true }
+
+        func stop() { isRecording = false }
+
+        func close() async -> ScarecrowSpeechCloseOutcome {
+            isRecording = false
+            try? Data([82, 73, 70, 70, 1, 2, 3, 4]).write(to: url, options: .atomic)
+            return .init(
+                microphone: .stopped,
+                audio: .durablyClosed,
+                speech: .incomplete(reason: "Analyzer unavailable"))
+        }
+    }
+
+    final class IncompleteRecorderFactory: ScarecrowiOSAudioRecorderProviding {
+        private(set) var recorders: [IncompleteRecorder] = []
+
+        func makeRecorder(at url: URL) throws -> any ScarecrowiOSAudioRecording {
+            let recorder = IncompleteRecorder(url: url)
+            recorders.append(recorder)
+            return recorder
+        }
+    }
+
     final class Uploader: @unchecked Sendable, ScarecrowiOSUploadProviding {
         enum Behavior: Equatable {
             case succeed
@@ -459,13 +489,31 @@ final class ScarecrowiOSTests: XCTestCase {
             displayTitle: String?,
             details: String?
         ) async throws {
+            try await commitRecordingToLibrary(
+                sessionID: sessionID,
+                createdAt: createdAt,
+                audioURL: audioURL,
+                displayTitle: displayTitle,
+                details: details,
+                isIncomplete: false)
+        }
+
+        func commitRecordingToLibrary(
+            sessionID: String,
+            createdAt: Date,
+            audioURL: URL,
+            displayTitle: String?,
+            details: String?,
+            isIncomplete: Bool
+        ) async throws {
             try await library.start()
             _ = try await library.commitLocalRecording(
                 sessionID: sessionID,
                 createdAt: createdAt,
                 audioSourceURL: audioURL,
                 displayTitle: displayTitle,
-                details: details)
+                details: details,
+                isIncomplete: isIncomplete)
         }
     }
 
@@ -620,7 +668,8 @@ final class ScarecrowiOSTests: XCTestCase {
             createdAt: Date(timeIntervalSince1970: 1),
             audioURL: audioURL,
             displayTitle: "Offline recording",
-            details: nil)
+            details: nil,
+            isIncomplete: false)
 
         let records = await library.allRecords()
         XCTAssertEqual(records.map(\.sessionID), [sessionID])
@@ -645,7 +694,8 @@ final class ScarecrowiOSTests: XCTestCase {
                 createdAt: Date(timeIntervalSince1970: 1),
                 audioURL: audioURL,
                 displayTitle: nil,
-                details: nil)
+                details: nil,
+                isIncomplete: false)
             XCTFail("local commits must not continue after library startup fails")
         } catch {
             XCTAssertEqual(error as? ScarecrowRecordingLibraryError, .storage("library unavailable"))
@@ -733,6 +783,49 @@ final class ScarecrowiOSTests: XCTestCase {
         XCTAssertEqual(uploader.calls.count, 1)
         XCTAssertEqual(uploader.calls.first?.sessionID, "stable-session")
         XCTAssertEqual(model.progress?.message, "Transferred directly to the paired Mac")
+    }
+
+    func testIncompleteSpeechStopCommitsAudioAndPermitsAnotherRecording() async throws {
+        let directory = try makeRecoveryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let factory = IncompleteRecorderFactory()
+        let uploader = RecordingLibraryUploader(
+            libraryDirectory: directory.appendingPathComponent("RecordingLibrary", isDirectory: true))
+        let sessionIDs = [
+            "00000000-0000-4000-8000-000000000901",
+            "00000000-0000-4000-8000-000000000902",
+        ]
+        var nextSessionIndex = 0
+        let model = ScarecrowiOSViewModel(
+            account: Account(.available),
+            microphone: Microphone(.authorized),
+            recorderFactory: factory,
+            uploader: uploader,
+            fileDirectory: directory,
+            sessionIDProvider: {
+                defer { nextSessionIndex += 1 }
+                return sessionIDs[nextSessionIndex]
+            })
+
+        await model.refreshPreflight()
+        model.startRecording()
+        await model.stopRecordingAndUpload()
+
+        let libraryRecords = try await uploader.recordingLibraryRecords()
+        let records = try XCTUnwrap(libraryRecords)
+        let committed = try XCTUnwrap(records.first { $0.sessionID == sessionIDs[0] })
+        XCTAssertTrue(committed.isIncomplete)
+        XCTAssertEqual(model.captureState, .idle)
+        XCTAssertEqual(
+            model.deliveryState,
+            .failure(
+                sessionID: sessionIDs[0],
+                message: "Recording audio was saved locally, but transcription is incomplete: Analyzer unavailable"))
+        XCTAssertFalse(model.canRetry)
+
+        model.startRecording()
+        XCTAssertEqual(model.captureState, .recording)
+        XCTAssertEqual(factory.recorders.count, 2)
     }
 
     func testNewRecordingCanStartWhilePriorUploadIsStalled() async {

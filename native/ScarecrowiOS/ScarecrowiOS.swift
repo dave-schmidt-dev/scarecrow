@@ -223,6 +223,16 @@ public protocol ScarecrowiOSUploadProviding: AnyObject, Sendable {
     ) async throws
 
     @MainActor
+    func commitRecordingToLibrary(
+        sessionID: String,
+        createdAt: Date,
+        audioURL: URL,
+        displayTitle: String?,
+        details: String?,
+        isIncomplete: Bool
+    ) async throws
+
+    @MainActor
     func renameRecording(sessionID: String, title: String?) async throws
 
     @MainActor
@@ -256,6 +266,23 @@ public extension ScarecrowiOSUploadProviding {
         displayTitle: String?,
         details: String?
     ) async throws {}
+
+    @MainActor
+    func commitRecordingToLibrary(
+        sessionID: String,
+        createdAt: Date,
+        audioURL: URL,
+        displayTitle: String?,
+        details: String?,
+        isIncomplete: Bool
+    ) async throws {
+        try await commitRecordingToLibrary(
+            sessionID: sessionID,
+            createdAt: createdAt,
+            audioURL: audioURL,
+            displayTitle: displayTitle,
+            details: details)
+    }
 
     @MainActor
     func renameRecording(sessionID: String, title: String?) async throws {}
@@ -661,7 +688,8 @@ public final class ScarecrowiOSViewModel: ObservableObject {
             createdAt: recoveredCaptureCreatedAt(at: captureURL),
             audioURL: captureURL,
             displayTitle: nil,
-            details: nil)
+            details: nil,
+            isIncomplete: false)
     }
 
     private func recoveredCaptureCreatedAt(at captureURL: URL) -> Date {
@@ -803,15 +831,12 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         accumulatedActiveSeconds = elapsedSeconds
         activeSegmentStartedAt = nil
 
-        guard case .finalized = closeOutcome.speech else {
-            let reason: String
-            if case let .incomplete(message) = closeOutcome.speech {
-                reason = message
-            } else {
-                reason = "Speech transcription did not finalize."
-            }
-            showCaptureFailure("Recording audio closed, but transcription is incomplete: \(reason)", retry: false)
-            return
+        let incompleteSpeechReason: String?
+        switch closeOutcome.speech {
+        case .finalized:
+            incompleteSpeechReason = nil
+        case let .incomplete(reason):
+            incompleteSpeechReason = reason
         }
 
         do {
@@ -829,7 +854,19 @@ public final class ScarecrowiOSViewModel: ObservableObject {
                 createdAt: startedAt,
                 audioURL: recordingURL,
                 displayTitle: recordingName,
-                details: annotationNotes)
+                details: annotationNotes,
+                isIncomplete: incompleteSpeechReason != nil)
+            captureState = .idle
+            if let incompleteSpeechReason {
+                // Incomplete recordings remain local and delivery-ineligible.
+                // Surface that state without trapping capture in `.failure`.
+                await refreshRecordings()
+                showDeliveryFailure(
+                    "Recording audio was saved locally, but transcription is incomplete: \(incompleteSpeechReason)",
+                    sessionID: sessionID,
+                    retry: false)
+                return
+            }
             let pending = PendingUpload(
                 sessionID: sessionID,
                 createdAt: startedAt,
@@ -838,7 +875,6 @@ public final class ScarecrowiOSViewModel: ObservableObject {
                 byteCount: byteCount,
                 audioSHA256: digest,
                 eventsAsset: makeEventsAsset(startedAt: startedAt, stoppedAt: stoppedAt))
-            captureState = .idle
             enqueueDelivery(pending)
         } catch {
             showCaptureFailure("Recording could not be closed and prepared: \(error.localizedDescription)", retry: false)
@@ -1267,13 +1303,31 @@ public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUp
         displayTitle: String?,
         details: String?
     ) async throws {
+        try await commitRecordingToLibrary(
+            sessionID: sessionID,
+            createdAt: createdAt,
+            audioURL: audioURL,
+            displayTitle: displayTitle,
+            details: details,
+            isIncomplete: false)
+    }
+
+    public func commitRecordingToLibrary(
+        sessionID: String,
+        createdAt: Date,
+        audioURL: URL,
+        displayTitle: String?,
+        details: String?,
+        isIncomplete: Bool
+    ) async throws {
         try await prepareRecordingLibrary()
         _ = try await recordingLibrary.commitLocalRecording(
             sessionID: sessionID,
             createdAt: createdAt,
             audioSourceURL: audioURL,
             displayTitle: displayTitle,
-            details: details)
+            details: details,
+            isIncomplete: isIncomplete)
     }
 
     public func renameRecording(sessionID: String, title: String?) async throws {
