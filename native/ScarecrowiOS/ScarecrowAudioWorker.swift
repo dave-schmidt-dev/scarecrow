@@ -96,11 +96,19 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
         self.timer = timer
     }
 
-    /// Publishes the analyzer continuation on `queue` so the assignment cannot
-    /// race the yield. Frames drained before this arrives are dropped, exactly
-    /// as they were before the analyzer stream existed.
+    /// Publishes the analyzer continuation before `start` arms the drain
+    /// timer. Synchronous queue ownership makes the setup order explicit: no
+    /// frame can be written to the WAV before it has an analyzer destination.
     func setAnalysisInput(_ continuation: AsyncStream<AnalyzerInput>.Continuation) {
-        queue.async { self.analysisInput = continuation }
+        queue.sync { self.analysisInput = continuation }
+    }
+
+    /// Returns the exact WAV timeline represented by frames the worker
+    /// durably converted. It remains meaningful for a zero-length capture.
+    func capturedAudioRange() -> ScarecrowSpeechAudioRange {
+        queue.sync {
+            .init(startSeconds: 0, endSeconds: Double(writtenSamples) / 16_000)
+        }
     }
 
     /// Finalization is serial and does not return until the WAV is durably

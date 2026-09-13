@@ -43,6 +43,46 @@ public enum ScarecrowSpeechRecoveryAction: Sendable {
     case discard
 }
 
+/// A contiguous portion of a capture, expressed in the WAV's 16 kHz timeline.
+public struct ScarecrowSpeechAudioRange: Equatable, Sendable {
+    public let startSeconds: Double
+    public let endSeconds: Double
+
+    public init(startSeconds: Double, endSeconds: Double) {
+        self.startSeconds = startSeconds
+        self.endSeconds = endSeconds
+    }
+}
+
+/// States which part of a durable WAV was delivered to speech analysis.
+///
+/// A transcript may be incomplete for several reasons. This keeps an
+/// unavailable analyzer from being mistaken for a transcript of the whole WAV.
+public struct ScarecrowSpeechAudioCoverage: Equatable, Sendable {
+    public let coveredAudioRange: ScarecrowSpeechAudioRange?
+    public let uncoveredAudioRange: ScarecrowSpeechAudioRange?
+
+    public init(
+        coveredAudioRange: ScarecrowSpeechAudioRange?,
+        uncoveredAudioRange: ScarecrowSpeechAudioRange?
+    ) {
+        self.coveredAudioRange = coveredAudioRange
+        self.uncoveredAudioRange = uncoveredAudioRange
+    }
+
+    public static func analyzerUnavailable(
+        capturedAudioRange: ScarecrowSpeechAudioRange
+    ) -> ScarecrowSpeechAudioCoverage {
+        .init(coveredAudioRange: nil, uncoveredAudioRange: capturedAudioRange)
+    }
+
+    static func analyzerInputCovers(
+        _ capturedAudioRange: ScarecrowSpeechAudioRange
+    ) -> ScarecrowSpeechAudioCoverage {
+        .init(coveredAudioRange: capturedAudioRange, uncoveredAudioRange: nil)
+    }
+}
+
 /// The separately observable boundaries crossed while closing a capture.
 ///
 /// Audio and speech finish independently: a durable WAV does not mean that
@@ -68,17 +108,23 @@ public struct ScarecrowSpeechCloseOutcome: Equatable, Sendable {
     /// The final snapshot, when the recorder can supply one synchronously with
     /// the speech acknowledgement. Legacy recorders leave this as `nil`.
     public let transcripts: [ScarecrowSpeechTranscript]?
+    /// The durable WAV span delivered to speech analysis, if this recorder can
+    /// determine it. An unavailable analyzer explicitly leaves that span
+    /// uncovered instead of making a partial transcript look complete.
+    public let audioCoverage: ScarecrowSpeechAudioCoverage?
 
     public init(
         microphone: MicrophoneAcknowledgement,
         audio: AudioAcknowledgement,
         speech: SpeechAcknowledgement,
-        transcripts: [ScarecrowSpeechTranscript]? = nil
+        transcripts: [ScarecrowSpeechTranscript]? = nil,
+        audioCoverage: ScarecrowSpeechAudioCoverage? = nil
     ) {
         self.microphone = microphone
         self.audio = audio
         self.speech = speech
         self.transcripts = transcripts
+        self.audioCoverage = audioCoverage
     }
 
     public static let complete = ScarecrowSpeechCloseOutcome(
@@ -394,6 +440,9 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     private var resultTask: Task<Void, Never>?
     private var observers: [NSObjectProtocol] = []
     private var resumeAfterInterruption = false
+    /// Set only after an analyzer has been prepared to receive the stream.
+    /// The stream itself is wired before the worker timer starts.
+    private var analyzerInputIsAvailable = false
 
     public init(url: URL, resumesExistingCapture: Bool = false) {
         outputURL = url
@@ -460,9 +509,9 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
             try newWriter.open(resuming: resumesExistingCapture)
             try configureSession()
             try installInputTap()
-            startWorker(writer: newWriter)
+            let analysisInput = startWorker(writer: newWriter)
             observeAudioSessionChanges()
-            beginSpeechAnalysis()
+            beginSpeechAnalysis(input: analysisInput)
             isRecording = true
             lifecycle.begin()
             captureState = .recording
@@ -495,7 +544,7 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     /// Closes the microphone and WAV, then waits for Speech to emit its final
     /// result before reporting that the capture is ready to package.
     public func close() async -> ScarecrowSpeechCloseOutcome {
-        guard stopMicrophoneAndCloseAudio() else { return .complete }
+        guard let capturedAudioRange = stopMicrophoneAndCloseAudio() else { return .complete }
         let speechAcknowledgement: ScarecrowSpeechCloseOutcome.SpeechAcknowledgement
         if let analyzer {
             do {
@@ -513,27 +562,32 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
             microphone: .stopped,
             audio: .durablyClosed,
             speech: speechAcknowledgement,
-            transcripts: transcriptStore.snapshot
+            transcripts: transcriptStore.snapshot,
+            audioCoverage: analyzerInputIsAvailable
+                ? .analyzerInputCovers(capturedAudioRange)
+                : .analyzerUnavailable(capturedAudioRange: capturedAudioRange)
         )
     }
 
     /// Compatibility close for synchronous callers. New callers that package
     /// transcripts must use `close()` and inspect its speech acknowledgement.
     public func stop() {
-        guard stopMicrophoneAndCloseAudio() else { return }
+        guard stopMicrophoneAndCloseAudio() != nil else { return }
         finishClose(.incomplete(reason: "Synchronous stop did not await speech finalization."))
     }
 
-    private func stopMicrophoneAndCloseAudio() -> Bool {
-        guard isRecording, lifecycle.beginFinalization() else { return false }
+    private func stopMicrophoneAndCloseAudio() -> ScarecrowSpeechAudioRange? {
+        guard isRecording, lifecycle.beginFinalization() else { return nil }
         isRecording = false
         captureState = .finalizing
         stopInput()
         removeObservers()
-        worker?.finish(clearingMarkerAt: incompleteURL)
+        let currentWorker = worker
+        currentWorker?.finish(clearingMarkerAt: incompleteURL)
+        let capturedAudioRange = currentWorker?.capturedAudioRange()
         worker = nil
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        return true
+        return capturedAudioRange
     }
 
     private func finishClose(_ speechAcknowledgement: ScarecrowSpeechCloseOutcome.SpeechAcknowledgement) {
@@ -603,7 +657,7 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
 
     /// Every result the worker produces re-enters the main actor through
     /// `scarecrowOnMain`; the engine never runs on the audio queue itself.
-    private func startWorker(writer: ScarecrowWAVWriter) {
+    private func startWorker(writer: ScarecrowWAVWriter) -> AsyncStream<AnalyzerInput> {
         let worker = ScarecrowAudioWorker(
             handoff: handoff,
             counters: tapCounters,
@@ -614,11 +668,19 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
                 ScarecrowLog.shared.error(ScarecrowLogCategory.audio, "worker failure: \(message)")
                 scarecrowOnMain { self?.captureState = .failed(message: message) }
             })
-        worker.start(writer: writer)
         self.worker = worker
+        // AsyncStream invokes its builder synchronously. Assigning on the
+        // worker queue completes before `start` arms the immediate drain
+        // timer, so the first WAV frame is also sent to analyzer input.
+        let stream = AsyncStream<AnalyzerInput> { continuation in
+            worker.setAnalysisInput(continuation)
+        }
+        worker.start(writer: writer)
+        return stream
     }
 
-    private func beginSpeechAnalysis() {
+    private func beginSpeechAnalysis(input stream: AsyncStream<AnalyzerInput>) {
+        analyzerInputIsAvailable = false
         onModelState?(.checking)
         let transcriber = SpeechTranscriber(locale: .current, preset: .timeIndexedProgressiveTranscription)
         self.transcriber = transcriber
@@ -640,11 +702,11 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
             @unknown default:
                 self.publishModelState(.unavailable(message: "On-device transcription status is unknown.")); return
             }
-            let stream = AsyncStream<AnalyzerInput> { continuation in self.worker?.setAnalysisInput(continuation) }
             let analyzer = SpeechAnalyzer(modules: modules)
             self.analyzer = analyzer
             do {
                 try await analyzer.prepareToAnalyze(in: AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: false))
+                self.analyzerInputIsAvailable = true
                 self.publishModelState(.ready)
                 self.resultTask = Task { [weak self, transcriber] in
                     do {
@@ -652,7 +714,10 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
                     } catch { self?.fail("Transcription stopped: \(error.localizedDescription)") }
                 }
                 try await analyzer.start(inputSequence: stream)
-            } catch { self.fail("Transcription could not start: \(error.localizedDescription)") }
+            } catch {
+                self.analyzerInputIsAvailable = false
+                self.fail("Transcription could not start: \(error.localizedDescription)")
+            }
         }
     }
 

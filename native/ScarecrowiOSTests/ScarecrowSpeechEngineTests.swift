@@ -3,6 +3,7 @@ import CryptoKit
 import CoreMedia
 import Foundation
 import ScarecrowShared
+import Speech
 @testable import ScarecrowiOS
 import XCTest
 
@@ -323,6 +324,59 @@ final class ScarecrowSpeechEngineTests: XCTestCase {
         XCTAssertGreaterThan(contents.count, 44, "Converted 16 kHz samples must reach the WAV data chunk.")
     }
 
+    /// The stream continuation must be installed synchronously before the
+    /// immediate drain timer can consume the first handoff frame. The same
+    /// converted samples are both appended to the WAV and yielded to analysis.
+    func testFirstWAVFrameIsAlsoDeliveredToAnalyzerInput() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let wav = directory.appendingPathComponent("capture.wav")
+        let marker = wav.appendingPathExtension("incomplete")
+        try Data("capture in progress\n".utf8).write(to: marker)
+        let writer = ScarecrowWAVWriter(url: wav)
+        try writer.open()
+
+        let handoff = ScarecrowPCMBufferHandoff()
+        let worker = ScarecrowAudioWorker(
+            handoff: handoff,
+            counters: ScarecrowTapCounters(),
+            onPeak: { _ in },
+            onFailure: { _ in })
+        let analyzerInput = expectation(description: "first analyzer input")
+        let observed = ScarecrowAnalyzerInputProbe()
+        let stream = AsyncStream<AnalyzerInput> { continuation in
+            worker.setAnalysisInput(continuation)
+        }
+        let reader = Task {
+            var iterator = stream.makeAsyncIterator()
+            if let input = await iterator.next() {
+                observed.record(frameCount: Int(input.buffer.frameLength))
+                analyzerInput.fulfill()
+            }
+        }
+        worker.start(writer: writer)
+
+        let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 480)!
+        buffer.frameLength = 480
+        for index in 0..<480 { buffer.floatChannelData![0][index] = 0.5 }
+        XCTAssertNil(handoff.copyFromTap(buffer))
+
+        await fulfillment(of: [analyzerInput], timeout: 5)
+        worker.finish(clearingMarkerAt: marker)
+        reader.cancel()
+
+        let wavPCMByteCount = try Data(contentsOf: wav).count - 44
+        let analyzerFrameCount = observed.frameCount
+        XCTAssertGreaterThan(analyzerFrameCount, 0)
+        XCTAssertEqual(
+            wavPCMByteCount,
+            analyzerFrameCount * MemoryLayout<Int16>.size,
+            "The first frame written to WAV must be present in analyzer input too."
+        )
+    }
+
     /// Regression: the input-tap block was written inline inside the engine's
     /// `@MainActor` context, so it inherited that isolation even though it
     /// captured no `self`, and AVFAudio trapped on the first buffer delivered
@@ -384,6 +438,19 @@ final class ScarecrowSpeechEngineTests: XCTestCase {
         XCTAssertEqual(outcome.audio, .durablyClosed)
         XCTAssertEqual(outcome.speech, .incomplete(reason: "Timed out waiting for final speech results."))
         XCTAssertNil(outcome.transcripts)
+    }
+
+    func testAnalyzerUnavailableCloseOutcomeNamesTheEntireUncoveredWAVRange() {
+        let captured = ScarecrowSpeechAudioRange(startSeconds: 0, endSeconds: 1.5)
+        let outcome = ScarecrowSpeechCloseOutcome(
+            microphone: .stopped,
+            audio: .durablyClosed,
+            speech: .incomplete(reason: "On-device transcription is unavailable for this locale."),
+            audioCoverage: .analyzerUnavailable(capturedAudioRange: captured)
+        )
+
+        XCTAssertNil(outcome.audioCoverage?.coveredAudioRange)
+        XCTAssertEqual(outcome.audioCoverage?.uncoveredAudioRange, captured)
     }
 
     func testStopWaitsForSlowAnalyzerFinalizationBeforePackaging() async throws {
@@ -526,4 +593,13 @@ private final class ScarecrowWorkerProbe: @unchecked Sendable {
     var peak: Double { lock.withLock { peakValue } }
     var sawMainQueue: Bool { lock.withLock { mainQueueSeen } }
     var failure: String? { lock.withLock { failureMessage } }
+}
+
+private final class ScarecrowAnalyzerInputProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var receivedFrameCount = 0
+
+    func record(frameCount: Int) { lock.withLock { receivedFrameCount = frameCount } }
+
+    var frameCount: Int { lock.withLock { receivedFrameCount } }
 }
