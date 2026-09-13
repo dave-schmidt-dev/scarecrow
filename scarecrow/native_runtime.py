@@ -586,6 +586,9 @@ class ScarecrowHeadlessCaptureOwner:
         self._post_processing_pending = False
         self._lock = threading.RLock()
         self._capture_operation_lock = threading.RLock()
+        self._pause_drain_thread: threading.Thread | None = None
+        self._pause_drain_error: Exception | None = None
+        self._capture_generation = 0
         self._stop_event = threading.Event()
         self._poll_thread: threading.Thread | None = None
         self._started_at = 0.0
@@ -1515,6 +1518,7 @@ class ScarecrowHeadlessCaptureOwner:
                 raise
             self._recording = True
             self._paused = False
+            self._capture_generation += 1
             self._started_at = self._monotonic()
             self._session_started_at = time.time()
             self._aec_liveness_started_at = self._started_at
@@ -2037,51 +2041,103 @@ class ScarecrowHeadlessCaptureOwner:
             raise
         return fresh
 
+    def _run_pause_drain(
+        self,
+        batch: object,
+        mic: object,
+        system: object,
+        elapsed: int,
+        generation: int,
+        session: object,
+    ) -> None:
+        """Complete the transcript boundary without delaying hardware pause."""
+        error: Exception | None = None
+        try:
+            batch.pause_drain(mic, system, elapsed)
+        except Exception as exc:
+            error = exc
+            log.exception("Native pause transcript drain failed")
+        with self._lock:
+            current = (
+                generation == self._capture_generation
+                and session is self._session
+                and self._recording
+                and self._paused
+                and not self._discarded
+            )
+            if current:
+                self._pause_drain_error = error
+        if error is not None and current:
+            self._runtime_status(f"Pause transcript drain failed: {error}", error=True)
+
+    def _join_pause_drain_locked(self) -> None:
+        """Join the active pause boundary with capture-operation ownership held."""
+        with self._lock:
+            thread = self._pause_drain_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join()
+        with self._lock:
+            if self._pause_drain_thread is thread:
+                self._pause_drain_thread = None
+
     def pause(self) -> object:
-        """Flush the current VAD window, then pause all active sources."""
+        """Pause active sources immediately, then drain the VAD window."""
         if self._backend is not None:
             result = self._backend.pause()
             with self._lock:
                 self._paused = True
             return result
         with self._lock:
-            if not self._recording:
-                raise RuntimeError("capture is not active")
             if self._rebuild_busy:
-                # A rotation owns the recorders right now: it would commit
-                # fresh, running replacements over a pause applied here, so
-                # the UI would show Paused while capture continued (the TUI's
-                # INV-3 guard in action_pause). Refuse with a typed BUSY so
-                # the coordinator stays RECORDING; the user retries once the
-                # boundary commits.
                 raise RuntimeCommandError(
                     RuntimeErrorCode.BUSY, "capture rebuild is busy"
                 )
-            if self._paused:
-                return None
-            batch = self._batch
-            mic = self._stt_source()
-            system = self._sys_capture
-            elapsed = self.elapsed
-        if batch is not None:
-            # Pause is a transcript-commit boundary. If draining fails, do
-            # not silently proceed into a state that claims capture paused
-            # after potentially losing its last buffered segment. Let the
-            # coordinator surface a typed capture failure instead.
-            batch.pause_drain(mic, system, elapsed)
-        for resource in (self._aec_capture, self._audio_recorder, self._sys_capture):
-            pause = getattr(resource, "pause", None)
-            if not callable(pause):
-                continue
-            with contextlib.suppress(Exception):
-                if resource is self._aec_capture:
-                    pause(mic=not self._mic_muted, far=not self._sys_muted)
-                else:
-                    pause()
-        with self._lock:
-            self._elapsed = elapsed
-            self._paused = True
-            self._reset_liveness()
+        with self._capture_operation_lock:
+            with self._lock:
+                if not self._recording:
+                    raise RuntimeError("capture is not active")
+                if self._rebuild_busy:
+                    # A rotation owns the recorders right now: it would commit
+                    # fresh, running replacements over a pause applied here.
+                    raise RuntimeCommandError(
+                        RuntimeErrorCode.BUSY, "capture rebuild is busy"
+                    )
+                if self._paused:
+                    return None
+                batch = self._batch
+                mic = self._stt_source()
+                system = self._sys_capture
+                session = self._session
+                generation = self._capture_generation
+                elapsed = self.elapsed
+                resources = (
+                    self._aec_capture,
+                    self._audio_recorder,
+                    self._sys_capture,
+                )
+            for resource in resources:
+                pause = getattr(resource, "pause", None)
+                if not callable(pause):
+                    continue
+                with contextlib.suppress(Exception):
+                    if resource is self._aec_capture:
+                        pause(mic=not self._mic_muted, far=not self._sys_muted)
+                    else:
+                        pause()
+            with self._lock:
+                self._elapsed = elapsed
+                self._paused = True
+                self._pause_drain_error = None
+                self._reset_liveness()
+                if batch is not None:
+                    thread = threading.Thread(
+                        target=self._run_pause_drain,
+                        args=(batch, mic, system, elapsed, generation, session),
+                        name="scarecrow-pause-drain",
+                        daemon=True,
+                    )
+                    self._pause_drain_thread = thread
+                    thread.start()
         self._runtime_status("Paused")
         return None
 
@@ -2092,28 +2148,38 @@ class ScarecrowHeadlessCaptureOwner:
             with self._lock:
                 self._paused = False
             return result
-        with self._lock:
-            if not self._recording:
-                raise RuntimeError("capture is not active")
-            if self._rebuild_busy:
-                raise RuntimeCommandError(
-                    RuntimeErrorCode.BUSY, "capture rebuild is busy"
-                )
-            if not self._paused:
-                return None
-            self._paused = False
-            self._started_at = self._monotonic() - self._elapsed
-            self._aec_liveness_started_at = self._monotonic()
-            # Same instance, restarted clock: drop its alive run so the
-            # warm-up grace actually applies on the way back, without
-            # forgetting that it was alive before the pause.
-            self._aec_policy.note_warmup_restarted()
-            self._reset_liveness()
-        for resource in (self._audio_recorder, self._aec_capture, self._sys_capture):
-            resume = getattr(resource, "resume", None)
-            if not callable(resume):
-                continue
-            with contextlib.suppress(Exception):
+        with self._capture_operation_lock:
+            self._join_pause_drain_locked()
+            with self._lock:
+                if not self._recording:
+                    raise RuntimeError("capture is not active")
+                if self._rebuild_busy:
+                    raise RuntimeCommandError(
+                        RuntimeErrorCode.BUSY, "capture rebuild is busy"
+                    )
+                if not self._paused:
+                    return None
+                if self._pause_drain_error is not None:
+                    raise RuntimeCommandError(
+                        RuntimeErrorCode.CAPTURE_FAILURE,
+                        f"pause transcript drain failed: {self._pause_drain_error}",
+                    )
+                self._paused = False
+                self._started_at = self._monotonic() - self._elapsed
+                self._aec_liveness_started_at = self._monotonic()
+                # Same instance, restarted clock: drop its alive run so the
+                # warm-up grace actually applies on the way back, without
+                # forgetting that it was alive before the pause.
+                self._aec_policy.note_warmup_restarted()
+                self._reset_liveness()
+            for resource in (
+                self._audio_recorder,
+                self._aec_capture,
+                self._sys_capture,
+            ):
+                resume = getattr(resource, "resume", None)
+                if not callable(resume):
+                    continue
                 if resource is self._aec_capture:
                     resume(mic=not self._mic_muted, far=not self._sys_muted)
                 else:
@@ -2161,6 +2227,7 @@ class ScarecrowHeadlessCaptureOwner:
         # _stop_event is already set, so the rotation's flush wait releases
         # promptly and this acquisition stays bounded.
         with self._capture_operation_lock:
+            self._join_pause_drain_locked()
             return self._stop_locked(session, batch, mic, system, elapsed)
 
     def _stop_locked(self, session, batch, mic, system, elapsed: int) -> object:
@@ -2556,7 +2623,6 @@ class ScarecrowHeadlessCaptureOwner:
                 self._paused = False
             return result
         with self._lock:
-            self._discarded = True
             batch = self._batch
             session = self._session
             self._recording = False
@@ -2569,6 +2635,11 @@ class ScarecrowHeadlessCaptureOwner:
         # live writer. Serialize on the capture operation owner; the rotation's
         # flush wait already breaks on _stop_event.
         with self._capture_operation_lock:
+            self._join_pause_drain_locked()
+            with self._lock:
+                self._discarded = True
+                self._recording = False
+                self._paused = False
             return self._discard_locked(batch, session)
 
     def _discard_locked(self, batch, session) -> object:

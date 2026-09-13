@@ -348,9 +348,23 @@ class _HeadlessBatch:
         self.calls.append("shutdown")
 
 
-class _FailingPauseBatch(_HeadlessBatch):
-    def pause_drain(self, _mic, _system, _elapsed) -> None:
-        raise RuntimeError("pause drain failed")
+class _BlockingPauseBatch(_HeadlessBatch):
+    def __init__(self, *, fail: bool = False) -> None:
+        super().__init__()
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.finished = threading.Event()
+        self.fail = fail
+        self.pause_args: list[tuple[object, object, int]] = []
+
+    def pause_drain(self, mic, system, elapsed) -> None:
+        self.calls.append("pause-drain")
+        self.pause_args.append((mic, system, elapsed))
+        self.entered.set()
+        assert self.release.wait(2.0)
+        self.finished.set()
+        if self.fail:
+            raise RuntimeError("pause drain failed")
 
 
 class _RotatingHeadlessBatch(_HeadlessBatch):
@@ -2255,12 +2269,12 @@ def test_pause_during_rotation_is_refused_so_replacements_never_run_unpaused(
     assert replacement_mic.paused and replacement_sys.paused
 
 
-def test_pause_drain_failure_is_surfaced_before_hardware_pauses(tmp_path) -> None:
-    """A failed transcript boundary cannot be hidden behind a Paused state."""
+def test_pause_returns_after_hardware_pauses_while_drain_is_blocked(tmp_path) -> None:
     session = _HeadlessSession(tmp_path)
     mic = _HeadlessResource()
     system = _HeadlessResource()
     aec = _HeadlessResource()
+    batch = _BlockingPauseBatch()
     owner = ScarecrowHeadlessCaptureOwner(
         transcriber=_HeadlessTranscriber(),
         mic_tap_handle=type("Tap", (), {"sample_rate": 48_000})(),
@@ -2268,24 +2282,118 @@ def test_pause_drain_failure_is_surfaced_before_hardware_pauses(tmp_path) -> Non
         recorder_factory=lambda **_kwargs: mic,
         sys_capture_factory=lambda **_kwargs: system,
         aec_factory=lambda **_kwargs: aec,
-        batch_factory=lambda **_kwargs: _FailingPauseBatch(),
+        batch_factory=lambda **_kwargs: batch,
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    assert runtime.dispatch(command("start")).ok
+
+    result = runtime.dispatch(command("pause", "pause-now"))
+
+    assert result.ok
+    assert result.state is RuntimeState.PAUSED
+    assert batch.entered.wait(1.0)
+    assert not batch.finished.is_set()
+    assert mic.paused and system.paused and aec.paused
+    assert batch.pause_args == [(aec, system, owner._elapsed)]
+
+    batch.release.set()
+    owner._pause_drain_thread.join(1.0)
+    assert batch.finished.is_set()
+
+
+@pytest.mark.parametrize("next_command", ["resume", "stop", "discard"])
+def test_lifecycle_commands_wait_for_the_pause_drain(tmp_path, next_command) -> None:
+    session = _HeadlessSession(tmp_path)
+    mic = _HeadlessResource()
+    system = _HeadlessResource()
+    aec = _HeadlessResource()
+    batch = _BlockingPauseBatch()
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        mic_tap_handle=type("Tap", (), {"sample_rate": 48_000})(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: mic,
+        sys_capture_factory=lambda **_kwargs: system,
+        aec_factory=lambda **_kwargs: aec,
+        batch_factory=lambda **_kwargs: batch,
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    assert runtime.dispatch(command("start")).ok
+    assert runtime.dispatch(command("pause", "pause-first")).ok
+    assert batch.entered.wait(1.0)
+
+    result: list = []
+    command_thread = threading.Thread(
+        target=lambda: result.append(
+            runtime.dispatch(command(next_command, f"{next_command}-after-pause"))
+        )
+    )
+    command_thread.start()
+    command_thread.join(0.05)
+
+    assert command_thread.is_alive()
+    assert mic.paused and system.paused and aec.paused
+    assert not mic.stopped and not system.stopped and not aec.stopped
+    assert session.session_dir.exists()
+
+    batch.release.set()
+    command_thread.join(2.0)
+    assert not command_thread.is_alive()
+    assert result[0].ok
+    if next_command == "resume":
+        assert runtime.state is RuntimeState.RECORDING
+        assert not mic.paused and not system.paused and not aec.paused
+    elif next_command == "stop":
+        assert runtime.state is RuntimeState.PROCESSING
+        assert mic.stopped and system.stopped and aec.stopped
+    else:
+        assert runtime.state is RuntimeState.DISCARDED
+        assert mic.stopped and system.stopped and aec.stopped
+        assert not session.session_dir.exists()
+
+
+def test_pause_drain_failure_is_surfaced_without_leaving_paused(tmp_path) -> None:
+    session = _HeadlessSession(tmp_path)
+    mic = _HeadlessResource()
+    system = _HeadlessResource()
+    aec = _HeadlessResource()
+    batch = _BlockingPauseBatch(fail=True)
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        mic_tap_handle=type("Tap", (), {"sample_rate": 48_000})(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: mic,
+        sys_capture_factory=lambda **_kwargs: system,
+        aec_factory=lambda **_kwargs: aec,
+        batch_factory=lambda **_kwargs: batch,
     )
     events = []
     runtime = RuntimeCoordinator(capture=owner, event_sink=events.append)
     assert runtime.dispatch(command("start")).ok
 
     result = runtime.dispatch(command("pause", "pause-fails"))
+    assert result.ok
+    assert batch.entered.wait(1.0)
+    batch.release.set()
+    owner._pause_drain_thread.join(1.0)
 
-    assert not result.ok
-    assert result.error_code is RuntimeErrorCode.CAPTURE_FAILURE
-    assert result.state is RuntimeState.ERROR
-    assert owner._paused is False
-    assert not mic.paused and not system.paused and not aec.paused
+    assert runtime.state is RuntimeState.PAUSED
+    assert owner._paused is True
+    assert mic.paused and system.paused and aec.paused
     assert any(
         event.name is EventName.ERROR
-        and event.payload.get("message") == "pause drain failed"
+        and event.payload.get("message")
+        == "Pause transcript drain failed: pause drain failed"
         for event in events
     )
+
+    resume = runtime.dispatch(command("resume", "resume-after-failed-drain"))
+
+    assert not resume.ok
+    assert resume.error_code is RuntimeErrorCode.CAPTURE_FAILURE
+    assert runtime.state is RuntimeState.PAUSED
+    assert owner._paused is True
+    assert mic.paused and system.paused and aec.paused
 
 
 def test_discard_during_rotation_never_renames_an_active_writer(
