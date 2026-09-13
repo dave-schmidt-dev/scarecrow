@@ -324,11 +324,17 @@ final class ScarecrowiOSTests: XCTestCase {
         var behavior: Behavior
         var packages: [ScarecrowOutboxRecord] = []
         var catalogFailure: Error?
+        private(set) var prepareCount = 0
+        private(set) var recordingPackagesCount = 0
         private(set) var persistedRetrySessionIDs: [String] = []
         private(set) var calls: [(sessionID: String, byteCount: Int64, digest: String, recorderWasClosed: Bool, events: ScarecrowEventsAsset?)] = []
         private(set) var progressPhases: [ScarecrowProgress.Phase] = []
 
         init(_ behavior: Behavior) { self.behavior = behavior }
+
+        func prepare() async throws {
+            prepareCount += 1
+        }
 
         func upload(
             sessionID: String,
@@ -366,6 +372,7 @@ final class ScarecrowiOSTests: XCTestCase {
         }
 
         func recordingPackages() async throws -> [ScarecrowOutboxRecord] {
+            recordingPackagesCount += 1
             if let catalogFailure { throw catalogFailure }
             return packages
         }
@@ -407,14 +414,55 @@ final class ScarecrowiOSTests: XCTestCase {
         return (model, factory, directory)
     }
 
-    func testUnavailableAccountBlocksRecordingWithActionableError() async {
-        let uploader = Uploader(.succeed)
+    func testUnavailableAccountAndOfflineDeliveryDoNotBlockLocalRecording() async {
+        let uploader = Uploader(.failOnce)
         let (model, _, directory) = makeModel(accountState: .unavailable, uploader: uploader)
         defer { try? FileManager.default.removeItem(at: directory) }
         await model.refreshPreflight()
+        XCTAssertTrue(model.isReadyToRecord)
         model.startRecording()
-        XCTAssertEqual(model.captureState, .failure(message: "Sign in to iCloud before recording."))
-        XCTAssertFalse(model.isReadyToRecord)
+        XCTAssertEqual(model.captureState, .recording)
+        XCTAssertTrue(uploader.calls.isEmpty)
+    }
+
+    func testUnavailableAccountSkipsCloudPreparationAndRecordingRefresh() async {
+        let uploader = Uploader(.succeed)
+        let (model, _, directory) = makeModel(accountState: .unavailable, uploader: uploader)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        await model.refreshPreflight()
+
+        XCTAssertEqual(uploader.prepareCount, 0)
+        XCTAssertEqual(uploader.recordingPackagesCount, 0)
+    }
+
+    func testRetryUploadRequiresAnAvailableAccountForDelivery() async {
+        let account = Account(.available)
+        let uploader = Uploader(.failOnce)
+        let factory = RecorderFactory()
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scarecrow-ios-tests-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = ScarecrowiOSViewModel(
+            account: account,
+            microphone: Microphone(.authorized),
+            recorderFactory: factory,
+            uploader: uploader,
+            fileDirectory: directory,
+            sessionIDProvider: { "stable-session" },
+            dateProvider: { Date(timeIntervalSince1970: 100) })
+
+        await model.refreshPreflight()
+        model.startRecording()
+        await model.stopRecordingAndUpload()
+        account.state = .unavailable
+        await model.refreshPreflight()
+        await model.retryUpload()
+
+        XCTAssertEqual(uploader.calls.count, 1)
+        XCTAssertEqual(model.captureState, .failure(message: "Sign in to iCloud before retrying this upload."))
+        XCTAssertTrue(model.canRetry)
     }
 
     func testDeniedMicrophoneBlocksRecording() async {

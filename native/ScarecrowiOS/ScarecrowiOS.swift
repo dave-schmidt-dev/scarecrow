@@ -472,14 +472,18 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     }
 
     public var isReadyToRecord: Bool {
-        accountState == .available && microphoneState == .authorized && captureState == .idle
+        microphoneState == .authorized && captureState == .idle
+    }
+
+    private var isReadyForCloudDelivery: Bool {
+        accountState == .available
     }
 
     public func refreshPreflight() async {
         accountState = .checking
         accountState = await account.accountState()
         microphoneState = microphone.currentState()
-        if accountState == .available {
+        if isReadyForCloudDelivery {
             do {
                 try await uploader.prepare()
                 await refreshRecordings()
@@ -521,10 +525,6 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     }
 
     public func startRecording() {
-        guard accountState == .available else {
-            showFailure("Sign in to iCloud before recording.", retry: false)
-            return
-        }
         guard microphoneState == .authorized else {
             showFailure("Microphone access is required. Use Allow Microphone, then try again.", retry: false)
             return
@@ -686,9 +686,9 @@ public final class ScarecrowiOSViewModel: ObservableObject {
 
     public func retryUpload() async {
         if let pendingUpload {
-            guard accountState == .available else {
+            guard isReadyForCloudDelivery else {
                 await refreshPreflight()
-                guard accountState == .available else {
+                guard isReadyForCloudDelivery else {
                     showFailure("Sign in to iCloud before retrying this upload.", retry: true)
                     return
                 }
@@ -723,9 +723,9 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     }
 
     private func retryPersistedUpload(sessionID: String) async {
-        if accountState != .available {
+        if !isReadyForCloudDelivery {
             await refreshPreflight()
-            guard accountState == .available else {
+            guard isReadyForCloudDelivery else {
                 showFailure("Sign in to iCloud before retrying this upload.", retry: true)
                 return
             }
