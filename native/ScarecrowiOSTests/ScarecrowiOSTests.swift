@@ -392,6 +392,48 @@ final class ScarecrowiOSTests: XCTestCase {
         }
     }
 
+    final class RecordingLibraryUploader: @unchecked Sendable, ScarecrowiOSUploadProviding {
+        private let library: ScarecrowRecordingLibrary
+
+        init(libraryDirectory: URL) {
+            library = ScarecrowRecordingLibrary(libraryDirectory: libraryDirectory)
+        }
+
+        func upload(
+            sessionID: String,
+            createdAt: Date,
+            audioURL: URL,
+            manifestURL: URL,
+            byteCount: Int64,
+            audioSHA256: String,
+            eventsAsset: ScarecrowEventsAsset?,
+            onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
+        ) async throws -> ScarecrowUploadResult {
+            throw ScarecrowCloudError.transport("RecordingLibraryUploader does not support upload()")
+        }
+
+        func recordingLibraryRecords() async throws -> [ScarecrowRecordingLibraryRecord]? {
+            try await library.start()
+            return await library.allRecords()
+        }
+
+        func commitRecordingToLibrary(
+            sessionID: String,
+            createdAt: Date,
+            audioURL: URL,
+            displayTitle: String?,
+            details: String?
+        ) async throws {
+            try await library.start()
+            _ = try await library.commitLocalRecording(
+                sessionID: sessionID,
+                createdAt: createdAt,
+                audioSourceURL: audioURL,
+                displayTitle: displayTitle,
+                details: details)
+        }
+    }
+
     private func makeModel(
         accountState: ScarecrowiOSAccountState = .available,
         microphoneState: ScarecrowiOSMicrophoneState = .authorized,
@@ -448,6 +490,74 @@ final class ScarecrowiOSTests: XCTestCase {
                 FileManager.default.temporaryDirectory.standardizedFileURL.path
             )
         )
+    }
+
+    func testLaunchRecoveryFinalizesAndEnrollsCaptureInRecordingLibrary() async throws {
+        let directory = try makeRecoveryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sessionID = UUID().uuidString.lowercased()
+        let captureURL = try makeIncompleteCapture(in: directory, sessionID: sessionID)
+        let uploader = RecordingLibraryUploader(
+            libraryDirectory: directory.appendingPathComponent("RecordingLibrary", isDirectory: true))
+        let model = ScarecrowiOSViewModel(
+            account: Account(.available),
+            microphone: Microphone(.authorized),
+            recorderFactory: RecorderFactory(),
+            uploader: uploader,
+            fileDirectory: directory)
+
+        model.discoverIncompleteCaptureAtLaunch()
+        XCTAssertEqual(model.incompleteCaptureForRecovery, captureURL)
+
+        await model.recoverIncompleteCapture(.finalize)
+
+        let libraryRecords = try await uploader.recordingLibraryRecords()
+        let records = try XCTUnwrap(libraryRecords)
+        XCTAssertEqual(records.map(\.sessionID), [sessionID])
+        XCTAssertEqual(model.recordings.map(\.sessionID), [sessionID])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: captureURL.appendingPathExtension("incomplete").path))
+    }
+
+    func testLaunchRecoveryDiscardDoesNotEnrollCaptureInRecordingLibrary() async throws {
+        let directory = try makeRecoveryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sessionID = UUID().uuidString.lowercased()
+        let captureURL = try makeIncompleteCapture(in: directory, sessionID: sessionID)
+        let uploader = RecordingLibraryUploader(
+            libraryDirectory: directory.appendingPathComponent("RecordingLibrary", isDirectory: true))
+        let model = ScarecrowiOSViewModel(
+            account: Account(.available),
+            microphone: Microphone(.authorized),
+            recorderFactory: RecorderFactory(),
+            uploader: uploader,
+            fileDirectory: directory)
+
+        model.discoverIncompleteCaptureAtLaunch()
+        XCTAssertTrue(model.hasIncompleteCaptureForRecovery)
+
+        await model.recoverIncompleteCapture(.discard)
+
+        let libraryRecords = try await uploader.recordingLibraryRecords()
+        let records = try XCTUnwrap(libraryRecords)
+        XCTAssertTrue(records.isEmpty)
+        XCTAssertTrue(model.recordings.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: captureURL.path))
+    }
+
+    private func makeRecoveryDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scarecrow-ios-recovery-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    private func makeIncompleteCapture(in directory: URL, sessionID: String) throws -> URL {
+        let captureURL = directory.appendingPathComponent("scarecrow-\(sessionID).wav")
+        try Data(repeating: 0, count: 44).write(to: captureURL, options: .atomic)
+        try Data("capture in progress\n".utf8).write(
+            to: captureURL.appendingPathExtension("incomplete"),
+            options: .atomic)
+        return captureURL
     }
 
     func testUnavailableAccountAndOfflineDeliveryDoNotBlockLocalRecording() async {

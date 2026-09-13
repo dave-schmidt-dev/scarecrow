@@ -167,6 +167,8 @@ public protocol ScarecrowiOSLiveAudioRecording: ScarecrowiOSAudioRecording {
     func resume() throws
 }
 
+extension ScarecrowSpeechEngine: ScarecrowiOSLiveAudioRecording {}
+
 @MainActor
 public protocol ScarecrowiOSAudioRecorderProviding {
     func makeRecorder(at url: URL) throws -> any ScarecrowiOSAudioRecording
@@ -440,6 +442,9 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     @Published public private(set) var recordingCatalogState: ScarecrowRecordingCatalogState = .loading
     @Published public private(set) var isRecordingPaused = false
     @Published public private(set) var lastSpokenCommandConfirmation: String?
+    /// A capture discovered during app initialization. It remains pending until
+    /// the person using the app chooses how to recover it.
+    @Published public private(set) var incompleteCaptureForRecovery: URL?
     @Published public var annotationNotes: String = ""
     @Published public var annotationContext: String = ""
     @Published public var annotationTasks: String = ""
@@ -461,6 +466,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     private var activeSegmentStartedAt: Date?
     private var accumulatedActiveSeconds: TimeInterval = 0
     private var appliedSpokenCommandTranscriptIDs: Set<String> = []
+    private var recoveredSpeechEngine: ScarecrowSpeechEngine?
 
     private struct PendingUpload {
         let sessionID: String
@@ -492,6 +498,10 @@ public final class ScarecrowiOSViewModel: ObservableObject {
 
     public var isReadyToRecord: Bool {
         microphoneState == .authorized && captureState == .idle
+    }
+
+    public var hasIncompleteCaptureForRecovery: Bool {
+        incompleteCaptureForRecovery != nil
     }
 
     private var isReadyForCloudDelivery: Bool {
@@ -541,6 +551,99 @@ public final class ScarecrowiOSViewModel: ObservableObject {
             recordings = []
             recordingCatalogState = .unavailable("Recordings could not be loaded. Try again.")
         }
+    }
+
+    /// Scans the durable Application Support capture root during launch. The
+    /// speech engine performs the marker-aware scan; this model retains the
+    /// returned engine until the recovery decision is made in the UI.
+    public func discoverIncompleteCaptureAtLaunch() {
+        guard incompleteCaptureForRecovery == nil else { return }
+        do {
+            guard let engine = try ScarecrowSpeechEngine.recoverIncompleteCapture(
+                in: fileDirectory,
+                action: .resume
+            ), let captureURL = try incompleteCaptureURL() else {
+                return
+            }
+            recoveredSpeechEngine = engine
+            incompleteCaptureForRecovery = captureURL
+        } catch {
+            showFailure("Could not inspect an interrupted recording: \(error.localizedDescription)", retry: false)
+        }
+    }
+
+    /// Applies the decision presented for a capture found at launch. Finalized
+    /// and resumed captures are enrolled before they can leave staging; discard
+    /// deliberately bypasses the library.
+    public func recoverIncompleteCapture(_ action: ScarecrowSpeechRecoveryAction) async {
+        guard let captureURL = incompleteCaptureForRecovery else { return }
+        do {
+            switch action {
+            case .resume:
+                guard let recoveredSpeechEngine else {
+                    throw CocoaError(.fileNoSuchFile)
+                }
+                try await enrollRecoveredCapture(at: captureURL)
+                try recoveredSpeechEngine.start()
+                recorder = recoveredSpeechEngine
+                recordingURL = captureURL
+                let startedAt = recoveredCaptureCreatedAt(at: captureURL)
+                recordingStartedAt = startedAt
+                activeSegmentStartedAt = startedAt
+                accumulatedActiveSeconds = 0
+                elapsedSeconds = 0
+                errorMessage = nil
+                canRetry = false
+                isRecordingPaused = false
+                liveTranscripts = []
+                lastSpokenCommandConfirmation = nil
+                appliedSpokenCommandTranscriptIDs = []
+                captureState = .recording
+                scheduleElapsedTicker()
+                observeSpeechEngine(recoveredSpeechEngine)
+            case .finalize:
+                _ = try ScarecrowSpeechEngine.recoverIncompleteCapture(at: captureURL, action: .finalize)
+                try await enrollRecoveredCapture(at: captureURL)
+            case .discard:
+                _ = try ScarecrowSpeechEngine.recoverIncompleteCapture(at: captureURL, action: .discard)
+            }
+            incompleteCaptureForRecovery = nil
+            recoveredSpeechEngine = nil
+            await refreshRecordings()
+        } catch {
+            showFailure("Could not recover the interrupted recording: \(error.localizedDescription)", retry: false)
+        }
+    }
+
+    private func incompleteCaptureURL() throws -> URL? {
+        try FileManager.default.contentsOfDirectory(
+            at: fileDirectory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )
+        .filter {
+            $0.pathExtension == "incomplete"
+                && $0.deletingPathExtension().pathExtension.lowercased() == "wav"
+        }
+        .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        .first?
+        .deletingPathExtension()
+    }
+
+    private func enrollRecoveredCapture(at captureURL: URL) async throws {
+        let sessionID = captureURL.deletingPathExtension().lastPathComponent
+            .replacingOccurrences(of: "scarecrow-", with: "", options: .anchored)
+        try await uploader.commitRecordingToLibrary(
+            sessionID: sessionID,
+            createdAt: recoveredCaptureCreatedAt(at: captureURL),
+            audioURL: captureURL,
+            displayTitle: nil,
+            details: nil)
+    }
+
+    private func recoveredCaptureCreatedAt(at captureURL: URL) -> Date {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: captureURL.path)
+        return attributes?[.creationDate] as? Date ?? dateProvider()
     }
 
     public func startRecording() {
@@ -1199,6 +1302,22 @@ public struct ScarecrowiOSContentView: View {
         }
         .sheet(item: $sharedAudio) { payload in
             ScarecrowSystemShareSheet(items: [payload.url])
+        }
+        .alert("Recover interrupted recording", isPresented: Binding(
+            get: { model.hasIncompleteCaptureForRecovery },
+            set: { _ in }
+        )) {
+            Button("Resume") {
+                Task { await model.recoverIncompleteCapture(.resume) }
+            }
+            Button("Finalize") {
+                Task { await model.recoverIncompleteCapture(.finalize) }
+            }
+            Button("Discard", role: .destructive) {
+                Task { await model.recoverIncompleteCapture(.discard) }
+            }
+        } message: {
+            Text("Scarecrow found a recording that did not close. Choose whether to resume it, save the captured audio, or discard it.")
         }
         .alert("Audio could not be shared", isPresented: Binding(
             get: { shareError != nil },
@@ -2042,21 +2161,24 @@ struct ScarecrowiOSApp: App {
     init() {
         ScarecrowLog.bootstrapForApp("ios")
         let captureDirectory = ScarecrowiOSViewModel.activeCaptureDirectory
+        let viewModel: ScarecrowiOSViewModel
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
-            _model = StateObject(wrappedValue: ScarecrowiOSViewModel(
+            viewModel = ScarecrowiOSViewModel(
                 account: ScarecrowiOSTestHostAccount(),
                 microphone: ScarecrowiOSTestHostMicrophone(),
                 recorderFactory: ScarecrowiOSTestHostRecorderFactory(),
                 uploader: ScarecrowiOSTestHostUploader(),
-                fileDirectory: captureDirectory))
+                fileDirectory: captureDirectory)
         } else {
-            _model = StateObject(wrappedValue: ScarecrowiOSViewModel(
+            viewModel = ScarecrowiOSViewModel(
                 account: LiveScarecrowiOSAccountProvider(),
                 microphone: LiveScarecrowiOSMicrophoneProvider(),
                 recorderFactory: LiveScarecrowiOSAudioRecorderProvider(),
                 uploader: LiveScarecrowiOSUploader(),
-                fileDirectory: captureDirectory))
+                fileDirectory: captureDirectory)
         }
+        viewModel.discoverIncompleteCaptureAtLaunch()
+        _model = StateObject(wrappedValue: viewModel)
     }
 
     var body: some Scene {
