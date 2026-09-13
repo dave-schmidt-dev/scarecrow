@@ -933,6 +933,111 @@ def test_recovered_pipeline_honors_persisted_processing_control(
     }
 
 
+def _finalized_protected_session(recordings: Path, *, n_segments: int = 2) -> Session:
+    session = Session(base_dir=recordings)
+    session.finalize()
+    (session.session_dir / ".native-processing-control.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "action": "skip",
+                "n_segments": n_segments,
+                "sys_audio_enabled": True,
+                "skip_summary": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return session
+
+
+def _mark_not_live(session: Session) -> None:
+    marker = json.loads(session.active_marker_path.read_text(encoding="utf-8"))
+    marker.update({"pid": 2_000_000_000, "create_time": 1.0})
+    session.active_marker_path.write_text(json.dumps(marker), encoding="utf-8")
+
+
+def test_recover_postprocessing_targets_named_session_leaving_others_untouched(
+    tmp_path, monkeypatch
+) -> None:
+    from scarecrow import config as config_module
+
+    recordings = tmp_path / "recordings"
+    older = _finalized_protected_session(recordings, n_segments=3)
+    time.sleep(0.01)
+    newer = _finalized_protected_session(recordings, n_segments=5)
+    _mark_not_live(older)
+    _mark_not_live(newer)
+    monkeypatch.setattr(config_module.config, "DEFAULT_RECORDINGS_DIR", recordings)
+    owner = ScarecrowHeadlessCaptureOwner()
+
+    assert owner.recover_postprocessing(older.session_dir.name) == "resumable"
+
+    assert owner.session.session_dir == older.session_dir
+    checkpoint = json.loads(
+        (older.session_dir / ".native-pipeline.json").read_text(encoding="utf-8")
+    )
+    assert checkpoint["n_segments"] == 3
+    assert not (newer.session_dir / ".native-pipeline.json").exists()
+    newer_marker = json.loads(newer.active_marker_path.read_text(encoding="utf-8"))
+    assert newer_marker["pid"] == 2_000_000_000
+
+
+def test_recover_postprocessing_refuses_marker_owned_by_live_process(
+    tmp_path, monkeypatch
+) -> None:
+    from scarecrow import config as config_module
+
+    recordings = tmp_path / "recordings"
+    session = _finalized_protected_session(recordings)
+    monkeypatch.setattr(config_module.config, "DEFAULT_RECORDINGS_DIR", recordings)
+    owner = ScarecrowHeadlessCaptureOwner()
+
+    assert owner.recover_postprocessing(session.session_dir.name) == "protected"
+
+    assert owner.recovery_warning is not None
+    assert "ownership changed" in owner.recovery_warning
+    assert owner.session is None
+
+
+def test_recover_command_refuses_with_busy_while_recording() -> None:
+    capture = FakeCapture()
+    runtime = RuntimeCoordinator(capture=capture)
+
+    assert runtime.dispatch(command("start")).ok
+    response = runtime.dispatch(command("recover", session_dir="whatever"))
+
+    assert not response.ok
+    assert response.error_code is RuntimeErrorCode.BUSY
+    assert capture.calls == [("start", {})]
+
+
+def test_recover_command_dispatches_targeted_recovery_and_resumes_pipeline() -> None:
+    class RecoveringCapture(FakeCapture):
+        def __init__(self) -> None:
+            super().__init__()
+            self.recovered_with: str | None = None
+            self.post_processing_pending = True
+            self.recovery_warning = None
+
+        def recover_postprocessing(self, session_name: str) -> str | None:
+            self.recovered_with = session_name
+            return "resumable"
+
+        def begin_postprocessing(self, callback) -> bool:
+            self.calls.append(("begin_postprocessing", None))
+            return True
+
+    capture = RecoveringCapture()
+    runtime = RuntimeCoordinator(capture=capture)
+
+    response = runtime.dispatch(command("recover", session_dir="2026-09-10-030000"))
+
+    assert response.ok
+    assert capture.recovered_with == "2026-09-10-030000"
+    assert ("begin_postprocessing", None) in capture.calls
+
+
 @pytest.mark.parametrize(
     ("command_name", "action", "final_state"),
     [

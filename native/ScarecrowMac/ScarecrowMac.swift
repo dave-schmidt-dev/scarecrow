@@ -1220,12 +1220,14 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             if source == "mic" { self?.micGain = previous } else { self?.systemGain = previous }
         }
     }
-    public func recoverProcessing() {
-        // Recovery reconnects the bridge, which disconnects the child first.
-        // While a session is actively post-processing, that reconnect would
-        // kill the very work Reprocess/Resume Decision claims to resume.
+    public func recoverProcessing(sessionID: String) {
+        // Targeted recovery asks the runtime to resume one named protected
+        // session in place. It must never disconnect the bridge: a bare
+        // reconnect would kill the very work Reprocess/Resume Decision
+        // claims to resume, and would recover whatever session the runtime
+        // discovers rather than the one the user selected.
         guard runtimeState != .processing else { return }
-        retryConnection()
+        command("recover", payload: ["session_dir": sessionID])
     }
 
     private func requestProcessingControl(_ action: String) {
@@ -3803,7 +3805,7 @@ public struct ScarecrowMacContentView: View {
                                row.enabledActions.contains(.reprocess) || row.enabledActions.contains(.recover) {
                                 Button(row.processingState == .awaitingDecision ? "Resume Decision" : "Reprocess") {
                                     selection = .capture
-                                    model.recoverProcessing()
+                                    model.recoverProcessing(sessionID: row.canonicalDirectoryName)
                                 }
                             }
                         }

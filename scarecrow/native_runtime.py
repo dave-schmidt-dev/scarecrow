@@ -85,6 +85,7 @@ class CommandName(StrEnum):
     SWITCH_INPUT = "switch_input"
     DECISION = "decision"
     HEARTBEAT = "heartbeat"
+    RECOVER = "recover"
 
 
 class EventName(StrEnum):
@@ -2408,20 +2409,21 @@ class ScarecrowHeadlessCaptureOwner:
         ):
             raise RuntimeError("active marker could not record decision wait")
 
-    def recover_postprocessing(self) -> str | None:
-        """Discover one exact protected local pipeline or decision journal."""
+    def recover_postprocessing(self, session_name: str | None = None) -> str | None:
+        """Discover one exact protected local pipeline or decision journal.
+
+        When `session_name` is given, recover exactly that directory (a bare
+        name under the recordings root) instead of requiring auto-discovery
+        to find exactly one candidate under it.
+        """
         root = Path(self._default_cfg().DEFAULT_RECORDINGS_DIR)
-        if not root.exists():
-            return None
         from scarecrow.session import Session, read_active_marker
 
-        pipeline_candidates: list[Path] = []
-        decision_only_candidates: list[Path] = []
-        candidate_markers: dict[Path, dict] = {}
-        for child in sorted(path for path in root.iterdir() if path.is_dir()):
+        if session_name is not None:
+            child = root / session_name
             marker_path = child / ".active"
             if not marker_path.exists():
-                continue
+                return None
             marker = read_active_marker(child)
             checkpoint_exists = (child / ".native-pipeline.json").exists()
             control_exists = (child / PROCESSING_CONTROL_FILENAME).exists()
@@ -2434,22 +2436,57 @@ class ScarecrowHeadlessCaptureOwner:
                         f"manual recovery required: {child.name}"
                     )
                     return "protected"
-                continue
+                return None
             if marker.get("owner") != "local-capture":
-                continue
-            candidate_markers[child] = marker
-            if checkpoint_exists or control_exists:
-                pipeline_candidates.append(child)
-            elif decisions_exist:
-                decision_only_candidates.append(child)
-        all_candidates = pipeline_candidates + decision_only_candidates
-        if not all_candidates:
-            return None
-        if len(all_candidates) != 1:
-            self._recovery_warning = (
-                "Multiple protected native sessions require manual recovery"
+                return None
+            if not protected_evidence:
+                return None
+            decision_only_candidates = (
+                [child] if not (checkpoint_exists or control_exists) else []
             )
-            return "protected"
+            candidate_markers = {child: marker}
+            all_candidates = [child]
+        else:
+            if not root.exists():
+                return None
+            pipeline_candidates: list[Path] = []
+            decision_only_candidates = []
+            candidate_markers = {}
+            for child in sorted(path for path in root.iterdir() if path.is_dir()):
+                marker_path = child / ".active"
+                if not marker_path.exists():
+                    continue
+                marker = read_active_marker(child)
+                checkpoint_exists = (child / ".native-pipeline.json").exists()
+                control_exists = (child / PROCESSING_CONTROL_FILENAME).exists()
+                decisions_exist = (child / DurableDecisionAdapter.JOURNAL_DIR).exists()
+                protected_evidence = (
+                    checkpoint_exists or control_exists or decisions_exist
+                )
+                if marker is None:
+                    if protected_evidence:
+                        self._recovery_warning = (
+                            "Protected native session has a malformed active "
+                            f"marker; manual recovery required: {child.name}"
+                        )
+                        return "protected"
+                    continue
+                if marker.get("owner") != "local-capture":
+                    continue
+                candidate_markers[child] = marker
+                if checkpoint_exists or control_exists:
+                    pipeline_candidates.append(child)
+                elif decisions_exist:
+                    decision_only_candidates.append(child)
+            all_candidates = pipeline_candidates + decision_only_candidates
+            if not all_candidates:
+                return None
+            if len(all_candidates) != 1:
+                self._recovery_warning = (
+                    "Multiple protected native sessions require manual recovery"
+                )
+                return "protected"
+
         session_dir = all_candidates[0]
         if session_dir in decision_only_candidates:
             with self._lock:
@@ -3632,6 +3669,42 @@ class RuntimeCoordinator:
             return {"result": result}
         if name is CommandName.DECISION:
             return self._resolve_decision_message(payload)
+        if name is CommandName.RECOVER:
+            with self._lock:
+                state = self._state
+            if state in {
+                RuntimeState.RECORDING,
+                RuntimeState.PAUSED,
+                RuntimeState.PROCESSING,
+            }:
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.BUSY,
+                    f"cannot recover while runtime is {state.value}",
+                )
+            raw_session_dir = payload.get("session_dir")
+            if (
+                not isinstance(raw_session_dir, str)
+                or not raw_session_dir.strip()
+                or "/" in raw_session_dir
+                or "\\" in raw_session_dir
+                or raw_session_dir in (".", "..")
+            ):
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.INVALID_COMMAND,
+                    "session_dir must be a bare directory name",
+                )
+            recovered = self.recover_postprocessing(raw_session_dir)
+            if not recovered:
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.UNAVAILABLE,
+                    f"no protected session found to recover: {raw_session_dir}",
+                )
+            self.start_pending_postprocessing()
+            warning = getattr(self.capture, "recovery_warning", None)
+            self._emit_event_line(
+                f"Recovering session {raw_session_dir}" if not warning else str(warning)
+            )
+            return {"result": "recovered", "warning": warning}
         raise RuntimeCommandError(
             RuntimeErrorCode.INVALID_COMMAND, f"unsupported command {name.value}"
         )
@@ -3688,12 +3761,16 @@ class RuntimeCoordinator:
 
         return bool(begin(complete))
 
-    def recover_postprocessing(self) -> bool:
-        """Restore one production-owned protected pipeline after relaunch."""
+    def recover_postprocessing(self, session_name: str | None = None) -> bool:
+        """Restore one production-owned protected pipeline after relaunch.
+
+        When `session_name` is given, recover exactly that directory instead
+        of requiring auto-discovery to find exactly one candidate.
+        """
         recover = getattr(self.capture, "recover_postprocessing", None)
         if not callable(recover):
             return False
-        outcome = recover()
+        outcome = recover(session_name) if session_name is not None else recover()
         if not outcome:
             return False
         session = getattr(self.capture, "session", None)

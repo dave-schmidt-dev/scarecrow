@@ -579,10 +579,12 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(model.elapsed, 12)
     }
 
-    func testRecoverProcessingRefusesToReconnectWhileActivelyProcessing() {
+    func testRecoverProcessingSendsTargetedCommandAndNeverDisconnects() async {
         // Reprocess/Resume Decision on the Recordings list calls
-        // recoverProcessing(). It must never kill a session the backend is
-        // currently post-processing — retryConnection() disconnects first.
+        // recoverProcessing(sessionID:). It must never reconnect the bridge —
+        // that would disconnect a session the backend is actively
+        // post-processing — and must always carry the selected row's
+        // directory name so the backend recovers that exact session.
         let bridge = FakeBridge()
         let model = ScarecrowLocalRecorderViewModel(
             bridge: bridge,
@@ -592,19 +594,22 @@ final class ScarecrowMacTests: XCTestCase {
             name: "state", state: .processing, text: nil, source: nil,
             micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
 
-        model.recoverProcessing()
+        model.recoverProcessing(sessionID: "2026-09-10-120000")
 
-        XCTAssertFalse(model.isRetrying)
         XCTAssertFalse(bridge.connectionCalls.contains("disconnect"))
+        XCTAssertTrue(bridge.actionCommands.isEmpty)
 
         bridge.emit(.init(
             name: "state", state: .stopped, text: nil, source: nil,
             micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
 
-        model.recoverProcessing()
+        model.recoverProcessing(sessionID: "2026-09-10-120000")
+        await waitForCommandCount(1, on: bridge)
 
-        XCTAssertTrue(model.isRetrying)
-        XCTAssertTrue(bridge.connectionCalls.contains("disconnect"))
+        XCTAssertFalse(bridge.connectionCalls.contains("disconnect"))
+        XCTAssertEqual(bridge.actionCommands.count, 1)
+        XCTAssertEqual(bridge.actionCommands[0].name, "recover")
+        XCTAssertEqual(bridge.actionCommands[0].payload["session_dir"], "2026-09-10-120000")
     }
 
     // MARK: - Capture ring interaction model (row 0p)
