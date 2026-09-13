@@ -241,7 +241,7 @@ final class ScarecrowiOSTests: XCTestCase {
 
     final class Recorder: ScarecrowiOSAudioRecording {
         private(set) var isRecording = false
-        private let url: URL
+        private(set) var url: URL
         private let writesAudio: Bool
         private(set) var stopCount = 0
 
@@ -412,6 +412,42 @@ final class ScarecrowiOSTests: XCTestCase {
             sessionIDProvider: { "stable-session" },
             dateProvider: dateProvider)
         return (model, factory, directory)
+    }
+
+    func testDefaultCaptureDirectoryUsesApplicationSupportInsteadOfTemporaryStorage() async throws {
+        let factory = RecorderFactory()
+        let sessionID = UUID().uuidString.lowercased()
+        let directory = ScarecrowiOSViewModel.activeCaptureDirectory
+        let audioURL = directory.appendingPathComponent("scarecrow-\(sessionID).wav")
+        defer {
+            try? FileManager.default.removeItem(at: audioURL)
+            try? FileManager.default.removeItem(at: audioURL.appendingPathExtension("incomplete"))
+        }
+        let model = ScarecrowiOSViewModel(
+            account: Account(.available),
+            microphone: Microphone(.authorized),
+            recorderFactory: factory,
+            uploader: Uploader(.succeed),
+            sessionIDProvider: { sessionID })
+
+        await model.refreshPreflight()
+        model.startRecording()
+
+        let recordedURL = try XCTUnwrap(factory.lastRecorder?.url)
+        let applicationSupportDirectory = try XCTUnwrap(FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first)
+        XCTAssertEqual(recordedURL.deletingLastPathComponent(), directory)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.path))
+        XCTAssertTrue(
+            directory.standardizedFileURL.path.hasPrefix(applicationSupportDirectory.standardizedFileURL.path)
+        )
+        XCTAssertFalse(
+            directory.standardizedFileURL.path.hasPrefix(
+                FileManager.default.temporaryDirectory.standardizedFileURL.path
+            )
+        )
     }
 
     func testUnavailableAccountAndOfflineDeliveryDoNotBlockLocalRecording() async {

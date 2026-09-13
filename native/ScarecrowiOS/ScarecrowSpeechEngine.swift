@@ -379,6 +379,33 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
         }
     }
 
+    /// Finds the active capture left in the durable staging directory and
+    /// applies the existing marker-based recovery action. Only one capture can
+    /// be active at a time, so recovery intentionally selects one WAV marker.
+    public static func recoverIncompleteCapture(
+        in directory: URL,
+        action: ScarecrowSpeechRecoveryAction
+    ) throws -> ScarecrowSpeechEngine? {
+        let fileManager = FileManager.default
+        guard fileManager.fileExists(atPath: directory.path) else { return nil }
+        let marker = try fileManager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )
+        .filter {
+            $0.pathExtension == "incomplete"
+                && $0.deletingPathExtension().pathExtension.lowercased() == "wav"
+        }
+        .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        .first
+        guard let marker else { return nil }
+        return try recoverIncompleteCapture(
+            at: marker.deletingPathExtension(),
+            action: action
+        )
+    }
+
     public func start() throws {
         guard !isRecording else { return }
         try FileManager.default.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)

@@ -408,6 +408,25 @@ public struct ScarecrowSpokenAnnotationCommand: Equatable, Sendable {
 
 @MainActor
 public final class ScarecrowiOSViewModel: ObservableObject {
+    /// The durable staging area for an active capture before it is committed to
+    /// the recording library. This is deliberately separate from the library:
+    /// a process termination must leave the WAV and its `.incomplete` marker
+    /// available for recovery instead of relying on temporary storage.
+    public static var activeCaptureDirectory: URL {
+        let fileManager = FileManager.default
+        guard let applicationSupportDirectory = fileManager.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first else {
+            preconditionFailure("Application Support directory is unavailable")
+        }
+        let directory = applicationSupportDirectory
+            .appendingPathComponent("Scarecrow", isDirectory: true)
+            .appendingPathComponent("ActiveCaptures", isDirectory: true)
+        try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
     @Published public private(set) var accountState: ScarecrowiOSAccountState = .checking
     @Published public private(set) var microphoneState: ScarecrowiOSMicrophoneState = .unknown
     @Published public private(set) var captureState: ScarecrowiOSCaptureState = .idle
@@ -458,7 +477,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         microphone: any ScarecrowiOSMicrophoneProviding,
         recorderFactory: any ScarecrowiOSAudioRecorderProviding,
         uploader: any ScarecrowiOSUploadProviding,
-        fileDirectory: URL = FileManager.default.temporaryDirectory,
+        fileDirectory: URL = ScarecrowiOSViewModel.activeCaptureDirectory,
         sessionIDProvider: @escaping () -> String = { UUID().uuidString.lowercased() },
         dateProvider: @escaping () -> Date = Date.init
     ) {
@@ -2022,18 +2041,21 @@ struct ScarecrowiOSApp: App {
 
     init() {
         ScarecrowLog.bootstrapForApp("ios")
+        let captureDirectory = ScarecrowiOSViewModel.activeCaptureDirectory
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
             _model = StateObject(wrappedValue: ScarecrowiOSViewModel(
                 account: ScarecrowiOSTestHostAccount(),
                 microphone: ScarecrowiOSTestHostMicrophone(),
                 recorderFactory: ScarecrowiOSTestHostRecorderFactory(),
-                uploader: ScarecrowiOSTestHostUploader()))
+                uploader: ScarecrowiOSTestHostUploader(),
+                fileDirectory: captureDirectory))
         } else {
             _model = StateObject(wrappedValue: ScarecrowiOSViewModel(
                 account: LiveScarecrowiOSAccountProvider(),
                 microphone: LiveScarecrowiOSMicrophoneProvider(),
                 recorderFactory: LiveScarecrowiOSAudioRecorderProvider(),
-                uploader: LiveScarecrowiOSUploader()))
+                uploader: LiveScarecrowiOSUploader(),
+                fileDirectory: captureDirectory))
         }
     }
 

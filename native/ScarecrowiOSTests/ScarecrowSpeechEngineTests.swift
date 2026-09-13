@@ -185,6 +185,31 @@ final class ScarecrowSpeechEngineTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
     }
 
+    func testRecoveryFindsProcessTerminatedCaptureInDurableApplicationSupportRoot() throws {
+        let directory = ScarecrowiOSViewModel.activeCaptureDirectory
+        let wav = directory.appendingPathComponent("scarecrow-\(UUID().uuidString).wav")
+        let marker = wav.appendingPathExtension("incomplete")
+        defer {
+            try? FileManager.default.removeItem(at: wav)
+            try? FileManager.default.removeItem(at: marker)
+        }
+
+        let samples: [Int16] = [1, -1]
+        var unfinishedWAV = Data(repeating: 0, count: 44)
+        samples.withUnsafeBytes { unfinishedWAV.append(contentsOf: $0) }
+        try unfinishedWAV.write(to: wav, options: .atomic)
+        try Data("capture in progress\n".utf8).write(to: marker, options: .atomic)
+
+        XCTAssertNil(try ScarecrowSpeechEngine.recoverIncompleteCapture(in: directory, action: .finalize))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+        XCTAssertEqual(Data(try Data(contentsOf: wav).prefix(4)), Data("RIFF".utf8))
+        XCTAssertFalse(
+            directory.standardizedFileURL.path.hasPrefix(
+                FileManager.default.temporaryDirectory.standardizedFileURL.path
+            )
+        )
+    }
+
     func testSpeechStatesCoverAuthorizationInstallPauseInterruptionAndRouteRecovery() {
         let lifecycle = ScarecrowSpeechLifecycle()
         lifecycle.begin()
