@@ -162,6 +162,17 @@ public protocol ScarecrowiOSAudioRecording: AnyObject {
     var isRecording: Bool { get }
     func start() throws
     func stop()
+    func close() async -> ScarecrowSpeechCloseOutcome
+}
+
+public extension ScarecrowiOSAudioRecording {
+    /// Existing recorder implementations only know how to stop synchronously.
+    /// They remain usable in tests and integrations while live capture provides
+    /// the stronger asynchronous close acknowledgement.
+    func close() async -> ScarecrowSpeechCloseOutcome {
+        stop()
+        return .complete
+    }
 }
 
 @MainActor
@@ -778,16 +789,30 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         elapsedTickerTask?.cancel()
         elapsedTickerTask = nil
 
-        // stop() is intentionally followed by releasing the recorder before any
-        // read/hash or CloudKit asset construction. This closes the WAV first.
-        recorder.stop()
+        // Do not read/hash or package a transcript until Speech has either
+        // finalized it or explicitly reported that it is incomplete.
+        let closeOutcome = await recorder.close()
         self.recorder = nil
         recordingStartedAt = nil
         isRecordingPaused = false
+        if let transcripts = closeOutcome.transcripts {
+            receiveTranscripts(transcripts)
+        }
         let stoppedAt = dateProvider()
         elapsedSeconds = activeElapsedSeconds(at: stoppedAt)
         accumulatedActiveSeconds = elapsedSeconds
         activeSegmentStartedAt = nil
+
+        guard case .finalized = closeOutcome.speech else {
+            let reason: String
+            if case let .incomplete(message) = closeOutcome.speech {
+                reason = message
+            } else {
+                reason = "Speech transcription did not finalize."
+            }
+            showCaptureFailure("Recording audio closed, but transcription is incomplete: \(reason)", retry: false)
+            return
+        }
 
         do {
             let audioData = try Data(contentsOf: recordingURL, options: .mappedIfSafe)
@@ -1140,6 +1165,8 @@ public final class LiveScarecrowiOSAudioRecorder: ScarecrowiOSLiveAudioRecording
     public func resume() throws { try speechEngine.resume() }
 
     public func stop() { speechEngine.stop() }
+
+    public func close() async -> ScarecrowSpeechCloseOutcome { await speechEngine.close() }
 }
 
 @MainActor

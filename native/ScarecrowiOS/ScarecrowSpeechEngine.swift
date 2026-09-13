@@ -43,6 +43,51 @@ public enum ScarecrowSpeechRecoveryAction: Sendable {
     case discard
 }
 
+/// The separately observable boundaries crossed while closing a capture.
+///
+/// Audio and speech finish independently: a durable WAV does not mean that
+/// the final Speech result has arrived. Callers that package a transcript must
+/// wait for this outcome rather than treating microphone shutdown as complete.
+public struct ScarecrowSpeechCloseOutcome: Equatable, Sendable {
+    public enum MicrophoneAcknowledgement: Equatable, Sendable {
+        case stopped
+    }
+
+    public enum AudioAcknowledgement: Equatable, Sendable {
+        case durablyClosed
+    }
+
+    public enum SpeechAcknowledgement: Equatable, Sendable {
+        case finalized
+        case incomplete(reason: String)
+    }
+
+    public let microphone: MicrophoneAcknowledgement
+    public let audio: AudioAcknowledgement
+    public let speech: SpeechAcknowledgement
+    /// The final snapshot, when the recorder can supply one synchronously with
+    /// the speech acknowledgement. Legacy recorders leave this as `nil`.
+    public let transcripts: [ScarecrowSpeechTranscript]?
+
+    public init(
+        microphone: MicrophoneAcknowledgement,
+        audio: AudioAcknowledgement,
+        speech: SpeechAcknowledgement,
+        transcripts: [ScarecrowSpeechTranscript]? = nil
+    ) {
+        self.microphone = microphone
+        self.audio = audio
+        self.speech = speech
+        self.transcripts = transcripts
+    }
+
+    public static let complete = ScarecrowSpeechCloseOutcome(
+        microphone: .stopped,
+        audio: .durablyClosed,
+        speech: .finalized
+    )
+}
+
 /// Replaces volatile Speech results by their time range, never appending stale text.
 final class ScarecrowSpeechTranscriptStore: @unchecked Sendable {
     private let lock = NSLock()
@@ -447,23 +492,60 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
         captureState = .recording
     }
 
-    /// This method does not return until the worker has flushed and closed the WAV.
+    /// Closes the microphone and WAV, then waits for Speech to emit its final
+    /// result before reporting that the capture is ready to package.
+    public func close() async -> ScarecrowSpeechCloseOutcome {
+        guard stopMicrophoneAndCloseAudio() else { return .complete }
+        let speechAcknowledgement: ScarecrowSpeechCloseOutcome.SpeechAcknowledgement
+        if let analyzer {
+            do {
+                try await analyzer.finalizeAndFinishThroughEndOfInput()
+                await resultTask?.value
+                speechAcknowledgement = .finalized
+            } catch {
+                speechAcknowledgement = .incomplete(reason: error.localizedDescription)
+            }
+        } else {
+            speechAcknowledgement = .incomplete(reason: "Speech analysis was not ready before recording stopped.")
+        }
+        finishClose(speechAcknowledgement)
+        return .init(
+            microphone: .stopped,
+            audio: .durablyClosed,
+            speech: speechAcknowledgement,
+            transcripts: transcriptStore.snapshot
+        )
+    }
+
+    /// Compatibility close for synchronous callers. New callers that package
+    /// transcripts must use `close()` and inspect its speech acknowledgement.
     public func stop() {
-        guard isRecording, lifecycle.beginFinalization() else { return }
+        guard stopMicrophoneAndCloseAudio() else { return }
+        finishClose(.incomplete(reason: "Synchronous stop did not await speech finalization."))
+    }
+
+    private func stopMicrophoneAndCloseAudio() -> Bool {
+        guard isRecording, lifecycle.beginFinalization() else { return false }
         isRecording = false
         captureState = .finalizing
         stopInput()
         removeObservers()
         worker?.finish(clearingMarkerAt: incompleteURL)
         worker = nil
-        let analyzer = analyzer
-        Task {
-            if let analyzer { try? await analyzer.finalizeAndFinishThroughEndOfInput() }
-        }
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        return true
+    }
+
+    private func finishClose(_ speechAcknowledgement: ScarecrowSpeechCloseOutcome.SpeechAcknowledgement) {
         lifecycle.finish()
-        captureState = .finished
-        ScarecrowLog.shared.notice(ScarecrowLogCategory.engine, "capture stopped")
+        switch speechAcknowledgement {
+        case .finalized:
+            captureState = .finished
+            ScarecrowLog.shared.notice(ScarecrowLogCategory.engine, "capture stopped with finalized speech")
+        case let .incomplete(reason):
+            captureState = .failed(message: "Speech transcription incomplete: \(reason)")
+            ScarecrowLog.shared.error(ScarecrowLogCategory.engine, "capture stopped with incomplete speech: \(reason)")
+        }
     }
 
     private func configureSession() throws {

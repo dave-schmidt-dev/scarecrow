@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import CoreMedia
 import Foundation
 import ScarecrowShared
@@ -370,6 +371,138 @@ final class ScarecrowSpeechEngineTests: XCTestCase {
         }
         await fulfillment(of: [landed], timeout: 5)
         XCTAssertTrue(observed.sawMainQueue)
+    }
+
+    func testCloseOutcomeExposesIndependentMicrophoneAudioAndSpeechAcknowledgements() {
+        let outcome = ScarecrowSpeechCloseOutcome(
+            microphone: .stopped,
+            audio: .durablyClosed,
+            speech: .incomplete(reason: "Timed out waiting for final speech results.")
+        )
+
+        XCTAssertEqual(outcome.microphone, .stopped)
+        XCTAssertEqual(outcome.audio, .durablyClosed)
+        XCTAssertEqual(outcome.speech, .incomplete(reason: "Timed out waiting for final speech results."))
+        XCTAssertNil(outcome.transcripts)
+    }
+
+    func testStopWaitsForSlowAnalyzerFinalizationBeforePackaging() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let recorder = SlowAnalyzerFinalizingRecorder()
+        let uploader = CloseAwareUploader()
+        let model = ScarecrowiOSViewModel(
+            account: CloseTestAccount(),
+            microphone: CloseTestMicrophone(),
+            recorderFactory: CloseTestRecorderFactory(recorder: recorder),
+            uploader: uploader,
+            fileDirectory: directory,
+            sessionIDProvider: { "slow-finalization" },
+            dateProvider: { Date(timeIntervalSince1970: 100) }
+        )
+        await model.refreshPreflight()
+        model.startRecording()
+
+        let stopping = Task { @MainActor in
+            await model.stopRecordingAndUpload()
+        }
+        await fulfillment(of: [recorder.closeStarted], timeout: 1)
+        XCTAssertFalse(uploader.didCommitRecording)
+
+        recorder.releaseFinalization()
+        await stopping.value
+        XCTAssertTrue(uploader.didCommitRecording)
+    }
+}
+
+@MainActor
+private final class SlowAnalyzerFinalizingRecorder: ScarecrowiOSAudioRecording {
+    private(set) var isRecording = false
+    private var url: URL?
+    let closeStarted = XCTestExpectation(description: "speech finalization started")
+    private var finalization: CheckedContinuation<Void, Never>?
+
+    func start() throws { isRecording = true }
+
+    func stop() {
+        isRecording = false
+    }
+
+    func close() async -> ScarecrowSpeechCloseOutcome {
+        closeStarted.fulfill()
+        await withCheckedContinuation { finalization = $0 }
+        isRecording = false
+        if let url {
+            try? Data([82, 73, 70, 70, 1, 2, 3, 4]).write(to: url, options: .atomic)
+        }
+        return .complete
+    }
+
+    func configure(url: URL) { self.url = url }
+
+    func releaseFinalization() {
+        finalization?.resume()
+        finalization = nil
+    }
+}
+
+@MainActor
+private struct CloseTestRecorderFactory: ScarecrowiOSAudioRecorderProviding {
+    let recorder: SlowAnalyzerFinalizingRecorder
+
+    func makeRecorder(at url: URL) throws -> any ScarecrowiOSAudioRecording {
+        recorder.configure(url: url)
+        return recorder
+    }
+}
+
+@MainActor
+private struct CloseTestAccount: ScarecrowiOSAccountProviding {
+    func accountState() async -> ScarecrowiOSAccountState { .available }
+}
+
+@MainActor
+private struct CloseTestMicrophone: ScarecrowiOSMicrophoneProviding {
+    func currentState() -> ScarecrowiOSMicrophoneState { .authorized }
+    func requestAccess() async -> ScarecrowiOSMicrophoneState { .authorized }
+}
+
+@MainActor
+private final class CloseAwareUploader: @unchecked Sendable, ScarecrowiOSUploadProviding {
+    private(set) var didCommitRecording = false
+
+    func upload(
+        sessionID: String,
+        createdAt: Date,
+        audioURL: URL,
+        manifestURL: URL,
+        byteCount: Int64,
+        audioSHA256: String,
+        eventsAsset: ScarecrowEventsAsset?,
+        onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
+    ) async throws -> ScarecrowUploadResult {
+        let data = try Data(contentsOf: audioURL)
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return .init(
+            sessionID: sessionID,
+            manifestDigest: digest,
+            chunkRecordName: "chunk-\(sessionID)",
+            manifestRecordName: "manifest-\(sessionID)"
+        )
+    }
+
+    func commitRecordingToLibrary(
+        sessionID: String,
+        createdAt: Date,
+        audioURL: URL,
+        displayTitle: String?,
+        details: String?
+    ) async throws {
+        XCTAssertFalse((try Data(contentsOf: audioURL)).isEmpty)
+        didCommitRecording = true
     }
 }
 
