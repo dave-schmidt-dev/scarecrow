@@ -5,11 +5,29 @@ public enum ScarecrowAudioFormat: String, Codable, CaseIterable, Sendable {
     case wavLPCM16000MonoInt16 = "wav-lpcm-16000-mono-int16-le"
 }
 public enum ScarecrowEventKind: String, Codable, CaseIterable, Sendable {
+    case transcriptSegment = "transcript_segment"
     case note = "note"
     case context = "context"
     case task = "task"
     case speakerHint = "speaker_hint"
     case lifecycle = "lifecycle"
+}
+
+/// Stable metadata names shared by the event JSONL producers and consumers.
+public enum ScarecrowEventMetadataKey {
+    public static let rangeStartMilliseconds = "range_start_ms"
+    public static let rangeEndMilliseconds = "range_end_ms"
+    public static let captureOffsetMilliseconds = "capture_offset_ms"
+    public static let commitSequence = "commit_sequence"
+    public static let annotationSourceID = "annotation_source_id"
+
+    static let legacySourceID = "source_id"
+    static let legacySource = "source"
+}
+
+public enum ScarecrowEventDecodingError: Error, Equatable, Sendable {
+    case invalidMetadata(String)
+    case invalidAnnotationSourceID
 }
 
 public struct ScarecrowSessionEvent: Codable, Equatable, Sendable, Identifiable {
@@ -59,6 +77,33 @@ public struct ScarecrowSessionEvent: Codable, Equatable, Sendable, Identifiable 
         id: String = UUID().uuidString.lowercased()
     ) -> ScarecrowSessionEvent {
         .init(id: id, kind: .note, timestamp: timestamp, text: text)
+    }
+
+    public static func transcriptSegment(
+        text: String,
+        rangeStartMilliseconds: Int64,
+        rangeEndMilliseconds: Int64,
+        captureOffsetMilliseconds: Int64,
+        commitSequence: Int64,
+        sourceID: String? = nil,
+        timestamp: Date = Date(),
+        id: String = UUID().uuidString.lowercased()
+    ) -> ScarecrowSessionEvent {
+        var metadata = [
+            ScarecrowEventMetadataKey.rangeStartMilliseconds: String(rangeStartMilliseconds),
+            ScarecrowEventMetadataKey.rangeEndMilliseconds: String(rangeEndMilliseconds),
+            ScarecrowEventMetadataKey.captureOffsetMilliseconds: String(captureOffsetMilliseconds),
+            ScarecrowEventMetadataKey.commitSequence: String(commitSequence),
+        ]
+        if let sourceID {
+            metadata[ScarecrowEventMetadataKey.annotationSourceID] = sourceID
+        }
+        return .init(
+            id: id,
+            kind: .transcriptSegment,
+            timestamp: timestamp,
+            text: text,
+            metadata: metadata)
     }
 
     public static func context(
@@ -116,6 +161,63 @@ public struct ScarecrowSessionEvent: Codable, Equatable, Sendable, Identifiable 
             metadata: metadata
         )
     }
+
+    /// Returns an event safe for an annotation projection.
+    ///
+    /// Source IDs are user-controlled at the cross-runtime boundary.  Normalize
+    /// the accepted value here so every projection sees the same bounded ID.
+    public func projectedForAnnotation() throws -> ScarecrowSessionEvent {
+        var projectedMetadata = metadata
+        for key in [
+            ScarecrowEventMetadataKey.annotationSourceID,
+            ScarecrowEventMetadataKey.legacySourceID,
+            ScarecrowEventMetadataKey.legacySource,
+        ] {
+            guard let raw = projectedMetadata?[key] else { continue }
+            let sourceID = try Self.normalizedAnnotationSourceID(raw)
+            projectedMetadata?[key] = sourceID
+        }
+        try Self.validateTimingMetadata(projectedMetadata)
+        return .init(
+            id: id,
+            kind: kind,
+            timestamp: timestamp,
+            text: text,
+            speakerLabel: speakerLabel,
+            speakerName: speakerName,
+            lifecycleEvent: lifecycleEvent,
+            metadata: projectedMetadata)
+    }
+
+    public static func normalizedAnnotationSourceID(_ raw: String) throws -> String {
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty, normalized.count <= 128 else {
+            throw ScarecrowEventDecodingError.invalidAnnotationSourceID
+        }
+        return normalized
+    }
+
+    private static func validateTimingMetadata(_ metadata: [String: String]?) throws {
+        guard let metadata else { return }
+        let timingKeys = [
+            ScarecrowEventMetadataKey.rangeStartMilliseconds,
+            ScarecrowEventMetadataKey.rangeEndMilliseconds,
+            ScarecrowEventMetadataKey.captureOffsetMilliseconds,
+            ScarecrowEventMetadataKey.commitSequence,
+        ]
+        for key in timingKeys {
+            guard let value = metadata[key] else { continue }
+            guard !value.isEmpty, value.allSatisfy(\.isNumber), Int64(value) != nil else {
+                throw ScarecrowEventDecodingError.invalidMetadata(key)
+            }
+        }
+        if let start = metadata[ScarecrowEventMetadataKey.rangeStartMilliseconds],
+           let end = metadata[ScarecrowEventMetadataKey.rangeEndMilliseconds],
+           let startMilliseconds = Int64(start), let endMilliseconds = Int64(end),
+           startMilliseconds > endMilliseconds {
+            throw ScarecrowEventDecodingError.invalidMetadata("millisecond range")
+        }
+    }
 }
 
 public struct ScarecrowEventsAsset: Codable, Equatable, Sendable {
@@ -130,27 +232,15 @@ public struct ScarecrowEventsAsset: Codable, Equatable, Sendable {
     }
 
     public func canonicalJSONLData() throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        encoder.dateEncodingStrategy = .iso8601
-
-        var lines: [Data] = []
-        for event in events {
-            let lineData = try encoder.encode(event)
-            lines.append(lineData)
-        }
         var combined = Data()
-        for line in lines {
-            combined.append(line)
+        for event in events {
+            combined.append(try Self.canonicalEventData(event))
             combined.append(0x0A)
         }
         return combined
     }
 
     public static func decodeCanonicalJSONL(_ data: Data) throws -> ScarecrowEventsAsset {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-
         guard !data.isEmpty else {
             return ScarecrowEventsAsset(version: version, events: [])
         }
@@ -158,10 +248,12 @@ public struct ScarecrowEventsAsset: Codable, Equatable, Sendable {
         let string = String(decoding: data, as: UTF8.self)
         var events: [ScarecrowSessionEvent] = []
         let rawLines = string.split(separator: "\n", omittingEmptySubsequences: true)
-        for rawLine in rawLines {
+        for (index, rawLine) in rawLines.enumerated() {
             let lineData = Data(rawLine.utf8)
-            let event = try decoder.decode(ScarecrowSessionEvent.self, from: lineData)
-            events.append(event)
+            guard let event = try decodeKnownEvent(lineData, legacyLineIndex: index) else {
+                continue
+            }
+            events.append(try event.projectedForAnnotation())
         }
         return ScarecrowEventsAsset(version: version, events: events)
     }
@@ -180,6 +272,97 @@ public struct ScarecrowEventsAsset: Codable, Equatable, Sendable {
     public func sha256() throws -> String {
         let data = try canonicalJSONLData()
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func canonicalEventData(_ event: ScarecrowSessionEvent) throws -> Data {
+        var value: [String: Any] = [
+            "id": event.id,
+            "kind": event.kind.rawValue,
+            "timestamp": ISO8601DateFormatter().string(from: event.timestamp),
+        ]
+        if let text = event.text { value["text"] = text }
+        if let speakerLabel = event.speakerLabel { value["speaker_label"] = speakerLabel }
+        if let speakerName = event.speakerName { value["speaker_name"] = speakerName }
+        if let lifecycleEvent = event.lifecycleEvent { value["lifecycle_event"] = lifecycleEvent }
+        if let metadata = event.metadata { value["metadata"] = metadata }
+        return try JSONSerialization.data(
+            withJSONObject: value,
+            options: [.sortedKeys, .withoutEscapingSlashes])
+    }
+
+    private static func decodeKnownEvent(_ data: Data, legacyLineIndex: Int) throws -> ScarecrowSessionEvent? {
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw ScarecrowEventDecodingError.invalidMetadata("event row")
+        }
+        let rawKind = object["kind"] as? String ?? object["type"] as? String
+        guard let rawKind, let kind = knownKind(for: rawKind) else {
+            // Future rows are durable data, but this runtime must not invent a
+            // projection for an event kind it does not understand.
+            return nil
+        }
+        if object["kind"] == nil || rawKind != kind.rawValue {
+            return try decodeLegacyEvent(object, kind: kind, lineIndex: legacyLineIndex)
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(ScarecrowSessionEvent.self, from: data)
+        var metadata = decoded.metadata ?? [:]
+        for key in [
+            ScarecrowEventMetadataKey.rangeStartMilliseconds,
+            ScarecrowEventMetadataKey.rangeEndMilliseconds,
+            ScarecrowEventMetadataKey.captureOffsetMilliseconds,
+            ScarecrowEventMetadataKey.commitSequence,
+            ScarecrowEventMetadataKey.annotationSourceID,
+            ScarecrowEventMetadataKey.legacySourceID,
+            ScarecrowEventMetadataKey.legacySource,
+        ] {
+            if let value = object[key] as? String {
+                metadata[key] = value
+            }
+        }
+        return .init(
+            id: decoded.id,
+            kind: decoded.kind,
+            timestamp: decoded.timestamp,
+            text: decoded.text,
+            speakerLabel: decoded.speakerLabel,
+            speakerName: decoded.speakerName,
+            lifecycleEvent: decoded.lifecycleEvent,
+            metadata: metadata.isEmpty ? nil : metadata)
+    }
+
+    private static func knownKind(for rawKind: String) -> ScarecrowEventKind? {
+        // The pre-materialization wire profile used `transcript`.  Preserve
+        // its decode path while every newly written event is unambiguously a
+        // `transcript_segment` row.
+        ScarecrowEventKind(rawValue: rawKind)
+            ?? (rawKind == "transcript" ? .transcriptSegment : nil)
+    }
+
+    private static func decodeLegacyEvent(
+        _ object: [String: Any], kind: ScarecrowEventKind, lineIndex: Int
+    ) throws -> ScarecrowSessionEvent {
+        let timestamp: Date
+        if let rawTimestamp = object["timestamp"] as? String {
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            timestamp = try decoder.decode(Date.self, from: Data("\"\(rawTimestamp)\"".utf8))
+        } else {
+            timestamp = Date(timeIntervalSince1970: 0)
+        }
+        var metadata: [String: String] = [:]
+        if let source = object["source"] as? String {
+            metadata[ScarecrowEventMetadataKey.legacySource] = source
+        }
+        if let elapsed = object["elapsed"] as? Int {
+            metadata[ScarecrowEventMetadataKey.captureOffsetMilliseconds] = String(elapsed * 1_000)
+        }
+        return .init(
+            id: object["id"] as? String ?? "legacy-\(lineIndex + 1)",
+            kind: kind,
+            timestamp: timestamp,
+            text: object["text"] as? String,
+            metadata: metadata.isEmpty ? nil : metadata)
     }
 }
 
@@ -230,8 +413,34 @@ public struct PhoneImportReceipt: Codable, Equatable, Sendable {
         self.audioByteCount = audioByteCount
         self.eventsByteCount = eventsByteCount
         self.importedAt = importedAt
-        self.eventCounts = eventCounts
+        self.eventCounts = Self.normalizedEventCounts(eventCounts)
         self.status = status
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = try container.decode(Int64.self, forKey: .version)
+        sessionID = try container.decode(String.self, forKey: .sessionID)
+        manifestDigest = try container.decode(String.self, forKey: .manifestDigest)
+        audioSHA256 = try container.decode(String.self, forKey: .audioSHA256)
+        eventsSHA256 = try container.decodeIfPresent(String.self, forKey: .eventsSHA256)
+        audioByteCount = try container.decode(Int64.self, forKey: .audioByteCount)
+        eventsByteCount = try container.decodeIfPresent(Int64.self, forKey: .eventsByteCount)
+        importedAt = try container.decode(Date.self, forKey: .importedAt)
+        eventCounts = Self.normalizedEventCounts(
+            try container.decode([String: Int].self, forKey: .eventCounts))
+        status = try container.decode(String.self, forKey: .status)
+    }
+
+    private static func normalizedEventCounts(_ supplied: [String: Int]) -> [String: Int] {
+        var normalized = Dictionary(
+            uniqueKeysWithValues: ScarecrowEventKind.allCases.map { ($0.rawValue, 0) })
+        for kind in ScarecrowEventKind.allCases {
+            if let count = supplied[kind.rawValue] {
+                normalized[kind.rawValue] = count
+            }
+        }
+        return normalized
     }
 
     public func canonicalData() throws -> Data {

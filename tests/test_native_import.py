@@ -80,7 +80,7 @@ def test_import_commits_timestamp_session_receipt_marker_and_atomic_index(
         "note": 0,
         "speaker_hint": 0,
         "task": 0,
-        "transcript": 1,
+        "transcript_segment": 1,
     }
     marker = read_active_marker(result.session_dir)
     assert marker is not None
@@ -95,6 +95,90 @@ def test_import_commits_timestamp_session_receipt_marker_and_atomic_index(
         "manifest_digest": receipt["manifest_digest"],
     }
     assert not any(store.staging_dir.iterdir())
+
+
+def test_import_accepts_swift_canonical_unicode_metadata_and_skips_future_kinds(
+    tmp_path: Path,
+) -> None:
+    package = _package(tmp_path)
+    assert package.events_path is not None
+    rows = [
+        {
+            "id": "transcript-1",
+            "kind": "transcript_segment",
+            "metadata": {
+                "annotation_source_id": "  mic-main  ",
+                "capture_offset_ms": "9",
+                "commit_sequence": "7",
+                "range_end_ms": "42",
+                "range_start_ms": "12",
+            },
+            "text": "Héllo 😀\n\t\u0001",
+            "timestamp": "1970-01-01T00:16:40Z",
+        },
+        {
+            "id": "future-1",
+            "kind": "future_annotation",
+            "timestamp": "1970-01-01T00:00:00Z",
+        },
+    ]
+    encoded = b"".join(
+        json.dumps(
+            row, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode()
+        + b"\n"
+        for row in rows
+    )
+    assert "Héllo 😀".encode() in encoded
+    assert b"\\u00e9" not in encoded
+    package.events_path.write_bytes(encoded)
+    package = replace(
+        package,
+        events_sha256=_digest(package.events_path),
+        events_bytes=package.events_path.stat().st_size,
+    )
+
+    result = NativeImportStore(tmp_path / "recordings").import_package(package)
+
+    assert result.disposition is TerminalDisposition.IMPORTED
+    assert result.session_dir is not None
+    receipt = json.loads((result.session_dir / "phone_import.json").read_text())
+    assert receipt["event_counts"] == {
+        "context": 0,
+        "lifecycle": 0,
+        "note": 0,
+        "speaker_hint": 0,
+        "task": 0,
+        "transcript_segment": 1,
+    }
+
+
+@pytest.mark.parametrize("source_id", ["   ", "a" * 129])
+def test_import_rejects_unbounded_annotation_source_ids(
+    tmp_path: Path, source_id: str
+) -> None:
+    package = _package(tmp_path)
+    assert package.events_path is not None
+    row = {
+        "id": "note-1",
+        "kind": "note",
+        "metadata": {"annotation_source_id": source_id},
+        "text": "note",
+        "timestamp": "1970-01-01T00:00:00Z",
+    }
+    package.events_path.write_text(
+        json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        + "\n",
+        encoding="utf-8",
+    )
+    package = replace(
+        package,
+        events_sha256=_digest(package.events_path),
+        events_bytes=package.events_path.stat().st_size,
+    )
+
+    with pytest.raises(NativeImportError, match="invalid annotation source ID"):
+        NativeImportStore(tmp_path / "recordings").import_package(package)
 
 
 def test_duplicate_replay_is_idempotent_and_digest_collision_is_quarantined(

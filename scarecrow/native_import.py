@@ -98,6 +98,67 @@ def _canonical_json(data: object) -> bytes:
     return json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+_KNOWN_EVENT_KINDS = frozenset(
+    {"transcript_segment", "note", "context", "task", "speaker_hint", "lifecycle"}
+)
+_LEGACY_EVENT_KIND_ALIASES = {"transcript": "transcript_segment"}
+_TIMING_METADATA_KEYS = frozenset(
+    {"range_start_ms", "range_end_ms", "capture_offset_ms", "commit_sequence"}
+)
+_SOURCE_ID_KEYS = ("annotation_source_id", "source_id", "source")
+
+
+def _canonical_event_json(data: object) -> bytes:
+    """Encode event rows in the Swift-compatible canonical JSON profile."""
+    return json.dumps(
+        data, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+
+
+def _known_event_kind(value: object) -> str | None:
+    """Return a canonical known kind while retaining legacy transcript rows."""
+    if not isinstance(value, str):
+        return None
+    canonical = _LEGACY_EVENT_KIND_ALIASES.get(value, value)
+    return canonical if canonical in _KNOWN_EVENT_KINDS else None
+
+
+def _validate_event_metadata(event: dict[str, object], number: int) -> None:
+    """Reject malformed metadata before a known row reaches projection."""
+    metadata = event.get("metadata")
+    if metadata is not None and not isinstance(metadata, dict):
+        raise NativeImportError(f"events line {number} metadata is not an object")
+
+    values: dict[str, object] = dict(event)
+    if isinstance(metadata, dict):
+        values.update(metadata)
+    for key in _TIMING_METADATA_KEYS:
+        value = values.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, str) or not value.isascii() or not value.isdecimal():
+            raise NativeImportError(f"events line {number} has invalid {key}")
+    start = values.get("range_start_ms")
+    end = values.get("range_end_ms")
+    if isinstance(start, str) and isinstance(end, str) and int(start) > int(end):
+        raise NativeImportError(
+            f"events line {number} has an invalid millisecond range"
+        )
+    for key in _SOURCE_ID_KEYS:
+        value = values.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            raise NativeImportError(
+                f"events line {number} has invalid annotation source ID"
+            )
+        normalized = value.strip()
+        if not normalized or len(normalized) > 128:
+            raise NativeImportError(
+                f"events line {number} has invalid annotation source ID"
+            )
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -401,7 +462,17 @@ class NativeImportStore:
                     ) from exc
                 if not isinstance(value, dict):
                     raise NativeImportError(f"events line {number} is not an object")
-                if _canonical_json(value).decode() != line.rstrip("\n"):
+                kind = _known_event_kind(value.get("kind", value.get("type")))
+                # An unknown future kind is syntactically durable input.  Keep
+                # it in the immutable transcript but do not project or count it.
+                if kind is not None:
+                    _validate_event_metadata(value, number)
+                canonical = _canonical_event_json(value)
+                # Legacy Python rows used ASCII escaping. They remain valid
+                # imports while new event rows use raw UTF-8 like Swift.
+                legacy_canonical = _canonical_json(value)
+                actual = line.rstrip("\n").encode("utf-8")
+                if actual not in {canonical, legacy_canonical}:
                     raise NativeImportError(
                         f"events line {number} is not canonical JSON"
                     )
@@ -410,16 +481,15 @@ class NativeImportStore:
     def _event_counts(path: Path) -> dict[str, int]:
         # Match ``ScarecrowEventsAsset.eventCounts`` so Python-authored
         # receipts have the exact shared-domain shape, including zero counts.
-        counts: dict[str, int] = {
-            kind: 0 for kind in ("note", "context", "task", "speaker_hint", "lifecycle")
-        }
+        counts: dict[str, int] = {kind: 0 for kind in sorted(_KNOWN_EVENT_KINDS)}
         with path.open(encoding="utf-8") as handle:
             for line in handle:
                 if not line.strip():
                     continue
                 event = json.loads(line)
-                kind = str(event.get("kind", event.get("type", "unknown")))
-                counts[kind] = counts.get(kind, 0) + 1
+                kind = _known_event_kind(event.get("kind", event.get("type")))
+                if kind is not None:
+                    counts[kind] += 1
         return counts
 
     def _quarantine(self, package: PhonePackage, reason: str) -> ImportResult:

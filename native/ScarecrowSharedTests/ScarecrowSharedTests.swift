@@ -599,6 +599,70 @@ final class ScarecrowSharedTests: XCTestCase {
         XCTAssertEqual(digest.count, 64)
     }
 
+    func testCanonicalEventJSONLUsesRawUnicodeAndIntegralStringMetadata() throws {
+        let event = ScarecrowSessionEvent.transcriptSegment(
+            text: "Héllo 😀\n\t\u{0001}",
+            rangeStartMilliseconds: 12,
+            rangeEndMilliseconds: 42,
+            captureOffsetMilliseconds: 9,
+            commitSequence: 7,
+            sourceID: "  mic-main  ",
+            timestamp: Date(timeIntervalSince1970: 1_000),
+            id: "transcript-1")
+        let data = try ScarecrowEventsAsset(events: [event]).canonicalJSONLData()
+        let expected = #"{"id":"transcript-1","kind":"transcript_segment","metadata":{"annotation_source_id":"  mic-main  ","capture_offset_ms":"9","commit_sequence":"7","range_end_ms":"42","range_start_ms":"12"},"text":"Héllo 😀\n\t\u0001","timestamp":"1970-01-01T00:16:40Z"}"# + "\n"
+        XCTAssertEqual(String(decoding: data, as: UTF8.self), expected)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("\\u00e9"))
+
+        let decoded = try ScarecrowEventsAsset.decodeCanonicalJSONL(data)
+        XCTAssertEqual(decoded.events, [
+            .init(
+                id: "transcript-1",
+                kind: .transcriptSegment,
+                timestamp: Date(timeIntervalSince1970: 1_000),
+                text: "Héllo 😀\n\t\u{0001}",
+                metadata: [
+                    "annotation_source_id": "mic-main",
+                    "capture_offset_ms": "9",
+                    "commit_sequence": "7",
+                    "range_end_ms": "42",
+                    "range_start_ms": "12",
+                ]),
+        ])
+    }
+
+    func testEventDecoderImportsLegacyRowsSkipsUnknownKindsAndKeepsFixedCounts() throws {
+        let legacy = #"{"schema_version":1,"text":"hello","type":"transcript"}"#
+        let future = #"{"id":"future-1","kind":"future_annotation","timestamp":"1970-01-01T00:00:00Z"}"#
+        let asset = try ScarecrowEventsAsset.decodeCanonicalJSONL(Data("\(legacy)\n\(future)\n".utf8))
+        XCTAssertEqual(asset.events.count, 1)
+        XCTAssertEqual(asset.events[0].kind, .transcriptSegment)
+        XCTAssertEqual(asset.events[0].text, "hello")
+        XCTAssertEqual(asset.eventCounts(), [
+            "context": 0,
+            "lifecycle": 0,
+            "note": 0,
+            "speaker_hint": 0,
+            "task": 0,
+            "transcript_segment": 1,
+        ])
+    }
+
+    func testEventDecoderRejectsUnboundedAnnotationSourceIDs() throws {
+        for sourceID in ["   ", String(repeating: "a", count: 129)] {
+            let event = ScarecrowSessionEvent(
+                id: "source-test",
+                kind: .note,
+                timestamp: Date(timeIntervalSince1970: 0),
+                text: "note",
+                metadata: ["annotation_source_id": sourceID])
+            let data = try ScarecrowEventsAsset(events: [event]).canonicalJSONLData()
+            XCTAssertThrowsError(try ScarecrowEventsAsset.decodeCanonicalJSONL(data)) {
+                XCTAssertEqual($0 as? ScarecrowEventDecodingError, .invalidAnnotationSourceID)
+            }
+        }
+    }
+
     func testDeterministicPhoneImportReceipt() throws {
         let receipt = PhoneImportReceipt(
             sessionID: "session-receipt-01",
@@ -615,6 +679,8 @@ final class ScarecrowSharedTests: XCTestCase {
         let canonicalData = try receipt.canonicalData()
         let decoded = try PhoneImportReceipt.decodeCanonical(canonicalData)
         XCTAssertEqual(decoded, receipt)
+        XCTAssertEqual(receipt.eventCounts.count, ScarecrowEventKind.allCases.count)
+        XCTAssertEqual(receipt.eventCounts["transcript_segment"], 0)
 
         let digest = try receipt.receiptDigest()
         XCTAssertEqual(digest.count, 64)
