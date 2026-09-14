@@ -547,6 +547,26 @@ final class ScarecrowiOSTests: XCTestCase {
                 isIncomplete: isIncomplete)
         }
 
+        func commitRecordingToLibrary(
+            sessionID: String,
+            createdAt: Date,
+            audioURL: URL,
+            displayTitle: String?,
+            details: String?,
+            isIncomplete: Bool,
+            eventsAsset: ScarecrowEventsAsset?
+        ) async throws {
+            try await library.start()
+            _ = try await library.commitLocalRecording(
+                sessionID: sessionID,
+                createdAt: createdAt,
+                audioSourceURL: audioURL,
+                displayTitle: displayTitle,
+                details: details,
+                isIncomplete: isIncomplete,
+                eventsAsset: eventsAsset)
+        }
+
         func recordingAssetURL(sessionID: String) async throws -> URL {
             try await library.validatedAssetURL(for: sessionID)
         }
@@ -1210,6 +1230,67 @@ final class ScarecrowiOSTests: XCTestCase {
         ])
         XCTAssertEqual(model.liveTranscriptDisplayText, "ordinary spoken words")
         XCTAssertEqual(model.annotationNotes, "hidden control")
+    }
+
+    func testFinalTranscriptCorrectionsMaterializeOnlyTheLatestHalfOpenRange() async throws {
+        let uploader = Uploader(.succeed)
+        let (model, _, directory) = makeModel(uploader: uploader)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await model.refreshPreflight()
+        model.startRecording()
+
+        model.receiveTranscripts([.init(text: "first", startSeconds: 1, endSeconds: 4, isFinal: true)])
+        model.receiveTranscripts([.init(text: "second", startSeconds: 1, endSeconds: 4, isFinal: true)])
+        model.receiveTranscripts([.init(text: "shifted", startSeconds: 2, endSeconds: 5, isFinal: true)])
+        model.receiveTranscripts([.init(text: "shrunk", startSeconds: 2, endSeconds: 3, isFinal: true)])
+
+        await model.stopRecordingAndUpload()
+        await waitForDeliveryToFinish(on: model)
+        let events = try XCTUnwrap(uploader.calls.first?.events?.events)
+        let transcripts = events.filter { $0.kind == .transcriptSegment }
+        XCTAssertEqual(transcripts.map(\.text), ["shrunk"])
+        XCTAssertEqual(
+            transcripts.first?.metadata?[ScarecrowEventMetadataKey.captureOffsetMilliseconds],
+            transcripts.first?.metadata?[ScarecrowEventMetadataKey.rangeStartMilliseconds])
+        XCTAssertEqual(transcripts.first?.metadata?[ScarecrowEventMetadataKey.rangeStartMilliseconds], "2000")
+        XCTAssertEqual(transcripts.first?.metadata?[ScarecrowEventMetadataKey.rangeEndMilliseconds], "3000")
+    }
+
+    func testNilCloseRetainsAcceptedFinalsAndStopsAfterEveryFrozenEvent() async throws {
+        let uploader = Uploader(.succeed)
+        let (model, _, directory) = makeModel(uploader: uploader)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await model.refreshPreflight()
+        model.startRecording()
+        model.receiveTranscripts([.init(text: "durable final", startSeconds: 0, endSeconds: 1, isFinal: true)])
+        model.receiveTranscripts([.init(text: "Scarecrow title: Accepted title", startSeconds: 1, endSeconds: 2, isFinal: true)])
+
+        await model.stopRecordingAndUpload()
+        await waitForDeliveryToFinish(on: model)
+        let events = try XCTUnwrap(uploader.calls.first?.events?.events)
+        XCTAssertEqual(events.filter { $0.kind == .transcriptSegment }.map(\.text), [
+            "durable final", "Scarecrow title: Accepted title",
+        ])
+        XCTAssertEqual(events.last?.lifecycleEvent, "recording_stopped")
+        XCTAssertEqual(events.filter { $0.kind == .context }.compactMap(\.text), ["Accepted title"])
+    }
+
+    func testSpokenCommandDoesNotCreateDuplicateTerminalEditorEvent() async throws {
+        let uploader = Uploader(.succeed)
+        let (model, _, directory) = makeModel(uploader: uploader)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await model.refreshPreflight()
+        model.startRecording()
+        let command = ScarecrowSpeechTranscript(
+            text: "Scarecrow note: one durable note", startSeconds: 1, endSeconds: 2, isFinal: true)
+        model.receiveTranscripts([command])
+        model.receiveTranscripts([command])
+
+        await model.stopRecordingAndUpload()
+        await waitForDeliveryToFinish(on: model)
+        let events = try XCTUnwrap(uploader.calls.first?.events?.events)
+        XCTAssertEqual(events.filter { $0.kind == .note }.compactMap(\.text), ["one durable note"])
+        XCTAssertEqual(events.last?.lifecycleEvent, "recording_stopped")
     }
 
     func testAnnotationsAreAttachedToAutomaticUpload() async throws {

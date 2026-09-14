@@ -545,6 +545,18 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     private var accumulatedActiveSeconds: TimeInterval = 0
     private var appliedSpokenCommandTranscriptIDs: Set<String> = []
     private var recoveredRecorder: (any ScarecrowiOSLiveAudioRecording)?
+    /// Immutable, capture-local facts. Draft fields remain editable UI state;
+    /// only accepted events ever enter the canonical sidecar.
+    private var acceptedCaptureEvents: [ScarecrowSessionEvent] = []
+    private var acceptedAnnotationValues: [ScarecrowAnnotationAction: String] = [:]
+    private var acceptedTitle: String?
+    private var acceptedDetails: String?
+    private var acceptedTranscriptTexts: [String: String] = [:]
+    private var nextCaptureCommitSequence: Int64 = 0
+    private var captureGeneration = 0
+    private var frozenCaptureGeneration: Int?
+    private var activeAnnotationEditor: ScarecrowAnnotationAction?
+    @Published public var annotationEditorDraft: String = ""
 
     private struct PendingUpload {
         let sessionID: String
@@ -554,6 +566,19 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         let byteCount: Int64
         let audioSHA256: String
         let eventsAsset: ScarecrowEventsAsset
+    }
+
+    private func beginCaptureEvents() {
+        captureGeneration += 1
+        frozenCaptureGeneration = nil
+        acceptedCaptureEvents = []
+        acceptedAnnotationValues = [:]
+        acceptedTitle = nil
+        acceptedDetails = nil
+        acceptedTranscriptTexts = [:]
+        nextCaptureCommitSequence = 0
+        activeAnnotationEditor = nil
+        annotationEditorDraft = ""
     }
 
     public init(
@@ -683,6 +708,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
                 liveTranscripts = []
                 lastSpokenCommandConfirmation = nil
                 appliedSpokenCommandTranscriptIDs = []
+                beginCaptureEvents()
                 captureState = .recording
                 scheduleElapsedTicker()
                 observeSpeechEngine(recoveredRecorder)
@@ -718,13 +744,18 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     private func enrollRecoveredCapture(at captureURL: URL) async throws {
         let sessionID = captureURL.deletingPathExtension().lastPathComponent
             .replacingOccurrences(of: "scarecrow-", with: "", options: .anchored)
+        let createdAt = recoveredCaptureCreatedAt(at: captureURL)
         try await uploader.commitRecordingToLibrary(
             sessionID: sessionID,
-            createdAt: recoveredCaptureCreatedAt(at: captureURL),
+            createdAt: createdAt,
             audioURL: captureURL,
             displayTitle: nil,
             details: nil,
-            isIncomplete: false)
+            isIncomplete: true,
+            eventsAsset: .init(events: [
+                .lifecycle(event: "recording_started", timestamp: createdAt),
+                .lifecycle(event: "recording_stopped", timestamp: dateProvider()),
+            ]))
     }
 
     private func recoveredCaptureCreatedAt(at captureURL: URL) -> Date {
@@ -758,6 +789,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
             liveTranscripts = []
             lastSpokenCommandConfirmation = nil
             appliedSpokenCommandTranscriptIDs = []
+            beginCaptureEvents()
             annotationDraftSessionID = sessionID
             invalidateDeliveryPresentation()
             captureState = .recording
@@ -797,9 +829,10 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     }
 
     private func observeSpeechEngine(_ recorder: any ScarecrowiOSLiveAudioRecording) {
+        let generation = captureGeneration
         recorder.onTranscripts = { [weak self] transcripts in
             DispatchQueue.main.async {
-                self?.receiveTranscripts(transcripts)
+                self?.receiveTranscripts(transcripts, generation: generation)
             }
         }
         recorder.onPeak = { [weak self] peak in
@@ -825,19 +858,144 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     /// hints and tasks append as lines; context, note, and title replace their
     /// draft. A finalized time range is applied at most once.
     public func receiveTranscripts(_ transcripts: [ScarecrowSpeechTranscript]) {
+        receiveTranscripts(transcripts, generation: captureGeneration)
+    }
+
+    private func receiveTranscripts(
+        _ transcripts: [ScarecrowSpeechTranscript],
+        generation: Int,
+        allowingFrozenCapture: Bool = false
+    ) {
+        guard generation == captureGeneration,
+              allowingFrozenCapture || frozenCaptureGeneration != generation else { return }
         liveTranscripts = transcripts
         for transcript in transcripts where transcript.isFinal {
+            acceptFinalTranscript(transcript)
             guard !appliedSpokenCommandTranscriptIDs.contains(transcript.id),
                   let command = ScarecrowSpokenAnnotationCommand.parse(transcript.text) else { continue }
             appliedSpokenCommandTranscriptIDs.insert(transcript.id)
-            switch command.name {
-            case .speakers: appendAnnotationLine(command.value, to: &annotationSpeakerHints)
-            case .context: annotationContext = command.value
-            case .task: appendAnnotationLine(command.value, to: &annotationTasks)
-            case .note: annotationNotes = command.value
-            case .title: recordingName = command.value
-            }
+            acceptSpokenCommand(command)
             lastSpokenCommandConfirmation = "Captured \(command.name.confirmationName)"
+        }
+    }
+
+    private func acceptFinalTranscript(_ transcript: ScarecrowSpeechTranscript) {
+        let start = Int64((transcript.startSeconds * 1_000).rounded())
+        let end = Int64((transcript.endSeconds * 1_000).rounded())
+        guard end >= start else { return }
+        let rangeKey = "\(start):\(end)"
+        guard acceptedTranscriptTexts[rangeKey] != transcript.text else { return }
+        acceptedTranscriptTexts[rangeKey] = transcript.text
+        nextCaptureCommitSequence += 1
+        acceptedCaptureEvents.append(.transcriptSegment(
+            text: transcript.text,
+            rangeStartMilliseconds: start,
+            rangeEndMilliseconds: end,
+            captureOffsetMilliseconds: start,
+            commitSequence: nextCaptureCommitSequence,
+            timestamp: dateProvider()))
+    }
+
+    private func acceptSpokenCommand(_ command: ScarecrowSpokenAnnotationCommand) {
+        switch command.name {
+        case .speakers:
+            appendAnnotationLine(command.value, to: &annotationSpeakerHints)
+            acceptAnnotationValue(annotationSpeakerHints, action: .speaker)
+        case .context:
+            annotationContext = command.value
+            acceptAnnotationValue(command.value, action: .context)
+        case .task:
+            appendAnnotationLine(command.value, to: &annotationTasks)
+            acceptAnnotationValue(annotationTasks, action: .task)
+        case .note:
+            annotationNotes = command.value
+            acceptAnnotationValue(command.value, action: .note)
+        case .title:
+            recordingName = command.value
+            acceptedTitle = command.value
+            acceptedCaptureEvents.append(.context(
+                text: command.value, key: "recording_name", timestamp: dateProvider()))
+        }
+    }
+
+    /// Opens a separate editor draft. A dismissed sheet never changes the
+    /// capture event log; Done and terminal Stop are the only editor commits.
+    public func beginAnnotationEditor(_ action: ScarecrowAnnotationAction) {
+        activeAnnotationEditor = action
+        annotationEditorDraft = annotationValue(for: action)
+    }
+
+    public func commitAnnotationEditor(_ action: ScarecrowAnnotationAction) {
+        guard activeAnnotationEditor == action else { return }
+        setAnnotationValue(annotationEditorDraft, for: action)
+        acceptAnnotationValue(annotationEditorDraft, action: action)
+        activeAnnotationEditor = nil
+    }
+
+    public func discardAnnotationEditor(_ action: ScarecrowAnnotationAction) {
+        guard activeAnnotationEditor == action else { return }
+        activeAnnotationEditor = nil
+        annotationEditorDraft = ""
+    }
+
+    public func discardAnnotationEditor() {
+        guard activeAnnotationEditor != nil else { return }
+        activeAnnotationEditor = nil
+        annotationEditorDraft = ""
+    }
+
+    private func annotationValue(for action: ScarecrowAnnotationAction) -> String {
+        switch action {
+        case .speaker: return annotationSpeakerHints
+        case .context: return annotationContext
+        case .task: return annotationTasks
+        case .note: return annotationNotes
+        }
+    }
+
+    private func setAnnotationValue(_ value: String, for action: ScarecrowAnnotationAction) {
+        switch action {
+        case .speaker: annotationSpeakerHints = value
+        case .context: annotationContext = value
+        case .task: annotationTasks = value
+        case .note: annotationNotes = value
+        }
+    }
+
+    private func acceptAnnotationValue(_ value: String, action: ScarecrowAnnotationAction) {
+        let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty, acceptedAnnotationValues[action] != normalized else { return }
+        acceptedAnnotationValues[action] = normalized
+        switch action {
+        case .speaker:
+            for (index, name) in nonemptyLines(normalized).enumerated() {
+                acceptedCaptureEvents.append(.speakerHint(
+                    label: "SPEAKER_\(String(format: "%02d", index))", name: name, timestamp: dateProvider()))
+            }
+        case .context:
+            acceptedCaptureEvents.append(.context(text: normalized, timestamp: dateProvider()))
+        case .task:
+            for task in nonemptyLines(normalized) {
+                acceptedCaptureEvents.append(.task(text: task, timestamp: dateProvider()))
+            }
+        case .note:
+            acceptedDetails = normalized
+            acceptedCaptureEvents.append(.note(text: normalized, timestamp: dateProvider()))
+        }
+    }
+
+    private func commitOpenAnnotationDrafts() {
+        if let activeAnnotationEditor {
+            commitAnnotationEditor(activeAnnotationEditor)
+        }
+        let title = recordingName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !title.isEmpty, acceptedTitle != title {
+            acceptedTitle = title
+            acceptedCaptureEvents.append(.context(
+                text: title, key: "recording_name", timestamp: dateProvider()))
+        }
+        for action in [.note, .context, .task, .speaker] as [ScarecrowAnnotationAction] {
+            acceptAnnotationValue(annotationValue(for: action), action: action)
         }
     }
 
@@ -852,6 +1010,12 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         elapsedTickerTask?.cancel()
         elapsedTickerTask = nil
 
+        // Fence callback delivery before awaiting the recorder. Close may
+        // finish after a new capture has started; only its explicit snapshot
+        // is allowed through this terminal boundary.
+        let closingGeneration = captureGeneration
+        frozenCaptureGeneration = closingGeneration
+
         // Do not read/hash or package a transcript until Speech has either
         // finalized it or explicitly reported that it is incomplete.
         let closeOutcome = await recorder.close()
@@ -859,7 +1023,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         recordingStartedAt = nil
         isRecordingPaused = false
         if let transcripts = closeOutcome.transcripts {
-            receiveTranscripts(transcripts)
+            receiveTranscripts(transcripts, generation: closingGeneration, allowingFrozenCapture: true)
         }
         let stoppedAt = dateProvider()
         elapsedSeconds = activeElapsedSeconds(at: stoppedAt)
@@ -882,7 +1046,11 @@ public final class ScarecrowiOSViewModel: ObservableObject {
             let byteCount = Int64(audioData.count)
             let digest = SHA256.hash(data: audioData).map { String(format: "%02x", $0) }.joined()
             let sessionID = recordingURL.deletingPathExtension().lastPathComponent.replacingOccurrences(of: "scarecrow-", with: "", options: .anchored)
-            let eventsAsset = makeEventsAsset(startedAt: startedAt, stoppedAt: stoppedAt)
+            commitOpenAnnotationDrafts()
+            let eventsAsset = makeEventsAsset(
+                startedAt: startedAt,
+                stoppedAt: stoppedAt,
+                closeOutcome: closeOutcome)
             // The library commit is the durable close boundary. Delivery cannot
             // begin until the independent audio asset, event bytes, and row are
             // persisted by the library.
@@ -890,8 +1058,8 @@ public final class ScarecrowiOSViewModel: ObservableObject {
                 sessionID: sessionID,
                 createdAt: startedAt,
                 audioURL: recordingURL,
-                displayTitle: recordingName,
-                details: annotationNotes,
+                displayTitle: acceptedTitle,
+                details: acceptedDetails,
                 isIncomplete: incompleteSpeechReason != nil,
                 eventsAsset: eventsAsset)
             captureState = .idle
@@ -1118,26 +1286,81 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         }
     }
 
-    private func makeEventsAsset(startedAt: Date, stoppedAt: Date) -> ScarecrowEventsAsset {
+    private func makeEventsAsset(
+        startedAt: Date,
+        stoppedAt: Date,
+        closeOutcome: ScarecrowSpeechCloseOutcome
+    ) -> ScarecrowEventsAsset {
         var events: [ScarecrowSessionEvent] = [
             .lifecycle(event: "recording_started", timestamp: startedAt),
         ]
-        let name = recordingName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !name.isEmpty {
-            events.append(.context(text: name, key: "recording_name", timestamp: stoppedAt))
-        }
-        let notes = annotationNotes.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !notes.isEmpty { events.append(.note(text: notes, timestamp: stoppedAt)) }
-        let context = annotationContext.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !context.isEmpty { events.append(.context(text: context, timestamp: stoppedAt)) }
-        for task in nonemptyLines(annotationTasks) {
-            events.append(.task(text: task, timestamp: stoppedAt))
-        }
-        for (index, name) in nonemptyLines(annotationSpeakerHints).enumerated() {
-            events.append(.speakerHint(label: "SPEAKER_\(String(format: "%02d", index))", name: name, timestamp: stoppedAt))
-        }
+        events.append(contentsOf: materializedTranscriptEvents())
+        events.append(contentsOf: acceptedCaptureEvents.filter { $0.kind != .transcriptSegment })
+        events.append(contentsOf: transcriptCoverageGapEvents(closeOutcome, timestamp: stoppedAt))
         events.append(.lifecycle(event: "recording_stopped", timestamp: stoppedAt))
         return ScarecrowEventsAsset(events: events)
+    }
+
+    private func materializedTranscriptEvents() -> [ScarecrowSessionEvent] {
+        acceptedCaptureEvents
+            .filter { $0.kind == .transcriptSegment }
+            .sorted { commitSequence(of: $0) < commitSequence(of: $1) }
+            .reduce(into: [ScarecrowSessionEvent]()) { materialized, event in
+                guard let range = transcriptRange(of: event) else { return }
+                materialized.removeAll { prior in
+                    guard let priorRange = transcriptRange(of: prior) else { return false }
+                    return priorRange.lowerBound < range.upperBound && range.lowerBound < priorRange.upperBound
+                }
+                materialized.append(event)
+            }
+            .sorted {
+                let left = transcriptRange(of: $0)?.lowerBound ?? 0
+                let right = transcriptRange(of: $1)?.lowerBound ?? 0
+                return left == right ? commitSequence(of: $0) < commitSequence(of: $1) : left < right
+            }
+    }
+
+    private func transcriptRange(of event: ScarecrowSessionEvent) -> Range<Int64>? {
+        guard let metadata = event.metadata,
+              let start = metadata[ScarecrowEventMetadataKey.rangeStartMilliseconds].flatMap(Int64.init),
+              let end = metadata[ScarecrowEventMetadataKey.rangeEndMilliseconds].flatMap(Int64.init),
+              end >= start else { return nil }
+        return start..<end
+    }
+
+    private func commitSequence(of event: ScarecrowSessionEvent) -> Int64 {
+        event.metadata?[ScarecrowEventMetadataKey.commitSequence].flatMap(Int64.init) ?? 0
+    }
+
+    private func transcriptCoverageGapEvents(
+        _ outcome: ScarecrowSpeechCloseOutcome,
+        timestamp: Date
+    ) -> [ScarecrowSessionEvent] {
+        guard let coverage = outcome.audioCoverage else { return [] }
+        let base = max(0, outcome.preResumeCaptureOffsetSeconds ?? 0)
+        let covered = coverage.coveredAudioRange
+        let totalEnd = max(base, covered?.endSeconds ?? 0, coverage.uncoveredAudioRange?.endSeconds ?? 0)
+        guard totalEnd > 0 else { return [] }
+        let coveredStart = max(0, covered?.startSeconds ?? totalEnd)
+        let coveredEnd = min(totalEnd, max(coveredStart, covered?.endSeconds ?? coveredStart))
+        let gaps: [ScarecrowSpeechAudioRange]
+        if covered != nil {
+            gaps = [
+                coveredStart > 0 ? .init(startSeconds: 0, endSeconds: coveredStart) : nil,
+                coveredEnd < totalEnd ? .init(startSeconds: coveredEnd, endSeconds: totalEnd) : nil,
+            ].compactMap { $0 }
+        } else {
+            gaps = [.init(startSeconds: 0, endSeconds: totalEnd)]
+        }
+        return gaps.filter { $0.endSeconds > $0.startSeconds }.map { gap in
+            .lifecycle(
+                event: "transcript_coverage_gap",
+                metadata: [
+                    ScarecrowEventMetadataKey.rangeStartMilliseconds: String(Int64((gap.startSeconds * 1_000).rounded())),
+                    ScarecrowEventMetadataKey.rangeEndMilliseconds: String(Int64((gap.endSeconds * 1_000).rounded())),
+                ],
+                timestamp: timestamp)
+        }
     }
 
     private func clearAnnotationDrafts() {
@@ -1536,7 +1759,9 @@ public struct ScarecrowiOSContentView: View {
                 nearby.refresh()
             }
         }
-        .sheet(item: $activeAnnotationEditor) { action in
+        .sheet(item: $activeAnnotationEditor, onDismiss: {
+            model.discardAnnotationEditor()
+        }) { action in
             annotationEditor(for: action)
         }
         .sheet(item: $renameTarget) { recording in
@@ -1905,6 +2130,7 @@ public struct ScarecrowiOSContentView: View {
         HStack(spacing: 8) {
             ForEach(ScarecrowAnnotationAction.allCases) { action in
                 Button {
+                    model.beginAnnotationEditor(action)
                     activeAnnotationEditor = action
                 } label: {
                     VStack(spacing: 2) {
@@ -1932,25 +2158,25 @@ public struct ScarecrowiOSContentView: View {
                 switch action {
                 case .speaker:
                     Section("Speaker hints") {
-                        TextEditor(text: $model.annotationSpeakerHints)
+                        TextEditor(text: $model.annotationEditorDraft)
                             .frame(minHeight: 140)
                             .accessibilityIdentifier("scarecrow.annotationSpeakerHints")
                     }
                 case .context:
                     Section("Context") {
-                        TextEditor(text: $model.annotationContext)
+                        TextEditor(text: $model.annotationEditorDraft)
                             .frame(minHeight: 180)
                             .accessibilityIdentifier("scarecrow.annotationContext")
                     }
                 case .task:
                     Section("Tasks") {
-                        TextEditor(text: $model.annotationTasks)
+                        TextEditor(text: $model.annotationEditorDraft)
                             .frame(minHeight: 180)
                             .accessibilityIdentifier("scarecrow.annotationTasks")
                     }
                 case .note:
                     Section("Notes") {
-                        TextEditor(text: $model.annotationNotes)
+                        TextEditor(text: $model.annotationEditorDraft)
                             .frame(minHeight: 180)
                             .accessibilityIdentifier("scarecrow.annotationNotes")
                     }
@@ -1962,7 +2188,10 @@ public struct ScarecrowiOSContentView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { activeAnnotationEditor = nil }
+                    Button("Done") {
+                        model.commitAnnotationEditor(action)
+                        activeAnnotationEditor = nil
+                    }
                         .accessibilityIdentifier("scarecrow.annotationEditor.done")
                 }
             }

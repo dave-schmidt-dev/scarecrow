@@ -112,19 +112,25 @@ public struct ScarecrowSpeechCloseOutcome: Equatable, Sendable {
     /// determine it. An unavailable analyzer explicitly leaves that span
     /// uncovered instead of making a partial transcript look complete.
     public let audioCoverage: ScarecrowSpeechAudioCoverage?
+    /// The durable WAV duration present before a recovered capture resumed.
+    /// This is measured at the audio-worker boundary, not inferred from
+    /// transcript timing, which remains unavailable for that prefix.
+    public let preResumeCaptureOffsetSeconds: Double?
 
     public init(
         microphone: MicrophoneAcknowledgement,
         audio: AudioAcknowledgement,
         speech: SpeechAcknowledgement,
         transcripts: [ScarecrowSpeechTranscript]? = nil,
-        audioCoverage: ScarecrowSpeechAudioCoverage? = nil
+        audioCoverage: ScarecrowSpeechAudioCoverage? = nil,
+        preResumeCaptureOffsetSeconds: Double? = nil
     ) {
         self.microphone = microphone
         self.audio = audio
         self.speech = speech
         self.transcripts = transcripts
         self.audioCoverage = audioCoverage
+        self.preResumeCaptureOffsetSeconds = preResumeCaptureOffsetSeconds
     }
 
     public static let complete = ScarecrowSpeechCloseOutcome(
@@ -629,14 +635,17 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     /// Closes the microphone and WAV, then waits for Speech to emit its final
     /// result before reporting that the capture is ready to package.
     public func close() async -> ScarecrowSpeechCloseOutcome {
-        guard let capturedAudioRange = stopMicrophoneAndCloseAudio() else { return .complete }
-        return await close(capturedAudioRange: capturedAudioRange)
+        guard let closedCapture = stopMicrophoneAndCloseAudio() else { return .complete }
+        return await close(
+            capturedAudioRange: closedCapture.range,
+            preResumeCaptureOffsetSeconds: closedCapture.preResumeCaptureOffsetSeconds)
     }
 
     /// Completes the speech half of close after the microphone and durable WAV
     /// have independently acknowledged shutdown.
     func close(
-        capturedAudioRange: ScarecrowSpeechAudioRange
+        capturedAudioRange: ScarecrowSpeechAudioRange,
+        preResumeCaptureOffsetSeconds: Double? = nil
     ) async -> ScarecrowSpeechCloseOutcome {
         let speechAcknowledgement: ScarecrowSpeechCloseOutcome.SpeechAcknowledgement
         if let analyzer {
@@ -658,7 +667,8 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
             transcripts: transcriptStore.snapshot,
             audioCoverage: analyzerInputIsAvailable
                 ? .analyzerInputCovers(capturedAudioRange)
-                : .analyzerUnavailable(capturedAudioRange: capturedAudioRange)
+                : .analyzerUnavailable(capturedAudioRange: capturedAudioRange),
+            preResumeCaptureOffsetSeconds: preResumeCaptureOffsetSeconds ?? capturedAudioRange.startSeconds
         )
     }
 
@@ -669,7 +679,12 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
         finishClose(.incomplete(reason: "Synchronous stop did not await speech finalization."))
     }
 
-    private func stopMicrophoneAndCloseAudio() -> ScarecrowSpeechAudioRange? {
+    private struct ClosedCaptureRange {
+        let range: ScarecrowSpeechAudioRange
+        let preResumeCaptureOffsetSeconds: Double
+    }
+
+    private func stopMicrophoneAndCloseAudio() -> ClosedCaptureRange? {
         guard isRecording, lifecycle.beginFinalization() else { return nil }
         isRecording = false
         captureState = .finalizing
@@ -678,9 +693,13 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
         let currentWorker = worker
         currentWorker?.finish(clearingMarkerAt: incompleteURL)
         let capturedAudioRange = currentWorker?.capturedAudioRange()
+        let preResumeCaptureOffsetSeconds = currentWorker?.preResumeCaptureOffsetSeconds()
         worker = nil
         deactivateAudioSession()
-        return capturedAudioRange
+        guard let capturedAudioRange else { return nil }
+        return .init(
+            range: capturedAudioRange,
+            preResumeCaptureOffsetSeconds: preResumeCaptureOffsetSeconds ?? capturedAudioRange.startSeconds)
     }
 
     func deactivateAudioSession() {

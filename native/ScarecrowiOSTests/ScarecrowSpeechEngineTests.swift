@@ -351,6 +351,7 @@ final class ScarecrowSpeechEngineTests: XCTestCase {
         worker.start(writer: resumedWriter)
 
         XCTAssertEqual(worker.capturedAudioRange().startSeconds, 1.5, accuracy: 0.001)
+        XCTAssertEqual(worker.preResumeCaptureOffsetSeconds(), 1.5, accuracy: 0.001)
 
         let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
         let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 160)!

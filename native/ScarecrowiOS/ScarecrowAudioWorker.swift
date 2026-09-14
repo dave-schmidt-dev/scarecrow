@@ -116,6 +116,13 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
         }
     }
 
+    /// Returns the durable WAV duration that existed before this worker began
+    /// appending. Speech only sees the newly appended range after recovery, so
+    /// callers need this seam to describe the earlier, uncovered prefix.
+    func preResumeCaptureOffsetSeconds() -> Double {
+        queue.sync { Double(preexistingSamples) / 16_000 }
+    }
+
     /// Finalization is serial and does not return until the WAV is durably
     /// closed: drain every pending frame, patch and fsync, then clear the
     /// marker, then end the analyzer input.
