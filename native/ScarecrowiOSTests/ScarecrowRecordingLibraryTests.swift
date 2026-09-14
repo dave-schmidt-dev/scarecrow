@@ -38,6 +38,14 @@ final class ScarecrowRecordingLibraryTests: XCTestCase {
             isQuarantined: quarantined)
     }
 
+    private func events(_ text: String) -> ScarecrowEventsAsset {
+        .init(events: [.note(text: text, timestamp: Date(timeIntervalSince1970: 7), id: "event-\(text)")])
+    }
+
+    private func digest(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
     func testResolverKeepsLocationAndTransferIndependent() {
         for (iPhone, mac, expected) in [
             (true, false, ScarecrowRecordingLocation.iPhone),
@@ -256,4 +264,211 @@ final class ScarecrowRecordingLibraryTests: XCTestCase {
         let after = await library.record(for: sessionID)
         XCTAssertEqual(after, before)
     }
+
+    func testEventSidecarRoundTripPersistsVerifiedCanonicalBytes() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source.wav")
+        _ = try audio(at: source)
+        let sessionID = "00000000-0000-4000-8000-000000000106"
+        let asset = events("round trip")
+        let expected = try asset.canonicalJSONLData()
+        let libraryDirectory = root.appendingPathComponent("library")
+        let library = ScarecrowRecordingLibrary(libraryDirectory: libraryDirectory)
+        try await library.start()
+        let committed = try await library.commitLocalRecording(
+            sessionID: sessionID,
+            createdAt: .init(timeIntervalSince1970: 7),
+            audioSourceURL: source,
+            eventsAsset: asset)
+
+        XCTAssertEqual(committed.eventsFileName, "events.jsonl")
+        XCTAssertEqual(committed.eventsByteCount, Int64(expected.count))
+        XCTAssertEqual(committed.eventsSHA256, digest(expected))
+        let relaunched = ScarecrowRecordingLibrary(libraryDirectory: libraryDirectory)
+        try await relaunched.start()
+        let sidecarURL = try await relaunched.validatedEventSidecarURL(for: sessionID)
+        let sidecar = try XCTUnwrap(sidecarURL)
+        XCTAssertEqual(try Data(contentsOf: sidecar), expected)
+        let relaunchedRecord = await relaunched.record(for: sessionID)
+        XCTAssertFalse(relaunchedRecord?.isEventSidecarUnavailable ?? true)
+    }
+
+    func testRestartMissingOrMismatchedSidecarFailsDeliveryButPreservesEdits() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source.wav")
+        _ = try audio(at: source)
+        let sessionID = "00000000-0000-4000-8000-000000000107"
+        let asset = events("expected")
+        let expected = try asset.canonicalJSONLData()
+        let libraryDirectory = root.appendingPathComponent("library")
+        let first = ScarecrowRecordingLibrary(libraryDirectory: libraryDirectory)
+        try await first.start()
+        _ = try await first.commitLocalRecording(sessionID: sessionID, createdAt: .init(), audioSourceURL: source, eventsAsset: asset)
+        let sidecar = libraryDirectory.appendingPathComponent("Assets/\(sessionID)/events.jsonl")
+        try FileManager.default.removeItem(at: sidecar)
+
+        let relaunched = ScarecrowRecordingLibrary(libraryDirectory: libraryDirectory)
+        try await relaunched.start()
+        let missingValue = await relaunched.record(for: sessionID)
+        var missing = try XCTUnwrap(missingValue)
+        XCTAssertTrue(missing.isEventSidecarUnavailable)
+        let missingActions = ScarecrowRecordingResolver.resolve(missing).enabledActions
+        XCTAssertFalse(missingActions.contains(.sendToMac))
+        XCTAssertTrue(missingActions.contains(.rename))
+        try await relaunched.editDetails(sessionID: sessionID, details: "still editable")
+
+        try Data("wrong\n".utf8).write(to: sidecar, options: .atomic)
+        try await relaunched.refreshUnavailableEventSidecars()
+        let mismatchedValue = await relaunched.record(for: sessionID)
+        missing = try XCTUnwrap(mismatchedValue)
+        XCTAssertTrue(missing.isEventSidecarUnavailable)
+        try expected.write(to: sidecar, options: .atomic)
+        try await relaunched.refreshUnavailableEventSidecars()
+        let restoredValue = await relaunched.record(for: sessionID)
+        let restored = try XCTUnwrap(restoredValue)
+        XCTAssertFalse(restored.isEventSidecarUnavailable)
+        XCTAssertEqual(restored.details, "still editable")
+        XCTAssertTrue(ScarecrowRecordingResolver.resolve(restored).enabledActions.contains(.sendToMac))
+    }
+
+    func testRefreshRestoresOnlySidecarWithoutRehashingAudio() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source.wav")
+        _ = try audio(at: source)
+        let sessionID = "00000000-0000-4000-8000-000000000108"
+        let asset = events("restore")
+        let expected = try asset.canonicalJSONLData()
+        let libraryDirectory = root.appendingPathComponent("library")
+        let first = ScarecrowRecordingLibrary(libraryDirectory: libraryDirectory)
+        try await first.start()
+        _ = try await first.commitLocalRecording(sessionID: sessionID, createdAt: .init(), audioSourceURL: source, eventsAsset: asset)
+        let sidecar = libraryDirectory.appendingPathComponent("Assets/\(sessionID)/events.jsonl")
+        try FileManager.default.removeItem(at: sidecar)
+        let relaunched = ScarecrowRecordingLibrary(libraryDirectory: libraryDirectory)
+        try await relaunched.start()
+        let audioURL = libraryDirectory.appendingPathComponent("Assets/\(sessionID)/audio.wav")
+        try Data("tampered audio".utf8).write(to: audioURL, options: .atomic)
+        try expected.write(to: sidecar, options: .atomic)
+
+        try await relaunched.refreshUnavailableEventSidecars()
+        let restoredValue = await relaunched.record(for: sessionID)
+        let restored = try XCTUnwrap(restoredValue)
+        XCTAssertFalse(restored.isEventSidecarUnavailable)
+        XCTAssertTrue(restored.hasVerifiedIPhoneAsset, "targeted sidecar refresh must not rehash audio")
+    }
+
+    func testMigrationAdoptsVerifiedOutboxSidecarForMetadataFreeLibraryRow() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source.wav")
+        let audioBytes = try audio(at: source)
+        let sessionID = "00000000-0000-4000-8000-000000000109"
+        let libraryDirectory = root.appendingPathComponent("library")
+        let initial = ScarecrowRecordingLibrary(libraryDirectory: libraryDirectory)
+        try await initial.start()
+        _ = try await initial.commitLocalRecording(sessionID: sessionID, createdAt: .init(), audioSourceURL: source)
+
+        let outbox = root.appendingPathComponent("outbox")
+        let package = outbox.appendingPathComponent(sessionID, isDirectory: true)
+        try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+        let rawEvents = try events("legacy raw bytes").canonicalJSONLData()
+        try rawEvents.write(to: package.appendingPathComponent("events.jsonl"), options: .atomic)
+        let outboxRecord = ScarecrowOutboxRecord(
+            sessionID: sessionID, createdAt: .init(), audioByteCount: Int64(audioBytes.count), audioSHA256: digest(audioBytes),
+            eventsFileName: "events.jsonl", eventsByteCount: Int64(rawEvents.count), eventsSHA256: digest(rawEvents), state: .queued)
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode([outboxRecord]).write(to: outbox.appendingPathComponent("outbox_journal.json"), options: .atomic)
+
+        let migrated = ScarecrowRecordingLibrary(libraryDirectory: libraryDirectory, migratingOutboxDirectory: outbox)
+        try await migrated.start()
+        let migratedValue = await migrated.record(for: sessionID)
+        let record = try XCTUnwrap(migratedValue)
+        XCTAssertEqual(record.eventsSHA256, digest(rawEvents))
+        let migratedSidecarURL = try await migrated.validatedEventSidecarURL(for: sessionID)
+        let migratedSidecar = try XCTUnwrap(migratedSidecarURL)
+        XCTAssertEqual(try Data(contentsOf: migratedSidecar), rawEvents)
+        XCTAssertEqual(try Data(contentsOf: package.appendingPathComponent("events.jsonl")), rawEvents)
+    }
+
+    func testMigrationDoesNotReplaceConflictingLibrarySidecar() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source.wav")
+        let audioBytes = try audio(at: source)
+        let sessionID = "00000000-0000-4000-8000-000000000110"
+        let libraryDirectory = root.appendingPathComponent("library")
+        let initial = ScarecrowRecordingLibrary(libraryDirectory: libraryDirectory)
+        try await initial.start()
+        _ = try await initial.commitLocalRecording(sessionID: sessionID, createdAt: .init(), audioSourceURL: source, eventsAsset: events("library"))
+        let librarySidecar = try Data(contentsOf: libraryDirectory.appendingPathComponent("Assets/\(sessionID)/events.jsonl"))
+
+        let outbox = root.appendingPathComponent("outbox")
+        let package = outbox.appendingPathComponent(sessionID, isDirectory: true)
+        try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+        let conflicting = try events("outbox conflict").canonicalJSONLData()
+        try conflicting.write(to: package.appendingPathComponent("events.jsonl"), options: .atomic)
+        let outboxRecord = ScarecrowOutboxRecord(
+            sessionID: sessionID, createdAt: .init(), audioByteCount: Int64(audioBytes.count), audioSHA256: digest(audioBytes),
+            eventsFileName: "events.jsonl", eventsByteCount: Int64(conflicting.count), eventsSHA256: digest(conflicting), state: .queued)
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode([outboxRecord]).write(to: outbox.appendingPathComponent("outbox_journal.json"), options: .atomic)
+
+        let migrated = ScarecrowRecordingLibrary(libraryDirectory: libraryDirectory, migratingOutboxDirectory: outbox)
+        try await migrated.start()
+        XCTAssertEqual(try Data(contentsOf: libraryDirectory.appendingPathComponent("Assets/\(sessionID)/events.jsonl")), librarySidecar)
+        let migratedRecord = await migrated.record(for: sessionID)
+        XCTAssertEqual(migratedRecord?.eventsSHA256, digest(librarySidecar))
+        XCTAssertTrue(migratedRecord?.isQuarantined ?? false)
+    }
+
+    func testAudioOnlyRowsRemainReadableAndPermanentQuarantineIsIndependent() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source.wav")
+        _ = try audio(at: source)
+        let audioOnlyID = "00000000-0000-4000-8000-000000000111"
+        let library = ScarecrowRecordingLibrary(libraryDirectory: root.appendingPathComponent("library"))
+        try await library.start()
+        _ = try await library.commitLocalRecording(sessionID: audioOnlyID, createdAt: .init(), audioSourceURL: source)
+        let audioOnlyURL = try await library.validatedAssetURL(for: audioOnlyID)
+        let audioOnlyEventsURL = try await library.validatedEventSidecarURL(for: audioOnlyID)
+        let audioOnlyValue = await library.record(for: audioOnlyID)
+        let audioOnlyRecord = try XCTUnwrap(audioOnlyValue)
+        XCTAssertNotNil(audioOnlyURL)
+        XCTAssertNil(audioOnlyEventsURL)
+        XCTAssertTrue(ScarecrowRecordingResolver.resolve(audioOnlyRecord).enabledActions.contains(.sendToMac))
+
+        let quarantinedID = "00000000-0000-4000-8000-000000000112"
+        let invalid = ScarecrowRecordingLibraryRecord(
+            sessionID: quarantinedID, createdAt: .init(), audioByteCount: 1, audioSHA256: String(repeating: "a", count: 64),
+            eventsFileName: "unexpected.jsonl", eventsByteCount: 1, eventsSHA256: String(repeating: "b", count: 64), hasVerifiedIPhoneAsset: true)
+        let journal = root.appendingPathComponent("quarantine/recording_library.json")
+        try FileManager.default.createDirectory(at: journal.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode([invalid]).write(to: journal, options: .atomic)
+        let quarantinedLibrary = ScarecrowRecordingLibrary(libraryDirectory: journal.deletingLastPathComponent())
+        try await quarantinedLibrary.start()
+        let quarantinedValue = await quarantinedLibrary.record(for: quarantinedID)
+        let quarantined = try XCTUnwrap(quarantinedValue)
+        XCTAssertTrue(quarantined.isQuarantined)
+        XCTAssertFalse(quarantined.isEventSidecarUnavailable)
+        let actions = ScarecrowRecordingResolver.resolve(quarantined).enabledActions
+        XCTAssertFalse(actions.contains(.rename))
+        XCTAssertFalse(actions.contains(.sendToMac))
+        await XCTAssertThrowsErrorAsync { try await quarantinedLibrary.editDetails(sessionID: quarantinedID, details: "blocked") }
+    }
+}
+
+private func XCTAssertThrowsErrorAsync(
+    _ expression: @escaping () async throws -> Void,
+    file: StaticString = #filePath,
+    line: UInt = #line
+) async {
+    do {
+        try await expression()
+        XCTFail("Expected error", file: file, line: line)
+    } catch {}
 }

@@ -77,6 +77,11 @@ public struct ScarecrowRecordingLibraryRecord: Codable, Equatable, Identifiable,
     public let audioFileName: String
     public let audioByteCount: Int64
     public let audioSHA256: String
+    /// The library-owned canonical event sidecar. A nil triplet is a legacy
+    /// audio-only row; a non-nil triplet is an asset delivery must verify.
+    public var eventsFileName: String?
+    public var eventsByteCount: Int64?
+    public var eventsSHA256: String?
     public var displayTitle: String?
     public var details: String?
     public var hasVerifiedIPhoneAsset: Bool
@@ -85,6 +90,9 @@ public struct ScarecrowRecordingLibraryRecord: Codable, Equatable, Identifiable,
     public var lastTransferError: String?
     public var isIncomplete: Bool
     public var isQuarantined: Bool
+    /// A transient filesystem condition, distinct from a permanent content or
+    /// metadata conflict in `isQuarantined`.
+    public var isEventSidecarUnavailable: Bool
     public var updatedAt: Date
 
     public init(
@@ -93,6 +101,9 @@ public struct ScarecrowRecordingLibraryRecord: Codable, Equatable, Identifiable,
         audioFileName: String = "audio.wav",
         audioByteCount: Int64,
         audioSHA256: String,
+        eventsFileName: String? = nil,
+        eventsByteCount: Int64? = nil,
+        eventsSHA256: String? = nil,
         displayTitle: String? = nil,
         details: String? = nil,
         hasVerifiedIPhoneAsset: Bool,
@@ -101,6 +112,7 @@ public struct ScarecrowRecordingLibraryRecord: Codable, Equatable, Identifiable,
         lastTransferError: String? = nil,
         isIncomplete: Bool = false,
         isQuarantined: Bool = false,
+        isEventSidecarUnavailable: Bool = false,
         updatedAt: Date = Date()
     ) {
         id = sessionID
@@ -109,6 +121,9 @@ public struct ScarecrowRecordingLibraryRecord: Codable, Equatable, Identifiable,
         self.audioFileName = audioFileName
         self.audioByteCount = audioByteCount
         self.audioSHA256 = audioSHA256
+        self.eventsFileName = eventsFileName
+        self.eventsByteCount = eventsByteCount
+        self.eventsSHA256 = eventsSHA256
         self.displayTitle = displayTitle
         self.details = details
         self.hasVerifiedIPhoneAsset = hasVerifiedIPhoneAsset
@@ -117,7 +132,39 @@ public struct ScarecrowRecordingLibraryRecord: Codable, Equatable, Identifiable,
         self.lastTransferError = lastTransferError
         self.isIncomplete = isIncomplete
         self.isQuarantined = isQuarantined
+        self.isEventSidecarUnavailable = isEventSidecarUnavailable
         self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, sessionID, createdAt, audioFileName, audioByteCount, audioSHA256
+        case eventsFileName, eventsByteCount, eventsSHA256
+        case displayTitle, details, hasVerifiedIPhoneAsset, hasVerifiedMacAsset
+        case transferState, lastTransferError, isIncomplete, isQuarantined
+        case isEventSidecarUnavailable, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        sessionID = try container.decode(String.self, forKey: .sessionID)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        audioFileName = try container.decode(String.self, forKey: .audioFileName)
+        audioByteCount = try container.decode(Int64.self, forKey: .audioByteCount)
+        audioSHA256 = try container.decode(String.self, forKey: .audioSHA256)
+        eventsFileName = try container.decodeIfPresent(String.self, forKey: .eventsFileName)
+        eventsByteCount = try container.decodeIfPresent(Int64.self, forKey: .eventsByteCount)
+        eventsSHA256 = try container.decodeIfPresent(String.self, forKey: .eventsSHA256)
+        displayTitle = try container.decodeIfPresent(String.self, forKey: .displayTitle)
+        details = try container.decodeIfPresent(String.self, forKey: .details)
+        hasVerifiedIPhoneAsset = try container.decode(Bool.self, forKey: .hasVerifiedIPhoneAsset)
+        hasVerifiedMacAsset = try container.decode(Bool.self, forKey: .hasVerifiedMacAsset)
+        transferState = try container.decode(ScarecrowRecordingTransferState.self, forKey: .transferState)
+        lastTransferError = try container.decodeIfPresent(String.self, forKey: .lastTransferError)
+        isIncomplete = try container.decode(Bool.self, forKey: .isIncomplete)
+        isQuarantined = try container.decode(Bool.self, forKey: .isQuarantined)
+        isEventSidecarUnavailable = try container.decodeIfPresent(Bool.self, forKey: .isEventSidecarUnavailable) ?? false
+        updatedAt = try container.decode(Date.self, forKey: .updatedAt)
     }
 }
 
@@ -142,12 +189,16 @@ public enum ScarecrowRecordingResolver {
 
         let isUsableLocalAsset = record.audioFileName == "audio.wav" &&
             record.hasVerifiedIPhoneAsset && !record.isIncomplete && !record.isQuarantined
+        let isDeliveryEligible = isUsableLocalAsset &&
+            !record.isEventSidecarUnavailable
         var actions: Set<ScarecrowRecordingAction> = []
         if !record.isIncomplete && !record.isQuarantined {
             actions.formUnion([.rename, .editDetails])
         }
         if isUsableLocalAsset {
             actions.insert(.shareAudio)
+        }
+        if isDeliveryEligible {
             switch record.transferState {
             case .waiting: actions.insert(.sendToMac)
             case .needsRetry: actions.insert(.retryToMac)
@@ -187,7 +238,8 @@ public actor ScarecrowRecordingLibrary {
         displayTitle: String? = nil,
         details: String? = nil,
         isIncomplete: Bool = false,
-        isQuarantined: Bool = false
+        isQuarantined: Bool = false,
+        eventsAsset: ScarecrowEventsAsset? = nil
     ) throws -> ScarecrowRecordingLibraryRecord {
         _ = try ScarecrowCanonicalSessionID.validate(sessionID)
         let data = try Data(contentsOf: audioSourceURL, options: .mappedIfSafe)
@@ -196,13 +248,25 @@ public actor ScarecrowRecordingLibrary {
         let recordDirectory = assetsDirectory.appendingPathComponent(sessionID, isDirectory: true)
         try FileManager.default.createDirectory(at: recordDirectory, withIntermediateDirectories: true)
         let targetURL = recordDirectory.appendingPathComponent("audio.wav")
+        let eventData = try eventsAsset?.canonicalJSONLData()
+        let eventDigest = eventData.map(Self.sha256)
 
-        if let existing = records[sessionID] {
+        if var existing = records[sessionID] {
             guard existing.audioSHA256 == digest, existing.audioByteCount == Int64(data.count) else {
                 throw ScarecrowRecordingLibraryError.corruptAsset(sessionID)
             }
             if !FileManager.default.fileExists(atPath: targetURL.path) {
                 try data.write(to: targetURL, options: .atomic)
+            }
+            if let eventData, let eventDigest {
+                try attachEventSidecar(
+                    data: eventData,
+                    digest: eventDigest,
+                    to: &existing,
+                    sessionID: sessionID,
+                    directory: recordDirectory)
+                records[sessionID] = existing
+                try saveJournal()
             }
             return existing
         }
@@ -218,6 +282,14 @@ public actor ScarecrowRecordingLibrary {
             hasVerifiedIPhoneAsset: true,
             isIncomplete: isIncomplete,
             isQuarantined: isQuarantined)
+        if let eventData, let eventDigest {
+            try attachEventSidecar(
+                data: eventData,
+                digest: eventDigest,
+                to: &record,
+                sessionID: sessionID,
+                directory: recordDirectory)
+        }
         record.updatedAt = Date()
         records[sessionID] = record
         try saveJournal()
@@ -234,6 +306,9 @@ public actor ScarecrowRecordingLibrary {
         guard var record = records[sessionID] else {
             throw ScarecrowRecordingLibraryError.recordingNotFound(sessionID)
         }
+        guard !record.isQuarantined else {
+            throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID)
+        }
         record.displayTitle = Self.cleaned(title)
         record.updatedAt = Date()
         records[sessionID] = record
@@ -243,6 +318,9 @@ public actor ScarecrowRecordingLibrary {
     public func editDetails(sessionID: String, details: String?) throws {
         guard var record = records[sessionID] else {
             throw ScarecrowRecordingLibraryError.recordingNotFound(sessionID)
+        }
+        guard !record.isQuarantined else {
+            throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID)
         }
         record.details = Self.cleaned(details)
         record.updatedAt = Date()
@@ -304,6 +382,65 @@ public actor ScarecrowRecordingLibrary {
         return url
     }
 
+    /// Returns the exact library-owned sidecar when this row expects one. A
+    /// legacy audio-only row returns nil and remains readable. The outbox must
+    /// stage this URL as-is; it must not re-materialize event bytes.
+    public func validatedEventSidecarURL(for sessionID: String) throws -> URL? {
+        guard var record = records[sessionID] else {
+            throw ScarecrowRecordingLibraryError.recordingNotFound(sessionID)
+        }
+        guard !record.isQuarantined else {
+            throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID)
+        }
+        guard record.hasExpectedEventSidecar else { return nil }
+        guard record.hasValidEventSidecarMetadata else {
+            record.isQuarantined = true
+            record.isEventSidecarUnavailable = false
+            records[sessionID] = record
+            try saveJournal()
+            throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID)
+        }
+        let url = eventSidecarURL(for: sessionID)
+        guard Self.matchesExpectedEventSidecar(dataAt: url, record: record) else {
+            record.isEventSidecarUnavailable = true
+            records[sessionID] = record
+            try saveJournal()
+            throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID)
+        }
+        if record.isEventSidecarUnavailable {
+            record.isEventSidecarUnavailable = false
+            records[sessionID] = record
+            try saveJournal()
+        }
+        return url
+    }
+
+    /// Rechecks only rows previously marked temporarily unavailable. File IO is
+    /// performed in a detached task so catalog refresh never blocks this actor,
+    /// and it deliberately does not touch audio assets.
+    public func refreshUnavailableEventSidecars() async throws {
+        let candidates = records.values.compactMap { record -> EventSidecarCheck? in
+            guard record.isEventSidecarUnavailable, !record.isQuarantined,
+                  record.hasValidEventSidecarMetadata else { return nil }
+            return .init(sessionID: record.sessionID, url: eventSidecarURL(for: record.sessionID), record: record)
+        }
+        guard !candidates.isEmpty else { return }
+        let results = await Task.detached(priority: .utility) {
+            candidates.map { check in
+                (check.sessionID, Self.matchesExpectedEventSidecar(dataAt: check.url, record: check.record))
+            }
+        }.value
+        var changed = false
+        for (sessionID, isVerified) in results where isVerified {
+            guard var record = records[sessionID], record.isEventSidecarUnavailable else { continue }
+            record.isEventSidecarUnavailable = false
+            record.updatedAt = Date()
+            records[sessionID] = record
+            changed = true
+        }
+        if changed { try saveJournal() }
+    }
+
     private func loadJournal() throws {
         guard FileManager.default.fileExists(atPath: journalURL.path) else { return }
         let decoder = JSONDecoder()
@@ -318,7 +455,11 @@ public actor ScarecrowRecordingLibrary {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let outboxRecords = try decoder.decode([ScarecrowOutboxRecord].self, from: Data(contentsOf: outboxJournal))
-        for source in outboxRecords where records[source.sessionID] == nil {
+        for source in outboxRecords {
+            if let existing = records[source.sessionID] {
+                try adoptVerifiedOutboxEventSidecar(source, existing: existing, from: directory)
+                continue
+            }
             guard source.audioFileName == "audio.wav" else {
                 records[source.sessionID] = ScarecrowRecordingLibraryRecord(
                     sessionID: source.sessionID,
@@ -340,7 +481,8 @@ public actor ScarecrowRecordingLibrary {
                     sessionID: source.sessionID,
                     createdAt: source.createdAt,
                     audioSourceURL: sourceURL,
-                    isIncomplete: source.isMarkedIncomplete)
+                    isIncomplete: source.isMarkedIncomplete,
+                    eventsAsset: nil)
             } else {
                 records[source.sessionID] = ScarecrowRecordingLibraryRecord(
                     sessionID: source.sessionID,
@@ -353,6 +495,9 @@ public actor ScarecrowRecordingLibrary {
                     transferState: Self.transferState(for: source),
                     lastTransferError: source.lastError,
                     isIncomplete: source.isMarkedIncomplete)
+            }
+            if let created = records[source.sessionID] {
+                try adoptVerifiedOutboxEventSidecar(source, existing: created, from: directory)
             }
             if source.state == .acknowledged { try acknowledgeMacPresence(sessionID: source.sessionID) }
             if source.state == .failed {
@@ -380,8 +525,108 @@ public actor ScarecrowRecordingLibrary {
             } else {
                 record.hasVerifiedIPhoneAsset = false
             }
+            if record.hasExpectedEventSidecar {
+                if record.hasValidEventSidecarMetadata {
+                    record.isEventSidecarUnavailable = !Self.matchesExpectedEventSidecar(
+                        dataAt: eventSidecarURL(for: sessionID), record: record)
+                } else {
+                    record.isQuarantined = true
+                    record.isEventSidecarUnavailable = false
+                }
+            } else {
+                record.isEventSidecarUnavailable = false
+            }
             records[sessionID] = record
         }
+    }
+
+    private struct EventSidecarCheck: Sendable {
+        let sessionID: String
+        let url: URL
+        let record: ScarecrowRecordingLibraryRecord
+    }
+
+    private func eventSidecarURL(for sessionID: String) -> URL {
+        assetsDirectory.appendingPathComponent(sessionID, isDirectory: true)
+            .appendingPathComponent("events.jsonl")
+    }
+
+    private func attachEventSidecar(
+        data: Data,
+        digest: String,
+        to record: inout ScarecrowRecordingLibraryRecord,
+        sessionID: String,
+        directory: URL
+    ) throws {
+        let expectedCount = Int64(data.count)
+        if record.hasExpectedEventSidecar {
+            guard record.hasValidEventSidecarMetadata,
+                  record.eventsByteCount == expectedCount,
+                  record.eventsSHA256 == digest else {
+                throw ScarecrowRecordingLibraryError.corruptAsset(sessionID)
+            }
+            let existingURL = directory.appendingPathComponent("events.jsonl")
+            guard Self.matchesExpectedEventSidecar(dataAt: existingURL, record: record) else {
+                record.isEventSidecarUnavailable = true
+                throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID)
+            }
+            return
+        }
+        let targetURL = directory.appendingPathComponent("events.jsonl")
+        try data.write(to: targetURL, options: .atomic)
+        record.eventsFileName = "events.jsonl"
+        record.eventsByteCount = expectedCount
+        record.eventsSHA256 = digest
+        guard Self.matchesExpectedEventSidecar(dataAt: targetURL, record: record) else {
+            record.eventsFileName = nil
+            record.eventsByteCount = nil
+            record.eventsSHA256 = nil
+            throw ScarecrowRecordingLibraryError.corruptAsset(sessionID)
+        }
+        record.isEventSidecarUnavailable = false
+    }
+
+    /// Adds raw legacy outbox bytes only when the library row is absent of
+    /// sidecar metadata and its independent audio identity agrees. A populated
+    /// library sidecar is authoritative and is never replaced by staging.
+    private func adoptVerifiedOutboxEventSidecar(
+        _ source: ScarecrowOutboxRecord,
+        existing: ScarecrowRecordingLibraryRecord,
+        from directory: URL
+    ) throws {
+        guard !existing.isQuarantined,
+              source.eventsFileName == "events.jsonl",
+              let expectedCount = source.eventsByteCount,
+              let expectedDigest = source.eventsSHA256,
+              existing.audioByteCount == source.audioByteCount,
+              existing.audioSHA256 == source.audioSHA256 else { return }
+        let sourceURL = directory.appendingPathComponent(source.sessionID, isDirectory: true)
+            .appendingPathComponent("events.jsonl")
+        guard let bytes = try? Data(contentsOf: sourceURL, options: .mappedIfSafe),
+              Self.matches(data: bytes, byteCount: expectedCount, sha256: expectedDigest) else { return }
+        if existing.hasExpectedEventSidecar {
+            guard existing.eventsByteCount == expectedCount,
+                  existing.eventsSHA256 == expectedDigest else {
+                var quarantined = existing
+                quarantined.isQuarantined = true
+                quarantined.isEventSidecarUnavailable = false
+                quarantined.updatedAt = Date()
+                records[source.sessionID] = quarantined
+                return
+            }
+            return
+        }
+        let targetURL = eventSidecarURL(for: source.sessionID)
+        try FileManager.default.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard !FileManager.default.fileExists(atPath: targetURL.path) else { return }
+        try bytes.write(to: targetURL, options: .atomic)
+        var adopted = existing
+        adopted.eventsFileName = "events.jsonl"
+        adopted.eventsByteCount = expectedCount
+        adopted.eventsSHA256 = expectedDigest
+        adopted.isEventSidecarUnavailable = false
+        adopted.updatedAt = Date()
+        records[source.sessionID] = adopted
     }
 
     private func saveJournal() throws {
@@ -442,9 +687,36 @@ public actor ScarecrowRecordingLibrary {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
+    private static func matchesExpectedEventSidecar(
+        dataAt url: URL,
+        record: ScarecrowRecordingLibraryRecord
+    ) -> Bool {
+        guard let byteCount = record.eventsByteCount, let digest = record.eventsSHA256,
+              let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return false }
+        return matches(data: data, byteCount: byteCount, sha256: digest)
+    }
+
+    private static func matches(data: Data, byteCount: Int64, sha256: String) -> Bool {
+        Int64(data.count) == byteCount && Self.sha256(data) == sha256
+    }
+
     private static func cleaned(_ value: String?) -> String? {
         guard let value else { return nil }
         let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines)
         return cleaned.isEmpty ? nil : cleaned
+    }
+}
+
+private extension ScarecrowRecordingLibraryRecord {
+    var hasExpectedEventSidecar: Bool {
+        eventsFileName != nil || eventsByteCount != nil || eventsSHA256 != nil
+    }
+
+    var hasValidEventSidecarMetadata: Bool {
+        eventsFileName == "events.jsonl" &&
+            eventsByteCount != nil &&
+            eventsByteCount! >= 0 &&
+            eventsSHA256?.count == 64 &&
+            eventsSHA256?.allSatisfy(\.isHexDigit) == true
     }
 }

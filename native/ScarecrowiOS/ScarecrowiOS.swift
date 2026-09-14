@@ -233,6 +233,17 @@ public protocol ScarecrowiOSUploadProviding: AnyObject, Sendable {
     ) async throws
 
     @MainActor
+    func commitRecordingToLibrary(
+        sessionID: String,
+        createdAt: Date,
+        audioURL: URL,
+        displayTitle: String?,
+        details: String?,
+        isIncomplete: Bool,
+        eventsAsset: ScarecrowEventsAsset?
+    ) async throws
+
+    @MainActor
     func renameRecording(sessionID: String, title: String?) async throws
 
     @MainActor
@@ -282,6 +293,25 @@ public extension ScarecrowiOSUploadProviding {
             audioURL: audioURL,
             displayTitle: displayTitle,
             details: details)
+    }
+
+    @MainActor
+    func commitRecordingToLibrary(
+        sessionID: String,
+        createdAt: Date,
+        audioURL: URL,
+        displayTitle: String?,
+        details: String?,
+        isIncomplete: Bool,
+        eventsAsset: ScarecrowEventsAsset?
+    ) async throws {
+        try await commitRecordingToLibrary(
+            sessionID: sessionID,
+            createdAt: createdAt,
+            audioURL: audioURL,
+            displayTitle: displayTitle,
+            details: details,
+            isIncomplete: isIncomplete)
     }
 
     @MainActor
@@ -852,15 +882,18 @@ public final class ScarecrowiOSViewModel: ObservableObject {
             let byteCount = Int64(audioData.count)
             let digest = SHA256.hash(data: audioData).map { String(format: "%02x", $0) }.joined()
             let sessionID = recordingURL.deletingPathExtension().lastPathComponent.replacingOccurrences(of: "scarecrow-", with: "", options: .anchored)
+            let eventsAsset = makeEventsAsset(startedAt: startedAt, stoppedAt: stoppedAt)
             // The library commit is the durable close boundary. Delivery cannot
-            // begin until the independent local asset and row are persisted.
+            // begin until the independent audio asset, event bytes, and row are
+            // persisted by the library.
             try await uploader.commitRecordingToLibrary(
                 sessionID: sessionID,
                 createdAt: startedAt,
                 audioURL: recordingURL,
                 displayTitle: recordingName,
                 details: annotationNotes,
-                isIncomplete: incompleteSpeechReason != nil)
+                isIncomplete: incompleteSpeechReason != nil,
+                eventsAsset: eventsAsset)
             captureState = .idle
             if let incompleteSpeechReason {
                 // Incomplete recordings remain local and delivery-ineligible.
@@ -879,7 +912,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
                 manifestURL: recordingURL.deletingPathExtension().appendingPathExtension("json"),
                 byteCount: byteCount,
                 audioSHA256: digest,
-                eventsAsset: makeEventsAsset(startedAt: startedAt, stoppedAt: stoppedAt))
+                eventsAsset: eventsAsset)
             enqueueDelivery(pending)
         } catch {
             showCaptureFailure("Recording could not be closed and prepared: \(error.localizedDescription)", retry: false)
@@ -1282,11 +1315,15 @@ public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUp
     ) async throws -> ScarecrowUploadResult {
         try await prepare()
         let outbox = try deliveryOutbox()
+        // Delivery stages the verified library bytes. `eventsAsset` is retained
+        // in the compatibility signature but must never become a second
+        // durable source or regenerate the canonical sidecar.
+        let eventsURL = try await recordingLibrary.validatedEventSidecarURL(for: sessionID)
         _ = try await outbox.journalPackage(
             sessionID: sessionID,
             createdAt: createdAt,
             audioSourceURL: audioURL,
-            eventsAsset: eventsAsset)
+            eventsSourceURL: eventsURL)
         return try await outbox.deliver(sessionID: sessionID, onProgress: onProgress)
     }
 
@@ -1298,6 +1335,7 @@ public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUp
 
     public func recordingLibraryRecords() async throws -> [ScarecrowRecordingLibraryRecord]? {
         try await prepareRecordingLibrary()
+        try await recordingLibrary.refreshUnavailableEventSidecars()
         return await recordingLibrary.allRecords()
     }
 
@@ -1335,6 +1373,26 @@ public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUp
             isIncomplete: isIncomplete)
     }
 
+    public func commitRecordingToLibrary(
+        sessionID: String,
+        createdAt: Date,
+        audioURL: URL,
+        displayTitle: String?,
+        details: String?,
+        isIncomplete: Bool,
+        eventsAsset: ScarecrowEventsAsset?
+    ) async throws {
+        try await prepareRecordingLibrary()
+        _ = try await recordingLibrary.commitLocalRecording(
+            sessionID: sessionID,
+            createdAt: createdAt,
+            audioSourceURL: audioURL,
+            displayTitle: displayTitle,
+            details: details,
+            isIncomplete: isIncomplete,
+            eventsAsset: eventsAsset)
+    }
+
     public func renameRecording(sessionID: String, title: String?) async throws {
         try await recordingLibrary.rename(sessionID: sessionID, to: title)
     }
@@ -1352,6 +1410,7 @@ public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUp
         onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
     ) async throws -> ScarecrowUploadResult? {
         try await prepare()
+        _ = try await recordingLibrary.validatedEventSidecarURL(for: sessionID)
         let outbox = try deliveryOutbox()
         return try await outbox.deliver(sessionID: sessionID, onProgress: onProgress)
     }
