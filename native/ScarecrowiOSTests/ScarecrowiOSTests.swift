@@ -410,7 +410,8 @@ final class ScarecrowiOSTests: XCTestCase {
         private(set) var prepareCount = 0
         private(set) var recordingPackagesCount = 0
         private(set) var persistedRetrySessionIDs: [String] = []
-        private(set) var calls: [(sessionID: String, byteCount: Int64, digest: String, recorderWasClosed: Bool, events: ScarecrowEventsAsset?)] = []
+        private(set) var calls: [(sessionID: String, byteCount: Int64, digest: String, recorderWasClosed: Bool)] = []
+        private(set) var committedEvents: [ScarecrowEventsAsset] = []
         private(set) var progressPhases: [ScarecrowProgress.Phase] = []
         private(set) var completedUploadSessionIDs: [String] = []
         private let uploadGate = UploadGate()
@@ -436,12 +437,11 @@ final class ScarecrowiOSTests: XCTestCase {
             manifestURL: URL,
             byteCount: Int64,
             audioSHA256: String,
-            eventsAsset: ScarecrowEventsAsset?,
             onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
         ) async throws -> ScarecrowUploadResult {
             let data = try Data(contentsOf: audioURL)
             let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-            calls.append((sessionID, byteCount, audioSHA256, true, eventsAsset))
+            calls.append((sessionID, byteCount, audioSHA256, true))
             await uploadGate.waitIfHeld(sessionID: sessionID)
             let phases = ScarecrowiOSTests.expectedProgressPhases
             for phase in phases {
@@ -473,6 +473,18 @@ final class ScarecrowiOSTests: XCTestCase {
             return packages
         }
 
+        func commitRecordingToLibrary(
+            sessionID: String,
+            createdAt: Date,
+            audioURL: URL,
+            displayTitle: String?,
+            details: String?,
+            isIncomplete: Bool,
+            eventsAsset: ScarecrowEventsAsset?
+        ) async throws {
+            if let eventsAsset { committedEvents.append(eventsAsset) }
+        }
+
         func retryPersistedUpload(
             sessionID: String,
             onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
@@ -502,7 +514,6 @@ final class ScarecrowiOSTests: XCTestCase {
             manifestURL: URL,
             byteCount: Int64,
             audioSHA256: String,
-            eventsAsset: ScarecrowEventsAsset?,
             onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
         ) async throws -> ScarecrowUploadResult {
             throw ScarecrowCloudError.transport("RecordingLibraryUploader does not support upload()")
@@ -1246,7 +1257,7 @@ final class ScarecrowiOSTests: XCTestCase {
 
         await model.stopRecordingAndUpload()
         await waitForDeliveryToFinish(on: model)
-        let events = try XCTUnwrap(uploader.calls.first?.events?.events)
+        let events = try XCTUnwrap(uploader.committedEvents.first?.events)
         let transcripts = events.filter { $0.kind == .transcriptSegment }
         XCTAssertEqual(transcripts.map(\.text), ["shrunk"])
         XCTAssertEqual(
@@ -1267,7 +1278,7 @@ final class ScarecrowiOSTests: XCTestCase {
 
         await model.stopRecordingAndUpload()
         await waitForDeliveryToFinish(on: model)
-        let events = try XCTUnwrap(uploader.calls.first?.events?.events)
+        let events = try XCTUnwrap(uploader.committedEvents.first?.events)
         XCTAssertEqual(events.filter { $0.kind == .transcriptSegment }.map(\.text), [
             "durable final", "Scarecrow title: Accepted title",
         ])
@@ -1288,7 +1299,7 @@ final class ScarecrowiOSTests: XCTestCase {
 
         await model.stopRecordingAndUpload()
         await waitForDeliveryToFinish(on: model)
-        let events = try XCTUnwrap(uploader.calls.first?.events?.events)
+        let events = try XCTUnwrap(uploader.committedEvents.first?.events)
         XCTAssertEqual(events.filter { $0.kind == .note }.compactMap(\.text), ["one durable note"])
         XCTAssertEqual(events.last?.lifecycleEvent, "recording_stopped")
     }
@@ -1313,7 +1324,7 @@ final class ScarecrowiOSTests: XCTestCase {
         await model.stopRecordingAndUpload()
         await waitForDeliveryToFinish(on: model)
 
-        let events = try XCTUnwrap(uploader.calls.first?.events?.events)
+        let events = try XCTUnwrap(uploader.committedEvents.first?.events)
         XCTAssertEqual(events.map(\.kind), [
             .lifecycle, .context, .note, .context, .task, .task, .speakerHint, .speakerHint, .lifecycle,
         ])

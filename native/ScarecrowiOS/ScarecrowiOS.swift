@@ -203,7 +203,6 @@ public protocol ScarecrowiOSUploadProviding: AnyObject, Sendable {
         manifestURL: URL,
         byteCount: Int64,
         audioSHA256: String,
-        eventsAsset: ScarecrowEventsAsset?,
         onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
     ) async throws -> ScarecrowUploadResult
 
@@ -565,7 +564,6 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         let manifestURL: URL
         let byteCount: Int64
         let audioSHA256: String
-        let eventsAsset: ScarecrowEventsAsset
     }
 
     private func beginCaptureEvents() {
@@ -1079,8 +1077,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
                 audioURL: recordingURL,
                 manifestURL: recordingURL.deletingPathExtension().appendingPathExtension("json"),
                 byteCount: byteCount,
-                audioSHA256: digest,
-                eventsAsset: eventsAsset)
+                audioSHA256: digest)
             enqueueDelivery(pending)
         } catch {
             showCaptureFailure("Recording could not be closed and prepared: \(error.localizedDescription)", retry: false)
@@ -1253,7 +1250,6 @@ public final class ScarecrowiOSViewModel: ObservableObject {
                 manifestURL: pending.manifestURL,
                 byteCount: pending.byteCount,
                 audioSHA256: pending.audioSHA256,
-                eventsAsset: pending.eventsAsset,
                 onProgress: { update in
                     progressStream.continuation.yield(update)
                 })
@@ -1533,20 +1529,14 @@ public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUp
         manifestURL: URL,
         byteCount: Int64,
         audioSHA256: String,
-        eventsAsset: ScarecrowEventsAsset?,
         onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
     ) async throws -> ScarecrowUploadResult {
         try await prepare()
         let outbox = try deliveryOutbox()
-        // Delivery stages the verified library bytes. `eventsAsset` is retained
-        // in the compatibility signature but must never become a second
-        // durable source or regenerate the canonical sidecar.
-        let eventsURL = try await recordingLibrary.validatedEventSidecarURL(for: sessionID)
         _ = try await outbox.journalPackage(
             sessionID: sessionID,
             createdAt: createdAt,
-            audioSourceURL: audioURL,
-            eventsSourceURL: eventsURL)
+            audioSourceURL: audioURL)
         return try await outbox.deliver(sessionID: sessionID, onProgress: onProgress)
     }
 
@@ -2711,7 +2701,6 @@ private final class ScarecrowiOSTestHostUploader: @unchecked Sendable, Scarecrow
         manifestURL: URL,
         byteCount: Int64,
         audioSHA256: String,
-        eventsAsset: ScarecrowEventsAsset?,
         onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
     ) async throws -> ScarecrowUploadResult {
         throw ScarecrowCloudError.accountUnavailable

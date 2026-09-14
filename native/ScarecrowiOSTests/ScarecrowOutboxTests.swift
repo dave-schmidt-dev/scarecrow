@@ -283,11 +283,20 @@ final class ScarecrowOutboxTests: XCTestCase {
         let transport = MockOutboxCloudTransport()
         let connectivity = ScarecrowSimpleConnectivityProvider(isConnected: true)
         let outboxDir = rootDir.appendingPathComponent("outbox", isDirectory: true)
+        let library = ScarecrowRecordingLibrary(
+            libraryDirectory: rootDir.appendingPathComponent("library", isDirectory: true))
+        try await library.start()
+        _ = try await library.commitLocalRecording(
+            sessionID: "00000000-0000-4000-8000-000000000001",
+            createdAt: Date(timeIntervalSince1970: 0),
+            audioSourceURL: sourceAudioURL,
+            eventsAsset: events)
 
         let outbox = ScarecrowOutbox(
             outboxDirectory: outboxDir,
             transport: transport,
             connectivity: connectivity,
+            recordingLibrary: library,
             autoPublish: false
         )
         try await outbox.start()
@@ -295,8 +304,7 @@ final class ScarecrowOutboxTests: XCTestCase {
         let record = try await outbox.journalPackage(
             sessionID: "00000000-0000-4000-8000-000000000001",
             createdAt: Date(timeIntervalSince1970: 0),
-            audioSourceURL: sourceAudioURL,
-            eventsAsset: events
+            audioSourceURL: sourceAudioURL
         )
 
         XCTAssertEqual(record.sessionID, "00000000-0000-4000-8000-000000000001")
@@ -325,6 +333,101 @@ final class ScarecrowOutboxTests: XCTestCase {
         let updatedRecord = await outbox.package(for: "00000000-0000-4000-8000-000000000001")
         XCTAssertEqual(updatedRecord?.state, .published)
         XCTAssertTrue(outbox.hasRetainedBytes(for: "00000000-0000-4000-8000-000000000001"))
+    }
+
+    func testLibrarySidecarIdentitySurvivesRelaunchAndRejectsStagedCorruption() async throws {
+        let root = createTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sessionID = "00000000-0000-4000-8000-0000000000e1"
+        let audioURL = root.appendingPathComponent("source.wav")
+        _ = try createSampleAudio(at: audioURL)
+        let events = ScarecrowEventsAsset(events: [
+            .lifecycle(event: "recording_started", timestamp: Date(timeIntervalSince1970: 0)),
+            .speakerHint(label: "Speaker 1", name: "Avery", timestamp: Date(timeIntervalSince1970: 1)),
+            .note(text: "exact bytes", timestamp: Date(timeIntervalSince1970: 2)),
+            .lifecycle(event: "recording_stopped", timestamp: Date(timeIntervalSince1970: 3)),
+        ])
+        let expectedEvents = try events.canonicalJSONLData()
+        let library = ScarecrowRecordingLibrary(
+            libraryDirectory: root.appendingPathComponent("library", isDirectory: true))
+        try await library.start()
+        _ = try await library.commitLocalRecording(
+            sessionID: sessionID,
+            createdAt: Date(timeIntervalSince1970: 0),
+            audioSourceURL: audioURL,
+            eventsAsset: events)
+
+        let outboxDirectory = root.appendingPathComponent("outbox", isDirectory: true)
+        let first = ScarecrowOutbox(
+            outboxDirectory: outboxDirectory,
+            transport: MockOutboxCloudTransport(),
+            recordingLibrary: library,
+            autoPublish: false)
+        try await first.start()
+        let journaled = try await first.journalPackage(
+            sessionID: sessionID,
+            createdAt: Date(timeIntervalSince1970: 0),
+            audioSourceURL: audioURL)
+        let stagedEventsURL = outboxDirectory
+            .appendingPathComponent(sessionID, isDirectory: true)
+            .appendingPathComponent("events.jsonl")
+        XCTAssertEqual(try Data(contentsOf: stagedEventsURL), expectedEvents)
+
+        try Data("corrupted".utf8).write(to: stagedEventsURL, options: .atomic)
+        let cloud = MockOutboxCloudTransport()
+        let relaunched = ScarecrowOutbox(
+            outboxDirectory: outboxDirectory,
+            transport: cloud,
+            autoPublish: false)
+        try await relaunched.start()
+        let restoredPackage = await relaunched.package(for: sessionID)
+        let restored = try XCTUnwrap(restoredPackage)
+        XCTAssertEqual(restored.eventsByteCount, journaled.eventsByteCount)
+        XCTAssertEqual(restored.eventsSHA256, journaled.eventsSHA256)
+        XCTAssertEqual(restored.manifestDigest, journaled.manifestDigest)
+
+        await XCTAssertThrowsErrorAsync(try await relaunched.publish(sessionID: sessionID))
+        XCTAssertTrue(cloud.saved.isEmpty)
+        let rejectedPackage = await relaunched.package(for: sessionID)
+        XCTAssertEqual(rejectedPackage?.state, .failed)
+
+        try expectedEvents.write(to: stagedEventsURL, options: .atomic)
+        let retried = try await relaunched.publish(sessionID: sessionID)
+        XCTAssertEqual(retried.manifestDigest, journaled.manifestDigest)
+        await XCTAssertThrowsErrorAsync(try await relaunched.validateReturnedManifestDigest(
+            String(repeating: "0", count: 64), for: journaled))
+    }
+
+    func testJournalRejectsLostOrConflictingLibrarySidecars() async throws {
+        let root = createTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sessionID = "00000000-0000-4000-8000-0000000000e2"
+        let audioURL = root.appendingPathComponent("source.wav")
+        _ = try createSampleAudio(at: audioURL)
+        let library = ScarecrowRecordingLibrary(
+            libraryDirectory: root.appendingPathComponent("library", isDirectory: true))
+        try await library.start()
+        _ = try await library.commitLocalRecording(
+            sessionID: sessionID,
+            createdAt: Date(),
+            audioSourceURL: audioURL,
+            eventsAsset: .init(events: [.note(text: "original", timestamp: Date())]))
+        let librarySidecarURL = try await library.validatedEventSidecarURL(for: sessionID)
+        let sidecarURL = try XCTUnwrap(librarySidecarURL)
+        let outbox = ScarecrowOutbox(
+            outboxDirectory: root.appendingPathComponent("outbox", isDirectory: true),
+            transport: MockOutboxCloudTransport(),
+            recordingLibrary: library,
+            autoPublish: false)
+        try await outbox.start()
+
+        try Data("conflict".utf8).write(to: sidecarURL, options: .atomic)
+        await XCTAssertThrowsErrorAsync(try await outbox.journalPackage(
+            sessionID: sessionID, createdAt: Date(), audioSourceURL: audioURL))
+
+        try FileManager.default.removeItem(at: sidecarURL)
+        await XCTAssertThrowsErrorAsync(try await outbox.journalPackage(
+            sessionID: sessionID, createdAt: Date(), audioSourceURL: audioURL))
     }
 
     func testExactNearbyAcknowledgementPurgesOnlyOutboxStaging() async throws {
@@ -685,14 +788,22 @@ final class ScarecrowOutboxTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: rootDir) }
 
         let outboxDir = rootDir.appendingPathComponent("outbox", isDirectory: true)
-        try FileManager.default.createDirectory(at: outboxDir, withIntermediateDirectories: true)
-
-        // Pre-create 2 package directories on disk
-        for id in ["relaunch-01", "relaunch-02"] {
-            let pkgDir = outboxDir.appendingPathComponent(id, isDirectory: true)
-            try FileManager.default.createDirectory(at: pkgDir, withIntermediateDirectories: true)
-            let audioURL = pkgDir.appendingPathComponent("audio.wav")
-            _ = try createSampleAudio(at: audioURL, byteCount: 500)
+        let sessionIDs = [
+            "00000000-0000-4000-8000-0000000000f1",
+            "00000000-0000-4000-8000-0000000000f2",
+        ]
+        let seed = ScarecrowOutbox(
+            outboxDirectory: outboxDir,
+            transport: MockOutboxCloudTransport(),
+            autoPublish: false)
+        try await seed.start()
+        for sessionID in sessionIDs {
+            let sourceURL = rootDir.appendingPathComponent("\(sessionID).wav")
+            _ = try createSampleAudio(at: sourceURL, byteCount: 500)
+            _ = try await seed.journalPackage(
+                sessionID: sessionID,
+                createdAt: Date(),
+                audioSourceURL: sourceURL)
         }
 
         let transport = MockOutboxCloudTransport()
@@ -710,19 +821,17 @@ final class ScarecrowOutboxTests: XCTestCase {
 
         let pendingBefore = await outbox.pendingPackages()
         XCTAssertEqual(pendingBefore.count, 2)
-        let migratedIDs = pendingBefore.map(\.sessionID).sorted()
-        for id in migratedIDs { XCTAssertNoThrow(try ScarecrowCanonicalSessionID.validate(id)) }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: outboxDir.appendingPathComponent("relaunch-01").path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: outboxDir.appendingPathComponent("relaunch-02").path))
+        let journaledIDs = pendingBefore.map(\.sessionID).sorted()
+        XCTAssertEqual(journaledIDs, sessionIDs)
 
         // Relaunch with auto-publish
         let relaunchResults = try await outbox.relaunch()
         XCTAssertEqual(relaunchResults.count, 2)
-        XCTAssertEqual(relaunchResults.map(\.sessionID).sorted(), migratedIDs)
+        XCTAssertEqual(relaunchResults.map(\.sessionID).sorted(), journaledIDs)
         XCTAssertEqual(nearby.attempts, 2)
 
         // Both published and bytes retained
-        for id in migratedIDs {
+        for id in journaledIDs {
             let pkg = await outbox.package(for: id)
             XCTAssertEqual(pkg?.state, .published)
             XCTAssertTrue(outbox.hasRetainedBytes(for: id))

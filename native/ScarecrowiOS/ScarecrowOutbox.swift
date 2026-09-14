@@ -234,9 +234,7 @@ public actor ScarecrowOutbox {
     public func journalPackage(
         sessionID: String,
         createdAt: Date,
-        audioSourceURL: URL,
-        eventsAsset: ScarecrowEventsAsset? = nil,
-        eventsSourceURL: URL? = nil
+        audioSourceURL: URL
     ) async throws -> ScarecrowOutboxRecord {
         _ = try ScarecrowCanonicalSessionID.validate(sessionID)
         updateStatus(state: .journaling, message: "Journaling package \(sessionID)", activeSessionID: sessionID)
@@ -244,11 +242,15 @@ public actor ScarecrowOutbox {
         // The durable library owns the user-visible asset. Commit it before
         // creating transport staging so delivery cleanup can never remove the
         // only local copy.
+        let libraryRecord: ScarecrowRecordingLibraryRecord?
         if let recordingLibrary {
             _ = try await recordingLibrary.commitLocalRecording(
                 sessionID: sessionID,
                 createdAt: createdAt,
                 audioSourceURL: audioSourceURL)
+            libraryRecord = await recordingLibrary.record(for: sessionID)
+        } else {
+            libraryRecord = nil
         }
 
         try FileManager.default.createDirectory(at: outboxDirectory, withIntermediateDirectories: true)
@@ -256,7 +258,8 @@ public actor ScarecrowOutbox {
         try FileManager.default.createDirectory(at: packageDir, withIntermediateDirectories: true)
 
         let incompleteSourceMarker = audioSourceURL.appendingPathExtension("incomplete")
-        let isIncomplete = FileManager.default.fileExists(atPath: incompleteSourceMarker.path) ||
+        let isIncomplete = libraryRecord?.isIncomplete == true ||
+            FileManager.default.fileExists(atPath: incompleteSourceMarker.path) ||
             FileManager.default.fileExists(atPath: packageDir.appendingPathComponent("audio.wav.incomplete").path) ||
             FileManager.default.fileExists(atPath: packageDir.appendingPathComponent(".incomplete").path)
 
@@ -287,14 +290,13 @@ public actor ScarecrowOutbox {
         var eventsByteCount: Int64? = nil
         var eventsSHA256: String? = nil
 
-        if let eventsAsset {
-            let eventsData = try eventsAsset.canonicalJSONLData()
-            let targetEventsURL = packageDir.appendingPathComponent("events.jsonl")
-            try eventsData.write(to: targetEventsURL, options: .atomic)
-            eventsFileName = "events.jsonl"
-            eventsByteCount = Int64(eventsData.count)
-            eventsSHA256 = try eventsAsset.sha256()
-        } else if let eventsSourceURL, FileManager.default.fileExists(atPath: eventsSourceURL.path) {
+        if let recordingLibrary, let libraryRecord,
+           let eventsSourceURL = try await recordingLibrary.validatedEventSidecarURL(for: sessionID) {
+            guard libraryRecord.eventsFileName == "events.jsonl",
+                  let expectedBytes = libraryRecord.eventsByteCount,
+                  let expectedSHA256 = libraryRecord.eventsSHA256 else {
+                throw ScarecrowOutboxError.corruptPackage("Library event sidecar metadata is invalid for \(sessionID)")
+            }
             let targetEventsURL = packageDir.appendingPathComponent("events.jsonl")
             if eventsSourceURL != targetEventsURL {
                 if FileManager.default.fileExists(atPath: targetEventsURL.path) {
@@ -303,9 +305,13 @@ public actor ScarecrowOutbox {
                 try FileManager.default.copyItem(at: eventsSourceURL, to: targetEventsURL)
             }
             let eventsData = try Data(contentsOf: targetEventsURL, options: .mappedIfSafe)
+            let actualSHA256 = SHA256.hash(data: eventsData).map { String(format: "%02x", $0) }.joined()
+            guard Int64(eventsData.count) == expectedBytes, actualSHA256 == expectedSHA256 else {
+                throw ScarecrowOutboxError.corruptPackage("Library event sidecar changed while staging \(sessionID)")
+            }
             eventsFileName = "events.jsonl"
-            eventsByteCount = Int64(eventsData.count)
-            eventsSHA256 = SHA256.hash(data: eventsData).map { String(format: "%02x", $0) }.joined()
+            eventsByteCount = expectedBytes
+            eventsSHA256 = expectedSHA256
         }
 
         var manifestDigest: String? = nil
@@ -376,6 +382,12 @@ public actor ScarecrowOutbox {
             throw ScarecrowOutboxError.incompletePackage(sessionID)
         }
         let packageDirectory = try packageDirectory(for: sessionID)
+        do {
+            try verifyStagedPackage(record, in: packageDirectory)
+        } catch {
+            markPackageFailed(sessionID: sessionID, error: error)
+            throw error
+        }
         if let nearbySender {
             let directStartedAt = DispatchTime.now().uptimeNanoseconds
             let directProgress = ScarecrowProgressTracker()
@@ -496,29 +508,32 @@ public actor ScarecrowOutbox {
             throw ScarecrowOutboxError.offline
         }
 
-        let audioURL = packageDir.appendingPathComponent(record.audioFileName)
-        guard FileManager.default.fileExists(atPath: audioURL.path) else {
-            throw ScarecrowOutboxError.corruptPackage("Audio file not found at \(audioURL.path)")
-        }
-
-        var eventsURL: URL? = nil
-        if let eventsFileName = record.eventsFileName {
-            let url = packageDir.appendingPathComponent(eventsFileName)
-            if FileManager.default.fileExists(atPath: url.path) {
-                eventsURL = url
-            }
+        let staged: (audioURL: URL, eventsURL: URL?)
+        do {
+            staged = try verifyStagedPackage(record, in: packageDir)
+        } catch {
+            markPackageFailed(sessionID: sessionID, error: error)
+            throw error
         }
         let manifestURL = packageDir.appendingPathComponent("manifest.json")
-        if !FileManager.default.fileExists(atPath: manifestURL.path) {
-            let made = try SessionManifestDocument.make(
-                sessionID: sessionID,
-                chunkSHA256: record.audioSHA256,
-                chunkBytes: record.audioByteCount,
-                eventsSHA256: record.eventsSHA256,
-                eventsBytes: record.eventsByteCount,
-                createdAt: record.createdAt
-            )
-            try made.document.canonicalData().write(to: manifestURL, options: .atomic)
+        let made = try SessionManifestDocument.make(
+            sessionID: sessionID,
+            chunkSHA256: record.audioSHA256,
+            chunkBytes: record.audioByteCount,
+            eventsSHA256: record.eventsSHA256,
+            eventsBytes: record.eventsByteCount,
+            createdAt: record.createdAt
+        )
+        guard made.manifestDigest == record.manifestDigest else {
+            throw ScarecrowOutboxError.corruptPackage("Manifest identity differs from the journal for \(sessionID)")
+        }
+        let expectedManifestData = try made.document.canonicalData()
+        if FileManager.default.fileExists(atPath: manifestURL.path) {
+            guard try Data(contentsOf: manifestURL, options: .mappedIfSafe) == expectedManifestData else {
+                throw ScarecrowOutboxError.corruptPackage("Manifest bytes differ from the journal for \(sessionID)")
+            }
+        } else {
+            try expectedManifestData.write(to: manifestURL, options: .atomic)
         }
 
         updateRecordState(sessionID: sessionID, state: .publishing, error: nil)
@@ -529,11 +544,11 @@ public actor ScarecrowOutbox {
             let result = try await uploader.upload(
                 sessionID: sessionID,
                 createdAt: record.createdAt,
-                audioURL: audioURL,
+                audioURL: staged.audioURL,
                 manifestURL: manifestURL,
                 byteCount: record.audioByteCount,
                 audioSHA256: record.audioSHA256,
-                eventsURL: eventsURL,
+                eventsURL: staged.eventsURL,
                 eventsSHA256: record.eventsSHA256,
                 eventsByteCount: record.eventsByteCount,
                 zoneID: zoneID,
@@ -542,10 +557,10 @@ public actor ScarecrowOutbox {
                 }
             )
 
+            try validateReturnedManifestDigest(result.manifestDigest, for: record)
             publishedResults[sessionID] = result
             var updated = record
             updated.state = .published
-            updated.manifestDigest = result.manifestDigest
             updated.updatedAt = Date()
             records[sessionID] = updated
             try saveJournal()
@@ -793,6 +808,69 @@ public actor ScarecrowOutbox {
             eventsRecordName: record.eventsFileName == nil ? nil : ScarecrowRecordNames.events(
                 sessionID: record.sessionID,
                 manifestDigest: digest))
+    }
+
+    /// Ensures transport cannot change the immutable manifest identity that was
+    /// committed to the outbox journal before publication.
+    func validateReturnedManifestDigest(
+        _ actualDigest: String,
+        for record: ScarecrowOutboxRecord
+    ) throws {
+        guard actualDigest == record.manifestDigest else {
+            throw ScarecrowOutboxError.receiptMismatch(
+                expected: record.manifestDigest ?? "",
+                actual: actualDigest)
+        }
+    }
+
+    /// Reject staged file loss or mutation using the immutable identity written
+    /// to the outbox journal. This runs before either direct or CloudKit
+    /// transport, so neither path can publish bytes that differ from the
+    /// library-verified sidecar captured at journal time.
+    private func verifyStagedPackage(
+        _ record: ScarecrowOutboxRecord,
+        in packageDir: URL
+    ) throws -> (audioURL: URL, eventsURL: URL?) {
+        guard record.audioFileName == "audio.wav" else {
+            throw ScarecrowOutboxError.corruptPackage("Unexpected audio filename for \(record.sessionID)")
+        }
+        let audioURL = packageDir.appendingPathComponent(record.audioFileName)
+        guard isRegularFileWithoutFollowingSymlinks(audioURL) else {
+            throw ScarecrowOutboxError.corruptPackage("Audio file is missing for \(record.sessionID)")
+        }
+        let audioData = try Data(contentsOf: audioURL, options: .mappedIfSafe)
+        let audioDigest = SHA256.hash(data: audioData).map { String(format: "%02x", $0) }.joined()
+        guard Int64(audioData.count) == record.audioByteCount, audioDigest == record.audioSHA256 else {
+            throw ScarecrowOutboxError.corruptPackage("Audio bytes differ from the journal for \(record.sessionID)")
+        }
+
+        switch (record.eventsFileName, record.eventsByteCount, record.eventsSHA256) {
+        case (nil, nil, nil):
+            return (audioURL, nil)
+        case ("events.jsonl", let expectedBytes?, let expectedSHA256?):
+            let eventsURL = packageDir.appendingPathComponent("events.jsonl")
+            guard isRegularFileWithoutFollowingSymlinks(eventsURL) else {
+                throw ScarecrowOutboxError.corruptPackage("Events file is missing for \(record.sessionID)")
+            }
+            let eventsData = try Data(contentsOf: eventsURL, options: .mappedIfSafe)
+            let eventsDigest = SHA256.hash(data: eventsData).map { String(format: "%02x", $0) }.joined()
+            guard Int64(eventsData.count) == expectedBytes, eventsDigest == expectedSHA256 else {
+                throw ScarecrowOutboxError.corruptPackage("Events bytes differ from the journal for \(record.sessionID)")
+            }
+            return (audioURL, eventsURL)
+        default:
+            throw ScarecrowOutboxError.corruptPackage("Events metadata is incomplete for \(record.sessionID)")
+        }
+    }
+
+    private func markPackageFailed(sessionID: String, error: Error) {
+        guard var updated = records[sessionID] else { return }
+        updated.state = .failed
+        updated.lastError = error.localizedDescription
+        updated.retryCount += 1
+        updated.updatedAt = Date()
+        records[sessionID] = updated
+        try? saveJournal()
     }
 
     private func acquireDeliveryLease(_ sessionID: String) throws {
@@ -1110,12 +1188,15 @@ public actor ScarecrowOutbox {
                     sessionID: sessionID,
                     originalSessionID: originalSessionID ?? discovered.originalSessionID,
                     createdAt: loaded.createdAt,
-                    audioFileName: discovered.audioFileName,
-                    audioByteCount: discovered.audioByteCount,
-                    audioSHA256: discovered.audioSHA256,
-                    eventsFileName: discovered.eventsFileName,
-                    eventsByteCount: discovered.eventsByteCount,
-                    eventsSHA256: discovered.eventsSHA256,
+                    // The journal is the identity authority. Filesystem
+                    // discovery establishes only that a package exists; it
+                    // must never rewrite the identity a prior process staged.
+                    audioFileName: loaded.audioFileName,
+                    audioByteCount: loaded.audioByteCount,
+                    audioSHA256: loaded.audioSHA256,
+                    eventsFileName: loaded.eventsFileName,
+                    eventsByteCount: loaded.eventsByteCount,
+                    eventsSHA256: loaded.eventsSHA256,
                     manifestDigest: loaded.manifestDigest,
                     state: loaded.state,
                     lastError: loaded.lastError,

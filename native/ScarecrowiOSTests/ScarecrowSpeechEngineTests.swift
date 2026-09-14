@@ -700,7 +700,6 @@ private final class CloseAwareUploader: @unchecked Sendable, ScarecrowiOSUploadP
         manifestURL: URL,
         byteCount: Int64,
         audioSHA256: String,
-        eventsAsset: ScarecrowEventsAsset?,
         onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
     ) async throws -> ScarecrowUploadResult {
         let data = try Data(contentsOf: audioURL)
