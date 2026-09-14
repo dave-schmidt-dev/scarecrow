@@ -230,6 +230,57 @@ final class ScarecrowSpeechEngineTests: XCTestCase {
         XCTAssertEqual(ScarecrowiOSMicrophoneState.denied, .denied)
     }
 
+    func testAudioSessionInterruptionPausesAndOnlyRestartsAnEligibleLifecycle() {
+        let lifecycle = ScarecrowSpeechLifecycle()
+        let events = ScarecrowSpeechAudioSessionEvents(lifecycle: lifecycle)
+        var pauseCount = 0
+        var restartCount = 0
+
+        lifecycle.begin()
+        XCTAssertTrue(events.interruptionBegan { pauseCount += 1 })
+        XCTAssertEqual(pauseCount, 1)
+        XCTAssertEqual(lifecycle.state, .paused)
+        XCTAssertTrue(events.interruptionEnded(restartInput: { restartCount += 1 }, reportCaptureFailure: { _ in }))
+        XCTAssertEqual(restartCount, 1)
+        XCTAssertEqual(lifecycle.state, .recording)
+
+        XCTAssertTrue(events.interruptionBegan { pauseCount += 1 })
+        XCTAssertTrue(lifecycle.beginFinalization())
+        XCTAssertFalse(events.interruptionEnded(restartInput: { restartCount += 1 }, reportCaptureFailure: { _ in }))
+        XCTAssertEqual(restartCount, 1)
+        XCTAssertEqual(lifecycle.state, .finalizing)
+    }
+
+    func testAudioSessionRouteChangeOnlyReconfiguresAnActiveLifecycle() {
+        let lifecycle = ScarecrowSpeechLifecycle()
+        let events = ScarecrowSpeechAudioSessionEvents(lifecycle: lifecycle)
+        var reconfigurationCount = 0
+
+        lifecycle.begin()
+        XCTAssertTrue(events.routeChanged(reconfigureInput: { reconfigurationCount += 1 }, reportCaptureFailure: { _ in }))
+        XCTAssertEqual(reconfigurationCount, 1)
+        XCTAssertEqual(lifecycle.state, .recording)
+
+        XCTAssertTrue(lifecycle.pause())
+        XCTAssertFalse(events.routeChanged(reconfigureInput: { reconfigurationCount += 1 }, reportCaptureFailure: { _ in }))
+        XCTAssertEqual(reconfigurationCount, 1)
+        XCTAssertEqual(lifecycle.state, .paused)
+    }
+
+    func testAudioSessionRouteReconfigurationFailureReachesCaptureFailureBoundary() {
+        let lifecycle = ScarecrowSpeechLifecycle()
+        let events = ScarecrowSpeechAudioSessionEvents(lifecycle: lifecycle)
+        var captureFailure: String?
+
+        lifecycle.begin()
+        XCTAssertFalse(events.routeChanged(
+            reconfigureInput: { throw FakeAudioSessionReconfigurationError.forced },
+            reportCaptureFailure: { error in captureFailure = error.localizedDescription }
+        ))
+        XCTAssertEqual(captureFailure, FakeAudioSessionReconfigurationError.forced.localizedDescription)
+        XCTAssertEqual(lifecycle.state, .recording)
+    }
+
     /// Regression: the drain timer used to call main-actor-isolated engine
     /// methods from the audio queue, which traps in `dispatch_assert_queue` on
     /// the first tick. The worker must convert, meter, and write off-main.
@@ -617,6 +668,12 @@ private enum FakeSpeechAnalyzerError: LocalizedError {
     case forcedFinalization
 
     var errorDescription: String? { "Forced analyzer finalization failure." }
+}
+
+private enum FakeAudioSessionReconfigurationError: LocalizedError {
+    case forced
+
+    var errorDescription: String? { "Forced audio-session reconfiguration failure." }
 }
 
 @MainActor

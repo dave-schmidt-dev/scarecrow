@@ -347,6 +347,61 @@ final class ScarecrowSpeechLifecycle {
     func routeChanged() -> Bool { state == .recording }
 }
 
+/// Translates audio-session notifications into capture lifecycle transitions.
+///
+/// This deliberately owns no AVAudioEngine state. Keeping the notification
+/// policy separate lets the lifecycle be exercised without a microphone while
+/// the engine retains ownership of its input tap and failure presentation.
+@MainActor
+final class ScarecrowSpeechAudioSessionEvents {
+    private let lifecycle: ScarecrowSpeechLifecycle
+    private var restartAfterInterruption = false
+
+    init(lifecycle: ScarecrowSpeechLifecycle) {
+        self.lifecycle = lifecycle
+    }
+
+    @discardableResult
+    func interruptionBegan(pauseInput: () -> Void) -> Bool {
+        guard lifecycle.pause() else { return false }
+        restartAfterInterruption = true
+        pauseInput()
+        return true
+    }
+
+    @discardableResult
+    func interruptionEnded(
+        restartInput: () throws -> Void,
+        reportCaptureFailure: (Error) -> Void
+    ) -> Bool {
+        guard restartAfterInterruption else { return false }
+        restartAfterInterruption = false
+        guard lifecycle.resume() else { return false }
+        do {
+            try restartInput()
+            return true
+        } catch {
+            reportCaptureFailure(error)
+            return false
+        }
+    }
+
+    @discardableResult
+    func routeChanged(
+        reconfigureInput: () throws -> Void,
+        reportCaptureFailure: (Error) -> Void
+    ) -> Bool {
+        guard lifecycle.routeChanged() else { return false }
+        do {
+            try reconfigureInput()
+            return true
+        } catch {
+            reportCaptureFailure(error)
+            return false
+        }
+    }
+}
+
 /// Writes a RIFF/WAVE header first and patches it only after all PCM is flushed.
 final class ScarecrowWAVWriter: @unchecked Sendable {
     private let url: URL
@@ -508,13 +563,13 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     private let tapCounters = ScarecrowTapCounters()
     private let transcriptStore = ScarecrowSpeechTranscriptStore()
     private let lifecycle = ScarecrowSpeechLifecycle()
+    private lazy var audioSessionEvents = ScarecrowSpeechAudioSessionEvents(lifecycle: lifecycle)
     private var worker: ScarecrowAudioWorker?
     private var analyzer: (any ScarecrowSpeechAnalyzing)?
     private var transcriber: SpeechTranscriber?
     private var analysisTask: Task<Void, Never>?
     private var resultTask: Task<Void, Never>?
     private var observers: [NSObjectProtocol] = []
-    private var resumeAfterInterruption = false
     /// Set only after an analyzer has been prepared to receive the stream.
     /// The stream itself is wired before the worker timer starts.
     private var analyzerInputIsAvailable = false
@@ -621,14 +676,12 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
 
     public func pause() {
         guard isRecording, lifecycle.pause() else { return }
-        stopInput()
-        captureState = .paused
+        pauseInput()
     }
 
     public func resume() throws {
         guard lifecycle.resume() else { return }
-        try configureSession()
-        try installInputTap()
+        try reconfigureInput()
         captureState = .recording
     }
 
@@ -768,6 +821,16 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
         engine.stop()
     }
 
+    private func pauseInput() {
+        stopInput()
+        captureState = .paused
+    }
+
+    private func reconfigureInput() throws {
+        try configureSession()
+        try installInputTap()
+    }
+
     /// Every result the worker produces re-enters the main actor through
     /// `scarecrowOnMain`; the engine never runs on the audio queue itself.
     private func startWorker(writer: ScarecrowWAVWriter) -> AsyncStream<AnalyzerInput> {
@@ -875,20 +938,36 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
                 let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
                 Task { @MainActor [weak self] in
                     guard let self, let raw else { return }
-                    if AVAudioSession.InterruptionType(rawValue: raw) == .began { self.resumeAfterInterruption = self.isRecording; self.pause() }
-                    else if self.resumeAfterInterruption { self.resumeAfterInterruption = false; try? self.resume() }
+                    guard let interruption = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+                    switch interruption {
+                    case .began:
+                        self.audioSessionEvents.interruptionBegan {
+                            self.pauseInput()
+                        }
+                    case .ended:
+                        self.audioSessionEvents.interruptionEnded(
+                            restartInput: { try self.reconfigureInput() },
+                            reportCaptureFailure: { error in
+                                self.fail("Microphone interruption recovery failed: \(error.localizedDescription)")
+                            }
+                        )
+                    @unknown default:
+                        break
+                    }
                 }
             },
             center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self, self.lifecycle.routeChanged() else { return }
-                    self.stopInput()
-                    try? self.configureSession()
-                    do {
-                        try self.installInputTap()
-                    } catch {
-                        self.fail("Microphone route recovery failed: \(error.localizedDescription)")
-                    }
+                    guard let self else { return }
+                    self.audioSessionEvents.routeChanged(
+                        reconfigureInput: {
+                            self.stopInput()
+                            try self.reconfigureInput()
+                        },
+                        reportCaptureFailure: { error in
+                            self.fail("Microphone route recovery failed: \(error.localizedDescription)")
+                        }
+                    )
                 }
             }
         ]
