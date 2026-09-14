@@ -292,12 +292,12 @@ public actor ScarecrowOutbox {
 
         if let recordingLibrary, let libraryRecord,
            let eventsSourceURL = try await recordingLibrary.validatedEventSidecarURL(for: sessionID) {
-            guard libraryRecord.eventsFileName == "events.jsonl",
+            guard libraryRecord.eventsFileName == "iphone_events.jsonl",
                   let expectedBytes = libraryRecord.eventsByteCount,
                   let expectedSHA256 = libraryRecord.eventsSHA256 else {
                 throw ScarecrowOutboxError.corruptPackage("Library event sidecar metadata is invalid for \(sessionID)")
             }
-            let targetEventsURL = packageDir.appendingPathComponent("events.jsonl")
+            let targetEventsURL = packageDir.appendingPathComponent("iphone_events.jsonl")
             if eventsSourceURL != targetEventsURL {
                 if FileManager.default.fileExists(atPath: targetEventsURL.path) {
                     try? FileManager.default.removeItem(at: targetEventsURL)
@@ -309,7 +309,7 @@ public actor ScarecrowOutbox {
             guard Int64(eventsData.count) == expectedBytes, actualSHA256 == expectedSHA256 else {
                 throw ScarecrowOutboxError.corruptPackage("Library event sidecar changed while staging \(sessionID)")
             }
-            eventsFileName = "events.jsonl"
+            eventsFileName = "iphone_events.jsonl"
             eventsByteCount = expectedBytes
             eventsSHA256 = expectedSHA256
         }
@@ -363,6 +363,11 @@ public actor ScarecrowOutbox {
     ) async throws -> ScarecrowUploadResult {
         try acquireDeliveryLease(sessionID)
         defer { releaseDeliveryLease(sessionID) }
+        if let record = records[sessionID],
+           record.failureDisposition == .contentInvalid {
+            throw ScarecrowNearbyError.terminalContentInvalid(
+                record.lastError ?? "Package content was rejected by the paired Mac")
+        }
         return try await publishCloudKit(sessionID: sessionID, onProgress: onProgress)
     }
 
@@ -380,6 +385,10 @@ public actor ScarecrowOutbox {
         }
         guard !record.isMarkedIncomplete else {
             throw ScarecrowOutboxError.incompletePackage(sessionID)
+        }
+        guard record.failureDisposition != .contentInvalid else {
+            throw ScarecrowNearbyError.terminalContentInvalid(
+                record.lastError ?? "Package content was rejected by the paired Mac")
         }
         let packageDirectory = try packageDirectory(for: sessionID)
         do {
@@ -407,6 +416,17 @@ public actor ScarecrowOutbox {
                     })
             } catch let cancellation as CancellationError {
                 throw cancellation
+            } catch let error as ScarecrowNearbyError
+                where error.failureDisposition == .contentInvalid {
+                markPackageFailed(sessionID: sessionID, error: error)
+                try? await recordingLibrary?.markTerminalDeliveryFailure(
+                    sessionID: sessionID,
+                    error: error.localizedDescription)
+                updateStatus(
+                    state: .error,
+                    message: "Package content was rejected by the paired Mac",
+                    activeSessionID: sessionID)
+                throw error
             } catch {
                 let directFloor = directProgress.beginFallback()
                 onProgress?(.init(
@@ -572,6 +592,7 @@ public actor ScarecrowOutbox {
             var updated = record
             updated.state = .failed
             updated.lastError = error.localizedDescription
+            updated.failureDisposition = .retryableIO
             updated.retryCount += 1
             updated.updatedAt = Date()
             records[sessionID] = updated
@@ -595,7 +616,9 @@ public actor ScarecrowOutbox {
         }
 
         let pending = records.values.filter {
-            ($0.state == .queued || $0.state == .failed) && !$0.isMarkedIncomplete
+            ($0.state == .queued || $0.state == .failed) &&
+                !$0.isMarkedIncomplete &&
+                $0.failureDisposition != .contentInvalid
         }.sorted { $0.createdAt < $1.createdAt }
 
         var results: [ScarecrowUploadResult] = []
@@ -753,7 +776,9 @@ public actor ScarecrowOutbox {
 
     public func pendingPackages() -> [ScarecrowOutboxRecord] {
         records.values.filter {
-            ($0.state == .queued || $0.state == .failed) && !$0.isMarkedIncomplete
+            ($0.state == .queued || $0.state == .failed) &&
+                !$0.isMarkedIncomplete &&
+                $0.failureDisposition != .contentInvalid
         }.sorted { $0.createdAt < $1.createdAt }
     }
 
@@ -763,7 +788,7 @@ public actor ScarecrowOutbox {
         let packageDir = try packageDirectory(for: sessionID)
         try beforeAcknowledgedPackagePurge?(sessionID)
         let audioURL = packageDir.appendingPathComponent("audio.wav")
-        let eventsURL = packageDir.appendingPathComponent("events.jsonl")
+        let eventsURL = packageDir.appendingPathComponent("iphone_events.jsonl")
         let manifestURL = packageDir.appendingPathComponent("manifest.json")
 
         for fileURL in [audioURL, eventsURL, manifestURL] {
@@ -790,6 +815,7 @@ public actor ScarecrowOutbox {
             expectedSessionID: expectedSessionID)
         var updated = record
         updated.state = .acknowledged
+        updated.failureDisposition = nil
         updated.updatedAt = Date()
         records[record.sessionID] = updated
         try saveJournal()
@@ -847,8 +873,8 @@ public actor ScarecrowOutbox {
         switch (record.eventsFileName, record.eventsByteCount, record.eventsSHA256) {
         case (nil, nil, nil):
             return (audioURL, nil)
-        case ("events.jsonl", let expectedBytes?, let expectedSHA256?):
-            let eventsURL = packageDir.appendingPathComponent("events.jsonl")
+        case ("iphone_events.jsonl", let expectedBytes?, let expectedSHA256?):
+            let eventsURL = packageDir.appendingPathComponent("iphone_events.jsonl")
             guard isRegularFileWithoutFollowingSymlinks(eventsURL) else {
                 throw ScarecrowOutboxError.corruptPackage("Events file is missing for \(record.sessionID)")
             }
@@ -867,10 +893,26 @@ public actor ScarecrowOutbox {
         guard var updated = records[sessionID] else { return }
         updated.state = .failed
         updated.lastError = error.localizedDescription
+        updated.failureDisposition = failureDisposition(for: error)
         updated.retryCount += 1
         updated.updatedAt = Date()
         records[sessionID] = updated
         try? saveJournal()
+    }
+
+    private func failureDisposition(for error: Error) -> ScarecrowTransferFailureDisposition {
+        if let nearby = error as? ScarecrowNearbyError {
+            return nearby.failureDisposition
+        }
+        if let outbox = error as? ScarecrowOutboxError {
+            switch outbox {
+            case .receiptMismatch, .receiptValidationFailed:
+                return .contentInvalid
+            case .corruptPackage, .incompletePackage, .packageNotFound, .duplicatePublication, .invalidRecordType, .offline, .storage:
+                return .retryableIO
+            }
+        }
+        return .retryableIO
     }
 
     private func acquireDeliveryLease(_ sessionID: String) throws {
@@ -939,6 +981,7 @@ public actor ScarecrowOutbox {
         guard var record = records[sessionID] else { return }
         record.state = state
         record.lastError = error
+        if state != .failed { record.failureDisposition = nil }
         record.updatedAt = Date()
         records[sessionID] = record
         try? saveJournal()
@@ -949,7 +992,11 @@ public actor ScarecrowOutbox {
         message: String,
         activeSessionID: String? = nil
     ) {
-        let pending = records.values.filter { ($0.state == .queued || $0.state == .failed) && !$0.isMarkedIncomplete }.count
+        let pending = records.values.filter {
+            ($0.state == .queued || $0.state == .failed) &&
+                !$0.isMarkedIncomplete &&
+                $0.failureDisposition != .contentInvalid
+        }.count
         let published = records.values.filter { $0.state == .published }.count
         let acknowledged = records.values.filter { $0.state == .acknowledged }.count
 
@@ -1113,13 +1160,13 @@ public actor ScarecrowOutbox {
                 var eventsFileName: String? = nil
                 var eventsByteCount: Int64? = nil
                 var eventsSHA256: String? = nil
-                let eventsURL = item.appendingPathComponent("events.jsonl")
+                let eventsURL = item.appendingPathComponent("iphone_events.jsonl")
                 if FileManager.default.fileExists(atPath: eventsURL.path) {
                     guard isRegularFileWithoutFollowingSymlinks(eventsURL) else {
                         throw ScarecrowNearbyError.integrityMismatch
                     }
                     let eventsData = try Data(contentsOf: eventsURL, options: .mappedIfSafe)
-                    eventsFileName = "events.jsonl"
+                    eventsFileName = "iphone_events.jsonl"
                     eventsByteCount = Int64(eventsData.count)
                     eventsSHA256 = SHA256.hash(data: eventsData).map { String(format: "%02x", $0) }.joined()
                 }

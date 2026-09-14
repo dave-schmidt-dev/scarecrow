@@ -22,6 +22,7 @@ public enum ScarecrowNearbyError: Error, Equatable, LocalizedError, Sendable {
     case receiptInvalid(String)
     case timeout(String)
     case connectionLimit
+    case terminalContentInvalid(String)
 
     public var errorDescription: String? {
         switch self {
@@ -43,8 +44,23 @@ public enum ScarecrowNearbyError: Error, Equatable, LocalizedError, Sendable {
         case .receiptInvalid(let message): return "Nearby receipt validation failed: \(message)"
         case .timeout(let phase): return "Nearby \(phase) timed out."
         case .connectionLimit: return "The nearby receiver is busy."
+        case .terminalContentInvalid(let message): return "The Mac rejected invalid package content: \(message)"
         }
     }
+
+    public var failureDisposition: ScarecrowTransferFailureDisposition {
+        switch self {
+        case .integrityMismatch, .receiptInvalid, .terminalContentInvalid:
+            return .contentInvalid
+        default:
+            return .retryableIO
+        }
+    }
+}
+
+public enum ScarecrowTransferFailureDisposition: String, Codable, Equatable, Sendable {
+    case contentInvalid = "content-invalid"
+    case retryableIO = "retryable-io"
 }
 
 public enum ScarecrowNearbyConstants {
@@ -1037,6 +1053,22 @@ public struct ScarecrowNearbyReceiptEnvelope: Codable, Equatable, Sendable {
         self.sessionID = sessionID
         self.receiptDigest = receiptDigest
         self.receipt = receipt
+    }
+}
+
+public struct ScarecrowNearbyFailureEnvelope: Codable, Equatable, Sendable {
+    public let sessionID: String
+    public let disposition: ScarecrowTransferFailureDisposition
+    public let message: String
+
+    public init(
+        sessionID: String,
+        disposition: ScarecrowTransferFailureDisposition,
+        message: String
+    ) {
+        self.sessionID = sessionID
+        self.disposition = disposition
+        self.message = message
     }
 }
 

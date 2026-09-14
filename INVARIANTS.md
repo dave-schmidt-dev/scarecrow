@@ -73,4 +73,4 @@ rationale: Two independent taps on the global system-audio source are the precon
 area: ["native/ScarecrowShared/**", "native/ScarecrowiOS/**", "native/ScarecrowMac/**", "scripts/native_mvp_gate.py"]
 gate_test: tests/test_native_mvp_contract.py
 threshold: 3
-rationale: Preserves recording integrity, the custom-zone CloudKit transport contract, visible progress, and signing-neutral local validation without claiming Apple-side execution.
+rationale: Preserves recording integrity, exact phone-event identity through retry and legacy projection, the custom-zone CloudKit transport contract, visible progress, and signing-neutral local validation without claiming Apple-side execution.

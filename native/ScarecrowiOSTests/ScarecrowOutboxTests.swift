@@ -129,6 +129,7 @@ final class ScarecrowOutboxTests: XCTestCase {
     final class MockNearbySender: ScarecrowNearbySending, @unchecked Sendable {
         let shouldFail: Bool
         let shouldCancel: Bool
+        let terminalContentInvalid: Bool
         let waitForConcurrentAttempts: Int?
         let retainProgressCallbackAfterFailure: Bool
         private let attemptsLock = NSLock()
@@ -143,11 +144,13 @@ final class ScarecrowOutboxTests: XCTestCase {
         init(
             shouldFail: Bool = false,
             shouldCancel: Bool = false,
+            terminalContentInvalid: Bool = false,
             waitForConcurrentAttempts: Int? = nil,
             retainProgressCallbackAfterFailure: Bool = false
         ) {
             self.shouldFail = shouldFail
             self.shouldCancel = shouldCancel
+            self.terminalContentInvalid = terminalContentInvalid
             self.waitForConcurrentAttempts = waitForConcurrentAttempts
             self.retainProgressCallbackAfterFailure = retainProgressCallbackAfterFailure
         }
@@ -159,6 +162,9 @@ final class ScarecrowOutboxTests: XCTestCase {
         ) async throws -> ScarecrowNearbyReceiptEnvelope {
             await registerAttempt()
             if shouldCancel { throw CancellationError() }
+            if terminalContentInvalid {
+                throw ScarecrowNearbyError.terminalContentInvalid("fixture content invalid")
+            }
             if shouldFail {
                 if retainProgressCallbackAfterFailure {
                     attemptsLock.withLock {
@@ -370,7 +376,7 @@ final class ScarecrowOutboxTests: XCTestCase {
             audioSourceURL: audioURL)
         let stagedEventsURL = outboxDirectory
             .appendingPathComponent(sessionID, isDirectory: true)
-            .appendingPathComponent("events.jsonl")
+            .appendingPathComponent("iphone_events.jsonl")
         XCTAssertEqual(try Data(contentsOf: stagedEventsURL), expectedEvents)
 
         try Data("corrupted".utf8).write(to: stagedEventsURL, options: .atomic)
@@ -487,6 +493,40 @@ final class ScarecrowOutboxTests: XCTestCase {
         XCTAssertFalse(outbox.hasRetainedBytes(for: "00000000-0000-4000-8000-000000000002"))
         let exactPackage = await outbox.package(for: "00000000-0000-4000-8000-000000000002")
         XCTAssertEqual(exactPackage?.state, .acknowledged)
+    }
+
+    func testTerminalNearbyContentFailureSkipsCloudFallbackAndAutomaticRetry() async throws {
+        let root = createTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("terminal-rejection.wav")
+        _ = try createSampleAudio(at: source)
+        let cloud = MockOutboxCloudTransport()
+        let nearby = MockNearbySender(terminalContentInvalid: true)
+        let outbox = ScarecrowOutbox(
+            outboxDirectory: root.appendingPathComponent("outbox"),
+            transport: cloud,
+            nearbySender: nearby,
+            autoPublish: false)
+        try await outbox.start()
+        let sessionID = "00000000-0000-4000-8000-0000000000e1"
+        _ = try await outbox.journalPackage(
+            sessionID: sessionID, createdAt: Date(), audioSourceURL: source)
+
+        do {
+            _ = try await outbox.deliver(sessionID: sessionID)
+            XCTFail("terminal nearby rejection must be returned")
+        } catch let error as ScarecrowNearbyError {
+            XCTAssertEqual(error, .terminalContentInvalid("fixture content invalid"))
+        }
+
+        XCTAssertEqual(nearby.attempts, 1)
+        XCTAssertTrue(cloud.saved.isEmpty)
+        XCTAssertTrue(outbox.hasRetainedBytes(for: sessionID))
+        let package = await outbox.package(for: sessionID)
+        XCTAssertEqual(package?.state, .failed)
+        XCTAssertEqual(package?.failureDisposition, .contentInvalid)
+        let pending = await outbox.pendingPackages()
+        XCTAssertTrue(pending.isEmpty)
     }
 
     func testAcknowledgementJournalIsDurableBeforePurgingPackageBytes() async throws {

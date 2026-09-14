@@ -372,7 +372,7 @@ final class ScarecrowSharedTests: XCTestCase {
             createdAt: Date(timeIntervalSince1970: 1),
             audioByteCount: 1,
             audioSHA256: String(repeating: "a", count: 64),
-            eventsFileName: "events.jsonl",
+            eventsFileName: "iphone_events.jsonl",
             eventsByteCount: 1,
             eventsSHA256: String(repeating: "b", count: 64),
             manifestDigest: String(repeating: "c", count: 64))
@@ -631,6 +631,45 @@ final class ScarecrowSharedTests: XCTestCase {
         ])
     }
 
+    func testLegacyProjectionKeepsCanonicalIdentitySeparate() throws {
+        let started = Date(timeIntervalSince1970: 1_000)
+        let asset = ScarecrowEventsAsset(events: [
+            .lifecycle(event: "recording_started", timestamp: started, id: "start"),
+            .context(text: "Weekly sync", key: "recording_name", timestamp: started, id: "title"),
+            .transcriptSegment(
+                text: "hello phone",
+                rangeStartMilliseconds: 1_000,
+                rangeEndMilliseconds: 4_500,
+                captureOffsetMilliseconds: 1_000,
+                commitSequence: 1,
+                timestamp: started,
+                id: "speech"),
+            .speakerHint(label: "SPEAKER_00", name: "Ada", timestamp: started, id: "hint"),
+            .lifecycle(
+                event: "transcript_coverage_gap",
+                metadata: [
+                    ScarecrowEventMetadataKey.rangeStartMilliseconds: "4500",
+                    ScarecrowEventMetadataKey.rangeEndMilliseconds: "6000",
+                ],
+                timestamp: started,
+                id: "gap"),
+            .lifecycle(event: "recording_stopped", timestamp: started, id: "stop"),
+        ])
+        let canonical = try asset.canonicalJSONLData()
+        let legacy = try asset.legacyTranscriptJSONL(sessionDirectory: "2026-08-24_phone")
+        let rows = try legacy.split(separator: 0x0A).filter { !$0.isEmpty }.map {
+            try JSONSerialization.jsonObject(with: Data($0)) as! [String: Any]
+        }
+
+        XCTAssertNotEqual(canonical, legacy)
+        XCTAssertTrue(rows.contains { $0["type"] as? String == "session_start" })
+        XCTAssertTrue(rows.contains { ($0["source"] as? String) == "mic" })
+        XCTAssertFalse(rows.contains { ($0["tag"] as? String) == "SPEAKERS" })
+        XCTAssertTrue(rows.contains { ($0["text"] as? String) == "Phone speaker hint: Ada" })
+        XCTAssertTrue(rows.contains { ($0["text"] as? String) == "Transcript coverage unavailable from 4500ms to 6000ms." })
+        XCTAssertTrue(rows.contains { $0["type"] as? String == "session_metrics" && ($0["elapsed"] as? Int) == 6 })
+    }
+
     func testEventDecoderImportsLegacyRowsSkipsUnknownKindsAndKeepsFixedCounts() throws {
         let legacy = #"{"schema_version":1,"text":"hello","type":"transcript"}"#
         let future = #"{"id":"future-1","kind":"future_annotation","timestamp":"1970-01-01T00:00:00Z"}"#
@@ -694,7 +733,7 @@ final class ScarecrowSharedTests: XCTestCase {
 
         let manifestURL = directory.appendingPathComponent("manifest.json")
         let audioURL = directory.appendingPathComponent("audio.wav")
-        let eventsURL = directory.appendingPathComponent("events.jsonl")
+        let eventsURL = directory.appendingPathComponent("iphone_events.jsonl")
         let receiptURL = directory.appendingPathComponent("phone_import.json")
 
         try Data("manifest".utf8).write(to: manifestURL)
@@ -777,7 +816,7 @@ final class ScarecrowSharedTests: XCTestCase {
             .note(text: "Test Note", timestamp: Date(timeIntervalSince1970: 0), id: "n1")
         ])
         let eventsData = try eventAsset.canonicalJSONLData()
-        let eventsURL = directory.appendingPathComponent("events.jsonl")
+        let eventsURL = directory.appendingPathComponent("iphone_events.jsonl")
         try eventsData.write(to: eventsURL)
         let eventsDigest = try eventAsset.sha256()
 
@@ -894,7 +933,7 @@ final class ScarecrowSharedTests: XCTestCase {
                 .note(text: "Note for \(sessionID)", timestamp: Date(timeIntervalSince1970: 0))
             ])
             let eventsData = try eventsAsset.canonicalJSONLData()
-            let eventsURL = sessDir.appendingPathComponent("events.jsonl")
+            let eventsURL = sessDir.appendingPathComponent("iphone_events.jsonl")
             try eventsData.write(to: eventsURL)
             let eventsSHA = try eventsAsset.sha256()
 
@@ -1324,7 +1363,7 @@ final class ScarecrowSharedTests: XCTestCase {
             audioFileName: "audio.wav",
             audioByteCount: 32000,
             audioSHA256: String(repeating: "a", count: 64),
-            eventsFileName: "events.jsonl",
+            eventsFileName: "iphone_events.jsonl",
             eventsByteCount: 128,
             eventsSHA256: String(repeating: "e", count: 64),
             manifestDigest: String(repeating: "m", count: 64),

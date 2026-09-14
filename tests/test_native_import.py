@@ -71,6 +71,9 @@ def test_import_commits_timestamp_session_receipt_marker_and_atomic_index(
     assert result.disposition is TerminalDisposition.IMPORTED
     assert result.session_dir == recordings / _canonical_name(package)
     assert (result.session_dir / "audio.wav").exists()
+    assert (
+        result.session_dir / "iphone_events.jsonl"
+    ).read_bytes() == package.events_path.read_bytes()  # type: ignore[union-attr]
     assert (result.session_dir / "transcript.jsonl").exists()
     receipt = json.loads((result.session_dir / "phone_import.json").read_text())
     assert receipt["session_id"] == "phone-uuid-1"
@@ -177,8 +180,8 @@ def test_import_rejects_unbounded_annotation_source_ids(
         events_bytes=package.events_path.stat().st_size,
     )
 
-    with pytest.raises(NativeImportError, match="invalid annotation source ID"):
-        NativeImportStore(tmp_path / "recordings").import_package(package)
+    result = NativeImportStore(tmp_path / "recordings").import_package(package)
+    assert result.disposition is TerminalDisposition.QUARANTINED
 
 
 def test_duplicate_replay_is_idempotent_and_digest_collision_is_quarantined(
@@ -238,10 +241,195 @@ def test_asset_mismatch_never_becomes_canonical(tmp_path: Path) -> None:
     package = _package(tmp_path)
     bad = PhonePackage(**{**package.__dict__, "audio_sha256": "0" * 64})
 
-    with pytest.raises(NativeImportError, match="does not match"):
-        store.import_package(bad)
+    result = store.import_package(bad)
+    assert result.disposition is TerminalDisposition.QUARANTINED
 
     assert not (store.recordings_dir / _canonical_name(package)).exists()
+
+
+def test_import_keeps_canonical_events_and_projects_legacy_consumers(
+    tmp_path: Path,
+) -> None:
+    package = _package(tmp_path)
+    assert package.events_path is not None
+    rows = [
+        {
+            "id": "start",
+            "kind": "lifecycle",
+            "lifecycle_event": "recording_started",
+            "timestamp": "2026-08-24T01:02:03Z",
+        },
+        {
+            "id": "name",
+            "kind": "context",
+            "metadata": {"key": "recording_name"},
+            "text": "Weekly sync",
+            "timestamp": "2026-08-24T01:02:04Z",
+        },
+        {
+            "id": "speech",
+            "kind": "transcript_segment",
+            "metadata": {"range_start_ms": "1000", "range_end_ms": "4500"},
+            "text": "hello phone",
+            "timestamp": "2026-08-24T01:02:05Z",
+        },
+        {
+            "id": "hint",
+            "kind": "speaker_hint",
+            "speaker_label": "SPEAKER_00",
+            "speaker_name": "Ada",
+            "timestamp": "2026-08-24T01:02:06Z",
+        },
+        {
+            "id": "gap",
+            "kind": "lifecycle",
+            "lifecycle_event": "transcript_coverage_gap",
+            "metadata": {"range_start_ms": "4500", "range_end_ms": "6000"},
+            "timestamp": "2026-08-24T01:02:06Z",
+        },
+        {
+            "id": "end",
+            "kind": "lifecycle",
+            "lifecycle_event": "recording_stopped",
+            "timestamp": "2026-08-24T01:02:07Z",
+        },
+    ]
+    package.events_path.write_bytes(b"".join(_canonical_row(row) for row in rows))
+    package = replace(
+        package,
+        events_sha256=_digest(package.events_path),
+        events_bytes=package.events_path.stat().st_size,
+    )
+
+    result = NativeImportStore(tmp_path / "recordings").import_package(package)
+
+    assert result.disposition is TerminalDisposition.IMPORTED
+    assert result.session_dir is not None
+    assert (
+        result.session_dir / "iphone_events.jsonl"
+    ).read_bytes() == package.events_path.read_bytes()
+    projected = [
+        json.loads(line)
+        for line in (result.session_dir / "transcript.jsonl").read_text().splitlines()
+    ]
+    assert {event["type"] for event in projected} >= {
+        "session_start",
+        "session_end",
+        "session_renamed",
+        "transcript",
+        "session_metrics",
+    }
+    assert (
+        next(event for event in projected if event["type"] == "transcript")["source"]
+        == "mic"
+    )
+    assert not any(event.get("tag") == "SPEAKERS" for event in projected)
+    assert any(event.get("text") == "Phone speaker hint: Ada" for event in projected)
+    assert any(
+        event.get("text") == "Transcript coverage unavailable from 4500ms to 6000ms."
+        for event in projected
+    )
+    assert (
+        next(event for event in projected if event["type"] == "session_metrics")[
+            "elapsed"
+        ]
+        == 6
+    )
+
+
+def test_conflicting_annotation_source_is_terminally_quarantined(
+    tmp_path: Path,
+) -> None:
+    package = _package(tmp_path)
+    assert package.events_path is not None
+    rows = [
+        {
+            "id": "one",
+            "kind": "note",
+            "metadata": {"annotation_source_id": "shared"},
+            "text": "first",
+            "timestamp": "2026-08-24T01:02:03Z",
+        },
+        {
+            "id": "two",
+            "kind": "note",
+            "metadata": {"annotation_source_id": "shared"},
+            "text": "conflict",
+            "timestamp": "2026-08-24T01:02:04Z",
+        },
+    ]
+    package.events_path.write_bytes(b"".join(_canonical_row(row) for row in rows))
+    package = replace(
+        package,
+        events_sha256=_digest(package.events_path),
+        events_bytes=package.events_path.stat().st_size,
+    )
+
+    result = NativeImportStore(tmp_path / "recordings").import_package(package)
+
+    assert result.disposition is TerminalDisposition.QUARANTINED
+
+
+@pytest.mark.parametrize(
+    ("row_update", "reason"),
+    [
+        ({"text": "   "}, "invalid annotation text"),
+        ({"tag": "SPEAKERS"}, "invalid annotation tag"),
+    ],
+)
+def test_invalid_source_annotation_content_is_terminally_quarantined(
+    tmp_path: Path, row_update: dict[str, object], reason: str
+) -> None:
+    package = _package(tmp_path)
+    assert package.events_path is not None
+    row: dict[str, object] = {
+        "id": "note-1",
+        "kind": "note",
+        "text": "valid note",
+        "timestamp": "2026-08-24T01:02:03Z",
+    }
+    row.update(row_update)
+    package.events_path.write_bytes(_canonical_row(row))
+    package = replace(
+        package,
+        events_sha256=_digest(package.events_path),
+        events_bytes=package.events_path.stat().st_size,
+    )
+
+    result = NativeImportStore(tmp_path / "recordings").import_package(package)
+
+    assert result.disposition is TerminalDisposition.QUARANTINED
+    assert reason in (result.reason or "")
+
+
+def test_replay_receipt_io_error_is_retryable_without_quarantine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = NativeImportStore(tmp_path / "recordings")
+    package = _package(tmp_path)
+    session_dir = store.import_package(package).session_dir
+    assert session_dir is not None
+    original = Path.read_text
+
+    def fail_receipt_read(path: Path, *args: object, **kwargs: object) -> str:
+        if path.name == "phone_import.json":
+            raise OSError("transient read failure")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fail_receipt_read)
+
+    with pytest.raises(OSError, match="transient read failure"):
+        store.import_package(package)
+    assert not store.quarantine_dir.exists()
+
+
+def _canonical_row(value: dict[str, object]) -> bytes:
+    return (
+        json.dumps(
+            value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode()
+        + b"\n"
+    )
 
 
 def test_same_manifest_digest_with_changed_asset_identity_is_quarantined(

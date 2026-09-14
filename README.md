@@ -446,6 +446,10 @@ context, tasks, speaker hints, lifecycle events), deterministic `phone_import.js
 receipts, durable cursor persistence, and protocol-backed sync and upload seams.
 The contract requires no manual session ID, latest-only pointer, or query index,
 and accepts multiple pending packages while preserving legacy-package compatibility.
+Phone-originated event bytes are retained verbatim as `iphone_events.jsonl`.
+Mac consumers receive a deterministic, one-way `transcript.jsonl` compatibility
+projection; that view never becomes receipt or replay identity. A terminal Mac
+content rejection retains phone bytes and never falls through to CloudKit retry.
 The project predeclares synchronized Shared, iOS, Mac, and matching test folders
 so app lanes do not edit the project file. The shared contract performs no Apple-side
 writes without entitlements.

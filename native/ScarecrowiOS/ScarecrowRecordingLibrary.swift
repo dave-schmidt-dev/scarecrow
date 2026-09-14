@@ -343,6 +343,20 @@ public actor ScarecrowRecordingLibrary {
         try saveJournal()
     }
 
+    /// Preserve local bytes but remove every delivery retry route after the
+    /// paired Mac has durably classified the package content as invalid.
+    public func markTerminalDeliveryFailure(sessionID: String, error: String) throws {
+        guard var record = records[sessionID] else {
+            throw ScarecrowRecordingLibraryError.recordingNotFound(sessionID)
+        }
+        record.transferState = .needsRetry
+        record.lastTransferError = error
+        record.isQuarantined = true
+        record.updatedAt = Date()
+        records[sessionID] = record
+        try saveJournal()
+    }
+
     public func acknowledgeMacPresence(sessionID: String) throws {
         guard var record = records[sessionID] else {
             throw ScarecrowRecordingLibraryError.recordingNotFound(sessionID)
@@ -548,7 +562,7 @@ public actor ScarecrowRecordingLibrary {
 
     private func eventSidecarURL(for sessionID: String) -> URL {
         assetsDirectory.appendingPathComponent(sessionID, isDirectory: true)
-            .appendingPathComponent("events.jsonl")
+            .appendingPathComponent("iphone_events.jsonl")
     }
 
     private func attachEventSidecar(
@@ -565,16 +579,16 @@ public actor ScarecrowRecordingLibrary {
                   record.eventsSHA256 == digest else {
                 throw ScarecrowRecordingLibraryError.corruptAsset(sessionID)
             }
-            let existingURL = directory.appendingPathComponent("events.jsonl")
+            let existingURL = directory.appendingPathComponent("iphone_events.jsonl")
             guard Self.matchesExpectedEventSidecar(dataAt: existingURL, record: record) else {
                 record.isEventSidecarUnavailable = true
                 throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID)
             }
             return
         }
-        let targetURL = directory.appendingPathComponent("events.jsonl")
+        let targetURL = directory.appendingPathComponent("iphone_events.jsonl")
         try data.write(to: targetURL, options: .atomic)
-        record.eventsFileName = "events.jsonl"
+        record.eventsFileName = "iphone_events.jsonl"
         record.eventsByteCount = expectedCount
         record.eventsSHA256 = digest
         guard Self.matchesExpectedEventSidecar(dataAt: targetURL, record: record) else {
@@ -595,13 +609,13 @@ public actor ScarecrowRecordingLibrary {
         from directory: URL
     ) throws {
         guard !existing.isQuarantined,
-              source.eventsFileName == "events.jsonl",
+              source.eventsFileName == "iphone_events.jsonl",
               let expectedCount = source.eventsByteCount,
               let expectedDigest = source.eventsSHA256,
               existing.audioByteCount == source.audioByteCount,
               existing.audioSHA256 == source.audioSHA256 else { return }
         let sourceURL = directory.appendingPathComponent(source.sessionID, isDirectory: true)
-            .appendingPathComponent("events.jsonl")
+            .appendingPathComponent("iphone_events.jsonl")
         guard let bytes = try? Data(contentsOf: sourceURL, options: .mappedIfSafe),
               Self.matches(data: bytes, byteCount: expectedCount, sha256: expectedDigest) else { return }
         if existing.hasExpectedEventSidecar {
@@ -621,7 +635,7 @@ public actor ScarecrowRecordingLibrary {
         guard !FileManager.default.fileExists(atPath: targetURL.path) else { return }
         try bytes.write(to: targetURL, options: .atomic)
         var adopted = existing
-        adopted.eventsFileName = "events.jsonl"
+        adopted.eventsFileName = "iphone_events.jsonl"
         adopted.eventsByteCount = expectedCount
         adopted.eventsSHA256 = expectedDigest
         adopted.isEventSidecarUnavailable = false
@@ -713,7 +727,7 @@ private extension ScarecrowRecordingLibraryRecord {
     }
 
     var hasValidEventSidecarMetadata: Bool {
-        eventsFileName == "events.jsonl" &&
+        eventsFileName == "iphone_events.jsonl" &&
             eventsByteCount != nil &&
             eventsByteCount! >= 0 &&
             eventsSHA256?.count == 64 &&

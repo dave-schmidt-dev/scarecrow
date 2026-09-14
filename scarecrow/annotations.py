@@ -57,7 +57,9 @@ def project_annotations(events: Iterable[Mapping[str, object]]) -> list[dict]:
             is_valid_create = (
                 stable_id is not None
                 and isinstance(event.get("tag"), str)
+                and bool(event["tag"].strip())
                 and isinstance(event.get("text"), str)
+                and bool(event["text"].strip())
             )
             if not is_valid_create:
                 _diagnostic("malformed annotation create")
@@ -89,7 +91,7 @@ def project_annotations(events: Iterable[Mapping[str, object]]) -> list[dict]:
             continue
         if event_type == UPDATE_EVENT:
             text = event.get("text")
-            if not isinstance(text, str):
+            if not isinstance(text, str) or not text.strip():
                 _diagnostic("annotation update text is invalid")
                 continue
             original = dict(projected[index])

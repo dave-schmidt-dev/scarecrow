@@ -31,6 +31,18 @@ class NativeImportError(RuntimeError):
     """A phone package could not be committed without risking data loss."""
 
 
+class NativeImportContentError(NativeImportError):
+    """Terminal invalid package content that is safe to acknowledge once quarantined."""
+
+    disposition = "content-invalid"
+
+
+class NativeImportRetryableIOError(NativeImportError):
+    """Retryable storage failure that must not advance transport state."""
+
+    disposition = "retryable-io"
+
+
 class ChangeKind(StrEnum):
     """Cloud-zone change classes relevant to the Mac receiver."""
 
@@ -106,6 +118,8 @@ _TIMING_METADATA_KEYS = frozenset(
     {"range_start_ms", "range_end_ms", "capture_offset_ms", "commit_sequence"}
 )
 _SOURCE_ID_KEYS = ("annotation_source_id", "source_id", "source")
+CANONICAL_EVENTS_NAME = "iphone_events.jsonl"
+LEGACY_TRANSCRIPT_NAME = "transcript.jsonl"
 
 
 def _canonical_event_json(data: object) -> bytes:
@@ -127,7 +141,9 @@ def _validate_event_metadata(event: dict[str, object], number: int) -> None:
     """Reject malformed metadata before a known row reaches projection."""
     metadata = event.get("metadata")
     if metadata is not None and not isinstance(metadata, dict):
-        raise NativeImportError(f"events line {number} metadata is not an object")
+        raise NativeImportContentError(
+            f"events line {number} metadata is not an object"
+        )
 
     values: dict[str, object] = dict(event)
     if isinstance(metadata, dict):
@@ -137,11 +153,11 @@ def _validate_event_metadata(event: dict[str, object], number: int) -> None:
         if value is None:
             continue
         if not isinstance(value, str) or not value.isascii() or not value.isdecimal():
-            raise NativeImportError(f"events line {number} has invalid {key}")
+            raise NativeImportContentError(f"events line {number} has invalid {key}")
     start = values.get("range_start_ms")
     end = values.get("range_end_ms")
     if isinstance(start, str) and isinstance(end, str) and int(start) > int(end):
-        raise NativeImportError(
+        raise NativeImportContentError(
             f"events line {number} has an invalid millisecond range"
         )
     for key in _SOURCE_ID_KEYS:
@@ -149,12 +165,12 @@ def _validate_event_metadata(event: dict[str, object], number: int) -> None:
         if value is None:
             continue
         if not isinstance(value, str):
-            raise NativeImportError(
+            raise NativeImportContentError(
                 f"events line {number} has invalid annotation source ID"
             )
         normalized = value.strip()
         if not normalized or len(normalized) > 128:
-            raise NativeImportError(
+            raise NativeImportContentError(
                 f"events line {number} has invalid annotation source ID"
             )
 
@@ -201,7 +217,15 @@ class NativeImportStore:
 
     def import_package(self, package: PhonePackage) -> ImportResult:
         """Validate and atomically expose *package*, or quarantine a collision."""
-        self._validate_identity(package)
+        try:
+            self._validate_identity(package)
+        except NativeImportContentError as exc:
+            # The session identity is checked before it is ever interpolated
+            # into a directory name. Unsafe identities cannot be quarantined
+            # on disk, but are still a terminal disposition for the caller.
+            if self._SAFE_ID.fullmatch(package.session_id):
+                return self._quarantine(package, str(exc))
+            return ImportResult(TerminalDisposition.QUARANTINED, None, str(exc))
         self.recordings_dir.mkdir(parents=True, exist_ok=True)
         with self._root_lock():
             return self._import_package_locked(package)
@@ -225,7 +249,11 @@ class NativeImportStore:
                         exact_replay = self._receipt_matches(
                             receipt, package, session_dir
                         )
-                    except (OSError, json.JSONDecodeError, AttributeError):
+                    except FileNotFoundError:
+                        exact_replay = False
+                    except OSError:
+                        raise
+                    except (json.JSONDecodeError, AttributeError):
                         exact_replay = False
                     if exact_replay:
                         return ImportResult(TerminalDisposition.DUPLICATE, session_dir)
@@ -240,7 +268,11 @@ class NativeImportStore:
                     (destination / "phone_import.json").read_text(encoding="utf-8")
                 )
                 exact_replay = self._receipt_matches(receipt, package, destination)
-            except (OSError, json.JSONDecodeError, AttributeError):
+            except FileNotFoundError:
+                exact_replay = False
+            except OSError:
+                raise
+            except (json.JSONDecodeError, AttributeError):
                 exact_replay = False
             if exact_replay:
                 index[package.session_id] = self._index_entry(package, destination)
@@ -259,20 +291,30 @@ class NativeImportStore:
             if package.events_path is not None:
                 assert package.events_sha256 is not None
                 assert package.events_bytes is not None
+                canonical_events = stage / CANONICAL_EVENTS_NAME
                 self._copy_and_verify(
                     package.events_path,
-                    stage / "transcript.jsonl",
+                    canonical_events,
                     package.events_sha256,
                     package.events_bytes,
                 )
-                self._validate_jsonl(stage / "transcript.jsonl")
+                events = self._validate_jsonl(canonical_events)
+                self._write_legacy_projection(
+                    stage / LEGACY_TRANSCRIPT_NAME, events, destination.name
+                )
             else:
-                (stage / "transcript.jsonl").write_text("", encoding="utf-8")
+                canonical_events = stage / CANONICAL_EVENTS_NAME
+                with canonical_events.open("wb") as handle:
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                self._write_legacy_projection(
+                    stage / LEGACY_TRANSCRIPT_NAME, [], destination.name
+                )
 
             receipt = {
                 "audio_byte_count": package.audio_bytes,
                 "audio_sha256": package.audio_sha256,
-                "event_counts": self._event_counts(stage / "transcript.jsonl"),
+                "event_counts": self._event_counts(stage / CANONICAL_EVENTS_NAME),
                 "imported_at": datetime.now(UTC)
                 .replace(microsecond=0)
                 .isoformat()
@@ -301,10 +343,10 @@ class NativeImportStore:
             _atomic_json(self.index_path, index)
             _fsync_directory(self.recordings_dir)
             return ImportResult(TerminalDisposition.IMPORTED, destination)
-        except Exception:
+        except NativeImportContentError as exc:
             if stage.exists():
-                self._quarantine_stage(package, stage, "validation or commit failed")
-            raise
+                return self._quarantine_stage(package, stage, str(exc))
+            return self._quarantine(package, str(exc))
 
     def mark_processing_complete(
         self, session_dir: Path, pending_decisions: Iterable[str]
@@ -417,30 +459,34 @@ class NativeImportStore:
             or _sha256(audio) != package.audio_sha256
         ):
             return False
-        transcript = destination / "transcript.jsonl"
+        canonical_events = destination / CANONICAL_EVENTS_NAME
         if package.events_path is None:
-            return transcript.stat().st_size == 0
+            return canonical_events.stat().st_size == 0
         assert package.events_bytes is not None
         assert package.events_sha256 is not None
         return (
-            transcript.stat().st_size == package.events_bytes
-            and _sha256(transcript) == package.events_sha256
+            canonical_events.stat().st_size == package.events_bytes
+            and _sha256(canonical_events) == package.events_sha256
         )
 
     def _validate_identity(self, package: PhonePackage) -> None:
         if not self._SAFE_ID.fullmatch(package.session_id):
-            raise NativeImportError("unsafe phone session identity")
+            raise NativeImportContentError("unsafe phone session identity")
         if not re.fullmatch(r"[0-9a-f]{64}", package.manifest_digest):
-            raise NativeImportError("invalid manifest digest")
+            raise NativeImportContentError("invalid manifest digest")
         if package.events_path is None != (package.events_sha256 is None):
-            raise NativeImportError("events path and digest must appear together")
+            raise NativeImportContentError(
+                "events path and digest must appear together"
+            )
         if package.events_path is None != (package.events_bytes is None):
-            raise NativeImportError("events path and byte count must appear together")
+            raise NativeImportContentError(
+                "events path and byte count must appear together"
+            )
 
     @staticmethod
     def _copy_and_verify(source: Path, target: Path, digest: str, size: int) -> None:
         if size <= 0 or not re.fullmatch(r"[0-9a-f]{64}", digest):
-            raise NativeImportError("asset identity is invalid")
+            raise NativeImportContentError("asset identity is invalid")
         with source.open("rb") as src, target.open("wb") as dst:
             shutil.copyfileobj(src, dst, length=1024 * 1024)
             dst.flush()
@@ -448,20 +494,25 @@ class NativeImportStore:
         actual_size = target.stat().st_size
         actual_digest = _sha256(target)
         if actual_size != size or actual_digest != digest:
-            raise NativeImportError("staged asset does not match its manifest")
+            raise NativeImportContentError("staged asset does not match its manifest")
 
     @staticmethod
-    def _validate_jsonl(path: Path) -> None:
+    def _validate_jsonl(path: Path) -> list[dict[str, object]]:
+        """Validate canonical source bytes without re-encoding them."""
+        events: list[dict[str, object]] = []
+        annotation_rows: dict[str, bytes] = {}
         with path.open(encoding="utf-8") as handle:
             for number, line in enumerate(handle, start=1):
                 try:
                     value = json.loads(line)
                 except json.JSONDecodeError as exc:
-                    raise NativeImportError(
+                    raise NativeImportContentError(
                         f"events line {number} is not JSON"
                     ) from exc
                 if not isinstance(value, dict):
-                    raise NativeImportError(f"events line {number} is not an object")
+                    raise NativeImportContentError(
+                        f"events line {number} is not an object"
+                    )
                 kind = _known_event_kind(value.get("kind", value.get("type")))
                 # An unknown future kind is syntactically durable input.  Keep
                 # it in the immutable transcript but do not project or count it.
@@ -473,9 +524,200 @@ class NativeImportStore:
                 legacy_canonical = _canonical_json(value)
                 actual = line.rstrip("\n").encode("utf-8")
                 if actual not in {canonical, legacy_canonical}:
-                    raise NativeImportError(
+                    raise NativeImportContentError(
                         f"events line {number} is not canonical JSON"
                     )
+                if kind in {"note", "context", "task"}:
+                    metadata = value.get("metadata")
+                    source = (
+                        metadata.get("annotation_source_id")
+                        if isinstance(metadata, dict)
+                        else None
+                    )
+                    identity = source if isinstance(source, str) else value.get("id")
+                    if (
+                        not isinstance(identity, str)
+                        or not identity.strip()
+                        or len(identity.strip()) > 128
+                    ):
+                        raise NativeImportContentError(
+                            f"events line {number} has invalid annotation source ID"
+                        )
+                    stable_id = identity.strip()
+                    text = value.get("text")
+                    if not isinstance(text, str) or not text.strip():
+                        raise NativeImportContentError(
+                            f"events line {number} has invalid annotation text"
+                        )
+                    tag = value.get("tag")
+                    expected_tag = {
+                        "note": "NOTE",
+                        "context": "CONTEXT",
+                        "task": "TASK",
+                    }[kind]
+                    if tag is not None and tag != expected_tag:
+                        raise NativeImportContentError(
+                            f"events line {number} has invalid annotation tag"
+                        )
+                    prior = annotation_rows.get(stable_id)
+                    if prior is not None:
+                        if prior != actual:
+                            raise NativeImportContentError(
+                                f"events line {number} conflicts with annotation "
+                                f"{stable_id}"
+                            )
+                        continue
+                    annotation_rows[stable_id] = actual
+                events.append(value)
+        return events
+
+    @staticmethod
+    def _write_legacy_projection(
+        path: Path, events: Iterable[dict[str, object]], session_dir: str
+    ) -> None:
+        """Materialize a deterministic legacy view without touching source bytes."""
+        projected: list[dict[str, object]] = []
+        max_elapsed = 0
+        word_count = 0
+
+        def elapsed(event: dict[str, object]) -> int:
+            metadata = event.get("metadata")
+            values = metadata if isinstance(metadata, dict) else {}
+            raw = values.get("range_start_ms", values.get("capture_offset_ms", 0))
+            return int(raw) // 1000 if isinstance(raw, str) and raw.isdecimal() else 0
+
+        def timestamp(event: dict[str, object]) -> str:
+            value = event.get("timestamp")
+            return value if isinstance(value, str) else "1970-01-01T00:00:00Z"
+
+        def end_elapsed(event: dict[str, object], start: int) -> int:
+            metadata = event.get("metadata")
+            values = metadata if isinstance(metadata, dict) else {}
+            raw = values.get("range_end_ms")
+            return (
+                max(start, int(raw) // 1000)
+                if isinstance(raw, str) and raw.isdecimal()
+                else start
+            )
+
+        for event in events:
+            kind = _known_event_kind(event.get("kind", event.get("type")))
+            at = elapsed(event)
+            max_elapsed = max(max_elapsed, end_elapsed(event, at))
+            when = timestamp(event)
+            text = event.get("text")
+            if kind == "lifecycle":
+                lifecycle = event.get("lifecycle_event")
+                if lifecycle == "recording_started":
+                    projected.append(
+                        {
+                            "type": "session_start",
+                            "schema_version": 1,
+                            "timestamp": when,
+                            "session_dir": session_dir,
+                        }
+                    )
+                elif lifecycle == "recording_stopped":
+                    projected.append({"type": "session_end", "timestamp": when})
+                elif lifecycle == "transcript_coverage_gap":
+                    metadata = event.get("metadata")
+                    values = metadata if isinstance(metadata, dict) else {}
+                    start = values.get("range_start_ms", "unknown")
+                    end = values.get("range_end_ms", "unknown")
+                    projected.append(
+                        {
+                            "type": "note",
+                            "tag": "NOTE",
+                            "elapsed": at,
+                            "timestamp": when,
+                            "text": (
+                                "Transcript coverage unavailable from "
+                                f"{start}ms to {end}ms."
+                            ),
+                        }
+                    )
+                continue
+            if kind == "transcript_segment" and isinstance(text, str) and text.strip():
+                text = text.strip()
+                word_count += len(text.split())
+                projected.append(
+                    {
+                        "type": "transcript",
+                        "elapsed": at,
+                        "timestamp": when,
+                        "text": text,
+                        "source": "mic",
+                    }
+                )
+            elif (
+                kind in {"note", "context", "task"}
+                and isinstance(text, str)
+                and text.strip()
+            ):
+                text = text.strip()
+                metadata = event.get("metadata")
+                values = metadata if isinstance(metadata, dict) else {}
+                if kind == "context" and values.get("key") == "recording_name":
+                    slug = re.sub(
+                        r"-+",
+                        "-",
+                        re.sub(r"[^a-z0-9-]", "", text.lower().replace(" ", "-")),
+                    ).strip("-")[:60]
+                    if slug:
+                        projected.append(
+                            {
+                                "type": "session_renamed",
+                                "timestamp": when,
+                                "name": text,
+                                "slug": slug,
+                                "session_dir": session_dir,
+                            }
+                        )
+                    continue
+                tag = {"note": "NOTE", "context": "CONTEXT", "task": "TASK"}[kind]
+                annotation_id = values.get("annotation_source_id", event.get("id"))
+                annotation = (
+                    annotation_id.strip() if isinstance(annotation_id, str) else ""
+                )
+                row: dict[str, object] = {
+                    "type": "note",
+                    "tag": tag,
+                    "elapsed": at,
+                    "timestamp": when,
+                    "text": text,
+                }
+                if annotation:
+                    row["annotation_id"] = annotation[:128]
+                projected.append(row)
+            elif kind == "speaker_hint":
+                name = event.get("speaker_name")
+                if (
+                    isinstance(name, str)
+                    and name.strip()
+                    and all(c not in name for c in "\n\r:")
+                ):
+                    projected.append(
+                        {
+                            "type": "note",
+                            "tag": "NOTE",
+                            "elapsed": at,
+                            "timestamp": when,
+                            "text": f"Phone speaker hint: {name.strip()}",
+                        }
+                    )
+        projected.append(
+            {
+                "type": "session_metrics",
+                "elapsed": max_elapsed,
+                "timestamp": "1970-01-01T00:00:00Z",
+                "word_count": word_count,
+            }
+        )
+        with path.open("wb") as handle:
+            for row in projected:
+                handle.write(_canonical_event_json(row) + b"\n")
+            handle.flush()
+            os.fsync(handle.fileno())
 
     @staticmethod
     def _event_counts(path: Path) -> dict[str, int]:

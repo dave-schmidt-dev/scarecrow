@@ -111,6 +111,7 @@ final class ScarecrowImportTests: XCTestCase {
         ).first { $0.lastPathComponent.hasSuffix("_phone") }
         let session = try XCTUnwrap(visible)
         XCTAssertTrue(FileManager.default.fileExists(atPath: session.appendingPathComponent("audio.wav").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: session.appendingPathComponent("iphone_events.jsonl").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: session.appendingPathComponent("transcript.jsonl").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: session.appendingPathComponent("phone_import.json").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: session.appendingPathComponent(".active").path))
@@ -197,7 +198,7 @@ final class ScarecrowImportTests: XCTestCase {
             at: destination.appendingPathComponent(".native-import-index.json")
         )
         try Data("torn-events".utf8).write(
-            to: session.appendingPathComponent("transcript.jsonl")
+            to: session.appendingPathComponent("iphone_events.jsonl")
         )
 
         let replay = try await receiver.receive(
@@ -671,7 +672,7 @@ private struct ImportFixture {
             ),
         ])
         let eventsData = try events.canonicalJSONLData()
-        let eventsURL = directory.appendingPathComponent("events.jsonl")
+        let eventsURL = directory.appendingPathComponent("iphone_events.jsonl")
         try eventsData.write(to: eventsURL)
         let eventsDigest = SHA256.hash(data: eventsData).map { String(format: "%02x", $0) }.joined()
         let made = try SessionManifestDocument.make(

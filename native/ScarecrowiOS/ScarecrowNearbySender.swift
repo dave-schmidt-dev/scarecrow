@@ -492,7 +492,20 @@ public final class ScarecrowNearbySender: ScarecrowNearbySending, @unchecked Sen
 
         onProgress(.init(phase: .acknowledging, message: "Waiting for the Mac's durable receipt", fraction: 0.9))
         let receiptFrame = try await receiveFrame(on: connection, expiresAt: expiresAt, phase: "receipt receive")
-        guard receiptFrame.kind == .receipt, receiptFrame.sequence == sequence + 1 else {
+        guard receiptFrame.sequence == sequence + 1 else {
+            throw ScarecrowNearbyError.invalidFrame("missing exact receipt")
+        }
+        if receiptFrame.kind == .error {
+            let failure = try JSONDecoder().decode(ScarecrowNearbyFailureEnvelope.self, from: receiptFrame.payload)
+            guard failure.sessionID == record.sessionID else { throw ScarecrowNearbyError.wrongSession }
+            switch failure.disposition {
+            case .contentInvalid:
+                throw ScarecrowNearbyError.terminalContentInvalid(failure.message)
+            case .retryableIO:
+                throw ScarecrowNearbyError.timeout("paired Mac retryable failure: \(failure.message)")
+            }
+        }
+        guard receiptFrame.kind == .receipt else {
             throw ScarecrowNearbyError.invalidFrame("missing exact receipt")
         }
         let envelope = try JSONDecoder().decode(ScarecrowNearbyReceiptEnvelope.self, from: receiptFrame.payload)

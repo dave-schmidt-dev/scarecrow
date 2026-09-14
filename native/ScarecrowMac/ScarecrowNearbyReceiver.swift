@@ -443,7 +443,10 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
             let stage = try await committer.createNearbyStagingDirectory()
             transferStage = stage
             let audioURL = stage.appendingPathComponent("audio.wav")
-            let eventsURL = stage.appendingPathComponent("transcript.jsonl")
+            // This is the immutable transport asset. The committer derives
+            // transcript.jsonl only after the byte-identical sidecar is
+            // validated and durably retained.
+            let eventsURL = stage.appendingPathComponent("iphone_events.jsonl")
             let audio = try ScarecrowNearbyStagedWriter(
                 url: audioURL,
                 expectedBytes: header.audioBytes,
@@ -493,7 +496,19 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
                         onProgress: { [onStatus] progress in onStatus(progress.message) })
                     guard committed.disposition != .quarantined,
                           let receipt = committed.receipt else {
-                        throw ScarecrowNearbyError.integrityMismatch
+                        let failure = ScarecrowNearbyFailureEnvelope(
+                            sessionID: header.sessionID,
+                            disposition: .contentInvalid,
+                            message: "The received package failed canonical validation")
+                        try await sendFrame(
+                            .init(kind: .error, sequence: sequence, payload: try encode(failure)),
+                            on: connection,
+                            timeout: ScarecrowNearbyReceiverRuntime.receiptSendTimeout(deadline: &deadline),
+                            timeoutPhase: "terminal failure send")
+                        try? FileManager.default.removeItem(at: stage)
+                        transferStage = nil
+                        onStatus("Direct recording rejected; source bytes retained on iPhone")
+                        return
                     }
                     let receiptData = try receipt.canonicalData()
                     let envelope = ScarecrowNearbyReceiptEnvelope(

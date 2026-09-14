@@ -974,7 +974,7 @@ def test_mac_recording_library_identity_and_non_destructive_actions() -> None:
     assert "id: indexed.sessionID" in app
     assert "hasValidatedMacAsset && isComplete && !isQuarantined" in app
     assert "fileSHA256(audioURL) == receipt.audioSHA256" in app
-    assert "fileSHA256(transcriptURL)" in app
+    assert "fileSHA256(iphoneEventsURL) == expectedDigest" in app
     assert 'case mac = "Mac"' in app
     assert 'case both = "Both"' in app
     assert 'case received = "Received"' in app

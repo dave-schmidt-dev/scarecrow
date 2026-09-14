@@ -473,7 +473,7 @@ public actor ScarecrowMacCanonicalCommitter {
             .appendingPathComponent("data-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: transferStage, withIntermediateDirectories: true)
         let audioURL = transferStage.appendingPathComponent("audio.wav")
-        let eventsURL = transferStage.appendingPathComponent("transcript.jsonl")
+        let eventsURL = transferStage.appendingPathComponent("iphone_events.jsonl")
         do {
             try package.audioData.write(to: audioURL, options: .atomic)
             if let data = package.eventsData { try data.write(to: eventsURL, options: .atomic) }
@@ -580,11 +580,18 @@ public actor ScarecrowMacCanonicalCommitter {
             if let eventsURL = package.eventsURL {
                 try copyVerifiedFile(
                     eventsURL,
-                    to: stage.appendingPathComponent("transcript.jsonl"),
+                    to: stage.appendingPathComponent("iphone_events.jsonl"),
                     bytes: document.eventsBytes!,
                     digest: document.eventsSHA256!)
+                let events = try ScarecrowEventsAsset.decodeCanonicalJSONL(
+                    Data(contentsOf: stage.appendingPathComponent("iphone_events.jsonl"), options: .mappedIfSafe))
+                try events.legacyTranscriptJSONL(sessionDirectory: destination.lastPathComponent)
+                    .write(to: stage.appendingPathComponent("transcript.jsonl"), options: .atomic)
             } else {
-                try Data().write(to: stage.appendingPathComponent("transcript.jsonl"), options: .atomic)
+                try Data().write(to: stage.appendingPathComponent("iphone_events.jsonl"), options: .atomic)
+                try ScarecrowEventsAsset(events: []).legacyTranscriptJSONL(
+                    sessionDirectory: destination.lastPathComponent)
+                    .write(to: stage.appendingPathComponent("transcript.jsonl"), options: .atomic)
             }
             let receipt = PhoneImportReceipt(
                 sessionID: document.sessionID,
@@ -654,7 +661,7 @@ public actor ScarecrowMacCanonicalCommitter {
     }
 
     private func synchronizeCanonicalDirectory(_ directory: URL) throws {
-        for name in ["audio.wav", "transcript.jsonl", "phone_import.json", ".active"] {
+        for name in ["audio.wav", "iphone_events.jsonl", "transcript.jsonl", "phone_import.json", ".active"] {
             let url = directory.appendingPathComponent(name)
             if FileManager.default.fileExists(atPath: url.path) { try durability.synchronizeFile(at: url) }
         }
@@ -712,12 +719,12 @@ public actor ScarecrowMacCanonicalCommitter {
                 digest: document.chunkSHA256)
             if let bytes = document.eventsBytes, let digest = document.eventsSHA256 {
                 try validateFile(
-                    directory.appendingPathComponent("transcript.jsonl"),
+                    directory.appendingPathComponent("iphone_events.jsonl"),
                     bytes: bytes,
                     digest: digest)
             } else {
                 try validateFile(
-                    directory.appendingPathComponent("transcript.jsonl"),
+                    directory.appendingPathComponent("iphone_events.jsonl"),
                     bytes: 0,
                     digest: SHA256.hash(data: Data()).map { String(format: "%02x", $0) }.joined())
             }
@@ -880,7 +887,7 @@ public actor ScarecrowMacCanonicalCommitter {
                let eventsDigest = package.document.eventsSHA256 {
                 try copyVerifiedFile(
                     eventsURL,
-                    to: stage.appendingPathComponent("transcript.jsonl"),
+                    to: stage.appendingPathComponent("iphone_events.jsonl"),
                     bytes: eventsBytes,
                     digest: eventsDigest)
             }
@@ -983,6 +990,7 @@ public actor ScarecrowMacCanonicalPackageReceiver: ScarecrowMacImportReceiving {
         }
         let audioData = try Data(contentsOf: chunkURL, options: .mappedIfSafe)
         var eventsData: Data?
+        var decodedEvents: ScarecrowEventsAsset?
         if let eventsName = document.eventsRecordName {
             guard let events = records.first(where: {
                 $0.recordType == ScarecrowRecordType.sessionEvents.rawValue
@@ -1096,6 +1104,7 @@ public actor ScarecrowMacCanonicalPackageReceiver: ScarecrowMacImportReceiving {
         try validate(data: audioData, bytes: document.chunkBytes, digest: document.chunkSHA256)
 
         var eventsData: Data?
+        var decodedEvents: ScarecrowEventsAsset?
         var eventCounts: [String: Int] = [:]
         if let eventsName = document.eventsRecordName,
            let eventsBytes = document.eventsBytes,
@@ -1108,7 +1117,9 @@ public actor ScarecrowMacCanonicalPackageReceiver: ScarecrowMacImportReceiving {
             }
             let data = try Data(contentsOf: url, options: .mappedIfSafe)
             try validate(data: data, bytes: eventsBytes, digest: eventsDigest)
-            eventCounts = try ScarecrowEventsAsset.decodeCanonicalJSONL(data).eventCounts()
+            let decoded = try ScarecrowEventsAsset.decodeCanonicalJSONL(data)
+            eventCounts = decoded.eventCounts()
+            decodedEvents = decoded
             eventsData = data
         }
 
@@ -1120,10 +1131,13 @@ public actor ScarecrowMacCanonicalPackageReceiver: ScarecrowMacImportReceiving {
         do {
             try audioData.write(to: stage.appendingPathComponent("audio.wav"), options: .atomic)
             if let eventsData {
-                try eventsData.write(to: stage.appendingPathComponent("transcript.jsonl"), options: .atomic)
+                try eventsData.write(to: stage.appendingPathComponent("iphone_events.jsonl"), options: .atomic)
             } else {
-                try Data().write(to: stage.appendingPathComponent("transcript.jsonl"), options: .atomic)
+                try Data().write(to: stage.appendingPathComponent("iphone_events.jsonl"), options: .atomic)
             }
+            try (decodedEvents ?? .init(events: []))
+                .legacyTranscriptJSONL(sessionDirectory: destination.lastPathComponent)
+                .write(to: stage.appendingPathComponent("transcript.jsonl"), options: .atomic)
             let receipt = PhoneImportReceipt(
                 sessionID: sessionID,
                 manifestDigest: manifestDigest,
@@ -1205,7 +1219,7 @@ public actor ScarecrowMacCanonicalPackageReceiver: ScarecrowMacImportReceiving {
     }
 
     private func synchronizeCanonicalDirectory(_ directory: URL) throws {
-        for name in ["audio.wav", "transcript.jsonl", "phone_import.json", ".active"] {
+        for name in ["audio.wav", "iphone_events.jsonl", "transcript.jsonl", "phone_import.json", ".active"] {
             let url = directory.appendingPathComponent(name)
             if FileManager.default.fileExists(atPath: url.path) {
                 try durability.synchronizeFile(at: url)
@@ -1280,12 +1294,12 @@ public actor ScarecrowMacCanonicalPackageReceiver: ScarecrowMacImportReceiving {
                 bytes: document.chunkBytes,
                 digest: document.chunkSHA256
             )
-            let transcriptURL = directory.appendingPathComponent("transcript.jsonl")
-            let transcript = try Data(contentsOf: transcriptURL, options: .mappedIfSafe)
+            let canonicalEventsURL = directory.appendingPathComponent("iphone_events.jsonl")
+            let canonicalEvents = try Data(contentsOf: canonicalEventsURL, options: .mappedIfSafe)
             if let eventsBytes = document.eventsBytes,
                let eventsSHA256 = document.eventsSHA256 {
-                try validate(data: transcript, bytes: eventsBytes, digest: eventsSHA256)
-            } else if !transcript.isEmpty {
+                try validate(data: canonicalEvents, bytes: eventsBytes, digest: eventsSHA256)
+            } else if !canonicalEvents.isEmpty {
                 return nil
             }
             return receipt

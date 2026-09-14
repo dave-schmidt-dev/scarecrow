@@ -367,7 +367,10 @@ public struct ScarecrowRecordingCatalogItem: Equatable, Identifiable, Sendable {
         case .acknowledged: .onMac
         case .failed: .needsRetry
         }
-        enabledActions = record.isMarkedIncomplete ? [] : (record.state == .failed ? [.rename, .editDetails, .shareAudio, .retryToMac] : [.rename, .editDetails, .shareAudio])
+        enabledActions = record.isMarkedIncomplete ? [] : (
+            record.state == .failed && record.failureDisposition != .contentInvalid
+                ? [.rename, .editDetails, .shareAudio, .retryToMac]
+                : [.rename, .editDetails, .shareAudio])
     }
 
     public init(record: ScarecrowRecordingLibraryRecord) {
@@ -1100,7 +1103,9 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         }
 
         await refreshRecordings()
-        guard let failed = recordings.first(where: { $0.state == .failed }) else {
+        guard let failed = recordings.first(where: {
+            $0.state == .failed && $0.enabledActions.contains(.retryToMac)
+        }) else {
             return
         }
         await retryPersistedUpload(sessionID: failed.sessionID)

@@ -28,6 +28,7 @@ public enum ScarecrowEventMetadataKey {
 public enum ScarecrowEventDecodingError: Error, Equatable, Sendable {
     case invalidMetadata(String)
     case invalidAnnotationSourceID
+    case invalidAnnotationText
 }
 
 public struct ScarecrowSessionEvent: Codable, Equatable, Sendable, Identifiable {
@@ -178,6 +179,14 @@ public struct ScarecrowSessionEvent: Codable, Equatable, Sendable, Identifiable 
             projectedMetadata?[key] = sourceID
         }
         try Self.validateTimingMetadata(projectedMetadata)
+        if [.note, .context, .task].contains(kind) {
+            _ = try Self.normalizedAnnotationSourceID(
+                projectedMetadata?[ScarecrowEventMetadataKey.annotationSourceID] ?? id)
+            guard let text = text?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty else {
+                throw ScarecrowEventDecodingError.invalidAnnotationText
+            }
+        }
         return .init(
             id: id,
             kind: kind,
@@ -272,6 +281,109 @@ public struct ScarecrowEventsAsset: Codable, Equatable, Sendable {
     public func sha256() throws -> String {
         let data = try canonicalJSONLData()
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Deterministically projects the immutable phone event sidecar into the
+    /// historical Python transcript schema. This is deliberately one-way: the
+    /// result is a compatibility view, never an asset used for receipt or
+    /// replay identity.
+    public func legacyTranscriptJSONL(sessionDirectory: String) throws -> Data {
+        var rows: [[String: Any]] = []
+        var annotationSources: [String: ScarecrowSessionEvent] = [:]
+        var duration = 0
+        var wordCount = 0
+
+        func elapsed(_ event: ScarecrowSessionEvent) -> Int {
+            let metadata = event.metadata ?? [:]
+            let start = metadata[ScarecrowEventMetadataKey.rangeStartMilliseconds]
+                ?? metadata[ScarecrowEventMetadataKey.captureOffsetMilliseconds]
+            return max(0, (Int(start ?? "0") ?? 0) / 1_000)
+        }
+        func endElapsed(_ event: ScarecrowSessionEvent) -> Int {
+            let metadata = event.metadata ?? [:]
+            return max(elapsed(event), (Int(metadata[ScarecrowEventMetadataKey.rangeEndMilliseconds] ?? "0") ?? 0) / 1_000)
+        }
+        func timestamp(_ event: ScarecrowSessionEvent) -> String {
+            ISO8601DateFormatter().string(from: event.timestamp)
+        }
+        func append(_ row: [String: Any]) throws {
+            rows.append(row)
+        }
+
+        for event in events {
+            let at = elapsed(event)
+            duration = max(duration, endElapsed(event))
+            switch event.kind {
+            case .lifecycle:
+                if event.lifecycleEvent == "recording_started" {
+                    try append(["type": "session_start", "schema_version": 1, "timestamp": timestamp(event), "session_dir": sessionDirectory])
+                } else if event.lifecycleEvent == "recording_stopped" {
+                    try append(["type": "session_end", "timestamp": timestamp(event)])
+                } else if event.lifecycleEvent == "transcript_coverage_gap" {
+                    let metadata = event.metadata ?? [:]
+                    let start = metadata[ScarecrowEventMetadataKey.rangeStartMilliseconds] ?? "unknown"
+                    let end = metadata[ScarecrowEventMetadataKey.rangeEndMilliseconds] ?? "unknown"
+                    try append([
+                        "type": "note",
+                        "tag": "NOTE",
+                        "elapsed": at,
+                        "timestamp": timestamp(event),
+                        "text": "Transcript coverage unavailable from \(start)ms to \(end)ms."
+                    ])
+                }
+            case .transcriptSegment:
+                guard let text = event.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { continue }
+                wordCount += text.split(whereSeparator: { $0.isWhitespace }).count
+                try append(["type": "transcript", "elapsed": at, "timestamp": timestamp(event), "text": text, "source": "mic"])
+            case .note, .context, .task:
+                guard let text = event.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { continue }
+                let rawSource = event.metadata?[ScarecrowEventMetadataKey.annotationSourceID] ?? event.id
+                let source = try ScarecrowSessionEvent.normalizedAnnotationSourceID(rawSource)
+                if let prior = annotationSources[source] {
+                    if prior != event {
+                        throw ScarecrowEventDecodingError.invalidMetadata(
+                            "conflicting annotation source")
+                    }
+                    continue
+                }
+                annotationSources[source] = event
+                if event.kind == .context, event.metadata?["key"] == "recording_name" {
+                    let slug = text.lowercased()
+                        .replacingOccurrences(of: " ", with: "-")
+                        .unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || $0 == "-" }
+                        .map(String.init).joined()
+                    if !slug.isEmpty {
+                        try append(["type": "session_renamed", "timestamp": timestamp(event), "name": text, "slug": slug, "session_dir": sessionDirectory])
+                    }
+                    continue
+                }
+                let tag: String
+                switch event.kind {
+                case .note: tag = "NOTE"
+                case .context: tag = "CONTEXT"
+                case .task: tag = "TASK"
+                default: fatalError("unreachable")
+                }
+                var row: [String: Any] = ["type": "note", "tag": tag, "elapsed": at, "timestamp": timestamp(event), "text": text]
+                row["annotation_id"] = source
+                try append(row)
+            case .speakerHint:
+                guard let name = event.speakerName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !name.isEmpty, !name.contains(":"), !name.contains("\n"), !name.contains("\r") else { continue }
+                try append([
+                    "type": "note",
+                    "tag": "NOTE",
+                    "elapsed": at,
+                    "timestamp": timestamp(event),
+                    "text": "Phone speaker hint: \(name)"
+                ])
+            }
+        }
+        try append(["type": "session_metrics", "elapsed": duration, "timestamp": "1970-01-01T00:00:00Z", "word_count": wordCount])
+        return try rows.reduce(into: Data()) { data, row in
+            data.append(try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys, .withoutEscapingSlashes]))
+            data.append(0x0A)
+        }
     }
 
     private static func canonicalEventData(_ event: ScarecrowSessionEvent) throws -> Data {
@@ -523,6 +635,7 @@ public struct ScarecrowOutboxRecord: Codable, Equatable, Sendable, Identifiable 
     public var retryCount: Int
     public var updatedAt: Date
     public var isMarkedIncomplete: Bool
+    public var failureDisposition: ScarecrowTransferFailureDisposition?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -541,6 +654,7 @@ public struct ScarecrowOutboxRecord: Codable, Equatable, Sendable, Identifiable 
         case retryCount = "retry_count"
         case updatedAt = "updated_at"
         case isMarkedIncomplete = "is_marked_incomplete"
+        case failureDisposition = "failure_disposition"
     }
 
     public init(
@@ -559,7 +673,8 @@ public struct ScarecrowOutboxRecord: Codable, Equatable, Sendable, Identifiable 
         lastError: String? = nil,
         retryCount: Int = 0,
         updatedAt: Date = Date(),
-        isMarkedIncomplete: Bool = false
+        isMarkedIncomplete: Bool = false,
+        failureDisposition: ScarecrowTransferFailureDisposition? = nil
     ) {
         self.id = id ?? sessionID
         self.sessionID = sessionID
@@ -577,5 +692,6 @@ public struct ScarecrowOutboxRecord: Codable, Equatable, Sendable, Identifiable 
         self.retryCount = retryCount
         self.updatedAt = updatedAt
         self.isMarkedIncomplete = isMarkedIncomplete
+        self.failureDisposition = failureDisposition
     }
 }

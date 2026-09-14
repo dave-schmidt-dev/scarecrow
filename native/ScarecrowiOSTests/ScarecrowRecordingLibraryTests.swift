@@ -76,6 +76,17 @@ final class ScarecrowRecordingLibraryTests: XCTestCase {
         XCTAssertFalse(awaitingReceipt.enabledActions.contains(.retryToMac))
     }
 
+    func testTerminalDeliveryFailureHasNoRetryAction() throws {
+        let rejected = record(
+            iPhone: true,
+            mac: false,
+            transfer: .needsRetry,
+            quarantined: true)
+        let resolved = ScarecrowRecordingResolver.resolve(rejected)
+        XCTAssertFalse(resolved.enabledActions.contains(.sendToMac))
+        XCTAssertFalse(resolved.enabledActions.contains(.retryToMac))
+    }
+
     func testResolverDisablesAssetActionsForIncompleteAndQuarantinedRows() {
         for unsafe in [
             record(iPhone: true, mac: false, transfer: .waiting, incomplete: true),
@@ -282,7 +293,7 @@ final class ScarecrowRecordingLibraryTests: XCTestCase {
             audioSourceURL: source,
             eventsAsset: asset)
 
-        XCTAssertEqual(committed.eventsFileName, "events.jsonl")
+        XCTAssertEqual(committed.eventsFileName, "iphone_events.jsonl")
         XCTAssertEqual(committed.eventsByteCount, Int64(expected.count))
         XCTAssertEqual(committed.eventsSHA256, digest(expected))
         let relaunched = ScarecrowRecordingLibrary(libraryDirectory: libraryDirectory)
@@ -306,7 +317,7 @@ final class ScarecrowRecordingLibraryTests: XCTestCase {
         let first = ScarecrowRecordingLibrary(libraryDirectory: libraryDirectory)
         try await first.start()
         _ = try await first.commitLocalRecording(sessionID: sessionID, createdAt: .init(), audioSourceURL: source, eventsAsset: asset)
-        let sidecar = libraryDirectory.appendingPathComponent("Assets/\(sessionID)/events.jsonl")
+        let sidecar = libraryDirectory.appendingPathComponent("Assets/\(sessionID)/iphone_events.jsonl")
         try FileManager.default.removeItem(at: sidecar)
 
         let relaunched = ScarecrowRecordingLibrary(libraryDirectory: libraryDirectory)
@@ -345,7 +356,7 @@ final class ScarecrowRecordingLibraryTests: XCTestCase {
         let first = ScarecrowRecordingLibrary(libraryDirectory: libraryDirectory)
         try await first.start()
         _ = try await first.commitLocalRecording(sessionID: sessionID, createdAt: .init(), audioSourceURL: source, eventsAsset: asset)
-        let sidecar = libraryDirectory.appendingPathComponent("Assets/\(sessionID)/events.jsonl")
+        let sidecar = libraryDirectory.appendingPathComponent("Assets/\(sessionID)/iphone_events.jsonl")
         try FileManager.default.removeItem(at: sidecar)
         let relaunched = ScarecrowRecordingLibrary(libraryDirectory: libraryDirectory)
         try await relaunched.start()
@@ -375,10 +386,10 @@ final class ScarecrowRecordingLibraryTests: XCTestCase {
         let package = outbox.appendingPathComponent(sessionID, isDirectory: true)
         try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
         let rawEvents = try events("legacy raw bytes").canonicalJSONLData()
-        try rawEvents.write(to: package.appendingPathComponent("events.jsonl"), options: .atomic)
+        try rawEvents.write(to: package.appendingPathComponent("iphone_events.jsonl"), options: .atomic)
         let outboxRecord = ScarecrowOutboxRecord(
             sessionID: sessionID, createdAt: .init(), audioByteCount: Int64(audioBytes.count), audioSHA256: digest(audioBytes),
-            eventsFileName: "events.jsonl", eventsByteCount: Int64(rawEvents.count), eventsSHA256: digest(rawEvents), state: .queued)
+            eventsFileName: "iphone_events.jsonl", eventsByteCount: Int64(rawEvents.count), eventsSHA256: digest(rawEvents), state: .queued)
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
         try encoder.encode([outboxRecord]).write(to: outbox.appendingPathComponent("outbox_journal.json"), options: .atomic)
 
@@ -390,7 +401,7 @@ final class ScarecrowRecordingLibraryTests: XCTestCase {
         let migratedSidecarURL = try await migrated.validatedEventSidecarURL(for: sessionID)
         let migratedSidecar = try XCTUnwrap(migratedSidecarURL)
         XCTAssertEqual(try Data(contentsOf: migratedSidecar), rawEvents)
-        XCTAssertEqual(try Data(contentsOf: package.appendingPathComponent("events.jsonl")), rawEvents)
+        XCTAssertEqual(try Data(contentsOf: package.appendingPathComponent("iphone_events.jsonl")), rawEvents)
     }
 
     func testMigrationDoesNotReplaceConflictingLibrarySidecar() async throws {
@@ -403,22 +414,22 @@ final class ScarecrowRecordingLibraryTests: XCTestCase {
         let initial = ScarecrowRecordingLibrary(libraryDirectory: libraryDirectory)
         try await initial.start()
         _ = try await initial.commitLocalRecording(sessionID: sessionID, createdAt: .init(), audioSourceURL: source, eventsAsset: events("library"))
-        let librarySidecar = try Data(contentsOf: libraryDirectory.appendingPathComponent("Assets/\(sessionID)/events.jsonl"))
+        let librarySidecar = try Data(contentsOf: libraryDirectory.appendingPathComponent("Assets/\(sessionID)/iphone_events.jsonl"))
 
         let outbox = root.appendingPathComponent("outbox")
         let package = outbox.appendingPathComponent(sessionID, isDirectory: true)
         try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
         let conflicting = try events("outbox conflict").canonicalJSONLData()
-        try conflicting.write(to: package.appendingPathComponent("events.jsonl"), options: .atomic)
+        try conflicting.write(to: package.appendingPathComponent("iphone_events.jsonl"), options: .atomic)
         let outboxRecord = ScarecrowOutboxRecord(
             sessionID: sessionID, createdAt: .init(), audioByteCount: Int64(audioBytes.count), audioSHA256: digest(audioBytes),
-            eventsFileName: "events.jsonl", eventsByteCount: Int64(conflicting.count), eventsSHA256: digest(conflicting), state: .queued)
+            eventsFileName: "iphone_events.jsonl", eventsByteCount: Int64(conflicting.count), eventsSHA256: digest(conflicting), state: .queued)
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
         try encoder.encode([outboxRecord]).write(to: outbox.appendingPathComponent("outbox_journal.json"), options: .atomic)
 
         let migrated = ScarecrowRecordingLibrary(libraryDirectory: libraryDirectory, migratingOutboxDirectory: outbox)
         try await migrated.start()
-        XCTAssertEqual(try Data(contentsOf: libraryDirectory.appendingPathComponent("Assets/\(sessionID)/events.jsonl")), librarySidecar)
+        XCTAssertEqual(try Data(contentsOf: libraryDirectory.appendingPathComponent("Assets/\(sessionID)/iphone_events.jsonl")), librarySidecar)
         let migratedRecord = await migrated.record(for: sessionID)
         XCTAssertEqual(migratedRecord?.eventsSHA256, digest(librarySidecar))
         XCTAssertTrue(migratedRecord?.isQuarantined ?? false)

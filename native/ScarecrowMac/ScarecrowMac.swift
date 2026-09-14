@@ -2453,8 +2453,10 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
     ) -> ScarecrowMacRecordingRow? {
         let receiptURL = directory.appendingPathComponent("phone_import.json")
         let audioURL = directory.appendingPathComponent("audio.wav")
+        let iphoneEventsURL = directory.appendingPathComponent("iphone_events.jsonl")
         let transcriptURL = directory.appendingPathComponent("transcript.jsonl")
-        guard isRegularFile(receiptURL), isRegularFile(audioURL), isRegularFile(transcriptURL),
+        guard isRegularFile(receiptURL), isRegularFile(audioURL),
+              isRegularFile(iphoneEventsURL), isRegularFile(transcriptURL),
               let data = try? Data(contentsOf: receiptURL, options: .mappedIfSafe),
               data.count <= 256 * 1_024,
               let receipt = try? PhoneImportReceipt.decodeCanonical(data),
@@ -2466,9 +2468,16 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
               receipt.eventsSHA256 == indexed.entry.eventsSHA256,
               receipt.eventsByteCount == indexed.entry.eventsBytes,
               regularFileByteCount(audioURL) == receipt.audioByteCount,
-              regularFileByteCount(transcriptURL) == (receipt.eventsByteCount ?? 0),
-              fileSHA256(audioURL) == receipt.audioSHA256,
-              receipt.eventsSHA256.map({ fileSHA256(transcriptURL) == $0 }) ?? true else { return nil }
+              fileSHA256(audioURL) == receipt.audioSHA256 else { return nil }
+        let canonicalEventsAreValid: Bool
+        if let expectedBytes = receipt.eventsByteCount,
+           let expectedDigest = receipt.eventsSHA256 {
+            canonicalEventsAreValid = regularFileByteCount(iphoneEventsURL) == expectedBytes
+                && fileSHA256(iphoneEventsURL) == expectedDigest
+        } else {
+            canonicalEventsAreValid = regularFileByteCount(iphoneEventsURL) == 0
+        }
+        guard canonicalEventsAreValid else { return nil }
         let byteCount = safeDirectoryByteCount(directory)
         let resolved = ScarecrowMacRecordingResolver.resolve(
             hasValidatedMacAsset: true,
