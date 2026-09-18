@@ -4309,8 +4309,11 @@ public struct ScarecrowMacContentView: View {
 
     private var captureMetricsStrip: some View {
         HStack(spacing: ScarecrowDesign.Spacing.l) {
-            levelGauge("Mic", value: model.micLevel, identifier: "meter-mic")
-            levelGauge("System", value: model.systemLevel, identifier: "meter-system")
+            levelGauge(
+                "Mic", symbol: "mic.fill", value: model.micLevel, identifier: "meter-mic")
+            levelGauge(
+                "System", symbol: "speaker.wave.2.fill", value: model.systemLevel,
+                identifier: "meter-system")
             Divider().frame(height: 28)
             Text(formatElapsed(model.elapsed))
                 .font(ScarecrowDesign.Typography.metricInline)
@@ -4867,29 +4870,81 @@ public struct ScarecrowMacContentView: View {
         }
     }
 
-    private func levelGauge(_ label: String, value: Double, identifier: String) -> some View {
+    /// The source is an icon rather than a word: "Mic"/"System" spent a third of
+    /// the strip's width restating what a symbol says at a glance. The spoken
+    /// label survives on the accessibility element below.
+    private func levelGauge(
+        _ label: String, symbol: String, value: Double, identifier: String
+    ) -> some View {
         let level = min(max(value, 0), 1)
-        return VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-            Text(label)
+        return HStack(spacing: ScarecrowDesign.Spacing.s) {
+            Image(systemName: symbol)
                 .font(.system(.body, design: .default, weight: .semibold))
                 .foregroundStyle(Color.scarecrowTextSecondary)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-            GeometryReader { geometry in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.scarecrowTextMuted.opacity(0.18))
-                    Capsule()
-                        .fill(level > 0.85 ? Color.scarecrowError : Color.scarecrowSuccess)
-                        .frame(width: geometry.size.width * level)
-                }
-            }
-            .frame(height: 6)
+                .frame(width: 18)
+            ScarecrowMacLevelMeter(level: level)
         }
         .frame(minWidth: 96, alignment: .leading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
         .accessibilityValue("\(Int(min(max(value, 0), 1) * 100)) percent")
         .accessibilityIdentifier(identifier)
+    }
+
+    /// A segmented ladder rather than a continuous bar. A single filled capsule
+    /// vanished at idle -- an empty track reads as a divider -- while discrete
+    /// segments stay legible unlit, make the clip zone a fixed position rather
+    /// than a color change, and need no animation loop to look alive.
+    private struct ScarecrowMacLevelMeter: View {
+        let level: Double
+
+        /// Decays rather than resetting, so a transient peak stays readable for
+        /// a moment after the level drops away from it.
+        @State private var peak: Double = 0
+
+        private static let segmentCount = 12
+        private static let segmentSpacing: CGFloat = 2
+        private static let segmentHeight: CGFloat = 12
+        private static let peakDecayPerUpdate = 0.04
+        /// Segment fractions above these switch the ladder into caution and clip.
+        private static let cautionFraction = 0.7
+        private static let clipFraction = 0.85
+
+        var body: some View {
+            let clamped = min(max(level, 0), 1)
+            let lit = Int((clamped * Double(Self.segmentCount)).rounded(.up))
+            let peakIndex = peak > 0
+                ? min(
+                    Self.segmentCount - 1,
+                    Int((peak * Double(Self.segmentCount)).rounded(.up)) - 1)
+                : -1
+            return HStack(spacing: Self.segmentSpacing) {
+                ForEach(0..<Self.segmentCount, id: \.self) { index in
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                        .fill(Self.segmentColor(index: index, lit: lit, peakIndex: peakIndex))
+                }
+            }
+            .frame(height: Self.segmentHeight)
+            .onChange(of: level) { _, newValue in
+                let value = min(max(newValue, 0), 1)
+                peak = value >= peak ? value : max(value, peak - Self.peakDecayPerUpdate)
+            }
+        }
+
+        private static func segmentColor(index: Int, lit: Int, peakIndex: Int) -> Color {
+            let fraction = Double(index + 1) / Double(segmentCount)
+            let full: Color
+            if fraction > clipFraction {
+                full = Color.scarecrowError
+            } else if fraction > cautionFraction {
+                full = Color.scarecrowAccent
+            } else {
+                full = Color.scarecrowSuccess
+            }
+            if index < lit { return full }
+            if index == peakIndex { return full.opacity(0.7) }
+            return Color.scarecrowTextMuted.opacity(0.22)
+        }
     }
 
     private var annotationPaneView: some View {

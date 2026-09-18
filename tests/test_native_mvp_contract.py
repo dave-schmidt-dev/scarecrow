@@ -1309,8 +1309,9 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
         )
     ]
     assert utility_strip.count("levelGauge(") == 2
-    assert 'levelGauge("Mic"' in utility_strip
-    assert 'levelGauge("System"' in utility_strip
+    # The meters are icon-led; the word survives as the accessibility label.
+    assert '"Mic", symbol: "mic.fill"' in utility_strip
+    assert '"System", symbol: "speaker.wave.2.fill"' in utility_strip
     assert ".frame(minWidth: 80, idealWidth: 120, maxWidth: 160)" in utility_strip
     assert "HStack(spacing: 8)" in utility_strip
     assert "ScarecrowDesign.Metrics.minimumHitTarget" in utility_strip
@@ -1324,9 +1325,13 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
             "private var annotationPaneView"
         )
     ]
-    # 2026-09-18: the 10pt vertical sliver read as a rendering artifact at
-    # Mac sizes. The meter is now a full-width horizontal bar under its label.
-    assert ".frame(height: 6)" in level_gauge
+    # 2026-09-18: the 10pt vertical sliver read as a rendering artifact at Mac
+    # sizes, and the continuous bar that replaced it vanished at idle. The meter
+    # is a segmented ladder whose unlit segments stay visible with no signal.
+    assert "ScarecrowMacLevelMeter(level: level)" in level_gauge
+    assert "private static let segmentCount = 12" in level_gauge
+    assert ".frame(height: Self.segmentHeight)" in level_gauge
+    assert "Color.scarecrowTextMuted.opacity(0.22)" in level_gauge
     assert ".accessibilityLabel(label)" in level_gauge
     assert ".accessibilityValue(" in level_gauge
 
