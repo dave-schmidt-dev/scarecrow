@@ -302,7 +302,11 @@ def test_text_size_is_persisted_and_applied_once_for_every_destination() -> None
     assert "@AppStorage(ScarecrowMacTextSize.userDefaultsKey)" in source
     assert source.count(".dynamicTypeSize(") == 1
     assert ".dynamicTypeSize(textSize.dynamicTypeSize)" in source
-    assert 'Picker("Text size", selection: $textSizeRawValue)' in source
+    # A segmented Picker paints the system accent; the choices are a
+    # tokenized button row that marks the active one as selected.
+    assert ".pickerStyle(.segmented)" not in source
+    assert "Button(option.title) { textSizeRawValue = option.rawValue }" in source
+    assert "textSizeRawValue == option.rawValue" in source
     assert 'accessibilityIdentifier("scarecrow.settings.textSize")' in source
 
 

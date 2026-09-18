@@ -1584,8 +1584,17 @@ def test_settings_cards_share_visual_hierarchy_and_keep_platform_content() -> No
         assert 'Button("Re-pair")' in card
         assert f'Button("Forget {peer}", role: .destructive)' in card
         assert card.index('Button("Re-pair")') < card.index(f'Button("Forget {peer}"')
-        assert ".buttonStyle(.borderedProminent)" in card
-        assert ".buttonStyle(.bordered)" in card
+        if peer == "iPhone":
+            # Mac only: a system button style paints the OS accent into the
+            # warm palette, so this card uses the tokenized style. The
+            # destructive pair keeps its role and now reads as destructive too.
+            assert ".buttonStyle(.bordered" not in card
+            assert "ScarecrowMacActionButtonStyle(emphasis: .prominent)" in card
+            assert "ScarecrowMacActionButtonStyle(emphasis: .destructive)" in card
+            assert "ScarecrowMacActionButtonStyle()" in card
+        else:
+            assert ".buttonStyle(.borderedProminent)" in card
+            assert ".buttonStyle(.bordered)" in card
 
         details = source[
             source.index("private var deviceDetails") : source.index(details_end)

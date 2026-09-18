@@ -3041,6 +3041,26 @@ struct ScarecrowMacActionButtonStyle: ButtonStyle {
     }
 }
 
+/// Settings detail rows share one label column so values line up down the
+/// card. A bare `LabeledContent` outside a `Form` lets every row negotiate its
+/// own gutter, which is why the device and library fields never aligned.
+private struct ScarecrowSettingsRowStyle: LabeledContentStyle {
+    static let labelColumnWidth: CGFloat = 132
+
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: ScarecrowDesign.Spacing.m) {
+            configuration.label
+                .font(ScarecrowDesign.Typography.label)
+                .foregroundStyle(Color.scarecrowTextMuted)
+                .frame(width: Self.labelColumnWidth, alignment: .leading)
+            configuration.content
+                .font(ScarecrowDesign.Typography.body)
+                .foregroundStyle(Color.scarecrowTextPrimary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
 private struct ScarecrowMacAccessRow: View {
     let label: String
     let detail: String
@@ -3054,8 +3074,7 @@ private struct ScarecrowMacAccessRow: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(label)
-                    .font(ScarecrowDesign.Typography.eyebrow)
-                    .tracking(1.1)
+                    .font(ScarecrowDesign.Typography.label)
                     .foregroundStyle(Color.scarecrowTextSecondary)
                 Text(detail)
                     .font(ScarecrowDesign.Typography.body)
@@ -4011,21 +4030,23 @@ public struct ScarecrowMacContentView: View {
                         .foregroundStyle(Color.scarecrowTextSecondary)
                     HStack {
                         Button("Confirm") { nearby.confirm() }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
                             .accessibilityIdentifier("scarecrow.pairing.confirm")
                         Button("Doesn’t Match", role: .destructive) { nearby.deny() }
-                            .buttonStyle(.bordered)
+                            .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .destructive))
                     }
                 } else if nearby.state == .paired {
-                    HStack {
+                    HStack(spacing: ScarecrowDesign.Spacing.s) {
                         Button("Re-pair") { nearby.forget(); nearby.startPairing() }
+                            .buttonStyle(ScarecrowMacActionButtonStyle())
                         Button("Forget iPhone", role: .destructive) { nearby.forget() }
+                            .buttonStyle(
+                                ScarecrowMacActionButtonStyle(emphasis: .destructive))
                     }
-                    .buttonStyle(.bordered)
                 } else {
                     Button("Pair an iPhone") { nearby.startPairing() }
                         .disabled(nearby.state == .pairing)
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
                         .accessibilityIdentifier("scarecrow.pairing.start")
                 }
             }
@@ -4054,8 +4075,7 @@ public struct ScarecrowMacContentView: View {
                 LabeledContent("Last direct contact", value: "None yet")
             }
         }
-        .font(.caption)
-        .foregroundStyle(Color.scarecrowTextSecondary)
+        .labeledContentStyle(ScarecrowSettingsRowStyle())
     }
 
     private var settingsScreen: some View {
@@ -4101,12 +4121,22 @@ public struct ScarecrowMacContentView: View {
                 Text("Text size applies throughout Scarecrow.")
                     .font(ScarecrowDesign.Typography.body)
                     .foregroundStyle(Color.scarecrowTextSecondary)
-                Picker("Text size", selection: $textSizeRawValue) {
+                HStack(spacing: ScarecrowDesign.Spacing.s) {
+                    Text("Text size")
+                        .font(ScarecrowDesign.Typography.label)
+                        .foregroundStyle(Color.scarecrowTextMuted)
                     ForEach(ScarecrowMacTextSize.allCases) { option in
-                        Text(option.title).tag(option.rawValue)
+                        Button(option.title) { textSizeRawValue = option.rawValue }
+                            .buttonStyle(
+                                ScarecrowMacActionButtonStyle(
+                                    emphasis: textSizeRawValue == option.rawValue
+                                        ? .prominent
+                                        : .standard))
+                            .accessibilityAddTraits(
+                                textSizeRawValue == option.rawValue
+                                    ? [.isSelected] : [])
                     }
                 }
-                .pickerStyle(.segmented)
                 .accessibilityIdentifier("scarecrow.settings.textSize")
             }
         }
@@ -4142,11 +4172,10 @@ public struct ScarecrowMacContentView: View {
                 LabeledContent("Folder") {
                     Text(summary.recordingsDirectory.path)
                         .textSelection(.enabled)
-                        .multilineTextAlignment(.trailing)
+                        .multilineTextAlignment(.leading)
                 }
                 Button("Choose Folder…") { chooseRecordingsDirectory() }
-                    .buttonStyle(.bordered)
-                    .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+                    .buttonStyle(ScarecrowMacActionButtonStyle())
                     .disabled(
                         !model.canChangeRecordingsDirectory
                             || nearby.isTransferActive
@@ -4166,7 +4195,7 @@ public struct ScarecrowMacContentView: View {
                     .font(.caption)
                     .foregroundStyle(Color.scarecrowTextSecondary)
             }
-            .font(.caption)
+            .labeledContentStyle(ScarecrowSettingsRowStyle())
             .accessibilityIdentifier("scarecrow.settings.library-summary")
         }
         .accessibilityIdentifier("scarecrow.settings.recordings")
@@ -4194,13 +4223,11 @@ public struct ScarecrowMacContentView: View {
                         .accessibilityIdentifier("scarecrow.settings.microphonePermission-progress")
                 } else if model.microphonePermissionState == .notRequested {
                     Button("Allow Microphone") { model.requestMicrophonePermission() }
-                        .buttonStyle(.borderedProminent)
-                        .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+                        .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
                         .accessibilityIdentifier("scarecrow.settings.microphonePermission-allow")
                 } else if model.microphonePermissionState == .denied {
                     Button("Open System Settings") { openSystemSettings() }
-                        .buttonStyle(.bordered)
-                        .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+                        .buttonStyle(ScarecrowMacActionButtonStyle())
                         .accessibilityIdentifier("scarecrow.settings.microphonePermission-settings")
                 }
                 ScarecrowMacAccessRow(
@@ -4209,8 +4236,7 @@ public struct ScarecrowMacContentView: View {
                     symbolName: "speaker.wave.2.circle",
                     identifier: "scarecrow.settings.systemAudioPermission")
                 Button("Open System Settings") { openSystemSettings() }
-                    .buttonStyle(.bordered)
-                    .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+                    .buttonStyle(ScarecrowMacActionButtonStyle())
                     .accessibilityIdentifier("scarecrow.settings.systemAudioPermission-settings")
                 ScarecrowMacAccessRow(
                     label: captureAccess.label,
@@ -4229,8 +4255,7 @@ public struct ScarecrowMacContentView: View {
 
     private var retryRecorderButton: some View {
         Button("Retry Recorder") { model.retryConnection() }
-            .buttonStyle(.bordered)
-            .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+            .buttonStyle(ScarecrowMacActionButtonStyle())
             .accessibilityIdentifier("scarecrow.settings.retryRecorder")
     }
 
