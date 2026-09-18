@@ -4375,8 +4375,8 @@ public struct ScarecrowMacContentView: View {
     }
 
     private var captureMetricsStrip: some View {
-        HStack(spacing: ScarecrowDesign.Spacing.l) {
-            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+        HStack(spacing: ScarecrowDesign.Spacing.xl) {
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
                 levelGauge(
                     "Mic", symbol: "mic.fill", value: model.micLevel,
                     identifier: "meter-mic")
@@ -4384,8 +4384,8 @@ public struct ScarecrowMacContentView: View {
                     "System", symbol: "speaker.wave.2.fill", value: model.systemLevel,
                     identifier: "meter-system")
             }
-            Divider().frame(height: 40)
-            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+            Divider().frame(height: 48)
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
                 Text(formatElapsed(model.elapsed))
                     .font(ScarecrowDesign.Typography.metricInline)
                     .foregroundStyle(Color.scarecrowTextPrimary)
@@ -4397,7 +4397,7 @@ public struct ScarecrowMacContentView: View {
                     .frame(minWidth: 80, idealWidth: 120, maxWidth: 160, alignment: .leading)
             }
         }
-        .fixedSize(horizontal: true, vertical: false)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var captureAnnotationStrip: some View {
@@ -4970,7 +4970,7 @@ public struct ScarecrowMacContentView: View {
                 .frame(width: 18)
             ScarecrowMacLevelMeter(level: level)
         }
-        .frame(minWidth: 96, alignment: .leading)
+        .frame(minWidth: 96, maxWidth: 280, alignment: .leading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
         .accessibilityValue("\(Int(min(max(value, 0), 1) * 100)) percent")
