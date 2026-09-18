@@ -9,8 +9,8 @@ final class ScarecrowSharedTests: XCTestCase {
         XCTAssertEqual(ScarecrowDesign.Colors.backgroundHex, "#1a1511")
         XCTAssertEqual(ScarecrowDesign.Colors.surfaceHex, "#221c16")
         XCTAssertEqual(ScarecrowDesign.Colors.primaryTextHex, "#f5ede0")
-        XCTAssertEqual(ScarecrowDesign.Colors.secondaryTextHex, "#d2b48c")
-        XCTAssertEqual(ScarecrowDesign.Colors.mutedTextHex, "#9c8468")
+        XCTAssertEqual(ScarecrowDesign.Colors.secondaryTextHex, "#b5ada3")
+        XCTAssertEqual(ScarecrowDesign.Colors.mutedTextHex, "#8a837b")
         XCTAssertEqual(ScarecrowDesign.Colors.accentHex, "#daa520")
         XCTAssertEqual(ScarecrowDesign.Colors.accentStrongHex, "#e8c84a")
         XCTAssertEqual(ScarecrowDesign.Colors.accentInkHex, "#100d0a")
@@ -19,15 +19,36 @@ final class ScarecrowSharedTests: XCTestCase {
         XCTAssertEqual(ScarecrowDesign.Colors.warningHex, "#da9236")
         XCTAssertEqual(ScarecrowDesign.Colors.errorHex, "#e08872")
         XCTAssertEqual(ScarecrowDesign.Colors.infoHex, "#5b94bf")
-        XCTAssertEqual(ScarecrowDesign.Colors.borderHex, "#382d23")
+        XCTAssertEqual(ScarecrowDesign.Colors.borderHex, "#34302b")
     }
 
     func testDesignSystemNativeMetrics() {
-        XCTAssertEqual(ScarecrowDesign.Metrics.cardCornerRadius, 14)
+        XCTAssertEqual(ScarecrowDesign.Metrics.cardCornerRadius, 12)
         XCTAssertEqual(ScarecrowDesign.Metrics.minimumHitTarget, 44)
         XCTAssertGreaterThanOrEqual(ScarecrowDesign.Metrics.minimumHitTarget, 44)
         XCTAssertEqual(ScarecrowDesign.Metrics.recordingCaptureControlDiameter, 72)
         XCTAssertGreaterThanOrEqual(ScarecrowDesign.Metrics.idleCaptureControlDiameter, 144)
+    }
+
+    func testDesignSystemExposesASingleSpacingScale() {
+        XCTAssertEqual(ScarecrowDesign.Spacing.xs, 4)
+        XCTAssertEqual(ScarecrowDesign.Spacing.s, 8)
+        XCTAssertEqual(ScarecrowDesign.Spacing.m, 12)
+        XCTAssertEqual(ScarecrowDesign.Spacing.l, 16)
+        XCTAssertEqual(ScarecrowDesign.Spacing.xl, 24)
+        XCTAssertEqual(ScarecrowDesign.Spacing.xxl, 32)
+    }
+
+    func testDesignSystemCornerRadiiAreAThreeStepScale() {
+        XCTAssertEqual(ScarecrowDesign.Metrics.buttonCornerRadius, 6)
+        XCTAssertEqual(ScarecrowDesign.Metrics.controlCornerRadius, 8)
+        XCTAssertEqual(ScarecrowDesign.Metrics.cardCornerRadius, 12)
+        XCTAssertLessThan(
+            ScarecrowDesign.Metrics.buttonCornerRadius,
+            ScarecrowDesign.Metrics.controlCornerRadius)
+        XCTAssertLessThan(
+            ScarecrowDesign.Metrics.controlCornerRadius,
+            ScarecrowDesign.Metrics.cardCornerRadius)
     }
 
     func testSettingsCardContractHasExactlyThreeOrderedCards() {

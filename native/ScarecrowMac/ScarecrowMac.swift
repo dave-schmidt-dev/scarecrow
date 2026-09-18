@@ -3663,14 +3663,23 @@ public struct ScarecrowMacContentView: View {
         let isEnabled = action != nil
         let isIdleStart = action == .start
         let isLive = model.canStop
-        let controlDiameter: CGFloat = isIdleStart ? 112 : 64
+        let controlDiameter: CGFloat = isIdleStart ? 92 : 64
         let foreground = isEnabled
-            ? (isLive ? Color.scarecrowAccentInk : Color.scarecrowTextPrimary)
+            ? ((isLive || isIdleStart) ? Color.scarecrowAccentInk : Color.scarecrowTextPrimary)
             : Color.scarecrowDisabledForeground
-        let background = isEnabled
-            ? (isLive ? Color.scarecrowAccent : Color.scarecrowSurface)
-            : Color.scarecrowDisabledBackground
-        let border = isEnabled ? Color.scarecrowAccent : Color.scarecrowDisabledForeground
+        let background: Color
+        if !isEnabled {
+            background = Color.scarecrowDisabledBackground
+        } else if isLive {
+            background = Color.scarecrowRecording
+        } else if isIdleStart {
+            background = Color.scarecrowAccent
+        } else {
+            background = Color.scarecrowSurface
+        }
+        let border = isEnabled
+            ? (isLive ? Color.scarecrowRecording : Color.scarecrowAccent)
+            : Color.scarecrowDisabledForeground
         let accessibilityLabel = (action ?? .start).accessibilityLabel
 
         return Button {
@@ -3681,13 +3690,13 @@ public struct ScarecrowMacContentView: View {
             case nil: break
             }
         } label: {
-            VStack(spacing: 2) {
+            VStack(spacing: ScarecrowDesign.Spacing.xs) {
                 Image(systemName: (action ?? .start).symbolName)
                     .imageScale(isIdleStart ? .large : .medium)
-                    .fontWeight(.bold)
+                    .fontWeight(.semibold)
                 Text((action ?? .start).title)
                     .font(isIdleStart
-                        ? .system(.headline, design: .default, weight: .bold)
+                        ? .system(.headline, design: .default, weight: .semibold)
                         : ScarecrowDesign.Typography.eyebrow)
                 if isLive {
                     Text(formatElapsed(model.elapsed))
@@ -4249,34 +4258,34 @@ public struct ScarecrowMacContentView: View {
     }
 
     private var captureMetricsStrip: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: ScarecrowDesign.Spacing.l) {
             levelGauge("Mic", value: model.micLevel, identifier: "meter-mic")
             levelGauge("System", value: model.systemLevel, identifier: "meter-system")
-            Divider().frame(height: 48)
+            Divider().frame(height: 28)
             Text(formatElapsed(model.elapsed))
-                .font(.system(.headline, design: .monospaced, weight: .semibold))
+                .font(ScarecrowDesign.Typography.metricInline)
                 .foregroundStyle(Color.scarecrowTextPrimary)
                 .accessibilityIdentifier("capture-elapsed")
             Text("\(model.wordCount) words")
-                .font(.system(.body, design: .default, weight: .medium))
-                .foregroundStyle(Color.scarecrowTextSecondary)
+                .font(ScarecrowDesign.Typography.label)
+                .foregroundStyle(Color.scarecrowTextMuted)
                 .accessibilityIdentifier("word-count")
-                .frame(minWidth: 80, idealWidth: 120, maxWidth: 160)
+                .frame(minWidth: 80, idealWidth: 100, maxWidth: 120, alignment: .leading)
         }
         .fixedSize(horizontal: true, vertical: false)
     }
 
     private var captureAnnotationStrip: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: ScarecrowDesign.Spacing.s) {
             ForEach(ScarecrowMacAnnotationCategory.allCases) { category in
                 Button {
                     openAnnotationPane(category)
                 } label: {
-                    VStack(spacing: 3) {
+                    VStack(spacing: ScarecrowDesign.Spacing.xs) {
                         Image(systemName: category.symbolName)
-                            .font(.system(.headline, design: .default, weight: .medium))
+                            .font(.system(.body, design: .default, weight: .regular))
                         Text(category.title)
-                            .font(.system(.body, design: .default, weight: .semibold))
+                            .font(ScarecrowDesign.Typography.label)
                     }
                     .frame(
                         minWidth: 64,
@@ -4437,23 +4446,21 @@ public struct ScarecrowMacContentView: View {
 
     private var transcript: some View {
         ScarecrowSessionCard {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
                 Text("LIVE TRANSCRIPT")
                     .font(ScarecrowDesign.Typography.eyebrow)
-                    .foregroundStyle(Color.scarecrowAccent)
-                transcriptColumnHeader
+                    .foregroundStyle(Color.scarecrowTextMuted)
+                if !model.transcriptLines.isEmpty {
+                    transcriptColumnHeader
+                }
                 ZStack(alignment: .bottom) {
+                    if model.transcriptLines.isEmpty {
+                        transcriptEmptyState
+                    }
                     ScrollViewReader { proxy in
                         ScrollView {
                             VStack(alignment: .leading, spacing: 0) {
-                                if model.transcriptLines.isEmpty {
-                                    Text("Transcript will appear while this Mac records.")
-                                        .font(ScarecrowDesign.Typography.body)
-                                        .foregroundStyle(Color.scarecrowTextPrimary)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                } else {
-                                    transcriptRows
-                                }
+                                transcriptRows
                             }
                             .accessibilityIdentifier("live-transcript")
                             Color.clear
@@ -4497,16 +4504,65 @@ public struct ScarecrowMacContentView: View {
                             }
                         }
                     }
-                    if !model.isFollowingTranscript {
-                        Button("Jump to latest") { model.jumpToLatestTranscript() }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            .offset(y: -8)
+                    if !model.isFollowingTranscript && !model.transcriptLines.isEmpty {
+                        Button {
+                            model.jumpToLatestTranscript()
+                        } label: {
+                            HStack(spacing: ScarecrowDesign.Spacing.xs) {
+                                Image(systemName: "arrow.down")
+                                Text("Jump to latest")
+                            }
+                            .font(ScarecrowDesign.Typography.label)
+                            .padding(.horizontal, ScarecrowDesign.Spacing.m)
+                            .padding(.vertical, ScarecrowDesign.Spacing.s)
+                            .background(
+                                RoundedRectangle(
+                                    cornerRadius: ScarecrowDesign.Metrics.controlCornerRadius,
+                                    style: .continuous
+                                )
+                                .fill(Color.scarecrowSurface)
+                                .overlay(
+                                    RoundedRectangle(
+                                        cornerRadius: ScarecrowDesign.Metrics.controlCornerRadius,
+                                        style: .continuous
+                                    )
+                                    .strokeBorder(Color.scarecrowBorder)
+                                )
+                            )
+                            .foregroundStyle(Color.scarecrowTextPrimary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("scarecrow.mac.liveTranscript.jumpToLatest")
+                        .offset(y: -ScarecrowDesign.Spacing.m)
                     }
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// The resting state of the transcript card. It occupies the full height of
+    /// the scroll view so the card reads as deliberately empty rather than as a
+    /// view that failed to draw its contents.
+    private var transcriptEmptyState: some View {
+        VStack(spacing: ScarecrowDesign.Spacing.m) {
+            Image(systemName: "waveform")
+                .font(.system(size: 28, weight: .light))
+                .foregroundStyle(Color.scarecrowTextMuted)
+            VStack(spacing: ScarecrowDesign.Spacing.xs) {
+                Text("No transcript yet")
+                    .font(ScarecrowDesign.Typography.section)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                Text("Press Start to capture this Mac.")
+                    .font(ScarecrowDesign.Typography.caption)
+                    .foregroundStyle(Color.scarecrowTextMuted)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.vertical, ScarecrowDesign.Spacing.xxl)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("No transcript yet. Press Start to capture this Mac.")
+        .accessibilityIdentifier("scarecrow.mac.liveTranscript.emptyState")
     }
 
     /// Names the four columns. The textual "[MIC] " prefix is gone from the rows,
@@ -4762,22 +4818,24 @@ public struct ScarecrowMacContentView: View {
     }
 
     private func levelGauge(_ label: String, value: Double, identifier: String) -> some View {
-        VStack(spacing: 3) {
-            GeometryReader { geometry in
-                ZStack(alignment: .bottom) {
-                    Capsule().fill(Color.scarecrowTextSecondary.opacity(0.22))
-                    Capsule()
-                        .fill(value > 0.85 ? Color.scarecrowError : Color.scarecrowSuccess)
-                        .frame(height: geometry.size.height * min(max(value, 0), 1))
-                }
-            }
-            .frame(width: 10, height: 42)
+        let level = min(max(value, 0), 1)
+        return VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
             Text(label)
-                .font(.system(.body, design: .default, weight: .semibold))
+                .font(ScarecrowDesign.Typography.caption)
+                .foregroundStyle(Color.scarecrowTextSecondary)
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
+            GeometryReader { geometry in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.scarecrowTextMuted.opacity(0.18))
+                    Capsule()
+                        .fill(level > 0.85 ? Color.scarecrowError : Color.scarecrowSuccess)
+                        .frame(width: geometry.size.width * level)
+                }
+            }
+            .frame(height: 6)
         }
-        .frame(minWidth: 96)
+        .frame(width: 96, alignment: .leading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
         .accessibilityValue("\(Int(min(max(value, 0), 1) * 100)) percent")

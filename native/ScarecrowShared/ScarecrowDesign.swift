@@ -63,9 +63,9 @@ public enum ScarecrowDesign: Sendable {
         public static let surfaceHex = "#221c16"
         public static let cardHex = surfaceHex
         public static let primaryTextHex = "#f5ede0"
-        public static let secondaryTextHex = "#d2b48c"
-        public static let mutedTextHex = "#9c8468"
-        public static let borderHex = "#382d23"
+        public static let secondaryTextHex = "#b5ada3"
+        public static let mutedTextHex = "#8a837b"
+        public static let borderHex = "#34302b"
         public static let accentHex = "#daa520"
         public static let accentStrongHex = "#e8c84a"
         public static let accentInkHex = "#100d0a"
@@ -74,7 +74,7 @@ public enum ScarecrowDesign: Sendable {
         public static let warningHex = "#da9236"
         public static let errorHex = "#e08872"
         public static let infoHex = "#5b94bf"
-        public static let disabledForegroundHex = "#7a5c42"
+        public static let disabledForegroundHex = "#6b655e"
         public static let disabledBackgroundHex = "#2c241c"
         public static let textHex = primaryTextHex
 
@@ -82,9 +82,9 @@ public enum ScarecrowDesign: Sendable {
         public static let surfaceRGB = (r: 0x22 / 255.0, g: 0x1c / 255.0, b: 0x16 / 255.0)
         public static let cardRGB = surfaceRGB
         public static let primaryTextRGB = (r: 0xf5 / 255.0, g: 0xed / 255.0, b: 0xe0 / 255.0)
-        public static let secondaryTextRGB = (r: 0xd2 / 255.0, g: 0xb4 / 255.0, b: 0x8c / 255.0)
-        public static let mutedTextRGB = (r: 0x9c / 255.0, g: 0x84 / 255.0, b: 0x68 / 255.0)
-        public static let borderRGB = (r: 0x38 / 255.0, g: 0x2d / 255.0, b: 0x23 / 255.0)
+        public static let secondaryTextRGB = (r: 0xb5 / 255.0, g: 0xad / 255.0, b: 0xa3 / 255.0)
+        public static let mutedTextRGB = (r: 0x8a / 255.0, g: 0x83 / 255.0, b: 0x7b / 255.0)
+        public static let borderRGB = (r: 0x34 / 255.0, g: 0x30 / 255.0, b: 0x2b / 255.0)
         public static let accentRGB = (r: 0xda / 255.0, g: 0xa5 / 255.0, b: 0x20 / 255.0)
         public static let accentStrongRGB = (r: 0xe8 / 255.0, g: 0xc8 / 255.0, b: 0x4a / 255.0)
         public static let accentInkRGB = (r: 0x10 / 255.0, g: 0x0d / 255.0, b: 0x0a / 255.0)
@@ -93,14 +93,33 @@ public enum ScarecrowDesign: Sendable {
         public static let warningRGB = (r: 0xda / 255.0, g: 0x92 / 255.0, b: 0x36 / 255.0)
         public static let errorRGB = (r: 0xe0 / 255.0, g: 0x88 / 255.0, b: 0x72 / 255.0)
         public static let infoRGB = (r: 0x5b / 255.0, g: 0x94 / 255.0, b: 0xbf / 255.0)
-        public static let disabledForegroundRGB = (r: 0x7a / 255.0, g: 0x5c / 255.0, b: 0x42 / 255.0)
+        public static let disabledForegroundRGB = (r: 0x6b / 255.0, g: 0x65 / 255.0, b: 0x5e / 255.0)
         public static let disabledBackgroundRGB = (r: 0x2c / 255.0, g: 0x24 / 255.0, b: 0x1c / 255.0)
         public static let textRGB = primaryTextRGB
     }
 
+    /// The only vertical/horizontal rhythm either shell may use. Layout code
+    /// that invents its own number breaks the rhythm everywhere else, so these
+    /// are the whole vocabulary: there is deliberately no 1/3/5/7/14/18.
+    public enum Spacing: Sendable {
+        /// Hairline separation inside a single control (4pt).
+        public static let xs: Double = 4.0
+        /// Related elements in one row or stack (8pt).
+        public static let s: Double = 8.0
+        /// Default gap between sibling elements (12pt).
+        public static let m: Double = 12.0
+        /// Separation between groups inside a card (16pt).
+        public static let l: Double = 16.0
+        /// Separation between cards or major sections (24pt).
+        public static let xl: Double = 24.0
+        /// Page-level breathing room (32pt).
+        public static let xxl: Double = 32.0
+    }
+
     public enum Metrics: Sendable {
-        public static let cardCornerRadius: Double = 14.0
-        public static let buttonCornerRadius: Double = 4.0
+        public static let cardCornerRadius: Double = 12.0
+        public static let buttonCornerRadius: Double = 6.0
+        public static let controlCornerRadius: Double = 8.0
         public static let standardPadding: Double = 16.0
         public static let ringLineWidth: Double = 16.0
         public static let minimumHitTarget: Double = 44.0
@@ -172,6 +191,13 @@ public enum ScarecrowDesign: Sendable {
         public static let body = Font.system(.body, design: .default, weight: .regular)
         public static let eyebrow = Font.system(.caption, design: .monospaced, weight: .bold)
         public static let metric = Font.system(.largeTitle, design: .monospaced, weight: .medium)
+        /// A running metric shown inline in a control strip rather than as a
+        /// hero number. Monospaced so digits do not reflow while they tick.
+        public static let metricInline = Font.system(.headline, design: .monospaced, weight: .semibold)
+        /// The name under an icon control, or a field label beside a value.
+        public static let label = Font.system(.subheadline, design: .default, weight: .medium)
+        /// Supporting text that must not compete with `body`.
+        public static let caption = Font.system(.caption, design: .default, weight: .regular)
     }
     #endif
 }
