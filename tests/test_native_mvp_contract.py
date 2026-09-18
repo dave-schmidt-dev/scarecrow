@@ -1324,7 +1324,9 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
             "private var annotationPaneView"
         )
     ]
-    assert ".frame(width: 10, height: 42)" in level_gauge
+    # 2026-09-18: the 10pt vertical sliver read as a rendering artifact at
+    # Mac sizes. The meter is now a full-width horizontal bar under its label.
+    assert ".frame(height: 6)" in level_gauge
     assert ".accessibilityLabel(label)" in level_gauge
     assert ".accessibilityValue(" in level_gauge
 
@@ -1883,7 +1885,15 @@ def test_mac_transcript_is_a_four_column_time_aligned_table() -> None:
     # No per-line card: padding and bubbles are what broke the vertical flow.
     assert ".padding(.vertical, 5)" not in pane
     assert "transcriptLaneBackground" not in pane
-    assert "RoundedRectangle" not in pane
+    # Scoped to row rendering: the pane's only rounded shape is the
+    # jump-to-latest control, which is an overlay and not a per-line card.
+    rows = pane[pane.index("Grid(") :]
+    assert "RoundedRectangle" not in rows
+    assert pane.count("RoundedRectangle") == pane[
+        pane.index("scarecrow.mac.liveTranscript.jumpToLatest") - 2000 : pane.index(
+            "scarecrow.mac.liveTranscript.jumpToLatest"
+        )
+    ].count("RoundedRectangle")
     # The prefix survives where there is no column position to read.
     assert "Text(line.displayText)" not in pane
     assert ".displayText)" in pane

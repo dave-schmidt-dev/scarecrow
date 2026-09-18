@@ -188,11 +188,13 @@ def test_idle_start_is_primary_and_active_control_is_compact() -> None:
     # The ring is Start/Pause/Resume and never Stop (row 0p), so "idle" is now
     # the resolved ring action rather than the absence of a stoppable session.
     assert "let isIdleStart = action == .start" in control
-    assert "let controlDiameter: CGFloat = isIdleStart ? 112 : 64" in control
+    # 2026-09-18 visual pass: the idle ring became a filled accent disc rather
+    # than an outline, so 92 carries the same dominance 112 did as an outline.
+    assert "let controlDiameter: CGFloat = isIdleStart ? 92 : 64" in control
     assert ".frame(width: controlDiameter, height: controlDiameter)" in control
     assert ".animation(.easeInOut(duration: 0.2), value: isIdleStart)" in control
     assert ".system(size:" not in control
-    assert ".system(.headline, design: .default, weight: .bold)" in control
+    assert ".system(.headline, design: .default, weight: .semibold)" in control
 
 
 def test_idle_capture_control_labels_do_not_use_caption_type() -> None:
@@ -208,16 +210,16 @@ def test_idle_capture_control_labels_do_not_use_caption_type() -> None:
     assert ".font(.caption)" not in utility
     assert ".font(.caption2)" not in utility
     assert ".font(.caption2)" not in gauge
-    assert (
-        ".font(.system(.headline, design: .monospaced, weight: .semibold))" in utility
-    )
+    # Tokenized 2026-09-18; the token resolves to the same
+    # headline/monospaced/semibold face this contract has always required.
+    assert "ScarecrowDesign.Typography.metricInline" in utility
     assert ".font(.system(.body, design: .default, weight: .medium))" in utility
     annotation_font = ".font(.system(.body, design: .default, weight: .semibold))"
     assert utility.count(annotation_font) == 1
     assert ".font(.system(.body, design: .default, weight: .semibold))" in gauge
     assert ".lineLimit(1)" in gauge
     assert ".fixedSize(horizontal: true, vertical: false)" in gauge
-    assert ".frame(minWidth: 96)" in gauge
+    assert ".frame(minWidth: 96" in gauge
 
     assert "ViewThatFits(in: .horizontal)" in utility
     assert "VStack(alignment: .leading, spacing: 8)" in utility

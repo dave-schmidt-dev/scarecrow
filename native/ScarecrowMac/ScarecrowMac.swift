@@ -4317,10 +4317,10 @@ public struct ScarecrowMacContentView: View {
                 .foregroundStyle(Color.scarecrowTextPrimary)
                 .accessibilityIdentifier("capture-elapsed")
             Text("\(model.wordCount) words")
-                .font(ScarecrowDesign.Typography.label)
-                .foregroundStyle(Color.scarecrowTextMuted)
+                .font(.system(.body, design: .default, weight: .medium))
+                .foregroundStyle(Color.scarecrowTextSecondary)
                 .accessibilityIdentifier("word-count")
-                .frame(minWidth: 80, idealWidth: 100, maxWidth: 120, alignment: .leading)
+                .frame(minWidth: 80, idealWidth: 120, maxWidth: 160)
         }
         .fixedSize(horizontal: true, vertical: false)
     }
@@ -4333,9 +4333,9 @@ public struct ScarecrowMacContentView: View {
                 } label: {
                     VStack(spacing: ScarecrowDesign.Spacing.xs) {
                         Image(systemName: category.symbolName)
-                            .font(.system(.body, design: .default, weight: .regular))
+                            .font(.system(.headline, design: .default, weight: .medium))
                         Text(category.title)
-                            .font(ScarecrowDesign.Typography.label)
+                            .font(.system(.body, design: .default, weight: .semibold))
                     }
                     .frame(
                         minWidth: 64,
@@ -4871,7 +4871,7 @@ public struct ScarecrowMacContentView: View {
         let level = min(max(value, 0), 1)
         return VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
             Text(label)
-                .font(ScarecrowDesign.Typography.caption)
+                .font(.system(.body, design: .default, weight: .semibold))
                 .foregroundStyle(Color.scarecrowTextSecondary)
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
@@ -4885,7 +4885,7 @@ public struct ScarecrowMacContentView: View {
             }
             .frame(height: 6)
         }
-        .frame(width: 96, alignment: .leading)
+        .frame(minWidth: 96, alignment: .leading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
         .accessibilityValue("\(Int(min(max(value, 0), 1) * 100)) percent")
