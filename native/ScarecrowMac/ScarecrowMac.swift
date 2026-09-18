@@ -2985,6 +2985,62 @@ public final class ScarecrowMacNearbyViewModel: ObservableObject {
     }
 }
 
+/// The Mac app's action buttons. AppKit's `.borderedProminent` and `.bordered`
+/// paint the *system* accent, which lands as blue inside a warm palette, so
+/// every deliberate control uses this style instead.
+struct ScarecrowMacActionButtonStyle: ButtonStyle {
+    enum Emphasis {
+        /// The one affirmative action in a rail.
+        case prominent
+        /// A secondary action that must stay legible but not compete.
+        case standard
+        /// An action that discards work.
+        case destructive
+    }
+
+    var emphasis: Emphasis = .standard
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let background: Color
+        let foreground: Color
+        switch emphasis {
+        case .prominent:
+            background = Color.scarecrowAccent
+            foreground = Color.scarecrowAccentInk
+        case .standard:
+            background = Color.scarecrowSurface
+            foreground = Color.scarecrowTextPrimary
+        case .destructive:
+            background = Color.scarecrowSurface
+            foreground = Color.scarecrowError
+        }
+        let border: Color = emphasis == .prominent ? Color.scarecrowAccent : Color.scarecrowBorder
+        return configuration.label
+            .font(ScarecrowDesign.Typography.label)
+            .padding(.horizontal, ScarecrowDesign.Spacing.m)
+            .padding(.vertical, ScarecrowDesign.Spacing.s)
+            .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+            .background(
+                RoundedRectangle(
+                    cornerRadius: ScarecrowDesign.Metrics.controlCornerRadius,
+                    style: .continuous
+                )
+                .fill(isEnabled ? background : Color.scarecrowDisabledBackground)
+                .overlay(
+                    RoundedRectangle(
+                        cornerRadius: ScarecrowDesign.Metrics.controlCornerRadius,
+                        style: .continuous
+                    )
+                    .strokeBorder(isEnabled ? border : Color.scarecrowBorder)
+                )
+            )
+            .foregroundStyle(isEnabled ? foreground : Color.scarecrowDisabledForeground)
+            .opacity(configuration.isPressed ? 0.75 : 1)
+            .contentShape(Rectangle())
+    }
+}
+
 private struct ScarecrowMacAccessRow: View {
     let label: String
     let detail: String
@@ -3610,7 +3666,7 @@ public struct ScarecrowMacContentView: View {
     }
 
     private var recordingRail: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: ScarecrowDesign.Spacing.m) {
             recordingControl(accessibilityIdentifier: "scarecrow.captureRing")
 
             // Terminal actions belong to the paused state. While recording, the
@@ -3618,38 +3674,32 @@ public struct ScarecrowMacContentView: View {
             // replaces a standalone Stop competing with Start.
             if model.canResume {
                 Button("Process") { model.stop() }
-                    .buttonStyle(.borderedProminent)
-                    .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+                    .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
                     .accessibilityIdentifier("process")
             }
 
             if model.runtimeState == .processing {
                 Button("Skip Processing") { model.skipProcessing() }
                     .disabled(model.pendingProcessingControl != nil)
-                    .buttonStyle(.bordered)
-                    .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+                    .buttonStyle(ScarecrowMacActionButtonStyle())
                     .accessibilityIdentifier("skip-processing")
                 Button("Discard Recording", role: .destructive) {
                     confirmsDiscard = true
                 }
                 .disabled(model.pendingProcessingControl == "discard")
-                .buttonStyle(.bordered)
-                .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+                .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .destructive))
                 .accessibilityIdentifier("discard-processing")
             } else if model.supportsQuickStop && model.canResume {
                 Button("Skip Summary") { model.stopWithoutSummary() }
-                    .buttonStyle(.bordered)
-                    .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+                    .buttonStyle(ScarecrowMacActionButtonStyle())
                     .accessibilityIdentifier("stop-without-summary")
             }
             if model.runtimeState != .processing && model.canResume {
                 Button("Discard", role: .destructive) { confirmsDiscard = true }
-                    .buttonStyle(.bordered)
-                    .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+                    .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .destructive))
                     .accessibilityIdentifier("discard")
             }
         }
-        .controlSize(.small)
         .accessibilityIdentifier("recording-rail")
     }
 
