@@ -3324,6 +3324,30 @@ public struct ScarecrowMacContentView: View {
     /// came out; the toggle makes that a choice again rather than a removal.
     @AppStorage("ScarecrowMacSidebarExpanded")
     private var sidebarExpanded = false
+    /// Remembered across launches like the expanded flag. Dragging the divider
+    /// writes this; below the label threshold it resolves to the icon rail.
+    @AppStorage("ScarecrowMacSidebarWidth")
+    private var storedSidebarWidth: Double = 208
+    @State private var sidebarDragStartWidth: CGFloat?
+
+    private var resolvedSidebarWidth: CGFloat {
+        Self.resolvedSidebarWidth(stored: CGFloat(storedSidebarWidth))
+    }
+
+    /// Labels render only when the sidebar is wide enough to hold them.
+    private var showsSidebarLabels: Bool {
+        resolvedSidebarWidth >= Self.sidebarLabelThreshold
+    }
+
+    /// The header's leading column tracks the sidebar only while labels show.
+    /// At rail width the column would sit under the traffic lights, so it keeps
+    /// the collapsed geometry and its divider hides -- the same treatment the
+    /// fully hidden sidebar already uses, so no border jogs against the rail.
+    private var sidebarHeaderColumnWidth: CGFloat {
+        showsSidebar && showsSidebarLabels
+            ? resolvedSidebarWidth
+            : ScarecrowMacContentView.trafficLightInset + 30
+    }
 
     private var showsSidebar: Bool {
         Self.showsSidebar(
@@ -3354,11 +3378,12 @@ public struct ScarecrowMacContentView: View {
                     Rectangle()
                         .fill(Color.scarecrowBorder)
                         .frame(width: 1)
+                        .overlay(sidebarResizeHandle)
                 }
-                .frame(width: Self.sidebarWidth + 1)
-                .offset(x: showsSidebar ? 0 : -Self.sidebarWidth)
+                .frame(width: resolvedSidebarWidth + 1)
+                .offset(x: showsSidebar ? 0 : -resolvedSidebarWidth)
                 .frame(
-                    width: showsSidebar ? Self.sidebarWidth + 1 : 0,
+                    width: showsSidebar ? resolvedSidebarWidth + 1 : 0,
                     alignment: .leading)
                 .clipped()
                 .opacity(showsSidebar ? 1 : 0)
@@ -3486,11 +3511,7 @@ public struct ScarecrowMacContentView: View {
                 sidebarToggle
             }
             .padding(.trailing, showsSidebar ? 10 : 0)
-            .frame(
-                width: showsSidebar
-                    ? Self.sidebarWidth
-                    : ScarecrowMacContentView.trafficLightInset + 30,
-                alignment: .trailing)
+            .frame(width: sidebarHeaderColumnWidth, alignment: .trailing)
 
             HStack(spacing: 10) {
                 Image("BrandMark")
@@ -3524,11 +3545,8 @@ public struct ScarecrowMacContentView: View {
             Rectangle()
                 .fill(Color.scarecrowBorder)
                 .frame(width: 1)
-                .offset(
-                    x: showsSidebar
-                        ? Self.sidebarWidth
-                        : ScarecrowMacContentView.trafficLightInset + 30)
-                .opacity(showsSidebar ? 1 : 0)
+                .offset(x: sidebarHeaderColumnWidth)
+                .opacity(showsSidebar && showsSidebarLabels ? 1 : 0)
         }
         .overlay(alignment: .bottom) {
             Rectangle().fill(Color.scarecrowBorder).frame(height: 1)
@@ -3547,7 +3565,7 @@ public struct ScarecrowMacContentView: View {
             withAnimation(.easeInOut(duration: 0.22)) { sidebarExpanded.toggle() }
         } label: {
             Image(systemName: "sidebar.leading")
-                .font(.system(.body, design: .default, weight: .semibold))
+                .font(.system(.title2, design: .default, weight: .semibold))
                 .foregroundStyle(
                     sidebarExpanded ? Color.scarecrowAccent : Color.scarecrowTextSecondary)
                 .frame(width: 30, height: 30)
@@ -3560,34 +3578,83 @@ public struct ScarecrowMacContentView: View {
         .accessibilityIdentifier("scarecrow.header.sidebarToggle")
     }
 
+    /// Drags the boundary between the sidebar and the workspace. Released
+    /// below the label threshold, the sidebar snaps to the icon rail rather
+    /// than resting at an in-between width that truncates every label.
+    private var sidebarResizeHandle: some View {
+        Rectangle()
+            .fill(Color.clear)
+            .frame(width: 8)
+            .contentShape(Rectangle())
+            .onHover { inside in
+                if inside {
+                    NSCursor.resizeLeftRight.push()
+                } else {
+                    NSCursor.pop()
+                }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 1)
+                    .onChanged { value in
+                        let start = sidebarDragStartWidth ?? resolvedSidebarWidth
+                        sidebarDragStartWidth = start
+                        storedSidebarWidth = Double(
+                            min(
+                                max(start + value.translation.width, Self.sidebarRailWidth),
+                                Self.sidebarMaxWidth))
+                    }
+                    .onEnded { _ in
+                        sidebarDragStartWidth = nil
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            if CGFloat(storedSidebarWidth) < Self.sidebarLabelThreshold {
+                                storedSidebarWidth = Double(Self.sidebarRailWidth)
+                            }
+                        }
+                    }
+            )
+            .accessibilityHidden(true)
+    }
+
     /// Capture, Recordings and Settings, in a sidebar rather than the header.
+    /// At rail width the row is the symbol alone; the title stays as the
+    /// tooltip and the accessibility label, so nothing is lost with the words.
     private var destinationSidebar: some View {
         VStack(alignment: .leading, spacing: 4) {
             ForEach(Self.availableDestinations) { destination in
                 Button {
                     selection = destination
                 } label: {
-                    Label(destination.title, systemImage: destination.symbolName)
-                        .font(.system(.body, design: .default, weight: .semibold))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
-                        .background(
-                            selection == destination ? Color.scarecrowAccent : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 8))
-                        .foregroundStyle(
-                            selection == destination
-                                ? Color.scarecrowAccentInk : Color.scarecrowTextSecondary)
-                        .contentShape(Rectangle())
+                    Group {
+                        if showsSidebarLabels {
+                            Label(destination.title, systemImage: destination.symbolName)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            Image(systemName: destination.symbolName)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                        }
+                    }
+                    .font(.system(.body, design: .default, weight: .semibold))
+                    .padding(.horizontal, showsSidebarLabels ? 12 : 4)
+                    .padding(.vertical, 9)
+                    .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+                    .background(
+                        selection == destination ? Color.scarecrowAccent : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 8))
+                    .foregroundStyle(
+                        selection == destination
+                            ? Color.scarecrowAccentInk : Color.scarecrowTextSecondary)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .help(destination.title)
+                .accessibilityLabel(destination.title)
                 .accessibilityIdentifier(destination.navigationIdentifier)
             }
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 12)
-        .frame(width: Self.sidebarWidth, alignment: .topLeading)
+        .frame(width: resolvedSidebarWidth, alignment: .topLeading)
         .background(Color.scarecrowSurface)
         .accessibilityIdentifier("scarecrow.sidebar")
     }
@@ -4309,21 +4376,26 @@ public struct ScarecrowMacContentView: View {
 
     private var captureMetricsStrip: some View {
         HStack(spacing: ScarecrowDesign.Spacing.l) {
-            levelGauge(
-                "Mic", symbol: "mic.fill", value: model.micLevel, identifier: "meter-mic")
-            levelGauge(
-                "System", symbol: "speaker.wave.2.fill", value: model.systemLevel,
-                identifier: "meter-system")
-            Divider().frame(height: 28)
-            Text(formatElapsed(model.elapsed))
-                .font(ScarecrowDesign.Typography.metricInline)
-                .foregroundStyle(Color.scarecrowTextPrimary)
-                .accessibilityIdentifier("capture-elapsed")
-            Text("\(model.wordCount) words")
-                .font(.system(.body, design: .default, weight: .medium))
-                .foregroundStyle(Color.scarecrowTextSecondary)
-                .accessibilityIdentifier("word-count")
-                .frame(minWidth: 80, idealWidth: 120, maxWidth: 160)
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                levelGauge(
+                    "Mic", symbol: "mic.fill", value: model.micLevel,
+                    identifier: "meter-mic")
+                levelGauge(
+                    "System", symbol: "speaker.wave.2.fill", value: model.systemLevel,
+                    identifier: "meter-system")
+            }
+            Divider().frame(height: 40)
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                Text(formatElapsed(model.elapsed))
+                    .font(ScarecrowDesign.Typography.metricInline)
+                    .foregroundStyle(Color.scarecrowTextPrimary)
+                    .accessibilityIdentifier("capture-elapsed")
+                Text("\(model.wordCount) words")
+                    .font(.system(.body, design: .default, weight: .medium))
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                    .accessibilityIdentifier("word-count")
+                    .frame(minWidth: 80, idealWidth: 120, maxWidth: 160, alignment: .leading)
+            }
         }
         .fixedSize(horizontal: true, vertical: false)
     }
@@ -4444,6 +4516,20 @@ public struct ScarecrowMacContentView: View {
     /// The brand row is taller than the titlebar controls, leaving it 12pt low.
     static let trafficLightControlOffset: CGFloat = -12
     static let sidebarWidth: CGFloat = 208
+    /// Icon-only rail, the shape Signal and Messages collapse to. Wide enough
+    /// for a centered symbol inside the standard hit target, too narrow for a
+    /// label -- dragging below `sidebarLabelThreshold` snaps here.
+    static let sidebarRailWidth: CGFloat = 64
+    /// Under this width a label cannot render without truncating, so the
+    /// sidebar drops to icons rather than clipping words.
+    static let sidebarLabelThreshold: CGFloat = 150
+    static let sidebarMaxWidth: CGFloat = 320
+
+    /// The stored width resolved into one the sidebar can actually draw.
+    static func resolvedSidebarWidth(stored: CGFloat) -> CGFloat {
+        if stored < sidebarLabelThreshold { return sidebarRailWidth }
+        return min(max(stored, sidebarRailWidth), sidebarMaxWidth)
+    }
 
     /// Below this capture-content width, an open annotation pane (390pt fixed)
     /// leaves too little room for the workspace alongside an expanded sidebar,
@@ -4904,7 +4990,7 @@ public struct ScarecrowMacContentView: View {
 
         private static let segmentCount = 12
         private static let segmentSpacing: CGFloat = 2
-        private static let segmentHeight: CGFloat = 12
+        private static let segmentHeight: CGFloat = 8
         private static let peakDecayPerUpdate = 0.04
         /// Segment fractions above these switch the ladder into caution and clip.
         private static let cautionFraction = 0.7

@@ -1201,11 +1201,16 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert switcher.count("sidebarToggle") == 1
     assert "Spacer(minLength: ScarecrowMacContentView.trafficLightInset)" in switcher
     assert ".padding(.trailing, showsSidebar ? 10 : 0)" in switcher
-    assert "? Self.sidebarWidth" in switcher
-    assert ": ScarecrowMacContentView.trafficLightInset + 30" in switcher
+    # The sidebar is drag-resizable, so these track the resolved width
+    # rather than the fixed 208pt constant; the header's leading column
+    # keeps the traffic-light clearance whenever labels are not shown.
+    assert "width: sidebarHeaderColumnWidth, alignment: .trailing" in switcher
+    assert "ScarecrowMacContentView.trafficLightInset + 30" in mac
     assert switcher.index("sidebarToggle") < switcher.index('Image("BrandMark")')
     assert ".overlay(alignment: .leading)" in switcher
-    assert ".opacity(showsSidebar ? 1 : 0)" in switcher
+    # The header divider hides at rail width too, so no border jogs against
+    # a sidebar narrower than the traffic-light clearance.
+    assert ".opacity(showsSidebar && showsSidebarLabels ? 1 : 0)" in switcher
     assert ".animation(.easeInOut(duration: 0.22), value: showsSidebar)" in switcher
     assert "withAnimation(.easeInOut(duration: 0.22))" in content_view
     shell = content_view[
@@ -1214,9 +1219,9 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
         )
     ]
     assert "destinationSidebar" in shell
-    assert ".frame(width: Self.sidebarWidth + 1)" in shell
-    assert ".offset(x: showsSidebar ? 0 : -Self.sidebarWidth)" in shell
-    assert "width: showsSidebar ? Self.sidebarWidth + 1 : 0" in shell
+    assert ".frame(width: resolvedSidebarWidth + 1)" in shell
+    assert ".offset(x: showsSidebar ? 0 : -resolvedSidebarWidth)" in shell
+    assert "width: showsSidebar ? resolvedSidebarWidth + 1 : 0" in shell
     assert ".clipped()" in shell
     assert ".allowsHitTesting(showsSidebar)" in shell
     assert ".accessibilityHidden(!showsSidebar)" in shell
@@ -1227,7 +1232,7 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert "private var showsSidebar: Bool {" in content_view
     assert "static func showsSidebar(" in content_view
     assert ".transition(.move(edge: .leading)" not in content_view
-    assert ".frame(width: Self.sidebarWidth, alignment: .topLeading)" in content_view
+    assert ".frame(width: resolvedSidebarWidth, alignment: .topLeading)" in content_view
     assert '"recording-rail"' in mac
     assert 'accessibilityIdentifier: "scarecrow.captureRing"' in mac
     assert "destination.navigationIdentifier" in mac
@@ -1312,7 +1317,9 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     # The meters are icon-led; the word survives as the accessibility label.
     assert '"Mic", symbol: "mic.fill"' in utility_strip
     assert '"System", symbol: "speaker.wave.2.fill"' in utility_strip
-    assert ".frame(minWidth: 80, idealWidth: 120, maxWidth: 160)" in utility_strip
+    # The growth range is the contract; the stacked metrics also carry an
+    # explicit leading alignment.
+    assert ".frame(minWidth: 80, idealWidth: 120, maxWidth: 160" in utility_strip
     assert "HStack(spacing: 8)" in utility_strip
     assert "ScarecrowDesign.Metrics.minimumHitTarget" in utility_strip
     assert "minHeight: 42" not in utility_strip

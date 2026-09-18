@@ -117,7 +117,11 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     # for the traffic lights rather than painting its brand mark under them.
     assert "static let trafficLightInset: CGFloat = 78" in source
     assert "Spacer(minLength: ScarecrowMacContentView.trafficLightInset)" in switcher
-    assert ": ScarecrowMacContentView.trafficLightInset + 30" in switcher
+    # The sidebar is drag-resizable, so these track the resolved width
+    # rather than the fixed 208pt constant; the header's leading column
+    # keeps the traffic-light clearance whenever labels are not shown.
+    assert "width: sidebarHeaderColumnWidth, alignment: .trailing" in switcher
+    assert "ScarecrowMacContentView.trafficLightInset + 30" in source
     assert ".animation(.easeInOut(duration: 0.22), value: showsSidebar)" in switcher
     assert ".padding(.horizontal, 16)" not in switcher
     assert ".padding(.top, -" not in source
@@ -133,7 +137,7 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     sidebar_end = source.index("    private var currentDestination:")
     sidebar = source[sidebar_start:sidebar_end]
     assert "ForEach(Self.availableDestinations)" in sidebar
-    assert ".frame(width: Self.sidebarWidth, alignment: .topLeading)" in sidebar
+    assert ".frame(width: resolvedSidebarWidth, alignment: .topLeading)" in sidebar
     assert "accessibilityIdentifier(destination.navigationIdentifier)" in sidebar
     assert 'accessibilityIdentifier("scarecrow.sidebar")' in sidebar
     toggle_start = source.index("    private var sidebarToggle: some View")
@@ -148,9 +152,9 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     ]
     assert "if sidebarExpanded {" not in shell
     assert "destinationSidebar" in shell
-    assert ".frame(width: Self.sidebarWidth + 1)" in shell
-    assert "width: showsSidebar ? Self.sidebarWidth + 1 : 0" in shell
-    assert ".offset(x: showsSidebar ? 0 : -Self.sidebarWidth)" in shell
+    assert ".frame(width: resolvedSidebarWidth + 1)" in shell
+    assert "width: showsSidebar ? resolvedSidebarWidth + 1 : 0" in shell
+    assert ".offset(x: showsSidebar ? 0 : -resolvedSidebarWidth)" in shell
     assert ".accessibilityHidden(!showsSidebar)" in shell
     # Auto-collapse (annotation pane open + narrow window) hides the sidebar
     # without touching the persisted preference -- it derives visibility
