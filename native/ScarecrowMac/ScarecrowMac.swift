@@ -3329,9 +3329,18 @@ public struct ScarecrowMacContentView: View {
     @AppStorage("ScarecrowMacSidebarWidth")
     private var storedSidebarWidth: Double = 208
     @State private var sidebarDragStartWidth: CGFloat?
+    /// The live width while a drag is in flight. A drag must not read the
+    /// snapped width: `resolvedSidebarWidth(stored:)` collapses to the rail the
+    /// moment the width crosses below the label threshold, which would jump the
+    /// sidebar to 64pt under a cursor still at 149 and then bounce it back on
+    /// the next delta. Snapping belongs at release, not during the gesture.
+    @State private var sidebarDragWidth: CGFloat?
 
     private var resolvedSidebarWidth: CGFloat {
-        Self.resolvedSidebarWidth(stored: CGFloat(storedSidebarWidth))
+        if let dragging = sidebarDragWidth {
+            return min(max(dragging, Self.sidebarRailWidth), Self.sidebarMaxWidth)
+        }
+        return Self.resolvedSidebarWidth(stored: CGFloat(storedSidebarWidth))
     }
 
     /// Labels render only when the sidebar is wide enough to hold them.
@@ -3594,21 +3603,23 @@ public struct ScarecrowMacContentView: View {
                 }
             }
             .gesture(
-                DragGesture(minimumDistance: 1)
+                DragGesture(minimumDistance: 1, coordinateSpace: .global)
                     .onChanged { value in
                         let start = sidebarDragStartWidth ?? resolvedSidebarWidth
                         sidebarDragStartWidth = start
-                        storedSidebarWidth = Double(
-                            min(
-                                max(start + value.translation.width, Self.sidebarRailWidth),
-                                Self.sidebarMaxWidth))
+                        sidebarDragWidth = min(
+                            max(start + value.translation.width, Self.sidebarRailWidth),
+                            Self.sidebarMaxWidth)
                     }
                     .onEnded { _ in
+                        let finished = sidebarDragWidth ?? resolvedSidebarWidth
                         sidebarDragStartWidth = nil
                         withAnimation(.easeInOut(duration: 0.16)) {
-                            if CGFloat(storedSidebarWidth) < Self.sidebarLabelThreshold {
-                                storedSidebarWidth = Double(Self.sidebarRailWidth)
-                            }
+                            storedSidebarWidth = Double(
+                                finished < Self.sidebarLabelThreshold
+                                    ? Self.sidebarRailWidth
+                                    : finished)
+                            sidebarDragWidth = nil
                         }
                     }
             )
