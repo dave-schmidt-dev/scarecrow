@@ -72,6 +72,60 @@ def test_capture_uses_adaptive_controls_without_dock_clearance() -> None:
     assert ".padding(.bottom" not in transcript
 
 
+def test_sidebar_resize_drag_cannot_fight_itself() -> None:
+    """The 2026-09-18 owner run: dragging the divider made the sidebar shake.
+
+    Two feedback loops, both of which this pins. The width resolver snapped to
+    the icon rail the moment the width crossed below the label threshold, so a
+    live drag jumped the sidebar out from under the cursor and the next delta
+    bounced it back. And the gesture read its translation in the local space of
+    the very handle it was moving, so the view sliding under a stationary
+    cursor distorted the following frame's translation.
+    """
+    source = MAC_SOURCE.read_text()
+    handle_start = source.index("    private var sidebarResizeHandle: some View")
+    handle_end = source.index("    private func setSidebarHandleCursor")
+    handle = source[handle_start:handle_end]
+
+    # A drag must not be measured against a space that moves with the drag.
+    assert "DragGesture(minimumDistance: 1, coordinateSpace: .global)" in handle
+    # Snapping is a release action, never a mid-gesture one.
+    assert "sidebarDragWidth = min(" in handle
+    assert "storedSidebarWidth" not in handle.split(".onEnded")[0]
+    assert "finished < Self.sidebarLabelThreshold" in handle
+
+    # The live width wins over the snapped resolver while a drag is in flight.
+    resolver_start = source.index("    private var resolvedSidebarWidth: CGFloat {")
+    resolver_end = source.index("    private var showsSidebarLabels")
+    resolver = source[resolver_start:resolver_end]
+    assert "if let dragging = sidebarDragWidth {" in resolver
+    stored_read = "stored: CGFloat(storedSidebarWidth)"
+    assert resolver.index("dragging") < resolver.index(stored_read)
+
+
+def test_sidebar_resize_cursor_is_balanced() -> None:
+    """An unmatched NSCursor.push leaves the resize cursor stuck window-wide.
+
+    Hiding the sidebar while the pointer rests on the handle stops the
+    container hit-testing before SwiftUI reports the hover exit, so the pop
+    that would balance the push never arrives on its own.
+    """
+    source = MAC_SOURCE.read_text()
+    helper_start = source.index("    private func setSidebarHandleCursor")
+    helper_end = source.index("    /// Capture, Recordings and Settings")
+    helper = source[helper_start:helper_end]
+    assert "guard active != isHoveringSidebarHandle else { return }" in helper
+    assert helper.count("NSCursor.resizeLeftRight.push()") == 1
+    assert helper.count("NSCursor.pop()") == 1
+
+    handle_start = source.index("    private var sidebarResizeHandle: some View")
+    handle = source[handle_start:helper_start]
+    # Every path that ends a hover releases the cursor, not just the exit event.
+    assert ".onChange(of: showsSidebar)" in handle
+    assert ".onDisappear { setSidebarHandleCursor(active: false) }" in handle
+    assert "NSCursor" not in handle
+
+
 def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     """Destinations live in a collapsible sidebar; audio controls can wrap."""
     source = MAC_SOURCE.read_text()
@@ -120,7 +174,9 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     # The sidebar is drag-resizable, so these track the resolved width
     # rather than the fixed 208pt constant; the header's leading column
     # keeps the traffic-light clearance whenever labels are not shown.
-    assert "width: sidebarHeaderColumnWidth, alignment: .trailing" in switcher
+    # Leading, so the toggle stays beside the traffic lights at every
+    # sidebar width instead of riding the sidebar's right edge.
+    assert "width: sidebarHeaderColumnWidth, alignment: .leading" in switcher
     assert "ScarecrowMacContentView.trafficLightInset + 30" in source
     assert ".animation(.easeInOut(duration: 0.22), value: showsSidebar)" in switcher
     assert ".padding(.horizontal, 16)" not in switcher

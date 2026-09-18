@@ -3335,6 +3335,11 @@ public struct ScarecrowMacContentView: View {
     /// sidebar to 64pt under a cursor still at 149 and then bounce it back on
     /// the next delta. Snapping belongs at release, not during the gesture.
     @State private var sidebarDragWidth: CGFloat?
+    /// Guards the cursor push/pop pair. An unmatched push leaves the resize
+    /// cursor stuck across the whole window, and hiding the sidebar while the
+    /// pointer rests on the handle suppresses the exit event that would balance
+    /// it -- the container stops hit-testing before SwiftUI reports the exit.
+    @State private var isHoveringSidebarHandle = false
 
     private var resolvedSidebarWidth: CGFloat {
         if let dragging = sidebarDragWidth {
@@ -3518,9 +3523,10 @@ public struct ScarecrowMacContentView: View {
             HStack(spacing: 0) {
                 Spacer(minLength: ScarecrowMacContentView.trafficLightInset)
                 sidebarToggle
+                Spacer(minLength: 0)
             }
             .padding(.trailing, showsSidebar ? 10 : 0)
-            .frame(width: sidebarHeaderColumnWidth, alignment: .trailing)
+            .frame(width: sidebarHeaderColumnWidth, alignment: .leading)
 
             HStack(spacing: 10) {
                 Image("BrandMark")
@@ -3575,8 +3581,7 @@ public struct ScarecrowMacContentView: View {
         } label: {
             Image(systemName: "sidebar.leading")
                 .font(.system(.title2, design: .default, weight: .semibold))
-                .foregroundStyle(
-                    sidebarExpanded ? Color.scarecrowAccent : Color.scarecrowTextSecondary)
+                .foregroundStyle(Color.scarecrowTextSecondary)
                 .frame(width: 30, height: 30)
                 .contentShape(Rectangle())
         }
@@ -3596,12 +3601,12 @@ public struct ScarecrowMacContentView: View {
             .frame(width: 8)
             .contentShape(Rectangle())
             .onHover { inside in
-                if inside {
-                    NSCursor.resizeLeftRight.push()
-                } else {
-                    NSCursor.pop()
-                }
+                setSidebarHandleCursor(active: inside)
             }
+            .onChange(of: showsSidebar) { _, visible in
+                if !visible { setSidebarHandleCursor(active: false) }
+            }
+            .onDisappear { setSidebarHandleCursor(active: false) }
             .gesture(
                 DragGesture(minimumDistance: 1, coordinateSpace: .global)
                     .onChanged { value in
@@ -3624,6 +3629,18 @@ public struct ScarecrowMacContentView: View {
                     }
             )
             .accessibilityHidden(true)
+    }
+
+    /// Pushes and pops the resize cursor exactly once per hover, so no path
+    /// can leave the stack unbalanced.
+    private func setSidebarHandleCursor(active: Bool) {
+        guard active != isHoveringSidebarHandle else { return }
+        isHoveringSidebarHandle = active
+        if active {
+            NSCursor.resizeLeftRight.push()
+        } else {
+            NSCursor.pop()
+        }
     }
 
     /// Capture, Recordings and Settings, in a sidebar rather than the header.
@@ -4534,7 +4551,7 @@ public struct ScarecrowMacContentView: View {
     /// Under this width a label cannot render without truncating, so the
     /// sidebar drops to icons rather than clipping words.
     static let sidebarLabelThreshold: CGFloat = 150
-    static let sidebarMaxWidth: CGFloat = 320
+    static let sidebarMaxWidth: CGFloat = 220
 
     /// The stored width resolved into one the sidebar can actually draw.
     static func resolvedSidebarWidth(stored: CGFloat) -> CGFloat {

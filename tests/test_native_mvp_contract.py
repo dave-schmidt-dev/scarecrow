@@ -1204,7 +1204,9 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     # The sidebar is drag-resizable, so these track the resolved width
     # rather than the fixed 208pt constant; the header's leading column
     # keeps the traffic-light clearance whenever labels are not shown.
-    assert "width: sidebarHeaderColumnWidth, alignment: .trailing" in switcher
+    # Leading, so the toggle stays beside the traffic lights at every
+    # sidebar width instead of riding the sidebar's right edge.
+    assert "width: sidebarHeaderColumnWidth, alignment: .leading" in switcher
     assert "ScarecrowMacContentView.trafficLightInset + 30" in mac
     assert switcher.index("sidebarToggle") < switcher.index('Image("BrandMark")')
     assert ".overlay(alignment: .leading)" in switcher

@@ -481,12 +481,24 @@ area instead of reserving an empty top band: the
 Scarecrow mark and product name lead, destinations stay centered, and recorder
 state remains visible at the trailing edge. Capture is
 transcript-first: idle shows telemetry and Name / Context / Task / Speakers /
-Notes with a prominent 112-point Start that collapses to a 64-point active
+Notes with a prominent 92-point Start that collapses to a 64-point active
 control. Those annotation controls open a persistent right-side workspace for
 the current session: select an item from its list, edit it in the larger detail
 area, add another item, or delete the selected item without obscuring the
-transcript. The always-visible meter, timer, word-count, and metadata labels use
-scalable semantic type, and Mic/System labels stay on one line. Recording reveals a responsive second row of audio controls;
+transcript. The always-visible timer, word-count, and metadata labels use
+scalable semantic type. The two capture meters are segmented ladders led by a
+microphone and a speaker symbol rather than the words Mic and System, stacked
+over one another with the elapsed time and word count beside them; unlit
+segments stay visible with no signal, and the top two segments are the clip
+zone, so clipping is a fixed position rather than a color change. The spoken
+labels survive on the meters' accessibility elements.
+
+On Mac the destination list is a sidebar whose divider drags: release it below
+150 points and it snaps to a 64-point icon-only rail, in the manner of Signal
+or Messages, and anywhere above that it rests at the dragged width up to 220.
+The width persists across launches alongside the show/hide preference, and at
+rail width each destination keeps its title as a tooltip and as its
+accessibility label. Recording reveals a responsive second row of audio controls;
 processing substitutes its Skip and Discard actions. The transcript begins
 immediately below with no bottom control band. Settings fills the desktop with
 adaptive cards that collapse naturally as the window narrows. Its Appearance
