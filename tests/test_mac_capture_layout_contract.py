@@ -485,3 +485,18 @@ def test_recording_list_uses_a_tighter_card_than_the_capture_surface():
     assert f"{card_init}ScarecrowDesign.Metrics.standardPadding," in shared
     assert "ScarecrowSessionCard(padding: ScarecrowDesign.Spacing.m)" in source
     assert "LazyVStack(spacing: ScarecrowDesign.Spacing.s)" in source
+
+
+def test_artifact_chip_hover_state_lives_in_a_view():
+    """A ButtonStyle is not in the view graph, so `@State` on the style itself
+    has no storage to attach to and the hover would never redraw."""
+    source = MAC_SOURCE.read_text()
+
+    start = source.index("private struct ScarecrowMacArtifactChipStyle")
+    style = source[start : source.index("private struct ScarecrowSettingsRowStyle")]
+
+    assert "private struct Chip: View" in style
+    assert "@State private var isHovering = false" in style
+    assert style.index("private struct Chip: View") < style.index(
+        "@State private var isHovering"
+    )

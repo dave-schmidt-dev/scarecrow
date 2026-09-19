@@ -569,6 +569,15 @@ alert explaining that annotations attach to the active recording; the pane
 stays closed. Entering processing also closes an open pane. Recording and paused
 states keep the annotation workspace available.
 
+Each Recordings row leads with the session's own date and time; the canonical
+folder name stays below it in muted monospace, because that name is the session
+key recovery takes and the name the folder carries in Finder. Artifact links
+open as accent chips rather than system-blue links, and the list uses a tighter
+card inset than the capture surface so a long catalog stays scannable. Mac
+Settings shares one label column across its detail rows, and every control on
+it -- including the text-size choice -- uses the app's own button treatment
+rather than the macOS accent.
+
 The Mac Recordings catalog opens saved Transcript and Summary artifacts inside
 the app with bounded loading and visible failure state. Saved summaries are
 displayed with native Markdown formatting and an always-visible Done control;

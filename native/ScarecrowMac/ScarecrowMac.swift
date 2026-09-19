@@ -3041,26 +3041,36 @@ struct ScarecrowMacActionButtonStyle: ButtonStyle {
     }
 }
 
-/// Settings detail rows share one label column so values line up down the
-/// card. A bare `LabeledContent` outside a `Form` lets every row negotiate its
-/// own gutter, which is why the device and library fields never aligned.
 /// Artifact chips on a recording row. SwiftUI's link button style and a bare
 /// `Link` both paint the system accent, which is the one colour the warm
-/// palette does not contain. The chip keeps link affordance -- accent text, underline on
-/// hover -- without the blue.
+/// palette does not contain. The chip keeps link affordance -- accent text,
+/// underline on hover -- without the blue.
 private struct ScarecrowMacArtifactChipStyle: ButtonStyle {
-    @State private var isHovering = false
-
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(.caption, design: .default, weight: .medium))
-            .foregroundStyle(Color.scarecrowAccent)
-            .underline(isHovering)
-            .opacity(configuration.isPressed ? 0.6 : 1)
-            .onHover { isHovering = $0 }
+        Chip(configuration: configuration)
+    }
+
+    /// The hover state lives in a real `View`. A `ButtonStyle` is not part of
+    /// the view graph, so `@State` declared on the style itself has no storage
+    /// to attach to and the hover never redraws.
+    private struct Chip: View {
+        let configuration: Configuration
+        @State private var isHovering = false
+
+        var body: some View {
+            configuration.label
+                .font(.system(.caption, design: .default, weight: .medium))
+                .foregroundStyle(Color.scarecrowAccent)
+                .underline(isHovering)
+                .opacity(configuration.isPressed ? 0.6 : 1)
+                .onHover { isHovering = $0 }
+        }
     }
 }
 
+/// Settings detail rows share one label column so values line up down the
+/// card. A bare `LabeledContent` outside a `Form` lets every row negotiate its
+/// own gutter, which is why the device and library fields never aligned.
 private struct ScarecrowSettingsRowStyle: LabeledContentStyle {
     static let labelColumnWidth: CGFloat = 132
 
