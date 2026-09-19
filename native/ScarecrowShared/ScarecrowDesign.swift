@@ -373,15 +373,23 @@ public struct ScarecrowFieldSignalRail: View {
 /// A consistent surface for an individual session or capture concern.
 public struct ScarecrowSessionCard<Content: View>: View {
     private let content: Content
+    private let padding: Double
 
-    public init(@ViewBuilder content: () -> Content) {
+    /// `padding` exists for list rows. A catalog of 149 recordings at the
+    /// standard card inset shows six at a time, so the recordings list asks for
+    /// a tighter surface without forking the card's border, fill and radius.
+    public init(
+        padding: Double = ScarecrowDesign.Metrics.standardPadding,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.padding = padding
         self.content = content()
     }
 
     public var body: some View {
         content
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(ScarecrowDesign.Metrics.standardPadding)
+            .padding(padding)
             .background(Color.scarecrowSurface)
             .overlay(
                 RoundedRectangle(cornerRadius: CGFloat(ScarecrowDesign.Metrics.cardCornerRadius))

@@ -446,3 +446,42 @@ def test_annotation_mutations_show_progress_and_disable_every_mutation_control()
     )
     assert annotation.count(".disabled(model.isAnnotationMutationInFlight)") >= 3
     assert "|| model.isAnnotationMutationInFlight" in annotation
+
+
+def test_recording_artifacts_do_not_paint_the_system_link_colour():
+    """`.link` and a bare `Link` both render system blue, the one colour the
+    warm palette does not contain. Artifact chips carry accent text instead."""
+    source = MAC_SOURCE.read_text()
+
+    assert ".buttonStyle(.link)" not in source
+    assert "private struct ScarecrowMacArtifactChipStyle: ButtonStyle" in source
+    assert source.count(".buttonStyle(ScarecrowMacArtifactChipStyle())") == 2
+    assert "foregroundStyle(Color.scarecrowAccent)" in source
+
+
+def test_recording_rows_lead_with_the_date_and_keep_the_session_key():
+    """The folder name is the session's lookup key for `recoverProcessing` and
+    for Finder, so it survives below the headline rather than replacing it."""
+    source = MAC_SOURCE.read_text()
+
+    headline = source.index("private static func recordingHeadline")
+    subtitle = source.index("private static func recordingSubtitle")
+    block = source[headline : subtitle + 400]
+
+    assert "row.displayTitle ?? row.recordedAt.formatted" in block
+    fallback = "guard row.displayTitle != nil else"
+    assert f"{fallback} {{ return row.canonicalDirectoryName }}" in block
+    assert "Text(Self.recordingHeadline(row))" in source
+    assert "Text(Self.recordingSubtitle(row))" in source
+
+
+def test_recording_list_uses_a_tighter_card_than_the_capture_surface():
+    """149 recordings at the standard 16pt card inset show six at a time."""
+    source = MAC_SOURCE.read_text()
+    design = MAC_SOURCE.parent.parent / "ScarecrowShared" / "ScarecrowDesign.swift"
+    shared = design.read_text()
+
+    card_init = "public init(\n        padding: Double = "
+    assert f"{card_init}ScarecrowDesign.Metrics.standardPadding," in shared
+    assert "ScarecrowSessionCard(padding: ScarecrowDesign.Spacing.m)" in source
+    assert "LazyVStack(spacing: ScarecrowDesign.Spacing.s)" in source

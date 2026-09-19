@@ -3044,6 +3044,23 @@ struct ScarecrowMacActionButtonStyle: ButtonStyle {
 /// Settings detail rows share one label column so values line up down the
 /// card. A bare `LabeledContent` outside a `Form` lets every row negotiate its
 /// own gutter, which is why the device and library fields never aligned.
+/// Artifact chips on a recording row. SwiftUI's link button style and a bare
+/// `Link` both paint the system accent, which is the one colour the warm
+/// palette does not contain. The chip keeps link affordance -- accent text, underline on
+/// hover -- without the blue.
+private struct ScarecrowMacArtifactChipStyle: ButtonStyle {
+    @State private var isHovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(.caption, design: .default, weight: .medium))
+            .foregroundStyle(Color.scarecrowAccent)
+            .underline(isHovering)
+            .opacity(configuration.isPressed ? 0.6 : 1)
+            .onHover { isHovering = $0 }
+    }
+}
+
 private struct ScarecrowSettingsRowStyle: LabeledContentStyle {
     static let labelColumnWidth: CGFloat = 132
 
@@ -3890,6 +3907,7 @@ public struct ScarecrowMacContentView: View {
                     .foregroundStyle(Color.scarecrowTextSecondary)
                 Spacer()
                 Button("Refresh", systemImage: "arrow.clockwise") { recordings.refresh() }
+                    .buttonStyle(ScarecrowMacActionButtonStyle())
                     .disabled(recordings.isRefreshing)
                     .accessibilityIdentifier("scarecrow.recordings.refresh")
             }
@@ -3904,16 +3922,18 @@ public struct ScarecrowMacContentView: View {
                         .accessibilityIdentifier("scarecrow.recordings.empty")
                 }
             } else {
-                LazyVStack(spacing: 12) {
+                LazyVStack(spacing: ScarecrowDesign.Spacing.s) {
                     ForEach(recordings.rows) { row in
-                        ScarecrowSessionCard {
-                            HStack(alignment: .top, spacing: 14) {
+                        ScarecrowSessionCard(padding: ScarecrowDesign.Spacing.m) {
+                            HStack(alignment: .top, spacing: ScarecrowDesign.Spacing.m) {
                                 Image(systemName: row.source == .phone ? "iphone" : "desktopcomputer")
                                     .foregroundStyle(Color.scarecrowAccent)
-                                VStack(alignment: .leading, spacing: 5) {
-                                    Text(row.name).font(.headline)
-                                    Text(row.recordedAt.formatted(date: .abbreviated, time: .shortened))
-                                        .foregroundStyle(Color.scarecrowTextSecondary)
+                                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                                    Text(Self.recordingHeadline(row))
+                                        .font(.headline)
+                                    Text(Self.recordingSubtitle(row))
+                                        .font(.system(.caption, design: .monospaced))
+                                        .foregroundStyle(Color.scarecrowTextMuted)
                                     if let details = row.details {
                                         Text(details)
                                             .font(.caption)
@@ -3927,13 +3947,13 @@ public struct ScarecrowMacContentView: View {
                                             .foregroundStyle(Color.scarecrowError)
                                     }
                                     if !row.artifacts.isEmpty {
-                                        HStack {
+                                        HStack(spacing: ScarecrowDesign.Spacing.m) {
                                             ForEach(row.artifacts) { artifact in
                                                 if artifact.kind == .transcript || artifact.kind == .summary {
                                                     Button(artifact.kind.rawValue.capitalized) {
                                                         artifactViewer = .init(artifact: artifact)
                                                     }
-                                                    .buttonStyle(.link)
+                                                    .buttonStyle(ScarecrowMacArtifactChipStyle())
                                                     .accessibilityIdentifier(
                                                         Self.artifactButtonIdentifier(
                                                             sessionID: row.id,
@@ -3944,6 +3964,7 @@ public struct ScarecrowMacContentView: View {
                                                             kind: artifact.kind))
                                                 } else {
                                                     Link(artifact.kind.rawValue.capitalized, destination: artifact.url)
+                                                        .buttonStyle(ScarecrowMacArtifactChipStyle())
                                                 }
                                             }
                                         }
@@ -3951,8 +3972,10 @@ public struct ScarecrowMacContentView: View {
                                     }
                                 }
                                 Spacer()
-                                VStack(alignment: .trailing, spacing: 5) {
+                                VStack(alignment: .trailing, spacing: ScarecrowDesign.Spacing.xs) {
                                     Text(row.location.rawValue)
+                                        .font(ScarecrowDesign.Typography.caption)
+                                        .foregroundStyle(Color.scarecrowTextMuted)
                                         .accessibilityIdentifier("scarecrow.recording.location.\(row.id)")
                                     if let transferBadge = row.transferBadge {
                                         Text(transferBadge.rawValue)
@@ -3961,6 +3984,7 @@ public struct ScarecrowMacContentView: View {
                                     }
                                     if let bytes = row.byteCount {
                                         Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+                                            .font(ScarecrowDesign.Typography.caption)
                                             .foregroundStyle(Color.scarecrowTextSecondary)
                                     }
                                 }
@@ -3998,6 +4022,20 @@ public struct ScarecrowMacContentView: View {
             }
         }
         .task { recordings.refresh() }
+    }
+
+    /// A recording's own timestamp reads better than the folder name macOS
+    /// gives it, but the folder name is the session's lookup key -- it is what
+    /// `recoverProcessing(sessionID:)` takes and what the owner sees in Finder.
+    /// So the date leads and the key survives on the line below.
+    private static func recordingHeadline(_ row: ScarecrowMacRecordingRow) -> String {
+        row.displayTitle ?? row.recordedAt.formatted(date: .abbreviated, time: .shortened)
+    }
+
+    private static func recordingSubtitle(_ row: ScarecrowMacRecordingRow) -> String {
+        guard row.displayTitle != nil else { return row.canonicalDirectoryName }
+        let stamp = row.recordedAt.formatted(date: .abbreviated, time: .shortened)
+        return "\(stamp)  ·  \(row.canonicalDirectoryName)"
     }
 
     private func share(_ row: ScarecrowMacRecordingRow) {
