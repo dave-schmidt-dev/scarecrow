@@ -1,5 +1,6 @@
 """Structural contracts for the compact native-Mac Capture composition."""
 
+import re
 from pathlib import Path
 
 MAC_SOURCE = (
@@ -39,7 +40,9 @@ def test_capture_uses_adaptive_controls_without_dock_clearance() -> None:
     transcript = source[transcript_start:transcript_end]
 
     assert "GeometryReader" not in capture
-    primary_row_start = capture.index("HStack(alignment: .center, spacing: 12)")
+    primary_row_start = capture.index(
+        "HStack(alignment: .center, spacing: ScarecrowDesign.Spacing.m)"
+    )
     primary_row_end = capture.index(
         "                if model.canStop && model.runtimeState != .processing",
         primary_row_start,
@@ -70,6 +73,34 @@ def test_capture_uses_adaptive_controls_without_dock_clearance() -> None:
     assert "captureTelemetryDockClearance" not in source
     assert ".padding(.top" not in capture
     assert ".padding(.bottom" not in transcript
+
+
+def test_mac_controls_and_stacks_use_scarecrow_tokens() -> None:
+    """Mac controls keep the warm treatment and the shared layout rhythm."""
+    source = MAC_SOURCE.read_text()
+
+    assert not re.search(r"\.buttonStyle\(\.(?:bordered|borderedProminent)\)", source)
+
+    transcript_start = source.index('Text("LIVE TRANSCRIPT")')
+    transcript_end = source.index(
+        "                if !model.transcriptLines.isEmpty", transcript_start
+    )
+    transcript_heading = source[transcript_start:transcript_end]
+    assert ".font(ScarecrowDesign.Typography.label)" in transcript_heading
+    assert ".foregroundStyle(Color.scarecrowTextPrimary)" in transcript_heading
+    assert "ScarecrowDesign.Typography.eyebrow" not in transcript_heading
+    assert "Color.scarecrowTextMuted" not in transcript_heading
+
+    # Nonzero SwiftUI stack and grid spacing must use the shared rhythm. Zero
+    # remains deliberate where views need to join without a visible gap.
+    assert not re.search(r"\b(?:horizontal|vertical)?[Ss]pacing:\s*(?!0\b)\d", source)
+
+    # These named values are precise transcript and meter geometry, not layout
+    # rhythm. Their call sites make the exception auditable.
+    assert "private static let transcriptRowSpacing: CGFloat = 3" in source
+    assert "verticalSpacing: Self.transcriptRowSpacing" in source
+    assert "private static let segmentSpacing: CGFloat = 2" in source
+    assert "HStack(spacing: Self.segmentSpacing)" in source
 
 
 def test_sidebar_resize_drag_cannot_fight_itself() -> None:
@@ -220,7 +251,7 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     assert "static func showsSidebar(" in source
     assert "static let annotationPaneCollapseThreshold: CGFloat = 900" in source
     assert "ViewThatFits(in: .horizontal)" in source
-    assert "VStack(spacing: 6)" in source
+    assert "VStack(spacing: ScarecrowDesign.Spacing.s)" in source
     assert capture.index("captureUtilityStrip") < capture.index("transcript")
 
 
@@ -284,7 +315,7 @@ def test_idle_capture_control_labels_do_not_use_caption_type() -> None:
     assert ".frame(minWidth: 96" in gauge
 
     assert "ViewThatFits(in: .horizontal)" in utility
-    assert "VStack(alignment: .leading, spacing: 8)" in utility
+    assert "VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s)" in utility
 
     design = DESIGN_SOURCE.read_text()
     rail_start = design.index("public struct ScarecrowRecordingRail")

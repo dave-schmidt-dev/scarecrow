@@ -1322,7 +1322,7 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     # The growth range is the contract; the stacked metrics also carry an
     # explicit leading alignment.
     assert ".frame(minWidth: 80, idealWidth: 120, maxWidth: 160" in utility_strip
-    assert "HStack(spacing: 8)" in utility_strip
+    assert "HStack(spacing: ScarecrowDesign.Spacing.s)" in utility_strip
     assert "ScarecrowDesign.Metrics.minimumHitTarget" in utility_strip
     assert "minHeight: 42" not in utility_strip
     assert "ProgressView" not in utility_strip

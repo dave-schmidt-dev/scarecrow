@@ -493,6 +493,13 @@ segments stay visible with no signal, and the top two segments are the clip
 zone, so clipping is a fixed position rather than a color change. The spoken
 labels survive on the meters' accessibility elements.
 
+Every reachable Mac action now uses the app's own warm action-button treatment,
+including artifact sharing, recorder recovery, audio controls, processing
+decisions, and annotation save/delete actions. Nonzero stack and grid spacing
+comes from `ScarecrowDesign.Spacing`; only named transcript/meter geometry keeps
+finer values. The live-transcript heading uses primary label typography instead
+of muted monospaced caption text.
+
 On Mac the destination list is a sidebar whose divider drags: release it below
 150 points and it snaps to a 64-point icon-only rail, in the manner of Signal
 or Messages, and anywhere above that it rests at the dragged width up to 220.

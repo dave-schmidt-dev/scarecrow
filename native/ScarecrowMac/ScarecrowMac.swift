@@ -3095,11 +3095,11 @@ private struct ScarecrowMacAccessRow: View {
     let identifier: String
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
+        HStack(alignment: .top, spacing: ScarecrowDesign.Spacing.m) {
             Image(systemName: symbolName)
                 .foregroundStyle(Color.scarecrowAccent)
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
                 Text(label)
                     .font(ScarecrowDesign.Typography.label)
                     .foregroundStyle(Color.scarecrowTextSecondary)
@@ -3130,7 +3130,7 @@ private struct ScarecrowSummaryMarkdownView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 switch block {
                 case .heading(let level, let text):
@@ -3172,9 +3172,9 @@ private struct ScarecrowSummaryMarkdownView: View {
 
     @ViewBuilder
     private func list(_ items: [String], ordered: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
             ForEach(Array(items.enumerated()), id: \.offset) { index, item in
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: ScarecrowDesign.Spacing.s) {
                     Text(ordered ? "\(index + 1)." : "•")
                         .foregroundStyle(Color.scarecrowTextSecondary)
                     inlineText(item)
@@ -3207,7 +3207,7 @@ private struct ScarecrowMacArtifactViewer: View {
     @State private var loadState: LoadState = .loading
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.l) {
             Text(selection.artifact.kind.rawValue.capitalized)
                 .font(.title2.weight(.semibold))
             Group {
@@ -3537,10 +3537,10 @@ public struct ScarecrowMacContentView: View {
             }
         }
         .sheet(item: $sharedAudio) { payload in
-            VStack(spacing: 16) {
+            VStack(spacing: ScarecrowDesign.Spacing.l) {
                 Text("Share Audio").font(.headline)
                 ShareLink(item: payload.url) { Label("Open Share Sheet", systemImage: "square.and.arrow.up") }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
                 Button("Done") { sharedAudio = nil }
             }
             .padding(24)
@@ -3574,7 +3574,7 @@ public struct ScarecrowMacContentView: View {
             .padding(.trailing, showsSidebar ? 10 : 0)
             .frame(width: sidebarHeaderColumnWidth, alignment: .leading)
 
-            HStack(spacing: 10) {
+            HStack(spacing: ScarecrowDesign.Spacing.m) {
                 Image("BrandMark")
                     .resizable()
                     .scaledToFit()
@@ -3693,7 +3693,7 @@ public struct ScarecrowMacContentView: View {
     /// At rail width the row is the symbol alone; the title stays as the
     /// tooltip and the accessibility label, so nothing is lost with the words.
     private var destinationSidebar: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
             ForEach(Self.availableDestinations) { destination in
                 Button {
                     selection = destination
@@ -3752,9 +3752,9 @@ public struct ScarecrowMacContentView: View {
     }
 
     private var captureWorkspace: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .center, spacing: 12) {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                HStack(alignment: .center, spacing: ScarecrowDesign.Spacing.m) {
                     captureUtilityStrip
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .layoutPriority(2)
@@ -3789,7 +3789,7 @@ public struct ScarecrowMacContentView: View {
             .padding(.vertical, 8)
             .background(Color.scarecrowSurface, in: RoundedRectangle(cornerRadius: 12))
 
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
                 if let request = model.pendingDecision,
                    request.kind.caseInsensitiveCompare("summary") == .orderedSame {
                     summaryReviewPage(request)
@@ -4063,7 +4063,7 @@ public struct ScarecrowMacContentView: View {
 
     private var deviceAndTransferCard: some View {
         ScarecrowSessionCard {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
                 settingsCardTitle(.deviceAndTransfer)
                 Text("Direct transfer goes to your paired iPhone first; iCloud takes over only when it is unavailable.")
                     .font(ScarecrowDesign.Typography.body)
@@ -4103,7 +4103,7 @@ public struct ScarecrowMacContentView: View {
     }
 
     private var deviceDetails: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
             LabeledContent("This Mac", value: ProcessInfo.processInfo.hostName)
             LabeledContent("Paired iPhone", value: nearby.peerDisplayName ?? "Not paired")
             LabeledContent("Connection", value: nearby.status)
@@ -4132,11 +4132,11 @@ public struct ScarecrowMacContentView: View {
                 columns: [
                     GridItem(
                         .adaptive(minimum: 380, maximum: 660),
-                        spacing: 18,
+                        spacing: ScarecrowDesign.Spacing.l,
                         alignment: .top)
                 ],
                 alignment: .leading,
-                spacing: 18
+                spacing: ScarecrowDesign.Spacing.l
             ) {
                 appearanceSettingsCard
                 ForEach(Self.settingsCards) { card in
@@ -4157,8 +4157,8 @@ public struct ScarecrowMacContentView: View {
 
     private var appearanceSettingsCard: some View {
         ScarecrowSessionCard {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
+                HStack(spacing: ScarecrowDesign.Spacing.s) {
                     Image(systemName: "textformat.size")
                         .foregroundStyle(Color.scarecrowAccent)
                         .accessibilityHidden(true)
@@ -4208,7 +4208,7 @@ public struct ScarecrowMacContentView: View {
             rows: recordings.rows,
             recordingsDirectory: recordingsDirectory)
         return ScarecrowSessionCard {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
                 settingsCardTitle(.recordings)
                 if recordings.isRefreshing {
                     ProgressView("Loading local library…")
@@ -4251,7 +4251,7 @@ public struct ScarecrowMacContentView: View {
 
     private var accessCard: some View {
         ScarecrowSessionCard {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
                 settingsCardTitle(.access)
                 Text("Review the local recorder and capture input Scarecrow uses on this Mac.")
                     .font(ScarecrowDesign.Typography.body)
@@ -4345,7 +4345,7 @@ public struct ScarecrowMacContentView: View {
     }
 
     private func settingsCardTitle(_ card: ScarecrowDesign.SettingsCard) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: ScarecrowDesign.Spacing.s) {
             Image(systemName: card.symbolName)
                 .foregroundStyle(Color.scarecrowAccent)
                 .accessibilityHidden(true)
@@ -4393,10 +4393,10 @@ public struct ScarecrowMacContentView: View {
     }
 
     private var recorderRecovery: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: ScarecrowDesign.Spacing.m) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(Color.scarecrowError)
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
                 Text("Local recorder isn’t available")
                     .font(.headline)
                 Text(model.errorMessage ?? "Scarecrow could not connect to the recorder.")
@@ -4405,7 +4405,7 @@ public struct ScarecrowMacContentView: View {
             }
             Spacer()
             Button("Retry") { model.retryConnection() }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
         }
         .padding(12)
         .background(Color.scarecrowSurface, in: RoundedRectangle(cornerRadius: 10))
@@ -4413,7 +4413,7 @@ public struct ScarecrowMacContentView: View {
     }
 
     private var recorderConnectionStatus: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: ScarecrowDesign.Spacing.s) {
             ProgressView().controlSize(.small)
             Text(model.status)
                 .font(.caption)
@@ -4450,7 +4450,7 @@ public struct ScarecrowMacContentView: View {
         @ViewBuilder content: () -> Content
     ) -> some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.l) {
                 content()
                 Spacer(minLength: 0)
             }
@@ -4462,12 +4462,12 @@ public struct ScarecrowMacContentView: View {
 
     private var captureUtilityStrip: some View {
         ViewThatFits(in: .horizontal) {
-            HStack(spacing: 8) {
+            HStack(spacing: ScarecrowDesign.Spacing.s) {
                 captureMetricsStrip
                 Spacer(minLength: 0)
                 captureAnnotationStrip
             }
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
                 captureMetricsStrip
                 captureAnnotationStrip
             }
@@ -4527,7 +4527,7 @@ public struct ScarecrowMacContentView: View {
     }
 
     private var audioControlStrip: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
             if let message = model.unsupportedCapabilityMessage {
                 Text(message)
                     .font(.caption)
@@ -4535,7 +4535,7 @@ public struct ScarecrowMacContentView: View {
                     .accessibilityIdentifier("scarecrow.audio-controls.unsupported")
             }
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
+                HStack(spacing: ScarecrowDesign.Spacing.s) {
                     inputControl
                     micMuteControl
                     systemMuteControl
@@ -4545,13 +4545,13 @@ public struct ScarecrowMacContentView: View {
                 }
                 .fixedSize(horizontal: true, vertical: false)
 
-                VStack(spacing: 6) {
-                    HStack(spacing: 8) {
+                VStack(spacing: ScarecrowDesign.Spacing.s) {
+                    HStack(spacing: ScarecrowDesign.Spacing.s) {
                         inputControl
                         micMuteControl
                         systemMuteControl
                     }
-                    HStack(spacing: 8) {
+                    HStack(spacing: ScarecrowDesign.Spacing.s) {
                         micGainControl
                         systemGainControl
                         flushControl
@@ -4560,7 +4560,7 @@ public struct ScarecrowMacContentView: View {
             }
             .frame(maxWidth: .infinity, alignment: .center)
             .disabled(!model.supportsAudioControls || !model.canStop)
-            .buttonStyle(.bordered)
+            .buttonStyle(ScarecrowMacActionButtonStyle())
             .controlSize(.small)
         }
         .accessibilityIdentifier("scarecrow.audio-controls")
@@ -4661,7 +4661,10 @@ public struct ScarecrowMacContentView: View {
     /// the scroll view stays aligned with the rows below it.
     static let transcriptEventColumnWidth: CGFloat = 168
 
-    private static let transcriptColumnSpacing: CGFloat = 12
+    private static let transcriptColumnSpacing = ScarecrowDesign.Spacing.m
+    /// Compact row separation preserves the transcript's continuous reading
+    /// rhythm without turning adjacent timestamp buckets into card rows.
+    private static let transcriptRowSpacing: CGFloat = 3
 
     private struct ScarecrowContentWidthKey: PreferenceKey {
         nonisolated(unsafe) static var defaultValue: CGFloat = .infinity
@@ -4688,8 +4691,8 @@ public struct ScarecrowMacContentView: View {
         ScarecrowSessionCard {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
                 Text("LIVE TRANSCRIPT")
-                    .font(ScarecrowDesign.Typography.eyebrow)
-                    .foregroundStyle(Color.scarecrowTextMuted)
+                    .font(ScarecrowDesign.Typography.label)
+                    .foregroundStyle(Color.scarecrowTextPrimary)
                 if !model.transcriptLines.isEmpty {
                     transcriptColumnHeader
                 }
@@ -4822,7 +4825,7 @@ public struct ScarecrowMacContentView: View {
 
     /// Stacked elapsed recording time over wall-clock time, as the TUI shows it.
     private func transcriptTimeCell(_ row: ScarecrowTranscriptBucket) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
             Text(ScarecrowTranscriptBucket.elapsedLabel(row.startElapsed))
                 .foregroundStyle(Color.scarecrowTextSecondary)
             if let start = model.sessionStart {
@@ -4848,7 +4851,7 @@ public struct ScarecrowMacContentView: View {
         return Grid(
             alignment: .topLeading,
             horizontalSpacing: Self.transcriptColumnSpacing,
-            verticalSpacing: 3
+            verticalSpacing: Self.transcriptRowSpacing
         ) {
             ForEach(rows) { row in
                 GridRow {
@@ -4870,7 +4873,7 @@ public struct ScarecrowMacContentView: View {
     private func transcriptLaneCell(
         _ texts: [String], lane: ScarecrowTranscriptLane
     ) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
             ForEach(texts.indices, id: \.self) { index in
                 Text(texts[index])
                     .multilineTextAlignment(.leading)
@@ -4914,7 +4917,7 @@ public struct ScarecrowMacContentView: View {
 
     private func summaryReviewPage(_ request: ScarecrowBridgeDecisionRequest) -> some View {
         ScarecrowSessionCard {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
                 HStack(alignment: .firstTextBaseline) {
                     Text("SUMMARY REVIEW")
                         .font(ScarecrowDesign.Typography.eyebrow)
@@ -4926,7 +4929,7 @@ public struct ScarecrowMacContentView: View {
                     Button(isEditingSummary ? "Done" : "Edit") {
                         isEditingSummary.toggle()
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(ScarecrowMacActionButtonStyle())
                     .accessibilityIdentifier("scarecrow.summary-edit-toggle")
                     .disabled(model.isAwaitingSummaryRevision)
                 }
@@ -4981,10 +4984,10 @@ public struct ScarecrowMacContentView: View {
                 }
                 HStack {
                     Button("Send for Revision") { model.sendSummaryForRevision() }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(ScarecrowMacActionButtonStyle())
                     Spacer()
                     Button("Accept") { model.acceptSummary() }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
                 }
                 .disabled(model.isAwaitingSummaryRevision)
             }
@@ -4997,14 +5000,14 @@ public struct ScarecrowMacContentView: View {
 
     private func decisionCard(_ request: ScarecrowBridgeDecisionRequest) -> some View {
         ScarecrowSessionCard {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
                 Text("\(request.kind.uppercased()) DECISION").font(ScarecrowDesign.Typography.eyebrow).foregroundStyle(Color.scarecrowAccent)
                 inlineMarkdown(request.prompt).foregroundStyle(Color.scarecrowTextPrimary)
                 if request.kind.caseInsensitiveCompare("task") == .orderedSame {
                     if let tasks = request.tasks, !tasks.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
                             ForEach(Array(tasks.enumerated()), id: \.offset) { _, task in
-                                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                HStack(alignment: .firstTextBaseline, spacing: ScarecrowDesign.Spacing.s) {
                                     Text("•").foregroundStyle(Color.scarecrowTextSecondary)
                                     inlineMarkdown(task)
                                 }
@@ -5023,7 +5026,7 @@ public struct ScarecrowMacContentView: View {
                     HStack {
                         Button("Accept") { model.acceptTasks() }
                         Button("Replace Tasks") { model.replaceTasks() }
-                    }.buttonStyle(.bordered)
+                    }.buttonStyle(ScarecrowMacActionButtonStyle())
                 } else if request.kind.caseInsensitiveCompare("speaker") == .orderedSame {
                     if let suggestion = request.suggestion {
                         HStack {
@@ -5035,7 +5038,7 @@ public struct ScarecrowMacContentView: View {
                             Button("Accept Suggestion") {
                                 model.acceptSpeakerSuggestion()
                             }
-                            .buttonStyle(.bordered)
+                            .buttonStyle(ScarecrowMacActionButtonStyle())
                             .accessibilityIdentifier("scarecrow.speaker.accept-suggestion")
                         }
                     }
@@ -5045,13 +5048,13 @@ public struct ScarecrowMacContentView: View {
                     HStack {
                         Button("Accept") { model.resolveDecision(accepted: true) }
                         Button("Skip") { model.resolveDecision(accepted: false) }
-                    }.buttonStyle(.bordered)
+                    }.buttonStyle(ScarecrowMacActionButtonStyle())
                 } else {
                     TextField("Decision", text: $model.decisionText).textFieldStyle(.roundedBorder)
                     HStack {
                         Button("Accept") { model.resolveDecision(accepted: true) }
                         Button("Reject") { model.resolveDecision(accepted: false) }
-                    }.buttonStyle(.bordered)
+                    }.buttonStyle(ScarecrowMacActionButtonStyle())
                 }
             }
         }
@@ -5147,7 +5150,7 @@ public struct ScarecrowMacContentView: View {
     }
 
     private var annotationItemList: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
             HStack {
                 Text("This session")
                     .font(ScarecrowDesign.Typography.section)
@@ -5173,7 +5176,7 @@ public struct ScarecrowMacContentView: View {
                 List(selection: $selectedAnnotationID) {
                     ForEach(model.savedAnnotations) { annotation in
                         Button { selectAnnotation(annotation) } label: {
-                            VStack(alignment: .leading, spacing: 3) {
+                            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
                                 Text(annotation.categoryTitle)
                                     .font(.callout.weight(.semibold))
                                 Text(annotation.text.isEmpty ? "Moment flagged" : annotation.text)
@@ -5199,7 +5202,7 @@ public struct ScarecrowMacContentView: View {
         let selected = model.savedAnnotations.first { $0.id == selectedAnnotationID }
         let isNew = selected == nil
         let isEmpty = annotationDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
             HStack(alignment: .firstTextBaseline) {
                 Picker("Category", selection: categoryBinding) {
                     ForEach(ScarecrowMacAnnotationCategory.allCases) { option in
@@ -5284,7 +5287,7 @@ public struct ScarecrowMacContentView: View {
                     .accessibilityIdentifier("scarecrow.annotation-pane.error")
             }
             if let label = model.annotationMutationLabel {
-                HStack(spacing: 8) {
+                HStack(spacing: ScarecrowDesign.Spacing.s) {
                     ProgressView().controlSize(.small)
                     Text(label)
                         .font(.callout)
@@ -5296,14 +5299,14 @@ public struct ScarecrowMacContentView: View {
             HStack {
                 if category == .speakers && model.supportsSpeakerRecall {
                     Button("Recall") { model.recallSpeakers() }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(ScarecrowMacActionButtonStyle())
                         .disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)
                         .accessibilityIdentifier("scarecrow.speaker-recall.button")
                 }
                 Spacer()
                 if selected != nil {
                     Button("Delete", role: .destructive) { confirmsAnnotationDelete = true }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .destructive))
                         .disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)
                         .accessibilityIdentifier("scarecrow.annotation-pane.delete")
                 }
@@ -5314,7 +5317,7 @@ public struct ScarecrowMacContentView: View {
                     !model.canAnnotate
                         || model.isAnnotationMutationInFlight
                         || (!isNew && isEmpty))
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
                 .accessibilityIdentifier("scarecrow.annotation-pane.save")
             }
         }
