@@ -1375,6 +1375,36 @@ def test_supervisor_and_worker_log_to_separate_files() -> None:
     assert worker.parent.name == ".logs"
 
 
+def test_supervisor_logs_abnormal_worker_exit_and_restart_without_child_content(
+    caplog,
+) -> None:
+    """The GUI discards child stdio, so lifecycle-only file logging is vital."""
+
+    class ExitingWorker:
+        def wait(self) -> int:
+            return 23
+
+    workers = [ExitingWorker(), ExitingWorker()]
+    supervisor = native_bridge_module.BridgeSupervisor(
+        ["bridge", "do-not-log-transcript"],
+        max_restarts=1,
+        backoff=0,
+        process_factory=lambda *_args, **_kwargs: workers.pop(0),
+    )
+
+    with caplog.at_level("WARNING", logger="scarecrow.native_bridge"):
+        assert supervisor.run() == 23
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        "exit_status=23" in message and "restart_attempt=1" in message
+        for message in messages
+    )
+    assert any("restart scheduled attempt=1" in message for message in messages)
+    assert any("restart exhausted" in message for message in messages)
+    assert all("do-not-log-transcript" not in message for message in messages)
+
+
 def test_debug_is_requested_by_flag_or_environment(monkeypatch) -> None:
     """A GUI launch has no command line of its own, only the ambient env."""
     monkeypatch.delenv("SCARECROW_DEBUG", raising=False)

@@ -1035,6 +1035,10 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     /// locally derived anchor is never used, so a pause cannot move it.
     private var hasAuthoritativeSessionStart = false
     @Published public private(set) var isRetrying = false
+    /// A live capture lost its connected recorder before an explicit terminal
+    /// lifecycle event. Its visible telemetry stays available until the owner
+    /// starts another capture or explicitly stops/discards it.
+    @Published public private(set) var recorderSessionInterrupted = false
     @Published public private(set) var capabilities: Set<String> = []
     @Published public private(set) var inputDevices: [ScarecrowBridgeInputDevice] = []
     @Published public private(set) var selectedInputID: Int?
@@ -1526,27 +1530,59 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     }
 
     private func apply(connection: ScarecrowBridgeConnectionState) {
+        let losesConnectedRecorder: Bool
+        switch connection {
+        case .disconnected, .restarting, .degraded:
+            losesConnectedRecorder = true
+        case .connecting, .connected:
+            losesConnectedRecorder = false
+        }
+        if losesConnectedRecorder,
+           Self.activeRuntimeStates.contains(runtimeState),
+           !recorderSessionInterrupted {
+            recorderSessionInterrupted = true
+            // Deliberately bounded: no transcript, session path, or child
+            // diagnostic reaches the native lifecycle log.
+            ScarecrowLog.shared.warning(
+                ScarecrowLogCategory.bridge,
+                "lifecycle=connected_session_interrupted state=\(runtimeState.rawValue)")
+        }
         connectionState = connection
         switch connection {
         case .disconnected:
-            if !isRetrying { status = "Local recorder disconnected" }
-            errorMessage = nil
+            if recorderSessionInterrupted {
+                status = "Recorder session interrupted — reconnecting…"
+                errorMessage = "Recorder session interrupted — recover it from Recordings."
+            } else {
+                if !isRetrying { status = "Local recorder disconnected" }
+                errorMessage = nil
+            }
         case .connecting:
-            status = "Starting local recorder…"
+            status = recorderSessionInterrupted
+                ? "Recorder session interrupted — reconnecting…"
+                : "Starting local recorder…"
             isRetrying = true
-            errorMessage = nil
+            if !recorderSessionInterrupted { errorMessage = nil }
         case .connected:
-            status = "Local recorder ready"
+            status = recorderSessionInterrupted
+                ? "Recorder session interrupted — checking recovery…"
+                : "Local recorder ready"
             isRetrying = false
-            errorMessage = nil
+            if !recorderSessionInterrupted { errorMessage = nil }
         case .restarting(let attempt):
             status = "Recorder interrupted — restart \(attempt) of 3"
             isRetrying = true
-            errorMessage = nil
+            errorMessage = recorderSessionInterrupted
+                ? "Recorder session interrupted — recover it from Recordings."
+                : nil
         case .degraded(let reason):
-            status = "Recorder unavailable"
+            status = recorderSessionInterrupted
+                ? "Recorder session interrupted — recovery required"
+                : "Recorder unavailable"
             isRetrying = false
-            errorMessage = reason
+            errorMessage = recorderSessionInterrupted
+                ? "Recorder session interrupted — recover it from Recordings."
+                : reason
             ScarecrowLog.shared.warning(ScarecrowLogCategory.bridge, reason)
         }
     }
@@ -1576,10 +1612,21 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             // previous session ended without a terminal event reaching us.
             resetSessionTelemetry()
             sessionStart = Date()
+            recorderSessionInterrupted = false
+        }
+        // A replacement bridge begins idle. It did not deliver a durable stop
+        // for the active session this client was showing, so treating that
+        // snapshot as a terminal transition would erase the only live view of
+        // its transcript and drafts.
+        if wasActive && state == .idle && recorderSessionInterrupted {
+            status = "Recorder session interrupted — transcript and drafts are preserved. Recover it from Recordings."
+            errorMessage = "Recorder session interrupted — recover it from Recordings."
+            return
         }
         if wasActive && Self.terminalRuntimeStates.contains(state) {
             resetSessionTelemetry()
             resetSessionDrafts()
+            recorderSessionInterrupted = false
             // A warning/error raised during the ended session must not remain
             // attached to the next idle capture card. Connection degradation
             // is independent state and remains visible until the bridge
@@ -1843,8 +1890,11 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         // failed; the bare recorder error would replace it with something the
         // owner cannot act on.
         let hasSpecificFailureMessage = event.name == "annotation_snapshot" && event.success == false
+        let isReplacementIdleSnapshot = recorderSessionInterrupted
+            && event.name == "state"
+            && event.state == .idle
         if let text = event.text, event.name != "transcript", event.name != "command_error",
-           !hasSpecificFailureMessage {
+           !hasSpecificFailureMessage, !isReplacementIdleSnapshot {
             status = text
         }
         if event.name == "warning" || event.name == "error" { errorMessage = event.text }
@@ -1878,6 +1928,8 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
     public enum ProcessingState: String, Sendable {
         case complete
         case interrupted
+        case interruptedRecording = "interrupted-recording"
+        case interruptedRecordingManual = "interrupted-recording-manual"
         case awaitingDecision = "awaiting-decision"
     }
 
@@ -2510,6 +2562,13 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
         let activeURL = directory.appendingPathComponent(".active")
         let active = isRegularFile(activeURL)
         guard active || isRegularFile(directory.appendingPathComponent("transcript.jsonl")) else { return nil }
+        let marker = active ? activeMarker(at: activeURL) : nil
+        // A malformed marker is evidence that needs manual filesystem review,
+        // not enough information to expose a recovery action in the app.
+        if active, marker == nil { return nil }
+        // This mirrors the Python session liveness protection: a process that
+        // still owns the marker is never exposed or mutated by the catalog.
+        if active, markerOwnerIsLive(marker, markerURL: activeURL) { return nil }
         guard let files = try? FileManager.default.contentsOfDirectory(
             at: directory,
             includingPropertiesForKeys: nil,
@@ -2522,10 +2581,14 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
                 && !filename.hasSuffix(".incomplete")
                 && !filename.hasSuffix(".partial")
         }) else { return nil }
+        let hasUnsafeAudio = files.contains { file in
+            let name = file.lastPathComponent.lowercased()
+            return isRegularFile(file)
+                && name.hasPrefix("audio")
+                && (name.hasSuffix(".incomplete") || name.hasSuffix(".partial"))
+        }
         let processingState: ScarecrowMacRecordingRow.ProcessingState
-        if active, let data = try? Data(contentsOf: activeURL),
-           let marker = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let phase = marker["phase"] as? String {
+        if active, let phase = marker?["phase"] as? String {
             if phase == "awaiting-decision" {
                 processingState = .awaitingDecision
             } else if ["compress", "diarize", "summarize", "review"].contains(phase) {
@@ -2534,7 +2597,10 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
                 return nil
             }
         } else if active {
-            return nil
+            guard marker?["owner"] as? String == "local-capture" else { return nil }
+            processingState = hasUnsafeAudio
+                ? .interruptedRecordingManual
+                : .interruptedRecording
         } else if files.contains(where: { $0.lastPathComponent.hasSuffix(".incomplete") }) {
             return nil
         } else {
@@ -2596,6 +2662,48 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
     private func isRegularFile(_ url: URL) -> Bool {
         var info = stat()
         return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG
+    }
+
+    private func activeMarker(at url: URL) -> [String: Any]? {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+              data.count <= 64 * 1_024,
+              let marker = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        return marker
+    }
+
+    private func markerOwnerIsLive(_ marker: [String: Any]?, markerURL: URL) -> Bool {
+        guard let rawPID = (marker?["pid"] as? NSNumber)?.int32Value,
+              rawPID > 0 else { return false }
+        guard kill(rawPID, 0) == 0 else {
+            // EPERM proves a process exists but belongs to another account;
+            // fail safe just as the Python owner check does.
+            return errno == EPERM
+        }
+        guard let storedCreateTime = (marker?["create_time"] as? NSNumber)?.doubleValue else {
+            return true // Legacy marker: a live PID remains protected.
+        }
+        var info = proc_bsdinfo()
+        let read = proc_pidinfo(
+            rawPID,
+            PROC_PIDTBSDINFO,
+            0,
+            &info,
+            Int32(MemoryLayout<proc_bsdinfo>.size))
+        guard read == Int32(MemoryLayout<proc_bsdinfo>.size) else {
+            return true // Cannot disprove identity, so never expose it.
+        }
+        let currentCreateTime = Double(info.pbi_start_tvsec)
+            + Double(info.pbi_start_tvusec) / 1_000_000
+        if currentCreateTime == storedCreateTime { return true }
+        // Match the Python fallback for clock-adjusted create-time readings:
+        // a process begun after the marker cannot own it, while an older one
+        // remains protected rather than risking a live recording.
+        guard let values = try? markerURL.resourceValues(
+            forKeys: [.contentModificationDateKey]),
+            let markerMTime = values.contentModificationDate?.timeIntervalSince1970
+        else { return true }
+        return currentCreateTime <= markerMTime + 5
     }
 
     private func regularFileByteCount(_ url: URL) -> Int64? {
@@ -3950,9 +4058,9 @@ public struct ScarecrowMacContentView: View {
                                             .foregroundStyle(Color.scarecrowTextSecondary)
                                     }
                                     if row.processingState != .complete {
-                                        Text(row.processingState == .awaitingDecision
-                                             ? "Awaiting a decision"
-                                             : (model.runtimeState == .processing ? "Processing" : "Processing interrupted"))
+                                        Text(Self.recordingRecoveryLabel(
+                                            row.processingState,
+                                            runtimeState: model.runtimeState))
                                             .font(.caption)
                                             .foregroundStyle(Color.scarecrowError)
                                     }
@@ -4019,7 +4127,7 @@ public struct ScarecrowMacContentView: View {
                             if row.processingState != .complete,
                                model.runtimeState != .processing,
                                row.enabledActions.contains(.reprocess) || row.enabledActions.contains(.recover) {
-                                Button(row.processingState == .awaitingDecision ? "Resume Decision" : "Reprocess") {
+                                Button(Self.recoveryActionLabel(row.processingState)) {
                                     selection = .capture
                                     model.recoverProcessing(sessionID: row.canonicalDirectoryName)
                                 }
@@ -4038,6 +4146,35 @@ public struct ScarecrowMacContentView: View {
     /// gives it, but the folder name is the session's lookup key -- it is what
     /// `recoverProcessing(sessionID:)` takes and what the owner sees in Finder.
     /// So the date leads and the key survives on the line below.
+    private static func recordingRecoveryLabel(
+        _ state: ScarecrowMacRecordingRow.ProcessingState,
+        runtimeState: ScarecrowBridgeRuntimeState
+    ) -> String {
+        switch state {
+        case .complete:
+            return ""
+        case .awaitingDecision:
+            return "Awaiting a decision"
+        case .interrupted:
+            return runtimeState == .processing ? "Processing" : "Processing interrupted"
+        case .interruptedRecording:
+            return "Interrupted during recording — review recovery"
+        case .interruptedRecordingManual:
+            return "Interrupted during recording — manual recovery required"
+        }
+    }
+
+    private static func recoveryActionLabel(
+        _ state: ScarecrowMacRecordingRow.ProcessingState
+    ) -> String {
+        switch state {
+        case .awaitingDecision: return "Resume Decision"
+        case .interruptedRecording: return "Review Recovery"
+        case .interruptedRecordingManual: return "Review Recovery"
+        case .complete, .interrupted: return "Reprocess"
+        }
+    }
+
     private static func recordingHeadline(_ row: ScarecrowMacRecordingRow) -> String {
         row.displayTitle ?? row.recordedAt.formatted(date: .abbreviated, time: .shortened)
     }

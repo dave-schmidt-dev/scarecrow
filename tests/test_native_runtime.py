@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+import wave
 from pathlib import Path
 from typing import NamedTuple
 
@@ -955,6 +956,93 @@ def _mark_not_live(session: Session) -> None:
     marker = json.loads(session.active_marker_path.read_text(encoding="utf-8"))
     marker.update({"pid": 2_000_000_000, "create_time": 1.0})
     session.active_marker_path.write_text(json.dumps(marker), encoding="utf-8")
+
+
+def _write_closed_wav(path: Path) -> None:
+    """Make a small real RIFF/WAV fixture without touching audio hardware."""
+    with wave.open(str(path), "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(16_000)
+        output.writeframes(b"\0\0" * 16)
+
+
+def test_recover_interrupted_recording_creates_checkpoint_only_for_closed_wavs(
+    tmp_path, monkeypatch
+) -> None:
+    from scarecrow import config as config_module
+
+    recordings = tmp_path / "recordings"
+    session = Session(base_dir=recordings)
+    _write_closed_wav(session.audio_path)
+    _write_closed_wav(session.audio_sys_path)
+    transcript_before = session.transcript_path.read_text(encoding="utf-8")
+    _mark_not_live(session)
+    monkeypatch.setattr(config_module.config, "DEFAULT_RECORDINGS_DIR", recordings)
+    owner = ScarecrowHeadlessCaptureOwner()
+
+    assert owner.recover_postprocessing(session.session_dir.name) == "resumable"
+
+    checkpoint = json.loads(
+        (session.session_dir / ".native-pipeline.json").read_text(encoding="utf-8")
+    )
+    assert checkpoint == {
+        "version": 1,
+        "completed": [],
+        "n_segments": 1,
+        "sys_audio_enabled": True,
+        "skip_summary": False,
+    }
+    assert session.transcript_path.read_text(encoding="utf-8") == transcript_before
+    assert session.audio_path.exists() and session.audio_sys_path.exists()
+
+
+@pytest.mark.parametrize("corrupt,incomplete", [(True, False), (False, True)])
+def test_recover_interrupted_recording_refuses_corrupt_or_incomplete_wavs(
+    tmp_path, monkeypatch, corrupt, incomplete
+) -> None:
+    from scarecrow import config as config_module
+
+    recordings = tmp_path / "recordings"
+    session = Session(base_dir=recordings)
+    if corrupt:
+        session.audio_path.write_bytes(b"not a wav")
+    else:
+        _write_closed_wav(session.audio_path)
+    _write_closed_wav(session.audio_sys_path)
+    if incomplete:
+        session.audio_path.with_name("audio.wav.incomplete").touch()
+    transcript_before = session.transcript_path.read_text(encoding="utf-8")
+    _mark_not_live(session)
+    marker_before = session.active_marker_path.read_text(encoding="utf-8")
+    monkeypatch.setattr(config_module.config, "DEFAULT_RECORDINGS_DIR", recordings)
+    owner = ScarecrowHeadlessCaptureOwner()
+
+    assert owner.recover_postprocessing(session.session_dir.name) == "protected"
+
+    assert "manual recovery required" in (owner.recovery_warning or "")
+    assert not (session.session_dir / ".native-pipeline.json").exists()
+    assert session.active_marker_path.read_text(encoding="utf-8") == marker_before
+    assert session.transcript_path.read_text(encoding="utf-8") == transcript_before
+
+
+def test_startup_discovery_leaves_plain_interrupted_recording_for_explicit_review(
+    tmp_path, monkeypatch
+) -> None:
+    from scarecrow import config as config_module
+
+    recordings = tmp_path / "recordings"
+    session = Session(base_dir=recordings)
+    _write_closed_wav(session.audio_path)
+    _mark_not_live(session)
+    marker_before = session.active_marker_path.read_text(encoding="utf-8")
+    monkeypatch.setattr(config_module.config, "DEFAULT_RECORDINGS_DIR", recordings)
+    owner = ScarecrowHeadlessCaptureOwner()
+
+    assert owner.recover_postprocessing() is None
+
+    assert not (session.session_dir / ".native-pipeline.json").exists()
+    assert session.active_marker_path.read_text(encoding="utf-8") == marker_before
 
 
 def test_recover_postprocessing_targets_named_session_leaving_others_untouched(

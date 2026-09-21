@@ -463,6 +463,43 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(model.wordCount, 0)
     }
 
+    func testReconnectToIdlePreservesInterruptedSessionTelemetry() {
+        let bridge = FakeBridge()
+        let model = modelWithLiveSession(bridge)
+
+        bridge.emitConnection(.restarting(attempt: 1))
+        XCTAssertEqual(model.status, "Recorder interrupted — restart 1 of 3")
+        XCTAssertEqual(
+            model.errorMessage,
+            "Recorder session interrupted — recover it from Recordings.")
+        bridge.emitConnection(.connecting)
+        XCTAssertEqual(model.status, "Recorder session interrupted — reconnecting…")
+        XCTAssertEqual(
+            model.errorMessage,
+            "Recorder session interrupted — recover it from Recordings.")
+        bridge.emitConnection(.connected)
+        XCTAssertEqual(model.status, "Recorder session interrupted — checking recovery…")
+        XCTAssertEqual(
+            model.errorMessage,
+            "Recorder session interrupted — recover it from Recordings.")
+        // A new worker has no durable session state to replay and reports its
+        // initial idle snapshot. That is not an explicit stop for the old one.
+        bridge.emit(.init(
+            name: "state", state: .idle, text: "Local recorder ready", source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+
+        XCTAssertTrue(model.recorderSessionInterrupted)
+        XCTAssertEqual(model.transcriptLines.map(\.text), ["prior session"])
+        XCTAssertEqual(model.sessionName, "old-session")
+        XCTAssertEqual(model.noteText, "old note")
+        XCTAssertEqual(
+            model.status,
+            "Recorder session interrupted — transcript and drafts are preserved. Recover it from Recordings.")
+        XCTAssertEqual(
+            model.errorMessage,
+            "Recorder session interrupted — recover it from Recordings.")
+    }
+
     func testSuccessfulTerminalTransitionsClearEndedSessionError() {
         for terminal in [ScarecrowBridgeRuntimeState.idle,
                          .stopped, .discarded] {
@@ -1322,12 +1359,16 @@ final class ScarecrowMacTests: XCTestCase {
         bridge.emitConnection(.restarting(attempt: 2))
         XCTAssertTrue(model.status.contains("restart 2"))
         bridge.emitConnection(.degraded("venv missing"))
-        XCTAssertEqual(model.errorMessage, "venv missing")
-        XCTAssertEqual(model.status, "Recorder unavailable")
+        XCTAssertEqual(
+            model.errorMessage,
+            "Recorder session interrupted — recover it from Recordings.")
+        XCTAssertEqual(model.status, "Recorder session interrupted — recovery required")
 
         bridge.emitConnection(.connected)
-        XCTAssertNil(model.errorMessage)
-        XCTAssertEqual(model.status, "Local recorder ready")
+        XCTAssertEqual(
+            model.errorMessage,
+            "Recorder session interrupted — recover it from Recordings.")
+        XCTAssertEqual(model.status, "Recorder session interrupted — checking recovery…")
     }
 
     func testFailedPipelineFinishClearsAnyPendingSummaryDecision() {

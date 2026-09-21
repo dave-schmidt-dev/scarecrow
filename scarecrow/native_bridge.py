@@ -857,21 +857,41 @@ class BridgeSupervisor:
     def run(self) -> int:
         started: list[float] = []
         while not self._stop.is_set():
-            self.process = self._process_factory(
-                self.command,
-                env=self.env,
-                stdin=subprocess.DEVNULL,
-                close_fds=True,
-            )
-            result = self.process.wait()
+            try:
+                self.process = self._process_factory(
+                    self.command,
+                    env=self.env,
+                    stdin=subprocess.DEVNULL,
+                    close_fds=True,
+                )
+            except OSError:
+                # The command/environment can contain private paths; log only
+                # the bounded lifecycle outcome, never child output or args.
+                result = 127
+                log.warning("bridge worker launch failed exit_status=%d", result)
+            else:
+                result = self.process.wait()
             if self._stop.is_set() or result == 0:
                 return int(result or 0)
+            log.warning(
+                "bridge worker exited unexpectedly exit_status=%d restart_attempt=%d",
+                result,
+                self.restart_count + 1,
+            )
             now = time.monotonic()
             started = [stamp for stamp in started if now - stamp <= self.restart_window]
             if len(started) >= self.max_restarts:
+                log.error(
+                    "bridge worker restart exhausted exit_status=%d restarts=%d",
+                    result,
+                    self.restart_count,
+                )
                 return int(result)
             started.append(now)
             self.restart_count += 1
+            log.warning(
+                "bridge worker restart scheduled attempt=%d", self.restart_count
+            )
             if self._stop.wait(self.backoff * self.restart_count):
                 return 0
         return 0

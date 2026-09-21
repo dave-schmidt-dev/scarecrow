@@ -603,6 +603,16 @@ Editable masters and usage rules live in [`design/brand/`](design/brand/).
 
 Each capture creates a sibling `.wav.incomplete` marker before audio starts. The marker remains through interruption, route change, suspension, or crash, and is cleared only after the worker flushes, patches, synchronizes, and closes the WAV. Recovery offers explicit resume, finalize, or discard; no reader may consume an artifact while its marker exists.
 
+If the native recorder reconnects after a live worker disappears, the live
+transcript and drafts remain on screen with an interruption notice instead of
+being cleared by the replacement worker's initial idle state. The Recordings
+catalog shows a dead-owner local-capture marker with no phase as **Interrupted
+during recording**. Its Review Recovery action creates a minimal pipeline
+checkpoint only when every WAV is structurally readable, contiguous, and has
+no `.incomplete` or `.partial` sentinel; otherwise the row remains visible and
+is labeled manual recovery required. A marker still owned by
+a live process is never shown or changed by this path.
+
 Every native `xcodebuild` invocation must include
 `-project native/ScarecrowMVP.xcodeproj` and an explicit `-derivedDataPath`
 inside the tree being built, including ad-hoc invocations typed at a shell.

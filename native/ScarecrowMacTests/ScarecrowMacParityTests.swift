@@ -137,6 +137,46 @@ final class ScarecrowMacParityTests: XCTestCase {
         XCTAssertTrue(rows.allSatisfy { $0.enabledActions.contains(.recover) && $0.enabledActions.contains(.reprocess) })
     }
 
+    func testDeadOwnerNoPhaseSessionIsAnInterruptedRecordingAndLiveOwnerIsHidden() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dead = root.appendingPathComponent("2026-09-21_10-42-29")
+        let live = root.appendingPathComponent("2026-09-21_10-43-45")
+        for session in [dead, live] {
+            try FileManager.default.createDirectory(at: session, withIntermediateDirectories: true)
+            try Data("audio".utf8).write(to: session.appendingPathComponent("audio.wav"))
+            try Data("{}\n".utf8).write(to: session.appendingPathComponent("transcript.jsonl"))
+        }
+        try Data(#"{"owner":"local-capture","pid":2000000000}"#.utf8)
+            .write(to: dead.appendingPathComponent(".active"))
+        try Data("{\"owner\":\"local-capture\",\"pid\":\(ProcessInfo.processInfo.processIdentifier)}".utf8)
+            .write(to: live.appendingPathComponent(".active"))
+
+        let rows = try ScarecrowMacRecordingCatalog(recordingsDirectory: root).load()
+
+        XCTAssertEqual(rows.map(\.canonicalDirectoryName), [dead.lastPathComponent])
+        XCTAssertEqual(rows.first?.processingState, .interruptedRecording)
+        XCTAssertTrue(rows.first?.enabledActions.contains(.recover) == true)
+    }
+
+    func testInterruptedRecordingWithIncompleteAudioStaysVisibleAsManualRecovery() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = root.appendingPathComponent("2026-09-21_10-42-29")
+        try FileManager.default.createDirectory(at: session, withIntermediateDirectories: true)
+        try Data("audio".utf8).write(to: session.appendingPathComponent("audio.wav"))
+        try Data().write(to: session.appendingPathComponent("audio.wav.incomplete"))
+        try Data("{}\n".utf8).write(to: session.appendingPathComponent("transcript.jsonl"))
+        try Data(#"{"owner":"local-capture","pid":2000000000}"#.utf8)
+            .write(to: session.appendingPathComponent(".active"))
+
+        let row = try XCTUnwrap(
+            ScarecrowMacRecordingCatalog(recordingsDirectory: root).load().first)
+
+        XCTAssertEqual(row.processingState, .interruptedRecordingManual)
+        XCTAssertTrue(row.enabledActions.contains(.recover))
+    }
+
     func testQuickStopAndRecallCapabilitiesGating() async throws {
         let bridge = ParityBridge()
         let model = ScarecrowLocalRecorderViewModel(bridge: bridge)

@@ -2417,7 +2417,12 @@ class ScarecrowHeadlessCaptureOwner:
         to find exactly one candidate under it.
         """
         root = Path(self._default_cfg().DEFAULT_RECORDINGS_DIR)
-        from scarecrow.session import Session, read_active_marker
+        from scarecrow.session import (
+            Session,
+            durable_wav_capture_layout,
+            read_active_marker,
+            session_is_live,
+        )
 
         if session_name is not None:
             child = root / session_name
@@ -2439,10 +2444,26 @@ class ScarecrowHeadlessCaptureOwner:
                 return None
             if marker.get("owner") != "local-capture":
                 return None
-            if not protected_evidence:
+            interrupted_recording = marker.get("phase") is None
+            wav_layout = (
+                durable_wav_capture_layout(child)
+                if interrupted_recording
+                and not protected_evidence
+                and not session_is_live(child)
+                else None
+            )
+            if not protected_evidence and wav_layout is None:
+                if interrupted_recording:
+                    self._recovery_warning = (
+                        "Interrupted recording has incomplete or unreadable WAV files; "
+                        f"manual recovery required: {child.name}"
+                    )
+                    return "protected"
                 return None
             decision_only_candidates = (
-                [child] if not (checkpoint_exists or control_exists) else []
+                [child]
+                if decisions_exist and not (checkpoint_exists or control_exists)
+                else []
             )
             candidate_markers = {child: marker}
             all_candidates = [child]
@@ -2452,6 +2473,7 @@ class ScarecrowHeadlessCaptureOwner:
             pipeline_candidates: list[Path] = []
             decision_only_candidates = []
             candidate_markers = {}
+            wav_layout = None
             for child in sorted(path for path in root.iterdir() if path.is_dir()):
                 marker_path = child / ".active"
                 if not marker_path.exists():
@@ -2479,6 +2501,9 @@ class ScarecrowHeadlessCaptureOwner:
                 elif decisions_exist:
                     decision_only_candidates.append(child)
             all_candidates = pipeline_candidates + decision_only_candidates
+            # A no-phase marker has no durable stop/checkpoint contract. Keep
+            # it for the explicit, session-targeted Recordings action instead
+            # of silently beginning old-audio processing during worker startup.
             if not all_candidates:
                 return None
             if len(all_candidates) != 1:
@@ -2500,6 +2525,49 @@ class ScarecrowHeadlessCaptureOwner:
                 )
             return "protected"
         checkpoint_path = session_dir / ".native-pipeline.json"
+        marker_adopted = False
+        interrupted_recording = candidate_markers[session_dir].get("phase") is None
+        if (
+            interrupted_recording
+            and not checkpoint_path.exists()
+            and not (session_dir / PROCESSING_CONTROL_FILENAME).exists()
+        ):
+            wav_layout = durable_wav_capture_layout(session_dir)
+            if wav_layout is None:
+                self._recovery_warning = (
+                    "Interrupted recording has incomplete or unreadable WAV files; "
+                    f"manual recovery required: {session_dir.name}"
+                )
+                return "protected"
+            recovered_session = Session.open_existing(session_dir)
+            if not recovered_session.adopt_stale_active_marker(
+                candidate_markers[session_dir]
+            ):
+                self._recovery_warning = (
+                    "Interrupted recording ownership changed during recovery; "
+                    f"manual recovery required: {session_dir.name}"
+                )
+                return "protected"
+            marker_adopted = True
+            try:
+                DurableDecisionAdapter._atomic_write(
+                    checkpoint_path,
+                    {
+                        "version": 1,
+                        "completed": [],
+                        "n_segments": wav_layout[0],
+                        "sys_audio_enabled": wav_layout[1],
+                        "skip_summary": False,
+                    },
+                )
+            except OSError:
+                self._recovery_warning = (
+                    "Interrupted recording could not create a recovery checkpoint; "
+                    f"manual recovery required: {session_dir.name}"
+                )
+                return "protected"
+        else:
+            recovered_session = Session.open_existing(session_dir)
         try:
             if not checkpoint_path.exists():
                 control = json.loads(
@@ -2530,8 +2598,7 @@ class ScarecrowHeadlessCaptureOwner:
                 f"recovery required: {session_dir.name}"
             )
             return "protected"
-        recovered_session = Session.open_existing(session_dir)
-        if not recovered_session.adopt_stale_active_marker(
+        if not marker_adopted and not recovered_session.adopt_stale_active_marker(
             candidate_markers[session_dir]
         ):
             self._recovery_warning = (
