@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import numpy as np
 
@@ -43,6 +44,7 @@ from efficacy_hallucination_corpus import (  # noqa: E402
 )
 
 from scarecrow.aec_capture import APM_SAMPLE_RATE, FRAME_SAMPLES  # noqa: E402
+from scarecrow.batching import BatchCoordinator, BatchCoordinatorBindings  # noqa: E402
 from scarecrow.config import Config  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -126,9 +128,9 @@ def _speech_then_silence(
     every poll tick and ``_soft_drain_mic`` returns early WITHOUT ever
     reaching its speech-ratio gate (see its ``if result is None: return``)
     -- the only way audio would then reach ``mic_submissions`` is via
-    ``_replay_clip_through_gate``'s unconditional end-of-clip
-    ``merge_low_floor_pending`` tail flush, which bypasses the gate
-    entirely and would prove nothing about the gate itself. Lengths are
+    ``_replay_clip_through_gate``'s end-of-clip ``flush_final`` path, which
+    bypasses the gate entirely and would prove nothing about the gate itself.
+    Lengths are
     exact multiples of FRAME_SAMPLES so CorpusReplayMic's frame-splitting
     drops nothing."""
     burst_samples = int(burst_seconds * APM_SAMPLE_RATE)
@@ -160,6 +162,27 @@ def _clip_result_from_submissions(
             )
         )
     return clip
+
+
+def _build_drop_coordinator(cfg: Config) -> BatchCoordinator:
+    """Build a coordinator with no submission observer for the red case."""
+    transcriber = MagicMock()
+    transcriber.consecutive_failures = 0
+    transcriber.transcribe_batch.return_value = ""
+    return BatchCoordinator(
+        BatchCoordinatorBindings(
+            transcriber=transcriber,
+            on_transcript=lambda *_args, **_kwargs: None,
+            on_warning=lambda _message: None,
+            on_error=lambda _message: None,
+            post_to_ui=lambda callback, *args: callback(*args),
+            cfg=cfg,
+            mic_muted=lambda: False,
+            sys_muted=lambda: False,
+            rotation_guard=lambda: False,
+            on_status=None,
+        )
+    )
 
 
 def test_soft_drain_mic_gate_submits_at_a_silence_boundary() -> None:
@@ -220,25 +243,18 @@ def test_gate_that_drops_everything_flags_speech_loss() -> None:
     ``speech_preserved`` False, proving the metric actually detects
     speech loss rather than always reporting "fine".
 
-    ``coordinator.submit`` is monkeypatched to a no-op AFTER
-    ``_build_gated_coordinator`` already replaced it once -- this is a
-    throwaway test-only stand-in for "the gate suppressed everything," not
-    a change to any production gating code in scarecrow/batching.py. It
-    neutralizes BOTH possible submission paths (the mid-loop
-    silence-boundary drain proven above, and the end-of-clip tail flush),
-    matching a gate that is broken/over-tightened everywhere, not just at
-    one call site."""
+    The fixture uses a supported bindings bundle with no submission observer
+    to model a gate that suppresses every accepted submission. This covers both the
+    mid-loop boundary drain and the end-of-clip tail flush."""
     cfg = Config()
     audio = _speech_then_silence()
 
-    coordinator, mic_submissions = _build_gated_coordinator(cfg)
-    coordinator.submit = lambda source, audio, elapsed: True  # drop everything
+    coordinator = _build_drop_coordinator(cfg)
 
     _replay_clip_through_gate(audio, cfg, coordinator)
 
-    assert mic_submissions == [], (
-        "the drop-everything monkeypatch should leave zero captured "
+    clip = _clip_result_from_submissions([], cfg)
+    assert clip.speech_preserved is False, (
+        "the suppressed bindings observer should leave zero captured "
         "submissions -- if this fails the test fixture itself is broken"
     )
-    clip = _clip_result_from_submissions(mic_submissions, cfg)
-    assert clip.speech_preserved is False

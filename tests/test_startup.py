@@ -95,7 +95,7 @@ def test_main_finally_uses_app_cleanup_hook(tmp_path: Path) -> None:
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
         patch("scarecrow.__main__._project_root", return_value=tmp_path),
-        patch("scarecrow.audio_tap.create_mic_tap_aggregate", return_value=None),
+        patch("scarecrow.capture_factories.aggregate_factory", return_value=None),
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
         patch("scarecrow.__main__._wait_for_enter_or_timeout"),
@@ -141,7 +141,7 @@ def test_main_registers_sigterm_handler_that_triggers_cleanup(tmp_path: Path) ->
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
         patch("scarecrow.__main__._project_root", return_value=tmp_path),
-        patch("scarecrow.audio_tap.create_mic_tap_aggregate", return_value=None),
+        patch("scarecrow.capture_factories.aggregate_factory", return_value=None),
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
         patch("scarecrow.__main__._wait_for_enter_or_timeout"),
@@ -201,15 +201,16 @@ def test_main_builds_mic_tap_aggregate_before_scarecrow_app(tmp_path: Path) -> N
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
         patch("scarecrow.__main__._project_root", return_value=tmp_path),
         patch(
-            "scarecrow.audio_tap.create_mic_tap_aggregate",
+            "scarecrow.capture_factories.aggregate_factory",
             side_effect=_fake_create_mic_tap,
-        ),
+        ) as mock_create_tap,
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.app.ScarecrowApp", side_effect=_fake_app_ctor) as mock_app_cls,
         patch("scarecrow.__main__._wait_for_enter_or_timeout"),
     ):
         __main__.main()
 
+    mock_create_tap.assert_called_once_with(mic_uid="BuiltInMicrophoneDevice")
     assert call_order == ["create_mic_tap_aggregate", "ScarecrowApp"], (
         "mic+tap aggregate must be fully built before ScarecrowApp is "
         f"constructed, got order: {call_order}"
@@ -244,7 +245,7 @@ def test_main_warns_when_sys_audio_creation_fails(
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
         patch("scarecrow.__main__._project_root", return_value=tmp_path),
-        patch("scarecrow.audio_tap.create_mic_tap_aggregate", return_value=None),
+        patch("scarecrow.capture_factories.aggregate_factory", return_value=None),
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
         patch("scarecrow.__main__._wait_for_enter_or_timeout"),
@@ -275,14 +276,14 @@ def test_main_no_sys_audio_still_prebuilds_aec_aggregate_without_sys_warning(
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
         patch("scarecrow.__main__._project_root", return_value=tmp_path),
-        patch("scarecrow.audio_tap.create_mic_tap_aggregate") as mock_create_tap,
+        patch("scarecrow.capture_factories.aggregate_factory") as mock_create_tap,
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
         patch("scarecrow.__main__._wait_for_enter_or_timeout"),
     ):
         __main__.main()
 
-    mock_create_tap.assert_called_once_with()
+        mock_create_tap.assert_called_once_with(mic_uid="BuiltInMicrophoneDevice")
     captured = capsys.readouterr()
     assert "System audio: unavailable" not in captured.err
 
@@ -311,7 +312,7 @@ def test_main_warns_when_mic_tap_creation_fails(
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
         patch("scarecrow.__main__._project_root", return_value=tmp_path),
-        patch("scarecrow.audio_tap.create_mic_tap_aggregate", return_value=None),
+        patch("scarecrow.capture_factories.aggregate_factory", return_value=None),
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
         patch("scarecrow.__main__._wait_for_enter_or_timeout"),
@@ -337,7 +338,7 @@ def test_main_calls_preload_batch_model(tmp_path: Path) -> None:
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
         patch("scarecrow.__main__._project_root", return_value=tmp_path),
-        patch("scarecrow.audio_tap.create_mic_tap_aggregate", return_value=None),
+        patch("scarecrow.capture_factories.aggregate_factory", return_value=None),
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
         patch("scarecrow.__main__._wait_for_enter_or_timeout"),
@@ -454,7 +455,7 @@ def test_main_handles_preload_batch_model_failure(tmp_path: Path) -> None:
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
         patch("scarecrow.__main__._project_root", return_value=tmp_path),
-        patch("scarecrow.audio_tap.create_mic_tap_aggregate", return_value=None),
+        patch("scarecrow.capture_factories.aggregate_factory", return_value=None),
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.__main__._wait_for_enter_or_timeout"),
         pytest.raises(SystemExit) as exc_info,
@@ -726,7 +727,7 @@ def _run_main_isolated(tmp_path: Path, argv: list[str]) -> None:
         patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
         patch("scarecrow.__main__.Path.home", return_value=tmp_path),
         patch("scarecrow.__main__._project_root", return_value=tmp_path),
-        patch("scarecrow.audio_tap.create_mic_tap_aggregate", return_value=None),
+        patch("scarecrow.capture_factories.aggregate_factory", return_value=None),
         patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
         patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
         patch("scarecrow.__main__._wait_for_enter_or_timeout"),

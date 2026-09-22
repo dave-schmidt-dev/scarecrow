@@ -2,21 +2,46 @@
 
 from __future__ import annotations
 
+import threading
+from dataclasses import replace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 
 from scarecrow.app import AppState, InfoBar, ScarecrowApp
+from scarecrow.batch_jobs import BatchCoordinatorBindings
+from scarecrow.batching import BatchCoordinator
+from scarecrow.capture_factories import CaptureFactories
+from scarecrow.config import Config
 from tests.helpers import _mock_recorder, _mock_sys_capture, _mock_transcriber, _sys_app
+
+
+def _app_with_submit_observer(transcriber, observer, *, cfg=None) -> ScarecrowApp:
+    """Build an app with the supported batch submission observation seam."""
+
+    def batch_factory(bindings: BatchCoordinatorBindings) -> BatchCoordinator:
+        bindings.on_submit = observer
+        return BatchCoordinator(bindings)
+
+    factories = replace(CaptureFactories.for_app(), batch_factory=batch_factory)
+    app = ScarecrowApp(
+        transcriber=transcriber,
+        cfg=cfg,
+        sys_audio=False,
+        factories=factories,
+    )
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    return app
+
 
 # ---------------------------------------------------------------------------
 # action_mute_sys()
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_mute_sys_toggles_flag(mock_session, mock_rec, mock_sac) -> None:
     """action_mute_sys() sets _sys_muted to True on first call."""
     mock_sys = _mock_sys_capture()
@@ -33,9 +58,9 @@ async def test_mute_sys_toggles_flag(mock_session, mock_rec, mock_sac) -> None:
         assert app._sys_muted is True
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_mute_sys_pauses_capture(mock_session, mock_rec, mock_sac) -> None:
     """action_mute_sys() calls pause() on the sys capture."""
     mock_sys = _mock_sys_capture()
@@ -48,13 +73,13 @@ async def test_mute_sys_pauses_capture(mock_session, mock_rec, mock_sac) -> None
         await pilot.pause(delay=0.3)
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         app.action_mute_sys()
-        assert app._aec_capture is not None
-        assert app._aec_capture._far_paused is True
+        assert app._runtime_capture.resource_view.aec is not None
+        assert app._runtime_capture.resource_view.aec._far_paused is True
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_unmute_sys_resumes_capture(mock_session, mock_rec, mock_sac) -> None:
     """action_mute_sys() twice: second call resumes the capture."""
     mock_sys = _mock_sys_capture()
@@ -68,14 +93,14 @@ async def test_unmute_sys_resumes_capture(mock_session, mock_rec, mock_sac) -> N
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         app.action_mute_sys()  # mute
         app.action_mute_sys()  # unmute
-        assert app._aec_capture is not None
-        assert app._aec_capture._far_paused is False
+        assert app._runtime_capture.resource_view.aec is not None
+        assert app._runtime_capture.resource_view.aec._far_paused is False
         assert app._sys_muted is False
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_mute_sys_noop_when_not_recording(
     mock_session, mock_rec, mock_sac
 ) -> None:
@@ -96,8 +121,8 @@ async def test_mute_sys_noop_when_not_recording(
         mock_sys.pause.assert_not_called()
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_mute_sys_noop_when_no_capture(mock_session, mock_rec) -> None:
     """action_mute_sys() with no sys capture does not crash."""
     mock_rec.return_value = _mock_recorder()
@@ -109,15 +134,15 @@ async def test_mute_sys_noop_when_no_capture(mock_session, mock_rec) -> None:
         await pilot.press("enter")
         await pilot.pause(delay=0.3)
         assert app.state is AppState.RECORDING
-        assert app._sys_capture is None
+        assert app._runtime_capture.resource_view.system is None
         # Must not raise
         app.action_mute_sys()
         assert app._sys_muted is False
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_info_bar_reflects_sys_muted(mock_session, mock_rec, mock_sac) -> None:
     """After action_mute_sys(), InfoBar.sys_muted is True."""
     mock_sys = _mock_sys_capture()
@@ -140,8 +165,8 @@ async def test_info_bar_reflects_sys_muted(mock_session, mock_rec, mock_sac) -> 
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_mute_mic_toggles_flag(mock_session, mock_rec) -> None:
     """action_mute_mic() sets _mic_muted to True on first call."""
     mock_rec.return_value = _mock_recorder()
@@ -158,8 +183,8 @@ async def test_mute_mic_toggles_flag(mock_session, mock_rec) -> None:
         assert app._mic_muted is True
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_mute_mic_pauses_recorder(mock_session, mock_rec) -> None:
     """action_mute_mic() calls pause() on the audio recorder."""
     recorder = _mock_recorder()
@@ -170,14 +195,16 @@ async def test_mute_mic_pauses_recorder(mock_session, mock_rec) -> None:
     app._preflight_check = lambda: True  # type: ignore[method-assign]
     async with app.run_test() as pilot:
         await pilot.press("enter")
+        if app._batch_timer is not None:
+            app._batch_timer.pause()
         await pilot.pause(delay=0.3)
         recorder.pause.reset_mock()
         app.action_mute_mic()
         recorder.pause.assert_called_once()
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_unmute_mic_resumes_recorder(mock_session, mock_rec) -> None:
     """action_mute_mic() twice: second call resumes the recorder."""
     recorder = _mock_recorder()
@@ -196,8 +223,8 @@ async def test_unmute_mic_resumes_recorder(mock_session, mock_rec) -> None:
         assert app._mic_muted is False
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_info_bar_reflects_mic_muted(mock_session, mock_rec) -> None:
     """After action_mute_mic(), InfoBar.mic_muted is True."""
     recorder = _mock_recorder()
@@ -215,38 +242,43 @@ async def test_info_bar_reflects_mic_muted(mock_session, mock_rec) -> None:
         assert bar.mic_muted is True
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_mute_mic_no_streak_no_audio_leaves_window_untouched(
     mock_session, mock_rec
 ) -> None:
     """No pending streak and an empty pre-mute drain: nothing is submitted,
     and the mic window-start must NOT advance either — regression guard for
-    a scope-creep bug caught during Finding-1's fix, where swap_window() was
+    a scope-creep bug caught during Finding-1's fix, where the window was
     briefly called unconditionally and silently moved the window forward
     even when nothing was submitted."""
     recorder = _mock_recorder()  # drain_buffer() defaults to None
     mock_rec.return_value = recorder
     mock_session.return_value = MagicMock()
 
-    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
-    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    submit_calls: list[tuple] = []
+    app = _app_with_submit_observer(
+        _mock_transcriber(),
+        lambda source, audio, elapsed: submit_calls.append(
+            ((source, audio, elapsed), {})
+        ),
+    )
     async with app.run_test() as pilot:
         await pilot.press("enter")
+        if app._batch_timer is not None:
+            app._batch_timer.pause()
         await pilot.pause(delay=0.3)
 
-        original_window_start = app._batch._batch_window_start
-        submit_calls: list[tuple] = []
-        app._batch.submit = lambda *a, **k: submit_calls.append((a, k))  # type: ignore[method-assign]
+        original_window_start = app._batch.snapshot.mic_window_start
 
         app.action_mute_mic()
 
         assert submit_calls == []
-        assert app._batch._batch_window_start == original_window_start
+        assert app._batch.snapshot.mic_window_start == original_window_start
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_mute_mic_merges_pending_low_floor_streak(mock_session, mock_rec) -> None:
     """action_mute_mic() must not strand a pending low-floor rescue streak
     across the mute gap (bug-hunter review round 2 2026-07-24, Finding 1 —
@@ -258,44 +290,46 @@ async def test_mute_mic_merges_pending_low_floor_streak(mock_session, mock_rec) 
     submission, contiguous-audio-first, stamped with the streak's earlier
     window-start."""
     recorder = _mock_recorder()
+    pending_audio = np.full(4, 0.1, dtype=np.float32)
+    recorder.drain_to_silence.return_value = (
+        pending_audio,
+        [0.001] * 4 + [0.0001] * 6,
+    )
     fresh_audio = np.full(6, 0.2, dtype=np.float32)
     recorder.drain_buffer.return_value = fresh_audio
     mock_rec.return_value = recorder
     mock_session.return_value = MagicMock()
 
-    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
-    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    submit_calls: list[tuple] = []
+    app = _app_with_submit_observer(
+        _mock_transcriber(),
+        lambda source, audio, elapsed: submit_calls.append((source, audio, elapsed)),
+        cfg=Config(VAD_LOW_FLOOR_STREAK=2),
+    )
     async with app.run_test() as pilot:
         await pilot.press("enter")
+        if app._batch_timer is not None:
+            app._batch_timer.pause()
         await pilot.pause(delay=0.3)
 
-        pending_audio = np.full(4, 0.1, dtype=np.float32)
-        app._batch._low_floor_pending_audio = [pending_audio]
-        app._batch._low_floor_pending_elapsed = 3
-        app._batch._low_floor_streak = 1
-
-        submit_calls: list[tuple] = []
-        original_submit = app._batch.submit
-
-        def track_submit(source, audio, elapsed):
-            submit_calls.append((source, audio, elapsed))
-            return original_submit(source, audio, elapsed)
-
-        app._batch.submit = track_submit  # type: ignore[method-assign]
+        app._batch.reset_windows(3)
+        app._batch.poll_drain(app._runtime_capture.resource_view.mic, None, elapsed=3)
+        await pilot.pause()
+        assert app._batch.snapshot.low_floor_streak == 1
 
         app.action_mute_mic()
 
-        assert app._batch._low_floor_streak == 0
-        assert app._batch._low_floor_pending_audio == []
+        assert app._batch.snapshot.low_floor_streak == 0
+        assert app._batch.snapshot.low_floor_pending_count == 0
         assert len(submit_calls) == 1
         source, audio, elapsed = submit_calls[0]
         assert source == "mic"
         assert np.array_equal(audio, np.concatenate([pending_audio, fresh_audio]))
-        assert elapsed == 3  # the streak's earlier window-start, not swap_window's
+        assert elapsed == 3  # the streak's earlier window-start
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_mute_mic_discards_pending_low_floor_streak_when_executor_busy(
     mock_session, mock_rec
 ) -> None:
@@ -304,33 +338,45 @@ async def test_mute_mic_discards_pending_low_floor_streak_when_executor_busy(
     treatment (discarded, not stranded to be incorrectly glued to
     post-unmute audio later) rather than silently surviving the mute gap."""
     recorder = _mock_recorder()
+    pending_audio = np.full(4, 0.1, dtype=np.float32)
+    recorder.drain_to_silence.return_value = (
+        pending_audio,
+        [0.001] * 4 + [0.0001] * 6,
+    )
     recorder.drain_buffer.return_value = np.full(6, 0.2, dtype=np.float32)
     mock_rec.return_value = recorder
     mock_session.return_value = MagicMock()
 
-    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
-    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    transcriber = _mock_transcriber()
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking_transcribe(*_args, **_kwargs):
+        started.set()
+        release.wait(timeout=2)
+        return ""
+
+    transcriber.transcribe_batch.side_effect = blocking_transcribe
+    app = _app_with_submit_observer(transcriber, lambda *_args: None)
     async with app.run_test() as pilot:
         await pilot.press("enter")
+        if app._batch_timer is not None:
+            app._batch_timer.pause()
         await pilot.pause(delay=0.3)
 
-        app._batch._low_floor_pending_audio = [np.full(4, 0.1, dtype=np.float32)]
-        app._batch._low_floor_pending_elapsed = 3
-        app._batch._low_floor_streak = 1
-
-        # Force the busy-executor branch (has_pending() -> True) without a
-        # real in-flight transcription.
-        from concurrent.futures import Future
-
-        busy_future: Future = Future()
-        app._batch._mic_future = busy_future
-        app._batch._batch_futures.add(busy_future)
+        app._batch.poll_drain(app._runtime_capture.resource_view.mic, None, elapsed=3)
+        await pilot.pause()
+        assert app._batch.snapshot.low_floor_streak == 1
+        app._batch.submit("mic", np.ones(4, dtype=np.float32), 4)
+        assert started.wait(timeout=2)
+        assert app._batch.snapshot.mic_busy is True
 
         app.action_mute_mic()
 
-        assert app._batch._low_floor_streak == 0
-        assert app._batch._low_floor_pending_audio == []
-        busy_future.set_result(None)
+        assert app._batch.snapshot.low_floor_streak == 0
+        assert app._batch.snapshot.low_floor_pending_count == 0
+        release.set()
+        await pilot.pause()
 
 
 # ---------------------------------------------------------------------------
@@ -343,8 +389,8 @@ async def test_mute_mic_discards_pending_low_floor_streak_when_executor_busy(
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_mute_mic_handles_pause_failure(mock_session, mock_rec) -> None:
     """action_mute_mic must not crash if recorder.pause() raises."""
     recorder = _mock_recorder()
@@ -365,8 +411,8 @@ async def test_mute_mic_handles_pause_failure(mock_session, mock_rec) -> None:
         assert app._mic_muted is True
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_unmute_mic_handles_resume_failure(mock_session, mock_rec) -> None:
     """action_mute_mic (resume branch) must not crash if recorder.resume() raises."""
     recorder = _mock_recorder()
@@ -388,9 +434,9 @@ async def test_unmute_mic_handles_resume_failure(mock_session, mock_rec) -> None
         assert app._mic_muted is False
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_mute_sys_handles_pause_failure(mock_session, mock_rec, mock_sac) -> None:
     """action_mute_sys must not crash if sys_capture.pause() raises."""
     mock_sys = _mock_sys_capture()
@@ -410,9 +456,9 @@ async def test_mute_sys_handles_pause_failure(mock_session, mock_rec, mock_sac) 
         assert app._sys_muted is True
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_unmute_sys_handles_resume_failure(
     mock_session, mock_rec, mock_sac
 ) -> None:

@@ -15,6 +15,7 @@ import soundfile as sf
 from scarecrow.aec_capture import EchoCancelledCapture, FarFrameSinkHolder
 from scarecrow.app import ScarecrowApp
 from scarecrow.audio_tap import MicTapHandle
+from scarecrow.capture_aec import build_fresh_aec
 from scarecrow.config import Config
 from scarecrow.sys_audio import SystemAudioCapture
 
@@ -195,17 +196,17 @@ def test_resume_after_pause_with_mic_muted_keeps_far_open(real_capture) -> None:
 
 def test_app_holder_target_is_mutated_for_fresh_aec() -> None:
     app = ScarecrowApp(cfg=Config(), sys_audio=True)
-    holder = app._far_sink_holder
+    holder = app._runtime_capture.resource_view.aggregate
     first = MagicMock()
     second = MagicMock()
 
     app._plane.set_far_sink_target(first)
     assert holder.target == first.ingest_frames
     app._plane.set_far_sink_target(second)
-    assert app._far_sink_holder is holder
+    assert app._runtime_capture.resource_view.aggregate is holder
     assert holder.target == second.ingest_frames
 
-    with patch("scarecrow.app.EchoCancelledCapture") as aec_cls:
+    with patch("scarecrow.capture_factories.fresh_aec_factory") as aec_cls:
         aec_cls.return_value = MagicMock()
-        app._build_fresh_aec(None, app._cfg, False, far_sink_holder=holder)
+        build_fresh_aec(None, app._cfg, False, far_sink_holder=holder)
         assert aec_cls.call_args.kwargs["far_sink_holder"] is holder

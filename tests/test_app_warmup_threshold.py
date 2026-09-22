@@ -10,6 +10,7 @@ from __future__ import annotations
 import time
 from unittest.mock import MagicMock
 
+from scarecrow import capture_aec, devices
 from scarecrow.app import AppState, ScarecrowApp
 from tests.helpers import (
     _app,
@@ -44,10 +45,13 @@ def _recording_mic_app(recorder: MagicMock) -> ScarecrowApp:
     app = _app()
     app._sync_info_bar = MagicMock()  # type: ignore[method-assign]
     app.state = AppState.RECORDING
-    app._audio_recorder = recorder
-    app._rotation_pending = False
+    app._runtime_capture.update_resources(mic=recorder)
+    app._capture_busy = False
     app._mic_muted = False
-    app._sync_audio_devices_if_stale = lambda: False  # type: ignore[method-assign]
+    # Avoid topology refresh in this recorder-only watchdog test. An empty
+    # baseline represents the startup state before CoreAudio identity is known.
+    app._ca_device_count = 0
+    app._ca_device_uids = None
     app._warn_transcript = MagicMock()  # type: ignore[method-assign]
     app._set_status = MagicMock()  # type: ignore[method-assign]
     return app
@@ -65,7 +69,7 @@ def test_mid_session_recorder_rebuild_gets_its_own_grace() -> None:
     app = _recording_mic_app(recorder)
     app._elapsed = MID_SESSION
 
-    app._check_device_loss()
+    devices.check_device_loss(app)
 
     recorder.restart_stream.assert_not_called()
 
@@ -83,7 +87,7 @@ def test_active_stall_waits_for_capture_warmup() -> None:
     app._elapsed = MID_SESSION
     _install_sync_teardown(app)
 
-    app._check_device_loss()
+    devices.check_device_loss(app)
 
     recorder.restart_stream.assert_not_called()
 
@@ -101,7 +105,7 @@ def test_active_stall_restarts_after_capture_warmup() -> None:
     app._elapsed = MID_SESSION
     _install_sync_teardown(app)
 
-    app._check_device_loss()
+    devices.check_device_loss(app)
 
     recorder.restart_stream.assert_called_once()
 
@@ -111,19 +115,19 @@ def _recording_aec_app(aec: MagicMock) -> ScarecrowApp:
     app._sync_info_bar = MagicMock()  # type: ignore[method-assign]
     app.state = AppState.RECORDING
     app._mic_muted = False
-    app._rotation_pending = False
-    app._aec_capture = aec
-    app._audio_recorder = _mock_recorder()
+    app._capture_busy = False
+    app._runtime_capture.update_resources(aec=aec)
+    app._runtime_capture.update_resources(mic=_mock_recorder())
     app._tick_restarted_aggregates = set()
     app._tick_start_alive = {"sys": False, "aec": False}
-    app._aec_recovery_abandoned = False
-    app._aec_recovery_failing = False
-    app._aec_recovery_failures = 0
-    app._aec_full_rebuild_failures = 0
-    app._aec_last_alive_state = None
-    app._aec_alive_since = None
-    app._last_aec_recovery_time = 0.0
-    app._last_aec_full_rebuild_time = 0.0
+    app._aec_policy.abandoned = False
+    app._aec_policy.recovery_failing = False
+    app._aec_policy.recovery_failures = 0
+    app._aec_policy.full_rebuild_failures = 0
+    app._aec_policy.last_alive_state = None
+    app._aec_policy.alive_since = None
+    app._aec_policy.last_recovery_time = 0.0
+    app._aec_policy.last_full_rebuild_time = 0.0
     app._warn_transcript = MagicMock()  # type: ignore[method-assign]
     _install_sync_teardown(app)
     return app
@@ -139,7 +143,7 @@ def test_mid_session_aec_rebuild_gets_its_own_grace() -> None:
     app._elapsed = MID_SESSION
     app._aec_started_at = time.monotonic() - DISCRIMINATING_AGE
 
-    app._recover_aec_if_dead()
+    capture_aec.recover_aec_if_dead(app)
 
     aec.restart_stream.assert_not_called()
 
@@ -154,6 +158,6 @@ def test_aec_recovers_after_its_own_grace_expires() -> None:
     app._elapsed = MID_SESSION
     app._aec_started_at = time.monotonic() - 11.0
 
-    app._recover_aec_if_dead()
+    capture_aec.recover_aec_if_dead(app)
 
     aec.restart_stream.assert_called_once()

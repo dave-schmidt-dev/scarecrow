@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 
+from scarecrow import capture, capture_rotation
 from scarecrow.app import AppState, ScarecrowApp
-from scarecrow.batching import BatchCoordinator
+from scarecrow.batch_policy import BatchWindowPolicy
 from scarecrow.session import Session
 from tests.helpers import (
     _app,
@@ -25,8 +25,8 @@ from tests.helpers import (
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_stop_recording_transitions_to_idle(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -48,8 +48,8 @@ async def test_stop_recording_transitions_to_idle(
         mock_rec.stop.assert_called_once()
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_start_recording_threads_session_dir_name_to_session(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -77,8 +77,8 @@ async def test_start_recording_threads_session_dir_name_to_session(
     assert mock_session_cls.call_args.kwargs.get("name") == "2026-07-19_11-24-40"
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_stop_recording_finalizes_session(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -141,8 +141,8 @@ def test_audio_recorder_peak_level_is_float(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_stop_recording_flushes_final_batch_before_finalize(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -170,8 +170,8 @@ async def test_stop_recording_flushes_final_batch_before_finalize(
     async with ScarecrowApp(transcriber=transcriber).run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause(delay=0.2)
-        app._session = mock_session
-        app._audio_recorder = mock_recorder
+        app._runtime_capture.update_resources(session=mock_session)
+        app._runtime_capture.update_resources(mic=mock_recorder)
         app.state = AppState.RECORDING
 
         app._stop_recording()
@@ -185,8 +185,8 @@ async def test_stop_recording_flushes_final_batch_before_finalize(
     ]
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_stop_recording_waits_for_inflight_batch_before_finalize(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -216,8 +216,8 @@ async def test_stop_recording_waits_for_inflight_batch_before_finalize(
     async with ScarecrowApp(transcriber=transcriber).run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause(delay=0.2)
-        app._session = mock_session
-        app._audio_recorder = mock_recorder
+        app._runtime_capture.update_resources(session=mock_session)
+        app._runtime_capture.update_resources(mic=mock_recorder)
         app.state = AppState.RECORDING
 
         app._batch.submit("mic", np.zeros(16000), 30)
@@ -233,8 +233,8 @@ async def test_stop_recording_waits_for_inflight_batch_before_finalize(
     assert calls == ["batch-start", "batch-end", "shutdown", "session-finalize"]
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_stop_recording_surfaces_session_finalize_failure(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -249,8 +249,8 @@ async def test_stop_recording_surfaces_session_finalize_failure(
     async with ScarecrowApp(transcriber=transcriber).run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause(delay=0.2)
-        app._session = mock_session
-        app._audio_recorder = _mock_recorder()
+        app._runtime_capture.update_resources(session=mock_session)
+        app._runtime_capture.update_resources(mic=_mock_recorder())
         app.state = AppState.RECORDING
 
         app._stop_recording()
@@ -273,7 +273,7 @@ async def test_grid_pruned_to_max_buckets() -> None:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        app._session = None
+        app._runtime_capture.update_resources(session=None)
         cap = RICHLOG_MAX_LINES // 4
 
         # Write enough entries to exceed the cap (one per elapsed second ensures
@@ -323,7 +323,6 @@ async def test_on_unmount_noop_when_executor_already_cleaned() -> None:
     async with _app().run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
-        app._batch._executor = None
         app.on_unmount()  # must not raise
 
 
@@ -332,8 +331,8 @@ async def test_on_unmount_noop_when_executor_already_cleaned() -> None:
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_end_to_end_recording_session_text_appears_in_view(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -362,8 +361,8 @@ async def test_end_to_end_recording_session_text_appears_in_view(
         assert "hello from the batch transcriber" in all_mic_text
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_end_to_end_session_append_event_called(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -411,8 +410,8 @@ async def test_action_pause_from_idle_is_noop() -> None:
         assert app.state is AppState.IDLE
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_double_start_is_idempotent(mock_session_cls, mock_recorder_cls) -> None:
     """Calling _start_recording twice must not open two sessions or recorders."""
     mock_recorder_cls.return_value = _mock_recorder()
@@ -424,17 +423,17 @@ async def test_double_start_is_idempotent(mock_session_cls, mock_recorder_cls) -
         await pilot.pause(delay=0.3)
         assert app.state is AppState.RECORDING
 
-        first_session = app._session
-        first_recorder = app._audio_recorder
+        first_session = app._runtime_capture.resource_view.session
+        first_recorder = app._runtime_capture.resource_view.mic
 
         # Second call must be a no-op (state is RECORDING, not IDLE)
         app._start_recording()
         await pilot.pause()
 
-        assert app._session is first_session, (
+        assert app._runtime_capture.resource_view.session is first_session, (
             "Double start must not replace the existing session"
         )
-        assert app._audio_recorder is first_recorder, (
+        assert app._runtime_capture.resource_view.mic is first_recorder, (
             "Double start must not replace the existing recorder"
         )
         assert app.state is AppState.RECORDING
@@ -445,8 +444,8 @@ async def test_double_start_is_idempotent(mock_session_cls, mock_recorder_cls) -
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_rapid_pause_resume_no_exceptions(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -472,8 +471,8 @@ async def test_rapid_pause_resume_no_exceptions(
         assert app.state is AppState.PAUSED
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_rapid_pause_resume_state_sequence(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -508,8 +507,8 @@ async def test_rapid_pause_resume_state_sequence(
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_flush_command_drains_buffer(mock_session_cls, mock_recorder_cls) -> None:
     """_handle_flush must drain the audio buffer and submit transcription."""
     mock_rec = _mock_recorder()
@@ -522,21 +521,12 @@ async def test_flush_command_drains_buffer(mock_session_cls, mock_recorder_cls) 
     mock_recorder_cls.return_value = mock_rec
     mock_session_cls.return_value = MagicMock()
 
-    transcriber = _mock_transcriber()
-
     async with _app(with_transcriber=True).run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        app._audio_recorder = mock_rec
-        app._transcriber = transcriber
-        # BatchCoordinatorBindings captures the transcriber ONCE at
-        # ScarecrowApp construction — a post-construction swap of
-        # app._transcriber alone is never observed by the coordinator, so
-        # the binding must be updated too.
-        app._batch._bindings.transcriber = transcriber
+        app._runtime_capture.update_resources(mic=mock_rec)
+        transcriber = app._transcriber
+        assert transcriber is not None
         app.state = AppState.RECORDING
-
-        # Provide a live executor so submit() can run
-        app._batch._executor = ThreadPoolExecutor(max_workers=1)
 
         app._handle_flush()
         await pilot.pause(delay=0.3)
@@ -550,7 +540,7 @@ async def test_flush_command_drains_buffer(mock_session_cls, mock_recorder_cls) 
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_start_recording_handles_session_creation_failure(
     mock_session_cls,
 ) -> None:
@@ -578,14 +568,16 @@ async def test_start_recording_handles_session_creation_failure(
         assert app.state is AppState.IDLE, (
             "State must remain IDLE after session failure"
         )
-        assert app._session is None, "_session must not be set after failure"
+        assert app._runtime_capture.resource_view.session is None, (
+            "_session must not be set after failure"
+        )
         assert error_messages, (
             "_show_error must be called after session creation failure"
         )
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_start_recording_releases_active_marker_when_recorder_start_fails(
     mock_session_cls, mock_recorder_cls, tmp_path: Path
 ) -> None:
@@ -611,7 +603,9 @@ async def test_start_recording_releases_active_marker_when_recorder_start_fails(
         app._start_recording()
         await pilot.pause()
 
-        assert app._session is None, "_session must not be set after failure"
+        assert app._runtime_capture.resource_view.session is None, (
+            "_session must not be set after failure"
+        )
 
     assert not real_session.active_marker_path.exists(), (
         "marker must be released when the recorder fails to start — nothing "
@@ -664,6 +658,24 @@ async def test_preflight_check_shows_error_when_device_query_fails(
     assert "Could not query" in app._status_message
 
 
+@patch("scarecrow.devices.is_bluetooth_input", return_value=(True, "AirPods"))
+@patch(
+    "sounddevice.query_devices",
+    return_value=[{"max_input_channels": 1, "name": "AirPods"}],
+)
+def test_preflight_check_warns_for_bluetooth_input(mock_qd, mock_bt) -> None:
+    """Bluetooth input remains a warning, not a startup blocker."""
+    mock_transcriber = MagicMock()
+    mock_transcriber.is_ready = True
+    app = ScarecrowApp(transcriber=mock_transcriber)
+    app.notify = MagicMock()
+
+    assert capture._preflight_check(app) is True
+    mock_bt.assert_called_once_with()
+    app.notify.assert_called_once()
+    assert "Bluetooth input: AirPods" in app.notify.call_args.args[0]
+
+
 # ---------------------------------------------------------------------------
 # Audit gap: _check_recorder_warnings surfaces recorder warnings
 # ---------------------------------------------------------------------------
@@ -678,12 +690,12 @@ async def test_check_recorder_warnings_surfaces_warning() -> None:
         mock_rec = MagicMock()
         mock_rec._last_warning = "Audio input overflow"
         mock_rec._disk_write_failed = False
-        app._audio_recorder = mock_rec
-        app._session = None
+        app._runtime_capture.update_resources(mic=mock_rec)
+        app._runtime_capture.update_resources(session=None)
 
         app._overlay_lines.clear()
 
-        app._check_recorder_warnings()
+        capture._check_recorder_warnings(app)
         await pilot.pause()
 
         text = " ".join(str(line) for line in app._overlay_lines)
@@ -696,8 +708,8 @@ async def test_check_recorder_warnings_surfaces_warning() -> None:
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_pause_handles_stream_stop_failure(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -722,8 +734,8 @@ async def test_pause_handles_stream_stop_failure(
         assert app.state is AppState.PAUSED
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_resume_handles_stream_start_failure(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -758,8 +770,8 @@ async def test_resume_handles_stream_start_failure(
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_pause_flushes_remaining_audio_buffer(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -801,9 +813,9 @@ async def test_pause_flushes_remaining_audio_buffer(
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_pause_drains_and_pauses_sys_when_mic_absent(
     mock_session_cls, mock_recorder_cls, mock_sac_cls
 ) -> None:
@@ -837,7 +849,7 @@ async def test_pause_drains_and_pauses_sys_when_mic_absent(
 
         # Simulate mic construction having failed for this segment while sys
         # succeeded — a state _build_recorders_for_segment can produce.
-        app._audio_recorder = None
+        app._runtime_capture.update_resources(mic=None)
 
         app.action_pause()
         await pilot.pause()
@@ -847,9 +859,9 @@ async def test_pause_drains_and_pauses_sys_when_mic_absent(
         mock_sys.pause.assert_called_once()
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_resume_resumes_sys_when_mic_absent(
     mock_session_cls, mock_recorder_cls, mock_sac_cls
 ) -> None:
@@ -871,8 +883,10 @@ async def test_resume_resumes_sys_when_mic_absent(
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         assert app.state is AppState.RECORDING
 
-        app._audio_recorder = None
-        app.state = AppState.PAUSED
+        app.action_pause()
+        await pilot.pause()
+        assert app.state is AppState.PAUSED
+        app._runtime_capture.update_resources(mic=None)
         mock_sys.resume.reset_mock()
 
         app.action_pause()
@@ -887,8 +901,8 @@ async def test_resume_resumes_sys_when_mic_absent(
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_divider_throttle_skips_intermediate_batches(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -922,8 +936,8 @@ async def test_divider_throttle_skips_intermediate_batches(
         )
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_divider_appears_after_pause_resume(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -976,20 +990,16 @@ async def test_divider_appears_after_pause_resume(
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.capture.AudioRecorder")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.segment_recorder_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_finalize_rotation_passes_mic_device_to_new_recorder(
     mock_session_cls, mock_recorder_cls, mock_capture_recorder_cls
 ) -> None:
     """Segment rotation must forward _mic_device_id to the replacement AudioRecorder.
 
-    Phase 5.1 (capture.py extraction) note: the initial recorder (built by
-    ``_start_recording``, still in app.py) constructs via
-    ``scarecrow.app.AudioRecorder``; the *rotation's* replacement recorder
-    (built by ``capture.build_recorders_for_segment``) constructs via
-    ``scarecrow.capture.AudioRecorder`` — hence the two separate patches,
-    with the assertion below targeting the latter.
+    The initial and rotation recorders use separate typed seams so the
+    assertion below targets the latter.
     """
     device_id = 7
 
@@ -1006,11 +1016,11 @@ async def test_finalize_rotation_passes_mic_device_to_new_recorder(
         assert app.state is AppState.RECORDING
 
         app._mic_device_id = device_id
-        app._session = mock_session
+        app._runtime_capture.update_resources(session=mock_session)
         mock_capture_recorder_cls.return_value = _mock_recorder()
 
-        app._rotation_pending = True
-        app._finalize_rotation()
+        app._capture_busy = True
+        capture_rotation.finalize_rotation(app)
         # The recorder stop/build now runs in a worker thread; wait for the
         # dispatched worker (and its on-loop completion callback, which the
         # worker blocks on via call_from_thread) to finish before asserting.
@@ -1030,9 +1040,9 @@ async def test_finalize_rotation_passes_mic_device_to_new_recorder(
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.capture.AudioRecorder")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.segment_recorder_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_finalize_rotation_internal_step_order(
     mock_session_cls, mock_recorder_cls, mock_capture_recorder_cls, monkeypatch
 ) -> None:
@@ -1049,11 +1059,8 @@ async def test_finalize_rotation_internal_step_order(
     necessarily completes before the on-loop ``_done`` callback — which owns
     boundary-event/bump/mute-reapply/window-reset — ever runs.
 
-    Phase 5.1 (capture.py extraction) note: the rotation's replacement
-    recorder now constructs via ``scarecrow.capture.AudioRecorder`` (the
-    builder moved there); ``scarecrow.app.AudioRecorder`` still governs only
-    ``_start_recording``'s initial recorder (recorder #1, below) — hence the
-    two separate patches.
+    Rotation and initial recording use separate typed seams, so their mocks
+    cannot alias one another.
     """
     order: list[str] = []
 
@@ -1065,27 +1072,26 @@ async def test_finalize_rotation_internal_step_order(
     # unrelated startup attribute sets.
     #
     # The window-reset step used to be a plain `self._batch_window_start =
-    # ...` assignment on the app instance too, but Phase 3 (BatchCoordinator
+    # ...` assignment on the app instance too, but Phase 2 (BatchCoordinator
     # extraction) moved it into `self._batch.reset_windows(...)`, which sets
-    # `_batch_window_start` on the *coordinator* instance instead. A second,
-    # equally scoped tap on ``BatchCoordinator.__setattr__`` is required to
-    # keep observing it.
+    # policy state through `BatchWindowPolicy.reset`. Observe that delegated
+    # policy operation directly so the test tracks the real reset seam.
     original_setattr = ScarecrowApp.__setattr__
-    original_batch_setattr = BatchCoordinator.__setattr__
-    watch_target: dict[str, object | None] = {"app": None, "batch": None}
+    original_window_reset = BatchWindowPolicy.reset
+    watch_target: dict[str, object | None] = {"app": None}
 
     def tracking_setattr(instance, name, value):
         if instance is watch_target["app"] and name == "_current_segment":
             order.append("bump")
         original_setattr(instance, name, value)
 
-    def tracking_batch_setattr(instance, name, value):
-        if instance is watch_target["batch"] and name == "_batch_window_start":
+    def tracking_window_reset(instance, elapsed):
+        if watch_target["app"] is not None:
             order.append("window-reset")
-        original_batch_setattr(instance, name, value)
+        original_window_reset(instance, elapsed)
 
     monkeypatch.setattr(ScarecrowApp, "__setattr__", tracking_setattr)
-    monkeypatch.setattr(BatchCoordinator, "__setattr__", tracking_batch_setattr)
+    monkeypatch.setattr(BatchWindowPolicy, "reset", tracking_window_reset)
 
     mock_session = MagicMock()
     mock_session.audio_path_for_segment.return_value = Path("/tmp/step-order-seg.wav")
@@ -1107,16 +1113,15 @@ async def test_finalize_rotation_internal_step_order(
         await pilot.pause(delay=0.3)
         assert app.state is AppState.RECORDING
 
-        app._session = mock_session
+        app._runtime_capture.update_resources(session=mock_session)
         app._mic_muted = True  # arms the mute-reapply step
 
-        old_recorder = app._audio_recorder
+        old_recorder = app._runtime_capture.resource_view.mic
         old_recorder.stop.side_effect = lambda: order.append("old-stop")
 
-        # The *replacement* recorder built during rotation now constructs via
-        # scarecrow.capture.AudioRecorder — a wholly separate mock from
-        # mock_recorder_cls (scarecrow.app.AudioRecorder, used only by
-        # old_recorder/_start_recording above), so old-stop and mute-reapply
+        # The replacement recorder uses a separate typed seam from
+        # mock_recorder_cls, which is used only by the initial recording, so
+        # old-stop and mute-reapply
         # can't alias the same object.
         mock_capture_recorder_cls.return_value = new_recorder
 
@@ -1129,10 +1134,9 @@ async def test_finalize_rotation_internal_step_order(
         app._build_recorders_for_segment = tracked_build  # type: ignore[method-assign]
 
         watch_target["app"] = app  # arm the __setattr__ tap
-        watch_target["batch"] = app._batch  # arm the window-reset tap
 
-        app._rotation_pending = True
-        app._finalize_rotation()
+        app._capture_busy = True
+        capture_rotation.finalize_rotation(app)
         await pilot.app.workers.wait_for_complete()
         await pilot.pause()
 
@@ -1151,8 +1155,8 @@ async def test_finalize_rotation_internal_step_order(
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.capture.AudioRecorder")
+@patch("scarecrow.capture_factories.segment_system_capture_factory")
+@patch("scarecrow.capture_factories.segment_recorder_factory")
 def test_build_recorders_for_segment_mic_failure_still_builds_sys(
     mock_recorder_cls, mock_sac_cls, tmp_path: Path
 ) -> None:
@@ -1164,11 +1168,8 @@ def test_build_recorders_for_segment_mic_failure_still_builds_sys(
     test makes that future change visible as a deliberate diff here rather
     than an unnoticed regression.
 
-    Phase 5.1 (capture.py extraction) note: the builder body — and its
-    ``AudioRecorder`` construction — now lives in ``scarecrow.capture``, so
-    the patch target moved from ``scarecrow.app.AudioRecorder`` accordingly
-    (mirrors ``scarecrow.devices.AudioRecorder`` in test_devices.py for the
-    Phase 4 extraction).
+    The builder uses the segment recorder seam, matching the device-switch
+    seam used in ``test_devices.py``.
     """
     mock_recorder_cls.side_effect = RuntimeError("mic hardware unavailable")
     mock_sac_cls.return_value = _mock_sys_capture()
@@ -1178,7 +1179,7 @@ def test_build_recorders_for_segment_mic_failure_still_builds_sys(
     mock_session.audio_sys_path_for_segment.return_value = tmp_path / "seg2_sys.wav"
 
     app = ScarecrowApp(transcriber=_mock_transcriber())
-    app._session = mock_session
+    app._runtime_capture.update_resources(session=mock_session)
 
     mic_recorder, sys_capture = app._build_recorders_for_segment(
         2, mic_device_id=7, aggregate_sample_rate=48000
@@ -1190,17 +1191,15 @@ def test_build_recorders_for_segment_mic_failure_still_builds_sys(
     assert sys_capture is not None, "Sys must still build when only mic fails"
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.capture.AudioRecorder")
+@patch("scarecrow.capture_factories.segment_system_capture_factory")
+@patch("scarecrow.capture_factories.segment_recorder_factory")
 def test_build_recorders_for_segment_sys_failure_still_builds_mic(
     mock_recorder_cls, mock_sac_cls, tmp_path: Path
 ) -> None:
     """Real builder: a sys construction failure must not stop mic from
     building.
 
-    Phase 5.1 (capture.py extraction) note: patch target moved from
-    ``scarecrow.app.AudioRecorder`` to ``scarecrow.capture.AudioRecorder``
-    — see the mic-failure sibling test above for why.
+    The segment recorder seam is shared with the mic-failure sibling test.
     """
     mock_recorder_cls.return_value = _mock_recorder()
     mock_sac_cls.side_effect = RuntimeError("sys tap unavailable")
@@ -1210,7 +1209,7 @@ def test_build_recorders_for_segment_sys_failure_still_builds_mic(
     mock_session.audio_sys_path_for_segment.return_value = tmp_path / "seg2_sys.wav"
 
     app = ScarecrowApp(transcriber=_mock_transcriber())
-    app._session = mock_session
+    app._runtime_capture.update_resources(session=mock_session)
 
     mic_recorder, sys_capture = app._build_recorders_for_segment(
         2, mic_device_id=7, aggregate_sample_rate=48000

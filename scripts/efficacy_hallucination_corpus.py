@@ -505,32 +505,16 @@ class _FakeTranscriber:
 
     Structurally mirrors ``tests/test_batching.py``'s ``FakeTranscriber``
     (per the task brief's "COPY that construction approach" instruction),
-    but simplified: mode (b) replaces ``BatchCoordinator.submit`` entirely
-    (see ``_build_gated_coordinator``), so ``transcribe_batch`` here is
-    NEVER actually called for any of the four ``self.submit()``-routed
-    drain sites (``poll_drain``/``pause_drain``/``boundary_drain``'s two
-    variants) -- ``BatchCoordinator._soft_drain_mic``/``_soft_drain_sys``
-    only check ``transcriber is not None`` as a gate on whether to drain
-    at all. Task A0.6's ``flush_final`` interception (see
-    ``_install_flush_final_capture``) ALSO never reaches this class:
-    ``flush_final`` bypasses ``self.submit()`` and calls
-    ``executor.submit(fn, audio, elapsed).result(...)`` directly, so A0.6
-    patches ``_ensure_executor()`` itself to capture ``(fn, audio,
-    elapsed)`` without ever invoking ``fn`` (which is a
-    ``functools.partial`` wrapping this class's ``transcribe_batch``) --
-    ``transcribe_batch`` therefore stays unreachable through EITHER
-    interception path. ``consecutive_failures`` stays 0 so the
-    (also-never-reached) circuit breaker in the real ``submit()`` would
-    stay closed if it were ever exercised.
+    but simplified. The bindings ``on_submit`` observer records admitted
+    audio while the real coordinator still exercises its executor path, so
+    this worker returns an inert result and never emits transcript text.
     """
 
     consecutive_failures = 0
 
-    def transcribe_batch(self, *_args, **_kwargs):  # pragma: no cover - unused
-        raise AssertionError(
-            "_FakeTranscriber.transcribe_batch should never be called in "
-            "mode (b) -- coordinator.submit() is replaced, not wrapped"
-        )
+    def transcribe_batch(self, *_args, **_kwargs):
+        """Return an inert result; the binding observer captures audio."""
+        return ""
 
 
 _SUPPORTED_KNOB_TYPES = (bool, int, float, str)
@@ -662,7 +646,7 @@ def _resolve_fresh_config_for_field(field_name: str, raw_value: str):
     return cfg, coerced_value
 
 
-def _build_bindings(cfg):
+def _build_bindings(cfg, *, on_submit=None):
     """Build the ``BatchCoordinatorBindings`` shared by every coordinator
     constructor in this module.
 
@@ -687,162 +671,50 @@ def _build_bindings(cfg):
         sys_muted=lambda: False,
         rotation_guard=lambda: False,
         on_status=None,
+        on_submit=on_submit,
     )
 
 
-def _install_submit_capture(coordinator) -> dict[str, list[np.ndarray]]:
-    """Replace *coordinator*'s ``submit`` with a synchronous, thread-free
-    capture function, per source.
-
-    ``coordinator.submit`` is REPLACED (not wrapped, matching the pattern
-    ``tests/test_batching.py``'s ``_track_submit_order`` uses to observe
-    submit calls) so every submission's audio is copied into a per-source
-    list instead of going through the real ``ThreadPoolExecutor``/daemon
-    path. This is what makes ``poll_drain``/``pause_drain``/
-    ``boundary_drain`` replays fully deterministic -- no
-    ``ThreadPoolExecutor``, no Metal single-thread constraint (see
-    ``batching.py``'s ``_ensure_executor`` docstring), nothing to wait on.
-    This covers FOUR of the five drain/flush call sites Task A0.6 exists
-    to exercise (``poll_drain``, ``pause_drain``,
-    ``_boundary_drain_unconditional``, ``_boundary_drain_checked`` --
-    all of them route through ``self.submit()``). ``flush_final`` is the
-    one exception (see ``_install_flush_final_capture``): it bypasses
-    ``self.submit()`` entirely, so it needs a second, separate patch.
-
-    Returns:
-        A per-source ``{"mic": [...], "sys": [...]}``-shaped dict (keys
-        created lazily on first submission of that source) that every
-        intercepted ``submit()`` call appends ``np.asarray(audio).copy()``
-        to, in submission order.
-    """
-    submissions: dict[str, list[np.ndarray]] = {}
-
-    def _capture_submit(source: str, audio, elapsed: int) -> bool:
-        submissions.setdefault(source, []).append(np.asarray(audio).copy())
-        return True
-
-    coordinator.submit = _capture_submit  # type: ignore[method-assign]
-    return submissions
-
-
-class _ResolvedFlushFuture:
-    """Already-resolved ``Future``-like stand-in for ``flush_final``'s
-    ``executor.submit(fn, audio, elapsed).result(timeout=...)`` call.
-
-    ``result()`` always returns ``""`` (falsy): ``flush_final`` only calls
-    ``self._bindings.on_transcript(...)`` when the returned text is
-    truthy, so an empty string keeps that branch inert without needing a
-    real (or fake-raising, see ``_FakeTranscriber``) transcriber call --
-    ``fn`` (a ``functools.partial`` wrapping ``transcribe_batch``) is
-    never actually invoked by ``_CaptureExecutor.submit`` below.
-    """
-
-    def result(self, timeout: float | None = None):
-        del timeout
-        return ""
-
-
-class _CaptureExecutor:
-    """Fake ``ThreadPoolExecutor`` stand-in installed via
-    ``coordinator._ensure_executor`` (Task A0.6).
-
-    ``BatchCoordinator.flush_final`` is the ONE call site (of the five
-    this task exists to cover) that bypasses ``self.submit()`` entirely --
-    it calls ``self._ensure_executor().submit(fn, audio, batch_elapsed)``
-    directly (``batching.py:1045``/``1087``), where ``fn`` is a
-    ``functools.partial(transcriber.transcribe_batch, ...)``. The
-    ``_install_submit_capture`` interception above therefore CANNOT
-    observe it -- this class intercepts one level deeper, at the executor
-    itself, so the same per-source ``submissions`` dict ends up holding
-    flush_final's audio too, without ever calling ``fn`` (and thus never
-    reaching ``_FakeTranscriber.transcribe_batch``, which deliberately
-    raises if invoked).
-
-    ``fn.keywords`` (``functools.partial`` exposes its bound kwargs) is
-    inspected to route the captured audio to the right source: the mic
-    flush's ``fn`` omits ``source`` (defaults to ``"mic"`` inside
-    ``transcribe_batch``), the sys flush's ``fn`` binds
-    ``source="sys"`` explicitly (``batching.py:1083``).
-    """
-
-    def __init__(self, submissions: dict[str, list[np.ndarray]]) -> None:
-        self._submissions = submissions
-
-    def submit(self, fn, *args) -> _ResolvedFlushFuture:
-        audio = args[0] if args else None
-        keywords = getattr(fn, "keywords", None) or {}
-        source = keywords.get("source", "mic")
-        if audio is not None and len(audio) > 0:
-            self._submissions.setdefault(source, []).append(np.asarray(audio).copy())
-        return _ResolvedFlushFuture()
-
-
-def _install_flush_final_capture(
-    coordinator, submissions: dict[str, list[np.ndarray]]
-) -> None:
-    """Patch *coordinator* so ``flush_final``'s executor.submit path lands
-    in *submissions* too (Task A0.6).
-
-    Replaces ``coordinator._ensure_executor`` (a bound method) with a
-    plain callable returning a shared ``_CaptureExecutor`` -- same
-    instance-attribute-shadows-class-method trick
-    ``_install_submit_capture`` uses for ``submit``. *submissions* should
-    be the SAME dict ``_install_submit_capture`` returned, so a
-    ``flush_final`` submission and a ``poll_drain``/``pause_drain``/
-    ``boundary_drain`` submission for the same source land in one list,
-    in whatever order the replay actually called them.
-    """
-    executor = _CaptureExecutor(submissions)
-    coordinator._ensure_executor = lambda: executor  # type: ignore[method-assign]
-
-
 def _build_gated_coordinator(cfg):
-    """Construct a fresh, fully headless ``BatchCoordinator`` bound to *cfg*,
-    with ONLY the ``self.submit()``-routed capture installed (the original,
-    poll-drain-only entry point mode (b) and
-    ``tests/test_efficacy_speech_preservation.py`` use).
+    """Construct a fresh headless coordinator with an admission observer.
 
-    See ``_build_full_gated_coordinator`` for the Task A0.6 superset that
-    also covers ``flush_final``.
+    The observer is bound through ``BatchCoordinatorBindings`` and sees both
+    ordinary drain submissions and ``flush_final`` submissions.
 
     Returns:
         ``(coordinator, mic_submissions)`` -- ``mic_submissions`` is the
-        list every intercepted mic ``submit()`` call appends
+        list every admitted mic submission appends
         ``np.asarray(audio).copy()`` to, in submission order.
     """
     from scarecrow.batching import BatchCoordinator
 
-    coordinator = BatchCoordinator(_build_bindings(cfg))
-    submissions = _install_submit_capture(coordinator)
+    submissions: dict[str, list[np.ndarray]] = {}
+
+    def capture(source: str, audio, _elapsed: int) -> None:
+        submissions.setdefault(source, []).append(np.asarray(audio).copy())
+
+    coordinator = BatchCoordinator(_build_bindings(cfg, on_submit=capture))
     return coordinator, submissions.setdefault("mic", [])
 
 
 def _build_full_gated_coordinator(cfg):
-    """Construct a fresh, fully headless ``BatchCoordinator`` bound to *cfg*,
-    with ALL FIVE drain/flush call sites' submissions captured (Task
-    A0.6): ``poll_drain``, ``pause_drain``, ``_boundary_drain_unconditional``,
-    ``_boundary_drain_checked`` (via ``_install_submit_capture``) AND
-    ``flush_final`` (via ``_install_flush_final_capture``, which needs the
-    SAME ``submissions`` dict so a mixed replay -- e.g. a mid-clip
-    ``pause_drain`` followed by an end-of-session ``flush_final`` -- lands
-    every submission in one place, per source).
+    """Construct a fresh headless coordinator with per-source observation.
 
-    This is the wider entry point ``_replay_clip_with_injected_drain``
-    (below) and B3.1's future sys harness (per the task brief, reusing
-    "the 0.6 event driver") are meant to build on -- ``_build_gated_coordinator``
-    stays the narrower, poll-only one for backward compatibility with its
-    existing callers.
+    This is the event-driver entry point used for mixed mic/sys replays.
 
     Returns:
         ``(coordinator, submissions)`` -- ``submissions`` is a per-source
         ``{"mic": [...], "sys": [...]}``-shaped dict (keys created lazily),
-        shared by both interception layers.
+        shared by all drain paths.
     """
     from scarecrow.batching import BatchCoordinator
 
-    coordinator = BatchCoordinator(_build_bindings(cfg))
-    submissions = _install_submit_capture(coordinator)
-    _install_flush_final_capture(coordinator, submissions)
+    submissions: dict[str, list[np.ndarray]] = {}
+
+    def capture(source: str, audio, _elapsed: int) -> None:
+        submissions.setdefault(source, []).append(np.asarray(audio).copy())
+
+    coordinator = BatchCoordinator(_build_bindings(cfg, on_submit=capture))
     return coordinator, submissions
 
 
@@ -858,23 +730,9 @@ def _replay_clip_through_gate(clip_path: Path, cfg, coordinator) -> None:
     ``CorpusReplayMic.iter_drained_buffers``'s own post-loop
     ``drain_to_silence()`` attempt).
 
-    The end-of-session tail is flushed WITHOUT calling
-    ``BatchCoordinator.flush_final()``: that method submits straight to its
-    own ``ThreadPoolExecutor`` (``executor.submit(fn, audio,
-    batch_elapsed)``), bypassing ``coordinator.submit()`` entirely -- our
-    submit-interception (the thing that makes this whole replay
-    synchronous and thread-free, see ``_build_gated_coordinator``) would
-    never see that submission, and any audio "sent" via it would be
-    silently missing from ``mic_submissions``. Instead: hard-drain
-    whatever tail never reached a silence boundary
-    (``mic.drain_buffer()``), merge in any in-progress low-floor streak via
-    ``BatchCoordinator.merge_low_floor_pending()`` -- the SAME public
-    method ``scarecrow.app``'s ``action_mute_mic`` uses for an analogous
-    drain-and-submit-outside-the-drain-methods call site -- then route the
-    merged result through ``coordinator.submit()`` so it lands in the
-    capture list like every other mic submission. If nothing is pending
-    and the tail is empty, ``merge_low_floor_pending`` returns ``None`` and
-    nothing is submitted, matching the live shutdown path.
+    The end-of-session tail uses the real ``BatchCoordinator.flush_final``
+    path. Its bindings observer records accepted work even though the worker
+    itself remains asynchronous.
     """
     mic = CorpusReplayMic(clip_path, cfg=cfg)
 
@@ -884,11 +742,7 @@ def _replay_clip_through_gate(clip_path: Path, cfg, coordinator) -> None:
         coordinator.poll_drain(mic, None, elapsed)
     coordinator.poll_drain(mic, None, elapsed)
 
-    tail = mic.drain_buffer()
-    merged = coordinator.merge_low_floor_pending(tail)
-    if merged is not None:
-        audio, batch_elapsed = merged
-        coordinator.submit("mic", audio, batch_elapsed)
+    coordinator.flush_final(mic, None, include_ui=False)
 
 
 # Task A0.6: dispatch table for the four NON-poll drain/flush call sites the
@@ -935,18 +789,15 @@ def _replay_clip_with_injected_drain(
 ) -> CorpusReplayMic:
     """Drive one clip through *coordinator* at the live poll cadence, like
     ``_replay_clip_through_gate``, but inject a call to one of the four
-    previously-unexercised drain/flush call sites mid-clip (Task A0.6).
+    drain/flush call site mid-clip (Task A0.6).
 
     Every poll tick calls ``coordinator.poll_drain(mic, sys_cap, elapsed)``
     as usual EXCEPT tick number *inject_after_ticks*, which instead calls
     *inject_kind* (one of ``_DRAIN_DISPATCH``'s keys:
     ``"pause"``/``"boundary_unconditional"``/``"boundary_checked"``/
     ``"flush_final"``) -- proving that a real tail surviving to one of
-    THOSE call sites (not just ``poll_drain``) actually gets captured by
-    the harness's interception (``_install_submit_capture`` for the first
-    three, ``_install_flush_final_capture`` for ``flush_final`` -- see
-    ``_build_full_gated_coordinator``, which callers should use to build
-    *coordinator* so both interception layers are installed).
+    those call sites (not just ``poll_drain``) is observed by the bindings
+    hook installed by ``_build_full_gated_coordinator``.
 
     If *inject_after_ticks* is at or beyond the clip's total tick count,
     the injected call fires once, after the feed loop ends, in place of
@@ -954,15 +805,8 @@ def _replay_clip_with_injected_drain(
     ``_replay_clip_through_gate``'s own "one extra poll_drain after the
     last feed" tail catch).
 
-    A final ``mic.drain_buffer()`` + ``merge_low_floor_pending()`` +
-    ``coordinator.submit("mic", ...)`` catch-all always runs at the very
-    end (identical to ``_replay_clip_through_gate``'s own tail handling):
-    the four injected call sites all hard-drain + merge any pending
-    low-floor streak themselves, so this is a no-op when the injection
-    was the last thing that touched the mic buffer (e.g. ``flush_final``
-    at the true end of the clip), but it still catches audio that
-    accumulated via ordinary ``poll_drain`` ticks AFTER an earlier
-    mid-clip injection.
+    The driver's final ``flush_final`` call catches any tail that accumulated
+    after an earlier mid-clip injection.
 
     Source-agnostic (per the task brief -- this driver mechanism must be
     reusable for a future sys harness, not just mic): *mic*/*sys_cap* are
@@ -1019,11 +863,7 @@ def _replay_clip_with_injected_drain(
     else:
         _DRAIN_DISPATCH[inject_kind](coordinator, mic, sys_cap, elapsed)
 
-    tail = mic.drain_buffer()
-    merged = coordinator.merge_low_floor_pending(tail)
-    if merged is not None:
-        audio, batch_elapsed = merged
-        coordinator.submit("mic", audio, batch_elapsed)
+    coordinator.flush_final(mic, None, include_ui=False)
 
     return mic
 

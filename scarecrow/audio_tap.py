@@ -131,7 +131,7 @@ def _find_device_by_uid(uid: str) -> int | None:
     return None
 
 
-def create_mic_tap_aggregate(
+def _create_mic_tap_aggregate(
     mic_uid: str = "BuiltInMicrophoneDevice",
 ) -> MicTapHandle | None:
     """Create a private aggregate combining a mic and a system-audio Process Tap.
@@ -314,6 +314,16 @@ def create_mic_tap_aggregate(
     _active_mic_tap_handle = handle
     atexit.register(_atexit_mic_tap_cleanup)
     return handle
+
+
+def create_mic_tap_aggregate(
+    mic_uid: str = "BuiltInMicrophoneDevice",
+) -> MicTapHandle | None:
+    """Create the process tap through the shared typed construction seam."""
+
+    from scarecrow.capture_factories import aggregate_factory
+
+    return aggregate_factory(mic_uid=mic_uid)
 
 
 def destroy_mic_tap_aggregate(handle: MicTapHandle) -> None:

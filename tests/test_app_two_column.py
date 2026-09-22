@@ -14,7 +14,11 @@ from textual.containers import VerticalScroll
 from textual.css.query import NoMatches
 from textual.widgets import RichLog, Static
 
-from scarecrow.app import ScarecrowApp
+from scarecrow.app import (
+    ScarecrowApp,
+    _repin_grid_after_overlay_reflow,
+    _schedule_grid_repin,
+)
 from scarecrow.config import Config
 
 
@@ -510,10 +514,10 @@ async def test_grid_repin_poll_converges_where_single_defer_goes_stale() -> None
         mock.patch.object(app, "query_one", side_effect=_fake_query_one(polled)),
         mock.patch.object(app, "call_after_refresh", lambda _cb: None),
     ):
-        app._schedule_grid_repin()
+        _schedule_grid_repin(app)
         ticks = 0
         while app._grid_repin_pending and ticks <= app._GRID_REPIN_MAX_TICKS:
-            app._repin_grid_after_overlay_reflow()
+            _repin_grid_after_overlay_reflow(app)
             polled.advance_tick()
             ticks += 1
 

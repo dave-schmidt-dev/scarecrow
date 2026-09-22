@@ -1,7 +1,7 @@
 """A.1b — discard-teardown of a built-but-not-installed resource (hermetic).
 
-A.1a's ``_rebuild_generation`` guard makes a stale ``_done``/``_err`` a
-no-op *install* — but a no-op install alone would LEAK the resource a
+A.1a's lifecycle lease makes a stale ``_done``/``_err`` a no-op *install* —
+but a no-op install alone would LEAK the resource a
 worker already built (and, for ``AudioRecorder``/``SystemAudioCapture``,
 started): the writer thread is ``daemon=True``, so an abandoned recorder's
 WAV is silently truncated (INV-1). A.1b adds a ``discard`` teardown at both
@@ -12,15 +12,12 @@ trigger points:
    (blocking is safe there), and must NEVER use ``call_from_thread`` (the
    loop may already be torn down by the time a worker notices it was
    cancelled during shutdown).
-2. Each dispatch site's OWN ``_done`` generation-staleness branch — this
-   runs ON THE LOOP (via ``call_from_thread``), so its discard is re-
-   dispatched off-loop via ``_discard_off_loop`` (``run_worker(...,
-   thread=True)``, no on-complete marshal — same "never call_from_thread
-   here" constraint, satisfied by never blocking the loop waiting on it).
+2. The lifecycle rotation transaction's generation-staleness branch — after
+   prepare and before commit, it rolls back through the transaction seam on
+   the worker thread.
 
-These tests drive the REAL ``_run_teardown_off_loop``/``_discard_off_loop``
-machinery (never a synchronous fake) so a dropped discard would actually
-surface, per (a)/(b)/(c) below.
+These tests drive the REAL lifecycle rotation transaction (never a
+synchronous fake) so a dropped rollback would actually surface.
 """
 
 from __future__ import annotations
@@ -33,6 +30,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from scarecrow.app import AppState, ScarecrowApp
+from scarecrow.capture_rotation import RotationTransaction, finalize_rotation
 from scarecrow.recorder import AudioRecorder
 from tests.helpers import _app, _mock_recorder
 
@@ -182,63 +180,53 @@ async def test_quit_during_successful_rebuild_discards_built_recorder(
             super().__init__(*args, **kwargs)
             built.append(self)
 
-    # Keep the ORIGINAL still-@work(thread=True)-decorated method (mirrors
-    # tests/test_app_shutdown.py's `instrumented` wrapper) so the real
-    # worker dispatch (and thus a real `get_current_worker()` context)
-    # still happens — only `blocking_fn` is wrapped to inject the race.
-    orig = ScarecrowApp._run_teardown_off_loop
-
-    def _race_after_blocking(
-        self, blocking_fn, on_complete, *, on_error=None, discard=None, label=""
-    ):
-        def _wrapped_blocking():
-            result = blocking_fn()
-            # The exact race A.1a's guard exists for: state moves on (here,
-            # simulating quit intent) the instant AFTER the worker finished
-            # building — but BEFORE the on-loop `_done` runs.
-            self._rebuild_generation += 1
-            return result
-
-        return orig(
-            self,
-            _wrapped_blocking,
-            on_complete,
-            on_error=on_error,
-            discard=discard,
-            label=label,
-        )
-
     async with _app().run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
         old_recorder = _mock_recorder()
-        app._session = MagicMock()
-        app._session.audio_path_for_segment.return_value = tmp_path / "seg1.wav"
-        app._audio_recorder = old_recorder
-        app._sys_capture = None
+        app._runtime_capture.update_resources(session=MagicMock())
+        session = app._runtime_capture.resource_view.session
+        session.audio_path_for_segment.return_value = tmp_path / "seg1.wav"
+        app._runtime_capture.update_resources(mic=old_recorder)
+        app._runtime_capture.update_resources(system=None)
         app._mic_device_id = None
         app._current_segment = 0
-        app._rotation_pending = True
+        app._capture_busy = True
         app.state = AppState.RECORDING
 
+        original_prepare = RotationTransaction.prepare
+
+        def _race_after_prepare(transaction):
+            result = original_prepare(transaction)
+            # The lifecycle seam has prepared replacements, but the commit
+            # callback has not run yet. Expire that lease in exactly this
+            # window so the prepared resources must roll back.
+            active = app._runtime_owner.lifecycle.active
+            assert active is not None
+            app._runtime_owner.lifecycle.expire(
+                active.token.operation_id, reason="quit superseded rotation"
+            )
+            return result
+
         with (
-            patch.object(ScarecrowApp, "_run_teardown_off_loop", _race_after_blocking),
-            patch("scarecrow.capture.AudioRecorder", TrackedAudioRecorder),
+            patch.object(RotationTransaction, "prepare", _race_after_prepare),
+            patch(
+                "scarecrow.capture_factories.segment_recorder_factory",
+                TrackedAudioRecorder,
+            ),
         ):
-            app._finalize_rotation()
-            await pilot.app.workers.wait_for_complete()
-            await pilot.pause()
-            # _done's stale branch re-dispatches discard via
-            # _discard_off_loop -> run_worker(...) — wait for THAT worker too.
-            await pilot.app.workers.wait_for_complete()
-            await pilot.pause()
+            finalize_rotation(app)
+            for _ in range(50):
+                await pilot.pause(delay=0.01)
+                if not app._capture_busy:
+                    break
 
         assert built, "no replacement AudioRecorder was built"
         new_recorder = built[-1]
 
         # No-op install (A.1a): the old recorder must still be installed.
-        assert app._audio_recorder is old_recorder
+        assert app._runtime_capture.resource_view.mic is old_recorder
         # No-LEAK (A.1b): the built-but-never-installed recorder must be
         # durably closed, not left with a live writer thread / open file.
         assert new_recorder.is_durably_closed

@@ -61,8 +61,8 @@ async def test_info_bar_present() -> None:
         assert bar.state is AppState.IDLE
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_info_bar_shows_recording(mock_session_cls, mock_recorder_cls) -> None:
     mock_recorder_cls.return_value = _mock_recorder()
     mock_session_cls.return_value = MagicMock()
@@ -75,8 +75,8 @@ async def test_info_bar_shows_recording(mock_session_cls, mock_recorder_cls) -> 
         assert bar.state is AppState.RECORDING
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_word_count_increments(mock_session_cls, mock_recorder_cls) -> None:
     """Word count should increase when transcript text is appended."""
     mock_recorder_cls.return_value = _mock_recorder()
@@ -96,8 +96,8 @@ async def test_word_count_increments(mock_session_cls, mock_recorder_cls) -> Non
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_enter_starts_recording(mock_session_cls, mock_recorder_cls) -> None:
     mock_recorder_cls.return_value = _mock_recorder()
     mock_session_cls.return_value = MagicMock()
@@ -108,8 +108,8 @@ async def test_enter_starts_recording(mock_session_cls, mock_recorder_cls) -> No
         assert pilot.app.state is AppState.RECORDING  # type: ignore[attr-defined]
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_press_p_during_recording_pauses(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -124,8 +124,8 @@ async def test_press_p_during_recording_pauses(
         assert pilot.app.state is AppState.PAUSED  # type: ignore[attr-defined]
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_press_p_during_paused_resumes(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -146,8 +146,8 @@ async def test_press_p_during_paused_resumes(
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_timer_starts_on_auto_record(mock_session_cls, mock_recorder_cls) -> None:
     mock_recorder_cls.return_value = _mock_recorder()
     mock_session_cls.return_value = MagicMock()
@@ -159,8 +159,8 @@ async def test_timer_starts_on_auto_record(mock_session_cls, mock_recorder_cls) 
         assert app._elapsed >= 1
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_timer_keeps_running_when_paused(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -190,8 +190,8 @@ async def test_press_q_exits() -> None:
     assert app.return_value is None
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_transcriber_error_surfaces_in_ui(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -223,32 +223,35 @@ async def test_transcriber_error_surfaces_in_ui(
 def test_tui_runtime_capture_adapter_wires_recording_time_controls() -> None:
     app = _app()
     session = MagicMock()
-    app._session = session
+    app._runtime_capture.update_resources(session=session)
     app._elapsed = 7
-    backend = app._legacy_capture_backend
+    capture_executor = app._runtime_capture
 
-    event = backend.append_annotation("task", "Send recap", source="tui")
+    event = capture_executor.append_annotation("task", "Send recap", source="tui")
     assert event["tag"] == "TASK" and event["source"] == "tui"
     session.append_event.assert_called_once_with(event)
     session.force_flush.assert_called_once()
 
     app._handle_flush = MagicMock()
-    backend.force_flush()
+    capture_executor.force_flush()
     app._handle_flush.assert_called_once()
 
     app.action_mute_mic = MagicMock()
     app._mic_muted = False
     app._reactive_state = AppState.RECORDING
-    backend.set_muted("mic", True)
+    capture_executor.set_muted("mic", True)
     app.action_mute_mic.assert_called_once()
 
     app._handle_context_menu = MagicMock()
-    backend.set_gain("sys", "high")
+    capture_executor.set_gain("sys", "high")
     app._handle_context_menu.assert_called_once_with("sys:vad_high")
 
-    app._switch_input_device = MagicMock()
-    assert backend.switch_input(4) == {"device_id": 4, "scheduled": True}
-    app._switch_input_device.assert_called_once_with(4)
+    with patch("scarecrow.devices._switch_input_device_for_app") as switch_input:
+        assert capture_executor.switch_input(4) == {
+            "device_id": 4,
+            "scheduled": True,
+        }
+    switch_input.assert_called_once_with(app, 4)
 
 
 @patch(
@@ -261,7 +264,7 @@ def test_tui_runtime_capture_adapter_wires_recording_time_controls() -> None:
 def test_tui_runtime_input_inventory_uses_live_devices(_query_devices) -> None:
     app = _app()
     app._sys_device_id = None
-    assert app._legacy_capture_backend.input_devices() == [{"id": 1, "name": "Mic"}]
+    assert app._runtime_capture.input_devices() == [{"id": 1, "name": "Mic"}]
 
 
 def test_tui_runtime_mute_while_paused_updates_policy_without_action() -> None:
@@ -274,7 +277,7 @@ def test_tui_runtime_mute_while_paused_updates_policy_without_action() -> None:
     app._sync_info_bar = lambda: None
     app.action_mute_mic = lambda: pytest.fail("paused mute must not resume hardware")
 
-    result = app._legacy_capture_backend.set_muted("mic", False)
+    result = app._runtime_capture.set_muted("mic", False)
 
     assert result == {"source": "mic", "muted": False}
     assert app._mic_muted is False

@@ -37,7 +37,20 @@ TEST_FILES=(
   tests/test_mac_installer.py
   tests/test_build_install_mac_app.py
   tests/test_native_mvp_contract.py
+  tests/test_capture_lifecycle.py
   tests/test_capture_lifecycle_contract.py
+  tests/test_shared_capture_rotation.py
+  tests/test_shared_capture_devices.py
+  tests/test_shared_capture_aec.py
+  tests/test_shared_capture_lifecycle.py
+  tests/test_shared_capture_shutdown.py
+  tests/test_runtime_protocol.py
+  tests/test_decision_runtime.py
+  tests/test_runtime_module_boundaries.py
+  tests/test_capture_factories.py
+  tests/test_capture_slot_inventory.py
+  tests/test_decomposition_boundaries.py
+  tests/test_invariant_coverage.py
   tests/test_mac_capture_layout_contract.py
   tests/test_mac_permission_settings_contract.py
   tests/test_native_runtime.py
@@ -69,6 +82,8 @@ TEST_FILES=(
   tests/test_segments.py
   tests/test_transcriber.py
   tests/test_batching.py
+  tests/test_batch_policy.py
+  tests/test_batch_jobs.py
   tests/test_devices.py
   tests/test_capture.py
   tests/test_audio_plane.py

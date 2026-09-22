@@ -122,7 +122,7 @@ class FakeTranscriber:
         return 0
 
 
-def _bindings(cfg: Config, transcriber: FakeTranscriber):
+def _make_bindings(cfg: Config, transcriber: FakeTranscriber):
     statuses: list[tuple] = []
 
     def on_status(message, *, error=False):
@@ -184,16 +184,15 @@ def test_candidate_config_suppresses_near_silence_boundary_drain(
     _set_candidate_env(monkeypatch)
     cfg = Config()
     transcriber = FakeTranscriber()
-    bindings, statuses = _bindings(cfg, transcriber)
+    bindings, statuses = _make_bindings(cfg, transcriber)
     coordinator = BatchCoordinator(bindings)
     # MEAN 0.0015 -- below the candidate 0.002 floor.
     mic = FakeRecorder(drain_buffer_with_energies_result=(AUDIO, [0.0015] * 10))
 
     coordinator.boundary_drain(mic, None, elapsed=10)
 
-    assert coordinator._mic_abs_floor_suppressed_count == 1
     assert statuses == [("Suppressed 1 near-silence mic buffer(s)", False)]
-    assert coordinator._mic_future is None
+    assert coordinator.snapshot.mic_busy is False
     assert transcriber.calls == []
 
 
@@ -203,17 +202,16 @@ def test_candidate_config_still_submits_real_speech_boundary_drain(
     _set_candidate_env(monkeypatch)
     cfg = Config()
     transcriber = FakeTranscriber()
-    bindings, statuses = _bindings(cfg, transcriber)
+    bindings, statuses = _make_bindings(cfg, transcriber)
     coordinator = BatchCoordinator(bindings)
     # MEAN 0.02 -- comfortably above the candidate 0.002 floor.
     mic = FakeRecorder(drain_buffer_with_energies_result=(AUDIO, [0.02] * 10))
 
     coordinator.boundary_drain(mic, None, elapsed=10)
 
-    assert coordinator._mic_abs_floor_suppressed_count == 0
     assert statuses == []
-    assert coordinator._mic_future is not None
-    _wait(coordinator._mic_future)
+    assert coordinator.snapshot.pending_count == 1
+    _wait(*coordinator.snapshot.pending_futures)
     assert len(transcriber.calls) == 1
     assert transcriber.calls[0]["source"] == "mic"
 
@@ -233,25 +231,25 @@ def test_candidate_streak_requires_four_consecutive_drains(
     _set_candidate_env(monkeypatch)
     cfg = Config()
     transcriber = FakeTranscriber()
-    bindings, _statuses = _bindings(cfg, transcriber)
+    bindings, _statuses = _make_bindings(cfg, transcriber)
     coordinator = BatchCoordinator(bindings)
     mic = FakeRecorder(drain_to_silence_result=(AUDIO, [0.001] * 10))
 
     for i in range(1, 4):
         coordinator.poll_drain(mic, None, elapsed=i)
-        assert coordinator._mic_future is None, (
+        assert coordinator.snapshot.mic_busy is False, (
             f"must not submit before streak completes (drain {i}/4)"
         )
-        assert coordinator._low_floor_streak == i
+        assert coordinator.snapshot.low_floor_streak == i
 
     coordinator.poll_drain(mic, None, elapsed=4)
 
-    assert coordinator._mic_future is not None
-    _wait(coordinator._mic_future)
+    assert coordinator.snapshot.pending_count == 1
+    _wait(*coordinator.snapshot.pending_futures)
     assert len(transcriber.calls) == 1
     assert transcriber.calls[0]["source"] == "mic"
     assert np.array_equal(transcriber.calls[0]["audio"], np.concatenate([AUDIO] * 4))
-    assert coordinator._low_floor_streak == 0
+    assert coordinator.snapshot.low_floor_streak == 0
 
 
 def test_lower_streak_value_would_have_submitted_after_two(
@@ -264,14 +262,14 @@ def test_lower_streak_value_would_have_submitted_after_two(
     of 4."""
     cfg = Config(VAD_LOW_FLOOR_STREAK=2)
     transcriber = FakeTranscriber()
-    bindings, _statuses = _bindings(cfg, transcriber)
+    bindings, _statuses = _make_bindings(cfg, transcriber)
     coordinator = BatchCoordinator(bindings)
     mic = FakeRecorder(drain_to_silence_result=(AUDIO, [0.001] * 10))
 
     coordinator.poll_drain(mic, None, elapsed=1)
-    assert coordinator._mic_future is None
+    assert coordinator.snapshot.mic_busy is False
     coordinator.poll_drain(mic, None, elapsed=2)
 
-    assert coordinator._mic_future is not None
-    _wait(coordinator._mic_future)
+    assert coordinator.snapshot.pending_count == 1
+    _wait(*coordinator.snapshot.pending_futures)
     assert len(transcriber.calls) == 1

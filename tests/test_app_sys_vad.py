@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
+from scarecrow import capture, capture_rotation
 from scarecrow.app import AppState, ScarecrowApp
 from tests.helpers import _mock_recorder, _mock_sys_capture, _mock_transcriber, _sys_app
 
@@ -14,9 +15,9 @@ from tests.helpers import _mock_recorder, _mock_sys_capture, _mock_transcriber, 
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_sys_vad_calls_drain_to_silence(mock_session, mock_rec, mock_sac) -> None:
     """_sys_vad_transcribe() calls drain_to_silence on the sys capture."""
     mock_sys = _mock_sys_capture()
@@ -30,12 +31,14 @@ async def test_sys_vad_calls_drain_to_silence(mock_session, mock_rec, mock_sac) 
         await pilot.pause(delay=0.3)
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         mock_sys.drain_to_silence.reset_mock()
-        app._batch._soft_drain_sys(app._sys_capture, app._elapsed)
+        app._batch.poll_drain(
+            None, app._runtime_capture.resource_view.system, app._elapsed
+        )
         mock_sys.drain_to_silence.assert_called_once()
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_sys_vad_skips_when_no_sys_capture(mock_session, mock_rec) -> None:
     """_sys_vad_transcribe() does not crash when _sys_capture is None."""
     mock_rec.return_value = _mock_recorder()
@@ -46,14 +49,16 @@ async def test_sys_vad_skips_when_no_sys_capture(mock_session, mock_rec) -> None
     async with app.run_test() as pilot:
         await pilot.press("enter")
         await pilot.pause(delay=0.3)
-        assert app._sys_capture is None
+        assert app._runtime_capture.resource_view.system is None
         # Must not raise
-        app._batch._soft_drain_sys(app._sys_capture, app._elapsed)
+        app._batch.poll_drain(
+            None, app._runtime_capture.resource_view.system, app._elapsed
+        )
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_sys_vad_submits_batch_when_audio_ready(
     mock_session, mock_rec, mock_sac
 ) -> None:
@@ -72,21 +77,18 @@ async def test_sys_vad_submits_batch_when_audio_ready(
         await pilot.press("enter")
         await pilot.pause(delay=0.3)
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        # Startup VAD polling may leave a completed or in-flight sys future
-        # outside the shared set. Wait for it, then reap the source slot before
-        # clearing the remaining batch bookkeeping and submitting this batch.
-        prior_sys_future = app._batch._sys_future
-        if prior_sys_future is not None:
-            prior_sys_future.result(timeout=5)
-            assert app._batch._reap_source_future("sys")
-        app._batch._batch_futures.clear()
-        app._batch._soft_drain_sys(app._sys_capture, app._elapsed)
-        assert len(app._batch._batch_futures) > 0
+        if app._batch_timer is not None:
+            app._batch_timer.pause()
+        app._batch.poll_drain(
+            None, app._runtime_capture.resource_view.system, app._elapsed
+        )
+        assert app._transcriber is not None
+        app._transcriber.transcribe_batch.assert_called()
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_on_vad_poll_runs_sys_vad_when_not_muted(
     mock_session, mock_rec, mock_sac
 ) -> None:
@@ -107,9 +109,9 @@ async def test_on_vad_poll_runs_sys_vad_when_not_muted(
         mock_sys.drain_to_silence.assert_called()
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_on_vad_poll_skips_sys_vad_when_muted(
     mock_session, mock_rec, mock_sac
 ) -> None:
@@ -135,9 +137,9 @@ async def test_on_vad_poll_skips_sys_vad_when_muted(
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_check_segment_boundary_triggers_at_threshold(
     mock_session, mock_rec, mock_sac
 ) -> None:
@@ -153,17 +155,17 @@ async def test_check_segment_boundary_triggers_at_threshold(
         assert app._current_segment == 1
         # Simulate elapsed time past the boundary
         app._elapsed = app._cfg.SEGMENT_DURATION_SECONDS + 1
-        app._check_segment_boundary()
+        capture._check_segment_boundary(app)
         # Rotation is now async — wait for timers to fire
-        assert app._rotation_pending is True
+        assert app._capture_busy is True
         await pilot.pause(delay=1.0)
         assert app._current_segment == 2
-        assert app._rotation_pending is False
+        assert app._capture_busy is False
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_check_segment_boundary_skips_when_paused(
     mock_session, mock_rec, mock_sac
 ) -> None:
@@ -178,13 +180,13 @@ async def test_check_segment_boundary_skips_when_paused(
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         app.state = AppState.PAUSED
         app._elapsed = app._cfg.SEGMENT_DURATION_SECONDS + 1
-        app._check_segment_boundary()
+        capture._check_segment_boundary(app)
         assert app._current_segment == 1  # No rotation while paused
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_check_segment_boundary_no_trigger_before_threshold(
     mock_session, mock_rec, mock_sac
 ) -> None:
@@ -198,7 +200,7 @@ async def test_check_segment_boundary_no_trigger_before_threshold(
         await pilot.pause(delay=0.3)
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         app._elapsed = app._cfg.SEGMENT_DURATION_SECONDS - 1
-        app._check_segment_boundary()
+        capture._check_segment_boundary(app)
         assert app._current_segment == 1
 
 
@@ -207,9 +209,9 @@ async def test_check_segment_boundary_no_trigger_before_threshold(
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_finalize_rotation_resets_pending_on_exception(
     mock_session, mock_rec, mock_sac
 ) -> None:
@@ -226,20 +228,20 @@ async def test_finalize_rotation_resets_pending_on_exception(
         await pilot.pause(delay=0.3)
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         app._elapsed = app._cfg.SEGMENT_DURATION_SECONDS + 1
-        app._check_segment_boundary()
-        assert app._rotation_pending is True
+        capture._check_segment_boundary(app)
+        assert app._capture_busy is True
         # Wait for poll + finalize timers to fire (real time — these are
         # Textual set_timer calls), then for the off-loop worker _finalize_rotation
         # dispatches (and its on-loop completion callback) to finish.
         await pilot.pause(delay=2.0)
         await pilot.app.workers.wait_for_complete()
         # Must be reset even though write_segment_boundary raised
-        assert app._rotation_pending is False
+        assert app._capture_busy is False
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_poll_rotation_flush_resets_pending_on_exception(
     mock_session, mock_rec, mock_sac
 ) -> None:
@@ -252,15 +254,19 @@ async def test_poll_rotation_flush_resets_pending_on_exception(
         await pilot.press("enter")
         await pilot.pause(delay=0.3)
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        # Set up a corrupt future that raises on .done()
-        app._rotation_pending = True
+        # Set up a public snapshot source that raises during inspection.
+        app._capture_busy = True
         app._rotation_poll_count = 0
-        bad_future = MagicMock()
-        bad_future.done.side_effect = RuntimeError("corrupt future")
-        app._batch._mic_future = bad_future
+        original_batch = app._batch
+
+        class SnapshotFailureBatch:
+            @property
+            def snapshot(self):
+                raise RuntimeError("corrupt snapshot")
+
+        app._batch = SnapshotFailureBatch()
         # Manually trigger the poll
-        app._poll_rotation_flush()
-        # Clear the bad mock before event loop ticks again
-        app._batch._mic_future = None
+        capture_rotation.poll_rotation_flush(app)
+        app._batch = original_batch
         await pilot.pause(delay=0.3)
-        assert app._rotation_pending is False
+        assert app._capture_busy is False

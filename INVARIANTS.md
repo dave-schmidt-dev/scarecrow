@@ -11,12 +11,13 @@
 > requirements; they hold across every future change.
 >
 > The future ownership and lease enforcement shared by the TUI and native
-> runtime is bounded in `docs/capture-lifecycle-owner-contract.md`. That document
-> maps INV-1 through INV-6 and INV-9 but does not claim the future architecture
-> is implemented or hardware-verified.
+> runtime is bounded in `docs/capture-lifecycle-owner-contract.md`. The Phase 3
+> admission substrate is implemented in `scarecrow/capture_lifecycle.py` and
+> `scarecrow/capture_executor.py`; hardware and attended acceptance remain
+> separate gates.
 
 ### INV-1 — A recording's audio file is never read (compressed, summarized, diarized) until its writer thread has flushed and durably closed it; an unclean close marks the segment incomplete, never silently truncated.
-area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/__main__.py", "scarecrow/segments.py", "scarecrow/app.py", "scarecrow/capture.py", "scarecrow/shutdown.py"]
+area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/__main__.py", "scarecrow/segments.py", "scarecrow/app.py", "scarecrow/capture.py", "scarecrow/shutdown.py", "scarecrow/capture_executor.py", "scarecrow/capture_lifecycle.py", "scarecrow/native_runtime.py", "scarecrow/native_bridge.py", "scarecrow/pipeline.py"]
 gate_test: tests/test_recorder.py::test_durable_close_before_downstream_read
 threshold: 3
 rationale: Prevents the critical writer-close race — the tail of a recording being cut or a partial WAV compressed because a consumer read the file before the writer finished (2026-07-01 CR-1, recorder.py:389).
@@ -28,19 +29,19 @@ threshold: 3
 rationale: Prevents concurrent access / double-close of the non-thread-safe libsndfile handle when the caller closes while the writer may still be writing (the root of the critical corruption finding).
 
 ### INV-3 — Recorder teardown, executor shutdown, and blocking waits (`.join`, `Future.result`, `done.wait`) never run on the Textual event-loop thread.
-area: ["scarecrow/app.py", "scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/batching.py", "scarecrow/devices.py", "scarecrow/capture.py", "scarecrow/shutdown.py"]
+area: ["scarecrow/app.py", "scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/batching.py", "scarecrow/devices.py", "scarecrow/capture.py", "scarecrow/capture_factories.py", "scarecrow/capture_lifecycle.py", "scarecrow/capture_executor.py", "scarecrow/capture_resources.py", "scarecrow/shutdown.py"]
 gate_test: tests/test_app_shutdown.py::test_teardown_dispatched_off_event_loop
 threshold: 3
 rationale: Prevents the TUI freezing (no input, no render) for seconds during stop, rotation, device switch, mute, and shutdown (the RC2 cluster of high findings).
 
 ### INV-4 — A failed `start()` releases every resource it opened before returning, and a single-item failure never destroys another item's already-good output.
-area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/app.py", "scarecrow/diarizer.py", "scarecrow/devices.py", "scarecrow/capture.py", "scarecrow/shutdown.py", "scarecrow/aec_capture.py"]
+area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/app.py", "scarecrow/diarizer.py", "scarecrow/devices.py", "scarecrow/capture.py", "scarecrow/capture_factories.py", "scarecrow/capture_lifecycle.py", "scarecrow/capture_executor.py", "scarecrow/capture_resources.py", "scarecrow/shutdown.py", "scarecrow/aec_capture.py"]
 gate_test: tests/test_recorder.py::test_failed_start_releases_resources
 threshold: 3
 rationale: Prevents fd/thread leaks on a failed device open, and prevents a broad `except` from wiping already-completed segments' sidecars (RC3 + RC5).
 
 ### INV-5 — No tool or script moves, renames, or deletes a session directory while it has a live `.active` marker (the original owner process, identified by PID plus recorded process start time). An existing marker that cannot be read is treated as live (fail-safe). A native import remains protected through post-processing and the named `awaiting-decision` phase; only resolution of every durable decision or an explicit user archive clears ownership.
-area: ["scripts/cleanup.py", "scripts/report.py", "scarecrow/session.py", "scarecrow/native_import.py", "scarecrow/app.py"]
+area: ["scripts/cleanup.py", "scripts/report.py", "scarecrow/session.py", "scarecrow/native_import.py", "scarecrow/app.py", "scarecrow/native_runtime.py", "scarecrow/native_bridge.py", "scarecrow/capture_executor.py", "scarecrow/capture_lifecycle.py", "scarecrow/pipeline.py"]
 gate_test: tests/test_cleanup.py::test_live_session_never_discarded
 threshold: 3
 rationale: Prevents cleanup from moving an in-progress recording or unresolved imported session out from under its owner, corrupting/losing work or silently skipping required speaker, summary, or task decisions. PID-only checks are not enough: a reused PID must not protect a crashed session, and a wall-clock step must not make a still-running owner look reclaimable. Unreadable markers fail safe toward protection rather than cleanup.

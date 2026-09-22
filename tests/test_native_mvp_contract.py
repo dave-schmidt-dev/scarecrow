@@ -508,10 +508,8 @@ def test_native_capture_owner_boundary_points_to_future_contract() -> None:
     contract = CAPTURE_LIFECYCLE_CONTRACT.read_text(encoding="utf-8")
     invariants = INVARIANTS_DOC.read_text(encoding="utf-8")
     assert "The required singular lifecycle owner is `RuntimeCoordinator`" in contract
-    assert (
-        "`CallbackCaptureOwner` remains a resource-execution adapter only" in contract
-    )
-    assert "Native bridge clients continue to send commands to" in contract
+    assert "Capture executors expose one resource graph" in contract
+    assert "Native bridge clients" in contract
     assert "`RuntimeCoordinator.dispatch`" in contract
     assert "docs/capture-lifecycle-owner-contract.md" in invariants
 
@@ -1394,8 +1392,9 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
         assert ".contextMenu {" in source
         assert 'Button("Share Audio"' in source
 
+    runtime_protocol = (ROOT / "scarecrow" / "runtime_protocol.py").read_text()
+    assert 'NOTE = "note"' in runtime_protocol
     native_runtime = (ROOT / "scarecrow" / "native_runtime.py").read_text()
-    assert 'NOTE = "note"' in native_runtime
     assert "CommandName.NOTE" in native_runtime
 
     bridge_path = ROOT / "native" / "ScarecrowMac" / "ScarecrowBridgeClient.swift"

@@ -26,15 +26,14 @@ from queue import Empty, Full, Queue
 from types import TracebackType
 from typing import Any, TypeVar
 
-from scarecrow.native_runtime import (
+from scarecrow.decision_runtime import DurableDecisionAdapter
+from scarecrow.native_runtime import RuntimeCoordinator, ScarecrowHeadlessCaptureOwner
+from scarecrow.runtime_protocol import (
     RUNTIME_PROTOCOL,
     RUNTIME_VERSION,
     CommandName,
-    DurableDecisionAdapter,
     EventName,
-    RuntimeCoordinator,
     RuntimeEvent,
-    ScarecrowHeadlessCaptureOwner,
 )
 
 log = logging.getLogger(__name__)
@@ -555,10 +554,20 @@ class NativeBridgeServer:
                         daemon=True,
                     ).start()
                 return True
-            response = self.runtime.dispatch(frame)
-            self._safe_send({"protocol": BRIDGE_PROTOCOL, **response.to_message()})
-            if response.ok and command == CommandName.SHUTDOWN.value:
-                self._stop.set()
+            dispatch_operation = getattr(self.runtime, "dispatch_operation", None)
+            if callable(dispatch_operation) and command not in {
+                CommandName.STATUS.value,
+                CommandName.HEARTBEAT.value,
+            }:
+                dispatch_operation(
+                    frame,
+                    on_complete=lambda outcome: self._send_operation_outcome(outcome),
+                )
+            else:
+                response = self.runtime.dispatch(frame)
+                self._safe_send({"protocol": BRIDGE_PROTOCOL, **response.to_message()})
+                if response.ok and command == CommandName.SHUTDOWN.value:
+                    self._stop.set()
             return True
         if frame_type == "decision":
             if self._stop_finalizing.is_set():
@@ -615,6 +624,36 @@ class NativeBridgeServer:
                 "payload": {},
                 "error_code": "busy",
                 "error": "stop finalization is in progress",
+            }
+        )
+
+    def _send_operation_outcome(self, outcome) -> None:
+        """Queue one asynchronous lifecycle response without blocking reader I/O."""
+        response = getattr(outcome, "response", None)
+        if response is not None and hasattr(response, "to_message"):
+            self._safe_send({"protocol": BRIDGE_PROTOCOL, **response.to_message()})
+            if (
+                getattr(response, "ok", False)
+                and response.command == CommandName.SHUTDOWN.value
+            ):
+                self._stop.set()
+            return
+        self._safe_send(
+            {
+                "protocol": BRIDGE_PROTOCOL,
+                "version": self._version or BRIDGE_VERSION,
+                "type": "response",
+                "request_id": getattr(outcome, "operation_id", ""),
+                "command": getattr(getattr(outcome, "kind", None), "value", ""),
+                "ok": False,
+                "state": self.runtime.state.value,
+                "payload": {},
+                "error_code": (
+                    "timeout"
+                    if getattr(outcome, "quarantined", False)
+                    else "capture_failure"
+                ),
+                "error": getattr(outcome, "error", None) or "operation failed",
             }
         )
 

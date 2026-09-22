@@ -41,15 +41,15 @@ def test_stop_finalization_and_native_timeout_preserve_bridge_heartbeat() -> Non
 
 def test_processing_controls_are_persistent_across_processing_and_review_ui() -> None:
     app = (ROOT / "native/ScarecrowMac/ScarecrowMac.swift").read_text(encoding="utf-8")
-    runtime = (ROOT / "scarecrow/native_runtime.py").read_text(encoding="utf-8")
+    protocol = (ROOT / "scarecrow/runtime_protocol.py").read_text(encoding="utf-8")
     pipeline = (ROOT / "scarecrow/pipeline.py").read_text(encoding="utf-8")
     for command in ("skip_processing", "discard_processing"):
         assert f'"{command}"' in app
-        assert f'"{command}"' in runtime
+        assert f'"{command}"' in protocol
     assert 'accessibilityIdentifier("skip-processing")' in app
     assert 'accessibilityIdentifier("discard-processing")' in app
     assert "model.runtimeState == .processing" in app
-    assert "PROCESSING_CONTROL_FILENAME" in runtime
+    assert "PROCESSING_CONTROL_FILENAME" in protocol
     assert "check_processing_control()" in pipeline
 
 

@@ -2,14 +2,40 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 
 from scarecrow.app import AppState, InfoBar, ScarecrowApp
+from scarecrow.batch_jobs import BatchCoordinatorBindings
+from scarecrow.batching import BatchCoordinator
+from scarecrow.capture_factories import CaptureFactories
 from scarecrow.config import Config
 from tests.helpers import _app, _mock_recorder, _mock_transcriber
+
+
+def _app_with_submit_observer(transcriber, observer, *, cfg=None) -> ScarecrowApp:
+    """Build an app with the supported batch submission observation seam."""
+
+    def batch_factory(bindings: BatchCoordinatorBindings) -> BatchCoordinator:
+        bindings.on_submit = observer
+        return BatchCoordinator(bindings)
+
+    factories = replace(
+        CaptureFactories.for_app(),
+        batch_factory=batch_factory,
+    )
+    app = ScarecrowApp(
+        transcriber=transcriber,
+        cfg=cfg,
+        sys_audio=False,
+        factories=factories,
+    )
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    return app
+
 
 # ---------------------------------------------------------------------------
 # 3. Batch divider appears in transcript with timestamp and path
@@ -26,7 +52,7 @@ async def test_append_transcript_writes_divider_with_timestamp_and_path() -> Non
         # Set up a mock session with a known transcript path
         mock_session = MagicMock()
         mock_session.transcript_path = Path("/tmp/test_session.jsonl")
-        app._session = mock_session
+        app._runtime_capture.update_resources(session=mock_session)
         app._elapsed = 125  # 00:02:05
 
         divider_events: list[dict] = []
@@ -48,7 +74,7 @@ async def test_append_transcript_no_divider_without_session() -> None:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        app._session = None
+        app._runtime_capture.update_resources(session=None)
         # With no session, text goes into TwoColumnView buckets; no divider events.
         app._append_transcript("Just the text.")
         app._append_transcript("Second line.")
@@ -71,7 +97,7 @@ async def test_append_transcript_increments_word_count_by_word_count() -> None:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        app._session = None
+        app._runtime_capture.update_resources(session=None)
         assert app._word_count == 0
 
         app._append_transcript("one two three four five")
@@ -85,7 +111,7 @@ async def test_append_transcript_accumulates_across_calls() -> None:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        app._session = None
+        app._runtime_capture.update_resources(session=None)
         app._append_transcript("hello world")
         app._append_transcript("one two three")
         await pilot.pause()
@@ -98,7 +124,7 @@ async def test_append_transcript_syncs_info_bar() -> None:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        app._session = None
+        app._runtime_capture.update_resources(session=None)
         app._append_transcript("alpha beta gamma")
         await pilot.pause()
 
@@ -111,8 +137,8 @@ async def test_append_transcript_syncs_info_bar() -> None:
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_batch_transcription_triggered_at_interval(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -126,32 +152,25 @@ async def test_batch_transcription_triggered_at_interval(
     mock_session_cls.return_value = MagicMock()
 
     transcriber = _mock_transcriber()
+    submit_calls: list[bool] = []
+    app = _app_with_submit_observer(
+        transcriber, lambda source, audio, elapsed: submit_calls.append(True)
+    )
 
-    async with ScarecrowApp(transcriber=transcriber).run_test() as pilot:
+    async with app.run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         app._start_recording()
+        if app._batch_timer is not None:
+            app._batch_timer.pause()
         await pilot.pause(delay=0.3)
         assert app.state is AppState.RECORDING
 
-        # Pause the VAD poll timer so it doesn't race with our manual call
-        if app._batch_timer is not None:
-            app._batch_timer.pause()
-
-        # Clear any mic future set by a timer-triggered call during the
-        # pause above — prevents _reap_source_future from returning False.
-        app._batch._mic_future = None
-
-        submit_calls: list[bool] = []
-        original_submit = app._batch.submit
-
-        def track_submit(source, audio, elapsed):
-            submit_calls.append(True)
-            return original_submit(source, audio, elapsed)
-
-        app._batch.submit = track_submit  # type: ignore[method-assign]
-
         # Fire VAD transcribe manually — simulates silence detected
-        app._batch.poll_drain(app._audio_recorder, app._sys_capture, app._elapsed)
+        app._batch.poll_drain(
+            app._runtime_capture.resource_view.mic,
+            app._runtime_capture.resource_view.system,
+            app._elapsed,
+        )
         await pilot.pause()
 
         assert len(submit_calls) == 1, (
@@ -159,8 +178,8 @@ async def test_batch_transcription_triggered_at_interval(
         )
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_vad_poll_does_not_submit_when_there_is_nothing_to_drain(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -188,21 +207,19 @@ async def test_vad_poll_does_not_submit_when_there_is_nothing_to_drain(
     mock_session_cls.return_value = MagicMock()
 
     transcriber = _mock_transcriber()
+    submit_calls: list[tuple[str, int]] = []
+    app = _app_with_submit_observer(
+        transcriber,
+        lambda source, audio, elapsed: submit_calls.append((source, elapsed)),
+    )
 
-    async with ScarecrowApp(transcriber=transcriber).run_test() as pilot:
+    async with app.run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         app._start_recording()
+        if app._batch_timer is not None:
+            app._batch_timer.pause()
         await pilot.pause()
         assert app.state is AppState.RECORDING
-
-        submit_calls: list[tuple[str, int]] = []
-        original_submit = app._batch.submit
-
-        def track_submit(source, audio, elapsed):
-            submit_calls.append((source, elapsed))
-            return original_submit(source, audio, elapsed)
-
-        app._batch.submit = track_submit  # type: ignore[method-assign]
 
         # Fire the poll explicitly. Several ticks, so a single unlucky one
         # cannot be the reason this passes.
@@ -222,8 +239,8 @@ async def test_vad_poll_does_not_submit_when_there_is_nothing_to_drain(
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_vad_skips_near_silent_mic_audio(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -242,30 +259,24 @@ async def test_vad_skips_near_silent_mic_audio(
     mock_session_cls.return_value = MagicMock()
 
     transcriber = _mock_transcriber()
+    submit_calls: list[bool] = []
+    app = _app_with_submit_observer(
+        transcriber, lambda source, audio, elapsed: submit_calls.append(True)
+    )
 
-    async with ScarecrowApp(transcriber=transcriber).run_test() as pilot:
+    async with app.run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         app._start_recording()
+        if app._batch_timer is not None:
+            app._batch_timer.pause()
         await pilot.pause(delay=0.3)
         assert app.state is AppState.RECORDING
 
-        if app._batch_timer is not None:
-            app._batch_timer.pause()
-
-        # Clear any mic future set by a timer-triggered call during the
-        # pause above — ensures the skip is from the speech gate, not a busy future.
-        app._batch._mic_future = None
-
-        submit_calls: list[bool] = []
-        original_submit = app._batch.submit
-
-        def track_submit(source, audio, elapsed):
-            submit_calls.append(True)
-            return original_submit(source, audio, elapsed)
-
-        app._batch.submit = track_submit  # type: ignore[method-assign]
-
-        app._batch.poll_drain(app._audio_recorder, app._sys_capture, app._elapsed)
+        app._batch.poll_drain(
+            app._runtime_capture.resource_view.mic,
+            app._runtime_capture.resource_view.system,
+            app._elapsed,
+        )
         await pilot.pause()
 
         assert len(submit_calls) == 0, (
@@ -273,8 +284,8 @@ async def test_vad_skips_near_silent_mic_audio(
         )
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_vad_low_floor_requires_higher_speech_ratio(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -298,30 +309,24 @@ async def test_vad_low_floor_requires_higher_speech_ratio(
     mock_session_cls.return_value = MagicMock()
 
     transcriber = _mock_transcriber()
+    submit_calls: list[bool] = []
+    app = _app_with_submit_observer(
+        transcriber, lambda source, audio, elapsed: submit_calls.append(True)
+    )
 
-    async with ScarecrowApp(transcriber=transcriber).run_test() as pilot:
+    async with app.run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         app._start_recording()
+        if app._batch_timer is not None:
+            app._batch_timer.pause()
         await pilot.pause(delay=0.3)
         assert app.state is AppState.RECORDING
 
-        if app._batch_timer is not None:
-            app._batch_timer.pause()
-
-        # Clear any mic future set by a timer-triggered call during the
-        # pause above — ensures the skip is from the speech gate, not a busy future.
-        app._batch._mic_future = None
-
-        submit_calls: list[bool] = []
-        original_submit = app._batch.submit
-
-        def track_submit(source, audio, elapsed):
-            submit_calls.append(True)
-            return original_submit(source, audio, elapsed)
-
-        app._batch.submit = track_submit  # type: ignore[method-assign]
-
-        app._batch.poll_drain(app._audio_recorder, app._sys_capture, app._elapsed)
+        app._batch.poll_drain(
+            app._runtime_capture.resource_view.mic,
+            app._runtime_capture.resource_view.system,
+            app._elapsed,
+        )
         await pilot.pause()
 
         assert len(submit_calls) == 0, (
@@ -329,8 +334,8 @@ async def test_vad_low_floor_requires_higher_speech_ratio(
         )
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_vad_low_floor_passes_with_sufficient_speech(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -363,35 +368,26 @@ async def test_vad_low_floor_passes_with_sufficient_speech(
     transcriber = _mock_transcriber()
 
     cfg = Config(VAD_LOW_FLOOR_STREAK=2)
-    async with ScarecrowApp(transcriber=transcriber, cfg=cfg).run_test() as pilot:
+    submit_calls: list[bool] = []
+    app = _app_with_submit_observer(
+        transcriber,
+        lambda source, audio, elapsed: submit_calls.append(True),
+        cfg=cfg,
+    )
+    async with app.run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         app._start_recording()
+        if app._batch_timer is not None:
+            app._batch_timer.pause()
         await pilot.pause(delay=0.3)
         assert app.state is AppState.RECORDING
 
-        if app._batch_timer is not None:
-            app._batch_timer.pause()
-
-        # Clear any mic future set by a timer-triggered call during the
-        # pause above — prevents _reap_source_future from returning False.
-        app._batch._mic_future = None
-        # Also clear the low-floor streak accumulator: the qualifying
-        # energies above mean any timer-triggered poll during the pause
-        # above may already have primed the streak — reset to a clean
-        # baseline so this test controls the streak count precisely.
-        app._batch._clear_low_floor_accumulator()
-
-        submit_calls: list[bool] = []
-        original_submit = app._batch.submit
-
-        def track_submit(source, audio, elapsed):
-            submit_calls.append(True)
-            return original_submit(source, audio, elapsed)
-
-        app._batch.submit = track_submit  # type: ignore[method-assign]
-
         # First qualifying drain: accumulates only, must NOT submit yet.
-        app._batch.poll_drain(app._audio_recorder, app._sys_capture, app._elapsed)
+        app._batch.poll_drain(
+            app._runtime_capture.resource_view.mic,
+            app._runtime_capture.resource_view.system,
+            app._elapsed,
+        )
         await pilot.pause()
 
         assert len(submit_calls) == 0, (
@@ -401,7 +397,11 @@ async def test_vad_low_floor_passes_with_sufficient_speech(
 
         # Second consecutive qualifying drain completes the overridden
         # streak (VAD_LOW_FLOOR_STREAK=2) and submits the accumulated audio.
-        app._batch.poll_drain(app._audio_recorder, app._sys_capture, app._elapsed)
+        app._batch.poll_drain(
+            app._runtime_capture.resource_view.mic,
+            app._runtime_capture.resource_view.system,
+            app._elapsed,
+        )
         await pilot.pause()
 
         assert len(submit_calls) == 1, (
@@ -473,7 +473,7 @@ async def test_transcript_event_has_timestamp_and_elapsed(tmp_path: Path) -> Non
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        app._session = real_session
+        app._runtime_capture.update_resources(session=real_session)
         app._elapsed = 42
         app._last_divider_elapsed = -999  # force a divider first time
         app._append_transcript("test transcript text")
@@ -507,7 +507,7 @@ async def test_divider_event_has_timestamp_and_elapsed(tmp_path: Path) -> None:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        app._session = real_session
+        app._runtime_capture.update_resources(session=real_session)
         app._elapsed = 10
         app._last_divider_elapsed = -999  # force a divider
         app._append_transcript("divider test")
@@ -541,7 +541,7 @@ async def test_pause_event_has_timestamp_and_elapsed(tmp_path: Path) -> None:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        app._session = real_session
+        app._runtime_capture.update_resources(session=real_session)
         app._elapsed = 77
         app.state = AppState.RECORDING
         app._write_pause_marker()
@@ -575,7 +575,7 @@ async def test_warning_event_has_timestamp_and_elapsed(tmp_path: Path) -> None:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        app._session = real_session
+        app._runtime_capture.update_resources(session=real_session)
         app._elapsed = 30
         app._warn_transcript("test warning message")
         await pilot.pause()
@@ -595,7 +595,11 @@ async def test_warning_event_has_timestamp_and_elapsed(tmp_path: Path) -> None:
     )
 
 
-async def test_resume_event_written_on_unpause(tmp_path: Path) -> None:
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
+async def test_resume_event_written_on_unpause(
+    mock_session_cls, mock_recorder_cls, tmp_path: Path
+) -> None:
     """Pressing Ctrl+P to resume from PAUSED must write a resume event to the
     transcript with both an ISO 8601 timestamp and an elapsed field."""
     import json
@@ -604,15 +608,25 @@ async def test_resume_event_written_on_unpause(tmp_path: Path) -> None:
     from scarecrow.session import Session
 
     real_session = Session(base_dir=tmp_path)
+    mock_recorder_cls.return_value = _mock_recorder()
+    mock_session_cls.return_value = MagicMock()
 
-    async with _app().run_test() as pilot:
+    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause()
+        app._start_recording()
+        await pilot.pause(delay=0.3)
+        assert app.state is AppState.RECORDING
 
-        app._session = real_session
+        # Keep the real runtime transition while directing marker writes to the
+        # session whose JSONL is inspected below.
+        app._runtime_capture.update_resources(session=real_session)
         app._elapsed = 120
-        # Manually set to PAUSED so action_pause takes the resume branch
-        app.state = AppState.PAUSED
+
+        app.action_pause()
+        await pilot.pause()
+        assert app.state is AppState.PAUSED
 
         app.action_pause()
         await pilot.pause()
@@ -651,7 +665,7 @@ async def test_resume_marker_written_to_view(tmp_path: Path) -> None:
 
         banners_before = len(app._view._banners)
 
-        app._session = real_session
+        app._runtime_capture.update_resources(session=real_session)
         app._elapsed = 90
         app.state = AppState.PAUSED
         app._write_resume_marker()

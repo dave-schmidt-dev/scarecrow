@@ -1,0 +1,296 @@
+"""Decision request adapters for terminal, TUI, and native clients.
+
+The adapters depend only on runtime protocol values.  They never import audio,
+capture, or presentation implementations.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+from collections import deque
+from collections.abc import Callable, Mapping
+from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeout
+from pathlib import Path
+from typing import Protocol, runtime_checkable
+
+from scarecrow.runtime_protocol import DecisionKind, DecisionRequest, DecisionResult
+
+log = logging.getLogger(__name__)
+
+
+@runtime_checkable
+class DecisionAdapter(Protocol):
+    """Structural interface for a decision request/response adapter."""
+
+    def request(self, request: DecisionRequest) -> DecisionResult | None: ...
+
+
+class QueueDecisionAdapter(DecisionAdapter):
+    """Decision adapter for a non-terminal client.
+
+    Requests are delivered through ``on_request`` when supplied; otherwise
+    callers can poll :meth:`pending`.  ``resolve`` completes the matching
+    future, which is how the socket bridge answers a request without reading a
+    terminal or editor.
+    """
+
+    def __init__(
+        self, on_request: Callable[[DecisionRequest], object] | None = None
+    ) -> None:
+        self._on_request = on_request
+        self._pending: deque[DecisionRequest] = deque()
+        self._futures: dict[str, Future[DecisionResult]] = {}
+        self._lock = threading.Lock()
+
+    def request(self, request: DecisionRequest) -> DecisionResult | None:
+        with self._lock:
+            future: Future[DecisionResult] = Future()
+            self._futures[request.request_id] = future
+            self._pending.append(request)
+        if self._on_request is not None:
+            try:
+                immediate = self._on_request(request)
+            except Exception:
+                log.exception("decision adapter callback failed")
+                immediate = None
+            if isinstance(immediate, DecisionResult):
+                self.resolve(immediate)
+                return immediate
+            if immediate is not None:
+                result = DecisionResult(request.request_id, request.kind, immediate)
+                self.resolve(result)
+                return result
+        return None
+
+    def pending(self) -> list[DecisionRequest]:
+        with self._lock:
+            items = list(self._pending)
+            self._pending.clear()
+            return items
+
+    def resolve(self, result: DecisionResult) -> bool:
+        with self._lock:
+            expected = next(
+                (
+                    request
+                    for request in self._pending
+                    if request.request_id == result.request_id
+                ),
+                None,
+            )
+            if expected is not None and expected.kind is not result.kind:
+                return False
+            future = self._futures.pop(result.request_id, None)
+        if future is None:
+            return False
+        future.set_result(result)
+        return True
+
+    def has_request(self, request_id: str) -> bool:
+        """Return whether *request_id* is currently unresolved."""
+        with self._lock:
+            return request_id in self._futures
+
+    def resolve_processing_control(self, action: str) -> int:
+        """Resolve every current waiter with one non-user control result."""
+        with self._lock:
+            requests = [
+                request
+                for request in self._pending
+                if request.request_id in self._futures
+            ]
+        resolved = 0
+        for request in requests:
+            if self.resolve(
+                DecisionResult(
+                    request.request_id,
+                    request.kind,
+                    {"action": action},
+                    accepted=True,
+                )
+            ):
+                resolved += 1
+        return resolved
+
+    def wait(
+        self, request_id: str, timeout: float | None = None
+    ) -> DecisionResult | None:
+        with self._lock:
+            future = self._futures.get(request_id)
+        if future is None:
+            return None
+        try:
+            return future.result(timeout=timeout)
+        except (FutureTimeout, RuntimeError):
+            return None
+
+
+class DurableDecisionAdapter(QueueDecisionAdapter):
+    """Queue adapter with an atomic per-session request journal."""
+
+    JOURNAL_DIR = ".native-decisions"
+
+    def __init__(
+        self, on_request: Callable[[DecisionRequest], object] | None = None
+    ) -> None:
+        super().__init__(on_request=on_request)
+        self._journal_dir: Path | None = None
+        self._replayed: set[str] = set()
+
+    @staticmethod
+    def _atomic_write(path: Path, payload: Mapping[str, object]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        with temp.open("w", encoding="utf-8") as handle:
+            json.dump(dict(payload), handle, sort_keys=True, separators=(",", ":"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+
+    def bind_session(self, session_dir: Path | str) -> None:
+        """Bind and load unresolved requests left by an earlier process."""
+        journal = Path(session_dir) / self.JOURNAL_DIR
+        journal.mkdir(parents=True, exist_ok=True)
+        (journal / "resolved").mkdir(exist_ok=True)
+        with self._lock:
+            self._journal_dir = journal
+            self._replayed.clear()
+            for path in sorted(journal.glob("*.json")):
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    request = DecisionRequest(
+                        request_id=str(data["request_id"]),
+                        kind=DecisionKind(str(data["kind"])),
+                        prompt=str(data["prompt"]),
+                        options=tuple(str(v) for v in data.get("options", [])),
+                        context=dict(data.get("context", {})),
+                    )
+                except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+                    log.exception("malformed durable decision request: %s", path)
+                    continue
+                if request.request_id not in self._futures:
+                    self._futures[request.request_id] = Future()
+                    self._pending.append(request)
+
+    def request(self, request: DecisionRequest) -> DecisionResult | None:
+        journal = self._journal_dir
+        if journal is not None:
+            resolved = journal / "resolved" / f"{request.request_id}.json"
+            if resolved.exists():
+                try:
+                    data = json.loads(resolved.read_text(encoding="utf-8"))
+                    if DecisionKind(str(data["kind"])) is not request.kind:
+                        raise ValueError("resolved decision kind mismatch")
+                    if bool(data.get("accepted", True)):
+                        return DecisionResult(
+                            request.request_id,
+                            request.kind,
+                            data.get("value"),
+                            accepted=True,
+                            note=(
+                                data.get("note")
+                                if isinstance(data.get("note"), str)
+                                else None
+                            ),
+                        )
+                except (OSError, ValueError, KeyError, json.JSONDecodeError):
+                    log.exception("malformed durable decision result: %s", resolved)
+                    return None
+            if self.has_request(request.request_id):
+                return None
+            self._atomic_write(
+                journal / f"{request.request_id}.json", request.to_payload()
+            )
+        return super().request(request)
+
+    def replay(self) -> list[DecisionRequest]:
+        """Return each unresolved request once for the current connection."""
+        with self._lock:
+            requests = [
+                request
+                for request in self._pending
+                if request.request_id not in self._replayed
+            ]
+            self._replayed.update(request.request_id for request in requests)
+            return requests
+
+    def reconnect(self) -> None:
+        """Permit one replay of each still-unresolved request."""
+        with self._lock:
+            self._replayed.clear()
+
+    def resolve(self, result: DecisionResult) -> bool:
+        journal = self._journal_dir
+        request_path = journal / f"{result.request_id}.json" if journal else None
+        resolved_path = (
+            journal / "resolved" / f"{result.request_id}.json" if journal else None
+        )
+        expected_kind: DecisionKind | None = None
+        with self._lock:
+            expected = next(
+                (
+                    request
+                    for request in self._pending
+                    if request.request_id == result.request_id
+                ),
+                None,
+            )
+            if expected is not None:
+                expected_kind = expected.kind
+        if expected_kind is None and request_path is not None and request_path.exists():
+            try:
+                request_data = json.loads(request_path.read_text(encoding="utf-8"))
+                expected_kind = DecisionKind(str(request_data["kind"]))
+            except (OSError, ValueError, KeyError, json.JSONDecodeError):
+                return False
+        known = expected_kind is not None
+        if resolved_path is not None and resolved_path.exists():
+            try:
+                resolved_data = json.loads(resolved_path.read_text(encoding="utf-8"))
+                if DecisionKind(str(resolved_data["kind"])) is not result.kind:
+                    return False
+                if bool(resolved_data.get("accepted", True)):
+                    return True
+            except (OSError, ValueError, KeyError, json.JSONDecodeError):
+                return False
+        if not known:
+            return False
+        if expected_kind is not result.kind:
+            return False
+        if resolved_path is not None and result.accepted:
+            self._atomic_write(
+                resolved_path,
+                {
+                    "request_id": result.request_id,
+                    "kind": result.kind.value,
+                    "value": result.value,
+                    "accepted": result.accepted,
+                    "note": result.note,
+                },
+            )
+            if request_path is not None:
+                request_path.unlink(missing_ok=True)
+        super().resolve(result)
+        with self._lock:
+            self._pending = deque(
+                request
+                for request in self._pending
+                if request.request_id != result.request_id
+            )
+        return True
+
+
+class TUIDecisionAdapter(QueueDecisionAdapter):
+    """Decision adapter seam for the existing TUI."""
+
+
+__all__ = [
+    "DecisionAdapter",
+    "DurableDecisionAdapter",
+    "QueueDecisionAdapter",
+    "TUIDecisionAdapter",
+]

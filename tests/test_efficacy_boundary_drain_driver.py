@@ -2,8 +2,8 @@
 
 Hermetic: no daemon, no STT model load, no CoreAudio -- ``_FakeTranscriber``
 (in ``scripts/efficacy_hallucination_corpus.py``) stands in for
-``scarecrow.transcriber.Transcriber`` and is never actually invoked through
-either interception layer (see its docstring).
+``scarecrow.transcriber.Transcriber`` and returns an inert result while the
+bindings observer records admitted work.
 
 Covers the task gate directly:
   * Each of the four non-poll drain/flush call sites
@@ -12,18 +12,12 @@ Covers the task gate directly:
     injected mid-clip via ``_replay_clip_with_injected_drain``.
   * A0.1's recall oracle (``ClipResult.speech_preserved``) runs against this
     driver's captured submissions.
-  * ``flush_final``'s ``executor.submit`` path specifically: a coordinator
-    built with ONLY ``_install_submit_capture`` (the narrower
-    ``_build_gated_coordinator``) MISSES it entirely, proving
-    ``_install_flush_final_capture`` (the ``_build_full_gated_coordinator``
-    superset) is not redundant with the ``self.submit()`` interception.
+  * ``flush_final``'s executor path specifically: the bindings observer sees
+    it just like the ordinary drain paths.
   * Source-agnosticism: the driver captures submissions from a sys-like
     duck-typed source (``tests.helpers._mock_sys_capture()``, NOT
-    ``CorpusReplayMic``) through both the ``self.submit()`` route (a
-    ``pause`` injection) and the ``executor.submit`` route (a
-    ``flush_final`` injection) -- proving ``_replay_clip_with_injected_drain``
-    and its dispatch table never inspect the concrete type of the objects
-    they're handed, per B3.1's future sys-harness dependency on this driver.
+    ``CorpusReplayMic``) through both a ``pause`` and a ``flush_final``
+    injection, without inspecting the concrete source type.
 """
 
 from __future__ import annotations
@@ -91,9 +85,8 @@ def _loud_clip(
 def test_injected_drain_kind_lands_a_mic_submission(inject_kind: str) -> None:
     """Asserts an EXACT submission count, not just "any truthy list".
 
-    ``_replay_clip_with_injected_drain``'s own end-of-clip tail catch-all
-    (``mic.drain_buffer()`` + ``merge_low_floor_pending`` +
-    ``coordinator.submit("mic", ...)``) always fires and always finds
+    ``_replay_clip_with_injected_drain``'s own end-of-clip ``flush_final``
+    tail always fires and always finds
     non-empty residual audio for this fixture (ticks 3-4 of a 4-tick,
     0.5s clip keep accumulating after a tick-2 injection drains the
     buffer). A bare ``assert submissions.get("mic")`` would therefore
@@ -160,16 +153,12 @@ def test_recall_oracle_runs_against_the_injected_drain_driver() -> None:
 
 
 # ---------------------------------------------------------------------------
-# flush_final's executor.submit path: submit()-only interception misses it.
+# flush_final's executor path remains observable through the bindings seam.
 # ---------------------------------------------------------------------------
 
 
-def test_submit_only_capture_misses_flush_final() -> None:
-    """The narrower ``_build_gated_coordinator`` (``_install_submit_capture``
-    only) must NOT observe a ``flush_final`` submission -- it bypasses
-    ``coordinator.submit()`` entirely and goes straight to
-    ``executor.submit()``. This is the exact gap
-    ``_install_flush_final_capture`` exists to close (see the next test)."""
+def test_bound_capture_observes_flush_final() -> None:
+    """The coordinator's supported bindings observer sees tail submissions."""
     cfg = Config()
     audio = _loud_clip(seconds=0.3)
 
@@ -181,20 +170,13 @@ def test_submit_only_capture_misses_flush_final() -> None:
     try:
         coordinator.flush_final(mic, None, include_ui=False)
     finally:
-        if coordinator._executor is not None:
-            coordinator._executor.shutdown(wait=True)
+        coordinator.shutdown(wait=True)
 
-    assert mic_submissions == [], (
-        "submit()-only interception unexpectedly observed a flush_final "
-        "submission -- if this fails, flush_final no longer bypasses "
-        "self.submit(), and _install_flush_final_capture may be dead code"
-    )
+    assert mic_submissions, "bindings observer missed the flush_final submission"
 
 
-def test_full_capture_observes_flush_final_via_ensure_executor_patch() -> None:
-    """The superset ``_build_full_gated_coordinator`` (adds
-    ``_install_flush_final_capture``) DOES observe the same scenario the
-    previous test proved submit()-only capture misses."""
+def test_full_capture_observes_flush_final() -> None:
+    """The full gated fixture observes the same tail submission."""
     cfg = Config()
     audio = _loud_clip(seconds=0.3)
 
@@ -205,10 +187,7 @@ def test_full_capture_observes_flush_final_via_ensure_executor_patch() -> None:
 
     coordinator.flush_final(mic, None, include_ui=False)
 
-    assert submissions.get("mic"), (
-        "flush_final's executor.submit path was not captured -- "
-        "_install_flush_final_capture regressed"
-    )
+    assert submissions.get("mic"), "flush_final submission was not captured"
 
 
 # ---------------------------------------------------------------------------
@@ -216,11 +195,8 @@ def test_full_capture_observes_flush_final_via_ensure_executor_patch() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_source_agnostic_driver_captures_sys_via_self_submit_route() -> None:
-    """``pause`` routes its force-flush sys submission through
-    ``coordinator.submit()`` (the ``_install_submit_capture`` layer) --
-    proving the driver captures a non-``CorpusReplayMic`` duck-typed source
-    through that route."""
+def test_source_agnostic_driver_captures_sys_via_pause_route() -> None:
+    """The bindings observer captures a sys-like source from ``pause``."""
     cfg = Config()
     audio = _loud_clip(seconds=0.5)
 
@@ -243,16 +219,13 @@ def test_source_agnostic_driver_captures_sys_via_self_submit_route() -> None:
 
     assert submissions.get("sys"), (
         "pause injection with a sys-like duck-typed source produced no sys "
-        "submission via the self.submit() route"
+        "submission via the bindings observer"
     )
     assert len(submissions["sys"][0]) == len(sys_audio)
 
 
-def test_source_agnostic_driver_captures_sys_via_executor_route() -> None:
-    """``flush_final`` routes its sys submission through
-    ``executor.submit()`` (the ``_install_flush_final_capture`` layer) --
-    proving the driver captures a non-``CorpusReplayMic`` duck-typed source
-    through THAT route too, not just the self.submit() one above."""
+def test_source_agnostic_driver_captures_sys_via_flush_route() -> None:
+    """The bindings observer captures a sys-like source from ``flush_final``."""
     cfg = Config()
     audio = _loud_clip(seconds=0.5)
 
@@ -272,7 +245,7 @@ def test_source_agnostic_driver_captures_sys_via_executor_route() -> None:
 
     assert submissions.get("sys"), (
         "flush_final injection with a sys-like duck-typed source produced "
-        "no sys submission via the executor.submit() route"
+        "no sys submission via the flush_final route"
     )
     assert len(submissions["sys"][0]) == len(sys_audio)
 

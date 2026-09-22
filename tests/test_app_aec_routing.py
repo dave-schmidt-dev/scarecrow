@@ -25,6 +25,7 @@ import numpy as np
 import pytest
 import sounddevice as sd
 
+from scarecrow import capture, capture_aec, capture_rotation, devices, shutdown
 from scarecrow.app import AppState, ScarecrowApp
 from scarecrow.recorder import AudioRecorder
 from scarecrow.sys_audio import SystemAudioCapture
@@ -77,9 +78,9 @@ async def test_stt_mic_source_returns_aec_when_alive() -> None:
 
         recorder = _mock_recorder()
         aec = _mock_aec(is_alive=True)
-        app._audio_recorder = recorder
-        app._aec_capture = aec
-        assert app._stt_mic_source() is aec
+        app._runtime_capture.update_resources(mic=recorder)
+        app._runtime_capture.update_resources(aec=aec)
+        assert capture._stt_mic_source(app) is aec
 
 
 async def test_stt_mic_source_falls_back_to_raw_when_aec_dead() -> None:
@@ -90,9 +91,9 @@ async def test_stt_mic_source_falls_back_to_raw_when_aec_dead() -> None:
 
         recorder = _mock_recorder()
         aec = _mock_aec(is_alive=False)
-        app._audio_recorder = recorder
-        app._aec_capture = aec
-        assert app._stt_mic_source() is recorder
+        app._runtime_capture.update_resources(mic=recorder)
+        app._runtime_capture.update_resources(aec=aec)
+        assert capture._stt_mic_source(app) is recorder
 
 
 async def test_stt_mic_source_raw_when_aec_alive_but_never_warmed_up() -> None:
@@ -110,9 +111,9 @@ async def test_stt_mic_source_raw_when_aec_alive_but_never_warmed_up() -> None:
 
         recorder = _mock_recorder()
         aec = _mock_aec(is_alive=True, has_received_callback=False)
-        app._audio_recorder = recorder
-        app._aec_capture = aec
-        assert app._stt_mic_source() is recorder
+        app._runtime_capture.update_resources(mic=recorder)
+        app._runtime_capture.update_resources(aec=aec)
+        assert capture._stt_mic_source(app) is recorder
 
 
 async def test_stt_mic_source_falls_back_to_raw_when_aec_capture_is_none() -> None:
@@ -122,9 +123,9 @@ async def test_stt_mic_source_falls_back_to_raw_when_aec_capture_is_none() -> No
         await pilot.pause()
 
         recorder = _mock_recorder()
-        app._audio_recorder = recorder
-        app._aec_capture = None
-        assert app._stt_mic_source() is recorder
+        app._runtime_capture.update_resources(mic=recorder)
+        app._runtime_capture.update_resources(aec=None)
+        assert capture._stt_mic_source(app) is recorder
 
 
 # ---------------------------------------------------------------------------
@@ -139,11 +140,11 @@ async def test_discard_raw_calls_drain_buffer_once_when_aec_alive() -> None:
 
         recorder = _mock_recorder()
         aec = _mock_aec(is_alive=True)
-        app._audio_recorder = recorder
-        app._aec_capture = aec
+        app._runtime_capture.update_resources(mic=recorder)
+        app._runtime_capture.update_resources(aec=aec)
         app._mic_muted = False
 
-        app._discard_raw_if_aec_alive()
+        capture._discard_raw_if_aec_alive(app)
 
         assert recorder.drain_buffer.call_count == 1
 
@@ -156,11 +157,11 @@ async def test_discard_raw_noop_when_aec_dead() -> None:
 
         recorder = _mock_recorder()
         aec = _mock_aec(is_alive=False)
-        app._audio_recorder = recorder
-        app._aec_capture = aec
+        app._runtime_capture.update_resources(mic=recorder)
+        app._runtime_capture.update_resources(aec=aec)
         app._mic_muted = False
 
-        app._discard_raw_if_aec_alive()
+        capture._discard_raw_if_aec_alive(app)
 
         assert recorder.drain_buffer.call_count == 0
 
@@ -180,11 +181,11 @@ async def test_discard_raw_noop_when_aec_alive_but_never_warmed_up() -> None:
 
         recorder = _mock_recorder()
         aec = _mock_aec(is_alive=True, has_received_callback=False)
-        app._audio_recorder = recorder
-        app._aec_capture = aec
+        app._runtime_capture.update_resources(mic=recorder)
+        app._runtime_capture.update_resources(aec=aec)
         app._mic_muted = False
 
-        app._discard_raw_if_aec_alive()
+        capture._discard_raw_if_aec_alive(app)
 
         assert recorder.drain_buffer.call_count == 0
 
@@ -196,11 +197,11 @@ async def test_discard_raw_noop_when_mic_muted() -> None:
 
         recorder = _mock_recorder()
         aec = _mock_aec(is_alive=True)
-        app._audio_recorder = recorder
-        app._aec_capture = aec
+        app._runtime_capture.update_resources(mic=recorder)
+        app._runtime_capture.update_resources(aec=aec)
         app._mic_muted = True
 
-        app._discard_raw_if_aec_alive()
+        capture._discard_raw_if_aec_alive(app)
 
         assert recorder.drain_buffer.call_count == 0
 
@@ -232,11 +233,10 @@ async def test_discard_raw_flushes_pending_buffer_on_handoff() -> None:
         recorder = _mock_recorder()
         recorder.drain_buffer.return_value = audio
         aec = _mock_aec(is_alive=True)
-        app._audio_recorder = recorder
-        app._aec_capture = aec
+        app._runtime_capture.update_resources(mic=recorder)
+        app._runtime_capture.update_resources(aec=aec)
         app._mic_muted = False
         app._pending_raw_flush = True
-        app._batch._mic_future = None
 
         submit_calls: list[tuple] = []
         original_submit = app._batch.submit
@@ -247,7 +247,7 @@ async def test_discard_raw_flushes_pending_buffer_on_handoff() -> None:
 
         app._batch.submit = track_submit  # type: ignore[method-assign]
 
-        app._discard_raw_if_aec_alive()
+        capture._discard_raw_if_aec_alive(app)
 
         assert recorder.drain_buffer.call_count == 1
         assert len(submit_calls) == 1
@@ -267,15 +267,15 @@ async def test_discard_raw_flush_clears_flag_when_buffer_empty() -> None:
         recorder = _mock_recorder()
         recorder.drain_buffer.return_value = None
         aec = _mock_aec(is_alive=True)
-        app._audio_recorder = recorder
-        app._aec_capture = aec
+        app._runtime_capture.update_resources(mic=recorder)
+        app._runtime_capture.update_resources(aec=aec)
         app._mic_muted = False
         app._pending_raw_flush = True
 
         submit_calls: list[tuple] = []
         app._batch.submit = lambda *a: submit_calls.append(a)  # type: ignore[method-assign]
 
-        app._discard_raw_if_aec_alive()
+        capture._discard_raw_if_aec_alive(app)
 
         assert recorder.drain_buffer.call_count == 1
         assert submit_calls == []
@@ -293,11 +293,10 @@ async def test_discard_raw_steady_state_discards_after_flush_consumed() -> None:
         recorder = _mock_recorder()
         recorder.drain_buffer.return_value = np.full(160, 0.5, dtype=np.float32)
         aec = _mock_aec(is_alive=True)
-        app._audio_recorder = recorder
-        app._aec_capture = aec
+        app._runtime_capture.update_resources(mic=recorder)
+        app._runtime_capture.update_resources(aec=aec)
         app._mic_muted = False
         app._pending_raw_flush = True
-        app._batch._mic_future = None
 
         submit_calls: list[tuple] = []
         original_submit = app._batch.submit
@@ -308,8 +307,8 @@ async def test_discard_raw_steady_state_discards_after_flush_consumed() -> None:
 
         app._batch.submit = track_submit  # type: ignore[method-assign]
 
-        app._discard_raw_if_aec_alive()
-        app._discard_raw_if_aec_alive()
+        capture._discard_raw_if_aec_alive(app)
+        capture._discard_raw_if_aec_alive(app)
 
         assert recorder.drain_buffer.call_count == 2
         assert len(submit_calls) == 1, "second tick must not submit again"
@@ -327,12 +326,12 @@ async def test_stt_mic_source_sets_pending_flush_on_raw_to_aec_transition() -> N
 
         recorder = _mock_recorder()
         aec = _mock_aec(is_alive=True)
-        app._audio_recorder = recorder
-        app._aec_capture = aec
+        app._runtime_capture.update_resources(mic=recorder)
+        app._runtime_capture.update_resources(aec=aec)
         app._stt_source_kind = "raw"
         app._pending_raw_flush = False
 
-        assert app._stt_mic_source() is aec
+        assert capture._stt_mic_source(app) is aec
         assert app._pending_raw_flush is True
 
 
@@ -345,12 +344,12 @@ async def test_stt_mic_source_no_pending_flush_on_initial_resolution() -> None:
 
         recorder = _mock_recorder()
         aec = _mock_aec(is_alive=True)
-        app._audio_recorder = recorder
-        app._aec_capture = aec
+        app._runtime_capture.update_resources(mic=recorder)
+        app._runtime_capture.update_resources(aec=aec)
         app._stt_source_kind = None
         app._pending_raw_flush = False
 
-        assert app._stt_mic_source() is aec
+        assert capture._stt_mic_source(app) is aec
         assert app._pending_raw_flush is False
 
 
@@ -361,12 +360,12 @@ async def test_stt_mic_source_no_pending_flush_when_staying_on_raw() -> None:
 
         recorder = _mock_recorder()
         aec = _mock_aec(is_alive=False)
-        app._audio_recorder = recorder
-        app._aec_capture = aec
+        app._runtime_capture.update_resources(mic=recorder)
+        app._runtime_capture.update_resources(aec=aec)
         app._stt_source_kind = "raw"
         app._pending_raw_flush = False
 
-        assert app._stt_mic_source() is recorder
+        assert capture._stt_mic_source(app) is recorder
         assert app._pending_raw_flush is False
 
 
@@ -382,9 +381,9 @@ async def test_shutdown_context_stt_mic_source_is_aec_when_live() -> None:
 
         recorder = _mock_recorder()
         aec = _mock_aec(is_alive=True)
-        app._audio_recorder = recorder
-        app._aec_capture = aec
-        ctx = app._shutdown_context(include_ui=False)
+        app._runtime_capture.update_resources(mic=recorder)
+        app._runtime_capture.update_resources(aec=aec)
+        ctx = shutdown._shutdown_context(app, include_ui=False)
 
         assert ctx.stt_mic_source is aec
 
@@ -396,9 +395,9 @@ async def test_shutdown_context_stt_mic_source_is_raw_when_aec_dead() -> None:
 
         recorder = _mock_recorder()
         aec = _mock_aec(is_alive=False)
-        app._audio_recorder = recorder
-        app._aec_capture = aec
-        ctx = app._shutdown_context(include_ui=False)
+        app._runtime_capture.update_resources(mic=recorder)
+        app._runtime_capture.update_resources(aec=aec)
+        ctx = shutdown._shutdown_context(app, include_ui=False)
 
         assert ctx.stt_mic_source is recorder
 
@@ -414,16 +413,16 @@ async def test_cleanup_clear_recorder_stops_and_clears_aec() -> None:
         await pilot.pause()
 
         aec = _mock_aec(is_alive=True)
-        app._aec_capture = aec
-        app._audio_recorder = _mock_recorder()
-        app._sys_capture = _mock_sys_capture()
+        app._runtime_capture.update_resources(aec=aec)
+        app._runtime_capture.update_resources(mic=_mock_recorder())
+        app._runtime_capture.update_resources(system=_mock_sys_capture())
 
-        app._cleanup_clear_recorder()
+        shutdown.cleanup_clear_recorder(app)
 
         aec.stop.assert_called_once()
-        assert app._aec_capture is None
-        assert app._audio_recorder is None
-        assert app._sys_capture is None
+        assert app._runtime_capture.resource_view.aec is None
+        assert app._runtime_capture.resource_view.mic is None
+        assert app._runtime_capture.resource_view.system is None
 
 
 async def test_cleanup_clear_recorder_tolerates_missing_aec() -> None:
@@ -432,13 +431,13 @@ async def test_cleanup_clear_recorder_tolerates_missing_aec() -> None:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        app._aec_capture = None
-        app._audio_recorder = _mock_recorder()
+        app._runtime_capture.update_resources(aec=None)
+        app._runtime_capture.update_resources(mic=_mock_recorder())
 
-        app._cleanup_clear_recorder()  # must not raise
+        shutdown.cleanup_clear_recorder(app)  # must not raise
 
-        assert app._aec_capture is None
-        assert app._audio_recorder is None
+        assert app._runtime_capture.resource_view.aec is None
+        assert app._runtime_capture.resource_view.mic is None
 
 
 async def test_cleanup_clear_recorder_swallows_stop_exception() -> None:
@@ -449,12 +448,12 @@ async def test_cleanup_clear_recorder_swallows_stop_exception() -> None:
 
         aec = _mock_aec(is_alive=True)
         aec.stop.side_effect = RuntimeError("aggregate teardown failed")
-        app._aec_capture = aec
-        app._audio_recorder = _mock_recorder()
+        app._runtime_capture.update_resources(aec=aec)
+        app._runtime_capture.update_resources(mic=_mock_recorder())
 
-        app._cleanup_clear_recorder()  # must not raise
+        shutdown.cleanup_clear_recorder(app)  # must not raise
 
-        assert app._aec_capture is None
+        assert app._runtime_capture.resource_view.aec is None
 
 
 # ---------------------------------------------------------------------------
@@ -462,14 +461,14 @@ async def test_cleanup_clear_recorder_swallows_stop_exception() -> None:
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 def test_build_fresh_aec_no_old_builds_and_starts(mock_aec_cls) -> None:
     """With no old capture, build and start a fresh AEC capture."""
     fresh = _mock_aec(is_alive=True)
     mock_aec_cls.return_value = fresh
     cfg = MagicMock()
 
-    result = ScarecrowApp._build_fresh_aec(None, cfg, False)
+    result = capture_aec.build_fresh_aec(None, cfg, False)
 
     mock_aec_cls.assert_called_once_with(cfg=cfg, far_sink_holder=None)
     fresh.start.assert_called_once()
@@ -477,7 +476,7 @@ def test_build_fresh_aec_no_old_builds_and_starts(mock_aec_cls) -> None:
     assert result is fresh
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 def test_build_fresh_aec_with_old_and_muted_stops_builds_pauses(
     mock_aec_cls,
 ) -> None:
@@ -489,7 +488,7 @@ def test_build_fresh_aec_with_old_and_muted_stops_builds_pauses(
     mock_aec_cls.return_value = fresh
     cfg = MagicMock()
 
-    result = ScarecrowApp._build_fresh_aec(old, cfg, True)
+    result = capture_aec.build_fresh_aec(old, cfg, True)
 
     old.stop.assert_called_once()
     mock_aec_cls.assert_called_once_with(cfg=cfg, far_sink_holder=None)
@@ -498,14 +497,14 @@ def test_build_fresh_aec_with_old_and_muted_stops_builds_pauses(
     assert result is fresh
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 def test_build_fresh_aec_supplied_handle_passed_to_aec(mock_aec_cls) -> None:
     fresh = _mock_aec(is_alive=True)
     mock_aec_cls.return_value = fresh
     cfg = MagicMock()
     sentinel_handle = object()
 
-    result = ScarecrowApp._build_fresh_aec(
+    result = capture_aec.build_fresh_aec(
         None, cfg, False, mic_tap_handle=sentinel_handle
     )
 
@@ -516,7 +515,7 @@ def test_build_fresh_aec_supplied_handle_passed_to_aec(mock_aec_cls) -> None:
     assert result is fresh
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 def test_build_fresh_aec_recovery_transfers_old_handle(mock_aec_cls) -> None:
     old = _mock_aec(is_alive=False)
     fresh = _mock_aec(is_alive=True)
@@ -525,7 +524,7 @@ def test_build_fresh_aec_recovery_transfers_old_handle(mock_aec_cls) -> None:
     mock_aec_cls.return_value = fresh
     cfg = MagicMock()
 
-    result = ScarecrowApp._build_fresh_aec(old, cfg, False, reuse_old_handle=True)
+    result = capture_aec.build_fresh_aec(old, cfg, False, reuse_old_handle=True)
 
     old.detach_mic_tap_handle.assert_called_once()
     old.stop.assert_not_called()
@@ -535,23 +534,21 @@ def test_build_fresh_aec_recovery_transfers_old_handle(mock_aec_cls) -> None:
     assert result is fresh
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 def test_build_fresh_aec_recovery_failed_start_stays_degraded(mock_aec_cls) -> None:
     old = _mock_aec(is_alive=False)
     old.detach_mic_tap_handle.return_value = object()
     fresh = _mock_aec(is_alive=False)
     mock_aec_cls.return_value = fresh
 
-    result = ScarecrowApp._build_fresh_aec(
-        old, MagicMock(), False, reuse_old_handle=True
-    )
+    result = capture_aec.build_fresh_aec(old, MagicMock(), False, reuse_old_handle=True)
 
     fresh.start.assert_called_once()
     fresh.stop.assert_called_once()
     assert result is None
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 def test_build_fresh_aec_recovery_failed_handoff_cleans_old_capture(
     mock_aec_cls,
 ) -> None:
@@ -559,29 +556,27 @@ def test_build_fresh_aec_recovery_failed_handoff_cleans_old_capture(
     old.detach_mic_tap_handle.side_effect = RuntimeError("stream close failed")
 
     with pytest.raises(RuntimeError, match="stream close failed"):
-        ScarecrowApp._build_fresh_aec(old, MagicMock(), False, reuse_old_handle=True)
+        capture_aec.build_fresh_aec(old, MagicMock(), False, reuse_old_handle=True)
 
     old.stop.assert_called_once()
     mock_aec_cls.assert_not_called()
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 def test_build_fresh_aec_recovery_without_old_handle_stays_degraded(
     mock_aec_cls,
 ) -> None:
     old = _mock_aec(is_alive=False)
     old.detach_mic_tap_handle.return_value = None
 
-    result = ScarecrowApp._build_fresh_aec(
-        old, MagicMock(), False, reuse_old_handle=True
-    )
+    result = capture_aec.build_fresh_aec(old, MagicMock(), False, reuse_old_handle=True)
 
     old.detach_mic_tap_handle.assert_called_once()
     mock_aec_cls.assert_not_called()
     assert result is None
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 def test_build_fresh_aec_default_handle_is_none_constructs_without_kwarg(
     mock_aec_cls,
 ) -> None:
@@ -589,7 +584,7 @@ def test_build_fresh_aec_default_handle_is_none_constructs_without_kwarg(
     mock_aec_cls.return_value = fresh
     cfg = MagicMock()
 
-    result = ScarecrowApp._build_fresh_aec(None, cfg, False)
+    result = capture_aec.build_fresh_aec(None, cfg, False)
 
     mock_aec_cls.assert_called_once_with(cfg=cfg, far_sink_holder=None)
     fresh.start.assert_called_once()
@@ -602,9 +597,9 @@ def test_build_fresh_aec_default_handle_is_none_constructs_without_kwarg(
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_start_recording_aec_dead_falls_back_to_raw(
     mock_session_cls, mock_recorder_cls, mock_aec_cls
 ) -> None:
@@ -627,13 +622,13 @@ async def test_start_recording_aec_dead_falls_back_to_raw(
         await pilot.pause(delay=0.3)
 
         assert app.state is AppState.RECORDING
-        assert app._aec_capture is dead_aec
-        assert app._stt_mic_source() is raw
+        assert app._runtime_capture.resource_view.aec is dead_aec
+        assert capture._stt_mic_source(app) is raw
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_start_recording_aec_alive_becomes_stt_source(
     mock_session_cls, mock_recorder_cls, mock_aec_cls
 ) -> None:
@@ -653,13 +648,13 @@ async def test_start_recording_aec_alive_becomes_stt_source(
         await pilot.pause(delay=0.3)
 
         assert app.state is AppState.RECORDING
-        assert app._aec_capture is live_aec
-        assert app._stt_mic_source() is live_aec
+        assert app._runtime_capture.resource_view.aec is live_aec
+        assert capture._stt_mic_source(app) is live_aec
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_start_recording_passes_preset_mic_tap_handle_to_aec(
     mock_session_cls, mock_recorder_cls, mock_aec_cls
 ) -> None:
@@ -683,7 +678,7 @@ async def test_start_recording_passes_preset_mic_tap_handle_to_aec(
 
         _, kwargs = mock_aec_cls.call_args
         assert kwargs["mic_tap_handle"] is sentinel_handle
-        assert app._mic_tap_handle is None
+        assert app._runtime_capture.resource_view.mic_tap is None
 
 
 # ---------------------------------------------------------------------------
@@ -694,9 +689,9 @@ async def test_start_recording_passes_preset_mic_tap_handle_to_aec(
 @patch("scarecrow.devices.start_input_device", return_value=2)
 @patch("sounddevice.query_devices", return_value={"name": "Test Mic"})
 @patch("scarecrow.devices.switch_input_device")
-@patch("scarecrow.app.EchoCancelledCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_switch_input_device_rebuilds_aec_with_new_identity(
     mock_session_cls,
     mock_recorder_cls,
@@ -726,26 +721,26 @@ async def test_switch_input_device_rebuilds_aec_with_new_identity(
         assert app.state is AppState.RECORDING
 
         old_mock = _mock_aec(is_alive=True)
-        app._aec_capture = old_mock
-        app._rotation_pending = False
+        app._runtime_capture.update_resources(aec=old_mock)
+        app._capture_busy = False
         # Distinct from the device_id passed below so the no-op guard
         # (`_opened_device_id == device_id`) doesn't short-circuit the switch.
-        app._audio_recorder._opened_device_id = 1
+        app._runtime_capture.resource_view.mic._opened_device_id = 1
         _install_sync_teardown(app)
 
-        app._switch_input_device(2)
+        devices.switch_input_device_for_app(app, 2)
 
-        assert app._aec_capture is not old_mock
-        assert app._aec_capture is fresh_aec
+        assert app._runtime_capture.resource_view.aec is not old_mock
+        assert app._runtime_capture.resource_view.aec is fresh_aec
         old_mock.stop.assert_called_once()
 
 
 @patch("scarecrow.devices.start_input_device", return_value=2)
 @patch("sounddevice.query_devices", return_value={"name": "Test Mic"})
 @patch("scarecrow.devices.switch_input_device")
-@patch("scarecrow.app.EchoCancelledCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_switch_input_device_clears_maturity_clock_for_fresh_aec(
     mock_session_cls,
     mock_recorder_cls,
@@ -780,42 +775,44 @@ async def test_switch_input_device_clears_maturity_clock_for_fresh_aec(
         await pilot.pause(delay=0.3)
         assert app.state is AppState.RECORDING
 
-        app._aec_capture = _mock_aec(is_alive=True)
-        app._rotation_pending = False
+        app._runtime_capture.update_resources(aec=_mock_aec(is_alive=True))
+        app._capture_busy = False
         # Distinct from the switch target so the no-op guard doesn't short it.
-        app._audio_recorder._opened_device_id = 1
+        app._runtime_capture.resource_view.mic._opened_device_id = 1
         _install_sync_teardown(app)
 
         # Recovery storm in flight: the give-up budget is partly consumed (2 of
         # 3) and the OLD instance's maturity clock is a stale, already-matured
         # leftover about to be carried across the rebuild.
-        app._aec_recovery_failing = True
-        app._aec_recovery_failures = 2
-        app._aec_alive_since = time.monotonic() - (app._RECOVERY_STABLE_SECONDS + 5.0)
+        app._aec_policy.recovery_failing = True
+        app._aec_policy.recovery_failures = 2
+        app._aec_policy.alive_since = time.monotonic() - (
+            app._RECOVERY_STABLE_SECONDS + 5.0
+        )
 
-        app._switch_input_device(2)
-        assert app._aec_capture is fresh_aec
+        devices._switch_input_device_for_app(app, 2)
+        assert app._runtime_capture.resource_view.aec is fresh_aec
 
         # Invariant: the fresh instance carries no matured clock — either cleared
         # (None) or freshly restarted by a watchdog tick, never still matured.
-        ais = app._aec_alive_since
+        ais = app._aec_policy.alive_since
         assert ais is None or (time.monotonic() - ais) < app._RECOVERY_STABLE_SECONDS
 
         # Behavioral consequence: a single alive tick on the fresh instance must
         # NOT reset the tier-1 flap give-up budget — it only STARTS a new clock.
         # (Pre-fix, the inherited matured clock zeroed failures here.)
-        app._recover_aec_if_dead()
-        assert app._aec_recovery_failures == 2
-        assert app._aec_recovery_failing is True
+        capture_aec.recover_aec_if_dead(app)
+        assert app._aec_policy.recovery_failures == 2
+        assert app._aec_policy.recovery_failing is True
 
 
 @patch("scarecrow.devices.device_name")
 @patch("scarecrow._coreaudio.list_device_ids")
 @patch("scarecrow.devices.refresh_devices")
-@patch("scarecrow.audio_tap.create_mic_tap_aggregate")
-@patch("scarecrow.app.EchoCancelledCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.aggregate_factory")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_sync_audio_devices_stale_rebuilds_aec_with_new_identity(
     mock_session_cls,
     mock_recorder_cls,
@@ -854,20 +851,24 @@ async def test_sync_audio_devices_stale_rebuilds_aec_with_new_identity(
         assert app.state is AppState.RECORDING
 
         old_mock = _mock_aec(is_alive=True)
-        app._aec_capture = old_mock
-        app._rotation_pending = False
+        app._runtime_capture.update_resources(aec=old_mock)
+        app._capture_busy = False
         # Baseline vs. a lower live count is what _sync_audio_devices_if_stale
         # reads as a topology change (device unplugged) — the trigger for the
         # refresh-and-rebuild path.
         app._ca_device_count = 4
+        # Keep this regression focused on the count-triggered path. UID
+        # identity coverage lives in the topology tests; an unknown UID
+        # baseline is also the fail-safe state during startup/rebuild.
+        app._ca_device_uids = None
         mock_list_ids.return_value = [1, 2, 3]
         _install_sync_teardown(app)
 
-        refreshed = app._sync_audio_devices_if_stale()
+        refreshed = devices.sync_audio_devices_if_stale(app)
 
         assert refreshed is True
-        assert app._aec_capture is not old_mock
-        assert app._aec_capture is fresh_aec
+        assert app._runtime_capture.resource_view.aec is not old_mock
+        assert app._runtime_capture.resource_view.aec is fresh_aec
         old_mock.stop.assert_called_once()
 
 
@@ -877,8 +878,8 @@ async def test_sync_audio_devices_stale_rebuilds_aec_with_new_identity(
 
 
 @patch("scarecrow.capture.finalize_rotation_worker")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_finalize_rotation_leaves_aec_singleton_untouched(
     mock_session_cls, mock_recorder_cls, mock_finalize_worker
 ) -> None:
@@ -901,7 +902,7 @@ async def test_finalize_rotation_leaves_aec_singleton_untouched(
         await pilot.pause(delay=0.3)
         assert app.state is AppState.RECORDING
 
-        app._session = mock_session
+        app._runtime_capture.update_resources(session=mock_session)
         # _mock_aec, not a bare MagicMock: the sentinel is the live STT mic
         # source while the app is RECORDING, and a 150 ms VAD poll tick that
         # lands during this test drains it. A bare mock returns a MagicMock
@@ -909,17 +910,19 @@ async def test_finalize_rotation_leaves_aec_singleton_untouched(
         # failure that only appears when the host is loaded enough for a tick
         # to land between _finalize_rotation and teardown.
         sentinel = _mock_aec()
-        app._aec_capture = sentinel
-        _install_sync_teardown(app)
+        app._runtime_capture.update_resources(aec=sentinel)
+        app._capture_busy = True
+        capture_rotation.finalize_rotation(app)
+        for _ in range(20):
+            await pilot.pause(delay=0.01)
+            if not app._capture_busy:
+                break
 
-        app._rotation_pending = True
-        app._finalize_rotation()
-
-        assert app._aec_capture is sentinel
+        assert app._runtime_capture.resource_view.aec is sentinel
         sentinel.stop.assert_not_called()
         # Confirms the rotation itself actually completed (not a no-op that
         # would trivially leave _aec_capture alone too).
-        assert app._audio_recorder is rotated_recorder
+        assert app._runtime_capture.resource_view.mic is rotated_recorder
 
 
 # ---------------------------------------------------------------------------
@@ -955,19 +958,19 @@ def _prime_dead_aec_app(
 
     Returns the dead capture so tests can assert what happens to it.
     """
-    app._audio_recorder = _mock_recorder()
+    app._runtime_capture.update_resources(mic=_mock_recorder())
     dead_aec = _mock_aec(is_alive=False, has_received_callback=has_received_callback)
-    app._aec_capture = dead_aec
+    app._runtime_capture.update_resources(aec=dead_aec)
     app._mic_muted = False
-    app._rotation_pending = False
-    app._last_aec_recovery_time = 0.0
-    app._last_aec_full_rebuild_time = 0.0
+    app._capture_busy = False
+    app._aec_policy.last_recovery_time = 0.0
+    app._aec_policy.last_full_rebuild_time = 0.0
     app._aec_started_at = 0.0
     app.state = AppState.RECORDING
     return dead_aec
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_recover_aec_if_dead_tier1_restarts_in_place_not_full_rebuild(
     mock_aec_cls,
 ) -> None:
@@ -988,16 +991,18 @@ async def test_recover_aec_if_dead_tier1_restarts_in_place_not_full_rebuild(
         dead_aec = _prime_dead_aec_app(app)
         _install_sync_teardown(app)
 
-        app._recover_aec_if_dead()
+        capture_aec.recover_aec_if_dead(app)
 
         dead_aec.restart_stream.assert_called_once()
         mock_aec_cls.assert_not_called()
         dead_aec.stop.assert_not_called()
-        assert app._aec_capture is dead_aec  # same object — not replaced
-        assert app._rotation_pending is False  # tier 1 never touches it
+        assert app._runtime_capture.resource_view.aec is dead_aec, (
+            "same object — not replaced"
+        )
+        assert app._capture_busy is False  # tier 1 never touches it
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_recover_aec_if_dead_noop_when_alive_and_warmed_up(mock_aec_cls) -> None:
     """A healthy, warmed-up AEC capture is never touched."""
     async with _app().run_test() as pilot:
@@ -1006,18 +1011,18 @@ async def test_recover_aec_if_dead_noop_when_alive_and_warmed_up(mock_aec_cls) -
 
         _prime_dead_aec_app(app)
         live_aec = _mock_aec(is_alive=True, has_received_callback=True)
-        app._aec_capture = live_aec
+        app._runtime_capture.update_resources(aec=live_aec)
         _install_sync_teardown(app)
 
-        app._recover_aec_if_dead()
+        capture_aec.recover_aec_if_dead(app)
 
         live_aec.restart_stream.assert_not_called()
         live_aec.stop.assert_not_called()
         mock_aec_cls.assert_not_called()
-        assert app._aec_capture is live_aec
+        assert app._runtime_capture.resource_view.aec is live_aec
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_recover_aec_if_dead_noop_when_muted(mock_aec_cls) -> None:
     """Muted mic: the AEC stream is intentionally paused — do not recover."""
     async with _app().run_test() as pilot:
@@ -1028,14 +1033,14 @@ async def test_recover_aec_if_dead_noop_when_muted(mock_aec_cls) -> None:
         app._mic_muted = True
         _install_sync_teardown(app)
 
-        app._recover_aec_if_dead()
+        capture_aec.recover_aec_if_dead(app)
 
         dead_aec.restart_stream.assert_not_called()
         mock_aec_cls.assert_not_called()
-        assert app._aec_capture is dead_aec
+        assert app._runtime_capture.resource_view.aec is dead_aec
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_recover_aec_if_dead_noop_when_rotation_pending(mock_aec_cls) -> None:
     """A teardown/rebuild already owns the recorders — must not race it."""
     async with _app().run_test() as pilot:
@@ -1043,17 +1048,17 @@ async def test_recover_aec_if_dead_noop_when_rotation_pending(mock_aec_cls) -> N
         await pilot.pause()
 
         dead_aec = _prime_dead_aec_app(app)
-        app._rotation_pending = True
+        app._capture_busy = True
         _install_sync_teardown(app)
 
-        app._recover_aec_if_dead()
+        capture_aec.recover_aec_if_dead(app)
 
         dead_aec.restart_stream.assert_not_called()
         mock_aec_cls.assert_not_called()
-        assert app._aec_capture is dead_aec
+        assert app._runtime_capture.resource_view.aec is dead_aec
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_recover_aec_if_dead_backoff_blocks_immediate_second_attempt(
     mock_aec_cls,
 ) -> None:
@@ -1065,18 +1070,18 @@ async def test_recover_aec_if_dead_backoff_blocks_immediate_second_attempt(
         dead_aec = _prime_dead_aec_app(app)
         _install_sync_teardown(app)
 
-        app._recover_aec_if_dead()
+        capture_aec.recover_aec_if_dead(app)
         assert dead_aec.restart_stream.call_count == 1
 
         # Still dead immediately after (a genuine wedge). The next tick is
         # inside the backoff window -- no second attempt is dispatched.
-        app._recover_aec_if_dead()
+        capture_aec.recover_aec_if_dead(app)
 
         assert dead_aec.restart_stream.call_count == 1
         mock_aec_cls.assert_not_called()
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_recover_aec_if_dead_falls_back_to_tier2_when_tier1_raises(
     mock_aec_cls,
 ) -> None:
@@ -1094,16 +1099,16 @@ async def test_recover_aec_if_dead_falls_back_to_tier2_when_tier1_raises(
         dead_aec.restart_stream.side_effect = RuntimeError("no aggregate")
         _install_sync_teardown(app)
 
-        app._recover_aec_if_dead()
+        capture_aec.recover_aec_if_dead(app)
 
         dead_aec.restart_stream.assert_called_once()
         mock_aec_cls.assert_called_once()
-        assert app._aec_capture is fresh_aec
-        assert app._rotation_pending is False
-        assert app._stt_mic_source() is fresh_aec
+        assert app._runtime_capture.resource_view.aec is fresh_aec
+        assert app._capture_busy is False
+        assert capture._stt_mic_source(app) is fresh_aec
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_recover_aec_if_dead_tier2_used_when_aec_is_none(mock_aec_cls) -> None:
     """Without an old aggregate, recovery stays raw and leaves sys audio gapped."""
 
@@ -1112,22 +1117,22 @@ async def test_recover_aec_if_dead_tier2_used_when_aec_is_none(mock_aec_cls) -> 
         await pilot.pause()
 
         _prime_dead_aec_app(app)
-        app._aec_capture = None
+        app._runtime_capture.update_resources(aec=None)
         _install_sync_teardown(app)
 
-        app._recover_aec_if_dead()
+        capture_aec.recover_aec_if_dead(app)
 
         mock_aec_cls.assert_not_called()
-        assert app._aec_capture is None
-        assert app._aec_recovery_abandoned is True
-        assert app._stt_mic_source() is app._audio_recorder
+        assert app._runtime_capture.resource_view.aec is None
+        assert app._aec_policy.abandoned is True
+        assert capture._stt_mic_source(app) is app._runtime_capture.resource_view.mic
         assert any(
             "system audio remains unavailable" in str(line)
             for line in app._overlay_lines
         )
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_recover_aec_if_dead_tier2_accounts_for_tee_gap(
     mock_aec_cls, tmp_path
 ) -> None:
@@ -1143,12 +1148,14 @@ async def test_recover_aec_if_dead_tier2_accounts_for_tee_gap(
         _prime_dead_aec_app(app)
         # Force the full-rebuild tier so this test exercises the tee-gap
         # accounting rather than the in-place tier-1 restart path.
-        app._aec_capture.restart_stream.side_effect = RuntimeError("no aggregate")
+        app._runtime_capture.resource_view.aec.restart_stream.side_effect = (
+            RuntimeError("no aggregate")
+        )
         app._sys_tee_active = True
-        app._sys_capture = sys_capture
+        app._runtime_capture.update_resources(system=sys_capture)
         _install_sync_teardown(app)
 
-        app._recover_aec_if_dead()
+        capture_aec.recover_aec_if_dead(app)
 
         events = sys_capture.aec_gap_events
         assert [event["phase"] for event in events] == ["start", "end"]
@@ -1159,10 +1166,10 @@ async def test_recover_aec_if_dead_tier2_accounts_for_tee_gap(
         assert sys_capture.aec_gap_expected_frames == end["expected_frames"]
         assert sys_capture.aec_gap_missed_frames == end["missed_frames"]
         assert sys_capture.aec_gap_active is False
-        assert app._far_sink_holder.target is not None
+        assert app._runtime_capture.resource_view.aggregate.target is not None
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_recover_aec_if_dead_tier2_replacement_backoff_blocks_second_attempt(
     mock_aec_cls,
 ) -> None:
@@ -1184,22 +1191,22 @@ async def test_recover_aec_if_dead_tier2_replacement_backoff_blocks_second_attem
         old.detach_mic_tap_handle.return_value = object()
         _install_sync_teardown(app)
 
-        app._recover_aec_if_dead()
+        capture_aec.recover_aec_if_dead(app)
         assert mock_aec_cls.call_count == 1
-        assert app._aec_capture is first
+        assert app._runtime_capture.resource_view.aec is first
 
         first.is_alive = False
-        app._last_aec_recovery_time = 0.0
+        app._aec_policy.last_recovery_time = 0.0
         app._aec_started_at = time.monotonic() - 20.0
 
-        app._recover_aec_if_dead()
+        capture_aec.recover_aec_if_dead(app)
 
         assert mock_aec_cls.call_count == 1
-        assert app._aec_capture is first
-        assert app._rotation_pending is False
+        assert app._runtime_capture.resource_view.aec is first
+        assert app._capture_busy is False
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_recover_aec_if_dead_gives_up_after_max_replacement_attempts(
     mock_aec_cls,
 ) -> None:
@@ -1223,26 +1230,26 @@ async def test_recover_aec_if_dead_gives_up_after_max_replacement_attempts(
         _install_sync_teardown(app)
 
         for _ in range(app._AEC_MAX_REBUILD_ATTEMPTS):
-            if app._aec_capture is not None:
-                app._aec_capture.is_alive = False
+            if app._runtime_capture.resource_view.aec is not None:
+                app._runtime_capture.resource_view.aec.is_alive = False
             app._aec_started_at = time.monotonic() - 20.0
-            app._last_aec_recovery_time = 0.0
-            app._last_aec_full_rebuild_time = 0.0
-            app._recover_aec_if_dead()
+            app._aec_policy.last_recovery_time = 0.0
+            app._aec_policy.last_full_rebuild_time = 0.0
+            capture_aec.recover_aec_if_dead(app)
 
         assert mock_aec_cls.call_count == app._AEC_MAX_REBUILD_ATTEMPTS
-        assert app._aec_full_rebuild_failures == app._AEC_MAX_REBUILD_ATTEMPTS
-        assert app._aec_recovery_abandoned is False
+        assert app._aec_policy.full_rebuild_failures == app._AEC_MAX_REBUILD_ATTEMPTS
+        assert app._aec_policy.abandoned is False
 
-        app._aec_capture.is_alive = False
+        app._runtime_capture.resource_view.aec.is_alive = False
         app._aec_started_at = time.monotonic() - 20.0
-        app._last_aec_recovery_time = 0.0
-        app._last_aec_full_rebuild_time = 0.0
-        app._recover_aec_if_dead()
+        app._aec_policy.last_recovery_time = 0.0
+        app._aec_policy.last_full_rebuild_time = 0.0
+        capture_aec.recover_aec_if_dead(app)
 
         assert mock_aec_cls.call_count == app._AEC_MAX_REBUILD_ATTEMPTS
-        assert app._aec_recovery_abandoned is True
-        assert app._rotation_pending is False
+        assert app._aec_policy.abandoned is True
+        assert app._capture_busy is False
         degraded_warnings = [
             call
             for call in app._warn_transcript.call_args_list
@@ -1251,9 +1258,9 @@ async def test_recover_aec_if_dead_gives_up_after_max_replacement_attempts(
         assert len(degraded_warnings) == 1
 
         app._aec_started_at = time.monotonic() - 20.0
-        app._last_aec_recovery_time = 0.0
-        app._last_aec_full_rebuild_time = 0.0
-        app._recover_aec_if_dead()
+        app._aec_policy.last_recovery_time = 0.0
+        app._aec_policy.last_full_rebuild_time = 0.0
+        capture_aec.recover_aec_if_dead(app)
 
         assert mock_aec_cls.call_count == app._AEC_MAX_REBUILD_ATTEMPTS
         degraded_warnings = [
@@ -1264,7 +1271,7 @@ async def test_recover_aec_if_dead_gives_up_after_max_replacement_attempts(
         assert len(degraded_warnings) == 1
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_recover_aec_if_dead_gives_up_when_tier1_flaps(mock_aec_cls) -> None:
     """Flap give-up for tier 1 (2026-07-23 BT-output-switch storm).
 
@@ -1297,21 +1304,21 @@ async def test_recover_aec_if_dead_gives_up_when_tier1_flaps(mock_aec_cls) -> No
         # More cycles than the cap so the loop covers the give-up tick; it
         # breaks as soon as recovery is abandoned.
         for _ in range(app._AEC_MAX_RECOVERY_ATTEMPTS + 2):
-            if app._aec_recovery_abandoned:
+            if app._aec_policy.abandoned:
                 break
             # Dead -> a real tier-1 restart is dispatched (restart_stream is a
             # no-op mock that returns without raising).
             dead_aec.is_alive = False
-            app._last_aec_recovery_time = 0.0  # clear the tier-1 entry backoff
+            app._aec_policy.last_recovery_time = 0.0  # clear the tier-1 entry backoff
             app._aec_started_at = time.monotonic() - 20.0  # past warm-up grace
-            app._recover_aec_if_dead()
+            capture_aec.recover_aec_if_dead(app)
             # Brief revival: alive, but for far less than _RECOVERY_STABLE_SECONDS
             # (test time barely advances), so the stability clock never matures
             # and the give-up budget is NOT reset.
             dead_aec.is_alive = True
-            app._recover_aec_if_dead()
+            capture_aec.recover_aec_if_dead(app)
 
-        assert app._aec_recovery_abandoned is True
+        assert app._aec_policy.abandoned is True
         # The flap must give up within tier 1 -- it must NEVER escalate to a
         # tier-2 AEC replacement (the repeated recovery this whole design
         # exists to avoid).
@@ -1341,30 +1348,32 @@ async def test_recover_aec_if_dead_tier2_deferred_when_raw_recorder_unsettled() 
     replacement, no aggregate churn, no race with the raw recorder's own
     watchdog. A later tick, once the raw recorder has settled again, retries.
     """
-    with patch("scarecrow.app.EchoCancelledCapture") as mock_aec_cls:
+    with patch("scarecrow.capture_factories.fresh_aec_factory") as mock_aec_cls:
         async with _app().run_test() as pilot:
             app: ScarecrowApp = pilot.app  # type: ignore[assignment]
             await pilot.pause()
 
             _prime_dead_aec_app(app)
-            app._aec_capture = None  # tier 1 unavailable -> would reach tier 2
+            app._runtime_capture.update_resources(
+                aec=None
+            )  # tier 1 unavailable -> would reach tier 2
             # Past the 10s session cold-start grace, so the fixed 3.0s
             # _DEVICE_LOSS_THRESHOLD (not the widened 10s one) governs both
             # this check and the raw recorder's own _check_device_loss.
             app._elapsed = 15
             # The raw recorder's stream also looks stale enough that its own
             # watchdog would restart it around now.
-            app._audio_recorder.seconds_since_last_callback = 3.5
+            app._runtime_capture.resource_view.mic.seconds_since_last_callback = 3.5
             _install_sync_teardown(app)
 
-            app._recover_aec_if_dead()
+            capture_aec.recover_aec_if_dead(app)
 
             mock_aec_cls.assert_not_called()
-            assert app._aec_capture is None
-            assert app._rotation_pending is False
+            assert app._runtime_capture.resource_view.aec is None
+            assert app._capture_busy is False
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_recover_aec_if_dead_tier1_still_runs_when_raw_recorder_unsettled(
     mock_aec_cls,
 ) -> None:
@@ -1378,17 +1387,17 @@ async def test_recover_aec_if_dead_tier1_still_runs_when_raw_recorder_unsettled(
 
         dead_aec = _prime_dead_aec_app(app)
         app._elapsed = 15
-        app._audio_recorder.seconds_since_last_callback = 3.5
+        app._runtime_capture.resource_view.mic.seconds_since_last_callback = 3.5
         _install_sync_teardown(app)
 
-        app._recover_aec_if_dead()
+        capture_aec.recover_aec_if_dead(app)
 
         dead_aec.restart_stream.assert_called_once()
         mock_aec_cls.assert_not_called()
-        assert app._aec_capture is dead_aec
+        assert app._runtime_capture.resource_view.aec is dead_aec
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_recover_aec_if_dead_warns_once_across_persistent_failure(
     mock_aec_cls,
 ) -> None:
@@ -1403,18 +1412,18 @@ async def test_recover_aec_if_dead_warns_once_across_persistent_failure(
         _install_sync_teardown(app)
         app._warn_transcript = MagicMock()
 
-        app._recover_aec_if_dead()
+        capture_aec.recover_aec_if_dead(app)
         assert app._warn_transcript.call_count == 1
-        assert app._aec_recovery_failing is True
+        assert app._aec_policy.recovery_failing is True
         assert dead_aec.restart_stream.call_count == 1
 
         # Second attempt, a LATER tick: both the entry backoff AND this
         # instance's own warm-up grace (reset by tier 1's restart_stream()
         # above -- a fresh restart gets a fresh warm-up window, same as any
         # other (re)start) have elapsed. Still dead -> must NOT re-warn.
-        app._last_aec_recovery_time = 0.0
+        app._aec_policy.last_recovery_time = 0.0
         app._aec_started_at = time.monotonic() - 20.0
-        app._recover_aec_if_dead()
+        capture_aec.recover_aec_if_dead(app)
         assert dead_aec.restart_stream.call_count == 2
         assert app._warn_transcript.call_count == 1
 
@@ -1424,20 +1433,22 @@ async def test_recover_aec_if_dead_warns_once_across_persistent_failure(
         # see test_recover_aec_if_dead_gives_up_when_tier1_flaps.
         dead_aec.is_alive = True
         dead_aec.has_received_callback = True
-        app._aec_alive_since = time.monotonic() - (app._RECOVERY_STABLE_SECONDS + 1.0)
-        app._recover_aec_if_dead()
-        assert app._aec_recovery_failing is False
+        app._aec_policy.alive_since = time.monotonic() - (
+            app._RECOVERY_STABLE_SECONDS + 1.0
+        )
+        capture_aec.recover_aec_if_dead(app)
+        assert app._aec_policy.recovery_failing is False
 
         # New episode: dead again -> warns again (latch was cleared above).
         # Grace must be past again too (same reasoning as above).
         dead_aec.is_alive = False
-        app._last_aec_recovery_time = 0.0
+        app._aec_policy.last_recovery_time = 0.0
         app._aec_started_at = time.monotonic() - 20.0
-        app._recover_aec_if_dead()
+        capture_aec.recover_aec_if_dead(app)
         assert app._warn_transcript.call_count == 2
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_recover_aec_if_dead_no_recovery_within_cold_start_grace(
     mock_aec_cls,
 ) -> None:
@@ -1450,18 +1461,18 @@ async def test_recover_aec_if_dead_no_recovery_within_cold_start_grace(
 
         _prime_dead_aec_app(app)
         warming_up = _mock_aec(is_alive=True, has_received_callback=False)
-        app._aec_capture = warming_up
+        app._runtime_capture.update_resources(aec=warming_up)
         app._aec_started_at = time.monotonic()  # just started
         _install_sync_teardown(app)
 
-        app._recover_aec_if_dead()
+        capture_aec.recover_aec_if_dead(app)
 
         warming_up.restart_stream.assert_not_called()
         mock_aec_cls.assert_not_called()
-        assert app._aec_capture is warming_up
+        assert app._runtime_capture.resource_view.aec is warming_up
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_recover_aec_if_dead_treats_silent_start_as_idle_with_live_raw_mic(
     mock_aec_cls,
 ) -> None:
@@ -1478,19 +1489,19 @@ async def test_recover_aec_if_dead_treats_silent_start_as_idle_with_live_raw_mic
 
         _prime_dead_aec_app(app)
         idle_aec = _mock_aec(is_alive=True, has_received_callback=False)
-        app._aec_capture = idle_aec
+        app._runtime_capture.update_resources(aec=idle_aec)
         app._elapsed = 15
         app._aec_started_at = time.monotonic() - 15.0
         _install_sync_teardown(app)
 
-        app._recover_aec_if_dead()
+        capture_aec.recover_aec_if_dead(app)
 
         idle_aec.restart_stream.assert_not_called()
         mock_aec_cls.assert_not_called()
-        assert app._aec_recovery_failing is False
+        assert app._aec_policy.recovery_failing is False
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_recover_aec_if_dead_recovers_masked_stuck_capture_past_grace(
     mock_aec_cls,
 ) -> None:
@@ -1505,10 +1516,10 @@ async def test_recover_aec_if_dead_recovers_masked_stuck_capture_past_grace(
 
         _prime_dead_aec_app(app)
         stuck = _mock_aec(is_alive=True, has_received_callback=False)
-        app._aec_capture = stuck
+        app._runtime_capture.update_resources(aec=stuck)
         # The raw mic is also unproven, so the healthy-sibling idle guard must
         # not mask recovery of a genuinely dead-from-birth capture.
-        app._audio_recorder.has_received_callback = False
+        app._runtime_capture.resource_view.mic.has_received_callback = False
         app._elapsed = 15  # past the session cold-start window
         # Past the per-instance warm-up grace (not merely the 3s loss
         # threshold); this remains a recovery assertion after anchoring the
@@ -1516,13 +1527,13 @@ async def test_recover_aec_if_dead_recovers_masked_stuck_capture_past_grace(
         app._aec_started_at = time.monotonic() - 15.0
         _install_sync_teardown(app)
 
-        app._recover_aec_if_dead()
+        capture_aec.recover_aec_if_dead(app)
 
         stuck.restart_stream.assert_called_once()
         mock_aec_cls.assert_not_called()
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_recover_aec_if_dead_no_recovery_when_stale_within_warm_up_grace(
     mock_aec_cls,
 ) -> None:
@@ -1556,14 +1567,14 @@ async def test_recover_aec_if_dead_no_recovery_when_stale_within_warm_up_grace(
         app._aec_started_at = time.monotonic()  # just (re)started -- within grace
         _install_sync_teardown(app)
 
-        app._recover_aec_if_dead()
+        capture_aec.recover_aec_if_dead(app)
 
         stalled.restart_stream.assert_not_called()
         mock_aec_cls.assert_not_called()
-        assert app._aec_capture is stalled
+        assert app._runtime_capture.resource_view.aec is stalled
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_recover_aec_if_dead_recovers_stale_capture_past_warm_up_grace(
     mock_aec_cls,
 ) -> None:
@@ -1583,14 +1594,14 @@ async def test_recover_aec_if_dead_recovers_stale_capture_past_warm_up_grace(
         app._aec_started_at = time.monotonic() - 15.0
         _install_sync_teardown(app)
 
-        app._recover_aec_if_dead()
+        capture_aec.recover_aec_if_dead(app)
 
         stalled.restart_stream.assert_called_once()
         mock_aec_cls.assert_not_called()
 
 
 @patch("scarecrow._coreaudio.list_device_ids")
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_tick_drives_aec_recovery_via_tier1_for_dead_capture(
     mock_aec_cls, mock_list_ids
 ) -> None:
@@ -1616,20 +1627,20 @@ async def test_tick_drives_aec_recovery_via_tier1_for_dead_capture(
         app._ca_device_count = 5  # matches len(mock_list_ids) -> topology unchanged
         session = MagicMock()
         session.write_failed = False
-        app._session = session
+        app._runtime_capture.update_resources(session=session)
         _install_sync_teardown(app)
 
         # Pre-condition: dead AEC -> STT silently on the raw mic (the bug).
-        assert app._stt_mic_source() is app._audio_recorder
+        assert capture._stt_mic_source(app) is app._runtime_capture.resource_view.mic
 
         app._tick()
 
         # _check_device_loss took the healthy-recorder early return (no
         # restart) and recovery still ran off the same tick, via tier 1.
-        app._audio_recorder.restart_stream.assert_not_called()
+        app._runtime_capture.resource_view.mic.restart_stream.assert_not_called()
         dead_aec.restart_stream.assert_called_once()
         mock_aec_cls.assert_not_called()
-        assert app._aec_capture is dead_aec
+        assert app._runtime_capture.resource_view.aec is dead_aec
 
 
 # ---------------------------------------------------------------------------
@@ -1651,7 +1662,7 @@ def _watchdog_field(message: str, field: str) -> str:
     raise AssertionError(f"field {field!r} not found in {message!r}")
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_recover_aec_if_dead_restart_call_log_schema(
     mock_aec_cls, caplog
 ) -> None:
@@ -1666,8 +1677,8 @@ async def test_recover_aec_if_dead_restart_call_log_schema(
         _install_sync_teardown(app)
 
         before = time.monotonic()
-        with caplog.at_level(logging.DEBUG, logger="scarecrow.app"):
-            app._recover_aec_if_dead()
+        with caplog.at_level(logging.DEBUG, logger="scarecrow.capture_aec"):
+            capture_aec.recover_aec_if_dead(app)
         after = time.monotonic()
 
         dead_aec.restart_stream.assert_called_once()
@@ -1686,7 +1697,7 @@ async def test_recover_aec_if_dead_restart_call_log_schema(
         assert before - 0.001 <= t <= after + 0.001
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_first_observation_alive_logs_a_from_none_flip(
     mock_aec_cls, caplog
 ) -> None:
@@ -1707,11 +1718,13 @@ async def test_first_observation_alive_logs_a_from_none_flip(
         _prime_dead_aec_app(app)
         _install_sync_teardown(app)
         # Alive from the very first observation — no prior recorded state.
-        app._aec_capture = _mock_aec(is_alive=True, has_received_callback=True)
-        assert app._aec_last_alive_state is None
+        app._runtime_capture.update_resources(
+            aec=_mock_aec(is_alive=True, has_received_callback=True)
+        )
+        assert app._aec_policy.last_alive_state is None
 
-        with caplog.at_level(logging.DEBUG, logger="scarecrow.app"):
-            app._recover_aec_if_dead()
+        with caplog.at_level(logging.DEBUG, logger="scarecrow.capture_aec"):
+            capture_aec.recover_aec_if_dead(app)
 
             flip_lines = [
                 r.getMessage()
@@ -1723,7 +1736,7 @@ async def test_first_observation_alive_logs_a_from_none_flip(
             assert _watchdog_field(flip_lines[0], "to") == "True"
 
             for _ in range(3):
-                app._recover_aec_if_dead()
+                capture_aec.recover_aec_if_dead(app)
             still_one = [
                 r.getMessage()
                 for r in caplog.records
@@ -1732,7 +1745,7 @@ async def test_first_observation_alive_logs_a_from_none_flip(
             assert len(still_one) == 1, still_one
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_recover_aec_if_dead_alive_flip_log_transition_only(
     mock_aec_cls, caplog
 ) -> None:
@@ -1746,11 +1759,11 @@ async def test_recover_aec_if_dead_alive_flip_log_transition_only(
         dead_aec = _prime_dead_aec_app(app)  # is_alive=False to start
         _install_sync_teardown(app)
 
-        with caplog.at_level(logging.DEBUG, logger="scarecrow.app"):
+        with caplog.at_level(logging.DEBUG, logger="scarecrow.capture_aec"):
             # The shared policy makes every first observation diagnostic,
             # including an already-dead capture, so hardware logs distinguish
             # it from a watchdog that never ran at all.
-            app._recover_aec_if_dead()
+            capture_aec.recover_aec_if_dead(app)
             flip_lines = [
                 r.getMessage()
                 for r in caplog.records
@@ -1762,7 +1775,7 @@ async def test_recover_aec_if_dead_alive_flip_log_transition_only(
 
             # Revives: False->True is the second real edge.
             dead_aec.is_alive = True
-            app._recover_aec_if_dead()
+            capture_aec.recover_aec_if_dead(app)
             flip_lines = [
                 r.getMessage()
                 for r in caplog.records
@@ -1775,7 +1788,7 @@ async def test_recover_aec_if_dead_alive_flip_log_transition_only(
             # Repeated steady-state ticks, still alive, no state change:
             # must NOT add any more alive_flip or restart_call lines.
             for _ in range(4):
-                app._recover_aec_if_dead()
+                capture_aec.recover_aec_if_dead(app)
 
             flip_lines_after = [
                 r.getMessage()
@@ -1791,7 +1804,7 @@ async def test_recover_aec_if_dead_alive_flip_log_transition_only(
             assert len(restart_lines_after) == 1  # only the very first attempt
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_recover_aec_if_dead_watchdog_log_timestamps_monotonic(
     mock_aec_cls, caplog
 ) -> None:
@@ -1805,14 +1818,14 @@ async def test_recover_aec_if_dead_watchdog_log_timestamps_monotonic(
         dead_aec = _prime_dead_aec_app(app)
         _install_sync_teardown(app)
 
-        with caplog.at_level(logging.DEBUG, logger="scarecrow.app"):
-            app._recover_aec_if_dead()  # event: restart_call
+        with caplog.at_level(logging.DEBUG, logger="scarecrow.capture_aec"):
+            capture_aec.recover_aec_if_dead(app)  # event: restart_call
             dead_aec.is_alive = True
-            app._recover_aec_if_dead()  # event: alive_flip False->True
+            capture_aec.recover_aec_if_dead(app)  # event: alive_flip False->True
             dead_aec.is_alive = False
-            app._last_aec_recovery_time = 0.0
+            app._aec_policy.last_recovery_time = 0.0
             app._aec_started_at = time.monotonic() - 20.0
-            app._recover_aec_if_dead()  # events: alive_flip True->False, restart_call
+            capture_aec.recover_aec_if_dead(app)  # alive_flip True->False, restart_call
 
         watchdog_lines = [
             r.getMessage()
@@ -1828,14 +1841,15 @@ async def test_recover_aec_if_dead_watchdog_log_timestamps_monotonic(
 # #34 fast-detect: AudioRecorder.is_stream_dead wired into _check_device_loss
 #
 # The direct _check_device_loss() tests live in test_app_sys_audio.py (the
-# @patch("scarecrow.app.AudioRecorder") + run_test() + set-recorder-attrs +
-# app._check_device_loss() idiom below is copied from there), not in this
+# @patch("scarecrow.capture_factories.app_recorder_factory") + run_test()
+# + set-recorder-attrs +
+# devices.check_device_loss(app) idiom below is copied from there), not in this
 # file -- placed here anyway per this change's file-scope constraint.
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_check_device_loss_stream_dead_restarts_despite_sub_threshold_staleness(
     mock_session, mock_rec
 ) -> None:
@@ -1862,13 +1876,13 @@ async def test_check_device_loss_stream_dead_restarts_despite_sub_threshold_stal
         recorder.default_device_changed = False
         recorder.restart_stream.reset_mock()
         app._elapsed = 15
-        app._check_device_loss()
+        devices.check_device_loss(app)
 
         recorder.restart_stream.assert_called_once()
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_check_device_loss_stream_dead_bypasses_cold_start_grace(
     mock_session, mock_rec
 ) -> None:
@@ -1894,13 +1908,13 @@ async def test_check_device_loss_stream_dead_bypasses_cold_start_grace(
         recorder._start_monotonic = time.monotonic()  # just started -- in grace
         recorder.restart_stream.reset_mock()
         app._elapsed = 15
-        app._check_device_loss()
+        devices.check_device_loss(app)
 
         recorder.restart_stream.assert_called_once()
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_check_device_loss_stream_not_dead_healthy_path_unchanged(
     mock_session, mock_rec
 ) -> None:
@@ -1923,13 +1937,13 @@ async def test_check_device_loss_stream_not_dead_healthy_path_unchanged(
         recorder.default_device_changed = False
         recorder.restart_stream.reset_mock()
         app._elapsed = 15
-        app._check_device_loss()
+        devices.check_device_loss(app)
 
         recorder.restart_stream.assert_not_called()
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_check_device_loss_stream_not_dead_staleness_path_preserved(
     mock_session, mock_rec
 ) -> None:
@@ -1953,7 +1967,7 @@ async def test_check_device_loss_stream_not_dead_staleness_path_preserved(
         recorder.default_device_changed = False
         recorder.restart_stream.reset_mock()
         app._elapsed = 15
-        app._check_device_loss()
+        devices.check_device_loss(app)
 
         recorder.restart_stream.assert_called_once()
 
@@ -2072,8 +2086,8 @@ def test_is_stream_active_false_when_active_raises_portaudioerror(
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_check_device_loss_callback_stalled_restarts_past_stall_threshold(
     mock_session, mock_rec
 ) -> None:
@@ -2100,13 +2114,13 @@ async def test_check_device_loss_callback_stalled_restarts_past_stall_threshold(
         recorder.default_device_changed = False
         recorder.restart_stream.reset_mock()
         app._elapsed = 15  # past the 10s warm-up window
-        app._check_device_loss()
+        devices.check_device_loss(app)
 
         recorder.restart_stream.assert_called_once()
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_check_device_loss_callback_stalled_not_misclassified_below_threshold(
     mock_session, mock_rec
 ) -> None:
@@ -2131,19 +2145,21 @@ async def test_check_device_loss_callback_stalled_not_misclassified_below_thresh
         recorder.default_device_changed = False
         recorder.restart_stream.reset_mock()
         app._elapsed = 15
-        app._check_device_loss()
+        devices.check_device_loss(app)
 
         recorder.restart_stream.assert_not_called()
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_check_device_loss_callback_stalled_suppressed_during_warm_up(
     mock_session, mock_rec
 ) -> None:
-    """warm-up suppression: cessation conditions otherwise met but within
-    the session's <10s warm-up window -- must NOT restart. BT mics
-    legitimately stall for seconds while warming up."""
+    """Warm-up suppression uses the recorder's own <10s start grace.
+
+    BT mics legitimately stall for seconds while warming up; the session's
+    elapsed timer is not the recorder lifecycle clock.
+    """
     recorder = _mock_recorder()
     mock_rec.return_value = recorder
     mock_session.return_value = MagicMock()
@@ -2161,14 +2177,15 @@ async def test_check_device_loss_callback_stalled_suppressed_during_warm_up(
         recorder.seconds_since_last_callback = 5.0  # would classify post-warm-up
         recorder.default_device_changed = False
         recorder.restart_stream.reset_mock()
-        app._elapsed = 5  # still within the 10s warm-up window
-        app._check_device_loss()
+        recorder._start_monotonic = time.monotonic() - (app._WARMUP_GRACE - 1.0)
+        app._elapsed = 5  # unrelated to the recorder's warm-up window
+        devices.check_device_loss(app)
 
         recorder.restart_stream.assert_not_called()
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_check_device_loss_stream_dead_still_restarts_alongside_callback_stalled(
     mock_session, mock_rec
 ) -> None:
@@ -2193,6 +2210,6 @@ async def test_check_device_loss_stream_dead_still_restarts_alongside_callback_s
         recorder.default_device_changed = False
         recorder.restart_stream.reset_mock()
         app._elapsed = 15
-        app._check_device_loss()
+        devices.check_device_loss(app)
 
         recorder.restart_stream.assert_called_once()

@@ -99,9 +99,7 @@ def _fake_stt(audio, *, sample_rate=None, model=None, **_params):
 
 
 def _real_recorder_factory(*args, **kwargs):
-    """``@patch(...AudioRecorder)`` side_effect, shared by both patch sites
-    (``scarecrow.app.AudioRecorder`` and ``scarecrow.capture.AudioRecorder``
-    -- see ``_functional_app``'s docstring on why both are patched).
+    """Factory side effect shared by the app and segment construction seams.
 
     Constructs a REAL ``AudioRecorder`` so its ``_callback``/energy/VAD/
     ``ChunkBuffer`` all run for real (calling ``._callback()`` directly is
@@ -172,15 +170,11 @@ async def _functional_app(*, sys_audio: bool = False):
     ``_stt_mic_source()`` always falls back to the raw recorder here (see
     ``test_aec_dead_routes_to_raw_and_transcribes``).
 
-    Patches ``AudioRecorder`` at BOTH its ``scarecrow.app`` import site (the
-    initial recorder, constructed in ``ScarecrowApp.__init__``) AND its
-    ``scarecrow.capture`` import site (testing-harness D.2): segment
+    Patches both typed recorder seams (the initial recorder and segment
+    rebuilds) so each construction remains hardware-free: segment
     rotation rebuilds the recorder through
-    ``capture.build_recorders_for_segment``, which constructs
-    ``AudioRecorder`` via ``scarecrow/capture.py``'s own module-level import,
-    not app.py's -- patching only the app.py site would leave a rotated-in
-    recorder real and unstubbed, opening a genuine ``sd.InputStream`` the
-    moment rotation's off-loop worker calls its real ``.start()``.
+    ``capture.build_recorders_for_segment`` uses its own typed factory, so a
+    rotated-in recorder cannot escape to a genuine ``sd.InputStream``.
 
     Pauses ``_tick_timer`` (and ``_batch_timer``, the VAD-poll interval)
     right after mount. ``_tick_timer`` drives ``_check_device_loss()``,
@@ -201,8 +195,14 @@ async def _functional_app(*, sys_audio: bool = False):
 
     patches = [
         patch("scarecrow.transcriber.client.stt_pcm", side_effect=_fake_stt),
-        patch("scarecrow.app.AudioRecorder", side_effect=_real_recorder_factory),
-        patch("scarecrow.capture.AudioRecorder", side_effect=_real_recorder_factory),
+        patch(
+            "scarecrow.capture_factories.app_recorder_factory",
+            side_effect=_real_recorder_factory,
+        ),
+        patch(
+            "scarecrow.capture_factories.segment_recorder_factory",
+            side_effect=_real_recorder_factory,
+        ),
     ]
     mic_tap_handle = None
     if sys_audio:
@@ -214,7 +214,13 @@ async def _functional_app(*, sys_audio: bool = False):
         )
         patches.append(
             patch(
-                "scarecrow.sys_audio.SystemAudioCapture",
+                "scarecrow.capture_factories.app_system_capture_factory",
+                side_effect=_real_sys_capture_factory,
+            )
+        )
+        patches.append(
+            patch(
+                "scarecrow.capture_factories.segment_system_capture_factory",
                 side_effect=_real_sys_capture_factory,
             )
         )
@@ -269,7 +275,7 @@ def _inject_mic_burst(
     ``amplitude=0``/``loud_chunks=0`` degenerates to a pure sub-floor
     injection (see ``test_near_silent_mic_skipped``).
     """
-    rec = app._audio_recorder
+    rec = app._runtime_capture.resource_view.mic
     assert rec is not None, "AudioRecorder must exist before injecting audio"
     samples_per_chunk = int(app._cfg.RECORDING_SAMPLE_RATE * _CHUNK_MS / 1000)
     for _ in range(loud_chunks):
@@ -288,7 +294,7 @@ def _inject_sys_burst(
     silent_chunks: int = 13,
 ) -> None:
     """Feed mono frames through the aggregate writer's ingestion seam."""
-    cap = app._sys_capture
+    cap = app._runtime_capture.resource_view.system
     assert cap is not None, "SystemAudioCapture must exist before injecting audio"
     samples_per_chunk = int(cap._sample_rate * _CHUNK_MS / 1000)
     for _ in range(loud_chunks):

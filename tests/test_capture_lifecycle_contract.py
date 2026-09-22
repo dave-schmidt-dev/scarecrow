@@ -1,5 +1,6 @@
-"""Static completeness checks for the future capture lifecycle contract."""
+"""Static authority and completeness guards for the lifecycle substrate."""
 
+import ast
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -12,10 +13,10 @@ def contract_text() -> str:
     return CONTRACT.read_text(encoding="utf-8")
 
 
-def test_contract_is_explicitly_future_state_and_source_cited() -> None:
+def test_contract_is_explicitly_migration_state_and_source_cited() -> None:
     text = contract_text()
-    assert "future-state contract" in text
-    assert "not a description of runtime enforcement" in text
+    assert "migration contract" in text
+    assert "later" in text and "phases still migrate every capture mutation" in text
     assert (
         "does not prove hardware behavior, installation, deployment, "
         "or owner acceptance" in text
@@ -26,7 +27,7 @@ def test_contract_is_explicitly_future_state_and_source_cited() -> None:
         "scarecrow/native_runtime.py::RuntimeCoordinator",
         "scarecrow/native_runtime.py::ScarecrowHeadlessCaptureOwner",
         "scarecrow/audio_plane.py::AudioPlane",
-        "scarecrow/capture.py::finalize_rotation_worker",
+        "scarecrow/capture_rotation.py::RotationTransaction",
         "scarecrow/shutdown.py::CLEANUP_STEP_NAMES",
     ):
         assert source in text
@@ -97,7 +98,7 @@ def test_compatibility_cannot_preserve_independent_mutation() -> None:
     assert "must not retain independent mutation" in text
     assert "remove the `_rebuild_generation` setter" in text
     assert "No compatibility setter may retain independent mutation" in text
-    assert "`CallbackCaptureOwner` remains a resource-execution adapter only" in text
+    assert "Capture executors expose one resource graph" in text
 
 
 def test_contract_maps_all_relevant_invariants_including_inv5() -> None:
@@ -113,3 +114,60 @@ def test_contract_test_is_registered_in_authoritative_runner() -> None:
     assert "tests/test_capture_lifecycle_contract.py" in RUNNER.read_text(
         encoding="utf-8"
     )
+
+
+def test_lifecycle_and_resource_modules_do_not_construct_capture_hardware() -> None:
+    banned = (
+        "sounddevice",
+        "scarecrow.recorder",
+        "scarecrow.sys_audio",
+        "SystemAudioCapture",
+        "AudioRecorder",
+    )
+    for relative in (
+        "scarecrow/capture_lifecycle.py",
+        "scarecrow/capture_resources.py",
+    ):
+        source = (ROOT / relative).read_text(encoding="utf-8")
+        assert not any(token in source for token in banned), relative
+
+
+def test_runtime_exposes_one_async_admission_entrypoint_and_executor_contract() -> None:
+    runtime = (ROOT / "scarecrow/native_runtime.py").read_text(encoding="utf-8")
+    executor = (ROOT / "scarecrow/capture_executor.py").read_text(encoding="utf-8")
+    assert "def dispatch_operation(" in runtime
+    assert "self.lifecycle = CaptureLifecycle(" in runtime
+    assert "class CaptureExecutor:" in executor
+    assert "class ResourceGraph:" in (
+        ROOT / "scarecrow/capture_resources.py"
+    ).read_text(encoding="utf-8")
+
+
+def test_migrated_device_and_aec_paths_have_no_local_admission_authority() -> None:
+    forbidden = ("_capture_operation_lock", "_rebuild_busy", "_rebuild_guard")
+
+    def method_source(relative: str, name: str) -> str:
+        source = (ROOT / relative).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name == name
+            ):
+                return ast.get_source_segment(source, node) or ""
+        raise AssertionError(f"missing {relative}::{name}")
+
+    native_paths = (
+        "switch_input",
+        "_switch_input_admitted",
+        "recover_aec_if_dead",
+        "_aec_tier2_replace",
+    )
+    for name in native_paths:
+        source = method_source("scarecrow/capture_executor.py", name)
+        assert not any(token in source for token in forbidden), name
+
+    app_paths = ("_runtime_switch_input",)
+    for name in app_paths:
+        source = method_source("scarecrow/app.py", name)
+        assert "_rebuild_generation" not in source, name

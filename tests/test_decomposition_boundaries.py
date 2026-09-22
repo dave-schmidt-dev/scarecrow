@@ -1,0 +1,244 @@
+"""Fail-closed checks for the final capture decomposition seams."""
+
+from __future__ import annotations
+
+import ast
+import inspect
+from pathlib import Path
+
+from scarecrow.batching import BatchCoordinator
+from scarecrow.capture_executor import CaptureExecutor
+
+ROOT = Path(__file__).parents[1]
+
+
+def _class(source: str, name: str) -> ast.ClassDef:
+    tree = ast.parse(source)
+    return next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == name
+    )
+
+
+def test_executor_owns_capture_slot_projection() -> None:
+    executor = CaptureExecutor()
+    session = object()
+    mic = object()
+    system = object()
+    view = executor.update_resources(
+        generation=1,
+        session=session,
+        mic=mic,
+        system=system,
+    )
+
+    assert view.session is session
+    assert view.mic is mic
+    assert view.system is system
+    assert executor.resource_view is view
+    assert executor.resource_snapshot.generation == 1
+    assert executor.resource_snapshot.mic is mic
+    assert executor.resource_snapshot.system is system
+
+
+def test_app_cannot_declare_capture_handle_slots() -> None:
+    source = (ROOT / "scarecrow/app.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    forbidden = {
+        "_session",
+        "_audio_recorder",
+        "_sys_capture",
+        "_aec_capture",
+        "_far_sink_holder",
+        "_mic_tap_handle",
+    }
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef) or node.name != "ScarecrowApp":
+            continue
+        for child in ast.walk(node):
+            if isinstance(child, ast.Assign | ast.AnnAssign | ast.AugAssign):
+                targets = (
+                    child.targets if isinstance(child, ast.Assign) else [child.target]
+                )
+                for target in targets:
+                    if isinstance(target, ast.Attribute) and target.attr in forbidden:
+                        violations.append(target.attr)
+    assert not violations, "ScarecrowApp owns capture slots: " + ", ".join(violations)
+
+
+def test_tui_capture_modules_use_executor_resource_api() -> None:
+    modules = (
+        "app.py",
+        "capture.py",
+        "capture_rotation.py",
+        "capture_devices.py",
+        "capture_aec.py",
+        "devices.py",
+        "shutdown.py",
+    )
+    forbidden = {
+        "_session",
+        "_audio_recorder",
+        "_sys_capture",
+        "_aec_capture",
+        "_far_sink_holder",
+        "_mic_tap_handle",
+    }
+    violations: list[str] = []
+    for name in modules:
+        tree = ast.parse((ROOT / "scarecrow" / name).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Attribute) or node.attr not in forbidden:
+                continue
+            owner = node.value
+            if isinstance(owner, ast.Name) and owner.id in {"app", "self"}:
+                violations.append(f"scarecrow/{name}:{node.lineno}: {node.attr}")
+    assert not violations, "legacy app capture slots remain: " + "; ".join(violations)
+
+
+def test_batch_facade_has_a_small_public_operation_surface() -> None:
+    source = (ROOT / "scarecrow/batching.py").read_text(encoding="utf-8")
+    coordinator = _class(source, "BatchCoordinator")
+    public = {
+        node.name
+        for node in coordinator.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and not node.name.startswith("_")
+    }
+    assert len(public) <= 15
+
+
+def test_structural_budgets_fail_closed() -> None:
+    """Keep the extracted runtime and coordinator modules bounded."""
+    app_source = (ROOT / "scarecrow/app.py").read_text(encoding="utf-8")
+    app_class = _class(app_source, "ScarecrowApp")
+    app_methods = [
+        node
+        for node in app_class.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+    assert len(app_source.splitlines()) <= 2500
+    assert app_class.end_lineno - app_class.lineno + 1 <= 2200
+    assert len(app_methods) <= 80
+
+    assert (
+        len(
+            (ROOT / "scarecrow/native_runtime.py")
+            .read_text(encoding="utf-8")
+            .splitlines()
+        )
+        <= 1800
+    )
+    assert (
+        len((ROOT / "scarecrow/batching.py").read_text(encoding="utf-8").splitlines())
+        <= 700
+    )
+    batch_class = _class(
+        (ROOT / "scarecrow/batching.py").read_text(encoding="utf-8"),
+        "BatchCoordinator",
+    )
+    batch_public = [
+        node
+        for node in batch_class.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and not node.name.startswith("_")
+    ]
+    assert len(batch_public) <= 15
+
+
+def test_batch_facade_effective_api_is_explicit_and_composed() -> None:
+    """Reject a thin subclass that hides the old giant coordinator surface."""
+    expected = {
+        "poll_drain",
+        "boundary_drain",
+        "pause_drain",
+        "submit",
+        "reap",
+        "flush_final",
+        "snapshot",
+        "record_loss",
+        "on_result",
+        "mute_boundary",
+        "device_rebuild_boundary",
+        "shutdown_flush",
+        "reset_windows",
+        "set_ignore_results",
+        "shutdown",
+    }
+    effective = {
+        name
+        for name in dir(BatchCoordinator)
+        if not name.startswith("_")
+        and (
+            callable(getattr(BatchCoordinator, name))
+            or isinstance(getattr(BatchCoordinator, name), property)
+        )
+    }
+    assert effective == expected
+    assert BatchCoordinator.__bases__ == (object,)
+    source = inspect.getsource(BatchCoordinator)
+    assert "_BatchCoordinatorCore(" in source
+
+    jobs = (ROOT / "scarecrow/batch_jobs.py").read_text(encoding="utf-8")
+    core = _class(jobs, "_BatchCoordinatorCore")
+    public_core = {
+        node.name
+        for node in core.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and not node.name.startswith("_")
+    }
+    assert not public_core
+
+
+def test_batch_facade_has_no_job_compatibility_surface() -> None:
+    """The facade must not re-expose the job ledger's private storage."""
+    forbidden = {
+        "_JOB_COMPATIBILITY_ALLOWLIST",
+        "_ensure_executor",
+        "_executor",
+        "_batch_futures",
+        "_batch_meta",
+        "_mic_future",
+        "_sys_future",
+        "_mic_queue",
+        "_sys_queue",
+    }
+    assert not forbidden.intersection(vars(BatchCoordinator))
+    assert not forbidden.intersection(dir(BatchCoordinator))
+
+
+def test_batch_generation_storage_does_not_shadow_facade_accessor() -> None:
+    source = (ROOT / "scarecrow/batch_jobs.py").read_text(encoding="utf-8")
+    assert "self._generation_value: int = 0" in source
+    assert "def _generation(" not in source
+    facade = (ROOT / "scarecrow/batching.py").read_text(encoding="utf-8")
+    assert "return self._impl._snapshot()" in facade
+
+
+def test_production_runtime_does_not_reference_legacy_owner_names() -> None:
+    for relative in (
+        "scarecrow/app.py",
+        "scarecrow/native_runtime.py",
+        "scarecrow/capture_executor.py",
+        "scarecrow/native_bridge.py",
+        "scarecrow/capture_lifecycle.py",
+        "scarecrow/capture_resources.py",
+    ):
+        source = (ROOT / relative).read_text(encoding="utf-8")
+        for token in (
+            "CallbackCaptureOwner",
+            "observe_external_capture",
+            "release_external_capture",
+            "_capture_operation_lock",
+            "_rebuild_busy",
+            "_rebuild_guard",
+            "_legacy_capture_backend",
+            "_CallbackOwnerAdapter",
+            "bind_app_globals",
+            "bind_runtime_globals",
+            "_rotation_pending",
+            "_rebuild_generation",
+        ):
+            assert token not in source, f"{relative} retains {token}"

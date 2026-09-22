@@ -171,10 +171,11 @@ def _neutralize_aec():
     device. Only the hardware construction is stubbed.
 
     Tests that deliberately exercise the AEC routing/rebuild paths
-    (``tests/test_app_aec_routing.py``) either assign ``app._aec_capture``
-    directly or ``patch("scarecrow.app.EchoCancelledCapture")`` inside the test
+    (``tests/test_app_aec_routing.py``) either assign
+    ``app._runtime_capture.resource_view.aec`` directly or inject the AEC
+    factory inside the test
     body; that inner patch nests around and shadows this fixture's patch, so
     those tests are unaffected.
     """
-    with patch("scarecrow.app.EchoCancelledCapture", _FakeAEC):
+    with patch("scarecrow.capture_factories.fresh_aec_factory", _FakeAEC):
         yield

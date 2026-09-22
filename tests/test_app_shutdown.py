@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import threading
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -10,7 +12,11 @@ import numpy as np
 import pytest
 from textual.worker import WorkerCancelled
 
+from scarecrow import shutdown
 from scarecrow.app import AppState, ScarecrowApp
+from scarecrow.batch_jobs import BatchCoordinatorBindings
+from scarecrow.batching import BatchCoordinator
+from scarecrow.runtime_protocol import CommandName, RuntimeCommand
 from tests.helpers import (
     _app,
     _mock_recorder,
@@ -19,13 +25,101 @@ from tests.helpers import (
     _read_jsonl,
 )
 
+
+def _replace_batch_bindings(
+    app: ScarecrowApp,
+    *,
+    transcriber=None,
+    on_transcript=None,
+    on_warning=None,
+    on_error=None,
+    on_status=None,
+) -> None:
+    """Install a coordinator through its supported bindings constructor."""
+    app._batch = BatchCoordinator(
+        BatchCoordinatorBindings(
+            transcriber=app._transcriber if transcriber is None else transcriber,
+            on_transcript=(
+                app._record_transcript if on_transcript is None else on_transcript
+            ),
+            on_warning=app._warn_transcript if on_warning is None else on_warning,
+            on_error=app._show_error if on_error is None else on_error,
+            post_to_ui=app._post_to_ui,
+            cfg=app._cfg,
+            mic_muted=lambda: app._mic_muted,
+            sys_muted=lambda: app._sys_muted,
+            rotation_guard=lambda: app._capture_busy,
+            on_status=app._set_status if on_status is None else on_status,
+        )
+    )
+
+
+@pytest.mark.parametrize("command", [CommandName.STOP, CommandName.DISCARD])
+def test_admitted_tui_terminal_callback_does_not_self_wait(command) -> None:
+    """Coordinator-admitted TUI terminal callbacks finish without re-entry."""
+    app = ScarecrowApp(sys_audio=False)
+    teardown_calls: list[bool] = []
+
+    def cleanup(_app, *, include_ui: bool = False, discard: bool = False) -> None:
+        teardown_calls.append(discard)
+
+    runtime = app._runtime_owner
+    app._runtime_capture._operation_callbacks["start"] = lambda _payload: None
+    assert runtime.dispatch(RuntimeCommand(CommandName.START)).ok
+
+    with patch.object(shutdown, "_cleanup_after_exit_impl", cleanup):
+        handle = runtime.dispatch_operation(
+            RuntimeCommand(command),
+            operation_id=f"test-tui-{command.value}",
+            deadline=0.5,
+        )
+        outcome = handle.wait(0.5)
+
+    assert outcome.ok
+    assert teardown_calls == [command is CommandName.DISCARD]
+    runtime.shutdown()
+
+
+async def test_admitted_tui_callback_runs_on_textual_loop() -> None:
+    """Lifecycle admission must marshal TUI effects back to Textual's loop."""
+    app = ScarecrowApp(sys_audio=False)
+    observed: dict[str, object] = {}
+
+    def start(_payload: object) -> str:
+        observed["thread"] = threading.get_ident()
+        observed["loop"] = asyncio.get_running_loop()
+        return "session"
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._runtime_capture._operation_callbacks["start"] = start
+        app._runtime_capture._operation_callbacks["stop"] = lambda: None
+
+        handle = app._runtime_owner.dispatch_operation(
+            RuntimeCommand(CommandName.START),
+            operation_id="test-tui-affinity-start",
+            deadline=0.5,
+        )
+        outcome = await asyncio.to_thread(handle.wait, 0.5)
+        assert outcome.ok
+        assert observed["thread"] == app._thread_id
+        assert observed["loop"] is app._loop
+
+        stop = await asyncio.to_thread(
+            app._runtime_owner.dispatch,
+            RuntimeCommand(CommandName.STOP),
+        )
+        assert stop.ok
+        app._runtime_owner.shutdown()
+
+
 # ---------------------------------------------------------------------------
 # 6. Shutdown messages appear in the live log
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_shutdown_writes_shutting_down_message(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -132,8 +226,8 @@ async def test_shutdown_summary_contains_metrics() -> None:
         assert "42" in app._shutdown_summary
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_start_recording_unwinds_recorder_when_recorder_start_fails(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -155,8 +249,8 @@ async def test_start_recording_unwinds_recorder_when_recorder_start_fails(
 
         mock_recorder.stop.assert_called_once()
         mock_session.finalize.assert_called_once()
-        assert app._audio_recorder is None
-        assert app._session is None
+        assert app._runtime_capture.resource_view.mic is None
+        assert app._runtime_capture.resource_view.session is None
         assert app.state is AppState.IDLE
 
 
@@ -185,8 +279,8 @@ async def test_flush_final_batch_writes_to_transcript_file(tmp_path: Path) -> No
     async with ScarecrowApp(transcriber=transcriber, cfg=cfg).run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause(delay=0.2)
-        app._session = real_session
-        app._audio_recorder = mock_recorder
+        app._runtime_capture.update_resources(session=real_session)
+        app._runtime_capture.update_resources(mic=mock_recorder)
         app.state = AppState.RECORDING
 
         app._stop_recording()
@@ -220,8 +314,8 @@ async def test_flush_final_batch_disables_async_callback_path(tmp_path: Path) ->
     async with ScarecrowApp(transcriber=transcriber, cfg=cfg).run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause(delay=0.2)
-        app._session = real_session
-        app._audio_recorder = mock_recorder
+        app._runtime_capture.update_resources(session=real_session)
+        app._runtime_capture.update_resources(mic=mock_recorder)
         app.state = AppState.RECORDING
 
         app._stop_recording()
@@ -251,8 +345,8 @@ def test_ctrl_c_cleanup_after_exit_flushes_and_finalizes(tmp_path: Path) -> None
 
     cfg = Config(DEFAULT_RECORDINGS_DIR=tmp_path, OBSIDIAN_VAULT_DIR=None)
     app = ScarecrowApp(transcriber=mock_transcriber, cfg=cfg)
-    app._audio_recorder = mock_recorder
-    app._session = real_session
+    app._runtime_capture.update_resources(mic=mock_recorder)
+    app._runtime_capture.update_resources(session=real_session)
     app._reactive_state = AppState.RECORDING
 
     app.cleanup_after_exit()
@@ -262,7 +356,7 @@ def test_ctrl_c_cleanup_after_exit_flushes_and_finalizes(tmp_path: Path) -> None
     assert any("ctrl c text" in t for t in texts)
     mock_recorder.stop.assert_called_once()
     mock_transcriber.shutdown.assert_called_once_with(timeout=5)
-    assert app._session is None
+    assert app._runtime_capture.resource_view.session is None
 
 
 def test_cleanup_after_exit_is_idempotent_for_normal_quit() -> None:
@@ -298,25 +392,26 @@ def test_cleanup_after_exit_step_order_and_no_swallowed_errors(tmp_path: Path) -
 
     cfg = Config(DEFAULT_RECORDINGS_DIR=tmp_path, OBSIDIAN_VAULT_DIR=None)
     app = ScarecrowApp(transcriber=mock_transcriber, cfg=cfg)
-    app._audio_recorder = mock_recorder
-    app._session = real_session
+    app._runtime_capture.update_resources(mic=mock_recorder)
+    app._runtime_capture.update_resources(session=real_session)
     app._reactive_state = AppState.RECORDING
 
     order: list[str] = []
     step_names = [
-        "_cleanup_pause_timers",
-        "_cleanup_stop_recorder",
-        "_cleanup_flush_audio",
-        "_cleanup_clear_recorder",
-        "_cleanup_shutdown_executor",
-        "_cleanup_shutdown_transcriber",
-        "_cleanup_session_metrics",
-        "_cleanup_session_end_header",
-        "_cleanup_session_finalize",
-        "_cleanup_reset_state",
+        "cleanup_pause_timers",
+        "cleanup_stop_recorder",
+        "cleanup_flush_audio",
+        "cleanup_clear_recorder",
+        "cleanup_shutdown_executor",
+        "cleanup_shutdown_transcriber",
+        "cleanup_session_metrics",
+        "cleanup_session_end_header",
+        "cleanup_session_finalize",
+        "cleanup_reset_state",
     ]
+    patches = []
     for step_name in step_names:
-        original_step = getattr(app, step_name)
+        original_step = getattr(shutdown, step_name)
 
         def make_wrapper(name=step_name, fn=original_step):
             def wrapper(*args, **kwargs):
@@ -325,9 +420,12 @@ def test_cleanup_after_exit_step_order_and_no_swallowed_errors(tmp_path: Path) -
 
             return wrapper
 
-        setattr(app, step_name, make_wrapper())  # type: ignore[method-assign]
+        patches.append(patch.object(shutdown, step_name, make_wrapper()))
 
-    with patch("scarecrow.app.log") as mock_log:
+    with contextlib.ExitStack() as stack:
+        for patcher in patches:
+            stack.enter_context(patcher)
+        mock_log = stack.enter_context(patch("scarecrow.app.log"))
         app.cleanup_after_exit()
 
     assert order == step_names, (
@@ -349,74 +447,6 @@ def test_cleanup_after_exit_step_order_and_no_swallowed_errors(tmp_path: Path) -
 # Task 2.3 (CR-2 / D3; INV-1 + INV-4): mic-independent sys lifecycle —
 # _cleanup_stop_recorder must not skip sys teardown when mic is absent
 # ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# Audit gap: _wait_for_batch_workers must not block forever
-# ---------------------------------------------------------------------------
-
-
-async def test_wait_for_batch_workers_survives_timeout() -> None:
-    """_wait_for_batch_workers must log and continue if a future times out."""
-    from concurrent.futures import Future
-    from concurrent.futures import TimeoutError as FuturesTimeoutError
-
-    hung_future: Future[str | None] = Future()
-    hung_future.result = MagicMock(side_effect=FuturesTimeoutError())  # type: ignore[method-assign]
-
-    async with _app().run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause()
-        app._batch._batch_futures = {hung_future}
-        app._batch._executor = MagicMock()
-
-        completed, captured = app._batch.wait_for_workers()
-
-        assert completed is False
-        assert captured == []
-        assert app._batch._batch_futures == set()
-        # Executor must NOT be destroyed on timeout — shutdown(wait=False) leaves
-        # the old thread alive; creating a new executor would give two threads
-        # hitting the Metal Device concurrently (SIGSEGV).
-        assert app._batch._executor is not None
-        assert app._batch._ignore_batch_results is True
-
-
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
-async def test_stop_recording_skips_final_flush_after_batch_timeout(
-    mock_session_cls, mock_recorder_cls
-) -> None:
-    """A timed-out worker must not block shutdown by re-entering batch transcription."""
-    from concurrent.futures import Future
-    from concurrent.futures import TimeoutError as FuturesTimeoutError
-
-    mock_recorder = _mock_recorder()
-    mock_recorder.drain_buffer.return_value = np.zeros(16000)
-    mock_recorder_cls.return_value = mock_recorder
-
-    mock_session = MagicMock()
-    mock_session_cls.return_value = mock_session
-
-    hung_future: Future[str | None] = Future()
-    hung_future.result = MagicMock(side_effect=FuturesTimeoutError())  # type: ignore[method-assign]
-
-    transcriber = _mock_transcriber()
-
-    async with ScarecrowApp(transcriber=transcriber).run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause(delay=0.2)
-        app._audio_recorder = mock_recorder
-        app._session = mock_session
-        app._batch._batch_futures = {hung_future}
-        app._batch._executor = MagicMock()
-        app.state = AppState.RECORDING
-
-        app._stop_recording()
-        await pilot.pause()
-
-    transcriber.transcribe_batch.assert_not_called()
-    mock_session.finalize.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
@@ -459,8 +489,8 @@ def test_wait_for_batch_workers_captures_completed_text(tmp_path: Path) -> None:
 
     cfg = Config(DEFAULT_RECORDINGS_DIR=tmp_path, OBSIDIAN_VAULT_DIR=None)
     app = ScarecrowApp(transcriber=transcriber, cfg=cfg)
-    app._audio_recorder = mock_recorder
-    app._session = real_session
+    app._runtime_capture.update_resources(mic=mock_recorder)
+    app._runtime_capture.update_resources(session=real_session)
     app._reactive_state = AppState.RECORDING
 
     app._batch.submit("mic", np.zeros(16000), 30)
@@ -476,7 +506,7 @@ def test_wait_for_batch_workers_captures_completed_text(tmp_path: Path) -> None:
     ]
     assert matching[0]["source"] == "mic"
     assert matching[0]["elapsed"] == 30
-    assert app._session is None
+    assert app._runtime_capture.resource_view.session is None
 
 
 # ---------------------------------------------------------------------------
@@ -516,15 +546,15 @@ def test_cleanup_handles_keyboard_interrupt_during_batch_wait(tmp_path: Path) ->
     mock_transcriber = _mock_transcriber()
 
     app = ScarecrowApp(transcriber=mock_transcriber)
-    app._audio_recorder = mock_recorder
-    app._session = real_session
+    app._runtime_capture.update_resources(mic=mock_recorder)
+    app._runtime_capture.update_resources(session=real_session)
     app._reactive_state = AppState.RECORDING
 
-    with patch.object(app._batch, "wait_for_workers", side_effect=KeyboardInterrupt):
+    with patch.object(app._batch, "shutdown_flush", side_effect=KeyboardInterrupt):
         app.cleanup_after_exit()
 
     # Session must be finalized (set to None) despite the KeyboardInterrupt
-    assert app._session is None
+    assert app._runtime_capture.resource_view.session is None
     assert real_session.transcript_path.exists()
 
 
@@ -541,10 +571,14 @@ def test_flush_final_batch_skips_retries(tmp_path: Path) -> None:
     mock_transcriber.transcribe_batch.return_value = "final text"
 
     app = ScarecrowApp(transcriber=mock_transcriber)
-    app._audio_recorder = mock_recorder
-    app._session = None
+    app._runtime_capture.update_resources(mic=mock_recorder)
+    app._runtime_capture.update_resources(session=None)
 
-    app._batch.flush_final(app._audio_recorder, app._sys_capture, include_ui=False)
+    app._batch.flush_final(
+        app._runtime_capture.resource_view.mic,
+        app._runtime_capture.resource_view.system,
+        include_ui=False,
+    )
 
     call_kwargs = mock_transcriber.transcribe_batch.call_args
     assert call_kwargs.kwargs.get("max_retries") == 0, (
@@ -560,12 +594,8 @@ def test_flush_final_batch_skips_retries(tmp_path: Path) -> None:
 def test_circuit_breaker_stops_batch_submission() -> None:
     """submit() must return False after repeated failures.
 
-    Patches the coordinator's own bindings (app._batch._bindings.on_warning/
-    on_status), not the app-level _warn_transcript/_set_status methods:
-    BatchCoordinatorBindings captures those callables ONCE at ScarecrowApp
-    construction time, so a post-construction method-assign on the app
-    instance is never observed by the coordinator (a real DI-timing
-    consequence of the Phase 3 extraction, not an oversight).
+    Rebuilds the coordinator through its supported bindings constructor so
+    callbacks are injected at construction time.
     """
     mock_transcriber = _mock_transcriber()
     mock_transcriber.consecutive_failures = 3  # at or above threshold
@@ -574,14 +604,17 @@ def test_circuit_breaker_stops_batch_submission() -> None:
     app._reactive_state = AppState.RECORDING
 
     warned: list[str] = []
-    app._batch._bindings.on_warning = lambda msg: warned.append(msg)  # type: ignore[method-assign]
-    app._batch._bindings.on_status = lambda msg, **kw: None  # type: ignore[method-assign]
+    _replace_batch_bindings(
+        app,
+        on_warning=lambda msg: warned.append(msg),
+        on_status=lambda *_args, **_kwargs: None,
+    )
 
     audio = np.zeros(16000, dtype=np.float32)
     result = app._batch.submit("mic", audio, 0)
 
     assert result is False
-    assert app._batch._circuit_breaker_shown is True
+    assert app._batch.snapshot.loss.breaker_skips == 1
     assert len(warned) == 1
     assert "Transcription unavailable" in warned[0]
 
@@ -597,8 +630,8 @@ def test_cleanup_after_exit_uses_timeout_for_transcriber_shutdown() -> None:
 
     app = ScarecrowApp(transcriber=mock_transcriber)
     app._reactive_state = AppState.RECORDING
-    app._audio_recorder = _mock_recorder()
-    app._session = MagicMock()
+    app._runtime_capture.update_resources(mic=_mock_recorder())
+    app._runtime_capture.update_resources(session=MagicMock())
 
     app.cleanup_after_exit()
 
@@ -612,19 +645,17 @@ def test_cleanup_after_exit_uses_timeout_for_transcriber_shutdown() -> None:
 
 def test_cleanup_after_exit_shuts_down_batch_executor() -> None:
     """cleanup_after_exit must shut down the batch executor even without timeout."""
-    mock_executor = MagicMock()
     mock_transcriber = _mock_transcriber()
 
     app = ScarecrowApp(transcriber=mock_transcriber)
     app._reactive_state = AppState.RECORDING
-    app._audio_recorder = _mock_recorder()
-    app._session = MagicMock()
-    app._batch._executor = mock_executor
+    app._runtime_capture.update_resources(mic=_mock_recorder())
+    app._runtime_capture.update_resources(session=MagicMock())
 
-    app.cleanup_after_exit()
+    with patch.object(app._batch, "shutdown", wraps=app._batch.shutdown) as shutdown:
+        app.cleanup_after_exit()
 
-    mock_executor.shutdown.assert_called_once_with(wait=True, cancel_futures=True)
-    assert app._batch._executor is None
+    shutdown.assert_called_once_with(wait=True, grace_seconds=10.0)
 
 
 # ---------------------------------------------------------------------------
@@ -632,34 +663,43 @@ def test_cleanup_after_exit_shuts_down_batch_executor() -> None:
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_flush_does_not_lose_audio_when_batch_busy(
     mock_session_cls, mock_recorder_cls
 ) -> None:
     """_handle_flush must NOT drain the mic buffer when the mic slot is in-flight."""
-    from concurrent.futures import Future
-
     mock_rec = _mock_recorder()
     mock_recorder_cls.return_value = mock_rec
     mock_session_cls.return_value = MagicMock()
 
     transcriber = _mock_transcriber()
+    started = threading.Event()
+    release = threading.Event()
 
-    async with _app(with_transcriber=True).run_test() as pilot:
+    def blocking_transcribe(*_args, **_kwargs):
+        started.set()
+        release.wait(timeout=2)
+        return ""
+
+    transcriber.transcribe_batch.side_effect = blocking_transcribe
+
+    app = ScarecrowApp(transcriber=transcriber, sys_audio=False)
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        app._audio_recorder = mock_rec
-        app._transcriber = transcriber
+        app._runtime_capture.update_resources(mic=mock_rec)
         app.state = AppState.RECORDING
 
-        # Signal mic is busy via the per-source future (_reap_source_future checks this)
-        inflight: Future[str | None] = Future()
-        app._batch._mic_future = inflight
+        assert app._batch.submit("mic", np.ones(4, dtype=np.float32), 0)
+        assert started.wait(timeout=2)
 
         app._handle_flush()
         await pilot.pause()
 
         mock_rec.drain_buffer.assert_not_called()
+        release.set()
+        await pilot.pause()
 
 
 async def test_flush_noop_when_not_recording() -> None:
@@ -668,7 +708,7 @@ async def test_flush_noop_when_not_recording() -> None:
 
     async with _app().run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        app._audio_recorder = mock_rec
+        app._runtime_capture.update_resources(mic=mock_rec)
         app.state = AppState.IDLE
 
         app._handle_flush()
@@ -677,8 +717,8 @@ async def test_flush_noop_when_not_recording() -> None:
         mock_rec.drain_buffer.assert_not_called()
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_flush_does_not_block_event_loop(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -693,35 +733,39 @@ async def test_flush_does_not_block_event_loop(
     mock_recorder_cls.return_value = mock_rec
     mock_session_cls.return_value = MagicMock()
 
-    async with _app(with_transcriber=True).run_test() as pilot:
+    transcriber = _mock_transcriber()
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking_transcribe(*_args, **_kwargs):
+        started.set()
+        release.wait(timeout=2)
+        return ""
+
+    transcriber.transcribe_batch.side_effect = blocking_transcribe
+    app = ScarecrowApp(transcriber=transcriber, sys_audio=False)
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        app._audio_recorder = mock_rec
+        app._runtime_capture.update_resources(mic=mock_rec)
         app.state = AppState.RECORDING
 
-        # Mock future: done()=False so post-flush reapers skip it; .result() tracks
-        # whether _handle_flush itself blocked on the future (it must not).
-        mock_future = MagicMock()
-        mock_future.done.return_value = False
-        mock_executor = MagicMock()
-        mock_executor.submit.return_value = mock_future
-
-        app._batch._executor = mock_executor
-
+        started_at = asyncio.get_running_loop().time()
         app._handle_flush()
+        elapsed = asyncio.get_running_loop().time() - started_at
+
+        assert elapsed < 0.5
+        assert started.wait(timeout=2)
+        release.set()
         await pilot.pause()
 
-        mock_executor.submit.assert_called_once()
-        mock_future.result.assert_not_called()
 
-
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_flush_sys_failure_surfaces_warning(
     mock_session_cls, mock_recorder_cls
 ) -> None:
     """/flush sys transcription failure must surface a warning via _warn_transcript."""
-    from concurrent.futures import ThreadPoolExecutor
-
     mock_rec = _mock_recorder()
     mock_recorder_cls.return_value = mock_rec
     mock_session_cls.return_value = MagicMock()
@@ -738,47 +782,25 @@ async def test_flush_sys_failure_surfaces_warning(
         [1.0] * 10,
     )
 
-    async with _app(with_transcriber=True).run_test() as pilot:
+    app = ScarecrowApp(transcriber=failing_transcriber)
+    app._preflight_check = lambda: True  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        app._audio_recorder = mock_rec
-        app._transcriber = failing_transcriber
-        # BatchCoordinatorBindings captures the transcriber ONCE at
-        # ScarecrowApp construction — a post-construction swap of
-        # app._transcriber alone is never observed by the coordinator, so
-        # the binding must be updated too.
-        app._batch._bindings.transcriber = failing_transcriber
-        app._sys_capture = sys_capture
+        app._runtime_capture.update_resources(mic=mock_rec)
+        app._runtime_capture.update_resources(system=sys_capture)
         app.state = AppState.RECORDING
 
         warned: list[str] = []
-        # Same DI-timing note: on_warning/on_status are captured once at
-        # construction, so patch the coordinator's own bindings rather than
-        # the app-level _warn_transcript/_set_status methods.
-        app._batch._bindings.on_warning = lambda msg: warned.append(msg)  # type: ignore[method-assign]
-        app._batch._bindings.on_status = lambda msg, **kw: None  # type: ignore[method-assign]
-
-        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-flush")
-        app._batch._executor = executor
+        _replace_batch_bindings(app, on_warning=lambda msg: warned.append(msg))
 
         app._handle_flush()
-
-        sys_future = app._batch._sys_future
-        assert sys_future is not None, "Expected sys future to be submitted"
-        import contextlib
-
-        with contextlib.suppress(RuntimeError):
-            sys_future.result(timeout=5)
-
-        # Reaping the done future surfaces the error via on_warning
-        app._batch._reap_source_future("sys")
         await pilot.pause()
+        app._batch.reap()
 
         assert warned, "Expected a warning about transcription failure; got none"
         assert any(
             "GPU OOM" in w or "transcription failed" in w.lower() for w in warned
         ), f"Expected failure warning containing 'GPU OOM'; got: {warned}"
-
-        executor.shutdown(wait=True, cancel_futures=True)
 
 
 # ---------------------------------------------------------------------------
@@ -787,29 +809,24 @@ async def test_flush_sys_failure_surfaces_warning(
 
 
 def test_ignore_batch_results_set_before_wait() -> None:
-    """_ignore_batch_results must be True by the time _wait_for_batch_workers runs.
-
-    If the flag is set after the wait, a late callback from a worker can still
-    call _post_to_ui and duplicate text already captured from the future result.
-    """
-    flag_at_call_time: list[bool] = []
-
-    def fake_wait():
-        flag_at_call_time.append(app._batch._ignore_batch_results)
-        return (True, [])
-
-    # Use a ready transcriber so cleanup_after_exit doesn't short-circuit
+    """Shutdown fences late public result delivery before waiting."""
+    late_results: list[str] = []
     app = ScarecrowApp(transcriber=_mock_transcriber())
-    app._batch._ignore_batch_results = False
-    app._batch.wait_for_workers = fake_wait  # type: ignore[method-assign]
-
-    app.cleanup_after_exit()
-
-    assert flag_at_call_time, "_wait_for_batch_workers was never called"
-    assert flag_at_call_time[0] is True, (
-        "_ignore_batch_results was False when _wait_for_batch_workers ran; "
-        "late callbacks can still duplicate text"
+    _replace_batch_bindings(
+        app,
+        on_transcript=lambda text, *args, **kwargs: late_results.append(text),
     )
+
+    def fake_shutdown_flush(*args, **kwargs):
+        del args, kwargs
+        app._batch.set_ignore_results(True)
+        app._batch.on_result("late result", 0)
+        return True
+
+    with patch.object(app._batch, "shutdown_flush", side_effect=fake_shutdown_flush):
+        app.cleanup_after_exit()
+
+    assert late_results == []
 
 
 # ---------------------------------------------------------------------------
@@ -829,15 +846,17 @@ def test_flush_final_batch_handles_transcription_error() -> None:
     transcriber.transcribe_batch.side_effect = RuntimeError("GPU OOM")
 
     app = ScarecrowApp(transcriber=transcriber)
-    app._audio_recorder = mock_recorder
+    app._runtime_capture.update_resources(mic=mock_recorder)
 
     errors: list[str] = []
-    # on_error is captured once at construction — patch the coordinator's
-    # own binding rather than the app-level _show_error method.
-    app._batch._bindings.on_error = lambda msg: errors.append(msg)  # type: ignore[method-assign]
+    _replace_batch_bindings(app, on_error=lambda msg: errors.append(msg))
 
     # Must not raise
-    app._batch.flush_final(app._audio_recorder, app._sys_capture, include_ui=True)
+    app._batch.flush_final(
+        app._runtime_capture.resource_view.mic,
+        app._runtime_capture.resource_view.system,
+        include_ui=True,
+    )
 
     assert len(errors) == 1
     assert "GPU OOM" in errors[0]
@@ -855,15 +874,17 @@ def test_flush_final_batch_handles_sys_transcription_error() -> None:
     transcriber.transcribe_batch.side_effect = RuntimeError("GPU OOM")
 
     app = ScarecrowApp(transcriber=transcriber)
-    app._sys_capture = sys_capture
+    app._runtime_capture.update_resources(system=sys_capture)
 
     errors: list[str] = []
-    # on_error is captured once at construction — patch the coordinator's
-    # own binding rather than the app-level _show_error method.
-    app._batch._bindings.on_error = lambda msg: errors.append(msg)  # type: ignore[method-assign]
+    _replace_batch_bindings(app, on_error=lambda msg: errors.append(msg))
 
     # Must not raise
-    app._batch.flush_final(app._audio_recorder, app._sys_capture, include_ui=True)
+    app._batch.flush_final(
+        app._runtime_capture.resource_view.mic,
+        app._runtime_capture.resource_view.system,
+        include_ui=True,
+    )
 
     assert len(errors) == 1
     assert "GPU OOM" in errors[0]
@@ -1084,8 +1105,8 @@ def test_in_flight_sys_result_keeps_source_and_elapsed(tmp_path: Path) -> None:
 
     cfg = Config(DEFAULT_RECORDINGS_DIR=tmp_path, OBSIDIAN_VAULT_DIR=None)
     app = ScarecrowApp(transcriber=transcriber, cfg=cfg)
-    app._audio_recorder = mock_recorder
-    app._session = real_session
+    app._runtime_capture.update_resources(mic=mock_recorder)
+    app._runtime_capture.update_resources(session=real_session)
     app._reactive_state = AppState.RECORDING
 
     app._batch.submit("sys", np.zeros(16000), 42)
@@ -1120,8 +1141,8 @@ def test_already_recorded_future_not_written_twice(tmp_path: Path) -> None:
 
     cfg = Config(DEFAULT_RECORDINGS_DIR=tmp_path, OBSIDIAN_VAULT_DIR=None)
     app = ScarecrowApp(transcriber=transcriber, cfg=cfg)
-    app._audio_recorder = mock_recorder
-    app._session = real_session
+    app._runtime_capture.update_resources(mic=mock_recorder)
+    app._runtime_capture.update_resources(session=real_session)
     app._reactive_state = AppState.RECORDING
 
     app._batch.submit("mic", np.zeros(16000), 10)
@@ -1178,10 +1199,10 @@ async def test_execute_discard_quit_reports_failure_when_relocation_fails(
     app._preflight_check = lambda: False  # type: ignore[method-assign]
 
     async with app.run_test() as pilot:
-        app._session = real_session
+        app._runtime_capture.update_resources(session=real_session)
         app._reactive_state = AppState.RECORDING
 
-        app._execute_discard_quit()
+        shutdown.execute_discard_quit(app)
         with contextlib.suppress(WorkerCancelled):
             await pilot.app.workers.wait_for_complete()
         await pilot.pause()
@@ -1222,10 +1243,10 @@ async def test_execute_discard_quit_sets_discard_mode_on_success(
     app._preflight_check = lambda: False  # type: ignore[method-assign]
 
     async with app.run_test() as pilot:
-        app._session = real_session
+        app._runtime_capture.update_resources(session=real_session)
         app._reactive_state = AppState.RECORDING
 
-        app._execute_discard_quit()
+        shutdown.execute_discard_quit(app)
         with contextlib.suppress(WorkerCancelled):
             await pilot.app.workers.wait_for_complete()
         await pilot.pause()
@@ -1255,10 +1276,10 @@ async def test_execute_discard_quit_releases_active_marker_on_success(
     app._preflight_check = lambda: False  # type: ignore[method-assign]
 
     async with app.run_test() as pilot:
-        app._session = real_session
+        app._runtime_capture.update_resources(session=real_session)
         app._reactive_state = AppState.RECORDING
 
-        app._execute_discard_quit()
+        shutdown.execute_discard_quit(app)
         with contextlib.suppress(WorkerCancelled):
             await pilot.app.workers.wait_for_complete()
         await pilot.pause()
@@ -1296,10 +1317,10 @@ async def test_execute_discard_quit_relocation_failure_keeps_marker_live(
     app._preflight_check = lambda: False  # type: ignore[method-assign]
 
     async with app.run_test() as pilot:
-        app._session = real_session
+        app._runtime_capture.update_resources(session=real_session)
         app._reactive_state = AppState.RECORDING
 
-        app._execute_discard_quit()
+        shutdown.execute_discard_quit(app)
         with contextlib.suppress(WorkerCancelled):
             await pilot.app.workers.wait_for_complete()
         await pilot.pause()

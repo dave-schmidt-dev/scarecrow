@@ -58,7 +58,7 @@ async def test_mic_audio_produces_mic_transcript() -> None:
 
         event = await _wait_for_event(
             pilot,
-            app._session.transcript_path,
+            app._runtime_capture.resource_view.session.transcript_path,
             _is_transcript("mic"),
             timeout=_POSITIVE_TIMEOUT,
         )
@@ -71,13 +71,13 @@ async def test_mic_audio_produces_mic_transcript() -> None:
 async def test_sys_audio_produces_sys_transcript() -> None:
     """A sys-audio-only burst produces a sys transcript, correctly labeled."""
     async with _functional_app(sys_audio=True) as (app, pilot):
-        assert app._sys_capture is not None
+        assert app._runtime_capture.resource_view.system is not None
         _inject_sys_burst(app, amplitude=_SYS_AMPLITUDE)
         app._on_vad_poll()
 
         event = await _wait_for_event(
             pilot,
-            app._session.transcript_path,
+            app._runtime_capture.resource_view.session.transcript_path,
             _is_transcript("sys"),
             timeout=_POSITIVE_TIMEOUT,
         )
@@ -104,13 +104,13 @@ async def test_mic_and_sys_labeled_independently() -> None:
 
         mic_event = await _wait_for_event(
             pilot,
-            app._session.transcript_path,
+            app._runtime_capture.resource_view.session.transcript_path,
             _is_transcript("mic"),
             timeout=_POSITIVE_TIMEOUT,
         )
         sys_event = await _wait_for_event(
             pilot,
-            app._session.transcript_path,
+            app._runtime_capture.resource_view.session.transcript_path,
             _is_transcript("sys"),
             timeout=_POSITIVE_TIMEOUT,
         )
@@ -135,7 +135,7 @@ async def test_muted_mic_produces_no_transcript() -> None:
 
         event = await _wait_for_event(
             pilot,
-            app._session.transcript_path,
+            app._runtime_capture.resource_view.session.transcript_path,
             _is_transcript("mic"),
             timeout=_NEGATIVE_TIMEOUT,
         )
@@ -153,7 +153,7 @@ async def test_paused_recording_produces_no_transcript() -> None:
 
         event = await _wait_for_event(
             pilot,
-            app._session.transcript_path,
+            app._runtime_capture.resource_view.session.transcript_path,
             _is_transcript("mic"),
             timeout=_NEGATIVE_TIMEOUT,
         )
@@ -171,7 +171,7 @@ async def test_hallucination_fragment_filtered() -> None:
 
         event = await _wait_for_event(
             pilot,
-            app._session.transcript_path,
+            app._runtime_capture.resource_view.session.transcript_path,
             _is_transcript(),
             timeout=_NEGATIVE_TIMEOUT,
         )
@@ -213,7 +213,7 @@ async def test_near_silent_mic_skipped() -> None:
 
         event = await _wait_for_event(
             pilot,
-            app._session.transcript_path,
+            app._runtime_capture.resource_view.session.transcript_path,
             _is_transcript(),
             timeout=_NEGATIVE_TIMEOUT,
         )
@@ -227,14 +227,14 @@ async def test_aec_dead_routes_to_raw_and_transcribes() -> None:
     routing still transcribes. Tests routing (CR-3), not bug #25's
     raw-recorder starvation."""
     async with _functional_app() as (app, pilot):
-        assert app._stt_mic_source() is app._audio_recorder
+        assert app._stt_mic_source() is app._runtime_capture.resource_view.mic
 
         _inject_mic_burst(app, amplitude=_MIC_AMPLITUDE)
         app._on_vad_poll()
 
         event = await _wait_for_event(
             pilot,
-            app._session.transcript_path,
+            app._runtime_capture.resource_view.session.transcript_path,
             _is_transcript("mic"),
             timeout=_POSITIVE_TIMEOUT,
         )

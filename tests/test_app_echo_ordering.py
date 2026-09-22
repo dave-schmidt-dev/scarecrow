@@ -17,12 +17,15 @@ scheme depends on.
 
 from __future__ import annotations
 
-from concurrent.futures import Future
+import threading
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 
+from scarecrow import capture_rotation
 from scarecrow.app import AppState, ScarecrowApp
+from scarecrow.batch_jobs import BatchCoordinatorBindings
+from scarecrow.batching import BatchCoordinator
 from tests.helpers import _mock_recorder, _mock_sys_capture, _sys_app
 
 # ---------------------------------------------------------------------------
@@ -31,21 +34,37 @@ from tests.helpers import _mock_recorder, _mock_sys_capture, _sys_app
 
 
 def _track_submit_order(app: ScarecrowApp) -> list[str]:
-    """Monkeypatch app._batch.submit to record submit order.
-
-    Mirrors the wrap pattern in tests/test_app_vad_events.py (~143-150):
-    delegates to the original implementation so real submission still
-    happens, but records the source first.
-    """
+    """Inject a supported observer that records public submission order."""
     submit_order: list[str] = []
-    original_submit = app._batch.submit
-
-    def track_submit(source, audio, elapsed):
-        submit_order.append(source)
-        return original_submit(source, audio, elapsed)
-
-    app._batch.submit = track_submit  # type: ignore[method-assign]
+    app._batch = BatchCoordinator(
+        BatchCoordinatorBindings(
+            transcriber=app._transcriber,
+            on_transcript=app._record_transcript,
+            on_warning=app._warn_transcript,
+            on_error=app._show_error,
+            post_to_ui=app._post_to_ui,
+            cfg=app._cfg,
+            mic_muted=lambda: app._mic_muted,
+            sys_muted=lambda: app._sys_muted,
+            rotation_guard=lambda: app._capture_busy,
+            on_status=app._set_status,
+            on_submit=lambda source, _audio, _elapsed: submit_order.append(source),
+        )
+    )
     return submit_order
+
+
+def _hold_mic_submission(app: ScarecrowApp) -> threading.Event:
+    """Create a real in-flight mic job through the public submit operation."""
+    release = threading.Event()
+    assert app._transcriber is not None
+    app._transcriber.transcribe_batch.side_effect = lambda *_args, **_kwargs: (
+        release.wait(2.0) or ""
+    )
+    audio = np.ones(4000, dtype=np.float32)
+    assert app._batch.submit("mic", audio, 0) is True
+    assert app._batch.snapshot.mic_busy is True
+    return release
 
 
 # ---------------------------------------------------------------------------
@@ -53,9 +72,9 @@ def _track_submit_order(app: ScarecrowApp) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_rotate_segment_submits_sys_before_mic(
     mock_session, mock_rec, mock_sac
 ) -> None:
@@ -93,7 +112,7 @@ async def test_rotate_segment_submits_sys_before_mic(
 
         submit_order = _track_submit_order(app)
 
-        app._rotate_segment()
+        capture_rotation.rotate_segment(app)
         await pilot.pause()
 
         assert submit_order == ["sys", "mic"], (
@@ -106,9 +125,9 @@ async def test_rotate_segment_submits_sys_before_mic(
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_pause_submits_sys_before_mic(mock_session, mock_rec, mock_sac) -> None:
     """action_pause's force-flush must submit the sys batch before the mic
     batch. drain_to_silence returns None for both sources so the only
@@ -160,18 +179,17 @@ async def test_pause_submits_sys_before_mic(mock_session, mock_rec, mock_sac) ->
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_pause_still_submits_sys_when_mic_slot_busy(
     mock_session, mock_rec, mock_sac
 ) -> None:
     """Pause-drop regression.
 
-    Pre-fix, both the mic and sys force-flush blocks gated on the SHARED
-    ``_batch_futures`` set (``_reap_batch_futures()`` + ``if not
-    self._batch_futures:``). An in-flight MIC future therefore made the
-    shared-set check see "busy" and the SYS buffer was silently discarded —
+    Pre-fix, both the mic and sys force-flush blocks gated on shared
+    coordinator state. An in-flight MIC job therefore made the shared-set
+    check see "busy" and the SYS buffer was silently discarded —
     even though only the mic slot was actually busy. The fix gates each
     source on its OWN per-source busy check (``_submit_batch_transcription``
     -> ``_reap_source_future(source)``), so a busy mic slot must no longer
@@ -206,15 +224,10 @@ async def test_pause_still_submits_sys_when_mic_slot_busy(
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         assert app.state is AppState.RECORDING
 
-        # Simulate a genuinely busy mic slot: an in-flight (not-done) future
-        # tracked both per-source (_batch._mic_future) and in the coordinator's
-        # shared set (_batch._batch_futures) — exactly the state a real
-        # in-flight mic batch would leave behind.
-        busy_future: Future = Future()
-        app._batch._mic_future = busy_future
-        app._batch._batch_futures.add(busy_future)
-
         submit_order = _track_submit_order(app)
+        # Simulate a genuinely busy mic slot through a real public submission.
+        release = _hold_mic_submission(app)
+        submit_order.clear()
 
         app.action_pause()
         await pilot.pause()
@@ -226,37 +239,32 @@ async def test_pause_still_submits_sys_when_mic_slot_busy(
         mock_sys.drain_buffer_with_energies.assert_called()
         # A NEW sys future must have been created (submission actually
         # succeeded, not just attempted).
-        assert (
-            app._batch._sys_future is not None
-            and app._batch._sys_future is not busy_future
-        )
+        assert app._batch.snapshot.sys_busy is True
         # Mic's slot was busy, so submit()'s per-source guard must have
-        # skipped the (attempted) mic resubmission — the busy future must
-        # still be the one tracked as _mic_future.
-        assert app._batch._mic_future is busy_future, (
+        # skipped the (attempted) mic resubmission.
+        assert app._batch.snapshot.mic_busy is True, (
             "Busy mic slot must be left untouched (no resubmission) while "
             "the sys buffer still gets submitted"
         )
 
         # Clean up the still-pending future so teardown doesn't warn/hang.
-        busy_future.set_result("")
-        app._batch._reap_source_future("mic")
+        release.set()
+        app._batch.shutdown(wait=True)
 
 
 # ---------------------------------------------------------------------------
 # 6. Executor single-worker guard — MOVED to tests/test_batching.py
 # (test_ensure_executor_is_single_worker) as a Phase 3 coordinator-internal
-# concern. The executor now lives entirely on BatchCoordinator; app.py has
-# no remaining surface to assert against beyond app._batch._ensure_executor(),
-# which is exactly what the coordinator-level test already covers.
+# concern. The executor now lives entirely on BatchCoordinator; the
+# coordinator-level test covers executor construction directly.
 # ---------------------------------------------------------------------------
 # 7. Steady-state VAD poll — sys submitted before mic
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_vad_poll_submits_sys_before_mic(
     mock_session, mock_rec, mock_sac
 ) -> None:
@@ -280,12 +288,9 @@ async def test_vad_poll_submits_sys_before_mic(
         assert app.state is AppState.RECORDING
 
         # Pause the real VAD poll timer so it doesn't race with our manual
-        # tick, and clear any futures a timer-triggered call left behind
-        # (mirrors tests/test_app_vad_events.py's ~143-150 wrap pattern).
+        # tick.
         if app._batch_timer is not None:
             app._batch_timer.pause()
-        app._batch._mic_future = None
-        app._batch._sys_future = None
 
         # Both sources have silence-boundary audio ready this tick.
         mock_recorder.drain_to_silence.return_value = (
@@ -313,9 +318,9 @@ async def test_vad_poll_submits_sys_before_mic(
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_handle_flush_submits_sys_before_mic(
     mock_session, mock_rec, mock_sac
 ) -> None:
@@ -365,9 +370,9 @@ async def test_handle_flush_submits_sys_before_mic(
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_rotate_segment_reap_busy_mic_slot_during_rotation(
     mock_session, mock_rec, mock_sac
 ) -> None:
@@ -413,36 +418,33 @@ async def test_rotate_segment_reap_busy_mic_slot_during_rotation(
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         assert app.state is AppState.RECORDING
 
-        # Simulate a genuinely busy mic slot going into rotation.
-        busy_future: Future = Future()
-        app._batch._mic_future = busy_future
-        app._batch._batch_futures.add(busy_future)
-
         submit_order = _track_submit_order(app)
+        # Simulate a genuinely busy mic slot through a real public submission.
+        release = _hold_mic_submission(app)
+        submit_order.clear()
 
-        assert app._rotation_pending is False
-        app._rotate_segment()
+        assert app._capture_busy is False
+        capture_rotation.rotate_segment(app)
         await pilot.pause()
 
-        assert app._rotation_pending is True, (
+        assert app._capture_busy is True, (
             "_rotate_segment must set _rotation_pending unconditionally, "
             "even with a busy mic slot"
         )
-        assert submit_order == ["sys", "mic"], (
-            "_rotate_segment must still attempt sys before mic at the call "
-            f"site even when the mic slot is busy; got {submit_order}"
+        assert submit_order == ["sys"], (
+            "_rotate_segment must preserve sys-before-mic ordering and skip "
+            f"the busy mic slot; got {submit_order}"
         )
         mock_recorder.drain_buffer_with_energies.assert_called_once()
-        assert app._batch._mic_future is busy_future, (
+        assert app._batch.snapshot.mic_busy is True, (
             "Busy mic future must be left untouched by rotation's "
             "per-source reap — the freshly drained mic buffer is dropped, "
             "not queued"
         )
-        assert (
-            app._batch._sys_future is not None
-            and app._batch._sys_future is not busy_future
-        ), "Sys slot is free, so rotation must still submit a new sys future"
+        assert app._batch.snapshot.sys_busy is True, (
+            "Sys slot is free, so rotation must still submit a new sys future"
+        )
 
         # Clean up the still-pending future so teardown doesn't warn/hang.
-        busy_future.set_result("")
-        app._batch._reap_source_future("mic")
+        release.set()
+        app._batch.shutdown(wait=True)

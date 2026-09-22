@@ -34,6 +34,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from scarecrow import capture
 from scarecrow.app import AppState
 from tests.functional_harness import (
     _MIC_AMPLITUDE,
@@ -60,19 +61,19 @@ async def _drive_rotation_to_completion(app, pilot) -> tuple[int, int]:
     Returns ``(start_segment, end_segment)``.
     """
     start_segment = app._current_segment
-    assert app._rotation_pending is False
+    assert app._capture_busy is False
 
     app._elapsed = app._cfg.SEGMENT_DURATION_SECONDS
-    app._check_segment_boundary()  # -> _rotate_segment() internally, same as _tick()
-    assert app._rotation_pending is True, "_rotate_segment did not arm"
+    capture._check_segment_boundary(app)  # same entry point used by _tick()
+    assert app._capture_busy is True, "rotation did not arm"
 
     steps = int(_ROTATION_BOUND_SECONDS / _ROTATION_POLL_DELAY)
     for _ in range(steps):
         await pilot.pause(delay=_ROTATION_POLL_DELAY)
-        if not app._rotation_pending:
+        if not app._capture_busy:
             break
 
-    assert app._rotation_pending is False, (
+    assert app._capture_busy is False, (
         f"Rotation did not resolve within {_ROTATION_BOUND_SECONDS}s"
     )
     assert app._current_segment == start_segment + 1, (
@@ -101,12 +102,12 @@ async def test_segment_rotation_transcript_spans_boundary_no_loss(
             # --- Pre-rotation utterance: drain it BEFORE rotating so the
             # rotation's own boundary_drain has nothing left to hard-flush,
             # keeping the pre/post transcript counts unambiguous.
-            old_recorder = app._audio_recorder
+            old_recorder = app._runtime_capture.resource_view.mic
             _inject_mic_burst(app, amplitude=_MIC_AMPLITUDE)
             app._on_vad_poll()
             pre_event = await _wait_for_event(
                 pilot,
-                app._session.transcript_path,
+                app._runtime_capture.resource_view.session.transcript_path,
                 _is_transcript("mic"),
                 timeout=_POSITIVE_TIMEOUT,
             )
@@ -119,17 +120,19 @@ async def test_segment_rotation_transcript_spans_boundary_no_loss(
             )
 
             # --- The rebuilt recorder must be a NEW fake (proves the D.2
-            # scarecrow.capture.AudioRecorder patch took effect: if rotation
-            # had rebuilt through an unpatched real AudioRecorder, its real
+            # segment recorder seam took effect: if rotation had rebuilt
+            # through an unpatched real AudioRecorder, its real
             # .start() would have run and the InputStream spy below would
             # have recorded a call).
-            assert app._audio_recorder is not None
-            assert app._audio_recorder is not old_recorder, (
+            assert app._runtime_capture.resource_view.mic is not None
+            assert app._runtime_capture.resource_view.mic is not old_recorder, (
                 "Rotation did not swap in a new recorder"
             )
-            assert isinstance(app._audio_recorder.start, MagicMock), (
+            assert isinstance(
+                app._runtime_capture.resource_view.mic.start, MagicMock
+            ), (
                 "Rebuilt recorder is not the harness fake — "
-                "scarecrow.capture.AudioRecorder patch did not take effect"
+                "segment recorder seam did not take effect"
             )
 
             # --- Post-rotation utterance, distinguishable content, on the
@@ -147,7 +150,7 @@ async def test_segment_rotation_transcript_spans_boundary_no_loss(
             app._on_vad_poll()
             post_event = await _wait_for_event(
                 pilot,
-                app._session.transcript_path,
+                app._runtime_capture.resource_view.session.transcript_path,
                 _is_sys_text_transcript,
                 timeout=_POSITIVE_TIMEOUT,
             )
@@ -163,7 +166,7 @@ async def test_segment_rotation_transcript_spans_boundary_no_loss(
 
     # --- Whole-transcript integrity: exactly the events we expect, in the
     # right order relative to the boundary, no loss or duplication.
-    events = _read_jsonl(app._session.transcript_path)
+    events = _read_jsonl(app._runtime_capture.resource_view.session.transcript_path)
     transcripts = [e for e in events if e["type"] == "transcript"]
     boundaries = [e for e in events if e["type"] == "segment_boundary"]
 

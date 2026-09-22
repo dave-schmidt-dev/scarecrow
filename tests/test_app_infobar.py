@@ -19,7 +19,7 @@ from tests.helpers import _app, _mock_recorder
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.app.AudioRecorder")
+@patch("scarecrow.capture_factories.app_recorder_factory")
 async def test_mounting_app_never_writes_to_real_recordings(mock_recorder) -> None:
     """Regression: mounting the app must not create a session in ~/recordings.
 
@@ -39,8 +39,10 @@ async def test_mounting_app_never_writes_to_real_recordings(mock_recorder) -> No
     async with _app(with_transcriber=True).run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause(delay=0.1)
-        assert app._session is not None  # on_mount auto-started a session
-        session_dir = app._session.session_dir.resolve()
+        assert app._runtime_capture.resource_view.session is not None, (
+            "on_mount auto-started a session"
+        )
+        session_dir = app._runtime_capture.resource_view.session.session_dir.resolve()
         assert real not in session_dir.parents
         assert config.config.DEFAULT_RECORDINGS_DIR.resolve() in session_dir.parents
 
@@ -147,7 +149,7 @@ async def test_tick_does_not_decrement_batch_countdown() -> None:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         app._batch_countdown = 10
         app._recording_start_time = None
-        app._audio_recorder = None
+        app._runtime_capture.update_resources(mic=None)
         app._tick()
         assert app._batch_countdown == 10
 
@@ -294,8 +296,8 @@ async def test_sync_info_bar_wires_app_state_through_method() -> None:
         app._mic_muted = True
         app._sys_muted = True
         app._daemon_busy_count = 6
-        app._audio_recorder = MagicMock(peak_level=0.42)
-        app._sys_capture = MagicMock(rms_level=0.24)
+        app._runtime_capture.update_resources(mic=MagicMock(peak_level=0.42))
+        app._runtime_capture.update_resources(system=MagicMock(rms_level=0.24))
 
         app._sync_info_bar()
 

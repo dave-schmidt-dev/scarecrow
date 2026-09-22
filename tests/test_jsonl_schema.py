@@ -121,7 +121,7 @@ async def test_transcript_event_schema(tmp_path: Path) -> None:
     app = ScarecrowApp()
     async with app.run_test() as pilot:
         await pilot.pause()
-        app._session = session
+        app._runtime_capture.update_resources(session=session)
         app._elapsed = 42
         app._record_transcript("hello world", batch_elapsed=42, include_ui=False)
     session.finalize()
@@ -151,7 +151,7 @@ async def test_note_event_schema(tmp_path: Path) -> None:
     app = ScarecrowApp()
     async with app.run_test() as pilot:
         await pilot.pause()
-        app._session = session
+        app._runtime_capture.update_resources(session=session)
         input_widget = app.query_one("#note-input", Input)
         input_widget.value = "/task do something"
         app._submit_note()
@@ -180,7 +180,7 @@ async def test_warning_event_schema(tmp_path: Path) -> None:
     app = ScarecrowApp()
     async with app.run_test() as pilot:
         await pilot.pause()
-        app._session = session
+        app._runtime_capture.update_resources(session=session)
         app._warn_transcript("Audio overflow detected")
     session.finalize()
 
@@ -200,6 +200,7 @@ async def test_warning_event_schema(tmp_path: Path) -> None:
 async def test_pause_event_schema(tmp_path: Path) -> None:
     """pause event emitted by action_pause must have all required fields."""
     from scarecrow.app import AppState, ScarecrowApp
+    from scarecrow.runtime_protocol import CommandName, RuntimeCommand
     from scarecrow.session import Session
 
     session = Session(base_dir=tmp_path)
@@ -214,10 +215,17 @@ async def test_pause_event_schema(tmp_path: Path) -> None:
     app = ScarecrowApp()
     async with app.run_test() as pilot:
         await pilot.pause()
-        app._session = session
-        app._audio_recorder = mock_rec
+        app._runtime_capture.update_resources(session=session)
+        app._runtime_capture.update_resources(mic=mock_rec)
         app._elapsed = 75
-        app.state = AppState.RECORDING
+
+        def start_for_schema(_payload: object) -> None:
+            app.state = AppState.RECORDING
+
+        app._runtime_capture._operation_callbacks["start"] = start_for_schema
+        assert app._runtime_owner.dispatch(
+            RuntimeCommand(CommandName.START), inline=True
+        ).ok
         app.action_pause()
     session.finalize()
 
@@ -237,6 +245,7 @@ async def test_pause_event_schema(tmp_path: Path) -> None:
 async def test_resume_event_schema(tmp_path: Path) -> None:
     """resume event (PAUSED->RECORDING toggle) must have all required fields."""
     from scarecrow.app import AppState, ScarecrowApp
+    from scarecrow.runtime_protocol import CommandName, RuntimeCommand
     from scarecrow.session import Session
 
     session = Session(base_dir=tmp_path)
@@ -248,11 +257,19 @@ async def test_resume_event_schema(tmp_path: Path) -> None:
     app = ScarecrowApp()
     async with app.run_test() as pilot:
         await pilot.pause()
-        app._session = session
-        app._audio_recorder = mock_rec
+        app._runtime_capture.update_resources(session=session)
+        app._runtime_capture.update_resources(mic=mock_rec)
         app._elapsed = 80
-        app.state = AppState.PAUSED
-        app.action_pause()  # toggles PAUSED → RECORDING, emits resume event
+
+        def start_for_schema(_payload: object) -> None:
+            app.state = AppState.RECORDING
+
+        app._runtime_capture._operation_callbacks["start"] = start_for_schema
+        assert app._runtime_owner.dispatch(
+            RuntimeCommand(CommandName.START), inline=True
+        ).ok
+        app.action_pause()  # RECORDING → PAUSED
+        app.action_pause()  # PAUSED → RECORDING, emits resume event
     session.finalize()
 
     events = _read_jsonl(session.transcript_path)

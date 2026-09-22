@@ -111,7 +111,7 @@ async def test_note_submission_when_idle() -> None:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        app._session = None
+        app._runtime_capture.update_resources(session=None)
         input_widget = app.query_one("#note-input", Input)
         input_widget.value = "no session note"
 
@@ -134,7 +134,7 @@ async def test_note_submission_writes_to_session(tmp_path: Path) -> None:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        app._session = real_session
+        app._runtime_capture.update_resources(session=real_session)
         input_widget = app.query_one("#note-input", Input)
         input_widget.value = "/task save this note"
 
@@ -175,8 +175,8 @@ async def test_enter_submits_note() -> None:
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_note_counts_increment(mock_session_cls, mock_recorder_cls) -> None:
     """_note_counts must track counts per type after each submission."""
     mock_recorder_cls.return_value = _mock_recorder()
@@ -204,8 +204,8 @@ async def test_note_counts_increment(mock_session_cls, mock_recorder_cls) -> Non
         assert app._note_counts["TASK"] == 1
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_note_display_shows_task_and_note_counts(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -245,7 +245,7 @@ async def test_note_event_has_timestamp_and_elapsed(tmp_path: Path) -> None:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        app._session = real_session
+        app._runtime_capture.update_resources(session=real_session)
         app._elapsed = 55
         input_widget = app.query_one("#note-input", Input)
         input_widget.value = "note with timestamp"
@@ -278,7 +278,7 @@ async def test_speakers_command_writes_speakers_note(tmp_path: Path) -> None:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        app._session = real_session
+        app._runtime_capture.update_resources(session=real_session)
         input_widget = app.query_one("#note-input", Input)
         input_widget.value = "/sp mic:Dave sys:Mike,Justin"
 
@@ -311,8 +311,8 @@ async def test_speakers_command_shows_confirmation() -> None:
         assert "Dave" in overlay_text
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_mn_command_sets_pending_name(
     mock_session_cls, mock_recorder_cls
 ) -> None:
@@ -385,9 +385,9 @@ async def test_mn_finalize_rename_moves_dir_only_after_durable_close() -> None:
         async with app.run_test() as pilot:
             await pilot.pause(delay=0.3)
             assert app.state is AppState.RECORDING
-            session = app._session
-            mic_recorder = app._audio_recorder
-            sys_capture = app._sys_capture
+            session = app._runtime_capture.resource_view.session
+            mic_recorder = app._runtime_capture.resource_view.mic
+            sys_capture = app._runtime_capture.resource_view.system
             assert session is not None
             assert mic_recorder is not None
             assert sys_capture is not None
@@ -525,7 +525,7 @@ async def test_bare_t_emits_zero_content_task_event(tmp_path: Path) -> None:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        app._session = real_session
+        app._runtime_capture.update_resources(session=real_session)
         input_widget = app.query_one("#note-input", Input)
         input_widget.value = "/t"
 
@@ -550,7 +550,7 @@ async def test_bare_task_emits_zero_content_task_event(tmp_path: Path) -> None:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        app._session = real_session
+        app._runtime_capture.update_resources(session=real_session)
         input_widget = app.query_one("#note-input", Input)
         input_widget.value = "/task"
 
@@ -574,7 +574,7 @@ async def test_bare_c_emits_zero_content_context_event(tmp_path: Path) -> None:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        app._session = real_session
+        app._runtime_capture.update_resources(session=real_session)
         input_widget = app.query_one("#note-input", Input)
         input_widget.value = "/c"
 
@@ -616,7 +616,7 @@ async def test_t_with_text_unchanged(tmp_path: Path) -> None:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        app._session = real_session
+        app._runtime_capture.update_resources(session=real_session)
         input_widget = app.query_one("#note-input", Input)
         input_widget.value = "/t follow up on budget"
 
@@ -691,7 +691,7 @@ async def test_bare_sp_with_match_prefills_input_and_does_not_write_note(
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        app._session = real_session
+        app._runtime_capture.update_resources(session=real_session)
         app._cfg.DEFAULT_RECORDINGS_DIR = tmp_path
         input_widget = app.query_one("#note-input", Input)
         input_widget.value = "/sp"
@@ -727,7 +727,7 @@ async def test_bare_sp_no_match_clears_input_and_does_not_prefill(
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        app._session = real_session
+        app._runtime_capture.update_resources(session=real_session)
         app._cfg.DEFAULT_RECORDINGS_DIR = tmp_path
         input_widget = app.query_one("#note-input", Input)
         input_widget.value = "/sp"
@@ -774,7 +774,7 @@ async def test_bare_sp_second_enter_commits_speakers_note(tmp_path: Path) -> Non
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        app._session = real_session
+        app._runtime_capture.update_resources(session=real_session)
         app._cfg.DEFAULT_RECORDINGS_DIR = tmp_path
         input_widget = app.query_one("#note-input", Input)
 
@@ -832,7 +832,7 @@ async def test_bare_sp_speakers_json_multiword_round_trips_end_to_end(
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        app._session = real_session
+        app._runtime_capture.update_resources(session=real_session)
         app._cfg.DEFAULT_RECORDINGS_DIR = tmp_path
         input_widget = app.query_one("#note-input", Input)
 
@@ -861,7 +861,7 @@ async def test_bare_sp_no_session_does_not_crash(tmp_path: Path) -> None:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        app._session = None
+        app._runtime_capture.update_resources(session=None)
         input_widget = app.query_one("#note-input", Input)
         input_widget.value = "/sp"
 

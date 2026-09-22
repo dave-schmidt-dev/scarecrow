@@ -112,13 +112,13 @@ async def test_pause_mid_utterance_then_resume_both_panes() -> None:
 
         pre_pause_mic = await _wait_for_event(
             pilot,
-            app._session.transcript_path,
+            app._runtime_capture.resource_view.session.transcript_path,
             _is_transcript("mic"),
             timeout=_POSITIVE_TIMEOUT,
         )
         pre_pause_sys = await _wait_for_event(
             pilot,
-            app._session.transcript_path,
+            app._runtime_capture.resource_view.session.transcript_path,
             _is_transcript("sys"),
             timeout=_POSITIVE_TIMEOUT,
         )
@@ -144,14 +144,14 @@ async def test_pause_mid_utterance_then_resume_both_panes() -> None:
 
         mic_events = await _wait_for_transcript_count(
             pilot,
-            app._session.transcript_path,
+            app._runtime_capture.resource_view.session.transcript_path,
             "mic",
             count=2,
             timeout=_POSITIVE_TIMEOUT,
         )
         sys_events = await _wait_for_transcript_count(
             pilot,
-            app._session.transcript_path,
+            app._runtime_capture.resource_view.session.transcript_path,
             "sys",
             count=2,
             timeout=_POSITIVE_TIMEOUT,

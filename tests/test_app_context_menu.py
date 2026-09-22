@@ -31,9 +31,9 @@ def _option_list_ids(option_list: OptionList) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_infobar_click_mic_region_toggles_mute(
     mock_session, mock_rec, mock_sac
 ) -> None:
@@ -57,9 +57,9 @@ async def test_infobar_click_mic_region_toggles_mute(
         assert app._mic_muted is True
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_infobar_click_sys_region_toggles_mute(
     mock_session, mock_rec, mock_sac
 ) -> None:
@@ -86,9 +86,9 @@ async def test_infobar_click_sys_region_toggles_mute(
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_mute_mic_writes_transcript_event(
     mock_session, mock_rec, mock_sac
 ) -> None:
@@ -114,9 +114,9 @@ async def test_mute_mic_writes_transcript_event(
         assert len(mute_calls) == 1
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_unmute_sys_writes_transcript_event(
     mock_session, mock_rec, mock_sac
 ) -> None:
@@ -142,9 +142,9 @@ async def test_unmute_sys_writes_transcript_event(
         assert len(unmute_calls) == 1
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_launch_flag_mute_writes_transcript_event(
     mock_session, mock_rec, mock_sac
 ) -> None:
@@ -171,9 +171,9 @@ async def test_launch_flag_mute_writes_transcript_event(
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_context_menu_toggle_mute_mic(mock_session, mock_rec, mock_sac) -> None:
     """Context menu 'toggle_mute' for mic calls action_mute_mic."""
     mock_sac.return_value = _mock_sys_capture()
@@ -189,9 +189,9 @@ async def test_context_menu_toggle_mute_mic(mock_session, mock_rec, mock_sac) ->
         assert app._mic_muted is True
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_context_menu_toggle_mute_sys(mock_session, mock_rec, mock_sac) -> None:
     """Context menu 'toggle_mute' for sys calls action_mute_sys."""
     mock_sac.return_value = _mock_sys_capture()
@@ -207,9 +207,9 @@ async def test_context_menu_toggle_mute_sys(mock_session, mock_rec, mock_sac) ->
         assert app._sys_muted is True
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_context_menu_vad_presets_mic(mock_session, mock_rec, mock_sac) -> None:
     """Each VAD preset mutates the correct mic config fields."""
     mock_sac.return_value = _mock_sys_capture()
@@ -227,9 +227,9 @@ async def test_context_menu_vad_presets_mic(mock_session, mock_rec, mock_sac) ->
             assert gain == app._cfg.MIC_GAIN
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_context_menu_vad_presets_sys(mock_session, mock_rec, mock_sac) -> None:
     """Each VAD preset mutates the correct sys config fields."""
     mock_sac.return_value = _mock_sys_capture()
@@ -247,9 +247,9 @@ async def test_context_menu_vad_presets_sys(mock_session, mock_rec, mock_sac) ->
             assert gain == app._cfg.SYS_GAIN
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_context_menu_dismiss_no_action(mock_session, mock_rec, mock_sac) -> None:
     """Dismissing the context menu (None result) does nothing."""
     mock_sac.return_value = _mock_sys_capture()
@@ -266,9 +266,9 @@ async def test_context_menu_dismiss_no_action(mock_session, mock_rec, mock_sac) 
         assert app._mic_muted is False
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_context_menu_push_select_dismiss(
     mock_session, mock_rec, mock_sac
 ) -> None:
@@ -302,9 +302,9 @@ async def test_context_menu_push_select_dismiss(
         )
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_context_menu_escape_dismiss(mock_session, mock_rec, mock_sac) -> None:
     """Pressing Escape dismisses the context menu without action."""
     mock_sac.return_value = _mock_sys_capture()
@@ -328,9 +328,9 @@ async def test_context_menu_escape_dismiss(mock_session, mock_rec, mock_sac) -> 
         assert app._mic_muted is False  # no action taken
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_click_inputs_chip_opens_menu(mock_session, mock_rec, mock_sac) -> None:
     """Left-click on the `[⚙ Inputs]` chip opens the combined context menu.
 
@@ -357,9 +357,9 @@ async def test_click_inputs_chip_opens_menu(mock_session, mock_rec, mock_sac) ->
         )
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_right_click_is_noop(mock_session, mock_rec, mock_sac) -> None:
     """Right-click is a silent no-op; menu is reached via the Inputs chip or Ctrl+V.
 
@@ -385,9 +385,9 @@ async def test_right_click_is_noop(mock_session, mock_rec, mock_sac) -> None:
         )
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_middle_click_mic_region_ignored(
     mock_session, mock_rec, mock_sac
 ) -> None:
@@ -435,13 +435,13 @@ def test_ctrl_v_binding_label_advertises_menu() -> None:
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_handle_context_menu_dispatches_input_device(
     mock_session, mock_rec, mock_sac
 ) -> None:
-    """Selecting 'input_device:7' calls _switch_input_device(7)."""
+    """Selecting 'input_device:7' routes through the supported device helper."""
     mock_sac.return_value = _mock_sys_capture()
     mock_rec.return_value = _mock_recorder()
     mock_session.return_value = MagicMock()
@@ -452,6 +452,6 @@ async def test_handle_context_menu_dispatches_input_device(
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         assert app.state is AppState.RECORDING
 
-        with patch.object(app, "_switch_input_device") as mock_switch:
+        with patch("scarecrow.devices._switch_input_device_for_app") as mock_switch:
             app._handle_context_menu("input_device:7")
-        mock_switch.assert_called_once_with(7)
+        mock_switch.assert_called_once_with(app, 7)

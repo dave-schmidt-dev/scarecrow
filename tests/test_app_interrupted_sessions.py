@@ -378,8 +378,8 @@ def test_check_reports_count_when_several(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.app.AudioRecorder")
-@patch("scarecrow.app.Session")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
 async def test_on_mount_surfaces_interrupted_session(
     mock_session_cls, mock_recorder_cls, tmp_path: Path
 ) -> None:

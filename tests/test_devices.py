@@ -71,7 +71,7 @@ def test_start_input_device_resolves_name_before_opening():
     recorder.pause.assert_called_once()
 
 
-@patch("scarecrow.devices.AudioRecorder")
+@patch("scarecrow.capture_factories.device_recorder_factory")
 def test_switch_input_device_waits_stops_builds_and_starts(mock_rec_cls):
     old = _mock_recorder()
     new = _mock_recorder()
@@ -97,7 +97,7 @@ def test_switch_input_device_waits_stops_builds_and_starts(mock_rec_cls):
     assert result.mic_recorder is new
 
 
-@patch("scarecrow.devices.AudioRecorder")
+@patch("scarecrow.capture_factories.device_recorder_factory")
 def test_switch_input_device_can_return_unstarted_recorder(mock_rec_cls):
     old = _mock_recorder()
     new = _mock_recorder()

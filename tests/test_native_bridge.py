@@ -410,7 +410,10 @@ def test_stop_in_flight_rejects_commands_and_decisions_but_pongs() -> None:
         assert by_id["duplicate"]["command"] == "stop"
         assert by_id["decision"]["command"] == "decision"
         assert by_id["heartbeat"]["type"] == "pong"
-        assert runtime.commands == ["start", "stop"]
+        # The bridge admits ordinary commands through dispatch_operation;
+        # only the dedicated stop-finalization path calls the synchronous
+        # coordinator dispatch hook.
+        assert runtime.commands == ["stop"]
 
         capture.allow_close.set()
         stop = recv_until(client, lambda frame: frame.get("request_id") == "stop")

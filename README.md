@@ -781,7 +781,9 @@ scarecrow/
   audio_plane.py        # far-sink tee wiring, aggregate gap accounting, device-topology identity (from app.py)
   audio_tap.py          # macOS Process Tap API — system audio capture + mic+tap AEC aggregate
   audio_util.py         # shared audio finalize (resample) + ChunkBuffer VAD-drain buffer
-  batching.py           # BatchCoordinator: VAD batch drain/submit/reap orchestration (from app.py)
+  batch_policy.py       # VAD windows, speech gates, and circuit-breaker policy
+  batch_jobs.py         # single-worker executor, FIFO futures, result/loss ordering
+  batching.py           # narrow BatchCoordinator construction facade
   capture.py            # builds mic recorder + sys capture per segment and across rotation (from app.py)
   config.py             # constants and default configuration (VAD, summarizer, session settings)
   devices.py            # audio-device enumeration, input-device switching, device-refresh (from app.py)

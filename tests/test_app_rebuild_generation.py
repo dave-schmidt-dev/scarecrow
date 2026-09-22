@@ -1,4 +1,4 @@
-"""A.1a — rebuild generation/epoch guard (hermetic).
+"""Lifecycle-lease stale-result coverage for migrated rebuilds.
 
 ``scarecrow/app.py`` dispatches rebuild teardown+rebuild work off the
 Textual event loop via ``_run_teardown_off_loop`` at 5 call sites
@@ -9,27 +9,24 @@ builds a fresh audio resource, then a
 late ``_done`` — fired after state moved on (another rebuild started, or the
 user quit) — would install a stale resource.
 
-``_rebuild_generation`` is a monotonic counter bumped at every dispatch site
-and at quit *intent* (``action_quit``/``action_quick_quit``, the instant the
-0.3s teardown timer is armed — NOT inside ``_deferred_quit``). Each
-dispatched worker snapshots the generation at dispatch time; the on-loop
-completion installs the built resource only if the snapshot still matches —
-otherwise the install is a no-op (A.1b, a later task, handles discarding the
-built-but-not-installed resource itself).
+Migrated device/AEC workers instead receive an immutable
+``RuntimeCoordinator`` operation token. Expiring that lease, including on a
+quit path, must reject installation and close every prepared resource.
 
-These tests drive ``_recover_aec_if_dead``'s REAL ``_done``/``_err``
-closures (the simplest one-liner install of the dispatch sites) via a monkeypatched
-``_run_teardown_off_loop`` that runs the worker body inline and lets the test
-inject a generation-bumping action between "worker computed its result" and
-"on-loop install runs" — the exact race window the guard exists to close.
+The legacy generation tests remain only for rotation/terminal compatibility;
+the two migrated AEC stale-race tests below exercise the lifecycle seam.
 """
 
 from __future__ import annotations
 
-import types
 from unittest.mock import MagicMock, patch
 
 from scarecrow.app import AppState, ScarecrowApp
+from scarecrow.capture_devices import (
+    DeviceRebuildTransaction,
+    PreparedDeviceResources,
+)
+from scarecrow.capture_lifecycle import OperationKind, _dispatch_rebuild_operation
 from tests.helpers import _app, _mock_recorder
 
 
@@ -59,47 +56,25 @@ def _prime_dead_aec_app(app: ScarecrowApp) -> MagicMock:
     Tier 2 must transfer an existing aggregate handle; a missing AEC is a
     deliberate degraded state and no longer creates a fresh aggregate.
     """
-    app._audio_recorder = _mock_recorder()
+    app._runtime_capture.update_resources(mic=_mock_recorder())
     dead_aec = _mock_aec(is_alive=False)
     dead_aec.restart_stream.side_effect = RuntimeError("no aggregate")
     dead_aec.detach_mic_tap_handle.return_value = object()
-    app._aec_capture = dead_aec
+    app._runtime_capture.update_resources(aec=dead_aec)
     app._mic_muted = False
-    app._rotation_pending = False
-    app._last_aec_recovery_time = 0.0
-    app._last_aec_full_rebuild_time = 0.0
+    app._capture_busy = False
+    app._aec_policy.last_recovery_time = 0.0
+    app._aec_policy.last_full_rebuild_time = 0.0
     app._aec_started_at = 0.0
     app.state = AppState.RECORDING
     return dead_aec
 
 
-def _install_racing_teardown(app: ScarecrowApp, inject) -> None:
-    """Monkeypatch ``_run_teardown_off_loop`` to run ``blocking_fn`` inline,
-    call ``inject()`` (simulating whatever lands during the real in-flight
-    worker's window), THEN run the on-loop completion — reproducing the
-    exact race the generation guard exists to close, without any real
-    threading.
-    """
-
-    def _sync(self, blocking_fn, on_complete, *, on_error=None, discard=None, label=""):
-        try:
-            result = blocking_fn()
-        except Exception as exc:
-            inject()
-            if on_error is not None:
-                on_error(exc)
-        else:
-            inject()
-            on_complete(result)
-
-    app._run_teardown_off_loop = types.MethodType(_sync, app)  # type: ignore[method-assign]
-
-
 async def test_rebuild_generation_field_initialized_to_zero() -> None:
-    """The new field exists and starts at 0 on a fresh app."""
+    """The shared lifecycle generation starts at zero on a fresh app."""
     async with _app().run_test() as pilot:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        assert app._rebuild_generation == 0
+        assert app._runtime_owner.lifecycle.generation == 0
 
 
 async def test_action_quit_bumps_generation_synchronously_at_intent() -> None:
@@ -110,10 +85,10 @@ async def test_action_quit_bumps_generation_synchronously_at_intent() -> None:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        before = app._rebuild_generation
+        before = app._lifecycle_epoch
         with patch.object(app, "_deferred_quit"):
             app.action_quit()
-        assert app._rebuild_generation == before + 1
+        assert app._lifecycle_epoch == before + 1
 
 
 async def test_action_quick_quit_bumps_generation_synchronously_at_intent() -> None:
@@ -121,10 +96,10 @@ async def test_action_quick_quit_bumps_generation_synchronously_at_intent() -> N
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        before = app._rebuild_generation
+        before = app._lifecycle_epoch
         with patch.object(app, "_deferred_quit"):
             app.action_quick_quit()
-        assert app._rebuild_generation == before + 1
+        assert app._lifecycle_epoch == before + 1
 
 
 # ---------------------------------------------------------------------------
@@ -133,11 +108,9 @@ async def test_action_quick_quit_bumps_generation_synchronously_at_intent() -> N
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_stale_generation_skips_aec_recovery_install(mock_aec_cls) -> None:
-    """A fake in-flight aec_recovery worker whose generation is bumped mid-
-    flight (simulating another rebuild dispatch, or quit) must NOT install
-    its freshly-built capture when its _done finally runs."""
+    """An expired AEC lease closes its prepared resource and cannot install."""
     fresh_aec = _mock_aec(is_alive=True)
     mock_aec_cls.return_value = fresh_aec
 
@@ -145,35 +118,33 @@ async def test_stale_generation_skips_aec_recovery_install(mock_aec_cls) -> None
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        _prime_dead_aec_app(app)
-        generation_before = app._rebuild_generation
+        operation_id = "aec-stale-lease"
 
-        # Simulate state moving on WHILE the worker is in flight: another
-        # rebuild dispatch bumps the generation between the worker computing
-        # its result and the on-loop _done running.
-        _install_racing_teardown(
+        def prepare():
+            app._runtime_owner.lifecycle.expire(
+                operation_id, reason="superseded AEC rebuild"
+            )
+            return PreparedDeviceResources(aec_capture=fresh_aec)
+
+        transaction = DeviceRebuildTransaction(prepare=prepare, label="aec stale lease")
+        installed: list[object] = []
+        _dispatch_rebuild_operation(
             app,
-            inject=lambda: setattr(
-                app, "_rebuild_generation", app._rebuild_generation + 1
-            ),
+            OperationKind.AEC_REPLACEMENT,
+            transaction,
+            installed.append,
+            lambda _exc: None,
+            operation_id=operation_id,
+            label="aec stale lease",
         )
+        await pilot.pause(0.1)
 
-        app._recover_aec_if_dead()
-
-        # Dispatch itself bumped once; the injected race bumped again.
-        assert app._rebuild_generation == generation_before + 2
-        # The install must be a no-op: _aec_capture must NOT become the
-        # freshly-built capture (it was forced to None before dispatch and
-        # must stay that way — a real install would set it to fresh_aec).
-        assert app._aec_capture is None
-        assert app._aec_capture is not fresh_aec
-        # Housekeeping (_rotation_pending) must still clear even on the
-        # stale/no-op path — otherwise the app would wedge in "rotation
-        # pending" forever.
-        assert app._rotation_pending is False
+        assert installed == []
+        fresh_aec.stop.assert_called_once()
+        assert transaction.rolled_back
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_matching_generation_installs_normally(mock_aec_cls) -> None:
     """Control: with NO race, the same dispatch installs normally — proves
     the guard doesn't break the ordinary (non-stale) path."""
@@ -184,13 +155,29 @@ async def test_matching_generation_installs_normally(mock_aec_cls) -> None:
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        _prime_dead_aec_app(app)
-        _install_racing_teardown(app, inject=lambda: None)
+        transaction = DeviceRebuildTransaction(
+            prepare=lambda: PreparedDeviceResources(aec_capture=fresh_aec),
+            label="matching AEC lease",
+        )
+        installed: list[object] = []
 
-        app._recover_aec_if_dead()
+        def commit(prepared: object) -> None:
+            transaction.commit()
+            installed.append(prepared)
 
-        assert app._aec_capture is fresh_aec
-        assert app._rotation_pending is False
+        _dispatch_rebuild_operation(
+            app,
+            OperationKind.AEC_REPLACEMENT,
+            transaction,
+            commit,
+            lambda _exc: None,
+            operation_id="aec-matching-lease",
+            label="matching AEC lease",
+        )
+        await pilot.pause(0.1)
+
+        assert installed == [transaction.prepared]
+        assert transaction.committed
 
 
 # ---------------------------------------------------------------------------
@@ -199,14 +186,11 @@ async def test_matching_generation_installs_normally(mock_aec_cls) -> None:
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.app.EchoCancelledCapture")
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_quit_intent_neutralizes_inflight_worker_during_window(
     mock_aec_cls,
 ) -> None:
-    """action_quit landing WHILE a rebuild worker is in flight (the 0.3s
-    quit window) must neutralize that worker's install — action_quit's
-    generation bump happens synchronously at intent, so no timer needs to
-    fire for this to take effect."""
+    """Quit admission expires an in-flight AEC lease and closes its resource."""
     fresh_aec = _mock_aec(is_alive=True)
     mock_aec_cls.return_value = fresh_aec
 
@@ -214,19 +198,27 @@ async def test_quit_intent_neutralizes_inflight_worker_during_window(
         app: ScarecrowApp = pilot.app  # type: ignore[assignment]
         await pilot.pause()
 
-        _prime_dead_aec_app(app)
-        generation_before = app._rebuild_generation
-
+        operation_id = "aec-quit-lease"
         with patch.object(app, "_deferred_quit"):
-            # Quit intent lands mid-flight: after the worker has computed
-            # its result, but before the on-loop _done install runs.
-            _install_racing_teardown(app, inject=app.action_quit)
+            app.action_quit()
 
-            app._recover_aec_if_dead()
+        def prepare():
+            app._runtime_owner.lifecycle.stop_admission(expire_active=True)
+            return PreparedDeviceResources(aec_capture=fresh_aec)
 
-        # aec_recovery's own dispatch bump + action_quit's quit-intent bump.
-        assert app._rebuild_generation == generation_before + 2
-        # The rebuild worker's install must be neutralized.
-        assert app._aec_capture is None
-        assert app._aec_capture is not fresh_aec
-        assert app._rotation_pending is False
+        transaction = DeviceRebuildTransaction(prepare=prepare, label="aec quit lease")
+        installed: list[object] = []
+        _dispatch_rebuild_operation(
+            app,
+            OperationKind.AEC_REPLACEMENT,
+            transaction,
+            installed.append,
+            lambda _exc: None,
+            operation_id=operation_id,
+            label="aec quit lease",
+        )
+        await pilot.pause(0.1)
+
+        assert installed == []
+        fresh_aec.stop.assert_called_once()
+        assert transaction.rolled_back

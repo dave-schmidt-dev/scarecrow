@@ -31,21 +31,17 @@ import logging
 import re
 from pathlib import Path
 
+from scarecrow import capture_aec
 from scarecrow.app import ScarecrowApp
 from tests.helpers import _app
 
 APP_PY = Path(__file__).resolve().parent.parent / "scarecrow" / "app.py"
+CAPTURE_AEC_PY = APP_PY.with_name("capture_aec.py")
 
-# The five reasons that reset the warm-up clock. Cross-checked against the
+# The recovery reasons that reset the warm-up clock. Cross-checked against the
 # source below so adding a start path without naming it here fails loudly
 # rather than emitting an un-analyzable reason string.
-EXPECTED_REASONS = {
-    "cold_start",
-    "recovery",
-    "switch",
-    "refresh",
-    "tier1_restart",
-}
+EXPECTED_REASONS = {"recovery", "tier1_restart"}
 
 # Methods allowed to assign _aec_started_at directly. __init__ sets the
 # 0.0 default (no capture exists yet, so there is nothing to log).
@@ -113,7 +109,7 @@ def test_stamp_reason_strings_match_expected_set() -> None:
     If a start path is added, removed, or renamed, this fails first with a
     clear diff rather than the analysis-side reason set quietly going stale.
     """
-    source = APP_PY.read_text(encoding="utf-8")
+    source = CAPTURE_AEC_PY.read_text(encoding="utf-8")
     found = set(re.findall(r'_stamp_aec_started\(\s*"([a-z0-9_]+)"', source))
 
     assert found == EXPECTED_REASONS, (
@@ -134,10 +130,10 @@ def test_stamp_sets_clock_and_logs_watchdog_schema(caplog, monkeypatch) -> None:
     """
     app: ScarecrowApp = _app()
     app._elapsed = 42
-    monkeypatch.setattr("scarecrow.app.time.monotonic", lambda: 1234.5678)
+    monkeypatch.setattr("scarecrow.capture_aec.time.monotonic", lambda: 1234.5678)
 
-    with caplog.at_level(logging.DEBUG, logger="scarecrow.app"):
-        app._stamp_aec_started("cold_start")
+    with caplog.at_level(logging.DEBUG, logger="scarecrow.capture_aec"):
+        capture_aec.stamp_aec_started(app, "cold_start")
 
     assert app._aec_started_at == 1234.5678
 
@@ -163,12 +159,12 @@ def test_stamp_honors_explicit_at_for_tier1_restart(caplog, monkeypatch) -> None
     """
     app: ScarecrowApp = _app()
     monkeypatch.setattr(
-        "scarecrow.app.time.monotonic",
+        "scarecrow.capture_aec.time.monotonic",
         lambda: pytest_fail_if_called(),
     )
 
-    with caplog.at_level(logging.DEBUG, logger="scarecrow.app"):
-        app._stamp_aec_started("tier1_restart", at=999.25)
+    with caplog.at_level(logging.DEBUG, logger="scarecrow.capture_aec"):
+        capture_aec.stamp_aec_started(app, "tier1_restart", at=999.25)
 
     assert app._aec_started_at == 999.25
     message = next(

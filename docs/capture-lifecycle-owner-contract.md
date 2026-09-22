@@ -2,7 +2,10 @@
 
 ## Status and scope
 
-This is a **future-state contract**, not a description of runtime enforcement.
+This is a **migration contract**. Phase 5 now routes terminal capture close
+through the shared coordinator/executor and gives downstream work a finalized
+artifact boundary; later phases still migrate every capture mutation behind
+that authority.
 The source citations below inventory behavior present today; every statement
 labelled **Required** specifies work for a later implementation batch. Passing
 the static contract tests proves only that this document remains complete. It
@@ -17,20 +20,34 @@ existing separation between `RuntimeCoordinator._dispatch_validated` and
 `ScarecrowHeadlessCaptureOwner` (`scarecrow/native_runtime.py::RuntimeCoordinator._dispatch_validated`,
 `scarecrow/native_runtime.py::ScarecrowHeadlessCaptureOwner`).
 
+## Construction seam
+
+`scarecrow.capture_factories.CaptureFactories` is the typed construction bundle
+for sessions, raw recorders, aggregate-fed system writers, AEC instances, the
+single mic+tap aggregate, batches, and device adapters. It does not own any
+resource or lifecycle state and it does not move construction to another
+thread. The TUI and headless owner both consume the bundle; legacy individual
+factory keyword arguments remain compatibility overlays while callers migrate.
+
+The bundle is the hardware-free test boundary: a test supplies sentinels for
+every constructor and can fail immediately if a default concrete constructor
+is reached. Production defaults are lazy and resolve to the same concrete
+classes and aggregate helpers used before this seam was introduced.
+
 ## Current owner inventory and required disposition
 
 Every current-state claim in this table names its repository source and symbol.
 
 | Operation | Current behavior (inventory, not an enforcement claim) | Required future disposition |
 |---|---|---|
-| Raw-device restart | The TUI watchdog sets `_rotation_pending`, calls `AudioRecorder.restart_stream` off the Textual loop, then clears the flag in callbacks (`scarecrow/app.py::ScarecrowApp._check_device_loss`; `scarecrow/recorder.py::AudioRecorder.restart_stream`). | Admit `raw-device-restart` through the owner with an operation-ID-bound exclusive rebuild lease; commit only after the restarted recorder proves ready. |
-| Discard-quit | The TUI confirmation path dispatches blocking cleanup and later renames/exits (`scarecrow/app.py::ScarecrowApp.action_discard_quit`; `scarecrow/app.py::ScarecrowApp._execute_discard_quit`). The headless executor serializes discard against capture work with `_capture_operation_lock` (`scarecrow/native_runtime.py::ScarecrowHeadlessCaptureOwner.discard`; `scarecrow/native_runtime.py::ScarecrowHeadlessCaptureOwner._discard_locked`). | Admit `discard-quit` as terminal and exclusive; it supersedes rebuild leases, waits only to their deadlines, quarantines unresolved resources, and performs rename only after capture writers are closed. |
-| Cleanup-after-exit | The TUI holds `_shutdown_lock` and runs a fixed step list with per-step exception logging (`scarecrow/app.py::ScarecrowApp.cleanup_after_exit`; `scarecrow/shutdown.py::CLEANUP_STEP_NAMES`). Post-exit processing separately retains and finally releases the active marker (`scarecrow/app.py::ScarecrowApp.post_exit_cleanup`). | Admit `cleanup-after-exit` once, make repeated callers join the same operation, and preserve the required shutdown ordering below. |
-| Rotation | The TUI drains, polls, builds off-loop, validates its generation, then swaps recorder slots (`scarecrow/app.py::ScarecrowApp._rotate_segment`; `scarecrow/app.py::ScarecrowApp._finalize_rotation`; `scarecrow/capture.py::finalize_rotation_worker`). The headless executor performs a synchronous poll-thread equivalent with its own generation check (`scarecrow/native_runtime.py::ScarecrowHeadlessCaptureOwner._rotate_segment`). | Admit `rotation` through the single owner; its boundary write and recorder-slot swap form one commit guarded by the operation lease. |
-| AEC replacement | The TUI removes the live AEC slot, advances its rebuild generation, builds off-loop, and conditionally installs a replacement (`scarecrow/app.py::ScarecrowApp._recover_aec_tier2`). The headless executor separately uses `_rebuild_busy` and replaces on its poll thread (`scarecrow/native_runtime.py::ScarecrowHeadlessCaptureOwner._aec_tier2_replace`). | Admit `aec-replacement` through the owner, keep raw mic as the declared fallback during prepare, and never create another Process Tap or aggregate as fallback. |
-| Device switch | The TUI rebuilds mic/AEC resources and validates a TUI generation (`scarecrow/app.py::ScarecrowApp._switch_input_device`). The headless executor advances its own guard under `_rebuild_busy` and `_capture_operation_lock` (`scarecrow/native_runtime.py::ScarecrowHeadlessCaptureOwner.switch_input`; `scarecrow/native_runtime.py::ScarecrowHeadlessCaptureOwner._prepare_input_switch`). | Admit `device-switch` through the owner; commit the new device identity, segment, and capture slots atomically. |
-| Topology refresh | The TUI compares a self-excluded topology snapshot, stops old streams, refreshes PortAudio, and conditionally installs rebuilt resources (`scarecrow/app.py::ScarecrowApp._sync_audio_devices_if_stale`; `scarecrow/audio_plane.py::AudioPlane.snapshot_device_topology`). | Admit `topology-refresh` through the owner; coalesce equivalent observations and bind the observed topology identity to the operation lease. |
-| Native runtime owner | `RuntimeCoordinator` gates commands and holds a process-local `WriterLease`; the bridge uses `ScarecrowHeadlessCaptureOwner`, while the TUI registers an externally started capture through a migration seam (`scarecrow/native_runtime.py::WriterLease`; `scarecrow/native_runtime.py::RuntimeCoordinator.observe_external_capture`; `scarecrow/native_bridge.py::NativeBridgeServer.__init__`; `scarecrow/app.py::ScarecrowApp.__init__`). | `RuntimeCoordinator` is the sole lifecycle admission, generation, and lease owner for both surfaces. `observe_external_capture` may bridge state during migration but may not mint, mutate, or bypass lifecycle authority. |
+| Raw-device restart | The TUI watchdog sets `_rotation_pending`, calls `AudioRecorder.restart_stream` off the Textual loop, and carries the prepared result through `DeviceRebuildTransaction` (`scarecrow/app.py::ScarecrowApp._check_device_loss`; `scarecrow/capture_devices.py::DeviceRebuildTransaction`). | Admit `raw-device-restart` through the owner with an operation-ID-bound exclusive rebuild lease; commit only after the restarted recorder proves ready. |
+| Discard-quit | The TUI confirmation path dispatches blocking cleanup and later renames/exits (`scarecrow/app.py::ScarecrowApp.action_discard_quit`; `scarecrow/app.py::ScarecrowApp._execute_discard_quit`). The shared executor performs terminal close and discard under coordinator admission (`scarecrow/capture_executor.py::HeadlessCaptureExecutor.discard`). | Admit `discard-quit` as terminal and exclusive; it supersedes rebuild leases, waits only to their deadlines, quarantines unresolved resources, and performs rename only after capture writers are closed. |
+| Cleanup-after-exit | The coordinator admits terminal close and the executor joins repeated stop/discard/shutdown calls (`scarecrow/native_runtime.py::RuntimeCoordinator.dispatch_operation`; `scarecrow/capture_executor.py::CaptureExecutor._run_terminal`). The TUI keeps its fixed step list in `scarecrow/app.py::ScarecrowApp.cleanup_after_exit`; downstream work consumes `scarecrow/pipeline.py::FinalizedArtifact` and releases `.active` after completion. | Keep one terminal operation and preserve the required shutdown ordering below. |
+| Rotation | Both surfaces use the shared prepare/commit/rollback transaction (`scarecrow/capture_rotation.py::RotationTransaction`). The TUI admits the transaction through `RuntimeCoordinator`; the headless executor admits it on the poll thread and waits only there (`scarecrow/app.py::ScarecrowApp._finalize_rotation`; `scarecrow/native_runtime.py::ScarecrowHeadlessCaptureOwner._rotate_segment`). | Keep the boundary write and recorder-slot swap as one commit guarded by the operation lease; stale or failed preparation must tear down every uncommitted replacement. |
+| AEC replacement | Both adapters use the shared handle-transfer effect and replacement transaction (`scarecrow/capture_aec.py::prepare_aec_replacement`; `scarecrow/app.py::ScarecrowApp._recover_aec_tier2`; `scarecrow/native_runtime.py::ScarecrowHeadlessCaptureOwner._aec_tier2_replace`). | Admit `aec-replacement` through the owner, keep raw mic as the declared fallback during prepare, and never create another Process Tap or aggregate as fallback. |
+| Device switch | Both adapters retain their surface-specific preparation but use the shared prepared-resource transaction (`scarecrow/capture_devices.py::DeviceRebuildTransaction`; `scarecrow/app.py::ScarecrowApp._switch_input_device`; `scarecrow/native_runtime.py::ScarecrowHeadlessCaptureOwner.switch_input`). | Admit `device-switch` through the owner; commit the new device identity, segment, and capture slots atomically. |
+| Topology refresh | The TUI compares a self-excluded topology snapshot, stops old streams, refreshes PortAudio, and carries rebuilt resources through `DeviceRebuildTransaction` (`scarecrow/app.py::ScarecrowApp._sync_audio_devices_if_stale`; `scarecrow/capture_devices.py::DeviceRebuildTransaction`; `scarecrow/audio_plane.py::AudioPlane.snapshot_device_topology`). | Admit `topology-refresh` through the owner; coalesce equivalent observations and bind the observed topology identity to the operation lease. |
+| Native runtime owner | `RuntimeCoordinator` gates commands and holds a process-local `WriterLease`; both bridge and TUI supply a `CaptureExecutor` graph (`scarecrow/native_runtime.py::WriterLease`; `scarecrow/native_bridge.py::NativeBridgeServer.__init__`; `scarecrow/app.py::ScarecrowApp.__init__`). | `RuntimeCoordinator` is the sole lifecycle admission, generation, and lease owner for both surfaces. Capture executors perform only owner-admitted resource work. |
 
 ## Required authority model
 
@@ -126,8 +143,9 @@ bounded reaper may retry teardown away from the UI loop; process exit remains
 fail-closed if durable writer closure cannot be proven. Existing bounded waits
 include rotation polling and executor/transcriber shutdown
 (`scarecrow/app.py::ScarecrowApp._poll_rotation_flush`;
-`scarecrow/shutdown.py::shutdown_executor`; `scarecrow/shutdown.py::shutdown_transcriber`),
-but there is no current operation-lease quarantine enforcement.
+`scarecrow/shutdown.py::shutdown_executor`; `scarecrow/shutdown.py::shutdown_transcriber`).
+Terminal close is serialized by the coordinator and executor; unresolved
+lifecycle leases still use the existing bounded quarantine path.
 
 ## Required shutdown and re-entrancy
 
@@ -141,9 +159,10 @@ durable close, drains only results already admitted, shuts down the batch
 executor and transcriber, writes metrics/end metadata, finalizes the session,
 clears capture slots and the writer lease, and only then publishes capture
 closed. Compression, diarization, summary, and final `.active` release occur
-after capture closure. The current TUI step inventory is
-`scarecrow/shutdown.py::CLEANUP_STEP_NAMES`; current post-exit marker release is
-`scarecrow/app.py::ScarecrowApp.post_exit_cleanup`.
+after capture closure. The TUI step inventory remains
+`scarecrow/shutdown.py::CLEANUP_STEP_NAMES`; the finalized-artifact boundary
+and marker release are owned by
+`scarecrow/pipeline.py::run_finalized_artifact_pipeline`.
 
 `discard-quit` follows the same hardware closure prefix but skips transcript
 flush, metrics, and end-header; it may rename only after closure. If rename
@@ -161,22 +180,20 @@ A rebuild request while another exclusive lease is active is rejected as busy,
 or an equivalent topology observation is coalesced without a new generation.
 Callbacks for stale, unknown, expired, or quarantined leases may only clean up
 their own prepared resources and publish a stale outcome; they cannot mutate
-live state. Current locks and busy flags (`scarecrow/app.py::ScarecrowApp.cleanup_after_exit`;
-`scarecrow/native_runtime.py::ScarecrowHeadlessCaptureOwner.switch_input`) are
-inputs to the migration, not proof of this operation-ID idempotency.
+live state. The coordinator's terminal handle table and executor terminal join
+guard (`scarecrow/native_runtime.py::RuntimeCoordinator.dispatch_operation`;
+`scarecrow/capture_executor.py::CaptureExecutor._run_terminal`) enforce this
+for terminal operations; non-terminal capture work uses the same lifecycle
+admission and owner-issued token.
 
 ## Compatibility boundaries
 
-**Required.** `CallbackCaptureOwner` remains a resource-execution adapter only
-(`scarecrow/native_runtime.py::CallbackCaptureOwner`). It may accept owner-issued
-tokens while the TUI migrates, but it may not admit lifecycle operations,
-allocate generations, own leases, or translate a stale completion into success.
-`RuntimeCoordinator.observe_external_capture` and `release_external_capture`
-may report an externally constructed graph during migration, but registration
-must bind to an owner-issued operation ID and must not independently acquire or
-release mutation authority. Native bridge clients continue to send commands to
-`RuntimeCoordinator.dispatch` (`scarecrow/native_runtime.py::RuntimeCoordinator.dispatch`);
-they never call capture executors directly.
+Capture executors expose one resource graph and accept only owner-issued
+operation tokens. They do not admit lifecycle operations, allocate generations,
+own leases, or translate stale completion into success. Native bridge clients
+continue to send commands to `RuntimeCoordinator.dispatch`
+(`scarecrow/native_runtime.py::RuntimeCoordinator.dispatch`); they never call
+capture executors directly.
 
 Compatibility covers command and event shape, not competing mutation paths.
 No compatibility setter may retain independent mutation, and no legacy UI flag

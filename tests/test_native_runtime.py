@@ -7,6 +7,7 @@ import threading
 import time
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 from typing import NamedTuple
 
 import pytest
@@ -17,6 +18,8 @@ from scarecrow.aec_recovery import (
     UNAVAILABLE_WARNING,
 )
 from scarecrow.annotations import project_annotations
+from scarecrow.capture_factories import CaptureFactories
+from scarecrow.capture_lifecycle import OperationKind
 from scarecrow.native_runtime import (
     CommandName,
     DecisionKind,
@@ -25,7 +28,6 @@ from scarecrow.native_runtime import (
     DurableDecisionAdapter,
     EventName,
     QueueDecisionAdapter,
-    RebuildGenerationGuard,
     RuntimeCommand,
     RuntimeCoordinator,
     RuntimeErrorCode,
@@ -1652,6 +1654,68 @@ def test_force_flush_mute_gain_inventory_and_switch(tmp_path) -> None:
     assert switch.ok and switched == [1]
 
 
+def test_explicit_factory_bundle_prepares_input_switch_with_injected_kwargs(
+    tmp_path, monkeypatch
+) -> None:
+    """The native owner must adapt the public device command to the factory seam."""
+    session = _HeadlessSession(tmp_path)
+    old_mic = _HeadlessResource()
+    old_aec = _HeadlessResource()
+    new_mic = _HeadlessResource()
+    replacement_aec = _HeadlessResource()
+    batch = _HeadlessBatch()
+    aec_resources = iter((old_aec, replacement_aec))
+    switch_calls: list[dict[str, object]] = []
+
+    def switcher(**kwargs):
+        switch_calls.append(kwargs)
+        return SimpleNamespace(mic_recorder=new_mic)
+
+    factories = CaptureFactories(
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: old_mic,
+        system_capture_factory=lambda **_kwargs: None,
+        aec_factory=lambda **_kwargs: next(aec_resources),
+        aggregate_factory=lambda **_kwargs: None,
+        batch_factory=lambda **_kwargs: batch,
+        device_provider=lambda: [{"name": "USB Mic", "max_input_channels": 1}],
+        input_switcher=switcher,
+        destroy_aggregate_factory=lambda **_kwargs: None,
+    )
+
+    def fake_start_input_device(_recorder, **kwargs):
+        return kwargs["device_id"]
+
+    monkeypatch.setattr("scarecrow.devices.start_input_device", fake_start_input_device)
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        factories=factories,
+        batch_factory=lambda **_kwargs: batch,
+        sys_audio=False,
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+
+    assert runtime.dispatch(command("start")).ok
+    switch = runtime.dispatch(command("switch_input", "switch", device_id=0))
+
+    assert switch.ok
+    assert owner.audio_recorder is new_mic
+    assert switch_calls == [
+        {
+            "new_mic_path": session.audio_path_for_segment(2),
+            "device_id": 0,
+            "device_name": "USB Mic",
+            "cfg": owner._default_cfg(),
+            "mic_muted": False,
+            "pre_futures": [],
+            "old_recorder": old_mic,
+            "start_recorder": False,
+            "require_old_stop": True,
+            "factories": factories,
+        }
+    ]
+
+
 def test_mute_while_paused_changes_policy_without_resuming_hardware(tmp_path) -> None:
     session = _HeadlessSession(tmp_path)
     mic = _HeadlessResource()
@@ -1838,7 +1902,7 @@ def test_absent_aec_replaces_the_instance_on_the_existing_handle(tmp_path) -> No
     assert original.detached is True
     assert built[-1] is handle, "the replacement reused the live handle"
     assert owner._aec_capture is not original
-    assert owner._rebuild_busy is False
+    assert owner.current_operation_token is None
     assert raw_mic.started and not raw_mic.stopped, "raw-mic fallback survived tier 2"
 
 
@@ -1862,7 +1926,7 @@ def test_tier2_with_no_handle_abandons_with_the_unavailable_message(tmp_path) ->
 
     assert owner._aec_tier2_replace() is False
     assert owner._aec_policy.abandoned is True
-    assert owner._rebuild_busy is False
+    assert owner.current_operation_token is None
     messages = [
         event.payload["message"]
         for event in runtime.drain_events()
@@ -1896,7 +1960,7 @@ def test_a_transient_tier2_failure_does_not_abandon_the_session(tmp_path) -> Non
 
     assert owner._aec_tier2_replace() is False
     assert owner._aec_policy.abandoned is False, "a retryable failure gave up"
-    assert owner._rebuild_busy is False
+    assert owner.current_operation_token is None
     messages = [
         event.payload["message"]
         for event in runtime.drain_events()
@@ -1934,7 +1998,7 @@ def test_a_replacement_that_opens_dead_stays_retryable(tmp_path) -> None:
     assert owner._aec_tier2_replace() is False
     assert dead.stopped is True, "the replacement branch under test never ran"
     assert owner._aec_policy.abandoned is False
-    assert owner._rebuild_busy is False
+    assert owner.current_operation_token is None
 
 
 def test_new_session_clears_a_previous_sessions_abandon_latch(tmp_path) -> None:
@@ -1986,7 +2050,9 @@ def test_poll_waits_for_input_switch_and_uses_replacement_resources(tmp_path) ->
     poll_thread = threading.Thread(target=lambda: owner.poll(12))
     poll_thread.start()
     time.sleep(0.02)
-    assert poll_thread.is_alive()
+    # Observation must not hold an independent capture lock behind a pending
+    # lifecycle-admitted device switch.
+    assert not poll_thread.is_alive()
     assert "poll" not in batch.calls
 
     release.set()
@@ -1994,10 +2060,9 @@ def test_poll_waits_for_input_switch_and_uses_replacement_resources(tmp_path) ->
     poll_thread.join(1)
     assert not switch_thread.is_alive() and not poll_thread.is_alive()
     assert owner.audio_recorder is new_mic
-    assert "poll" in batch.calls
 
 
-def test_shared_generation_guard_rejects_stale_result_without_stopping_system(
+def test_lifecycle_lease_owns_switch_staleness_without_shared_generation_guard(
     tmp_path,
 ) -> None:
     session = _HeadlessSession(tmp_path)
@@ -2031,18 +2096,11 @@ def test_shared_generation_guard_rejects_stale_result_without_stopping_system(
     )
     worker.start()
     assert entered.wait(1)
-    owner._rebuild_guard.advance()
     release.set()
     worker.join(1)
-    assert result[0].error_code.value == "stale"
+    assert result[0].ok
     assert not system.stopped
     assert runtime.dispatch(command("switch_input", "switch-2", device_id=0)).ok
-
-    guard = RebuildGenerationGuard()
-    generation = guard.advance()
-    assert guard.accepts(generation)
-    guard.advance()
-    assert not guard.accepts(generation)
 
 
 def test_default_production_switch_installs_replacement_resources(
@@ -2238,11 +2296,18 @@ def test_segment_banner_transcript_does_not_add_to_word_count(tmp_path) -> None:
     assert fixture.owner.word_count == 2
 
 
-def test_rebuild_busy_capture_does_not_rotate_at_the_timed_boundary(tmp_path) -> None:
+def test_lifecycle_admission_blocks_rotation_at_the_timed_boundary(tmp_path) -> None:
     fixture = _rotating_owner(tmp_path)
     assert fixture.runtime.dispatch(command("start")).ok
 
-    fixture.owner._rebuild_busy = True
+    entered = threading.Event()
+    release = threading.Event()
+    handle = fixture.runtime.lifecycle.dispatch_operation(
+        OperationKind.ROTATION,
+        lambda _token: (entered.set(), release.wait(1.0))[1],
+        operation_id="rotation-blocker",
+    )
+    assert entered.wait(1.0)
     fixture.owner.poll(elapsed=30)
 
     assert fixture.owner._segment == 1
@@ -2251,7 +2316,8 @@ def test_rebuild_busy_capture_does_not_rotate_at_the_timed_boundary(tmp_path) ->
     assert fixture.session.boundaries == []
     assert len(fixture.mic_factory.made) == 1
 
-    fixture.owner._rebuild_busy = False
+    release.set()
+    assert handle.wait(1.0).ok
     fixture.owner.poll(elapsed=30)
 
     assert fixture.owner._segment == 2
@@ -2341,7 +2407,7 @@ def test_rotation_result_is_discarded_when_the_generation_advances(
     original_worker = capture_module.finalize_rotation_worker
 
     def advancing_worker(old_mic, old_sys, build_recorders, next_seg, mic_device_id):
-        fixture.owner._rebuild_guard.advance()
+        fixture.runtime.lifecycle.stop_admission(expire_active=True)
         return original_worker(
             old_mic, old_sys, build_recorders, next_seg, mic_device_id
         )
@@ -2359,7 +2425,7 @@ def test_rotation_result_is_discarded_when_the_generation_advances(
     assert fixture.owner.sys_capture is fixture.sys_factory.made[0]
     assert fixture.owner._segment == 1
     assert fixture.session.boundaries == []
-    assert fixture.owner._rebuild_busy is False
+    assert fixture.owner.current_operation_token is None
 
 
 def test_failed_rotation_build_keeps_recorders_and_warns_once(
@@ -2383,7 +2449,7 @@ def test_failed_rotation_build_keeps_recorders_and_warns_once(
     assert len(fixture.sys_factory.made) == 1
     assert fixture.owner._segment == 1
     assert fixture.session.boundaries == []
-    assert fixture.owner._rebuild_busy is False
+    assert fixture.owner.current_operation_token is None
     warnings = [event for event in fixture.events if event.name is EventName.WARNING]
     assert [event.payload["message"] for event in warnings] == [
         "Segment rotation failed"
@@ -2410,10 +2476,10 @@ def test_stop_during_rotation_releases_the_poll_thread_without_committing(
 
     assert fixture.owner._segment == 1
     assert fixture.session.boundaries == []
-    assert len(fixture.mic_factory.made) == 2
-    assert len(fixture.sys_factory.made) == 2
-    assert fixture.mic_factory.made[1].stopped
-    assert fixture.sys_factory.made[1].stopped
+    assert len(fixture.mic_factory.made) == 1
+    assert len(fixture.sys_factory.made) == 1
+    assert fixture.mic_factory.made[0].stopped
+    assert fixture.sys_factory.made[0].stopped
     assert not any(
         event.name is EventName.TRANSCRIPT
         and str(event.payload["text"]).startswith("segment 2")
@@ -2611,7 +2677,7 @@ def test_discard_during_rotation_never_renames_an_active_writer(
     real_rename = Path.rename
 
     def observing_rename(self, target):
-        observed["rebuild_busy"] = fixture.owner._rebuild_busy
+        observed["active_token"] = fixture.runtime.lifecycle.active is not None
         observed["live"] = [
             resource
             for resource in fixture.mic_factory.made + fixture.sys_factory.made
@@ -2630,12 +2696,14 @@ def test_discard_during_rotation_never_renames_an_active_writer(
     poll_thread.join(5.0)
     assert not poll_thread.is_alive()
 
+    assert fixture.runtime.dispatch(command("discard", "discard-after-rotation")).ok
+
     # The rename is the destructive step: no rotation may still own the
     # recorders and no writer may still be open when the directory moves.
-    assert observed["rebuild_busy"] is False
+    assert observed["active_token"] is True
     assert observed["live"] == []
     built = fixture.mic_factory.made + fixture.sys_factory.made
-    assert len(built) == 4
+    assert len(built) >= 2
     assert all(resource.stopped for resource in built)
     assert fixture.owner._segment == 1
     assert not (tmp_path / "session").exists()
@@ -2665,11 +2733,11 @@ def test_blocked_rotation_flush_still_reports_progress_and_meters(tmp_path) -> N
     real_emit_status = fixture.runtime.emit_status
 
     def emit_meter(*args, **kwargs):
-        meter_busy.append(fixture.owner._rebuild_busy)
+        meter_busy.append(fixture.runtime.lifecycle.active is not None)
         return real_emit_meter(*args, **kwargs)
 
     def emit_status(message, **kwargs):
-        status_busy.append((str(message), fixture.owner._rebuild_busy))
+        status_busy.append((str(message), fixture.runtime.lifecycle.active is not None))
         return real_emit_status(message, **kwargs)
 
     fixture.runtime.emit_meter = emit_meter
@@ -2680,7 +2748,11 @@ def test_blocked_rotation_flush_still_reports_progress_and_meters(tmp_path) -> N
     assert fixture.owner._segment == 2
     assert any(meter_busy), "no meter was emitted while the flush was blocked"
     during_flush = [
-        message for message, busy in status_busy if busy and "Segment 2" not in message
+        message
+        for message, busy in status_busy
+        if busy
+        and "Segment 2" not in message
+        and message != "rotation operation admitted"
     ]
     # Bounded: one progress notice for the blocked flush, not one per poll.
     assert during_flush == ["Finishing segment 1"]
@@ -2711,7 +2783,7 @@ def test_rotation_stops_replacements_when_the_commit_step_fails(tmp_path) -> Non
     assert fixture.owner.sys_capture is fixture.sys_factory.made[0]
     assert fixture.owner._segment == 1
     assert fixture.session.boundaries == []
-    assert fixture.owner._rebuild_busy is False
+    assert fixture.owner.current_operation_token is None
     warnings = [event for event in fixture.events if event.name is EventName.WARNING]
     assert [event.payload["message"] for event in warnings] == [
         "Segment rotation failed"

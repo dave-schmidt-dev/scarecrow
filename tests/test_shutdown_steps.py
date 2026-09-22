@@ -154,63 +154,65 @@ def test_stop_recorder_sys_stop_failure_is_swallowed_not_surfaced() -> None:
 
 
 def test_flush_audio_sets_ignore_results_before_waiting() -> None:
-    """Shutdown race guard: set_ignore_results(True) must be called before
-    wait_for_workers, or a late callback can duplicate captured text."""
+    """Shutdown delegates fencing, waiting, and final flush atomically."""
     call_order: list[str] = []
     batch = MagicMock()
-    batch.set_ignore_results.side_effect = lambda v: call_order.append(
-        "set_ignore_results"
-    )
-    batch.wait_for_workers.side_effect = lambda: (
-        call_order.append("wait_for_workers") or (True, [])
+    batch.shutdown_flush.side_effect = lambda mic, sys_cap, include_ui: (
+        call_order.append("shutdown_flush") or True
     )
     ctx = _ctx(batch=batch)
 
     shutdown.flush_audio(ctx)
 
-    assert call_order == ["set_ignore_results", "wait_for_workers"]
+    assert call_order == ["shutdown_flush"]
+    batch.shutdown_flush.assert_called_once_with(
+        ctx.stt_mic_source, ctx.sys_capture, include_ui=ctx.include_ui
+    )
 
 
 def test_flush_audio_replays_captured_transcripts_and_flushes_final() -> None:
     batch = MagicMock()
-    batch.wait_for_workers.return_value = (True, [("hello world", "mic", 12)])
     ctx, _, record_calls = _ctx_with_captures(batch=batch, include_ui=True)
+    batch.shutdown_flush.side_effect = lambda mic, sys_cap, include_ui: (
+        ctx.record_transcript("hello world", 12, include_ui=include_ui, source="mic")
+        or True
+    )
 
     shutdown.flush_audio(ctx)
 
     assert record_calls == [
         (("hello world", 12), {"include_ui": True, "source": "mic"})
     ]
-    batch.flush_final.assert_called_once_with(
+    batch.shutdown_flush.assert_called_once_with(
         ctx.audio_recorder, ctx.sys_capture, include_ui=True
     )
 
 
 def test_flush_audio_worker_timeout_skips_final_flush_and_shows_error() -> None:
     batch = MagicMock()
-    batch.wait_for_workers.return_value = (False, [])
+    batch.shutdown_flush.return_value = False
     ctx, show_error_calls, _ = _ctx_with_captures(batch=batch, include_ui=True)
 
     shutdown.flush_audio(ctx)
 
-    batch.flush_final.assert_not_called()
+    batch.shutdown_flush.assert_called_once()
     assert len(show_error_calls) == 1
     assert "timed out" in show_error_calls[0]
 
 
 def test_flush_audio_worker_timeout_without_include_ui_stays_silent() -> None:
     batch = MagicMock()
-    batch.wait_for_workers.return_value = (False, [])
+    batch.shutdown_flush.return_value = False
     ctx, show_error_calls, _ = _ctx_with_captures(batch=batch, include_ui=False)
 
     shutdown.flush_audio(ctx)
 
-    batch.flush_final.assert_not_called()
+    batch.shutdown_flush.assert_called_once()
     assert show_error_calls == []
 
 
 def test_flush_audio_keyboard_interrupt_does_not_propagate_or_surface_error() -> None:
-    """H1/data-loss guard: KeyboardInterrupt during wait_for_workers must be
+    """H1/data-loss guard: KeyboardInterrupt during shutdown_flush must be
     swallowed (continuing cleanup) and must NOT be routed through
     show_error (only genuine Exceptions are user-facing errors).
 
@@ -221,7 +223,7 @@ def test_flush_audio_keyboard_interrupt_does_not_propagate_or_surface_error() ->
     vacuously.
     """
     batch = MagicMock()
-    batch.wait_for_workers.side_effect = KeyboardInterrupt
+    batch.shutdown_flush.side_effect = KeyboardInterrupt
     ctx, show_error_calls, _ = _ctx_with_captures(batch=batch, include_ui=True)
 
     shutdown.flush_audio(ctx)  # must not raise
@@ -233,7 +235,7 @@ def test_flush_audio_generic_exception_surfaces_via_show_error() -> None:
     """Contrasts with the KeyboardInterrupt case: a genuine Exception during
     the flush IS a user-facing error when include_ui is True."""
     batch = MagicMock()
-    batch.wait_for_workers.side_effect = RuntimeError("GPU OOM")
+    batch.shutdown_flush.side_effect = RuntimeError("GPU OOM")
     ctx, show_error_calls, _ = _ctx_with_captures(batch=batch, include_ui=True)
 
     shutdown.flush_audio(ctx)  # must not raise

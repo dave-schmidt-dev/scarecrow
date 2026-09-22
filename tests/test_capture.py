@@ -20,8 +20,8 @@ def _session() -> MagicMock:
     return session
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.capture.AudioRecorder")
+@patch("scarecrow.capture_factories.segment_system_capture_factory")
+@patch("scarecrow.capture_factories.segment_recorder_factory")
 def test_build_recorders_starts_mic_and_aggregate_writer(mock_rec_cls, mock_sys_cls):
     mic = _mock_recorder()
     sys_capture = _mock_sys_capture()
@@ -52,8 +52,8 @@ def test_build_recorders_starts_mic_and_aggregate_writer(mock_rec_cls, mock_sys_
     assert sys_capture._gain == 1.5
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.capture.AudioRecorder")
+@patch("scarecrow.capture_factories.segment_system_capture_factory")
+@patch("scarecrow.capture_factories.segment_recorder_factory")
 def test_builder_keeps_mic_when_sys_writer_fails(mock_rec_cls, mock_sys_cls):
     mic = _mock_recorder()
     mock_rec_cls.return_value = mic
@@ -72,8 +72,8 @@ def test_builder_keeps_mic_when_sys_writer_fails(mock_rec_cls, mock_sys_cls):
     assert result.sys_capture is None
 
 
-@patch("scarecrow.sys_audio.SystemAudioCapture")
-@patch("scarecrow.capture.AudioRecorder")
+@patch("scarecrow.capture_factories.segment_system_capture_factory")
+@patch("scarecrow.capture_factories.segment_recorder_factory")
 def test_builder_keeps_sys_when_mic_fails(mock_rec_cls, mock_sys_cls):
     mock_rec_cls.side_effect = RuntimeError("mic unavailable")
     sys_capture = _mock_sys_capture()
@@ -99,12 +99,14 @@ def test_builder_requires_aggregate_rate_when_sys_enabled():
     assert result == capture.BuiltRecorders(None, None)
 
 
-@patch("scarecrow.capture.AudioRecorder")
+@patch("scarecrow.capture_factories.segment_recorder_factory")
 def test_builder_skips_sys_writer_when_disabled(mock_rec_cls):
     mic = _mock_recorder()
     mock_rec_cls.return_value = mic
 
-    with patch("scarecrow.sys_audio.SystemAudioCapture") as mock_sys_cls:
+    with patch(
+        "scarecrow.capture_factories.segment_system_capture_factory"
+    ) as mock_sys_cls:
         result = capture.build_recorders_for_segment(
             _session(), _cfg(), 1, mic_device_id=None, sys_audio_enabled=False
         )

@@ -650,11 +650,37 @@ def main() -> None:
             else:
                 print("\n  Shutting down…", flush=True)
             try:
-                app.cleanup_after_exit()  # Phase 1: flush + finalize
+                if callable(getattr(type(app), "dispatch_terminal_shutdown", None)):
+                    app.dispatch_terminal_shutdown()  # Phase 1: flush + finalize
+                else:
+                    # Compatibility for test/embedding doubles that expose
+                    # only the historical cleanup hook.
+                    app.cleanup_after_exit()
             except Exception:
                 logging.getLogger(__name__).exception("Phase 1 cleanup failed")
             try:
-                app.post_exit_cleanup()  # Phase 2: compress + maybe summarize
+                from scarecrow.pipeline import (
+                    FinalizedArtifact,
+                    run_finalized_artifact_pipeline,
+                )
+                from scarecrow.session import Session
+
+                finalized = getattr(app, "_completed_session", None)
+                if isinstance(finalized, Session):
+                    run_finalized_artifact_pipeline(
+                        FinalizedArtifact(
+                            session=finalized,
+                            n_segments=app._current_segment,
+                            sys_audio_enabled=app._sys_audio_enabled,
+                            skip_summary=app._skip_summary,
+                            obsidian_dir=app._cfg.OBSIDIAN_VAULT_DIR,
+                        ),
+                        summary_sink=lambda path: setattr(app, "_summary_path", path),
+                    )
+                else:
+                    # Compatibility for embedders that provide only the
+                    # historical app hook and no finalized Session object.
+                    app.post_exit_cleanup()
             except Exception:
                 logging.getLogger(__name__).exception("Phase 2 cleanup failed")
                 print(
