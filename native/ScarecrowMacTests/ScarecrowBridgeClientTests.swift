@@ -359,7 +359,7 @@ final class ScarecrowBridgeClientTests: XCTestCase {
         XCTAssertEqual(states.prefix(2), [.connecting, .connected])
         XCTAssertEqual(rig.transports[0].writeCount, 1)
         XCTAssertTrue(rig.transports[0].isClosed)
-        XCTAssertEqual(states.last, .degraded("phase=heartbeat error=heartbeat-timeout elapsed_ms=50"))
+        XCTAssertEqual(states.last, .degraded("phase=heartbeat error=heartbeat-timeout elapsed_ms=90"))
     }
 
     @MainActor
@@ -383,7 +383,7 @@ final class ScarecrowBridgeClientTests: XCTestCase {
         let states = await terminalStates(from: client)
 
         XCTAssertEqual(states.prefix(2), [.connecting, .connected])
-        XCTAssertEqual(states.last, .degraded("phase=heartbeat error=heartbeat-timeout elapsed_ms=40"))
+        XCTAssertEqual(states.last, .degraded("phase=heartbeat error=heartbeat-timeout elapsed_ms=80"))
         XCTAssertEqual(rig.transports.single?.writeCount, 2, "hello and one heartbeat are written")
     }
 
@@ -409,6 +409,34 @@ final class ScarecrowBridgeClientTests: XCTestCase {
             return XCTFail("connection should eventually fail after the unacknowledged second heartbeat")
         }
         XCTAssertTrue(diagnostic.contains("phase=heartbeat error=heartbeat-timeout"))
+    }
+
+    @MainActor
+    func testPongDelayedBeyondCadenceDoesNotInterruptHealthyBridge() async {
+        XCTAssertEqual(ScarecrowBridgeClient.defaultHeartbeatTimeout, 30)
+        let rig = BridgeLifecycleRig()
+        let transport = BridgeTestTransport(
+            clock: rig.clock,
+            frames: [BridgeLifecycleRig.ack],
+            automaticHeartbeatResponses: 1,
+            heartbeatResponseDelay: 0.035)
+        rig.transports = [transport]
+        let client = rig.makeClient()
+
+        let states = await terminalStates(from: client)
+
+        guard case .degraded(let diagnostic) = states.last else {
+            return XCTFail("connection must eventually fail after the later unacknowledged heartbeat")
+        }
+        XCTAssertFalse(
+            diagnostic.contains("elapsed_ms=40"),
+            "a pong delayed beyond one send interval is still within the liveness budget")
+        XCTAssertGreaterThanOrEqual(
+            transport.writeCount, 3,
+            "the delayed first pong must keep the bridge alive for a later heartbeat")
+        XCTAssertLessThanOrEqual(
+            transport.readCount, 4,
+            "waiting beyond the send cadence must not spin on an expired read deadline")
     }
 
     @MainActor
@@ -473,7 +501,7 @@ final class ScarecrowBridgeClientTests: XCTestCase {
 
         XCTAssertEqual(rig.launchCount, 2)
         XCTAssertEqual(states.filter { $0 == .connected }.count, 2)
-        XCTAssertEqual(states.last, .degraded("phase=restart-exhausted error=heartbeat-timeout elapsed_ms=40"))
+        XCTAssertEqual(states.last, .degraded("phase=restart-exhausted error=heartbeat-timeout elapsed_ms=80"))
     }
 
     @MainActor
@@ -747,7 +775,10 @@ private final class BridgeTestTransport: ScarecrowBridgeTransport {
     private let frameReadInterval: TimeInterval
     private var automaticHeartbeatResponses: Int
     private let automaticCommandResponses: Bool
+    private let heartbeatResponseDelay: TimeInterval
+    private var timedFrames: [(availableAt: Date, data: Data)] = []
     private(set) var writes: [Data] = []
+    private(set) var readCount = 0
     private(set) var isClosed = false
     private(set) var eventFramesRemainingAtFirstHeartbeat: Int?
 
@@ -757,7 +788,8 @@ private final class BridgeTestTransport: ScarecrowBridgeTransport {
         failRead: Bool = false,
         frameReadInterval: TimeInterval = 0,
         automaticHeartbeatResponses: Int = 0,
-        automaticCommandResponses: Bool = false
+        automaticCommandResponses: Bool = false,
+        heartbeatResponseDelay: TimeInterval = 0
     ) {
         self.clock = clock
         self.frames = frames
@@ -765,6 +797,7 @@ private final class BridgeTestTransport: ScarecrowBridgeTransport {
         self.frameReadInterval = frameReadInterval
         self.automaticHeartbeatResponses = automaticHeartbeatResponses
         self.automaticCommandResponses = automaticCommandResponses
+        self.heartbeatResponseDelay = heartbeatResponseDelay
     }
 
     var writeCount: Int { writes.count }
@@ -797,21 +830,38 @@ private final class BridgeTestTransport: ScarecrowBridgeTransport {
                 }
             }
         }
-            let pong = try JSONSerialization.data(withJSONObject: [
-                "type": "pong",
-                "request_id": requestID,
-            ])
+        let pong = try JSONSerialization.data(withJSONObject: [
+            "type": "pong",
+            "request_id": requestID,
+        ])
+        if heartbeatResponseDelay > 0 {
+            timedFrames.append((
+                availableAt: clock.value.addingTimeInterval(heartbeatResponseDelay),
+                data: pong))
+        } else {
             frames.insert(pong, at: 0)
+        }
     }
     func readFrame(timeout: TimeInterval) async throws -> Data? {
+        readCount += 1
         guard !isClosed else { throw ScarecrowBridgeClientError.invalidFrame }
         if failRead { throw ScarecrowBridgeClientError.invalidFrame }
-        guard !frames.isEmpty else {
-            clock.advance(timeout)
-            return nil
+        if !frames.isEmpty {
+            clock.advance(frameReadInterval)
+            return frames.removeFirst()
         }
-        clock.advance(frameReadInterval)
-        return frames.removeFirst()
+        if let next = timedFrames.enumerated().min(by: {
+            $0.element.availableAt < $1.element.availableAt
+        }) {
+            let delay = next.element.availableAt.timeIntervalSince(clock.value)
+            if delay <= timeout {
+                clock.advance(max(0, delay))
+                timedFrames.remove(at: next.offset)
+                return next.element.data
+            }
+        }
+        clock.advance(timeout)
+        return nil
     }
     func close() { isClosed = true }
 }
@@ -833,7 +883,8 @@ private final class BridgeLifecycleRig {
 
     func makeClient(
         maximumRestarts: Int = 0,
-        socketConnectTimeout: TimeInterval = 0.05
+        socketConnectTimeout: TimeInterval = 0.05,
+        heartbeatTimeout: TimeInterval = 0.06
     ) -> ScarecrowBridgeClient {
         let startedAt = clock.value
         let delayedBindReady = { [self] in
@@ -848,6 +899,7 @@ private final class BridgeLifecycleRig {
             environment: ["SECRET_TOKEN": "must-not-escape"],
             maximumRestarts: maximumRestarts,
             heartbeatInterval: 0.02,
+            heartbeatTimeout: heartbeatTimeout,
             socketConnectTimeout: socketConnectTimeout,
             acknowledgementTimeout: 0.07,
             ownerToken: Self.ownerToken,

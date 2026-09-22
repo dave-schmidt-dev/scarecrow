@@ -892,6 +892,9 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
     /// long enough for that cold path while retaining a deterministic
     /// never-bind failure.
     public static let defaultSocketConnectTimeout: TimeInterval = 5
+    /// Allows local transcription work to delay a pong without mistaking a
+    /// busy bridge for a dead one. Heartbeats still go out every ten seconds.
+    public static let defaultHeartbeatTimeout: TimeInterval = 30
     /// Finite budget for Stop to flush, synchronize, and close durable audio.
     public static let durableCloseResponseTimeout: TimeInterval = 120
     /// Matches `scarecrow.speaker_recall.RECALL_SCAN_DEADLINE` (3s) plus room
@@ -907,6 +910,7 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
     private var bridgeEnvironment: [String: String]
     private let maximumRestarts: Int
     private let heartbeatInterval: TimeInterval
+    private let heartbeatTimeout: TimeInterval
     private let socketConnectTimeout: TimeInterval
     private let acknowledgementTimeout: TimeInterval
     private let responseTimeout: TimeInterval
@@ -924,6 +928,7 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         maximumRestarts: Int = 3,
         heartbeatInterval: TimeInterval = 10,
+        heartbeatTimeout: TimeInterval = ScarecrowBridgeClient.defaultHeartbeatTimeout,
         socketConnectTimeout: TimeInterval = ScarecrowBridgeClient.defaultSocketConnectTimeout,
         acknowledgementTimeout: TimeInterval = 2,
         responseTimeout: TimeInterval = 2,
@@ -936,6 +941,7 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
         self.bridgeEnvironment = environment
         self.maximumRestarts = max(0, maximumRestarts)
         self.heartbeatInterval = max(0.01, heartbeatInterval)
+        self.heartbeatTimeout = max(self.heartbeatInterval, heartbeatTimeout)
         self.socketConnectTimeout = max(0.01, socketConnectTimeout)
         self.acknowledgementTimeout = max(0.01, acknowledgementTimeout)
         self.responseTimeout = max(0.01, responseTimeout)
@@ -1163,13 +1169,13 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
             if pendingHeartbeat == nil, now >= nextHeartbeatAt {
                 let requestID = UUID().uuidString
                 try transport.write(ScarecrowBridgeFrameParser.heartbeat(requestID: requestID))
-                pendingHeartbeat = (requestID, now.addingTimeInterval(heartbeatInterval))
+                pendingHeartbeat = (requestID, now.addingTimeInterval(heartbeatTimeout))
                 repeat {
                     nextHeartbeatAt = nextHeartbeatAt.addingTimeInterval(heartbeatInterval)
                 } while nextHeartbeatAt <= now
             }
 
-            let readDeadline = min(nextHeartbeatAt, pendingHeartbeat?.deadline ?? nextHeartbeatAt)
+            let readDeadline = pendingHeartbeat?.deadline ?? nextHeartbeatAt
             let readTimeout = max(0.001, readDeadline.timeIntervalSince(dependencies.now()))
             guard let frame = try await transport.readFrame(timeout: readTimeout) else { continue }
             if let pongID = try ScarecrowBridgeFrameParser.pongRequestID(from: frame) {
