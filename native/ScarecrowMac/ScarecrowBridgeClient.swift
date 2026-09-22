@@ -904,6 +904,9 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
     public static let defaultHeartbeatTimeout: TimeInterval = 30
     /// Finite budget for Stop to flush, synchronize, and close durable audio.
     public static let durableCloseResponseTimeout: TimeInterval = 120
+    /// Outwaits the recorder's bounded 32-second synchronous dispatch while
+    /// retaining a finite failure for a Start request that never answers.
+    public static let startResponseTimeout: TimeInterval = 35
     /// Matches `scarecrow.speaker_recall.RECALL_SCAN_DEADLINE` (3s) plus room
     /// for the round trip, so a bounded scan always outlives the client's wait.
     public static let recallResponseTimeout: TimeInterval = 6
@@ -1010,7 +1013,7 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
     static func responseTimeout(for command: String, defaultTimeout: TimeInterval) -> TimeInterval {
         switch command {
         case "start":
-            return max(defaultTimeout, 30)
+            return max(defaultTimeout, startResponseTimeout)
         case "stop", "stop_without_summary":
             return max(defaultTimeout, durableCloseResponseTimeout)
         case "speaker_recall":

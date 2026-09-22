@@ -180,6 +180,51 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(bridge.commands.map(\.name), ["start"])
     }
 
+    func testLateStartTimeoutIsSuppressedAfterRecordingStateArrives() async {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true))
+        bridge.emitConnection(.connected)
+        bridge.commandErrors["start"] = ScarecrowBridgeClientError.commandFailed(
+            "Recorder response timed out.")
+        bridge.beforeCommandReturns = { command in
+            guard command == "start" else { return }
+            bridge.emit(.init(
+                name: "state", state: .recording, text: nil, source: nil,
+                micLevel: nil, systemLevel: nil, elapsed: 0, decision: nil))
+        }
+
+        model.start()
+        await waitForStart(on: bridge)
+        for _ in 0..<100 where model.runtimeState != .recording {
+            await Task.yield()
+        }
+        await Task.yield()
+
+        XCTAssertEqual(model.runtimeState, .recording)
+        XCTAssertNil(model.errorMessage)
+    }
+
+    func testStartTimeoutStillSurfacesWhileRecorderRemainsIdle() async {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true))
+        bridge.emitConnection(.connected)
+        bridge.commandErrors["start"] = ScarecrowBridgeClientError.commandFailed(
+            "Recorder response timed out.")
+
+        model.start()
+        await waitForStart(on: bridge)
+        for _ in 0..<100 where model.errorMessage == nil {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(model.runtimeState, .idle)
+        XCTAssertEqual(model.errorMessage, "Recorder response timed out.")
+    }
+
     func testMicrophonePermissionStatesHaveTruthfulSettingsPresentation() {
         XCTAssertEqual(ScarecrowMacMicrophonePermissionState.allowed.label, "Allowed")
         XCTAssertEqual(ScarecrowMacMicrophonePermissionState.notRequested.label, "Not requested")
@@ -369,6 +414,31 @@ final class ScarecrowMacTests: XCTestCase {
             bridge.actionCommands.filter { $0.name == "input_devices" }.count, 2)
         bridge.emit(.init(
             name: "input_devices", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            inputDevices: [.init(id: 7, name: "USB Mic")], activeInputID: 7,
+            success: true, responseCommand: "input_devices"))
+        XCTAssertEqual(model.selectedInputID, 7)
+        XCTAssertEqual(model.inputDevices.first?.name, "USB Mic")
+    }
+
+    func testAutomaticInputInventoryTimeoutDoesNotSurfacePrimaryErrorAndLateReplyApplies() async {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        bridge.emitConnection(.connected)
+        bridge.commandErrors["input_devices"] = ScarecrowBridgeClientError.commandFailed(
+            "Recorder response timed out.")
+
+        bridge.emit(.init(
+            name: "capabilities", state: nil, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            capabilities: ["input_devices"]))
+        await waitForCommandCount(1, on: bridge)
+        await Task.yield()
+
+        XCTAssertNil(model.errorMessage)
+
+        bridge.emit(.init(
+            name: "input_devices", state: .idle, text: nil, source: nil,
             micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
             inputDevices: [.init(id: 7, name: "USB Mic")], activeInputID: 7,
             success: true, responseCommand: "input_devices"))
@@ -773,6 +843,9 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(ScarecrowMacCaptureRingAction.resume.symbolName, "play.fill")
         XCTAssertEqual(
             ScarecrowMacCaptureRingAction.pause.accessibilityLabel, "Pause recording")
+        XCTAssertEqual(ScarecrowMacCaptureRingAction.start.controlDiameter, 92)
+        XCTAssertEqual(ScarecrowMacCaptureRingAction.pause.controlDiameter, 92)
+        XCTAssertEqual(ScarecrowMacCaptureRingAction.resume.controlDiameter, 92)
     }
 
     // MARK: - Transcript table geometry (row 0b)
@@ -2065,6 +2138,8 @@ private final class FakeBridge: ScarecrowBridgeServing {
     var connectionCalls: [String] = []
     var reconfiguredDirectories: [String] = []
     var commandError: Error?
+    var commandErrors: [String: Error] = [:]
+    var beforeCommandReturns: ((String) -> Void)?
     var delaysCommands = false
     var delaysDecisions = false
     private var commandContinuation: CheckedContinuation<Void, Never>?
@@ -2082,6 +2157,8 @@ private final class FakeBridge: ScarecrowBridgeServing {
                 commandContinuation = continuation
             }
         }
+        beforeCommandReturns?(command)
+        if let error = commandErrors[command] { throw error }
         if let commandError { throw commandError }
     }
     func resumeCommand() {

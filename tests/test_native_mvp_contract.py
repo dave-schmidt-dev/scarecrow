@@ -1341,6 +1341,7 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     )
     assert "private static let segmentCount = 12" in level_gauge
     assert ".frame(height: Self.segmentHeight)" in level_gauge
+    assert ".frame(maxWidth: .infinity)" in level_gauge
     assert "Color.scarecrowTextMuted.opacity(0.22)" in level_gauge
     assert '.accessibilityLabel("\\(label) gain")' in level_gauge
     assert ".accessibilityValue(" in level_gauge
@@ -1995,3 +1996,17 @@ def test_the_client_outwaits_the_bounded_recall_scan() -> None:
     assert match is not None, "the client no longer declares a recall timeout"
     assert float(match.group(1)) > RECALL_SCAN_DEADLINE
     assert 'case "speaker_recall":' in bridge
+
+
+def test_the_client_outwaits_the_bounded_start_dispatch() -> None:
+    """Start must not time out before the recorder's finite dispatch wait."""
+    runtime = (ROOT / "scarecrow" / "native_runtime.py").read_text()
+    bridge = (
+        ROOT / "native" / "ScarecrowMac" / "ScarecrowBridgeClient.swift"
+    ).read_text()
+    dispatch = re.search(r"outcome = handle\.wait\(timeout=([0-9.]+)\)", runtime)
+    client = re.search(r"startResponseTimeout:\s*TimeInterval\s*=\s*([0-9.]+)", bridge)
+    assert dispatch is not None, "the recorder no longer declares a dispatch timeout"
+    assert client is not None, "the client no longer declares a Start timeout"
+    assert float(client.group(1)) > float(dispatch.group(1))
+    assert 'case "start":' in bridge

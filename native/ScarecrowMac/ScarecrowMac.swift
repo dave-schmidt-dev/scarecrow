@@ -1181,7 +1181,9 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     }
     public func skipProcessing() { requestProcessingControl("skip") }
     public func flush() { command("flush") }
-    public func refreshInputDevices() { command("input_devices") }
+    public func refreshInputDevices(reportFailure: Bool = true) {
+        command("input_devices", reportFailure: reportFailure)
+    }
     /// The transcript view reports whether its bottom sentinel is visible,
     /// i.e. whether the owner is at the live edge or has scrolled up.
     public func setIsFollowingTranscript(_ following: Bool) {
@@ -1518,6 +1520,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     private func command(
         _ name: String,
         payload: [String: String] = [:],
+        reportFailure: Bool = true,
         onFailure: (@MainActor () -> Void)? = nil
     ) {
         Task {
@@ -1527,7 +1530,14 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             }
             catch {
                 onFailure?()
-                record(error)
+                if name == "start",
+                   runtimeState == .recording,
+                   error as? ScarecrowBridgeClientError == .commandFailed(
+                       "Recorder response timed out.") {
+                    clearTransientRecorderTimeout()
+                    return
+                }
+                if reportFailure { record(error) }
             }
         }
     }
@@ -1766,7 +1776,9 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     private func apply(event: ScarecrowBridgeEvent) {
         if event.name == "capabilities" {
             capabilities = event.capabilities
-            if capabilities.contains("input_devices") { refreshInputDevices() }
+            if capabilities.contains("input_devices") {
+                refreshInputDevices(reportFailure: false)
+            }
         }
         if event.name == "input_devices" {
             inputDevices = event.inputDevices
@@ -1795,7 +1807,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             // A client that attached mid-session, or reconnected, learns the
             // durable annotations here rather than showing an empty pane.
             refreshAnnotations()
-            if supportsInputSelection { refreshInputDevices() }
+            if supportsInputSelection { refreshInputDevices(reportFailure: false) }
         }
         // A response may arrive after the awaiter has already timed out. It is
         // still useful activity, but only clears the transient timeout banner;
@@ -3423,6 +3435,9 @@ public enum ScarecrowMacCaptureRingAction: Equatable, Sendable {
         }
     }
 
+    /// The capture rail retains one stable footprint across lifecycle states.
+    public var controlDiameter: CGFloat { 92 }
+
     /// Resolves the ring's action from the capability flags the view model
     /// already publishes. `nil` means the ring is inert (for example while
     /// processing, where the rail owns the available actions).
@@ -3995,7 +4010,7 @@ public struct ScarecrowMacContentView: View {
         let isEnabled = action != nil
         let isIdleStart = action == .start
         let isLive = model.canStop
-        let controlDiameter: CGFloat = isIdleStart ? 92 : 64
+        let controlDiameter = (action ?? .start).controlDiameter
         let foreground = isEnabled
             ? ((isLive || isIdleStart) ? Color.scarecrowAccentInk : Color.scarecrowTextPrimary)
             : Color.scarecrowDisabledForeground
@@ -4045,7 +4060,6 @@ public struct ScarecrowMacContentView: View {
         .buttonStyle(.plain)
         .disabled(!isEnabled)
         .frame(minWidth: controlDiameter, minHeight: controlDiameter)
-        .animation(.easeInOut(duration: 0.2), value: isIdleStart)
         .accessibilityIdentifier(accessibilityIdentifier)
         .accessibilityLabel(accessibilityLabel)
     }
@@ -5288,6 +5302,10 @@ public struct ScarecrowMacContentView: View {
                     RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                         .fill(Self.segmentColor(
                             index: index, lit: lit, peakIndex: peakIndex, muted: isMuted))
+                        // The meter is a fixed-width Menu label. Without a
+                        // flexible width proposal, each shape collapses to its
+                        // intrinsic width and the ladder disappears.
+                        .frame(maxWidth: .infinity)
                 }
             }
             .frame(height: Self.segmentHeight)

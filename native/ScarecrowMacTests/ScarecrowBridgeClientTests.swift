@@ -137,7 +137,10 @@ final class ScarecrowBridgeClientTests: XCTestCase {
 
     @MainActor
     func testLifecycleCommandsUseBoundedResponseTimeoutsWithoutWeakeningOrdinaryCommands() {
-        XCTAssertEqual(ScarecrowBridgeClient.responseTimeout(for: "start", defaultTimeout: 2), 30)
+        XCTAssertGreaterThan(ScarecrowBridgeClient.startResponseTimeout, 32)
+        XCTAssertEqual(
+            ScarecrowBridgeClient.responseTimeout(for: "start", defaultTimeout: 2),
+            ScarecrowBridgeClient.startResponseTimeout)
         XCTAssertEqual(ScarecrowBridgeClient.responseTimeout(for: "pause", defaultTimeout: 2), 2)
         XCTAssertEqual(ScarecrowBridgeClient.responseTimeout(for: "stop", defaultTimeout: 2), 120)
         XCTAssertEqual(ScarecrowBridgeClient.responseTimeout(for: "stop_without_summary", defaultTimeout: 2), 120)

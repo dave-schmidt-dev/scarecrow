@@ -269,8 +269,8 @@ def test_settings_use_an_adaptive_desktop_grid() -> None:
     assert "VStack(alignment: .leading, spacing: 18)" not in settings
 
 
-def test_idle_start_is_primary_and_active_control_is_compact() -> None:
-    """Start dominates the idle rail, then collapses once capture begins."""
+def test_capture_ring_keeps_a_fixed_footprint_across_runtime_states() -> None:
+    """Start, Pause, and Resume use one footprint without a size bounce."""
     source = MAC_SOURCE.read_text()
     start = source.index("    private func recordingControl")
     end = source.index("    private var recordingsScreen", start)
@@ -279,11 +279,10 @@ def test_idle_start_is_primary_and_active_control_is_compact() -> None:
     # The ring is Start/Pause/Resume and never Stop (row 0p), so "idle" is now
     # the resolved ring action rather than the absence of a stoppable session.
     assert "let isIdleStart = action == .start" in control
-    # 2026-09-18 visual pass: the idle ring became a filled accent disc rather
-    # than an outline, so 92 carries the same dominance 112 did as an outline.
-    assert "let controlDiameter: CGFloat = isIdleStart ? 92 : 64" in control
+    assert "let controlDiameter = (action ?? .start).controlDiameter" in control
+    assert "public var controlDiameter: CGFloat { 92 }" in source
     assert ".frame(width: controlDiameter, height: controlDiameter)" in control
-    assert ".animation(.easeInOut(duration: 0.2), value: isIdleStart)" in control
+    assert ".animation(.easeInOut(duration: 0.2), value: isIdleStart)" not in control
     assert ".system(size:" not in control
     assert ".system(.headline, design: .default, weight: .semibold)" in control
 
