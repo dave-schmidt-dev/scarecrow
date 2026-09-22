@@ -1521,12 +1521,20 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         onFailure: (@MainActor () -> Void)? = nil
     ) {
         Task {
-            do { try await bridge.send(command: name, payload: payload) }
+            do {
+                try await bridge.send(command: name, payload: payload)
+                clearTransientRecorderTimeout()
+            }
             catch {
                 onFailure?()
                 record(error)
             }
         }
+    }
+
+    private func clearTransientRecorderTimeout() {
+        guard errorMessage == "Recorder response timed out." else { return }
+        errorMessage = nil
     }
 
     private func apply(connection: ScarecrowBridgeConnectionState) {
@@ -1787,7 +1795,12 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             // A client that attached mid-session, or reconnected, learns the
             // durable annotations here rather than showing an empty pane.
             refreshAnnotations()
+            if supportsInputSelection { refreshInputDevices() }
         }
+        // A response may arrive after the awaiter has already timed out. It is
+        // still useful activity, but only clears the transient timeout banner;
+        // warnings and lifecycle/interruption errors remain visible.
+        if event.success == true { clearTransientRecorderTimeout() }
         if let mic = event.micLevel { micLevel = mic }
         if let system = event.systemLevel { systemLevel = system }
         // The recorder's own session start, when it sends one. `elapsed`
@@ -3434,6 +3447,17 @@ public struct ScarecrowMacContentView: View {
         "scarecrow.artifact-viewer.footer.done"
     public static let systemAudioPermissionGuidance =
         "macOS requests System Audio Recording when the first tap-backed recording starts."
+    /// Preference callbacks briefly report the transcript sentinel before a
+    /// programmatic scroll has settled. Those frames are not evidence that
+    /// the owner manually scrolled away from the live edge.
+    public static func shouldApplyTranscriptFollowSentinel(
+        viewportHeight: CGFloat,
+        programmaticScrollUntil: Date?,
+        now: Date = Date()
+    ) -> Bool {
+        guard viewportHeight > 0 else { return false }
+        return programmaticScrollUntil.map { $0 <= now } ?? true
+    }
     public static func artifactButtonIdentifier(
         sessionID: String,
         kind: ScarecrowMacRecordingRow.Artifact.Kind
@@ -3470,6 +3494,10 @@ public struct ScarecrowMacContentView: View {
     @State private var shareExporter: ScarecrowMacShareExporter
     @State private var liveTranscriptBottomSentinelFrame: CGRect = .zero
     @State private var liveTranscriptViewportHeight: CGFloat = .zero
+    /// Layout emits a transient off-screen sentinel while a programmatic
+    /// scroll is settling. Ignore that frame so appends do not look like a
+    /// manual scroll-away gesture.
+    @State private var liveTranscriptProgrammaticScrollUntil: Date?
     /// The window's actual content width. Measured outside `.frame(minWidth:)`
     /// via a `.background(GeometryReader)` on the whole view -- measuring
     /// anywhere inside reports the overflowed intrinsic width of the sidebar
@@ -4834,16 +4862,20 @@ public struct ScarecrowMacContentView: View {
                             // The sentinel is a 1pt marker just past the last row. Its
                             // top edge lands inside the viewport only when the owner
                             // is at (or very near) the live edge.
+                            guard Self.shouldApplyTranscriptFollowSentinel(
+                                viewportHeight: liveTranscriptViewportHeight,
+                                programmaticScrollUntil: liveTranscriptProgrammaticScrollUntil,
+                                now: Date()) else { return }
                             model.setIsFollowingTranscript(frame.minY < liveTranscriptViewportHeight + 24)
                         }
                         .onChange(of: model.transcriptLines.count) { _, _ in
                             if model.isFollowingTranscript {
-                                proxy.scrollTo("scarecrow.mac.liveTranscript.bottom", anchor: .bottom)
+                                scrollTranscriptToLatest(proxy)
                             }
                         }
                         .onChange(of: model.isFollowingTranscript) { _, following in
                             if following {
-                                proxy.scrollTo("scarecrow.mac.liveTranscript.bottom", anchor: .bottom)
+                                scrollTranscriptToLatest(proxy)
                             }
                         }
                     }
@@ -4882,6 +4914,11 @@ public struct ScarecrowMacContentView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func scrollTranscriptToLatest(_ proxy: ScrollViewProxy) {
+        liveTranscriptProgrammaticScrollUntil = Date().addingTimeInterval(0.5)
+        proxy.scrollTo("scarecrow.mac.liveTranscript.bottom", anchor: .bottom)
     }
 
     /// The resting state of the transcript card. It occupies the full height of
@@ -5200,6 +5237,7 @@ public struct ScarecrowMacContentView: View {
                         .font(.system(.body, design: .default, weight: .semibold))
                         .foregroundStyle(Color.scarecrowTextPrimary)
                     ScarecrowMacLevelMeter(level: muted ? 0 : value, isMuted: muted)
+                        .frame(width: 184, alignment: .leading)
                 }
                 .frame(
                     minWidth: 132,

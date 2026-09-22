@@ -311,6 +311,7 @@ def test_idle_capture_control_labels_do_not_use_caption_type() -> None:
     # the labeled meter body opens the gain choices.
     assert ".font(.system(.body, design: .default, weight: .semibold))" in gauge
     assert "Image(systemName: muted ? mutedSymbol : symbol)" in gauge
+    assert ".frame(width: 184, alignment: .leading)" in gauge
     assert '.accessibilityLabel("\\(label) gain")' in gauge
     assert ".frame(minWidth: 184" in gauge
     assert "minWidth: ScarecrowDesign.Metrics.minimumHitTarget" in gauge

@@ -675,6 +675,35 @@ def test_mic_pause_keeps_far_tee_active(aec_env) -> None:
     cap.stop()
 
 
+def test_mic_pause_preserves_aec_alignment_without_buffering_muted_audio(
+    aec_env,
+) -> None:
+    """Muted near frames consume live far frames without reaching STT."""
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
+    cap.start()
+    callback = _get_callback(aec_env["fake_sd"])
+
+    _push_random_block(callback, 4096, seed=52)
+    _drain_queue(cap)
+    buffered_before_mute = cap.buffer_seconds
+
+    cap.pause(mic=True, far=False)
+    _push_random_block(callback, 4096, seed=53)
+    _drain_queue(cap)
+
+    # A muted near stream must not let the far carry run ahead while the
+    # processing thread still consumes both streams for AEC alignment.
+    assert len(cap._near_carry) == len(cap._far_carry)
+    assert cap.buffer_seconds == pytest.approx(buffered_before_mute)
+
+    cap.resume(mic=True, far=False)
+    _push_random_block(callback, 4096, seed=54)
+    _drain_queue(cap)
+
+    assert cap.buffer_seconds > buffered_before_mute
+    cap.stop()
+
+
 def test_far_pause_keeps_mic_processing_active(aec_env) -> None:
     holder = FarFrameSinkHolder()
     far_frames: list[np.ndarray] = []

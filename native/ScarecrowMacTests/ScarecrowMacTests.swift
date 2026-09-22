@@ -350,6 +350,58 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(model.runtimeState, .recording)
     }
 
+    func testEnteringRecordingRefreshesInputInventory() async {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        bridge.emitConnection(.connected)
+        bridge.emit(.init(
+            name: "capabilities", state: nil, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            capabilities: ["input_devices"]))
+        await waitForCommandCount(1, on: bridge)
+
+        bridge.emit(.init(
+            name: "state", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+        await waitForCommandCount(2, on: bridge)
+
+        XCTAssertGreaterThanOrEqual(
+            bridge.actionCommands.filter { $0.name == "input_devices" }.count, 2)
+        bridge.emit(.init(
+            name: "input_devices", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            inputDevices: [.init(id: 7, name: "USB Mic")], activeInputID: 7,
+            success: true, responseCommand: "input_devices"))
+        XCTAssertEqual(model.selectedInputID, 7)
+        XCTAssertEqual(model.inputDevices.first?.name, "USB Mic")
+    }
+
+    func testSuccessfulBridgeActivityClearsOnlyTransientTimeout() async {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        bridge.commandError = ScarecrowBridgeClientError.commandFailed(
+            "Recorder response timed out.")
+        model.refreshInputDevices()
+        await waitForCommandCount(1, on: bridge)
+        await Task.yield()
+        XCTAssertEqual(model.errorMessage, "Recorder response timed out.")
+
+        bridge.commandError = nil
+        model.refreshInputDevices()
+        await waitForCommandCount(2, on: bridge)
+        await Task.yield()
+        XCTAssertNil(model.errorMessage)
+
+        bridge.emit(.init(
+            name: "warning", state: .recording, text: "AEC degraded", source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+        bridge.emit(.init(
+            name: "command_response", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            success: true, responseCommand: "input_devices"))
+        XCTAssertEqual(model.errorMessage, "AEC degraded")
+    }
+
     func testReconnectSnapshotReplacesTheOptimisticAnnotationList() {
         let bridge = FakeBridge()
         let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
@@ -1200,6 +1252,20 @@ final class ScarecrowMacTests: XCTestCase {
 
         model.jumpToLatestTranscript()
         XCTAssertTrue(model.isFollowingTranscript)
+    }
+
+    func testTranscriptFollowSentinelIgnoresUnsettledProgrammaticScroll() {
+        let now = Date(timeIntervalSinceReferenceDate: 10)
+        XCTAssertFalse(ScarecrowMacContentView.shouldApplyTranscriptFollowSentinel(
+            viewportHeight: 0, programmaticScrollUntil: nil, now: now))
+        XCTAssertFalse(ScarecrowMacContentView.shouldApplyTranscriptFollowSentinel(
+            viewportHeight: 300,
+            programmaticScrollUntil: now.addingTimeInterval(0.5),
+            now: now))
+        XCTAssertTrue(ScarecrowMacContentView.shouldApplyTranscriptFollowSentinel(
+            viewportHeight: 300,
+            programmaticScrollUntil: now.addingTimeInterval(-0.5),
+            now: now))
     }
 
     func testTranscriptFollowStateResetsToTrueOnNewSession() {

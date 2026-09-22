@@ -245,7 +245,9 @@ class EchoCancelledCapture:
         self._apm = None  # rtc.AudioProcessingModule, set on successful start()
         self._rtc = None  # the livekit.rtc module, bound lazily in start()
 
-        self._queue: queue.Queue[tuple[np.ndarray, np.ndarray] | None] | None = None
+        self._queue: queue.Queue[tuple[np.ndarray, np.ndarray, bool] | None] | None = (
+            None
+        )
         self._processing_thread: threading.Thread | None = None
 
         # Opt-in post-AEC corpus capture (Config.AEC_CAPTURE_CORPUS, task
@@ -676,10 +678,17 @@ class EchoCancelledCapture:
                 indata[:, :mic_channels].mean(axis=1), dtype=np.float32
             )
         else:
-            mic_block = np.zeros(0, dtype=np.float32)
+            # Keep the near stream frame-for-frame with the live far stream
+            # while muted.  An empty near block lets the far resampler/carry
+            # run ahead, so the first unmuted block is paired with stale
+            # system audio and AEC can feed that audio into the mic lane.
+            mic_block = np.zeros_like(far_block)
         if self._queue is not None and (not mic_paused or not far_paused):
             with contextlib.suppress(queue.Full):
-                self._queue.put_nowait((mic_block, far_block))
+                # Carry the pause bit through the queue: the processing thread
+                # may observe a later resume before this callback's block is
+                # processed, but muted output must never enter the STT buffer.
+                self._queue.put_nowait((mic_block, far_block, mic_paused))
 
     def _tee_far_frames(self, far_block: np.ndarray) -> None:
         """Hand raw far frames to the holder's current sink without waiting.
@@ -717,7 +726,12 @@ class EchoCancelledCapture:
             finally:
                 q.task_done()
 
-    def _process_pair(self, mic_block: np.ndarray, far_block: np.ndarray) -> None:
+    def _process_pair(
+        self,
+        mic_block: np.ndarray,
+        far_block: np.ndarray,
+        mic_paused: bool = False,
+    ) -> None:
         near_16k = self._near_resampler.push(mic_block)
         far_16k = self._far_resampler.push(far_block)
         self._near_carry = np.concatenate([self._near_carry, near_16k])
@@ -739,13 +753,19 @@ class EchoCancelledCapture:
                     f"far={len(far_chunk)}, expected {FRAME_SAMPLES} samples "
                     "each -- refusing to risk an APM SIGABRT"
                 )
-            self._process_frame(near_chunk, far_chunk)
+            self._process_frame(near_chunk, far_chunk, retain_output=not mic_paused)
 
         used = n_frames * FRAME_SAMPLES
         self._near_carry = self._near_carry[used:]
         self._far_carry = self._far_carry[used:]
 
-    def _process_frame(self, near_f32: np.ndarray, far_f32: np.ndarray) -> None:
+    def _process_frame(
+        self,
+        near_f32: np.ndarray,
+        far_f32: np.ndarray,
+        *,
+        retain_output: bool = True,
+    ) -> None:
         near_i16 = np.clip(near_f32 * 32767.0, -32768, 32767).astype(np.int16)
         far_i16 = np.clip(far_f32 * 32767.0, -32768, 32767).astype(np.int16)
 
@@ -759,6 +779,12 @@ class EchoCancelledCapture:
         # benchmarks/aec_spike/aec3_ceiling.py's _run_apm.
         self._apm.process_reverse_stream(far_frame)
         self._apm.process_stream(near_frame)
+
+        # The muted near frames above are still consumed by AEC so its
+        # reference stream remains aligned, but they are never admitted to
+        # the transcription buffer or optional corpus sink.
+        if not retain_output:
+            return
 
         cleaned_i16 = np.frombuffer(near_frame.data, dtype=np.int16)
         cleaned_f32 = cleaned_i16.astype(np.float32) / 32768.0
