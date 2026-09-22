@@ -5241,28 +5241,41 @@ public struct ScarecrowMacContentView: View {
             .accessibilityLabel(muted ? "Unmute \(label)" : "Mute \(label)")
             .accessibilityIdentifier("\(identifier)-toggle")
 
-            Menu {
-                ForEach(["low", "normal", "high"], id: \.self) { preset in
-                    Button(preset.capitalized) { model.setGain(source: source, preset: preset) }
-                }
-            } label: {
+            ZStack(alignment: .leading) {
                 VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-                    Text("\(label) · \(gain.capitalized)")
-                        .font(.system(.body, design: .default, weight: .semibold))
-                        .foregroundStyle(Color.scarecrowTextPrimary)
+                    HStack(spacing: ScarecrowDesign.Spacing.xs) {
+                        Text("\(label) · \(gain.capitalized)")
+                        Image(systemName: "chevron.down")
+                            .font(.caption2)
+                    }
+                    .font(.system(.body, design: .default, weight: .semibold))
+                    .foregroundStyle(Color.scarecrowTextPrimary)
                     ScarecrowMacLevelMeter(level: muted ? 0 : value, isMuted: muted)
                         .frame(width: 184, alignment: .leading)
                 }
+                .frame(width: 184, alignment: .leading)
                 .frame(
-                    minWidth: 132,
                     minHeight: ScarecrowDesign.Metrics.minimumHitTarget,
                     alignment: .leading)
-                .contentShape(Rectangle())
+                .allowsHitTesting(false)
+
+                // A native borderless Menu only renders part of a composite
+                // label on macOS. Keep the visible ladder in SwiftUI and let
+                // the transparent menu target cover the whole gain row.
+                Menu {
+                    ForEach(["low", "normal", "high"], id: \.self) { preset in
+                        Button(preset.capitalized) { model.setGain(source: source, preset: preset) }
+                    }
+                } label: {
+                    Color.clear
+                        .frame(width: 184, height: ScarecrowDesign.Metrics.minimumHitTarget)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .accessibilityLabel("\(label) gain")
+                .accessibilityValue("\(gain.capitalized), \(muted ? "muted" : "active")")
+                .accessibilityIdentifier(identifier)
             }
-            .menuStyle(.borderlessButton)
-            .accessibilityLabel("\(label) gain")
-            .accessibilityValue("\(gain.capitalized), \(muted ? "muted" : "active")")
-            .accessibilityIdentifier(identifier)
         }
         .opacity(muted ? 0.55 : 1)
         .frame(minWidth: 184, maxWidth: 280, alignment: .leading)

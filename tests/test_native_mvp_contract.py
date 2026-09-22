@@ -1343,6 +1343,13 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert ".frame(height: Self.segmentHeight)" in level_gauge
     assert ".frame(maxWidth: .infinity)" in level_gauge
     assert "Color.scarecrowTextMuted.opacity(0.22)" in level_gauge
+    # The ladder must render outside the native Menu label, which drops the
+    # composite label's meter on macOS. The transparent target still covers it.
+    assert level_gauge.index("ScarecrowMacLevelMeter(level:") < level_gauge.index(
+        "Menu {"
+    )
+    assert "Color.clear" in level_gauge
+    assert ".allowsHitTesting(false)" in level_gauge
     assert '.accessibilityLabel("\\(label) gain")' in level_gauge
     assert ".accessibilityValue(" in level_gauge
 
