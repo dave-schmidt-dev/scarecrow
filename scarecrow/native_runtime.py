@@ -973,7 +973,10 @@ class RuntimeCoordinator:
             )
             return {"result": result}
         if name is CommandName.INPUT_DEVICES:
-            return {"devices": self._call_capture_with("input_devices")}
+            inventory = self._call_capture_with("input_devices")
+            if isinstance(inventory, Mapping) and "devices" in inventory:
+                return dict(inventory)
+            return {"devices": inventory}
         if name is CommandName.SWITCH_INPUT:
             self._require_state(
                 {RuntimeState.RECORDING, RuntimeState.PAUSED}, "switch input"

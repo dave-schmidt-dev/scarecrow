@@ -103,9 +103,10 @@ final class ScarecrowBridgeClientTests: XCTestCase {
     func testNegotiatedCapabilitiesAndInputInventoryResponsesParse() throws {
         let ack = Data(#"{"protocol":"scarecrow.native.bridge","version":1,"type":"hello_ack","capabilities":["commands","events"]}"#.utf8)
         XCTAssertEqual(ScarecrowBridgeFrameParser.capabilities(fromHelloAcknowledgement: ack), ["commands", "events"])
-        let event = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(#"{"type":"response","ok":true,"state":"recording","payload":{"devices":[{"id":2,"name":"USB Mic"}]}}"#.utf8)))
+        let event = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(#"{"type":"response","ok":true,"state":"recording","payload":{"devices":[{"id":2,"name":"USB Mic"}],"active_device_id":2}}"#.utf8)))
         XCTAssertEqual(event.name, "input_devices")
         XCTAssertEqual(event.inputDevices, [.init(id: 2, name: "USB Mic")])
+        XCTAssertEqual(event.activeInputID, 2)
     }
 
     func testEmptyInputInventoryResponseClearsStaleDevices() throws {
@@ -359,7 +360,7 @@ final class ScarecrowBridgeClientTests: XCTestCase {
         XCTAssertEqual(states.prefix(2), [.connecting, .connected])
         XCTAssertEqual(rig.transports[0].writeCount, 1)
         XCTAssertTrue(rig.transports[0].isClosed)
-        XCTAssertEqual(states.last, .degraded("phase=heartbeat error=heartbeat-timeout elapsed_ms=90"))
+        XCTAssertEqual(states.last, .degraded("phase=heartbeat error=heartbeat-timeout elapsed_ms=71"))
     }
 
     @MainActor
@@ -383,8 +384,8 @@ final class ScarecrowBridgeClientTests: XCTestCase {
         let states = await terminalStates(from: client)
 
         XCTAssertEqual(states.prefix(2), [.connecting, .connected])
-        XCTAssertEqual(states.last, .degraded("phase=heartbeat error=heartbeat-timeout elapsed_ms=80"))
-        XCTAssertEqual(rig.transports.single?.writeCount, 2, "hello and one heartbeat are written")
+        XCTAssertEqual(states.last, .degraded("phase=heartbeat error=heartbeat-timeout elapsed_ms=61"))
+        XCTAssertEqual(rig.transports.single?.writeCount, 4, "hello and three cadence heartbeats are written")
     }
 
     @MainActor
@@ -404,7 +405,9 @@ final class ScarecrowBridgeClientTests: XCTestCase {
         let states = await terminalStates(from: client)
 
         XCTAssertGreaterThan(transport.eventFramesRemainingAtFirstHeartbeat ?? 0, 0)
-        XCTAssertEqual(transport.writeCount, 3, "hello plus two scheduled heartbeats; first pong extends liveness")
+        XCTAssertGreaterThanOrEqual(
+            transport.writeCount, 4,
+            "heartbeats continue on cadence while events and the first pong keep liveness current")
         guard case .degraded(let diagnostic) = states.last else {
             return XCTFail("connection should eventually fail after the unacknowledged second heartbeat")
         }
@@ -434,9 +437,39 @@ final class ScarecrowBridgeClientTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(
             transport.writeCount, 3,
             "the delayed first pong must keep the bridge alive for a later heartbeat")
-        XCTAssertLessThanOrEqual(
-            transport.readCount, 4,
-            "waiting beyond the send cadence must not spin on an expired read deadline")
+        XCTAssertEqual(
+            transport.readCount, 9,
+            "each finite cadence/liveness deadline should produce one read, without expired-deadline spin")
+    }
+
+    @MainActor
+    func testTranscriptEventsResetLivenessWhilePongsAreOutstanding() async {
+        let rig = BridgeLifecycleRig()
+        let events = (0..<4).map { index in
+            Data(#"{"type":"event","event":"transcript","state":"recording","payload":{"text":"speech \#(index)"}}"#.utf8)
+        }
+        let transport = BridgeTestTransport(
+            clock: rig.clock,
+            frames: [BridgeLifecycleRig.ack] + events,
+            frameReadInterval: 0.04)
+        rig.transports = [transport]
+        let client = rig.makeClient()
+        var transcriptCount = 0
+        client.onEvent = { event in
+            if event.name == "transcript" { transcriptCount += 1 }
+        }
+
+        let states = await terminalStates(from: client)
+
+        XCTAssertEqual(transcriptCount, events.count, "valid transcript traffic must refresh liveness")
+        XCTAssertGreaterThanOrEqual(
+            transport.writeCount, 4,
+            "heartbeats continue while transcript frames are delivered")
+        XCTAssertTrue(states.contains(.connected))
+        guard case .degraded(let diagnostic) = states.last else {
+            return XCTFail("finite silence after the transcript stream must eventually time out")
+        }
+        XCTAssertTrue(diagnostic.contains("phase=heartbeat error=heartbeat-timeout"))
     }
 
     @MainActor
@@ -501,7 +534,7 @@ final class ScarecrowBridgeClientTests: XCTestCase {
 
         XCTAssertEqual(rig.launchCount, 2)
         XCTAssertEqual(states.filter { $0 == .connected }.count, 2)
-        XCTAssertEqual(states.last, .degraded("phase=restart-exhausted error=heartbeat-timeout elapsed_ms=80"))
+        XCTAssertEqual(states.last, .degraded("phase=restart-exhausted error=heartbeat-timeout elapsed_ms=61"))
     }
 
     @MainActor

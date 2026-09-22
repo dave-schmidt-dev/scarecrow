@@ -307,12 +307,21 @@ def test_idle_capture_control_labels_do_not_use_caption_type() -> None:
     assert ".font(.system(.body, design: .default, weight: .medium))" in utility
     annotation_font = ".font(.system(.body, design: .default, weight: .semibold))"
     assert utility.count(annotation_font) == 1
-    # The meter source is an icon at body weight, not a word. The readability
-    # contract now covers the symbol's size and the spoken label that replaces it.
+    # The meter source is an icon-led, two-action control. The icon mutes and
+    # the labeled meter body opens the gain choices.
     assert ".font(.system(.body, design: .default, weight: .semibold))" in gauge
-    assert "Image(systemName: symbol)" in gauge
-    assert ".accessibilityLabel(label)" in gauge
-    assert ".frame(minWidth: 96" in gauge
+    assert "Image(systemName: muted ? mutedSymbol : symbol)" in gauge
+    assert '.accessibilityLabel("\\(label) gain")' in gauge
+    assert ".frame(minWidth: 184" in gauge
+    assert "minWidth: ScarecrowDesign.Metrics.minimumHitTarget" in gauge
+    assert 'identifier: "meter-mic", muted:' in utility
+    assert 'identifier: "meter-system", muted:' in utility
+    assert ".disabled(!model.supportsAudioControls || !model.canStop)" in gauge
+    assert "micMuteControl" not in source
+    assert "systemMuteControl" not in source
+    assert "micGainControl" not in source
+    assert "systemGainControl" not in source
+    assert "flushControl" not in source
 
     assert "ViewThatFits(in: .horizontal)" in utility
     assert "VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s)" in utility

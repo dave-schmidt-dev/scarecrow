@@ -1335,11 +1335,14 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     # 2026-09-18: the 10pt vertical sliver read as a rendering artifact at Mac
     # sizes, and the continuous bar that replaced it vanished at idle. The meter
     # is a segmented ladder whose unlit segments stay visible with no signal.
-    assert "ScarecrowMacLevelMeter(level: level)" in level_gauge
+    assert (
+        "ScarecrowMacLevelMeter(level: muted ? 0 : value, isMuted: muted)"
+        in level_gauge
+    )
     assert "private static let segmentCount = 12" in level_gauge
     assert ".frame(height: Self.segmentHeight)" in level_gauge
     assert "Color.scarecrowTextMuted.opacity(0.22)" in level_gauge
-    assert ".accessibilityLabel(label)" in level_gauge
+    assert '.accessibilityLabel("\\(label) gain")' in level_gauge
     assert ".accessibilityValue(" in level_gauge
 
     editor = content_view[
@@ -1406,11 +1409,12 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
         "var nextHeartbeatAt = dependencies.now().addingTimeInterval(heartbeatInterval)"
         in bridge
     )
-    assert "var pendingHeartbeat: (requestID: String, deadline: Date)?" in bridge
+    assert "var lastInboundAt = dependencies.now()" in bridge
     assert (
-        "let readDeadline = min("
-        "nextHeartbeatAt, pendingHeartbeat?.deadline ?? nextHeartbeatAt)"
-    ) in bridge
+        "let livenessDeadline = lastInboundAt.addingTimeInterval(heartbeatTimeout)"
+        in bridge
+    )
+    assert ("let readDeadline = min(nextHeartbeatAt, livenessDeadline)") in bridge
     assert (
         "let readTimeout = max("
         "0.001, readDeadline.timeIntervalSince(dependencies.now()))" in bridge

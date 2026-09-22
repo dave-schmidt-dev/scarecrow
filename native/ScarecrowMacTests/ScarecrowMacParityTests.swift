@@ -24,7 +24,7 @@ final class ScarecrowMacParityTests: XCTestCase {
         bridge.emit(.init(
             name: "input_devices", state: .recording, text: nil, source: nil,
             micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
-            inputDevices: [.init(id: 4, name: "Studio Mic")]))
+            inputDevices: [.init(id: 4, name: "Studio Mic")], activeInputID: 4))
 
         model.switchInput(to: 4)
         model.setMuted(source: "mic", muted: true)

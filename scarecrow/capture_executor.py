@@ -1038,12 +1038,29 @@ class HeadlessCaptureExecutor(CaptureExecutor):
         except Exception as exc:
             raise RuntimeError("input device inventory is unavailable") from exc
         entries = [raw] if isinstance(raw, Mapping) else list(raw)
-        return [
+        devices = [
             {"id": index, "name": str(device.get("name", f"Device {index}"))}
             for index, device in enumerate(entries)
             if isinstance(device, Mapping)
             and int(device.get("max_input_channels", 0) or 0) > 0
         ]
+        active_device_id = self._mic_device_id
+        if active_device_id is None:
+            opened_device_id = getattr(self._audio_recorder, "_opened_device_id", None)
+            if isinstance(opened_device_id, int) and not isinstance(
+                opened_device_id, bool
+            ):
+                active_device_id = opened_device_id
+        return {"devices": devices, "active_device_id": active_device_id}
+
+    def _input_device_entries(self) -> list[Mapping[str, object]]:
+        """Return the inventory rows for internal validation and switching."""
+        inventory = self.input_devices()
+        if isinstance(inventory, Mapping):
+            raw_devices = inventory.get("devices", [])
+        else:
+            raw_devices = inventory
+        return [item for item in raw_devices if isinstance(item, Mapping)]
 
     def switch_input(self, device_id: int) -> object:
         """Switch the mic through the shared lifecycle admission seam."""
@@ -1068,7 +1085,7 @@ class HeadlessCaptureExecutor(CaptureExecutor):
         with self._lock:
             if not self._recording or self._session is None:
                 raise RuntimeError("capture is not active")
-            devices = self.input_devices()
+            devices = self._input_device_entries()
             if not any(item["id"] == device_id for item in devices):
                 raise RuntimeError("input device is unavailable")
         transaction = DeviceRebuildTransaction(
@@ -1139,7 +1156,7 @@ class HeadlessCaptureExecutor(CaptureExecutor):
         device_name = next(
             (
                 str(item["name"])
-                for item in self.input_devices()
+                for item in self._input_device_entries()
                 if item["id"] == device_id
             ),
             None,
@@ -1503,6 +1520,7 @@ class HeadlessCaptureExecutor(CaptureExecutor):
         with self._lock:
             if self._recording:
                 raise RuntimeError("capture is already active")
+            self._mic_device_id = None
             self._discarded = False
             self._post_processing_pending = False
             self._annotation_history = []
@@ -1552,7 +1570,13 @@ class HeadlessCaptureExecutor(CaptureExecutor):
             self._aec_liveness_started_at = self._started_at
             self._elapsed = 0
             self._segment = 1
-            self._mic_device_id = None
+            opened_device_id = getattr(self._audio_recorder, "_opened_device_id", None)
+            self._mic_device_id = (
+                opened_device_id
+                if isinstance(opened_device_id, int)
+                and not isinstance(opened_device_id, bool)
+                else None
+            )
             self._sync_resource_projection(state=ResourceState.LIVE)
             cfg = self._default_cfg()
             self._aggregate_sample_rate = int(

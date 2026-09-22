@@ -1760,7 +1760,12 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             capabilities = event.capabilities
             if capabilities.contains("input_devices") { refreshInputDevices() }
         }
-        if event.name == "input_devices" { inputDevices = event.inputDevices }
+        if event.name == "input_devices" {
+            inputDevices = event.inputDevices
+            if let activeInputID = event.activeInputID {
+                selectedInputID = activeInputID
+            }
+        }
         let previousState = runtimeState
         if let state = event.state { applyRuntimeState(state) }
         // After the state, so a snapshot is judged against the session that is
@@ -4616,11 +4621,15 @@ public struct ScarecrowMacContentView: View {
         HStack(spacing: ScarecrowDesign.Spacing.xl) {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
                 levelGauge(
-                    "Mic", symbol: "mic.fill", value: model.micLevel,
-                    identifier: "meter-mic")
+                    "Mic", symbol: "mic.fill", mutedSymbol: "mic.slash.fill",
+                    value: model.micLevel,
+                    identifier: "meter-mic", muted: model.micMuted,
+                    gain: model.micGain, source: "mic")
                 levelGauge(
-                    "System", symbol: "speaker.wave.2.fill", value: model.systemLevel,
-                    identifier: "meter-system")
+                    "System", symbol: "speaker.wave.2.fill", mutedSymbol: "speaker.slash.fill",
+                    value: model.systemLevel,
+                    identifier: "meter-system", muted: model.systemMuted,
+                    gain: model.systemGain, source: "sys")
             }
             Divider().frame(height: 48)
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
@@ -4674,25 +4683,11 @@ public struct ScarecrowMacContentView: View {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: ScarecrowDesign.Spacing.s) {
                     inputControl
-                    micMuteControl
-                    systemMuteControl
-                    micGainControl
-                    systemGainControl
-                    flushControl
                 }
                 .fixedSize(horizontal: true, vertical: false)
 
                 VStack(spacing: ScarecrowDesign.Spacing.s) {
-                    HStack(spacing: ScarecrowDesign.Spacing.s) {
-                        inputControl
-                        micMuteControl
-                        systemMuteControl
-                    }
-                    HStack(spacing: ScarecrowDesign.Spacing.s) {
-                        micGainControl
-                        systemGainControl
-                        flushControl
-                    }
+                    inputControl
                 }
             }
             .frame(maxWidth: .infinity, alignment: .center)
@@ -4712,38 +4707,6 @@ public struct ScarecrowMacContentView: View {
             }
         }
         .disabled(!model.supportsInputSelection || !model.canStop)
-    }
-
-    private var micMuteControl: some View {
-        Button(model.micMuted ? "Unmute Mic" : "Mute Mic") {
-            model.setMuted(source: "mic", muted: !model.micMuted)
-        }
-    }
-
-    private var systemMuteControl: some View {
-        Button(model.systemMuted ? "Unmute System" : "Mute System") {
-            model.setMuted(source: "sys", muted: !model.systemMuted)
-        }
-    }
-
-    private var micGainControl: some View {
-        Menu("Mic Gain: \(model.micGain)") {
-            ForEach(["low", "normal", "high"], id: \.self) { preset in
-                Button(preset.capitalized) { model.setGain(source: "mic", preset: preset) }
-            }
-        }
-    }
-
-    private var systemGainControl: some View {
-        Menu("System Gain: \(model.systemGain)") {
-            ForEach(["low", "normal", "high"], id: \.self) { preset in
-                Button(preset.capitalized) { model.setGain(source: "sys", preset: preset) }
-            }
-        }
-    }
-
-    private var flushControl: some View {
-        Button("Flush") { model.flush() }
     }
 
     /// Leading clearance for the standard close/minimize/zoom buttons. The shell
@@ -5197,25 +5160,61 @@ public struct ScarecrowMacContentView: View {
         }
     }
 
-    /// The source is an icon rather than a word: "Mic"/"System" spent a third of
-    /// the strip's width restating what a symbol says at a glance. The spoken
-    /// label survives on the accessibility element below.
+    /// The icon is the mute target; the meter body is the gain menu. Keeping both
+    /// actions on the existing meter row leaves the capture strip compact while
+    /// making the active gain visible at a glance.
     private func levelGauge(
-        _ label: String, symbol: String, value: Double, identifier: String
+        _ label: String,
+        symbol: String,
+        mutedSymbol: String,
+        value: Double,
+        identifier: String,
+        muted: Bool,
+        gain: String,
+        source: String
     ) -> some View {
-        let level = min(max(value, 0), 1)
         return HStack(spacing: ScarecrowDesign.Spacing.s) {
-            Image(systemName: symbol)
-                .font(.system(.body, design: .default, weight: .semibold))
-                .foregroundStyle(Color.scarecrowTextSecondary)
-                .frame(width: 18)
-            ScarecrowMacLevelMeter(level: level)
+            Button {
+                model.setMuted(source: source, muted: !muted)
+            } label: {
+                Image(systemName: muted ? mutedSymbol : symbol)
+                    .font(.system(.body, design: .default, weight: .semibold))
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                    .frame(
+                        minWidth: ScarecrowDesign.Metrics.minimumHitTarget,
+                        minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(muted ? "Unmute \(label)" : "Mute \(label)")
+            .accessibilityLabel(muted ? "Unmute \(label)" : "Mute \(label)")
+            .accessibilityIdentifier("\(identifier)-toggle")
+
+            Menu {
+                ForEach(["low", "normal", "high"], id: \.self) { preset in
+                    Button(preset.capitalized) { model.setGain(source: source, preset: preset) }
+                }
+            } label: {
+                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                    Text("\(label) · \(gain.capitalized)")
+                        .font(.system(.body, design: .default, weight: .semibold))
+                        .foregroundStyle(Color.scarecrowTextPrimary)
+                    ScarecrowMacLevelMeter(level: muted ? 0 : value, isMuted: muted)
+                }
+                .frame(
+                    minWidth: 132,
+                    minHeight: ScarecrowDesign.Metrics.minimumHitTarget,
+                    alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .accessibilityLabel("\(label) gain")
+            .accessibilityValue("\(gain.capitalized), \(muted ? "muted" : "active")")
+            .accessibilityIdentifier(identifier)
         }
-        .frame(minWidth: 96, maxWidth: 280, alignment: .leading)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(label)
-        .accessibilityValue("\(Int(min(max(value, 0), 1) * 100)) percent")
-        .accessibilityIdentifier(identifier)
+        .opacity(muted ? 0.55 : 1)
+        .frame(minWidth: 184, maxWidth: 280, alignment: .leading)
+        .disabled(!model.supportsAudioControls || !model.canStop)
     }
 
     /// A segmented ladder rather than a continuous bar. A single filled capsule
@@ -5224,6 +5223,7 @@ public struct ScarecrowMacContentView: View {
     /// than a color change, and need no animation loop to look alive.
     private struct ScarecrowMacLevelMeter: View {
         let level: Double
+        var isMuted = false
 
         /// Decays rather than resetting, so a transient peak stays readable for
         /// a moment after the level drops away from it.
@@ -5238,7 +5238,7 @@ public struct ScarecrowMacContentView: View {
         private static let clipFraction = 0.85
 
         var body: some View {
-            let clamped = min(max(level, 0), 1)
+            let clamped = isMuted ? 0 : min(max(level, 0), 1)
             let lit = Int((clamped * Double(Self.segmentCount)).rounded(.up))
             let peakIndex = peak > 0
                 ? min(
@@ -5248,7 +5248,8 @@ public struct ScarecrowMacContentView: View {
             return HStack(spacing: Self.segmentSpacing) {
                 ForEach(0..<Self.segmentCount, id: \.self) { index in
                     RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                        .fill(Self.segmentColor(index: index, lit: lit, peakIndex: peakIndex))
+                        .fill(Self.segmentColor(
+                            index: index, lit: lit, peakIndex: peakIndex, muted: isMuted))
                 }
             }
             .frame(height: Self.segmentHeight)
@@ -5258,7 +5259,10 @@ public struct ScarecrowMacContentView: View {
             }
         }
 
-        private static func segmentColor(index: Int, lit: Int, peakIndex: Int) -> Color {
+        private static func segmentColor(
+            index: Int, lit: Int, peakIndex: Int, muted: Bool
+        ) -> Color {
+            if muted { return Color.scarecrowTextMuted.opacity(0.16) }
             let fraction = Double(index + 1) / Double(segmentCount)
             let full: Color
             if fraction > clipFraction {

@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Scarecrow audio controls</title>
+  <style>
+    :root { color-scheme: dark; --bg:#111512; --panel:#181e1a; --raised:#202822; --line:#344038; --text:#f3f5f3; --muted:#9ca9a0; --accent:#9dcc72; --warn:#e2bd67; }
+    * { box-sizing:border-box; }
+    body { margin:0; min-height:100vh; display:grid; place-items:center; background:var(--bg); color:var(--text); font:15px/1.4 -apple-system,system-ui,sans-serif; }
+    main { width:min(760px,calc(100vw - 36px)); padding:28px; border:1px solid var(--line); border-radius:16px; background:var(--panel); }
+    h1 { margin:0; font-size:22px; }
+    .lede { margin:5px 0 24px; color:var(--muted); }
+    .row { display:flex; align-items:center; gap:18px; flex-wrap:wrap; }
+    .input { min-width:190px; height:38px; padding:0 12px; border:1px solid var(--line); border-radius:9px; color:var(--text); background:var(--raised); }
+    .meter-control { position:relative; display:grid; grid-template-columns:42px minmax(160px,1fr); align-items:center; width:260px; min-height:52px; border:1px solid transparent; border-radius:10px; background:transparent; }
+    .meter-control:hover, .meter-control:focus-within { border-color:var(--line); background:var(--raised); }
+    .mute { align-self:stretch; border:0; border-radius:9px; color:var(--text); background:transparent; cursor:pointer; font-size:20px; }
+    .gain { align-self:stretch; display:grid; align-content:center; gap:6px; border:0; color:inherit; background:transparent; cursor:pointer; text-align:left; }
+    .label { color:var(--muted); font-size:12px; font-weight:650; }
+    .segments { display:grid; grid-template-columns:repeat(12,1fr); gap:2px; }
+    .segments i { height:8px; border-radius:2px; background:#344038; }
+    .segments i.on { background:var(--accent); }
+    .segments i.hot { background:var(--warn); }
+    .meter-control.muted { opacity:.48; }
+    .menu { position:absolute; z-index:2; top:49px; left:40px; width:132px; display:none; padding:5px; border:1px solid var(--line); border-radius:9px; background:var(--raised); box-shadow:0 12px 30px #0008; }
+    .menu.open { display:grid; }
+    .menu button { padding:7px 9px; border:0; border-radius:6px; color:var(--text); background:transparent; text-align:left; cursor:pointer; }
+    .menu button:hover, .menu button.selected { background:#344038; }
+    .note { margin:22px 0 0; color:var(--muted); font-size:12px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Recording</h1>
+    <p class="lede">The live meters are the audio controls. No separate mute, gain, or flush buttons.</p>
+    <div class="row">
+      <select class="input" aria-label="Active microphone input">
+        <option>MacBook Pro Microphone</option>
+        <option>Studio Display Microphone</option>
+      </select>
+      <div id="meters" class="row"></div>
+    </div>
+    <p class="note">Click an icon to mute. Click its meter to choose Low, Normal, or High gain.</p>
+  </main>
+  <script>
+    const model = {
+      sources: [
+        { id:'mic', name:'Mic', icon:'🎤', muted:false, gain:'Normal', level:7 },
+        { id:'sys', name:'System', icon:'🔊', muted:false, gain:'Normal', level:9 }
+      ],
+      openMenu:null
+    };
+    const gains = ['Low','Normal','High'];
+    const escapeHTML = value => String(value).replace(/[&<>'"]/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[char]));
+    function render() {
+      document.getElementById('meters').innerHTML = model.sources.map(source => `
+        <section class="meter-control ${source.muted ? 'muted' : ''}" data-source="${source.id}">
+          <button class="mute" data-mute="${source.id}" aria-label="${source.muted ? 'Unmute' : 'Mute'} ${source.name}">${source.muted ? '🔇' : source.icon}</button>
+          <button class="gain" data-gain="${source.id}" aria-label="${source.name} gain, ${source.gain}">
+            <span class="label">${escapeHTML(source.name)} · ${escapeHTML(source.gain)}</span>
+            <span class="segments">${Array.from({length:12},(_,i)=>`<i class="${i < source.level && !source.muted ? (i > 9 ? 'hot' : 'on') : ''}"></i>`).join('')}</span>
+          </button>
+          <div class="menu ${model.openMenu === source.id ? 'open' : ''}">${gains.map(gain => `<button class="${gain === source.gain ? 'selected' : ''}" data-set-gain="${source.id}" data-value="${gain}">${gain}</button>`).join('')}</div>
+        </section>`).join('');
+    }
+    document.addEventListener('click', event => {
+      const mute = event.target.closest('[data-mute]');
+      const gain = event.target.closest('[data-gain]');
+      const selection = event.target.closest('[data-set-gain]');
+      if (mute) model.sources.find(item => item.id === mute.dataset.mute).muted ^= true;
+      if (gain) model.openMenu = model.openMenu === gain.dataset.gain ? null : gain.dataset.gain;
+      if (selection) { model.sources.find(item => item.id === selection.dataset.setGain).gain = selection.dataset.value; model.openMenu = null; }
+      if (mute || gain || selection) render();
+    });
+    render();
+  </script>
+</body>
+</html>

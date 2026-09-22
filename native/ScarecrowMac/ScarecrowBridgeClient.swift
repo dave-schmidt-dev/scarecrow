@@ -162,6 +162,9 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
     public let decision: ScarecrowBridgeDecisionRequest?
     public let capabilities: Set<String>
     public let inputDevices: [ScarecrowBridgeInputDevice]
+    /// The recorder's actual active input, when the inventory response carries it.
+    /// A missing value is not inferred from the inventory order.
+    public let activeInputID: Int?
     public let success: Bool?
     public let errorCode: String?
     public let requestID: String?
@@ -202,6 +205,7 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
         decision: ScarecrowBridgeDecisionRequest?,
         capabilities: Set<String> = [],
         inputDevices: [ScarecrowBridgeInputDevice] = [],
+        activeInputID: Int? = nil,
         success: Bool? = nil,
         errorCode: String? = nil,
         requestID: String? = nil,
@@ -230,6 +234,7 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
         self.decision = decision
         self.capabilities = capabilities
         self.inputDevices = inputDevices
+        self.activeInputID = activeInputID
         self.success = success
         self.errorCode = errorCode
         self.requestID = requestID
@@ -415,6 +420,7 @@ public enum ScarecrowBridgeFrameParser {
                       let name = item["name"] as? String else { return nil }
                 return .init(id: id, name: name)
             }
+            let activeInputID = (payload["active_device_id"] as? NSNumber)?.intValue
             let isRecall = payload.keys.contains("hint") || payload.keys.contains("prior_session")
             let annotationPayload = payload["annotations"] as? [[String: Any]]
             let annotations = annotationPayload.map { items in
@@ -457,7 +463,8 @@ public enum ScarecrowBridgeFrameParser {
                 state: (object["state"] as? String).flatMap(ScarecrowBridgeRuntimeState.init(rawValue:)),
                 text: object["error"] as? String,
                 source: nil, micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
-                inputDevices: devices, success: ok, errorCode: object["error_code"] as? String,
+                inputDevices: devices, activeInputID: activeInputID, success: ok,
+                errorCode: object["error_code"] as? String,
                 requestID: object["request_id"] as? String,
                 recallHint: recallHint,
                 recallPriorSession: recallPriorSession,
@@ -1156,44 +1163,55 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
         startedAt: Date
     ) async throws {
         var nextHeartbeatAt = dependencies.now().addingTimeInterval(heartbeatInterval)
-        var pendingHeartbeat: (requestID: String, deadline: Date)?
+        var lastInboundAt = dependencies.now()
         while !Task.isCancelled {
             guard child.isRunning else {
                 throw lifecycle(.connected, .peerDisconnected, child: child, startedAt: startedAt)
             }
             let now = dependencies.now()
-            if let pendingHeartbeat, now >= pendingHeartbeat.deadline {
+            if now.timeIntervalSince(lastInboundAt) >= heartbeatTimeout {
                 throw lifecycle(.heartbeat, .heartbeatTimeout, child: child, startedAt: startedAt)
             }
 
-            if pendingHeartbeat == nil, now >= nextHeartbeatAt {
+            if now >= nextHeartbeatAt {
                 let requestID = UUID().uuidString
                 try transport.write(ScarecrowBridgeFrameParser.heartbeat(requestID: requestID))
-                pendingHeartbeat = (requestID, now.addingTimeInterval(heartbeatTimeout))
                 repeat {
                     nextHeartbeatAt = nextHeartbeatAt.addingTimeInterval(heartbeatInterval)
                 } while nextHeartbeatAt <= now
             }
 
-            let readDeadline = pendingHeartbeat?.deadline ?? nextHeartbeatAt
+            // Heartbeats are scheduled independently of their acknowledgements.
+            // The liveness deadline is based on any valid inbound frame, so a
+            // busy recorder can continue delivering transcripts while pongs lag.
+            let livenessDeadline = lastInboundAt.addingTimeInterval(heartbeatTimeout)
+            let readDeadline = min(nextHeartbeatAt, livenessDeadline)
             let readTimeout = max(0.001, readDeadline.timeIntervalSince(dependencies.now()))
             guard let frame = try await transport.readFrame(timeout: readTimeout) else { continue }
+            let receivedAt = dependencies.now()
             if let pongID = try ScarecrowBridgeFrameParser.pongRequestID(from: frame) {
-                if pongID == pendingHeartbeat?.requestID {
-                    pendingHeartbeat = nil
-                }
+                _ = pongID
+                lastInboundAt = receivedAt
                 continue
             }
-            try consume(frame)
+            if try consume(frame) {
+                lastInboundAt = receivedAt
+            }
         }
     }
 
-    private func consume(_ frame: Data) throws {
-        if try ScarecrowBridgeFrameParser.pongRequestID(from: frame) != nil { return }
+    @discardableResult
+    private func consume(_ frame: Data) throws -> Bool {
+        var parsed = false
         if let response = try ScarecrowBridgeFrameParser.response(from: frame) {
             _ = responseAwaiter.resolve(response)
+            parsed = true
         }
-        if let event = try ScarecrowBridgeFrameParser.parse(frame) { onEvent?(event) }
+        if let event = try ScarecrowBridgeFrameParser.parse(frame) {
+            onEvent?(event)
+            parsed = true
+        }
+        return parsed
     }
 
     private func lifecycle(

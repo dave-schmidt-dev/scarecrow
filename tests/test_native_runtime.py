@@ -1615,6 +1615,7 @@ def test_annotation_validation_and_invalid_state_are_typed() -> None:
 def test_force_flush_mute_gain_inventory_and_switch(tmp_path) -> None:
     session = _HeadlessSession(tmp_path)
     mic = _HeadlessResource()
+    mic._opened_device_id = 1
     system = _HeadlessResource()
     aec = _HeadlessResource()
     batch = _HeadlessBatch()
@@ -1646,6 +1647,7 @@ def test_force_flush_mute_gain_inventory_and_switch(tmp_path) -> None:
     assert gain.ok and system._gain == 2.0
     inventory = runtime.dispatch(command("input_devices", "devices"))
     assert inventory.payload["devices"] == [{"id": 1, "name": "Built-in Mic"}]
+    assert inventory.payload["active_device_id"] == 1
     unavailable = runtime.dispatch(
         command("switch_input", "missing-device", device_id=99)
     )
