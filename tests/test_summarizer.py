@@ -2100,3 +2100,143 @@ def test_sync_to_obsidian_does_not_rechmod_session_storage(tmp_path: Path) -> No
     _sync_to_obsidian(source, "session", vault)
     assert stat.S_IMODE(source.stat().st_mode) == 0o644
     assert stat.S_IMODE((vault / "session.md").stat().st_mode) == 0o600
+
+
+def test_build_prompt_empty_task_and_context_with_ids_survive_and_flag_moments() -> (
+    None
+):
+    """Empty-text TASK and CONTEXT creates with an id must survive projection
+    and produce flagged-moment directives in _build_prompt, while empty NOTE creates
+    and empty updates remain rejected."""
+    events = [
+        {"type": "transcript", "text": "Discussion starts here.", "elapsed": 1},
+        {
+            "type": "note",
+            "tag": " TASK ",
+            "text": "",
+            "annotation_id": "task-empty-1",
+            "elapsed": 10,
+        },
+        {
+            "type": "note",
+            "tag": " CONTEXT ",
+            "text": "",
+            "annotation_id": "ctx-empty-1",
+            "elapsed": 20,
+        },
+        {
+            "type": "note",
+            "tag": "NOTE",
+            "text": "",
+            "annotation_id": "note-empty-1",
+            "elapsed": 30,
+        },
+        {
+            "type": "note",
+            "tag": "TASK",
+            "text": "Valid task",
+            "annotation_id": "task-valid-2",
+            "elapsed": 40,
+        },
+        {
+            "type": "annotation_update",
+            "annotation_id": "task-valid-2",
+            "operation_id": "up-empty-1",
+            "text": "",
+        },
+    ]
+
+    _system, prompt, _elapsed = _build_prompt(events)
+
+    # Empty TASK produce derive-task flagged-moment directive
+    assert (
+        "[TASK] (moment flagged — derive the task from the surrounding transcript)"
+        in prompt
+    )
+    # Empty CONTEXT produce background-context flagged-moment directive
+    assert (
+        "[CONTEXT] (moment flagged — surrounding content is background context)"
+        in prompt
+    )
+    # Valid task survives and empty update was rejected
+    assert "[TASK: Valid task]" in prompt
+    # Empty NOTE was rejected
+    assert "[NOTE" not in prompt
+
+
+def test_empty_task_and_context_annotations_task_review_and_snapshot_behavior(
+    tmp_path: Path,
+) -> None:
+    """Task review and live annotation snapshot behavior for empty TASK/CONTEXT."""
+    from scarecrow.annotations import active_annotations
+    from scarecrow.capture_executor import _annotation_snapshot_item
+    from scarecrow.task_review import _extract_explicit_task_notes
+
+    transcript_file = tmp_path / "transcript.jsonl"
+    events = [
+        {
+            "type": "note",
+            "tag": "TASK",
+            "text": "",
+            "annotation_id": "task-empty-1",
+            "elapsed": 10,
+            "source": "tui",
+        },
+        {
+            "type": "note",
+            "tag": "CONTEXT",
+            "text": "",
+            "annotation_id": "ctx-empty-1",
+            "elapsed": 20,
+            "source": "tui",
+        },
+        {
+            "type": "note",
+            "tag": "NOTE",
+            "text": "",
+            "annotation_id": "note-empty-1",
+            "elapsed": 30,
+            "source": "tui",
+        },
+        {
+            "type": "note",
+            "tag": "TASK",
+            "text": "Review architecture doc",
+            "annotation_id": "task-valid-2",
+            "elapsed": 40,
+            "source": "tui",
+        },
+        {
+            "type": "annotation_update",
+            "annotation_id": "task-valid-2",
+            "operation_id": "op-empty-update",
+            "text": "",
+            "source": "tui",
+        },
+    ]
+    with transcript_file.open("w", encoding="utf-8") as f:
+        for ev in events:
+            f.write(json.dumps(ev) + "\n")
+
+    # 1. Task review extraction: empty-text tasks have no action item text,
+    # so only non-empty tasks are returned; empty update did not erase valid task.
+    reviewed_tasks = _extract_explicit_task_notes(tmp_path)
+    assert len(reviewed_tasks) == 1
+    assert reviewed_tasks[0]["text"] == "Review architecture doc"
+
+    # 2. Live annotation snapshot: active_annotations retains empty TASK and CONTEXT,
+    # drops empty NOTE, and ignores empty update.
+    active = active_annotations(events)
+    snapshot_items = [
+        _annotation_snapshot_item(note) for note in active if note.get("annotation_id")
+    ]
+    assert len(snapshot_items) == 3
+
+    by_id = {item["annotation_id"]: item for item in snapshot_items}
+    assert by_id["task-empty-1"]["command"] == "task"
+    assert by_id["task-empty-1"]["text"] == ""
+    assert by_id["ctx-empty-1"]["command"] == "context"
+    assert by_id["ctx-empty-1"]["text"] == ""
+    assert by_id["task-valid-2"]["command"] == "task"
+    assert by_id["task-valid-2"]["text"] == "Review architecture doc"
+    assert "note-empty-1" not in by_id

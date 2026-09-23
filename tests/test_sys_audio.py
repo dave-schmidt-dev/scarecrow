@@ -20,7 +20,11 @@ def output_path(tmp_path: Path) -> Path:
 
 @pytest.fixture()
 def mock_sf():
+    import soundfile as real_sf
+
     mock = MagicMock()
+    mock.LibsndfileError = real_sf.LibsndfileError
+    mock.SoundFileError = real_sf.SoundFileError
     mock_file = MagicMock()
     mock.SoundFile.return_value = mock_file
     with patch.dict("sys.modules", {"soundfile": mock}):
@@ -457,14 +461,148 @@ def test_sys_failed_soundfile_open_has_no_writer_leak(
         assert capture.is_recording is False
 
 
-def test_sys_disk_write_failed_is_surfaced(output_path: Path, mock_sf) -> None:
+def test_sys_write_failure_is_surfaced(output_path: Path, mock_sf) -> None:
+    import soundfile as sf
+
     _, mock_file = mock_sf
-    mock_file.write.side_effect = OSError("disk full")
+    mock_file.write.side_effect = sf.LibsndfileError("disk full")
     capture = _make_capture(output_path)
     capture.start()
     capture.ingest_frames(np.zeros(1024, dtype=np.float32))
     capture.stop()
     assert capture.disk_write_failed is True
+
+
+def test_sys_writer_handles_assertion_error(output_path: Path, mock_sf) -> None:
+    """System audio writer must catch AssertionError and set disk_write_failed."""
+    _, mock_file = mock_sf
+    mock_file.write.side_effect = AssertionError("soundfile internal assertion failed")
+    capture = _make_capture(output_path)
+    capture.start()
+    capture.ingest_frames(np.zeros(1024, dtype=np.float32))
+    capture.stop()
+    assert capture.disk_write_failed is True
+
+
+def test_sys_stop_bounded_when_writer_fails_libsndfile_error_and_queue_full(
+    output_path: Path, mock_sf
+) -> None:
+    """stop() must return within bound and set disk_write_failed on full queue."""
+    import contextlib
+    import time
+
+    import soundfile as sf
+
+    _, mock_file = mock_sf
+    mock_file.write.side_effect = sf.LibsndfileError("disk write failed")
+    capture = _make_capture(output_path)
+    capture._writer_join_timeout = 0.5
+    capture.start()
+
+    capture.ingest_frames(np.zeros(1024, dtype=np.float32))
+    time.sleep(0.05)
+
+    while True:
+        try:
+            capture._write_queue.put_nowait(("audio", np.zeros(1, dtype="int16")))
+        except queue.Full:
+            break
+
+    start_time = time.monotonic()
+    stop_thread = threading.Thread(target=capture.stop)
+    stop_thread.start()
+    stop_thread.join(timeout=1.5)
+    elapsed = time.monotonic() - start_time
+
+    try:
+        assert not stop_thread.is_alive(), (
+            "stop() hung on put(None) with full queue and dead writer"
+        )
+        assert elapsed <= capture._writer_join_timeout + 0.5
+        assert capture.disk_write_failed is True
+    finally:
+        if stop_thread.is_alive():
+            with contextlib.suppress(Exception):
+                while not capture._write_queue.empty():
+                    capture._write_queue.get_nowait()
+            stop_thread.join(timeout=1.0)
+
+
+def test_sys_full_queue_shutdown_eventually_closes_after_writer_unblocks(
+    output_path: Path, mock_sf
+) -> None:
+    """Timed-out shutdown must not strand the aggregate writer on an empty queue."""
+    _, mock_file = mock_sf
+    entered = threading.Event()
+    unblock = threading.Event()
+
+    def blocked_write(_data):
+        entered.set()
+        unblock.wait(timeout=5)
+
+    mock_file.write.side_effect = blocked_write
+    capture = _make_capture(output_path)
+    capture._writer_join_timeout = 0.1
+    capture.start()
+    writer = capture._writer_thread
+    capture._write_queue.put(("audio", np.zeros(1, dtype="int16")))
+    assert entered.wait(timeout=2)
+    while True:
+        try:
+            capture._write_queue.put_nowait(("audio", np.zeros(1, dtype="int16")))
+        except queue.Full:
+            break
+    queued_chunks = capture._write_queue.qsize() + 1
+    marker = output_path.with_name(output_path.name + ".incomplete")
+
+    try:
+        capture.stop()
+        assert capture.disk_write_failed is True
+        assert writer is not None and writer.is_alive()
+        assert marker.exists()
+    finally:
+        unblock.set()
+        if writer is not None:
+            writer.join(timeout=3)
+
+    assert writer is not None and not writer.is_alive()
+    assert mock_file.write.call_count == queued_chunks
+    mock_file.close.assert_called_once()
+    assert capture.is_durably_closed is True
+    assert not marker.exists()
+
+
+def test_sys_start_refuses_second_writer_while_prior_writer_is_alive(
+    output_path: Path, mock_sf
+) -> None:
+    """A timed-out stop must not allow a second writer on the shared queue."""
+    mock_sf_module, mock_file = mock_sf
+    entered = threading.Event()
+    unblock = threading.Event()
+
+    def blocked_write(_data):
+        entered.set()
+        unblock.wait(timeout=5)
+
+    mock_file.write.side_effect = blocked_write
+    capture = _make_capture(output_path)
+    capture._writer_join_timeout = 0.1
+    capture.start()
+    writer = capture._writer_thread
+    capture._write_queue.put(("audio", np.zeros(1, dtype="int16")))
+    assert entered.wait(timeout=2)
+    capture.stop()
+    mock_sf_module.SoundFile.side_effect = AssertionError("second SoundFile opened")
+
+    try:
+        with pytest.raises(RuntimeError, match="writer"):
+            capture.start()
+        assert capture._writer_thread is writer
+        assert mock_sf_module.SoundFile.call_count == 1
+    finally:
+        unblock.set()
+        if writer is not None:
+            writer.join(timeout=3)
 
 
 def test_sys_stop_writer_hang_sets_disk_write_failed(

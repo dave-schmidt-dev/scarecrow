@@ -13,6 +13,7 @@ log = logging.getLogger(__name__)
 
 UPDATE_EVENT = "annotation_update"
 DELETE_EVENT = "annotation_delete"
+_EMPTY_TEXT_TAGS: frozenset[str] = frozenset({"TASK", "CONTEXT"})
 
 
 def _identifier(value: object) -> str | None:
@@ -54,12 +55,14 @@ def project_annotations(events: Iterable[Mapping[str, object]]) -> list[dict]:
                 projected.append(event)
                 continue
             stable_id = _identifier(annotation_id)
+            tag = event.get("tag")
+            text = event.get("text")
             is_valid_create = (
                 stable_id is not None
-                and isinstance(event.get("tag"), str)
-                and bool(event["tag"].strip())
-                and isinstance(event.get("text"), str)
-                and bool(event["text"].strip())
+                and isinstance(tag, str)
+                and bool(tag.strip())
+                and isinstance(text, str)
+                and (bool(text.strip()) or tag.strip().upper() in _EMPTY_TEXT_TAGS)
             )
             if not is_valid_create:
                 _diagnostic("malformed annotation create")
@@ -68,6 +71,7 @@ def project_annotations(events: Iterable[Mapping[str, object]]) -> list[dict]:
                 _diagnostic("duplicate annotation create")
                 continue
             event["annotation_id"] = stable_id
+            event["tag"] = tag.strip().upper()
             active_by_id[stable_id] = len(projected)
             projected.append(event)
             continue

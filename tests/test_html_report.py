@@ -860,3 +860,89 @@ def test_render_minute_data_speakers_roundtrips_multiword_names() -> None:
     assert match is not None, f"No data-speakers attribute found in: {rendered}"
     decoded = json.loads(html_mod.unescape(match.group(1)))
     assert decoded == sorted(["Dr. Smith", "Jane Doe"])
+
+
+def test_print_mode_empty_task_and_context_with_ids_appear(tmp_path: Path) -> None:
+    """Empty-text TASK and CONTEXT notes with an id must survive projection
+    and appear in render_session_report(print_mode=True) and print_mode=False."""
+    summary_md = (
+        "## Summary\nbody\n\n## Key Points\n- one\n\n"
+        "## Action Items\n- [ ] Send recap email\n"
+    )
+    events = [
+        {"type": "session_start", "timestamp": "2026-06-08T13:00:00"},
+        {"type": "transcript", "elapsed": 10, "text": "We should fix the deploy."},
+        {
+            "type": "note",
+            "tag": "TASK",
+            "elapsed": 30,
+            "text": "",
+            "annotation_id": "task-empty-1",
+        },
+        {
+            "type": "note",
+            "tag": "CONTEXT",
+            "elapsed": 45,
+            "text": "",
+            "annotation_id": "ctx-empty-1",
+        },
+        {
+            "type": "note",
+            "tag": "NOTE",
+            "elapsed": 50,
+            "text": "",
+            "annotation_id": "note-empty-1",
+        },
+        {
+            "type": "note",
+            "tag": "TASK",
+            "elapsed": 70,
+            "text": "Send recap email",
+            "annotation_id": "task-explicit-2",
+        },
+        {
+            "type": "annotation_update",
+            "annotation_id": "task-explicit-2",
+            "operation_id": "up-empty-1",
+            "text": "",
+        },
+    ]
+    dir_print = tmp_path / "print"
+    dir_print.mkdir()
+    out_print = render_session_report(
+        dir_print,
+        summary_md_text=summary_md,
+        events=events,
+        stats={"model": "x"},
+        output_name="summary.print.html",
+        print_mode=True,
+    )
+    text_print = out_print.read_text(encoding="utf-8")
+
+    # In print_mode, Flagged moments section renders the zero-content TASK flag callout
+    assert "<h2>Flagged moments</h2>" in text_print
+    assert '<div class="task-flag-callout"' in text_print
+    assert "We should fix the deploy." in text_print
+    assert ">0:30<" in text_print
+
+    # Explicit task callout is present with original text (empty update rejected)
+    assert '<div class="task-callout"' in text_print
+    assert "Send recap email" in text_print
+    assert ">1:10<" in text_print
+
+    # Empty NOTE was rejected by projection and does not appear
+    assert "note-empty-1" not in text_print
+
+    # In non-print mode, minute items include empty CONTEXT note line
+    dir_normal = tmp_path / "normal"
+    dir_normal.mkdir()
+    out_normal = render_session_report(
+        dir_normal,
+        summary_md_text=summary_md,
+        events=events,
+        stats={"model": "x"},
+        print_mode=False,
+    )
+    text_normal = out_normal.read_text(encoding="utf-8")
+    assert 'class="line context"' in text_normal
+    assert "[CONTEXT]" in text_normal

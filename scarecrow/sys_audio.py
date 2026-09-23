@@ -23,6 +23,17 @@ from scarecrow.audio_util import ChunkBuffer
 if TYPE_CHECKING:
     import soundfile as sf
 
+
+def _is_soundfile_write_error(exc: Exception) -> bool:
+    """Return whether SoundFile.write raised a known persistence error."""
+    if isinstance(exc, (OSError, AssertionError)):
+        return True
+    import soundfile as sf
+
+    soundfile_error = getattr(sf, "SoundFileError", None)
+    return isinstance(soundfile_error, type) and isinstance(exc, soundfile_error)
+
+
 log = logging.getLogger(__name__)
 
 # Upper bound on how long stop() waits for an ingestion that already passed the
@@ -59,6 +70,7 @@ class SystemAudioCapture:
             maxsize=600
         )
         self._writer_thread: threading.Thread | None = None
+        self._shutdown_requested = threading.Event()
         self._lock = threading.Lock()
         self._recording = False
         self._paused = False
@@ -116,6 +128,12 @@ class SystemAudioCapture:
         if self._recording:
             return
 
+        if self._writer_thread is not None and self._writer_thread.is_alive():
+            msg = "Cannot start system audio: previous writer thread is still alive"
+            log.error(msg)
+            raise RuntimeError(msg)
+        self._writer_thread = None
+
         self._sound_file = sf.SoundFile(
             self._output_path,
             mode="w",
@@ -151,6 +169,7 @@ class SystemAudioCapture:
                 self._write_queue.get_nowait()
             except queue.Empty:
                 break
+        self._shutdown_requested.clear()
 
         # Clear transcription buffer from any prior run.
         self._transcription_buffer.clear()
@@ -172,11 +191,34 @@ class SystemAudioCapture:
                 self._recording = False
             # Signal the writer to drain + close the SoundFile it owns, then join it.
             if self._writer_thread is not None:
-                self._write_queue.put(None)
-                self._writer_thread.join(timeout=self._writer_join_timeout)
-                if not self._writer_thread.is_alive():
-                    self._writer_thread = None
+                self._bounded_writer_shutdown()
             raise
+
+    def _bounded_writer_shutdown(self) -> None:
+        """Request a bounded shutdown; drain later if the queue stays full."""
+        if self._writer_thread is None:
+            return
+
+        # A blocked writer can leave no room for the sentinel. The writer will
+        # still exit after draining the queue when it sees this request.
+        self._shutdown_requested.set()
+
+        if self._writer_thread.is_alive():
+            with contextlib.suppress(queue.Full):
+                self._write_queue.put_nowait(None)
+
+        self._writer_thread.join(timeout=self._writer_join_timeout)
+        if self._writer_thread.is_alive():
+            log.error(
+                "Writer thread did not exit within %.1fs; segment left incomplete",
+                self._writer_join_timeout,
+            )
+            self._disk_write_failed = True
+        else:
+            self._writer_thread = None
+
+        if self._writer_crashed:
+            self._disk_write_failed = True
 
     def stop(self) -> Path:
         """Stop recording and durably drain the writer.
@@ -191,19 +233,7 @@ class SystemAudioCapture:
         self._fence_ingestion()
 
         if self._writer_thread is not None:
-            self._write_queue.put(None)
-            self._writer_thread.join(timeout=self._writer_join_timeout)
-            if self._writer_thread.is_alive():
-                # Writer still draining — do NOT touch the SoundFile (INV-2).
-                # Leave the .incomplete marker so downstream refuses the partial
-                # WAV (INV-1).
-                log.error(
-                    "Writer thread did not exit within %.1fs; segment left incomplete",
-                    self._writer_join_timeout,
-                )
-                self._disk_write_failed = True
-            else:
-                self._writer_thread = None
+            self._bounded_writer_shutdown()
 
         return self._output_path
 
@@ -554,7 +584,13 @@ class SystemAudioCapture:
         """Dedicated thread: pulls audio from queue, writes to SoundFile."""
         try:
             while True:
-                item = self._write_queue.get()
+                if self._shutdown_requested.is_set():
+                    try:
+                        item = self._write_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                else:
+                    item = self._write_queue.get()
                 if item is None:
                     while True:
                         try:
@@ -568,6 +604,7 @@ class SystemAudioCapture:
                 self._write_chunk(data)
         except Exception:
             self._writer_crashed = True
+            self._disk_write_failed = True
             log.exception("Writer thread crashed")
         finally:
             # Writer is the SOLE owner of the SoundFile handle (INV-2).
@@ -596,9 +633,12 @@ class SystemAudioCapture:
                 with self._progress_lock:
                     self._write_count += 1
                     self._last_write_at = time.monotonic()
-        except OSError:
-            self._disk_write_failed = True
-            log.exception("Failed to write sys audio to file")
+        except Exception as exc:
+            if not _is_soundfile_write_error(exc):
+                raise
+            if not self._disk_write_failed:
+                self._disk_write_failed = True
+                log.exception("Failed to write sys audio to file")
 
     @property
     def capture_progress(self) -> dict[str, int | float | bool]:

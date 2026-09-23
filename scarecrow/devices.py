@@ -930,7 +930,7 @@ def _sync_audio_devices_if_stale(
     live_topo = snapshot_device_topology()
     if live_topo is None:
         # Enumeration failed — can't tell if stale. Fail safe: no refresh
-        # (a None live topology must never itapp TRIGGER one).
+        # (a None live topology must never itself TRIGGER one).
         log.debug("CoreAudio enumeration failed; skipping refresh")
         if on_refreshed is not None:
             on_refreshed()
@@ -954,7 +954,7 @@ def _sync_audio_devices_if_stale(
         # First-ever snapshot / None-bootstrap: baseline BOTH count and the
         # app-excluded UID set, don't refresh.
         app._ca_device_count = live_count
-        app._ca_device_uids = audio_plane.app_excluded_uids(
+        app._ca_device_uids = audio_plane.self_excluded_uids(
             live_topo, app_uid, app_device_id
         )
         if on_refreshed is not None:
@@ -980,7 +980,7 @@ def _sync_audio_devices_if_stale(
     # suppress a needed resync just because UID exclusion was inconclusive.
     uids_differ = False
     if app._ca_device_uids is not None and app_uid is not None:
-        live_uids = audio_plane.app_excluded_uids(live_topo, app_uid, app_device_id)
+        live_uids = audio_plane.self_excluded_uids(live_topo, app_uid, app_device_id)
         uids_differ = live_uids != app._ca_device_uids
 
     if live_count == app._ca_device_count and not uids_differ:
@@ -1064,7 +1064,7 @@ def _sync_audio_devices_if_stale(
         nonlocal refresh_preset_handle
         # Worker thread — blocking only. Deliberately stop every old
         # InputStream before minting the aggregate. Creating a fresh
-        # aggregate can itapp reinitialize PortAudio, so keeping raw-mic
+        # aggregate can itself reinitialize PortAudio, so keeping raw-mic
         # continuity was never reliable; stopping first turns that cascade
         # into one deterministic, bounded capture gap.
         #

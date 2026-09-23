@@ -26,7 +26,12 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from scarecrow.pipeline import run_post_session_pipeline, run_summary_task_review
+from scarecrow.pipeline import (
+    FinalizedArtifact,
+    run_finalized_artifact_pipeline,
+    run_post_session_pipeline,
+    run_summary_task_review,
+)
 
 # Captured at module-import time (before the autouse `_no_summarizer` fixture
 # in conftest.py patches `scarecrow.summarizer.summarize_session_segments` to
@@ -809,3 +814,57 @@ def test_reprocess_model_override_multisegment_consistent_output_name(
     assert html_path.exists()
     html_content = html_path.read_text(encoding="utf-8")
     assert "EDITED synthesized summary" in html_content
+
+
+# ---------------------------------------------------------------------------
+# run_finalized_artifact_pipeline: pending rename before phase-2 execution
+# ---------------------------------------------------------------------------
+
+
+def test_run_finalized_artifact_pipeline_uses_renamed_session_dir(
+    tmp_path: Path,
+) -> None:
+    """A pending rename must move the session directory before phase-2 runs,
+    and all downstream consumers (diarize, summarize) must receive the
+    renamed directory rather than the pre-rename path. After the pipeline
+    completes, the .active liveness marker must be released.
+    """
+    from scarecrow.session import Session, read_active_marker
+
+    real_session = Session(base_dir=tmp_path)
+    real_session.set_pending_name("renamed-topic")
+    orig_dir = real_session.session_dir
+    assert (orig_dir / ".active").exists()
+
+    artifact = FinalizedArtifact(
+        session=real_session,
+        n_segments=1,
+        sys_audio_enabled=False,
+        skip_summary=False,
+    )
+
+    with (
+        patch("scarecrow.diarizer.diarize_session", return_value=True) as mock_diarize,
+        patch("scarecrow.speaker_review.prompt_for_speaker_review"),
+        patch(
+            "scarecrow.summarizer.summarize_session_segments", return_value=None
+        ) as mock_summarize,
+    ):
+        run_finalized_artifact_pipeline(
+            artifact,
+            progress_callback=lambda msg: None,
+        )
+
+    renamed_dir = real_session.session_dir
+    assert renamed_dir != orig_dir
+    assert not orig_dir.exists()
+    assert renamed_dir.exists()
+
+    mock_diarize.assert_called_once()
+    assert mock_diarize.call_args[0][0] == renamed_dir
+
+    mock_summarize.assert_called_once()
+    assert mock_summarize.call_args[0][0] == renamed_dir
+
+    assert not (renamed_dir / ".active").exists()
+    assert read_active_marker(renamed_dir) is None

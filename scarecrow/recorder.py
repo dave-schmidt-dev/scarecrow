@@ -22,6 +22,16 @@ if TYPE_CHECKING:
     import soundfile as sf
 
 
+def _is_soundfile_write_error(exc: Exception) -> bool:
+    """Return whether SoundFile.write raised a known persistence error."""
+    if isinstance(exc, (OSError, AssertionError)):
+        return True
+    import soundfile as sf
+
+    soundfile_error = getattr(sf, "SoundFileError", None)
+    return isinstance(soundfile_error, type) and isinstance(exc, soundfile_error)
+
+
 class AudioRecorder:
     """Records audio from microphone to WAV file.
 
@@ -82,6 +92,7 @@ class AudioRecorder:
             maxsize=_cfg.WRITER_QUEUE_SIZE,
         )
         self._writer_thread: threading.Thread | None = None
+        self._shutdown_requested = threading.Event()
         self._cfg = _cfg
         self._progress_lock = threading.Lock()
         self._progress_started_at = 0.0
@@ -205,7 +216,13 @@ class AudioRecorder:
         log = logging.getLogger(__name__)
         try:
             while True:
-                item = self._write_queue.get()
+                if self._shutdown_requested.is_set():
+                    try:
+                        item = self._write_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                else:
+                    item = self._write_queue.get()
                 if item is None:
                     # Sentinel: drain remaining items, then close file
                     while True:
@@ -251,10 +268,12 @@ class AudioRecorder:
                 with self._progress_lock:
                     self._write_count += 1
                     self._last_write_at = time.monotonic()
-        except OSError:
+        except Exception as exc:
+            if not _is_soundfile_write_error(exc):
+                raise
             if not self._disk_write_failed:
                 self._disk_write_failed = True
-                self._last_warning = "Audio file write failed \u2014 disk may be full"
+                self._last_warning = "Audio file write failed — disk may be full"
                 log.exception("Failed to write audio to file")
 
     def start(self) -> None:
@@ -309,6 +328,7 @@ class AudioRecorder:
                 self._write_queue.get_nowait()
             except queue.Empty:
                 break
+        self._shutdown_requested.clear()
 
         self._writer_thread = threading.Thread(
             target=self._writer_loop,
@@ -358,27 +378,7 @@ class AudioRecorder:
                 self._stream = None
             # Signal the writer to drain + close the SoundFile it owns, then join it.
             if self._writer_thread is not None:
-                self._write_queue.put(None)
-                self._writer_thread.join(timeout=self._writer_join_timeout)
-                if self._writer_thread.is_alive():
-                    # Writer still draining/closing — do NOT touch the
-                    # SoundFile (INV-2). Preserve the reference (instead of
-                    # silently dropping it) so a later start() detects the
-                    # still-live writer via the guard above rather than
-                    # losing track of the open fd/thread, and surface the
-                    # failure the same way stop() does for this case.
-                    self._disk_write_failed = True
-                    self._last_warning = (
-                        "Recording did not close cleanly — disk too slow"
-                    )
-                    logging.getLogger(__name__).error(
-                        "Writer thread did not exit within %.1fs during "
-                        "failed start() cleanup; SoundFile left open, "
-                        "segment incomplete",
-                        self._writer_join_timeout,
-                    )
-                else:
-                    self._writer_thread = None
+                self._bounded_writer_shutdown()
             raise
 
     def set_device(self, device_id: int) -> None:
@@ -477,6 +477,37 @@ class AudioRecorder:
         if self._stream is not None:
             self._stream.start()
 
+    def _bounded_writer_shutdown(self) -> None:
+        """Request a bounded shutdown; drain later if the queue stays full."""
+        if self._writer_thread is None:
+            return
+
+        # The sentinel may not fit while a writer is blocked in SoundFile.write.
+        # Once it resumes, an empty queue plus this event still ends the thread.
+        self._shutdown_requested.set()
+
+        if self._writer_thread.is_alive():
+            # Wake an idle writer. A full queue is drained by the event path.
+            with contextlib.suppress(queue.Full):
+                self._write_queue.put_nowait(None)
+
+        self._writer_thread.join(timeout=self._writer_join_timeout)
+        if self._writer_thread.is_alive():
+            # Writer still draining — do NOT touch the SoundFile (INV-2).
+            # Leave the .incomplete marker so downstream refuses the partial
+            # WAV (INV-1).
+            self._disk_write_failed = True
+            self._last_warning = "Recording did not close cleanly — disk too slow"
+            logging.getLogger(__name__).error(
+                "Writer thread did not exit within %.1fs; segment left incomplete",
+                self._writer_join_timeout,
+            )
+        else:
+            self._writer_thread = None
+
+        if self._writer_crashed:
+            self._disk_write_failed = True
+
     def stop(self) -> Path:
         with self._lock:
             self._recording = False
@@ -490,20 +521,7 @@ class AudioRecorder:
             self._stream = None
 
         if self._writer_thread is not None:
-            self._write_queue.put(None)
-            self._writer_thread.join(timeout=self._writer_join_timeout)
-            if self._writer_thread.is_alive():
-                # Writer still draining — do NOT touch the SoundFile (INV-2).
-                # Leave the .incomplete marker so downstream refuses the partial
-                # WAV (INV-1).
-                self._disk_write_failed = True
-                self._last_warning = "Recording did not close cleanly — disk too slow"
-                logging.getLogger(__name__).error(
-                    "Writer thread did not exit within %.1fs; segment left incomplete",
-                    self._writer_join_timeout,
-                )
-            else:
-                self._writer_thread = None
+            self._bounded_writer_shutdown()
 
         return self._output_path
 

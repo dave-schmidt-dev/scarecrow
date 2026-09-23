@@ -136,7 +136,6 @@ def run_finalized_artifact_pipeline(
     ``finally`` block.
     """
     session = artifact.session
-    session_dir = session.session_dir
     progress = progress_callback or (lambda message: print(f"  {message}", flush=True))
     pipeline_t0 = time.monotonic()
 
@@ -263,6 +262,7 @@ def run_finalized_artifact_pipeline(
 
     try:
         session.finalize_rename()
+        session_dir = session.session_dir
         result = run_post_session_pipeline(
             session_dir,
             progress_callback=progress,

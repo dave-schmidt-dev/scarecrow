@@ -25,7 +25,14 @@ import numpy as np
 import pytest
 import sounddevice as sd
 
-from scarecrow import capture, capture_aec, capture_rotation, devices, shutdown
+from scarecrow import (
+    audio_plane,
+    capture,
+    capture_aec,
+    capture_rotation,
+    devices,
+    shutdown,
+)
 from scarecrow.app import AppState, ScarecrowApp
 from scarecrow.recorder import AudioRecorder
 from scarecrow.sys_audio import SystemAudioCapture
@@ -870,6 +877,42 @@ async def test_sync_audio_devices_stale_rebuilds_aec_with_new_identity(
         assert app._runtime_capture.resource_view.aec is not old_mock
         assert app._runtime_capture.resource_view.aec is fresh_aec
         old_mock.stop.assert_called_once()
+
+
+async def test_sync_audio_devices_if_stale_with_non_none_aggregate_uid() -> None:
+    """Both UID-baseline branches use the live aggregate identity."""
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        app_uid = "com.scarecrow.mictap-test-uid"
+        mock_aec = _mock_aec(is_alive=True)
+        mock_aec.aggregate_uid = app_uid
+        mock_aec._handle.aggregate_id = 42
+        app._runtime_capture.update_resources(session=MagicMock(), aec=mock_aec)
+        assert app._plane.self_aggregate_uid() == app_uid
+
+        topo = devices.DeviceTopology(
+            count=2, uids=frozenset({app_uid, "external-uid"})
+        )
+        baseline_uids = audio_plane.self_excluded_uids(topo, app_uid, 42)
+        external_count = audio_plane.external_device_count(topo, 42)
+
+        with patch("scarecrow.devices.snapshot_device_topology", return_value=topo):
+            app.state = AppState.RECORDING
+            try:
+                app._ca_device_count = external_count
+                app._ca_device_uids = baseline_uids
+                assert devices._sync_audio_devices_if_stale(app) is False
+
+                app._ca_device_count = None
+                app._ca_device_uids = None
+                assert devices._sync_audio_devices_if_stale(app) is False
+                assert app._ca_device_count == external_count
+                assert app._ca_device_uids == baseline_uids
+                assert app_uid not in app._ca_device_uids
+            finally:
+                app.state = AppState.IDLE
 
 
 # ---------------------------------------------------------------------------
