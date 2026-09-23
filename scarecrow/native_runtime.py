@@ -16,6 +16,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 
 from scarecrow.capture_executor import (
     ANNOTATION_TAGS,
@@ -372,8 +373,30 @@ class RuntimeCoordinator:
             reset()
 
     @staticmethod
+    def _readdress_terminal_response(
+        response: RuntimeResponse, request_id: str
+    ) -> RuntimeResponse:
+        """Return a terminal replay response correlated to its current caller."""
+        if response.request_id == request_id:
+            return response
+        return replace(response, request_id=request_id)
+
+    @classmethod
+    def _readdress_terminal_outcome(
+        cls, outcome: OperationOutcome, request_id: str
+    ) -> OperationOutcome:
+        """Clone a replay outcome only when it carries a prior caller's reply."""
+        if not isinstance(outcome.result, RuntimeResponse):
+            return outcome
+        response = cls._readdress_terminal_response(outcome.result, request_id)
+        if response is outcome.result:
+            return outcome
+        return replace(outcome, result=response)
+
+    @staticmethod
     def _replay_terminal_completion(
         handle: OperationHandle,
+        request_id: str,
         on_complete: Callable[[OperationOutcome], object] | None,
     ) -> None:
         """Deliver an existing terminal outcome to one additional caller."""
@@ -383,7 +406,9 @@ class RuntimeCoordinator:
         def deliver(completed) -> None:
             try:
                 outcome = completed.result()
-                on_complete(outcome)
+                on_complete(
+                    RuntimeCoordinator._readdress_terminal_outcome(outcome, request_id)
+                )
             except Exception:
                 log.exception("terminal completion callback failed")
 
@@ -471,7 +496,7 @@ class RuntimeCoordinator:
             )
         result = outcome.result
         if isinstance(result, RuntimeResponse):
-            return result
+            return self._readdress_terminal_response(result, parsed.request_id)
         if not outcome.ok:
             message = outcome.error or "capture operation failed"
             code = (
@@ -622,7 +647,7 @@ class RuntimeCoordinator:
                     )
                     self._terminal_operation_handle = handle
                     return handle
-            self._replay_terminal_completion(handle, on_complete)
+            self._replay_terminal_completion(handle, parsed.request_id, on_complete)
             return handle
         return self.lifecycle.dispatch_operation(
             kind,
@@ -691,7 +716,9 @@ class RuntimeCoordinator:
                     )
                     self._terminal_operation_handle = handle
                     return handle
-            self._replay_terminal_completion(handle, on_complete)
+            self._replay_terminal_completion(
+                handle, operation_id or handle.operation_id, on_complete
+            )
             return handle
         return self.lifecycle.dispatch_operation(
             kind,

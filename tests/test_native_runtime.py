@@ -3423,20 +3423,84 @@ def test_terminal_latches_reset_between_headless_capture_sessions(tmp_path) -> N
 
 
 def test_repeated_stop_replays_the_recorded_terminal_outcome() -> None:
-    capture = FakeCapture()
+    class BlockingStopCapture(FakeCapture):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stop_started = threading.Event()
+            self.allow_stop = threading.Event()
+
+        def stop(self) -> object:
+            self.calls.append(("stop", None))
+            self.stop_started.set()
+            assert self.allow_stop.wait(timeout=1.0)
+            return "closed"
+
+    capture = BlockingStopCapture()
     coordinator = RuntimeCoordinator(capture=capture)
     assert coordinator.dispatch(command("start", "start")).ok
 
     first = coordinator.dispatch_operation(command("stop", "stop-1"))
-    outcome = first.wait(timeout=1.0)
+    assert capture.stop_started.wait(timeout=1.0)
     replayed: list = []
     second = coordinator.dispatch_operation(
         command("stop", "stop-2"), on_complete=replayed.append
     )
+    capture.allow_stop.set()
+    outcome = first.wait(timeout=1.0)
 
     assert second is first
-    assert replayed == [outcome]
+    assert replayed[0].operation_id == outcome.operation_id
+    assert replayed[0].response.request_id == "stop-2"
     assert [name for name, _payload in capture.calls].count("stop") == 1
+
+
+def test_synchronous_terminal_replay_readdresses_the_response() -> None:
+    capture = FakeCapture()
+    coordinator = RuntimeCoordinator(capture=capture)
+    assert coordinator.dispatch(command("start", "start")).ok
+
+    first = coordinator.dispatch(command("stop", "stop-1"))
+    replayed = coordinator.dispatch(command("stop", "stop-2"))
+
+    assert first.request_id == "stop-1"
+    assert replayed.request_id == "stop-2"
+    assert [name for name, _payload in capture.calls].count("stop") == 1
+
+
+def test_repeated_internal_cleanup_replays_without_running_twice() -> None:
+    """Internal terminal replay must use the same callback path safely."""
+    coordinator = RuntimeCoordinator(capture=FakeCapture())
+    calls: list[str] = []
+    completions: list = []
+    first_done = threading.Event()
+
+    def cleanup(_token) -> str:
+        calls.append("cleanup")
+        return "closed"
+
+    def on_complete(outcome) -> None:
+        completions.append(outcome)
+        first_done.set()
+
+    first = coordinator.dispatch_capture_operation(
+        OperationKind.CLEANUP_AFTER_EXIT,
+        cleanup,
+        operation_id="cleanup-1",
+        on_complete=on_complete,
+    )
+    assert first.wait(timeout=1.0).ok
+    assert first_done.wait(timeout=1.0)
+
+    second = coordinator.dispatch_capture_operation(
+        OperationKind.CLEANUP_AFTER_EXIT,
+        cleanup,
+        operation_id="cleanup-2",
+        on_complete=on_complete,
+    )
+
+    assert second is first
+    assert calls == ["cleanup"]
+    assert len(completions) == 2
 
 
 def test_replayed_terminal_completion_does_not_hold_the_terminal_lock() -> None:

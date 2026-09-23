@@ -166,6 +166,82 @@ def test_socket_bridge_handles_lifecycle_meters_transcripts_and_decision() -> No
         path.unlink(missing_ok=True)
 
 
+def test_same_session_stop_replay_preserves_each_wire_request_id() -> None:
+    """A replayed stop is correlated to its own socket request exactly once."""
+
+    class CountingStopCapture(_BridgeCapture):
+        def __init__(self) -> None:
+            self.stop_calls = 0
+
+        def stop(self):
+            self.stop_calls += 1
+            return "closed"
+
+    path = Path("/tmp") / f"scarecrow-stop-replay-{time.time_ns()}.sock"
+    capture = CountingStopCapture()
+    server = NativeBridgeServer(
+        path,
+        runtime=RuntimeCoordinator(capture=capture),
+        handshake_timeout=1.0,
+        idle_timeout=2.0,
+    )
+    server.start()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(1.0)
+    client.connect(str(path))
+    try:
+        client.sendall(
+            encode_frame(
+                {
+                    "protocol": BRIDGE_PROTOCOL,
+                    "versions": [BRIDGE_VERSION],
+                    "type": "hello",
+                }
+            )
+        )
+        assert recv_frame(client)["type"] == "hello_ack"
+        client.sendall(
+            encode_frame({"type": "command", "command": "start", "request_id": "start"})
+        )
+        assert recv_until(client, lambda frame: frame.get("request_id") == "start")[
+            "ok"
+        ]
+
+        client.sendall(
+            encode_frame({"type": "command", "command": "stop", "request_id": "stop-1"})
+        )
+        first = recv_until(client, lambda frame: frame.get("request_id") == "stop-1")
+        assert first["type"] == "response" and first["ok"] is True
+        # The dedicated bridge stop path sends before clearing its busy flag.
+        deadline = time.monotonic() + 1.0
+        while server._stop_finalizing.is_set() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert not server._stop_finalizing.is_set()
+
+        client.sendall(
+            encode_frame({"type": "command", "command": "stop", "request_id": "stop-2"})
+        )
+        second = recv_until(client, lambda frame: frame.get("request_id") == "stop-2")
+        assert second["type"] == "response" and second["ok"] is True
+        assert capture.stop_calls == 1
+        client.settimeout(0.3)
+        with pytest.raises(TimeoutError):
+            recv_until(
+                client,
+                lambda frame: (
+                    frame.get("type") == "response"
+                    and frame.get("request_id") in {"stop-1", "stop-2"}
+                ),
+            )
+    finally:
+        client.close()
+        server.close()
+        thread.join(timeout=1.0)
+        path.unlink(missing_ok=True)
+
+
 def test_socket_bridge_returns_busy_for_back_to_back_lifecycle_commands() -> None:
     class BlockingCapture(_BridgeCapture):
         def __init__(self) -> None:

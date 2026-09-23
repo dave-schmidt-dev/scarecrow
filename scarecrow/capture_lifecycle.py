@@ -216,6 +216,36 @@ class CaptureLifecycle:
         with self._lock:
             return self._accepting
 
+    @property
+    def runs_inline(self) -> bool:
+        """Whether the configured executor runs work on its submitter thread.
+
+        Production uses the lifecycle's thread-pool executor.  This seam lets
+        focused tests inject a deterministic executor without bypassing
+        admission or terminal-outcome handling.
+        """
+        return bool(getattr(self._executor, "runs_inline", False))
+
+    def replace_executor(
+        self, executor: Executor, *, owns_executor: bool = False
+    ) -> None:
+        """Replace an idle lifecycle executor.
+
+        Callers may only replace the executor before admitting work so an
+        operation can never move between execution pools mid-lease.
+        """
+        with self._lock:
+            if self._active is not None:
+                raise LifecycleError(
+                    "cannot replace executor while an operation is active"
+                )
+            previous = self._executor
+            previous_owned = self._owns_executor
+            self._executor = executor
+            self._owns_executor = owns_executor
+        if previous_owned:
+            previous.shutdown(wait=False, cancel_futures=True)
+
     def dispatch_operation(
         self,
         kind: OperationKind | str,
@@ -575,23 +605,11 @@ def _dispatch_rebuild_operation(
 ) -> None:
     """Admit one device/AEC rebuild and marshal its commit to Textual.
 
-    The old worker helper remains only as a synchronous compatibility seam
-    for focused legacy tests.  Attended production calls use the shared
-    lifecycle worker, so hardware preparation is never performed on the
-    Textual loop and the operation lease remains active through commit.
+    Production calls use the lifecycle's thread-pool worker, so hardware
+    preparation is never performed on the Textual loop and the operation
+    lease remains active through commit. Focused tests may inject an inline
+    lifecycle executor while preserving the same admission path.
     """
-    legacy_worker = getattr(app._run_teardown_off_loop, "__func__", None)
-    from scarecrow.app import ScarecrowApp
-
-    if legacy_worker is not ScarecrowApp._run_teardown_off_loop:
-        app._run_teardown_off_loop(
-            transaction.prepare,
-            on_commit,
-            on_error=on_error,
-            discard=lambda _result: transaction.rollback(),
-            label=label,
-        )
-        return
 
     def execute(token: OperationToken) -> object:
         prepared = transaction.prepare()
@@ -614,7 +632,10 @@ def _dispatch_rebuild_operation(
             finally:
                 committed.set()
 
-        app.call_from_thread(commit_on_loop)
+        if app._runtime_owner.lifecycle.runs_inline:
+            commit_on_loop()
+        else:
+            app.call_from_thread(commit_on_loop)
         if not committed.wait(max(0.1, token.deadline - time.monotonic())):
             transaction.rollback()
             raise TimeoutError(f"{label} commit timed out")

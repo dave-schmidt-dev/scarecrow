@@ -2,43 +2,36 @@
 
 from __future__ import annotations
 
-import types
+from collections.abc import Callable
+from concurrent.futures import Future
 from unittest.mock import MagicMock
 
 
-def _install_sync_teardown(app) -> None:
-    """Monkeypatch ``_run_teardown_off_loop`` to run inline, synchronously.
+class _SynchronousExecutor:
+    """Deterministic lifecycle executor for tests that need immediate results."""
 
-    The real method is ``@work(thread=True)`` — it dispatches ``blocking_fn``
-    to a worker thread and marshals ``on_complete``/``on_error`` back to the
-    loop via ``call_from_thread``. Overriding the bound method on the
-    instance bypasses the worker queue entirely so tests for any off-loop-
-    dispatched recovery path (``_switch_input_device``,
-    ``_sync_audio_devices_if_stale``, ``_finalize_rotation``, and
-    ``_check_device_loss``) can be driven to
-    completion in a single synchronous call, in the same order the real
-    off-loop dispatch would run them.
-    """
+    runs_inline = True
 
-    def _sync(
-        self,
-        blocking_fn,
-        on_complete,
-        *,
-        on_error=None,
-        discard=None,
-        on_cancel=None,
-        label="",
-    ):
+    def submit(self, fn: Callable[[], object]) -> Future[object]:
+        future: Future[object] = Future()
         try:
-            result = blocking_fn()
-        except Exception as exc:
-            if on_error is not None:
-                on_error(exc)
-        else:
-            on_complete(result)
+            future.set_result(fn())
+        except BaseException as exc:
+            future.set_exception(exc)
+        return future
 
-    app._run_teardown_off_loop = types.MethodType(_sync, app)  # type: ignore[method-assign]
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        """Match the executor shutdown surface; inline work has no queue."""
+
+
+def _install_sync_teardown(app) -> None:
+    """Inject an inline executor without bypassing lifecycle admission.
+
+    Production rebuilds retain CaptureLifecycle's thread-pool executor. Tests
+    use this deterministic executor so lifecycle lease, rollback, completion,
+    and error behavior remain part of the exercised path.
+    """
+    app._runtime_owner.lifecycle.replace_executor(_SynchronousExecutor())
 
 
 def _mock_sys_capture() -> MagicMock:

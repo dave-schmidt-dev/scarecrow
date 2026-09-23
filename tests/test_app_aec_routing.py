@@ -1156,6 +1156,32 @@ async def test_recover_aec_if_dead_falls_back_to_tier2_when_tier1_raises(
 
 
 @patch("scarecrow.capture_factories.fresh_aec_factory")
+async def test_aec_replacement_respects_closed_lifecycle_admission(
+    mock_aec_cls,
+) -> None:
+    """AEC tier 2 must not prepare a replacement after admission closes.
+
+    This exercises the shared lifecycle rather than a monkeypatched teardown
+    worker: a closed lifecycle rejects the replacement before its blocking
+    factory can run.
+    """
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        await pilot.pause()
+
+        dead_aec = _prime_dead_aec_app(app)
+        dead_aec.restart_stream.side_effect = RuntimeError("no aggregate")
+        _install_sync_teardown(app)
+        app._runtime_owner.lifecycle.stop_admission(expire_active=False)
+
+        capture_aec.recover_aec_if_dead(app)
+
+        mock_aec_cls.assert_not_called()
+        assert app._runtime_capture.resource_view.aec is None
+        assert app._capture_busy is False
+
+
+@patch("scarecrow.capture_factories.fresh_aec_factory")
 async def test_recover_aec_if_dead_tier2_used_when_aec_is_none(mock_aec_cls) -> None:
     """Without an old aggregate, recovery stays raw and leaves sys audio gapped."""
 
