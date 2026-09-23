@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import XCTest
 import ScarecrowMac
@@ -370,6 +371,74 @@ final class ScarecrowMacParityTests: XCTestCase {
         XCTAssertEqual(rows[0].events, ["segment 2 (60m)"])
         XCTAssertEqual(rows[0].microphone, ["segment 2 is great"])
         XCTAssertTrue(rows[0].system.isEmpty)
+    }
+
+    /// Meter events during recording must not fire model objectWillChange, but
+    /// must update telemetry and publish telemetry objectWillChange.
+    func testMeterTicksDoNotInvalidateModelButUpdateTelemetry() {
+        let bridge = ParityBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        bridge.emitConnection(.connected)
+        bridge.emit(.init(
+            name: "status", state: .recording, text: "Recording", source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+        XCTAssertEqual(model.runtimeState, .recording)
+
+        var modelChanges = 0
+        let modelCancellable = model.objectWillChange.sink { _ in
+            modelChanges += 1
+        }
+        defer { modelCancellable.cancel() }
+
+        var telemetryChanges = 0
+        let telemetryCancellable = model.telemetry.objectWillChange.sink { _ in
+            telemetryChanges += 1
+        }
+        defer { telemetryCancellable.cancel() }
+
+        for i in 1...12 {
+            bridge.emit(.init(
+                name: "meter", state: .recording, text: nil, source: nil,
+                micLevel: Double(i) * 0.05,
+                systemLevel: Double(i) * 0.04,
+                elapsed: Double(i) * 0.1,
+                decision: nil,
+                wordCount: i * 5))
+        }
+
+        XCTAssertEqual(modelChanges, 0)
+        XCTAssertGreaterThanOrEqual(telemetryChanges, 12)
+        XCTAssertEqual(model.telemetry.micLevel, 0.6, accuracy: 0.001)
+        XCTAssertEqual(model.telemetry.systemLevel, 0.48, accuracy: 0.001)
+        XCTAssertEqual(model.telemetry.elapsed, 1.2, accuracy: 0.001)
+        XCTAssertEqual(model.telemetry.wordCount, 60)
+        XCTAssertEqual(model.micLevel, 0.6, accuracy: 0.001)
+        XCTAssertEqual(model.systemLevel, 0.48, accuracy: 0.001)
+        XCTAssertEqual(model.elapsed, 1.2, accuracy: 0.001)
+        XCTAssertEqual(model.wordCount, 60)
+
+        // Telemetry writes skip equal values: emitting unchanged values causes no telemetry change.
+        let lastMic = model.telemetry.micLevel
+        let lastSystem = model.telemetry.systemLevel
+        let lastElapsed = model.telemetry.elapsed
+        let lastWordCount = model.telemetry.wordCount
+        let telemetryBeforeEqual = telemetryChanges
+        bridge.emit(.init(
+            name: "meter", state: .recording, text: nil, source: nil,
+            micLevel: lastMic,
+            systemLevel: lastSystem,
+            elapsed: lastElapsed,
+            decision: nil,
+            wordCount: lastWordCount))
+        XCTAssertEqual(telemetryChanges, telemetryBeforeEqual)
+        XCTAssertEqual(modelChanges, 0)
+
+        // A real state change still triggers model emission.
+        bridge.emit(.init(
+            name: "status", state: .paused, text: "Paused", source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+        XCTAssertGreaterThan(modelChanges, 0)
+        XCTAssertEqual(model.runtimeState, .paused)
     }
 }
 

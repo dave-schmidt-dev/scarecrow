@@ -299,7 +299,12 @@ def test_idle_capture_control_labels_do_not_use_caption_type() -> None:
 
     assert ".font(.caption)" not in utility
     assert ".font(.caption2)" not in utility
-    assert ".font(.caption2)" not in gauge
+    # The decorative gain chevron may be small; the visible text label uses
+    # the explicit body font asserted below.
+    assert gauge.count(".font(.caption2)") == 1
+    assert re.search(
+        r'Image\(systemName: "chevron.down"\)\s*\.font\(\.caption2\)', gauge
+    )
     # Tokenized 2026-09-18; the token resolves to the same
     # headline/monospaced/semibold face this contract has always required.
     assert "ScarecrowDesign.Typography.metricInline" in utility

@@ -996,6 +996,53 @@ public struct ScarecrowTranscriptBucket: Equatable, Identifiable {
 }
 
 @MainActor
+public final class ScarecrowMacCaptureTelemetry: ObservableObject {
+    @Published public private(set) var micLevel: Double = 0.0
+    @Published public private(set) var systemLevel: Double = 0.0
+    @Published public private(set) var elapsed: Double = 0.0
+    @Published public private(set) var wordCount: Int = 0
+
+    public init(
+        micLevel: Double = 0.0,
+        systemLevel: Double = 0.0,
+        elapsed: Double = 0.0,
+        wordCount: Int = 0
+    ) {
+        self.micLevel = micLevel
+        self.systemLevel = systemLevel
+        self.elapsed = elapsed
+        self.wordCount = wordCount
+    }
+
+    public func update(
+        micLevel: Double? = nil,
+        systemLevel: Double? = nil,
+        elapsed: Double? = nil,
+        wordCount: Int? = nil
+    ) {
+        if let micLevel, self.micLevel != micLevel {
+            self.micLevel = micLevel
+        }
+        if let systemLevel, self.systemLevel != systemLevel {
+            self.systemLevel = systemLevel
+        }
+        if let elapsed, self.elapsed != elapsed {
+            self.elapsed = elapsed
+        }
+        if let wordCount, self.wordCount != wordCount {
+            self.wordCount = wordCount
+        }
+    }
+
+    public func reset() {
+        if micLevel != 0.0 { micLevel = 0.0 }
+        if systemLevel != 0.0 { systemLevel = 0.0 }
+        if elapsed != 0.0 { elapsed = 0.0 }
+        if wordCount != 0 { wordCount = 0 }
+    }
+}
+
+@MainActor
 public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public private(set) var connectionState: ScarecrowBridgeConnectionState = .disconnected
     @Published public private(set) var runtimeState: ScarecrowBridgeRuntimeState = .idle
@@ -1009,10 +1056,11 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     /// Wall-clock instant the current recording started, used to label the
     /// transcript's time column. Nil outside a session.
     @Published public private(set) var sessionStart: Date?
-    @Published public private(set) var micLevel = 0.0
-    @Published public private(set) var systemLevel = 0.0
-    @Published public private(set) var elapsed = 0.0
-    @Published public private(set) var wordCount = 0
+    public let telemetry: ScarecrowMacCaptureTelemetry
+    public var micLevel: Double { telemetry.micLevel }
+    public var systemLevel: Double { telemetry.systemLevel }
+    public var elapsed: Double { telemetry.elapsed }
+    public var wordCount: Int { telemetry.wordCount }
     @Published public private(set) var pendingDecision: ScarecrowBridgeDecisionRequest?
     @Published public private(set) var errorMessage: String?
     @Published public private(set) var annotationNotice: String?
@@ -1070,10 +1118,12 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
 
     public init(
         bridge: any ScarecrowBridgeServing,
-        microphonePermission: any ScarecrowMacMicrophonePermissionProviding = LiveScarecrowMacMicrophonePermissionProvider()
+        microphonePermission: any ScarecrowMacMicrophonePermissionProviding = LiveScarecrowMacMicrophonePermissionProvider(),
+        telemetry: ScarecrowMacCaptureTelemetry = ScarecrowMacCaptureTelemetry()
     ) {
         self.bridge = bridge
         self.microphonePermission = microphonePermission
+        self.telemetry = telemetry
         microphonePermissionState = microphonePermission.recordingPermission
         bridge.onConnectionState = { [weak self] state in self?.apply(connection: state) }
         bridge.onEvent = { [weak self] event in self?.apply(event: event) }
@@ -1621,9 +1671,9 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     /// drafts into the next: stopping or discarding left the previous session's
     /// transcript on screen, and starting again appended to it.
     private func applyRuntimeState(_ state: ScarecrowBridgeRuntimeState) {
+        guard runtimeState != state else { return }
         let previous = runtimeState
         runtimeState = state
-        guard previous != state else { return }
         let wasActive = Self.activeRuntimeStates.contains(previous)
         if state == .recording && !wasActive {
             // Defensive: a fresh session never inherits stale telemetry, even if the
@@ -1749,10 +1799,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         annotationSessionID = nil
         sessionStart = nil
         hasAuthoritativeSessionStart = false
-        micLevel = 0
-        systemLevel = 0
-        elapsed = 0
-        wordCount = 0
+        telemetry.reset()
         speakerRecallNotice = nil
         processingProgress = nil
     }
@@ -1775,14 +1822,14 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
 
     private func apply(event: ScarecrowBridgeEvent) {
         if event.name == "capabilities" {
-            capabilities = event.capabilities
+            if capabilities != event.capabilities { capabilities = event.capabilities }
             if capabilities.contains("input_devices") {
                 refreshInputDevices(reportFailure: false)
             }
         }
         if event.name == "input_devices" {
-            inputDevices = event.inputDevices
-            if let activeInputID = event.activeInputID {
+            if inputDevices != event.inputDevices { inputDevices = event.inputDevices }
+            if let activeInputID = event.activeInputID, selectedInputID != activeInputID {
                 selectedInputID = activeInputID
             }
         }
@@ -1813,8 +1860,12 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         // still useful activity, but only clears the transient timeout banner;
         // warnings and lifecycle/interruption errors remain visible.
         if event.success == true { clearTransientRecorderTimeout() }
-        if let mic = event.micLevel { micLevel = mic }
-        if let system = event.systemLevel { systemLevel = system }
+        telemetry.update(
+            micLevel: event.micLevel,
+            systemLevel: event.systemLevel,
+            elapsed: event.elapsed,
+            wordCount: event.wordCount
+        )
         // The recorder's own session start, when it sends one. `elapsed`
         // excludes paused time while wall time keeps running, so deriving the
         // anchor locally slides it forward by the length of every pause and
@@ -1824,21 +1875,19 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             if sessionStart != authoritative { sessionStart = authoritative }
         }
         if let elapsed = event.elapsed, !hasAuthoritativeSessionStart {
-            self.elapsed = elapsed
             let anchor = Date().addingTimeInterval(-elapsed)
             // Re-anchor only when unset or materially adrift. Recomputing every
             // event would make the wall-clock column jitter with bridge latency;
             // the drift branch is what corrects a session picked up mid-flight,
             // where the first elapsed is already minutes in.
             if let existing = sessionStart {
-                if abs(existing.timeIntervalSince(anchor)) > 2 { sessionStart = anchor }
+                if abs(existing.timeIntervalSince(anchor)) > 2, sessionStart != anchor {
+                    sessionStart = anchor
+                }
             } else {
                 sessionStart = anchor
             }
-        } else if let elapsed = event.elapsed {
-            self.elapsed = elapsed
         }
-        if let count = event.wordCount { wordCount = count }
         if event.name == "transcript", let text = event.text {
             appendTranscriptLine(
                 .init(lane: .init(source: event.source), text: text, elapsed: elapsed))
@@ -1925,9 +1974,11 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             && event.state == .idle
         if let text = event.text, event.name != "transcript", event.name != "command_error",
            !hasSpecificFailureMessage, !isReplacementIdleSnapshot {
-            status = text
+            if status != text { status = text }
         }
-        if event.name == "warning" || event.name == "error" { errorMessage = event.text }
+        if event.name == "warning" || event.name == "error" {
+            if errorMessage != event.text { errorMessage = event.text }
+        }
     }
 
     private func record(_ error: Error) {
@@ -4046,9 +4097,7 @@ public struct ScarecrowMacContentView: View {
                         ? .system(.headline, design: .default, weight: .semibold)
                         : ScarecrowDesign.Typography.eyebrow)
                 if isLive {
-                    Text(formatElapsed(model.elapsed))
-                        .font(.caption2.monospacedDigit())
-                        .accessibilityIdentifier("scarecrow.recording.elapsed")
+                    ScarecrowMacRecordingElapsedView(telemetry: model.telemetry)
                 }
             }
             .foregroundStyle(foreground)
@@ -4062,6 +4111,16 @@ public struct ScarecrowMacContentView: View {
         .frame(minWidth: controlDiameter, minHeight: controlDiameter)
         .accessibilityIdentifier(accessibilityIdentifier)
         .accessibilityLabel(accessibilityLabel)
+    }
+
+    private struct ScarecrowMacRecordingElapsedView: View {
+        @ObservedObject var telemetry: ScarecrowMacCaptureTelemetry
+
+        var body: some View {
+            Text(ScarecrowMacContentView.formatElapsed(telemetry.elapsed))
+                .font(.caption2.monospacedDigit())
+                .accessibilityIdentifier("scarecrow.recording.elapsed")
+        }
     }
 
     private var recordingsScreen: some View {
@@ -4664,29 +4723,43 @@ public struct ScarecrowMacContentView: View {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
                 levelGauge(
                     "Mic", symbol: "mic.fill", mutedSymbol: "mic.slash.fill",
-                    value: model.micLevel,
                     identifier: "meter-mic", muted: model.micMuted,
                     gain: model.micGain, source: "mic")
                 levelGauge(
                     "System", symbol: "speaker.wave.2.fill", mutedSymbol: "speaker.slash.fill",
-                    value: model.systemLevel,
                     identifier: "meter-system", muted: model.systemMuted,
                     gain: model.systemGain, source: "sys")
             }
             Divider().frame(height: 48)
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
-                Text(formatElapsed(model.elapsed))
-                    .font(ScarecrowDesign.Typography.metricInline)
-                    .foregroundStyle(Color.scarecrowTextPrimary)
-                    .accessibilityIdentifier("capture-elapsed")
-                Text("\(model.wordCount) words")
-                    .font(.system(.body, design: .default, weight: .medium))
-                    .foregroundStyle(Color.scarecrowTextSecondary)
-                    .accessibilityIdentifier("word-count")
-                    .frame(minWidth: 80, idealWidth: 120, maxWidth: 160, alignment: .leading)
+                ScarecrowMacCaptureElapsedView(telemetry: model.telemetry)
+                ScarecrowMacCaptureWordCountView(telemetry: model.telemetry)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private struct ScarecrowMacCaptureElapsedView: View {
+        @ObservedObject var telemetry: ScarecrowMacCaptureTelemetry
+
+        var body: some View {
+            Text(ScarecrowMacContentView.formatElapsed(telemetry.elapsed))
+                .font(ScarecrowDesign.Typography.metricInline)
+                .foregroundStyle(Color.scarecrowTextPrimary)
+                .accessibilityIdentifier("capture-elapsed")
+        }
+    }
+
+    private struct ScarecrowMacCaptureWordCountView: View {
+        @ObservedObject var telemetry: ScarecrowMacCaptureTelemetry
+
+        var body: some View {
+            Text("\(telemetry.wordCount) words")
+                .font(.system(.body, design: .default, weight: .medium))
+                .foregroundStyle(Color.scarecrowTextSecondary)
+                .accessibilityIdentifier("word-count")
+                .frame(minWidth: 80, idealWidth: 120, maxWidth: 160, alignment: .leading)
+        }
     }
 
     private var captureAnnotationStrip: some View {
@@ -5218,68 +5291,94 @@ public struct ScarecrowMacContentView: View {
         _ label: String,
         symbol: String,
         mutedSymbol: String,
-        value: Double,
         identifier: String,
         muted: Bool,
         gain: String,
         source: String
     ) -> some View {
-        return HStack(spacing: ScarecrowDesign.Spacing.s) {
-            Button {
-                model.setMuted(source: source, muted: !muted)
-            } label: {
-                Image(systemName: muted ? mutedSymbol : symbol)
-                    .font(.system(.body, design: .default, weight: .semibold))
-                    .foregroundStyle(Color.scarecrowTextSecondary)
-                    .frame(
-                        minWidth: ScarecrowDesign.Metrics.minimumHitTarget,
-                        minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(muted ? "Unmute \(label)" : "Mute \(label)")
-            .accessibilityLabel(muted ? "Unmute \(label)" : "Mute \(label)")
-            .accessibilityIdentifier("\(identifier)-toggle")
+        ScarecrowMacLevelGauge(
+            label: label,
+            symbol: symbol,
+            mutedSymbol: mutedSymbol,
+            identifier: identifier,
+            muted: muted,
+            gain: gain,
+            source: source,
+            telemetry: model.telemetry,
+            model: model
+        )
+    }
 
-            ZStack(alignment: .leading) {
-                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-                    HStack(spacing: ScarecrowDesign.Spacing.xs) {
-                        Text("\(label) · \(gain.capitalized)")
-                        Image(systemName: "chevron.down")
-                            .font(.caption2)
-                    }
-                    .font(.system(.body, design: .default, weight: .semibold))
-                    .foregroundStyle(Color.scarecrowTextPrimary)
-                    ScarecrowMacLevelMeter(level: muted ? 0 : value, isMuted: muted)
-                        .frame(width: 184, alignment: .leading)
-                }
-                .frame(width: 184, alignment: .leading)
-                .frame(
-                    minHeight: ScarecrowDesign.Metrics.minimumHitTarget,
-                    alignment: .leading)
-                .allowsHitTesting(false)
+    private struct ScarecrowMacLevelGauge: View {
+        let label: String
+        let symbol: String
+        let mutedSymbol: String
+        let identifier: String
+        let muted: Bool
+        let gain: String
+        let source: String
+        @ObservedObject var telemetry: ScarecrowMacCaptureTelemetry
+        @ObservedObject var model: ScarecrowLocalRecorderViewModel
 
-                // A native borderless Menu only renders part of a composite
-                // label on macOS. Keep the visible ladder in SwiftUI and let
-                // the transparent menu target cover the whole gain row.
-                Menu {
-                    ForEach(["low", "normal", "high"], id: \.self) { preset in
-                        Button(preset.capitalized) { model.setGain(source: source, preset: preset) }
-                    }
+        var body: some View {
+            let value = source == "mic" ? telemetry.micLevel : telemetry.systemLevel
+            return HStack(spacing: ScarecrowDesign.Spacing.s) {
+                Button {
+                    model.setMuted(source: source, muted: !muted)
                 } label: {
-                    Color.clear
-                        .frame(width: 184, height: ScarecrowDesign.Metrics.minimumHitTarget)
+                    Image(systemName: muted ? mutedSymbol : symbol)
+                        .font(.system(.body, design: .default, weight: .semibold))
+                        .foregroundStyle(Color.scarecrowTextSecondary)
+                        .frame(
+                            minWidth: ScarecrowDesign.Metrics.minimumHitTarget,
+                            minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
                         .contentShape(Rectangle())
                 }
-                .menuStyle(.borderlessButton)
-                .accessibilityLabel("\(label) gain")
-                .accessibilityValue("\(gain.capitalized), \(muted ? "muted" : "active")")
-                .accessibilityIdentifier(identifier)
+                .buttonStyle(.plain)
+                .help(muted ? "Unmute \(label)" : "Mute \(label)")
+                .accessibilityLabel(muted ? "Unmute \(label)" : "Mute \(label)")
+                .accessibilityIdentifier("\(identifier)-toggle")
+
+                ZStack(alignment: .leading) {
+                    VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                        HStack(spacing: ScarecrowDesign.Spacing.xs) {
+                            Text("\(label) · \(gain.capitalized)")
+                            Image(systemName: "chevron.down")
+                                .font(.caption2)
+                        }
+                        .font(.system(.body, design: .default, weight: .semibold))
+                        .foregroundStyle(Color.scarecrowTextPrimary)
+                        ScarecrowMacLevelMeter(level: muted ? 0 : value, isMuted: muted)
+                            .frame(width: 184, alignment: .leading)
+                    }
+                    .frame(width: 184, alignment: .leading)
+                    .frame(
+                        minHeight: ScarecrowDesign.Metrics.minimumHitTarget,
+                        alignment: .leading)
+                    .allowsHitTesting(false)
+
+                    // A native borderless Menu only renders part of a composite
+                    // label on macOS. Keep the visible ladder in SwiftUI and let
+                    // the transparent menu target cover the whole gain row.
+                    Menu {
+                        ForEach(["low", "normal", "high"], id: \.self) { preset in
+                            Button(preset.capitalized) { model.setGain(source: source, preset: preset) }
+                        }
+                    } label: {
+                        Color.clear
+                            .frame(width: 184, height: ScarecrowDesign.Metrics.minimumHitTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .accessibilityLabel("\(label) gain")
+                    .accessibilityValue("\(gain.capitalized), \(muted ? "muted" : "active")")
+                    .accessibilityIdentifier(identifier)
+                }
             }
+            .opacity(muted ? 0.55 : 1)
+            .frame(minWidth: 184, maxWidth: 280, alignment: .leading)
+            .disabled(!model.supportsAudioControls || !model.canStop)
         }
-        .opacity(muted ? 0.55 : 1)
-        .frame(minWidth: 184, maxWidth: 280, alignment: .leading)
-        .disabled(!model.supportsAudioControls || !model.canStop)
     }
 
     /// A segmented ladder rather than a continuous bar. A single filled capsule
@@ -5606,6 +5705,10 @@ public struct ScarecrowMacContentView: View {
     }
 
     private func formatElapsed(_ value: Double) -> String {
+        Self.formatElapsed(value)
+    }
+
+    fileprivate static func formatElapsed(_ value: Double) -> String {
         String(format: "%02d:%02d", Int(value) / 60, Int(value) % 60)
     }
 
