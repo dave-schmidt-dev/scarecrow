@@ -91,6 +91,9 @@ class OperationLease:
     resources: object | None = None
     metadata: Mapping[str, object] = field(default_factory=dict)
     expired: bool = False
+    on_complete: list[Callable[[OperationOutcome], object]] = field(
+        default_factory=list
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +111,7 @@ class OperationOutcome:
     stale: bool = False
     admitted_at: float = 0.0
     completed_at: float = 0.0
+    error_code: str | None = None
 
     @property
     def payload(self) -> object | None:
@@ -230,6 +234,11 @@ class CaptureLifecycle:
         normalized = self._normalize_kind(kind)
         op_id = str(operation_id or uuid.uuid4().hex)
         fingerprint = repr(dict(metadata or {}))
+        deferred_outcome: OperationOutcome | None = None
+        deferred_callbacks: tuple[Callable[[OperationOutcome], object], ...] = ()
+        # Rejections are new outcomes and reach the global observer; a dedupe
+        # replays an outcome it already saw.
+        deferred_global = True
         with self._lock:
             existing = self._handles.get(op_id)
             if existing is not None:
@@ -237,45 +246,75 @@ class CaptureLifecycle:
                     raise OperationConflictError(
                         f"operation ID {op_id} was reused with different parameters"
                     )
-                return existing
-            if not self._accepting:
-                return self._failed_handle(
+                outcome = self._outcomes.get(op_id)
+                if outcome is not None:
+                    deferred_outcome = outcome
+                    if on_complete is not None:
+                        deferred_callbacks = (on_complete,)
+                elif (
+                    on_complete is not None
+                    and self._active is not None
+                    and self._active.token.operation_id == op_id
+                ):
+                    self._active.on_complete.append(on_complete)
+                deferred_global = False
+                handle = existing
+                lease = None
+            elif not self._accepting:
+                handle, deferred_outcome, deferred_callbacks = self._failed_handle(
                     op_id,
                     normalized,
                     LifecycleClosedError("capture lifecycle is shutting down"),
                     fingerprint=fingerprint,
+                    on_complete=on_complete,
                 )
-            if self._active is not None:
-                return self._failed_handle(
+                lease = None
+            elif self._active is not None:
+                handle, deferred_outcome, deferred_callbacks = self._failed_handle(
                     op_id,
                     normalized,
                     AdmissionBusyError(
                         f"{self._active.token.kind.value} operation is active"
                     ),
                     fingerprint=fingerprint,
+                    on_complete=on_complete,
                 )
-            now = self._clock()
-            self._generation += 1
-            token = OperationToken(
-                operation_id=op_id,
-                generation=self._generation,
-                kind=normalized,
-                admitted_at=now,
-                deadline=now
-                + (
-                    self._default_deadline if deadline is None else max(0.001, deadline)
-                ),
+                lease = None
+            else:
+                now = self._clock()
+                self._generation += 1
+                token = OperationToken(
+                    operation_id=op_id,
+                    generation=self._generation,
+                    kind=normalized,
+                    admitted_at=now,
+                    deadline=now
+                    + (
+                        self._default_deadline
+                        if deadline is None
+                        else max(0.001, deadline)
+                    ),
+                )
+                lease = OperationLease(
+                    token=token,
+                    resources=resources,
+                    metadata=dict(metadata or {}),
+                    on_complete=[on_complete] if on_complete is not None else [],
+                )
+                future: Future[OperationOutcome] = Future()
+                handle = OperationHandle(token, future)
+                self._active = lease
+                self._handles[op_id] = handle
+                self._signatures[op_id] = (normalized, fingerprint)
+        if deferred_outcome is not None:
+            self._emit_outcome(
+                deferred_outcome,
+                callbacks=deferred_callbacks,
+                emit_global=deferred_global,
             )
-            lease = OperationLease(
-                token=token,
-                resources=resources,
-                metadata=dict(metadata or {}),
-            )
-            future: Future[OperationOutcome] = Future()
-            handle = OperationHandle(token, future)
-            self._active = lease
-            self._handles[op_id] = handle
-            self._signatures[op_id] = (normalized, fingerprint)
+            return handle
+        if lease is None:
+            return handle
         self._progress(lease, "admitted")
         self._schedule_expiry(lease, handle)
 
@@ -293,7 +332,6 @@ class CaptureLifecycle:
                     ok=bool(is_success),
                     result=result,
                     error=None if is_success else "operation rejected",
-                    on_complete=on_complete,
                 )
             except BaseException as exc:
                 if rollback is not None:
@@ -306,7 +344,6 @@ class CaptureLifecycle:
                     handle,
                     ok=False,
                     error=str(exc),
-                    on_complete=on_complete,
                 )
 
         if inline:
@@ -338,6 +375,7 @@ class CaptureLifecycle:
                 state=OperationState.QUARANTINED,
                 ok=False,
                 error=reason,
+                error_code="timeout",
                 quarantined=True,
                 admitted_at=lease.token.admitted_at,
                 completed_at=self._clock(),
@@ -346,7 +384,9 @@ class CaptureLifecycle:
             self._outcomes[operation_id] = outcome
             if not handle.future.done():
                 handle.future.set_result(outcome)
-        self._emit_outcome(outcome)
+            callbacks = tuple(lease.on_complete)
+            lease.on_complete.clear()
+        self._emit_outcome(outcome, callbacks=callbacks)
         return True
 
     def close(self) -> None:
@@ -401,7 +441,6 @@ class CaptureLifecycle:
         ok: bool,
         result: object | None = None,
         error: str | None = None,
-        on_complete: Callable[[OperationOutcome], object] | None = None,
     ) -> None:
         with self._lock:
             if self._active is not lease or lease.expired:
@@ -422,7 +461,9 @@ class CaptureLifecycle:
             self._outcomes[lease.token.operation_id] = outcome
             if not handle.future.done():
                 handle.future.set_result(outcome)
-        self._emit_outcome(outcome, on_complete)
+            callbacks = tuple(lease.on_complete)
+            lease.on_complete.clear()
+        self._emit_outcome(outcome, callbacks=callbacks)
         if outcome.kind is OperationKind.SHUTDOWN and self._owns_executor:
             self._executor.shutdown(wait=False, cancel_futures=True)
 
@@ -433,7 +474,12 @@ class CaptureLifecycle:
         error: BaseException,
         *,
         fingerprint: str = "",
-    ) -> OperationHandle:
+        on_complete: Callable[[OperationOutcome], object] | None = None,
+    ) -> tuple[
+        OperationHandle,
+        OperationOutcome,
+        tuple[Callable[[OperationOutcome], object], ...],
+    ]:
         now = self._clock()
         token = OperationToken(operation_id, self._generation, kind, now, now)
         future: Future[OperationOutcome] = Future()
@@ -444,6 +490,13 @@ class CaptureLifecycle:
             state=OperationState.FAILED,
             ok=False,
             error=str(error),
+            error_code=(
+                "busy"
+                if isinstance(error, AdmissionBusyError)
+                else "closed"
+                if isinstance(error, LifecycleClosedError)
+                else None
+            ),
             admitted_at=now,
             completed_at=now,
         )
@@ -452,8 +505,7 @@ class CaptureLifecycle:
         self._handles[operation_id] = handle
         self._outcomes[operation_id] = outcome
         self._signatures[operation_id] = (kind, fingerprint)
-        self._emit_outcome(outcome)
-        return handle
+        return handle, outcome, (on_complete,) if on_complete is not None else ()
 
     def _progress(self, lease: OperationLease, stage: str) -> None:
         if self._on_progress is None:
@@ -473,12 +525,14 @@ class CaptureLifecycle:
     def _emit_outcome(
         self,
         outcome: OperationOutcome,
-        callback: Callable[[OperationOutcome], object] | None = None,
+        *,
+        callbacks: tuple[Callable[[OperationOutcome], object], ...] = (),
+        emit_global: bool = True,
     ) -> None:
-        if self._on_outcome is not None:
+        if emit_global and self._on_outcome is not None:
             with suppress(Exception):
                 self._on_outcome(outcome)
-        if callback is not None:
+        for callback in callbacks:
             with suppress(Exception):
                 callback(outcome)
 
@@ -570,10 +624,11 @@ def _dispatch_rebuild_operation(
 
     def complete(outcome) -> None:
         if not outcome.ok:
-            app._post_to_ui(
-                on_error,
-                RuntimeError(outcome.error or f"{label} failed"),
-            )
+            error = RuntimeError(outcome.error or f"{label} failed")
+            if getattr(app, "_thread_id", None) == threading.get_ident():
+                on_error(error)
+            else:
+                app._post_to_ui(on_error, error)
 
     app._runtime_owner.dispatch_capture_operation(
         kind,

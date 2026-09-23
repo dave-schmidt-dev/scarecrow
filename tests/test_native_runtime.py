@@ -2151,10 +2151,15 @@ class _RecordingFactory:
 
     def __init__(self) -> None:
         self.paths: list[object] = []
+        self.kwargs: list[dict[str, object]] = []
         self.made: list[_HeadlessResource] = []
+        self.raise_on_call: int | None = None
 
     def __call__(self, **kwargs: object) -> _HeadlessResource:
         self.paths.append(kwargs.get("output_path"))
+        self.kwargs.append(dict(kwargs))
+        if self.raise_on_call == len(self.paths):
+            raise RuntimeError("replacement device unavailable")
         resource = _HeadlessResource()
         self.made.append(resource)
         return resource
@@ -2394,10 +2399,42 @@ def test_switch_input_after_rotation_advances_segment_and_carries_device_id(
     assert worker_calls == [(2, None), (4, 7)]
     assert switched_mic.stopped
     assert fixture.mic_factory.paths[2] == fixture.session.audio_path_for_segment(4)
+    assert fixture.mic_factory.kwargs[2]["device"] == 7
     assert fixture.session.boundaries == [
         {"type": "segment_boundary", "segment": 1, "elapsed": 30},
         {"type": "segment_boundary", "segment": 3, "elapsed": 90},
     ]
+
+
+def test_failed_rotation_reopen_warns_and_switch_input_recovers_microphone(
+    tmp_path,
+) -> None:
+    from scarecrow.native_runtime import _PreparedInputSwitch
+
+    replacement_mic = _HeadlessResource()
+    replacement_aec = _HeadlessResource()
+    fixture = _rotating_owner(
+        tmp_path,
+        device_provider=lambda: [{"name": "USB Mic", "max_input_channels": 1}],
+        input_switcher=lambda _device_id: _PreparedInputSwitch(
+            replacement_mic, replacement_aec, 7
+        ),
+    )
+    fixture.mic_factory.raise_on_call = 2
+    assert fixture.runtime.dispatch(command("start")).ok
+
+    fixture.owner.poll(elapsed=30)
+
+    assert fixture.owner.audio_recorder is None
+    warnings = [event for event in fixture.events if event.name is EventName.WARNING]
+    assert any(
+        "reopened without microphone" in event.payload["message"] for event in warnings
+    )
+
+    switch = fixture.runtime.dispatch(command("switch_input", "recover", device_id=0))
+
+    assert switch.ok and switch.payload["result"]["device_id"] == 7
+    assert fixture.owner.audio_recorder is replacement_mic
 
 
 def test_rotation_result_is_discarded_when_the_generation_advances(
@@ -3326,3 +3363,121 @@ def test_a_timed_out_speaker_recall_is_reported_not_reported_as_empty(
     monkeypatch.setattr(speaker_recall, "recall_speaker_hint", _miss)
     missed = runtime.dispatch(command("speaker_recall"))
     assert missed.payload == {"hint": None, "prior_session": None}
+
+
+# Per-session terminal latches (review R2)
+
+
+def test_terminal_latches_reset_between_headless_capture_sessions(tmp_path) -> None:
+    class _CountingRecorder(_HeadlessResource):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stop_calls = 0
+
+        def stop(self) -> None:
+            self.stop_calls += 1
+            super().stop()
+
+    class _NoPostprocessingOwner(ScarecrowHeadlessCaptureOwner):
+        @property
+        def post_processing_pending(self) -> bool:
+            return False
+
+    sessions: list[_HeadlessSession] = []
+    recorders: list[_CountingRecorder] = []
+
+    def session_factory(**_kwargs) -> _HeadlessSession:
+        root = tmp_path / f"recording-{len(sessions)}"
+        root.mkdir()
+        session = _HeadlessSession(root)
+        sessions.append(session)
+        return session
+
+    def recorder_factory(**_kwargs) -> _CountingRecorder:
+        recorder = _CountingRecorder()
+        recorders.append(recorder)
+        return recorder
+
+    owner = _NoPostprocessingOwner(
+        transcriber=_HeadlessTranscriber(),
+        session_factory=session_factory,
+        recorder_factory=recorder_factory,
+        aec_factory=lambda **_kwargs: _HeadlessResource(),
+        batch_factory=lambda **_kwargs: _HeadlessBatch(),
+        sys_audio=False,
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+
+    assert runtime.dispatch(command("start", "start-1")).ok
+    first_stop = runtime.dispatch(command("stop", "stop-1"))
+    assert first_stop.ok
+    assert runtime.dispatch(command("start", "start-2")).ok
+    second_stop = runtime.dispatch(command("stop", "stop-2"))
+    assert second_stop.ok
+    runtime.shutdown()
+
+    assert sum(recorder.stop_calls for recorder in recorders) == 2
+    assert [first_stop.request_id, second_stop.request_id] == ["stop-1", "stop-2"]
+    assert all(session.finalized for session in sessions)
+    assert runtime.state is RuntimeState.STOPPED
+
+
+def test_repeated_stop_replays_the_recorded_terminal_outcome() -> None:
+    capture = FakeCapture()
+    coordinator = RuntimeCoordinator(capture=capture)
+    assert coordinator.dispatch(command("start", "start")).ok
+
+    first = coordinator.dispatch_operation(command("stop", "stop-1"))
+    outcome = first.wait(timeout=1.0)
+    replayed: list = []
+    second = coordinator.dispatch_operation(
+        command("stop", "stop-2"), on_complete=replayed.append
+    )
+
+    assert second is first
+    assert replayed == [outcome]
+    assert [name for name, _payload in capture.calls].count("stop") == 1
+
+
+def test_replayed_terminal_completion_does_not_hold_the_terminal_lock() -> None:
+    coordinator = RuntimeCoordinator(capture=FakeCapture())
+    assert coordinator.dispatch(command("start", "start")).ok
+    first = coordinator.dispatch_operation(command("stop", "stop-1"))
+    first.wait(timeout=1.0)
+    callback_ran = threading.Event()
+
+    def on_complete(_outcome) -> None:
+        assert coordinator._terminal_operation_lock.acquire(blocking=False)
+        coordinator._terminal_operation_lock.release()
+        callback_ran.set()
+
+    second = coordinator.dispatch_operation(
+        command("stop", "stop-2"), on_complete=on_complete
+    )
+
+    assert second is first
+    assert callback_ran.is_set()
+
+
+def test_reset_terminal_latch_preserves_an_in_progress_direct_teardown() -> None:
+    owner = ScarecrowHeadlessCaptureOwner(sys_audio=False)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def direct_teardown() -> None:
+        entered.set()
+        assert release.wait(timeout=1.0)
+
+    worker = threading.Thread(
+        target=lambda: owner._run_terminal("stop", direct_teardown), daemon=True
+    )
+    worker.start()
+    assert entered.wait(timeout=1.0)
+
+    assert owner.reset_terminal_latch_for_new_session() is False
+    assert owner._terminal_action == "stop"
+    assert owner._terminal_done is False
+
+    release.set()
+    worker.join(timeout=1.0)
+    assert not worker.is_alive()

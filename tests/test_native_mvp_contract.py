@@ -1247,6 +1247,13 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert "@StateObject private var recorder" in app
     assert "ScarecrowMacContentView(model: recorder)" in app
     assert "makeModel()" not in app
+    assert "WindowGroup" not in app
+    assert 'Window("Scarecrow", id: "main")' in app
+    assert ".windowStyle(.hiddenTitleBar)" in app
+    assert "applicationWillTerminate" in mac
+    assert "applicationShouldTerminateAfterLastWindowClosed" in mac
+    assert "applicationShouldHandleReopen" in mac
+    assert ".onDisappear { model.disconnect() }" not in content_view
     for banned_copy in (
         'Text("FIELD SIGNAL")',
         'Text("Scarecrow Mac")',

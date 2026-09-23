@@ -102,6 +102,116 @@ def test_deadline_quarantines_a_stale_completion_and_advances_generation() -> No
     lifecycle.close()
 
 
+def test_completion_callbacks_cover_busy_and_closed_rejections() -> None:
+    release = threading.Event()
+    observed = []
+    lifecycle = CaptureLifecycle(default_deadline=2.0, on_outcome=observed.append)
+    first = lifecycle.dispatch_operation(
+        OperationKind.START,
+        lambda _token: (release.wait(1.0), "started")[1],
+    )
+
+    busy_callbacks = []
+    busy = lifecycle.dispatch_operation(
+        OperationKind.PAUSE,
+        lambda _token: None,
+        on_complete=busy_callbacks.append,
+    )
+    assert busy_callbacks == [busy.wait(1.0)]
+    assert busy_callbacks[0].error_code == "busy"
+
+    lifecycle.stop_admission(expire_active=False)
+    closed_callbacks = []
+    closed = lifecycle.dispatch_operation(
+        OperationKind.RESUME,
+        lambda _token: None,
+        on_complete=closed_callbacks.append,
+    )
+    assert closed_callbacks == [closed.wait(1.0)]
+    assert closed_callbacks[0].error_code == "closed"
+    # Rejections are fresh outcomes, so the global observer sees each once.
+    assert observed == [busy_callbacks[0], closed_callbacks[0]]
+
+    release.set()
+    assert first.wait(1.0).ok
+    lifecycle.close()
+
+
+def test_expiry_delivers_callback_once_when_finish_runs_late() -> None:
+    release = threading.Event()
+    lifecycle = CaptureLifecycle(default_deadline=2.0)
+    callbacks = []
+    handle = lifecycle.dispatch_operation(
+        OperationKind.CLEANUP_AFTER_EXIT,
+        lambda _token: (release.wait(1.0), "late-success")[1],
+        on_complete=callbacks.append,
+    )
+    lease = lifecycle.active
+    assert lease is not None
+
+    assert lifecycle.expire(handle.operation_id)
+    outcome = handle.wait(1.0)
+    assert outcome.error_code == "timeout"
+    assert callbacks == [outcome]
+
+    lifecycle._finish(lease, handle, ok=True, result="late-success")
+    assert callbacks == [outcome]
+
+    release.set()
+    lifecycle.close()
+
+
+def test_completed_operation_id_dedupe_delivers_recorded_outcome() -> None:
+    outcome_callbacks = []
+    lifecycle = CaptureLifecycle(on_outcome=outcome_callbacks.append)
+    first_callbacks = []
+    first = lifecycle.dispatch_operation(
+        OperationKind.PAUSE,
+        lambda _token: "paused",
+        operation_id="pause-1",
+        on_complete=first_callbacks.append,
+        inline=True,
+    )
+    outcome = first.wait(1.0)
+    duplicate_callbacks = []
+
+    duplicate = lifecycle.dispatch_operation(
+        OperationKind.PAUSE,
+        lambda _token: "duplicate",
+        operation_id="pause-1",
+        on_complete=duplicate_callbacks.append,
+    )
+
+    assert duplicate is first
+    assert first_callbacks == [outcome]
+    assert duplicate_callbacks == [outcome]
+    assert outcome_callbacks == [outcome]
+    lifecycle.close()
+
+
+def test_callback_failure_does_not_break_later_admission() -> None:
+    lifecycle = CaptureLifecycle()
+
+    def fail_callback(_outcome) -> None:
+        raise RuntimeError("callback failed")
+
+    failed_callback = lifecycle.dispatch_operation(
+        OperationKind.PAUSE,
+        lambda _token: None,
+        on_complete=fail_callback,
+        inline=True,
+    )
+    next_operation = lifecycle.dispatch_operation(
+        OperationKind.RESUME,
+        lambda _token: None,
+        inline=True,
+    )
+
+    assert failed_callback.wait(1.0).ok
+    assert next_operation.wait(1.0).ok
+    lifecycle.close()
+
+
 def test_runtime_coordinator_keeps_sync_dispatch_and_adds_async_handle() -> None:
     calls: list[str] = []
     capture = CaptureExecutor(

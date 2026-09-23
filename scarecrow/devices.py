@@ -878,15 +878,30 @@ def _switch_input_device_for_app(app, device_id: int) -> None:
         app._capture_busy = False
         app._plane.record_device_switch_gap("end", _gap_id, outcome=outcome)
 
-    _dispatch_rebuild_operation(
-        app,
-        OperationKind.DEVICE_SWITCH,
-        transaction,
-        _done,
-        _err,
-        operation_id=f"device-switch-{time.monotonic_ns()}",
-        label="switch_input",
-    )
+    def _dispatch_deferred_rebuild() -> None:
+        resources = app._runtime_capture.resource_view
+        if (
+            app.state.name not in {"RECORDING", "PAUSED"}
+            or resources.session is None
+            or resources.mic is None
+        ):
+            app._capture_busy = False
+            app._plane.record_device_switch_gap("end", _gap_id, outcome="aborted")
+            return
+        _dispatch_rebuild_operation(
+            app,
+            OperationKind.DEVICE_SWITCH,
+            transaction,
+            _done,
+            _err,
+            operation_id=f"device-switch-{time.monotonic_ns()}",
+            label="switch_input",
+        )
+
+    # The menu command holds its inline DEVICE_SWITCH lease until this
+    # handler returns. Schedule admission separately so the rebuild receives
+    # its own lease instead of being rejected as a nested switch.
+    app.call_later(_dispatch_deferred_rebuild)
 
 
 def _sync_audio_devices_if_stale(

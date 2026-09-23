@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import threading
+from dataclasses import replace
 from unittest.mock import MagicMock, patch
 
 from textual.widgets import OptionList
 
 from scarecrow.app import AppState, ContextMenuScreen, InfoBar, ScarecrowApp
+from scarecrow.capture_devices import DeviceRebuildTransaction
+from scarecrow.capture_lifecycle import OperationKind, _dispatch_rebuild_operation
 from tests.helpers import _mock_recorder, _mock_sys_capture, _sys_app
 
 
@@ -454,4 +458,170 @@ async def test_handle_context_menu_dispatches_input_device(
 
         with patch("scarecrow.devices._switch_input_device_for_app") as mock_switch:
             app._handle_context_menu("input_device:7")
+            await pilot.pause()
         mock_switch.assert_called_once_with(app, 7)
+
+
+def _input_device_query(index=None):
+    """Return a stable device table containing the requested test microphone."""
+    if index is not None:
+        return {"name": "Test microphone", "max_input_channels": 1}
+    return [
+        *[{"name": "Output only", "max_input_channels": 0} for _ in range(7)],
+        {"name": "Test microphone", "max_input_channels": 1},
+    ]
+
+
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
+async def test_context_menu_switch_rebuilds_on_selected_input_device(
+    mock_session, mock_rec, mock_sac
+) -> None:
+    """The deferred rebuild opens the recorder on the selected device."""
+    mock_sac.return_value = _mock_sys_capture()
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+    replacement = _mock_recorder()
+    replacement_devices: list[int] = []
+    # The healthy fresh AEC becomes the STT mic source after the switch, so
+    # it needs the same inert drain surface as the capture mocks.
+    fresh_aec = _mock_sys_capture()
+    fresh_aec._handle = None
+
+    def recorder_factory(**kwargs):
+        replacement_devices.append(kwargs["device"])
+        return replacement
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        app._factories = replace(
+            app._factories,
+            recorder_factory=recorder_factory,
+            aec_factory=lambda **_kwargs: fresh_aec,
+        )
+        app.notify = MagicMock()
+
+        with patch("sounddevice.query_devices", side_effect=_input_device_query):
+            app._handle_context_menu("input_device:7")
+            await pilot.pause(delay=0.3)
+
+        assert replacement_devices == [7]
+        assert app._capture_busy is False
+        app.notify.assert_called_once_with("Input switched: Test microphone", timeout=4)
+
+
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
+async def test_context_menu_switch_failure_clears_busy_without_native_success_event(
+    mock_session, mock_rec, mock_sac
+) -> None:
+    """A failed deferred rebuild reaches the TUI error callback exactly once."""
+    mock_sac.return_value = _mock_sys_capture()
+    mock_rec.return_value = _mock_recorder()
+    mock_session.return_value = MagicMock()
+    requested_devices: list[int] = []
+
+    def failing_recorder_factory(**kwargs):
+        requested_devices.append(kwargs["device"])
+        raise RuntimeError("new recorder failed")
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        app._factories = replace(
+            app._factories,
+            recorder_factory=failing_recorder_factory,
+        )
+        app._runtime_owner.drain_events()
+
+        with patch("sounddevice.query_devices", side_effect=_input_device_query):
+            app._handle_context_menu("input_device:7")
+            await pilot.pause(delay=0.3)
+
+        assert requested_devices == [7]
+        assert app._capture_busy is False
+        assert app._status_is_error is True
+        assert "Failed to switch to Test microphone" in app._status_message
+        assert all(
+            event.payload.get("text") != "Input device switched"
+            for event in app._runtime_owner.drain_events()
+        )
+
+
+@patch("scarecrow.capture_factories.app_system_capture_factory")
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
+async def test_context_menu_switch_aborts_if_recording_stops_before_rebuild_admission(
+    mock_session, mock_rec, mock_sac
+) -> None:
+    """A deferred switch must not admit a rebuild after recording has stopped."""
+    mock_sac.return_value = _mock_sys_capture()
+    mock_rec.return_value = _mock_recorder()
+    session = MagicMock()
+    mock_session.return_value = session
+
+    async with _sys_app().run_test() as pilot:
+        await pilot.press("enter")
+        await pilot.pause(delay=0.3)
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+
+        with patch("sounddevice.query_devices", side_effect=_input_device_query):
+            app._handle_context_menu("input_device:7")
+            admitted_generation = app._runtime_owner.lifecycle.generation
+            app.state = AppState.IDLE
+            await pilot.pause()
+
+        assert app._capture_busy is False
+        assert app._runtime_owner.lifecycle.generation == admitted_generation
+        assert any(
+            call.args[0].get("type") == "device_switch_gap"
+            and call.args[0].get("phase") == "end"
+            and call.args[0].get("outcome") == "aborted"
+            for call in session.append_event.call_args_list
+        )
+
+
+async def test_rebuild_busy_rejection_on_loop_delivers_error_once() -> None:
+    """Busy admission reports through the loop without call_from_thread."""
+    from tests.helpers import _app
+
+    async with _app().run_test() as pilot:
+        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+        blocker = threading.Event()
+        started = threading.Event()
+
+        def hold_lease(_token) -> None:
+            started.set()
+            blocker.wait(timeout=1)
+
+        app._runtime_owner.dispatch_capture_operation(
+            OperationKind.COMMAND,
+            hold_lease,
+            operation_id="context-menu-busy-holder",
+        )
+        await pilot.pause(delay=0.1)
+        assert started.is_set()
+
+        errors: list[Exception] = []
+        transaction = DeviceRebuildTransaction(
+            prepare=lambda: object(), label="context menu busy rejection"
+        )
+        _dispatch_rebuild_operation(
+            app,
+            OperationKind.DEVICE_SWITCH,
+            transaction,
+            lambda _prepared: None,
+            errors.append,
+            operation_id="context-menu-busy-rebuild",
+            label="context menu busy rejection",
+        )
+        assert len(errors) == 1
+
+        blocker.set()
+        await pilot.pause(delay=0.1)
+        assert len(errors) == 1

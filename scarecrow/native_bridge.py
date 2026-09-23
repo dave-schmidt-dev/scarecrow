@@ -649,7 +649,11 @@ class NativeBridgeServer:
                 "state": self.runtime.state.value,
                 "payload": {},
                 "error_code": (
-                    "timeout"
+                    "busy"
+                    if getattr(outcome, "error_code", None) == "busy"
+                    else "shutting_down"
+                    if getattr(outcome, "error_code", None) == "closed"
+                    else "timeout"
                     if getattr(outcome, "quarantined", False)
                     else "capture_failure"
                 ),

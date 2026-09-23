@@ -363,6 +363,35 @@ class RuntimeCoordinator:
             raise RuntimeError(f"capture owner does not implement {action}()")
         return method(payload or {}) if action == "start" else method()
 
+    def _reset_terminal_latches_for_new_session(self) -> None:
+        """Scope terminal-operation replay to the newly admitted session."""
+        with self._terminal_operation_lock:
+            self._terminal_operation_handle = None
+        reset = getattr(self.capture, "reset_terminal_latch_for_new_session", None)
+        if callable(reset):
+            reset()
+
+    @staticmethod
+    def _replay_terminal_completion(
+        handle: OperationHandle,
+        on_complete: Callable[[OperationOutcome], object] | None,
+    ) -> None:
+        """Deliver an existing terminal outcome to one additional caller."""
+        if on_complete is None:
+            return
+
+        def deliver(completed) -> None:
+            try:
+                outcome = completed.result()
+                on_complete(outcome)
+            except Exception:
+                log.exception("terminal completion callback failed")
+
+        if handle.done:
+            deliver(handle.future)
+        else:
+            handle.future.add_done_callback(deliver)
+
     def _call_capture_with(self, action: str, *args, **kwargs) -> object:
         method = getattr(self.capture, action, None)
         if not callable(method):
@@ -571,27 +600,30 @@ class RuntimeCoordinator:
         if terminal:
             with self._terminal_operation_lock:
                 if self._terminal_operation_handle is not None:
-                    return self._terminal_operation_handle
-                active = self.lifecycle.active
-                if active is not None:
-                    self.lifecycle.expire(
-                        active.token.operation_id,
-                        reason="superseded by terminal capture operation",
+                    handle = self._terminal_operation_handle
+                else:
+                    active = self.lifecycle.active
+                    if active is not None:
+                        self.lifecycle.expire(
+                            active.token.operation_id,
+                            reason="superseded by terminal capture operation",
+                        )
+                    handle = self.lifecycle.dispatch_operation(
+                        kind,
+                        execute,
+                        operation_id=requested_id,
+                        deadline=deadline,
+                        metadata=parsed.payload,
+                        success=lambda response: (
+                            isinstance(response, RuntimeResponse) and response.ok
+                        ),
+                        on_complete=on_complete,
+                        inline=inline,
                     )
-                handle = self.lifecycle.dispatch_operation(
-                    kind,
-                    execute,
-                    operation_id=requested_id,
-                    deadline=deadline,
-                    metadata=parsed.payload,
-                    success=lambda response: (
-                        isinstance(response, RuntimeResponse) and response.ok
-                    ),
-                    on_complete=on_complete,
-                    inline=inline,
-                )
-                self._terminal_operation_handle = handle
-                return handle
+                    self._terminal_operation_handle = handle
+                    return handle
+            self._replay_terminal_completion(handle, on_complete)
+            return handle
         return self.lifecycle.dispatch_operation(
             kind,
             execute,
@@ -641,23 +673,26 @@ class RuntimeCoordinator:
         if terminal:
             with self._terminal_operation_lock:
                 if self._terminal_operation_handle is not None:
-                    return self._terminal_operation_handle
-                active = self.lifecycle.active
-                if active is not None:
-                    self.lifecycle.expire(
-                        active.token.operation_id,
-                        reason="superseded by terminal capture operation",
+                    handle = self._terminal_operation_handle
+                else:
+                    active = self.lifecycle.active
+                    if active is not None:
+                        self.lifecycle.expire(
+                            active.token.operation_id,
+                            reason="superseded by terminal capture operation",
+                        )
+                    handle = self.lifecycle.dispatch_operation(
+                        kind,
+                        execute,
+                        operation_id=operation_id,
+                        deadline=deadline,
+                        metadata=metadata,
+                        on_complete=on_complete,
                     )
-                handle = self.lifecycle.dispatch_operation(
-                    kind,
-                    execute,
-                    operation_id=operation_id,
-                    deadline=deadline,
-                    metadata=metadata,
-                    on_complete=on_complete,
-                )
-                self._terminal_operation_handle = handle
-                return handle
+                    self._terminal_operation_handle = handle
+                    return handle
+            self._replay_terminal_completion(handle, on_complete)
+            return handle
         return self.lifecycle.dispatch_operation(
             kind,
             execute,
@@ -700,6 +735,9 @@ class RuntimeCoordinator:
                     )
                 self.writer_lease.acquire(self.owner_id)
                 self._active_payload = dict(payload)
+            # Reset after both lifecycle and coordinator admission succeed,
+            # before the capture owner opens the new resource graph.
+            self._reset_terminal_latches_for_new_session()
             try:
                 result = self._call_capture("start", payload)
             except Exception:
@@ -987,7 +1025,8 @@ class RuntimeCoordinator:
                     RuntimeErrorCode.INVALID_COMMAND, "device_id must be an integer"
                 )
             result = self._call_capture_with("switch_input", raw_device_id)
-            self._emit_event_line("Input device switched")
+            if not (isinstance(result, Mapping) and result.get("scheduled") is True):
+                self._emit_event_line("Input device switched")
             return {"result": result}
         if name is CommandName.DECISION:
             return self._resolve_decision_message(payload)

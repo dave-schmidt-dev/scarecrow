@@ -736,6 +736,8 @@ async def test_switch_input_device_rebuilds_aec_with_new_identity(
         _install_sync_teardown(app)
 
         devices.switch_input_device_for_app(app, 2)
+        # Rebuild admission is deferred past the caller's inline lease.
+        await pilot.pause()
 
         assert app._runtime_capture.resource_view.aec is not old_mock
         assert app._runtime_capture.resource_view.aec is fresh_aec
@@ -798,6 +800,8 @@ async def test_switch_input_device_clears_maturity_clock_for_fresh_aec(
         )
 
         devices._switch_input_device_for_app(app, 2)
+        # Rebuild admission is deferred past the caller's inline lease.
+        await pilot.pause()
         assert app._runtime_capture.resource_view.aec is fresh_aec
 
         # Invariant: the fresh instance carries no matured clock — either cleared

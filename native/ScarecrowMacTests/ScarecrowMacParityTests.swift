@@ -95,6 +95,34 @@ final class ScarecrowMacParityTests: XCTestCase {
         XCTAssertEqual(model.errorMessage, "mute rejected")
     }
 
+    func testQuitPolicyConfirmsOnlyForActiveRecorderStates() {
+        for state in [
+            ScarecrowBridgeRuntimeState.recording,
+            .paused,
+            .processing,
+        ] {
+            XCTAssertTrue(ScarecrowMacQuitPolicy.requiresConfirmation(state: state))
+        }
+
+        for state in [
+            ScarecrowBridgeRuntimeState.idle,
+            .stopped,
+            .discarded,
+        ] {
+            XCTAssertFalse(ScarecrowMacQuitPolicy.requiresConfirmation(state: state))
+        }
+    }
+
+    func testApplicationTerminationDisconnectsTheRecorderBridge() {
+        let bridge = ParityBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        let delegate = ScarecrowMacApplicationDelegate(recorder: model)
+
+        delegate.applicationWillTerminate(Notification(name: .init("test-termination")))
+
+        XCTAssertEqual(bridge.disconnectCount, 1)
+    }
+
     func testCatalogAcceptsCanonicalArtifactsAndRejectsOutsideLibrary() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let session = root.appendingPathComponent("2026-08-30_14-00-00")
@@ -449,9 +477,10 @@ private final class ParityBridge: ScarecrowBridgeServing {
     var commands: [(String, [String: String])] = []
     var decisions: [(ScarecrowBridgeDecisionRequest, String, Bool, String?)] = []
     var error: Error?
+    private(set) var disconnectCount = 0
 
     func connect() async {}
-    func disconnect() {}
+    func disconnect() { disconnectCount += 1 }
     func reconfigure(recordingsDirectory: URL) async {}
     func send(command: String, payload: [String: String]) async throws {
         commands.append((command, payload))

@@ -12,7 +12,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
@@ -240,6 +240,22 @@ class CaptureExecutor:
             "switch_input": switch_input,
         }
         self._operation_dispatcher = operation_dispatcher
+
+    def reset_terminal_latch_for_new_session(self) -> bool:
+        """Forget a completed terminal action before a newly admitted start.
+
+        The coordinator invokes this only from an admitted START operation.
+        A direct terminal teardown can still be in progress outside that
+        lifecycle, so retain its latch until it has published an outcome.
+        """
+        with self._terminal_condition:
+            if self._terminal_action is not None and not self._terminal_done:
+                return False
+            self._terminal_action = None
+            self._terminal_result = None
+            self._terminal_error = None
+            self._terminal_done = False
+            return True
 
     def _invoke_operation_callback(self, name: str, *args, **kwargs) -> object:
         """Invoke a surface callback on its owner thread when admitted.
@@ -1151,7 +1167,7 @@ class HeadlessCaptureExecutor(CaptureExecutor):
             next_segment = self._segment + 1
             mic_muted = self._mic_muted
             cfg = self._default_cfg()
-        if session is None or old_recorder is None:
+        if session is None:
             raise RuntimeError("microphone capture is unavailable")
         device_name = next(
             (
@@ -1171,34 +1187,46 @@ class HeadlessCaptureExecutor(CaptureExecutor):
                 pre_futures = list(pending())
         if old_aec is not None:
             old_aec.stop()
-        result = self._factories.input_switcher(
-            new_mic_path=session.audio_path_for_segment(next_segment),
-            device_id=device_id,
-            device_name=device_name,
-            cfg=cfg,
-            mic_muted=mic_muted,
-            pre_futures=pre_futures,
-            old_recorder=old_recorder,
-            start_recorder=False,
-            require_old_stop=True,
-            factories=self._factories,
-        )
+        if old_recorder is None:
+            # A failed segment reopen leaves no raw archive recorder to hand
+            # to the normal switch worker. Constructing the replacement here
+            # keeps DEVICE_SWITCH as the recovery path for that live session.
+            new_recorder = self._recorder_factory(
+                output_path=session.audio_path_for_segment(next_segment),
+                sample_rate=cfg.RECORDING_SAMPLE_RATE,
+                device=device_id,
+                cfg=cfg,
+            )
+        else:
+            result = self._factories.input_switcher(
+                new_mic_path=session.audio_path_for_segment(next_segment),
+                device_id=device_id,
+                device_name=device_name,
+                cfg=cfg,
+                mic_muted=mic_muted,
+                pre_futures=pre_futures,
+                old_recorder=old_recorder,
+                start_recorder=False,
+                require_old_stop=True,
+                factories=self._factories,
+            )
+            new_recorder = result.mic_recorder
         fresh_aec = None
         try:
             fresh_aec = self._make_aec(None)
             fresh_aec.start()
             actual_device_id = devices.start_input_device(
-                result.mic_recorder,
+                new_recorder,
                 mic_muted=mic_muted,
                 device_id=device_id,
                 device_name=device_name,
             )
         except Exception:
             self._discard_prepared_switch(
-                _PreparedInputSwitch(result.mic_recorder, fresh_aec, device_id)
+                _PreparedInputSwitch(new_recorder, fresh_aec, device_id)
             )
             raise
-        return _PreparedInputSwitch(result.mic_recorder, fresh_aec, actual_device_id)
+        return _PreparedInputSwitch(new_recorder, fresh_aec, actual_device_id)
 
     def bind_runtime(self, runtime: object) -> None:
         """Attach the typed event owner used for live native/TUI events."""
@@ -1778,44 +1806,13 @@ class HeadlessCaptureExecutor(CaptureExecutor):
             cfg = self._default_cfg()
 
             def build_recorders(next_seg: int, *, mic_device_id: int | None):
-                # Use injected factories when available, else fall through to
-                # the shared build_recorders_for_segment function.
-                if (
-                    self._recorder_factory is not None
-                    or self._sys_capture_factory is not None
-                ):
-                    # Build mic recorder.
-                    new_mic = None
-                    if self._recorder_factory is not None:
-                        try:
-                            new_mic = self._recorder_factory(
-                                output_path=session.audio_path_for_segment(next_seg),
-                                sample_rate=cfg.RECORDING_SAMPLE_RATE,
-                                cfg=cfg,
-                            )
-                            new_mic.start()
-                        except Exception:
-                            log.exception(
-                                "Failed to start mic recorder for segment %d", next_seg
-                            )
-                            new_mic = None
-                    # Build sys capture.
-                    new_sys = None
-                    if self._sys_capture_factory is not None and old_sys is not None:
-                        try:
-                            new_sys = self._sys_capture_factory(
-                                output_path=session.audio_sys_path_for_segment(
-                                    next_seg
-                                ),
-                                sample_rate=aggregate_sample_rate,
-                            )
-                            new_sys.start()
-                        except Exception:
-                            log.exception(
-                                "Failed to start sys capture for segment %d", next_seg
-                            )
-                            new_sys = None
-                    return new_mic, new_sys
+                # Preserve the legacy keyword seams while routing every
+                # native rotation through the shared segment builder.
+                factories = replace(
+                    self._factories,
+                    recorder_factory=self._recorder_factory,
+                    system_capture_factory=self._sys_capture_factory,
+                )
                 result = _capture.build_recorders_for_segment(
                     session,
                     cfg,
@@ -1823,6 +1820,7 @@ class HeadlessCaptureExecutor(CaptureExecutor):
                     mic_device_id=mic_device_id,
                     sys_audio_enabled=(old_sys is not None),
                     aggregate_sample_rate=aggregate_sample_rate,
+                    factories=factories,
                 )
                 return result.mic_recorder, result.sys_capture
 
@@ -1850,6 +1848,18 @@ class HeadlessCaptureExecutor(CaptureExecutor):
             built = rotation.prepare()
             new_mic_recorder = built.mic_recorder
             new_sys_capture = built.sys_capture
+            unavailable_sources = []
+            if new_mic_recorder is None:
+                unavailable_sources.append("microphone")
+            if old_sys is not None and new_sys_capture is None:
+                unavailable_sources.append("system audio")
+            if unavailable_sources:
+                self._runtime_status(
+                    "Segment rotation reopened without "
+                    f"{', '.join(unavailable_sources)}; input switching can "
+                    "recover the microphone",
+                    warning=True,
+                )
 
             # 5. Under _lock, commit the swap if the generation is still valid
             #    and the session is still open. Anything that leaves this step

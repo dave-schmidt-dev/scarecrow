@@ -166,6 +166,71 @@ def test_socket_bridge_handles_lifecycle_meters_transcripts_and_decision() -> No
         path.unlink(missing_ok=True)
 
 
+def test_socket_bridge_returns_busy_for_back_to_back_lifecycle_commands() -> None:
+    class BlockingCapture(_BridgeCapture):
+        def __init__(self) -> None:
+            self.started = threading.Event()
+            self.release = threading.Event()
+
+        def start(self, _payload):
+            self.started.set()
+            self.release.wait(1.0)
+            return "test-session"
+
+    path = Path("/tmp") / f"scarecrow-busy-{time.time_ns()}.sock"
+    capture = BlockingCapture()
+    server = NativeBridgeServer(
+        path,
+        runtime=RuntimeCoordinator(capture=capture),
+        handshake_timeout=1.0,
+        idle_timeout=2.0,
+    )
+    server.start()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(2.0)
+    client.connect(str(path))
+    try:
+        client.sendall(
+            encode_frame(
+                {
+                    "protocol": BRIDGE_PROTOCOL,
+                    "versions": [BRIDGE_VERSION],
+                    "type": "hello",
+                }
+            )
+        )
+        assert recv_frame(client)["type"] == "hello_ack"
+        client.sendall(
+            encode_frame(
+                {"type": "command", "command": "start", "request_id": "start-1"}
+            )
+        )
+        assert capture.started.wait(1.0)
+        client.sendall(
+            encode_frame(
+                {"type": "command", "command": "pause", "request_id": "pause-1"}
+            )
+        )
+
+        busy = recv_until(client, lambda frame: frame.get("request_id") == "pause-1")
+        assert busy["ok"] is False
+        assert busy["error_code"] == "busy"
+        assert busy["request_id"] == "pause-1"
+
+        capture.release.set()
+        assert recv_until(client, lambda frame: frame.get("request_id") == "start-1")[
+            "ok"
+        ]
+    finally:
+        capture.release.set()
+        client.close()
+        server.close()
+        thread.join(timeout=1.0)
+        path.unlink(missing_ok=True)
+
+
 def test_stop_response_precedes_decision_and_pipeline_finished_on_same_socket() -> None:
     class PipelineCapture(_BridgeCapture):
         post_processing_pending = True
