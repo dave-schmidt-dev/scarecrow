@@ -82,9 +82,7 @@ def test_mac_controls_and_stacks_use_scarecrow_tokens() -> None:
     assert not re.search(r"\.buttonStyle\(\.(?:bordered|borderedProminent)\)", source)
 
     transcript_start = source.index('Text("LIVE TRANSCRIPT")')
-    transcript_end = source.index(
-        "                if !model.transcriptLines.isEmpty", transcript_start
-    )
+    transcript_end = source.index("if !model.transcriptLines.isEmpty", transcript_start)
     transcript_heading = source[transcript_start:transcript_end]
     assert ".font(ScarecrowDesign.Typography.label)" in transcript_heading
     assert ".foregroundStyle(Color.scarecrowTextPrimary)" in transcript_heading
@@ -545,3 +543,34 @@ def test_artifact_chip_hover_state_lives_in_a_view():
     assert style.index("private struct Chip: View") < style.index(
         "@State private var isHovering"
     )
+
+
+def test_live_transcript_pane_is_unframed_and_full_width() -> None:
+    """Live Transcript is an unframed, full-width capture workspace."""
+    source = MAC_SOURCE.read_text()
+
+    transcript_start = source.index("    private var transcript: some View {")
+    transcript_end = source.index("    private var transcriptColumnHeader")
+    transcript = source[transcript_start:transcript_end]
+
+    # Live transcript is unframed: no ScarecrowSessionCard wrapping it.
+    assert "ScarecrowSessionCard" not in transcript
+    # Keep text clear of the sidebar divider.
+    assert (
+        ".padding(.horizontal, ScarecrowDesign.Spacing.m)" in transcript
+        or ".padding(.horizontal, 12)" in transcript
+    )
+    assert ".frame(maxWidth: .infinity, maxHeight: .infinity)" in transcript
+
+    workspace_start = source.index("    private var captureWorkspace: some View {")
+    workspace_end = source.index("    private var recordingRail: some View {")
+    workspace = source[workspace_start:workspace_end]
+
+    # No exterior top gutter separating utility card and transcript workspace.
+    assert "VStack(alignment: .leading, spacing: 0)" in workspace
+    # No exterior horizontal gutter on the lower transcript workspace.
+    transcript_frame = (
+        "transcript\n                        .frame(maxHeight: .infinity)"
+    )
+    lower_workspace = workspace[workspace.index(transcript_frame) :]
+    assert ".padding(.horizontal" not in lower_workspace

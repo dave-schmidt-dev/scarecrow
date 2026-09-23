@@ -3958,7 +3958,7 @@ public struct ScarecrowMacContentView: View {
     }
 
     private var captureWorkspace: some View {
-        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
+        VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
                 HStack(alignment: .center, spacing: ScarecrowDesign.Spacing.m) {
                     captureUtilityStrip
@@ -4007,7 +4007,6 @@ public struct ScarecrowMacContentView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .padding(.horizontal, 12)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -4902,103 +4901,102 @@ public struct ScarecrowMacContentView: View {
     }
 
     private var transcript: some View {
-        ScarecrowSessionCard {
-            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-                Text("LIVE TRANSCRIPT")
-                    .font(ScarecrowDesign.Typography.label)
-                    .foregroundStyle(Color.scarecrowTextPrimary)
-                if !model.transcriptLines.isEmpty {
-                    transcriptColumnHeader
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+            Text("LIVE TRANSCRIPT")
+                .font(ScarecrowDesign.Typography.label)
+                .foregroundStyle(Color.scarecrowTextPrimary)
+            if !model.transcriptLines.isEmpty {
+                transcriptColumnHeader
+            }
+            ZStack(alignment: .bottom) {
+                if model.transcriptLines.isEmpty {
+                    transcriptEmptyState
                 }
-                ZStack(alignment: .bottom) {
-                    if model.transcriptLines.isEmpty {
-                        transcriptEmptyState
-                    }
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 0) {
-                                transcriptRows
-                            }
-                            .accessibilityIdentifier("live-transcript")
-                            Color.clear
-                                .frame(height: 1)
-                                .id("scarecrow.mac.liveTranscript.bottom")
-                                .background(
-                                    GeometryReader { geometry in
-                                        Color.clear.preference(
-                                            key: ScarecrowTranscriptBottomFrameKey.self,
-                                            value: geometry.frame(in: .named("scarecrowLiveTranscriptViewport")))
-                                    })
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 0) {
+                            transcriptRows
                         }
-                        .background(
-                            GeometryReader { geometry in
-                                Color.clear.preference(
-                                    key: ScarecrowTranscriptViewportHeightKey.self,
-                                    value: geometry.size.height)
-                            })
-                        .coordinateSpace(name: "scarecrowLiveTranscriptViewport")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                        .onPreferenceChange(ScarecrowTranscriptBottomFrameKey.self) { frame in
-                            liveTranscriptBottomSentinelFrame = frame
-                        }
-                        .onPreferenceChange(ScarecrowTranscriptViewportHeightKey.self) { height in
-                            liveTranscriptViewportHeight = height
-                        }
-                        .onChange(of: liveTranscriptBottomSentinelFrame) { _, frame in
-                            // The sentinel is a 1pt marker just past the last row. Its
-                            // top edge lands inside the viewport only when the owner
-                            // is at (or very near) the live edge.
-                            guard Self.shouldApplyTranscriptFollowSentinel(
-                                viewportHeight: liveTranscriptViewportHeight,
-                                programmaticScrollUntil: liveTranscriptProgrammaticScrollUntil,
-                                now: Date()) else { return }
-                            model.setIsFollowingTranscript(frame.minY < liveTranscriptViewportHeight + 24)
-                        }
-                        .onChange(of: model.transcriptLines.count) { _, _ in
-                            if model.isFollowingTranscript {
-                                scrollTranscriptToLatest(proxy)
-                            }
-                        }
-                        .onChange(of: model.isFollowingTranscript) { _, following in
-                            if following {
-                                scrollTranscriptToLatest(proxy)
-                            }
-                        }
-                    }
-                    if !model.isFollowingTranscript && !model.transcriptLines.isEmpty {
-                        Button {
-                            model.jumpToLatestTranscript()
-                        } label: {
-                            HStack(spacing: ScarecrowDesign.Spacing.xs) {
-                                Image(systemName: "arrow.down")
-                                Text("Jump to latest")
-                            }
-                            .font(ScarecrowDesign.Typography.label)
-                            .padding(.horizontal, ScarecrowDesign.Spacing.m)
-                            .padding(.vertical, ScarecrowDesign.Spacing.s)
+                        .accessibilityIdentifier("live-transcript")
+                        Color.clear
+                            .frame(height: 1)
+                            .id("scarecrow.mac.liveTranscript.bottom")
                             .background(
+                                GeometryReader { geometry in
+                                    Color.clear.preference(
+                                        key: ScarecrowTranscriptBottomFrameKey.self,
+                                        value: geometry.frame(in: .named("scarecrowLiveTranscriptViewport")))
+                                })
+                    }
+                    .background(
+                        GeometryReader { geometry in
+                            Color.clear.preference(
+                                key: ScarecrowTranscriptViewportHeightKey.self,
+                                value: geometry.size.height)
+                        })
+                    .coordinateSpace(name: "scarecrowLiveTranscriptViewport")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .onPreferenceChange(ScarecrowTranscriptBottomFrameKey.self) { frame in
+                        liveTranscriptBottomSentinelFrame = frame
+                    }
+                    .onPreferenceChange(ScarecrowTranscriptViewportHeightKey.self) { height in
+                        liveTranscriptViewportHeight = height
+                    }
+                    .onChange(of: liveTranscriptBottomSentinelFrame) { _, frame in
+                        // The sentinel is a 1pt marker just past the last row. Its
+                        // top edge lands inside the viewport only when the owner
+                        // is at (or very near) the live edge.
+                        guard Self.shouldApplyTranscriptFollowSentinel(
+                            viewportHeight: liveTranscriptViewportHeight,
+                            programmaticScrollUntil: liveTranscriptProgrammaticScrollUntil,
+                            now: Date()) else { return }
+                        model.setIsFollowingTranscript(frame.minY < liveTranscriptViewportHeight + 24)
+                    }
+                    .onChange(of: model.transcriptLines.count) { _, _ in
+                        if model.isFollowingTranscript {
+                            scrollTranscriptToLatest(proxy)
+                        }
+                    }
+                    .onChange(of: model.isFollowingTranscript) { _, following in
+                        if following {
+                            scrollTranscriptToLatest(proxy)
+                        }
+                    }
+                }
+                if !model.isFollowingTranscript && !model.transcriptLines.isEmpty {
+                    Button {
+                        model.jumpToLatestTranscript()
+                    } label: {
+                        HStack(spacing: ScarecrowDesign.Spacing.xs) {
+                            Image(systemName: "arrow.down")
+                            Text("Jump to latest")
+                        }
+                        .font(ScarecrowDesign.Typography.label)
+                        .padding(.horizontal, ScarecrowDesign.Spacing.m)
+                        .padding(.vertical, ScarecrowDesign.Spacing.s)
+                        .background(
+                            RoundedRectangle(
+                                cornerRadius: ScarecrowDesign.Metrics.controlCornerRadius,
+                                style: .continuous
+                            )
+                            .fill(Color.scarecrowSurface)
+                            .overlay(
                                 RoundedRectangle(
                                     cornerRadius: ScarecrowDesign.Metrics.controlCornerRadius,
                                     style: .continuous
                                 )
-                                .fill(Color.scarecrowSurface)
-                                .overlay(
-                                    RoundedRectangle(
-                                        cornerRadius: ScarecrowDesign.Metrics.controlCornerRadius,
-                                        style: .continuous
-                                    )
-                                    .strokeBorder(Color.scarecrowBorder)
-                                )
+                                .strokeBorder(Color.scarecrowBorder)
                             )
-                            .foregroundStyle(Color.scarecrowTextPrimary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("scarecrow.mac.liveTranscript.jumpToLatest")
-                        .offset(y: -ScarecrowDesign.Spacing.m)
+                        )
+                        .foregroundStyle(Color.scarecrowTextPrimary)
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("scarecrow.mac.liveTranscript.jumpToLatest")
+                    .offset(y: -ScarecrowDesign.Spacing.m)
                 }
             }
         }
+        .padding(.horizontal, ScarecrowDesign.Spacing.m)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
