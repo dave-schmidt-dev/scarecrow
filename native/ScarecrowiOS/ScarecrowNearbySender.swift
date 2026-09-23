@@ -67,33 +67,43 @@ public final class ScarecrowNearbyPairingClient: ScarecrowNearbyPairing, @unchec
             role: .phone,
             identity: identity,
             displayName: displayName)
-        try await send(.init(kind: .pairingOffer, sequence: 0, payload: try encode(session.offer)), on: connection, expiresAt: expiresAt)
+        let phoneOfferBytes = try ScarecrowNearbyPairingOffer.canonicalBytes(session.offer)
+        let commitment = try ScarecrowNearbyPairingCommitment(offerBytes: phoneOfferBytes)
+        try await send(.init(kind: .pairingCommit, sequence: 0, payload: try encode(commitment)), on: connection, expiresAt: expiresAt)
         let offerFrame = try await receive(on: connection, expiresAt: expiresAt)
         guard offerFrame.kind == .pairingOffer, offerFrame.sequence == 0 else {
-            throw ScarecrowNearbyError.invalidFrame("missing Mac pairing offer")
+            await onStatus(ScarecrowNearbyError.pairingProtocolMismatch.localizedDescription)
+            throw ScarecrowNearbyError.pairingProtocolMismatch
         }
         let peer = try JSONDecoder().decode(ScarecrowNearbyPairingOffer.self, from: offerFrame.payload)
+        do {
+            try peer.validateVersion()
+        } catch {
+            await onStatus(error.localizedDescription)
+            throw error
+        }
         guard peer.role == .mac else { throw ScarecrowNearbyError.wrongRole }
+        try await send(.init(kind: .pairingOffer, sequence: 1, payload: phoneOfferBytes), on: connection, expiresAt: expiresAt)
         let transcript = try session.transcript(with: peer)
         await onStatus("Confirm the code shown on both devices")
         guard try await approve(transcript.shortCode, approval: approval, expiresAt: expiresAt) else {
-            try? await send(.init(kind: .pairingDenied, sequence: 1, payload: Data()), on: connection, expiresAt: expiresAt)
+            try? await send(.init(kind: .pairingDenied, sequence: 2, payload: Data()), on: connection, expiresAt: expiresAt)
             throw ScarecrowNearbyError.pairingDenied
         }
         let localConfirmation = try session.confirmation(for: peer, role: .phone)
         try await send(.init(
             kind: .pairingConfirm,
-            sequence: 1,
+            sequence: 2,
             payload: try encode(localConfirmation)), on: connection, expiresAt: expiresAt)
         let confirmationFrame = try await receive(on: connection, expiresAt: expiresAt)
-        guard confirmationFrame.kind == .pairingConfirm, confirmationFrame.sequence == 1 else {
+        guard confirmationFrame.kind == .pairingConfirm, confirmationFrame.sequence == 2 else {
             throw ScarecrowNearbyError.pairingDenied
         }
         try session.validateConfirmation(
             JSONDecoder().decode(ScarecrowNearbyPairingConfirmation.self, from: confirmationFrame.payload),
             from: peer)
         let materialFrame = try await receive(on: connection, expiresAt: expiresAt)
-        guard materialFrame.kind == .pairingRecord, materialFrame.sequence == 2 else {
+        guard materialFrame.kind == .pairingRecord, materialFrame.sequence == 3 else {
             throw ScarecrowNearbyError.invalidFrame("missing encrypted pairing material")
         }
         let material = try session.openMaterial(materialFrame.payload, from: peer)

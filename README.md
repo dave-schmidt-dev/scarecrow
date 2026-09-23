@@ -517,6 +517,10 @@ cleanup, and CloudKit fallback. The Mac bridge reports heartbeat liveness and a
 single degraded surface. Shared native UI tokens use scalable semantic roles
 and the soil/straw dark scheme.
 
+Closing the Mac window leaves the recorder running. Clicking the Dock icon
+reopens the window; quitting while recording, paused, or processing asks for
+confirmation so Cancel keeps the session active.
+
 Native Stop acknowledges only after capture assets are durably closed, then
 keeps the runtime in `processing` while an owned worker runs the same ordered
 compression, diarization, speaker review, summary/task review, and HTML/PDF

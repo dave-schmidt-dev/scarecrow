@@ -291,12 +291,7 @@ async def test_mute_mic_merges_pending_low_floor_streak(mock_session, mock_rec) 
     window-start."""
     recorder = _mock_recorder()
     pending_audio = np.full(4, 0.1, dtype=np.float32)
-    recorder.drain_to_silence.return_value = (
-        pending_audio,
-        [0.001] * 4 + [0.0001] * 6,
-    )
     fresh_audio = np.full(6, 0.2, dtype=np.float32)
-    recorder.drain_buffer.return_value = fresh_audio
     mock_rec.return_value = recorder
     mock_session.return_value = MagicMock()
 
@@ -312,6 +307,13 @@ async def test_mute_mic_merges_pending_low_floor_streak(mock_session, mock_rec) 
             app._batch_timer.pause()
         await pilot.pause(delay=0.3)
 
+        # Keep the fixture silent until startup has settled and its timer is
+        # paused; otherwise startup may submit this audio under suite load.
+        recorder.drain_to_silence.return_value = (
+            pending_audio,
+            [0.001] * 4 + [0.0001] * 6,
+        )
+        recorder.drain_buffer.return_value = fresh_audio
         app._batch.reset_windows(3)
         app._batch.poll_drain(app._runtime_capture.resource_view.mic, None, elapsed=3)
         await pilot.pause()

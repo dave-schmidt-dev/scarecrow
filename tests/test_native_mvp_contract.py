@@ -1549,8 +1549,8 @@ def test_public_app_and_paired_device_names_hide_internal_identifiers() -> None:
 
     shared = SHARED_NEARBY.read_text()
     assert "public static let protocolVersion = 1" in shared
-    assert "public static let pairingProtocolVersion = 2" in shared
-    assert 'invalidFrame("pairing protocol version")' in shared
+    assert "public static let pairingProtocolVersion = 3" in shared
+    assert ".pairingProtocolMismatch" in shared
     assert "peerDisplayName: peer.displayName" in shared
     assert "String(normalized.prefix(80))" in shared
     assert "UIDevice.current.name" not in IOS_NEARBY_SENDER.read_text()

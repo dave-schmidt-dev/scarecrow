@@ -293,13 +293,75 @@ final class ScarecrowSharedTests: XCTestCase {
         ) {
             XCTAssertEqual(
                 $0 as? ScarecrowNearbyError,
-                .invalidFrame("pairing protocol version"))
+                .pairingProtocolMismatch)
         }
         let frame = try ScarecrowNearbyFrame(kind: .pairingOffer, sequence: 0, payload: Data())
         XCTAssertEqual(frame.version, 1)
         XCTAssertEqual(ScarecrowNearbyConstants.protocolVersion, 1)
-        XCTAssertEqual(ScarecrowNearbyConstants.pairingProtocolVersion, 2)
-        XCTAssertEqual(phone.offer.version, 2)
+        XCTAssertEqual(ScarecrowNearbyConstants.pairingProtocolVersion, 3)
+        XCTAssertEqual(phone.offer.version, 3)
+    }
+
+    func testNearbyPairingCommitmentRejectsMismatchedReveal() throws {
+        let phone = ScarecrowInstallIdentity.make()
+        let mac = ScarecrowInstallIdentity.make()
+        let deadline = Date().addingTimeInterval(60)
+        let offered = try pairingOffer(identity: phone, role: .phone, nonce: 1, deadline: deadline)
+        let replacement = try pairingOffer(identity: phone, role: .phone, nonce: 9, deadline: deadline)
+        let macOffer = try pairingOffer(identity: mac, role: .mac, nonce: 2, deadline: deadline)
+        let commitment = try ScarecrowNearbyPairingCommitment(
+            offerBytes: try ScarecrowNearbyPairingOffer.canonicalBytes(offered))
+
+        XCTAssertThrowsError(try commitment.verify(
+            reveal: ScarecrowNearbyPairingOffer.canonicalBytes(replacement))) {
+            XCTAssertEqual($0 as? ScarecrowNearbyError, .pairingCommitmentMismatch)
+        }
+        XCTAssertNoThrow(try commitment.verify(
+            reveal: ScarecrowNearbyPairingOffer.canonicalBytes(offered)))
+        XCTAssertNotEqual(
+            try ScarecrowNearbyPairingTranscript.make(local: offered, peer: macOffer).digest,
+            try ScarecrowNearbyPairingTranscript.make(local: replacement, peer: macOffer).digest)
+    }
+
+    func testNearbyPairingCommitmentBindsPhoneOfferBeforeMacOffer() throws {
+        let phone = ScarecrowInstallIdentity.make()
+        let mac = ScarecrowInstallIdentity.make()
+        let deadline = Date().addingTimeInterval(60)
+        let committedOffer = try pairingOffer(identity: phone, role: .phone, nonce: 3, deadline: deadline)
+        let replacementOffer = try pairingOffer(identity: phone, role: .phone, nonce: 4, deadline: deadline)
+        let responderOffer = try pairingOffer(identity: mac, role: .mac, nonce: 5, deadline: deadline)
+        let commitment = try ScarecrowNearbyPairingCommitment(
+            offerBytes: try ScarecrowNearbyPairingOffer.canonicalBytes(committedOffer))
+
+        XCTAssertNoThrow(try commitment.verify(
+            reveal: ScarecrowNearbyPairingOffer.canonicalBytes(committedOffer)))
+        XCTAssertThrowsError(try commitment.verify(
+            reveal: ScarecrowNearbyPairingOffer.canonicalBytes(replacementOffer)))
+        XCTAssertNotEqual(
+            try ScarecrowNearbyPairingTranscript.make(local: committedOffer, peer: responderOffer).digest,
+            try ScarecrowNearbyPairingTranscript.make(local: replacementOffer, peer: responderOffer).digest)
+    }
+
+    func testNearbyPairingCommitmentRejectsOldVersionPeerExplicitly() throws {
+        let identity = ScarecrowInstallIdentity.make()
+        let offer = try pairingOffer(
+            identity: identity,
+            role: .phone,
+            nonce: 6,
+            deadline: Date().addingTimeInterval(60))
+        let commitment = try ScarecrowNearbyPairingCommitment(
+            offerBytes: try ScarecrowNearbyPairingOffer.canonicalBytes(offer))
+        var legacyJSON = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(commitment)) as? [String: Any])
+        legacyJSON["version"] = 2
+        let legacy = try JSONDecoder().decode(
+            ScarecrowNearbyPairingCommitment.self,
+            from: JSONSerialization.data(withJSONObject: legacyJSON))
+
+        XCTAssertThrowsError(try legacy.verify(
+            reveal: ScarecrowNearbyPairingOffer.canonicalBytes(offer))) {
+            XCTAssertEqual($0 as? ScarecrowNearbyError, .pairingProtocolMismatch)
+        }
     }
 
     func testNearbyPairingRequiresMatchingRoleBoundConfirmationHMACs() throws {
@@ -1420,5 +1482,20 @@ final class ScarecrowSharedTests: XCTestCase {
             let dec = try decoder.decode(ScarecrowOutboxRecord.self, from: d)
             XCTAssertEqual(dec.state, state)
         }
+    }
+
+    private func pairingOffer(
+        identity: ScarecrowInstallIdentity,
+        role: ScarecrowNearbyRole,
+        nonce: UInt8,
+        deadline: Date
+    ) throws -> ScarecrowNearbyPairingOffer {
+        try .init(
+            role: role,
+            installID: identity.installID,
+            publicIdentity: identity.publicKeyRaw,
+            ephemeralPublicKey: P256.KeyAgreement.PrivateKey().publicKey.rawRepresentation,
+            nonce: Data(repeating: nonce, count: 32),
+            expiresAt: deadline)
     }
 }

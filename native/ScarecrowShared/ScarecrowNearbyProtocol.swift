@@ -11,6 +11,8 @@ public enum ScarecrowNearbyError: Error, Equatable, LocalizedError, Sendable {
     case randomGeneration
     case pairingExpired
     case pairingDenied
+    case pairingProtocolMismatch
+    case pairingCommitmentMismatch
     case identityMismatch
     case signatureInvalid
     case replay
@@ -33,6 +35,8 @@ public enum ScarecrowNearbyError: Error, Equatable, LocalizedError, Sendable {
         case .randomGeneration: return "Secure random generation failed."
         case .pairingExpired: return "The pairing window expired."
         case .pairingDenied: return "Pairing was denied."
+        case .pairingProtocolMismatch: return "Nearby pairing protocol versions do not match. Update both devices and try again."
+        case .pairingCommitmentMismatch: return "The phone pairing offer did not match its commitment."
         case .identityMismatch: return "The peer identity does not match the paired installation."
         case .signatureInvalid: return "The peer hello signature is invalid."
         case .replay: return "The peer hello was replayed."
@@ -65,7 +69,7 @@ public enum ScarecrowTransferFailureDisposition: String, Codable, Equatable, Sen
 
 public enum ScarecrowNearbyConstants {
     public static let protocolVersion = 1
-    public static let pairingProtocolVersion = 2
+    public static let pairingProtocolVersion = 3
     public static let maximumFrameBytes = 1_048_576
     /// `Data` is base64 encoded by JSONEncoder, so the binary payload must be
     /// smaller than the wire-frame limit. This leaves room for the frame
@@ -233,6 +237,7 @@ public struct ScarecrowNearbyTLSProfile {
 }
 
 public enum ScarecrowNearbyFrameKind: String, Codable, Sendable {
+    case pairingCommit = "pairing_commit"
     case pairingOffer = "pairing_offer"
     case pairingConfirm = "pairing_confirm"
     case pairingRecord = "pairing_record"
@@ -597,6 +602,20 @@ public struct ScarecrowNearbyPairingOffer: Codable, Equatable, Sendable {
         return String(normalized.prefix(80))
     }
 
+    /// Produces the exact deterministic offer bytes committed by the phone and
+    /// later revealed on the pairing connection.
+    public static func canonicalBytes(_ offer: Self) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return try encoder.encode(offer)
+    }
+
+    public func validateVersion() throws {
+        guard version == ScarecrowNearbyConstants.pairingProtocolVersion else {
+            throw ScarecrowNearbyError.pairingProtocolMismatch
+        }
+    }
+
     private static func isControlScalar(_ value: UInt32) -> Bool {
         value <= 0x001F || (0x007F...0x009F).contains(value)
     }
@@ -617,6 +636,39 @@ public struct ScarecrowNearbyPairingOffer: Codable, Equatable, Sendable {
     }
 }
 
+/// A versioned SHA-256 commitment to the exact phone offer bytes. The Mac must
+/// validate this before consuming the revealed offer in the pairing transcript.
+public struct ScarecrowNearbyPairingCommitment: Codable, Equatable, Sendable {
+    public let version: Int
+    public let digest: Data
+
+    public init(offerBytes: Data) throws {
+        guard !offerBytes.isEmpty else {
+            throw ScarecrowNearbyError.invalidFrame("empty pairing offer commitment")
+        }
+        version = ScarecrowNearbyConstants.pairingProtocolVersion
+        digest = Data(SHA256.hash(data: offerBytes))
+    }
+
+    public func validate() throws {
+        guard version == ScarecrowNearbyConstants.pairingProtocolVersion else {
+            throw ScarecrowNearbyError.pairingProtocolMismatch
+        }
+        guard digest.count == 32 else {
+            throw ScarecrowNearbyError.pairingCommitmentMismatch
+        }
+    }
+
+    public func verify(reveal: Data) throws {
+        try validate()
+        guard
+              !reveal.isEmpty,
+              digest == Data(SHA256.hash(data: reveal)) else {
+            throw ScarecrowNearbyError.pairingCommitmentMismatch
+        }
+    }
+}
+
 public struct ScarecrowNearbyPairingTranscript: Equatable, Sendable {
     public let digest: String
     public let shortCode: String
@@ -624,7 +676,7 @@ public struct ScarecrowNearbyPairingTranscript: Equatable, Sendable {
     public static func make(local: ScarecrowNearbyPairingOffer, peer: ScarecrowNearbyPairingOffer) throws -> Self {
         guard local.version == ScarecrowNearbyConstants.pairingProtocolVersion,
               peer.version == ScarecrowNearbyConstants.pairingProtocolVersion else {
-            throw ScarecrowNearbyError.invalidFrame("pairing protocol version")
+            throw ScarecrowNearbyError.pairingProtocolMismatch
         }
         guard local.expiresAt > Date(), peer.expiresAt > Date(), local.role != peer.role else {
             throw ScarecrowNearbyError.pairingExpired
@@ -634,7 +686,7 @@ public struct ScarecrowNearbyPairingTranscript: Equatable, Sendable {
         let first = try encoder.encode(local)
         let second = try encoder.encode(peer)
         let ordered = [first, second].sorted { $0.lexicographicallyPrecedes($1) }
-        var transcript = Data("scarecrow-pair-v2".utf8)
+        var transcript = Data("scarecrow-pair-v3".utf8)
         ordered.forEach { transcript.append($0) }
         let digestBytes = Data(SHA256.hash(data: transcript))
         let digest = digestBytes.map { String(format: "%02x", $0) }.joined()

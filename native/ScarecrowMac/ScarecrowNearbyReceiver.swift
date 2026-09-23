@@ -177,13 +177,15 @@ public final class ScarecrowNearbyPairingServer: @unchecked Sendable {
         do {
             try await ready(connection)
             try requireOpenWindow()
-            let phoneFrame = try await receive(on: connection)
+            let commitmentFrame = try await receive(on: connection)
             try requireOpenWindow()
-            guard phoneFrame.kind == .pairingOffer, phoneFrame.sequence == 0 else {
-                throw ScarecrowNearbyError.invalidFrame("missing phone pairing offer")
+            guard commitmentFrame.kind == .pairingCommit, commitmentFrame.sequence == 0 else {
+                throw ScarecrowNearbyError.pairingProtocolMismatch
             }
-            let phone = try JSONDecoder().decode(ScarecrowNearbyPairingOffer.self, from: phoneFrame.payload)
-            guard phone.role == .phone else { throw ScarecrowNearbyError.wrongRole }
+            let commitment = try JSONDecoder().decode(
+                ScarecrowNearbyPairingCommitment.self,
+                from: commitmentFrame.payload)
+            try commitment.validate()
             let identity = try keychain.loadOrCreateIdentity()
             let localDisplayName = ScarecrowNearbyPairingOffer.normalizedDisplayName(
                 Host.current().localizedName)
@@ -192,28 +194,37 @@ public final class ScarecrowNearbyPairingServer: @unchecked Sendable {
                 role: .mac,
                 identity: identity,
                 displayName: localDisplayName)
-            let transcript = try session.transcript(with: phone)
             try await send(.init(kind: .pairingOffer, sequence: 0, payload: try encode(session.offer)), on: connection)
+            let phoneFrame = try await receive(on: connection)
+            try requireOpenWindow()
+            guard phoneFrame.kind == .pairingOffer, phoneFrame.sequence == 1 else {
+                throw ScarecrowNearbyError.pairingProtocolMismatch
+            }
+            try commitment.verify(reveal: phoneFrame.payload)
+            let phone = try JSONDecoder().decode(ScarecrowNearbyPairingOffer.self, from: phoneFrame.payload)
+            try phone.validateVersion()
+            guard phone.role == .phone else { throw ScarecrowNearbyError.wrongRole }
+            let transcript = try session.transcript(with: phone)
             await onStatus("Confirm this code on iPhone")
             guard await approval(transcript.shortCode) else {
-                try? await send(.init(kind: .pairingDenied, sequence: 1, payload: Data()), on: connection)
+                try? await send(.init(kind: .pairingDenied, sequence: 2, payload: Data()), on: connection)
                 throw ScarecrowNearbyError.pairingDenied
             }
             try requireOpenWindow()
             let phoneConfirmationFrame = try await receive(on: connection)
             try requireOpenWindow()
             guard phoneConfirmationFrame.kind == .pairingConfirm,
-                  phoneConfirmationFrame.sequence == 1 else { throw ScarecrowNearbyError.pairingDenied }
+                  phoneConfirmationFrame.sequence == 2 else { throw ScarecrowNearbyError.pairingDenied }
             try session.validateConfirmation(
                 JSONDecoder().decode(ScarecrowNearbyPairingConfirmation.self, from: phoneConfirmationFrame.payload),
                 from: phone)
             let macConfirmation = try session.confirmation(for: phone, role: .mac)
-            try await send(.init(kind: .pairingConfirm, sequence: 1, payload: try encode(macConfirmation)), on: connection)
+            try await send(.init(kind: .pairingConfirm, sequence: 2, payload: try encode(macConfirmation)), on: connection)
 
             let material = try ScarecrowNearbyPairingMaterial.make(transcriptDigest: transcript.digest)
             let sealed = try session.sealMaterial(material, for: phone)
             try requireOpenWindow()
-            try await send(.init(kind: .pairingRecord, sequence: 2, payload: sealed), on: connection)
+            try await send(.init(kind: .pairingRecord, sequence: 3, payload: sealed), on: connection)
             let pair = try material.pairRecord(for: phone)
             try keychain.savePair(pair)
             stop()
