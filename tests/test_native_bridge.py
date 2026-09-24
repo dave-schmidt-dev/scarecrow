@@ -1233,11 +1233,9 @@ def test_serve_forever_finally_owns_terminal_cleanup(short_socket_path: Path) ->
     path = short_socket_path
     runtime = ShutdownSpy()
     server = NativeBridgeServer(path, runtime=runtime)  # type: ignore[arg-type]
+    server.start()
     serving = threading.Thread(target=server.serve_forever)
     serving.start()
-    deadline = time.monotonic() + 1.0
-    while not path.exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
 
     server.stop()
     serving.join(timeout=1.0)
@@ -1476,11 +1474,9 @@ def test_connected_client_and_active_writer_are_cleared_by_close(
 
     runtime = BlockingRuntime()
     server = NativeBridgeServer(short_socket_path, runtime=runtime, idle_timeout=1.0)
+    server.start()
     serving = threading.Thread(target=server.serve_forever)
     serving.start()
-    deadline = time.monotonic() + 1.0
-    while not short_socket_path.exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     client.settimeout(1.0)
     closer: threading.Thread | None = None
