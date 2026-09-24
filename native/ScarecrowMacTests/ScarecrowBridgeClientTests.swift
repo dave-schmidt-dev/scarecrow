@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import ScarecrowShared
 @testable import ScarecrowMac
 
 final class ScarecrowBridgeClientTests: XCTestCase {
@@ -757,6 +758,90 @@ final class ScarecrowBridgeClientTests: XCTestCase {
             #"{"type":"event","event":"decision_request","state":"processing","payload":{"request_id":"d2","kind":"speaker","prompt":"Name speaker","options":[],"context":{"suggestion":{"name":"Sarah","confidence":"possibly","score":0.72},"prefill":null}}}"#.utf8)))
         XCTAssertEqual(possiblyEvent.decision?.suggestion?.displayLabel, "Possibly Sarah (0.72)")
         XCTAssertNil(possiblyEvent.decision?.prefill)
+    }
+
+    @MainActor
+    func testTranscriptFrameReceiptEmitsContentFreeTimingDiagnostics() throws {
+        let sink = ScarecrowMemoryLogSink()
+        ScarecrowLog.shared.replaceSinks([sink])
+        defer { ScarecrowLog.shared.replaceSinks([]) }
+
+        let rig = BridgeLifecycleRig()
+        let client = rig.makeClient()
+
+        // 1. Frame with timestamp in the past (120ms ago)
+        let pastTimestamp = rig.clock.value.addingTimeInterval(-0.120).timeIntervalSince1970
+        let frameWithTimestamp = Data(
+            #"{"type":"event","event":"transcript","timestamp":\#(pastTimestamp),"state":"recording","payload":{"text":"secret speech content","source":"mic"}}"#.utf8
+        )
+        var received = false
+        var receiptLoggedBeforeCallback = false
+        var callbackLoggedBeforeCallback = false
+        client.onEvent = { event in
+            if event.name == "transcript" {
+                received = true
+                let recordsDuringCallback = sink.records
+                receiptLoggedBeforeCallback = recordsDuringCallback.contains {
+                    $0.category == ScarecrowLogCategory.bridge && $0.message.contains("stage=receipt")
+                }
+                callbackLoggedBeforeCallback = recordsDuringCallback.contains {
+                    $0.category == ScarecrowLogCategory.bridge && $0.message.contains("stage=callback")
+                }
+            }
+        }
+
+        try client.consume(frameWithTimestamp)
+        XCTAssertTrue(received)
+        XCTAssertTrue(receiptLoggedBeforeCallback, "Receipt logging must precede callback entry")
+        XCTAssertFalse(callbackLoggedBeforeCallback, "Callback duration logging must not occur before callback entry")
+
+        let records = sink.drain()
+        let receiptRecord = try XCTUnwrap(records.first { $0.category == ScarecrowLogCategory.bridge && $0.message.contains("stage=receipt") })
+        XCTAssertTrue(receiptRecord.message.contains("stage=receipt"))
+        XCTAssertTrue(receiptRecord.message.contains("age_ms=120"), "Must assert age_ms=120 for 120ms-old frame")
+        XCTAssertFalse(receiptRecord.message.contains("duration_ms="))
+        XCTAssertFalse(receiptRecord.message.contains("invoke_ms="))
+        XCTAssertFalse(receiptRecord.message.contains("secret speech content"), "Must not log transcript text")
+        XCTAssertFalse(receiptRecord.message.contains("payload"), "Must not log payload")
+
+        let callbackRecord = try XCTUnwrap(records.first { $0.category == ScarecrowLogCategory.bridge && $0.message.contains("stage=callback") })
+        XCTAssertTrue(callbackRecord.message.contains("stage=callback"))
+        XCTAssertTrue(callbackRecord.message.contains("duration_ms="))
+        XCTAssertFalse(callbackRecord.message.contains("secret speech content"), "Must not log transcript text")
+        XCTAssertFalse(callbackRecord.message.contains("payload"), "Must not log payload")
+
+        // 2. Frame with future timestamp (clamped safely to 0)
+        let futureTimestamp = rig.clock.value.addingTimeInterval(5.0).timeIntervalSince1970
+        let frameFuture = Data(
+            #"{"type":"event","event":"transcript","timestamp":\#(futureTimestamp),"state":"recording","payload":{"text":"future","source":"sys"}}"#.utf8
+        )
+        try client.consume(frameFuture)
+        let futureRecords = sink.drain()
+        let futureReceipt = try XCTUnwrap(futureRecords.first { $0.category == ScarecrowLogCategory.bridge && $0.message.contains("stage=receipt") })
+        XCTAssertTrue(futureReceipt.message.contains("age_ms=0"), "Future timestamp must clamp to 0")
+        let futureCallback = try XCTUnwrap(futureRecords.first { $0.category == ScarecrowLogCategory.bridge && $0.message.contains("stage=callback") })
+        XCTAssertTrue(futureCallback.message.contains("duration_ms="))
+
+        // 3. Frame without timestamp (handled safely as -1)
+        let frameNoTimestamp = Data(
+            #"{"type":"event","event":"transcript","state":"recording","payload":{"text":"no timestamp","source":"mic"}}"#.utf8
+        )
+        try client.consume(frameNoTimestamp)
+        let noTsRecords = sink.drain()
+        let noTsReceipt = try XCTUnwrap(noTsRecords.first { $0.category == ScarecrowLogCategory.bridge && $0.message.contains("stage=receipt") })
+        XCTAssertTrue(noTsReceipt.message.contains("age_ms=-1"), "Absent timestamp must be handled safely as -1")
+        let noTsCallback = try XCTUnwrap(noTsRecords.first { $0.category == ScarecrowLogCategory.bridge && $0.message.contains("stage=callback") })
+        XCTAssertTrue(noTsCallback.message.contains("duration_ms="))
+
+        // 4. Meter event must not emit transcript receipt or callback diagnostic
+        let meterFrame = Data(
+            #"{"type":"event","event":"meter","timestamp":\#(pastTimestamp),"state":"recording","payload":{"mic":0.5,"system":0.1}}"#.utf8
+        )
+        try client.consume(meterFrame)
+        let meterRecords = sink.drain()
+        XCTAssertFalse(meterRecords.contains { $0.message.contains("stage=receipt") }, "Must avoid per-meter logging")
+        XCTAssertFalse(meterRecords.contains { $0.message.contains("stage=callback") }, "Must avoid per-meter logging")
+        XCTAssertFalse(meterRecords.contains { $0.message.contains("transcript_delivery") }, "Must avoid per-meter logging")
     }
 
     @MainActor

@@ -2,6 +2,8 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from scarecrow.batch_policy import (
     BatchCircuitBreakerPolicy,
     BatchGatePolicy,
@@ -54,3 +56,32 @@ def test_gate_policy_keeps_vad_measurements_pure() -> None:
     assert rescue is True
     assert policy.absolute_floor_accepts([0.001], 0.002) is False
     assert policy.absolute_floor_accepts([0.001], 0.002, preserve_below_floor=True)
+
+
+def test_mic_drain_energy_summary_covers_no_silence_and_quiet_speech() -> None:
+    """Drain diagnostics retain only numeric VAD evidence for both timelines."""
+    no_silence = BatchGatePolicy.mic_drain_energy_summary(
+        [0.004] * 300,
+        threshold=0.003,
+        window_seconds=30.0,
+    )
+    assert no_silence.chunk_count == 300
+    assert no_silence.mean_adjusted_energy == pytest.approx(0.004)
+    assert no_silence.max_adjusted_energy == 0.004
+    assert no_silence.below_silence_fraction == 0.0
+    assert no_silence.longest_below_silence_ms == 0.0
+    assert no_silence.primary_speech_fraction == 1.0
+    assert no_silence.low_floor_fraction == 1.0
+
+    quiet_speech = BatchGatePolicy.mic_drain_energy_summary(
+        [0.001] * 4 + [0.0001] * 6,
+        threshold=0.003,
+        window_seconds=1.0,
+    )
+    assert quiet_speech.chunk_count == 10
+    assert quiet_speech.mean_adjusted_energy == pytest.approx(0.00046)
+    assert quiet_speech.max_adjusted_energy == 0.001
+    assert quiet_speech.below_silence_fraction == 1.0
+    assert quiet_speech.longest_below_silence_ms == 1000.0
+    assert quiet_speech.primary_speech_fraction == 0.0
+    assert quiet_speech.low_floor_fraction == 0.4

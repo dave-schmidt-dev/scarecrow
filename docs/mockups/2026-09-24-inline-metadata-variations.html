@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Scarecrow · Inline metadata variations</title>
+  <style>
+    :root { color-scheme:dark; --bg:#1a1511; --surface:#221c16; --panel:#282119; --line:#40372d; --text:#f5ede0; --muted:#b5ada3; --quiet:#91887d; --accent:#daa520; --green:#8cb055; --red:#d46a53; --ink:#16110c; }
+    * { box-sizing:border-box; }
+    body { margin:0; min-width:320px; background:var(--bg); color:var(--text); font:14px/1.42 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+    button,input,textarea { font:inherit; }
+    button { cursor:pointer; }
+    button:focus-visible,input:focus-visible,textarea:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+    .mono,.eyebrow,.time,.lane-label,.kind,.count { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+    .app { min-height:100vh; display:grid; grid-template-columns:64px minmax(0,1fr); }
+    .rail { border-right:1px solid var(--line); background:#1d1813; display:flex; flex-direction:column; align-items:center; gap:11px; padding:13px 6px; }
+    .brand { width:39px;height:39px;border:1px solid #65502b;border-radius:10px;display:grid;place-items:center;color:var(--accent);font-size:20px;font-weight:800;margin-bottom:9px; }
+    .rail-glyph { width:42px;height:42px;display:grid;place-items:center;color:var(--muted);font-size:18px; }
+    .rail-glyph.active { background:var(--accent);color:var(--ink);border-radius:8px; }
+    .rail-spacer { flex:1; }
+    main { min-width:0; padding:18px clamp(15px,2.2vw,29px) 20px; }
+    .page-head,.variant-tabs,.explainer,.capture { max-width:1480px; margin-left:auto; margin-right:auto; }
+    .page-head { display:flex; justify-content:space-between; align-items:flex-start; gap:16px; margin-bottom:14px; }
+    .eyebrow { margin:0 0 4px; color:var(--accent); text-transform:uppercase; letter-spacing:.09em; font-size:10px; font-weight:750; }
+    h1 { margin:0; font-size:clamp(20px,2vw,26px); letter-spacing:-.025em; }
+    .subtitle { margin:3px 0 0; color:var(--muted); font-size:12px; }
+    .session { color:var(--muted); border:1px solid var(--line); border-radius:100px; padding:6px 10px; white-space:nowrap; font-size:11px; }
+    .variant-tabs { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:7px; margin-bottom:10px; }
+    .variant-tab { text-align:left; min-width:0; border:1px solid var(--line); border-radius:8px; background:var(--surface); color:var(--muted); padding:9px 12px; }
+    .variant-tab.active { border-color:#9a7727; background:#302719; color:var(--text); box-shadow:inset 0 0 0 1px rgba(218,165,32,.16); }
+    .variant-tab strong { display:block; font-size:12px; }
+    .variant-tab small { display:block; font-size:11px; opacity:.85; margin-top:2px; line-height:1.3; }
+    .explainer { margin-bottom:13px; padding:2px 0 2px 10px; border-left:2px solid var(--accent); color:var(--muted); font-size:12px; }
+    .capture { height:calc(100vh - 207px); min-height:470px; display:grid; grid-template-rows:auto auto minmax(0,1fr); overflow:hidden; background:var(--surface); border:1px solid var(--line); border-radius:10px; }
+    .capture-top { display:flex; align-items:center; gap:13px; min-width:0; padding:11px 15px; border-bottom:1px solid var(--line); }
+    .record-dot { width:27px;height:27px;flex:0 0 auto;border-radius:50%;background:var(--red);box-shadow:0 0 0 4px rgba(212,106,83,.14);display:grid;place-items:center; }
+    .record-dot:after { content:"";width:8px;height:8px;border-radius:50%;background:#fff; }
+    .record-state { color:var(--red); font-size:10px; font-weight:750; letter-spacing:.075em; white-space:nowrap; }
+    .meter-set { display:flex; align-items:center; gap:12px; flex:1; min-width:0; }
+    .meter { display:flex; align-items:center; gap:5px; flex:1; min-width:0; }
+    .meter span { color:var(--quiet); font:10px ui-monospace,monospace; }
+    .meter i { display:block; height:5px; min-width:20px; flex:1; background:#15110e; border-radius:20px; overflow:hidden; }
+    .meter i:after { content:"";display:block;width:48%;height:100%;background:var(--green);border-radius:20px; }
+    .meter.system i:after { width:69%;background:var(--accent); }
+    .clock { white-space:nowrap; font:700 12px ui-monospace,monospace; }
+    .capture-actions { display:flex; align-items:center; flex-wrap:wrap; gap:6px; min-height:49px; padding:7px 14px; border-bottom:1px solid var(--line); }
+    .capture-actions .hint { color:var(--quiet); font-size:10px; margin-right:2px; }
+    .button { border:1px solid var(--line); border-radius:6px; background:var(--panel); color:var(--text); padding:6px 9px; min-height:30px; font-size:11px; font-weight:650; }
+    .button:hover { border-color:#8c6d2e; }
+    .button.primary { background:var(--accent); border-color:var(--accent); color:var(--ink); }
+    .button.ghost { background:transparent;color:var(--muted); }
+    .capture-actions .button { color:var(--accent); }
+    .saved-count { margin-left:auto;color:var(--muted);font-size:11px; }
+    .transcript-shell { display:flex; flex-direction:column; min-height:0; padding:14px 16px 0; }
+    .transcript-title { display:flex; align-items:baseline; justify-content:space-between; gap:10px; margin-bottom:8px; }
+    .transcript-title h2 { font-size:12px; letter-spacing:.045em; margin:0; }
+    .live { color:var(--green); font:700 10px ui-monospace,monospace; }
+    .transcript-title p { margin:0;color:var(--quiet);font-size:11px; }
+    .column-head,.speech-row,.event-row,.draft-row { display:grid; grid-template-columns:70px minmax(120px,1fr) minmax(145px,200px) minmax(120px,1fr); column-gap:14px; }
+    .column-head { padding:0 7px 7px; color:var(--quiet); font:700 10px ui-monospace,monospace; letter-spacing:.055em; border-bottom:1px solid var(--line); }
+    .feed { overflow:auto; min-height:0; flex:1; padding:4px 2px 18px; }
+    .speech-row { position:relative; padding:8px 7px; border-bottom:1px solid #302921; min-height:51px; }
+    .speech-row:hover { background:#272019; }
+    .time { color:var(--quiet); font-size:10px; font-weight:650; padding-top:2px; }
+    .speech-cell { min-width:0; font-size:12px; line-height:1.4; }
+    .speech-cell:empty { min-height:1px; }
+    .mobile-source { display:none; }
+    .row-add { position:absolute;right:6px;top:6px;opacity:0;background:#312719;color:var(--accent);border:1px solid #68532d;border-radius:5px;padding:3px 5px;font-size:10px; }
+    .speech-row:hover .row-add,.row-add:focus-visible { opacity:1; }
+    .event-row,.draft-row { position:relative; align-items:start; margin:4px 0; padding:7px; min-width:0; }
+    .event-content { min-width:0; }
+    .event-main { display:flex; align-items:baseline; flex-wrap:wrap; gap:6px; min-width:0; }
+    .kind { color:var(--accent);font-size:10px;font-weight:750;letter-spacing:.045em;text-transform:uppercase;white-space:nowrap; }
+    .event-row.task .kind { color:var(--green); }
+    .event-text { color:var(--text);font-size:12px;overflow-wrap:anywhere; }
+    .event-row.empty .event-text { color:var(--muted);font-style:italic; }
+    .event-actions { display:flex;gap:4px;flex:0 0 auto; }
+    .tiny { background:transparent;border:0;border-radius:4px;color:var(--muted);padding:2px 4px;font-size:11px; }
+    .tiny:hover { color:var(--text);background:#382c1d; }
+    .event-a { border-top:1px solid #55452a;border-bottom:1px solid #55452a;background:#282117; }
+    .event-a .event-content { grid-column:2 / 5; display:flex;justify-content:space-between;gap:10px; }
+    .event-a .kind:before { content:"["; }.event-a .kind:after { content:"]"; }
+    .event-a .event-text:before { content:"— ";color:var(--quiet); }
+    .event-b { border-bottom:1px solid #43382b; }
+    .event-b .event-content { grid-column:3; padding:3px 7px;border-left:2px solid var(--accent); }
+    .event-b.task .event-content { border-color:var(--green); }
+    .event-b .event-main { display:block; }
+    .event-b .kind { display:block;margin-bottom:3px; }
+    .event-b .event-actions { margin-top:4px; }
+    .event-c .event-content { grid-column:2 / 5; background:#30261a; border:1px solid #5b4829;border-left:4px solid var(--accent);border-radius:6px;padding:9px 11px;display:flex;justify-content:space-between;gap:12px; }
+    .event-c.task .event-content { border-color:#4e6239;border-left-color:var(--green);background:#252b1f; }
+    .event-c .kind { display:block;margin-bottom:2px; }
+    .event-c .event-main { display:block; }
+    .draft-row { margin:6px 0 9px; }
+    .draft-row .draft-content { grid-column:2 / 5; border:1px solid #8c6d2e; background:#201a14; border-radius:7px; padding:11px 12px; min-width:0; }
+    .variant-b .draft-row .draft-content { grid-column:3 / 5; }
+    .draft-head { display:flex;align-items:flex-start;justify-content:space-between;gap:8px;margin-bottom:8px; }
+    .draft-head strong { font-size:12px; }
+    .draft-head span { display:block;color:var(--muted);font-size:10px;margin-top:1px; }
+    .category-picks { display:flex;flex-wrap:wrap;gap:4px;margin-bottom:9px; }
+    .category-picks button { border:1px solid transparent;border-radius:5px;background:transparent;color:var(--muted);font-size:10px;padding:4px 5px; }
+    .category-picks button.selected { border-color:#6b5630;background:#35291a;color:var(--accent); }
+    .category-picks button:disabled { opacity:.5;cursor:default; }
+    .field { margin-bottom:7px; }
+    .field label { display:block;color:var(--muted);font:700 10px ui-monospace,monospace;text-transform:uppercase;letter-spacing:.04em;margin-bottom:4px; }
+    .field textarea,.field input { width:100%;background:#17120e;border:1px solid var(--line);border-radius:5px;color:var(--text);padding:7px 8px; }
+    .field textarea { min-height:52px;resize:vertical; }
+    .field input::placeholder,.field textarea::placeholder { color:#897d6c; }
+    .speaker-fields { display:grid;grid-template-columns:1fr 1fr;gap:8px; }
+    .draft-foot { display:flex;justify-content:space-between;align-items:center;gap:8px; }
+    .draft-foot p { color:var(--muted);font-size:10px;margin:0; }
+    .draft-buttons { display:flex;gap:6px; }
+    .toast { position:fixed;z-index:10;bottom:18px;left:50%;transform:translate(-50%,10px);opacity:0;pointer-events:none;background:#252c1d;border:1px solid #566a3e;color:#dce7ce;border-radius:7px;padding:8px 11px;font-size:11px;transition:opacity .16s,transform .16s; }
+    .toast.show { opacity:1;transform:translate(-50%,0); }
+    @media (max-width:850px) { .column-head,.speech-row,.event-row,.draft-row { grid-template-columns:62px minmax(0,1fr); column-gap:9px; } .column-head .wide-only { display:none; } .speech-row .speech-cell { grid-column:2; } .speech-row .speech-cell:empty { display:none; } .mobile-source { display:inline;color:var(--quiet);font:700 10px ui-monospace,monospace;margin-right:6px; } .event-a .event-content,.event-b .event-content,.event-c .event-content,.draft-row .draft-content,.variant-b .draft-row .draft-content { grid-column:2; } .event-b .event-main { display:flex; } .event-b .kind { display:inline;margin:0; } .event-b .event-actions { margin:0; } .row-add { opacity:.8; } }
+    @media (max-width:650px) { .app { grid-template-columns:1fr; } .rail { flex-direction:row;min-height:50px;padding:6px 10px;border-right:0;border-bottom:1px solid var(--line); } .brand { width:30px;height:30px;margin:0 5px 0 0;font-size:16px; } .rail-glyph { width:32px;height:32px;font-size:16px; } main { padding:12px; } .page-head { margin-bottom:11px; } .session { display:none; } .variant-tabs { gap:4px; } .variant-tab { padding:7px; } .variant-tab strong { font-size:11px; } .variant-tab small { display:none; } .capture { height:calc(100vh - 177px);min-height:420px; } .capture-top { padding:9px 10px;gap:8px; } .meter-set { gap:6px; } .capture-actions { padding:7px 9px; } .capture-actions .hint { display:none; } .transcript-shell { padding:11px 9px 0; } .transcript-title p { display:none; } .event-c .event-content { padding:8px; } .speaker-fields { grid-template-columns:1fr; } .draft-foot { align-items:stretch;flex-direction:column; } .draft-buttons { justify-content:flex-end; } }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <aside class="rail" aria-label="Scarecrow navigation"><div class="brand" aria-label="Scarecrow">S</div><span class="rail-glyph active" title="Capture">⌁</span><span class="rail-glyph" title="Recordings">▤</span><span class="rail-glyph" title="Settings">⚙</span><span class="rail-spacer"></span></aside>
+    <main>
+      <header class="page-head"><div><p class="eyebrow">Capture · interaction study</p><h1>Metadata inside the transcript</h1><p class="subtitle">Three treatments of one live recording. Saving in any variation updates all three.</p></div><span class="session mono">REC-024 · 00:12:48</span></header>
+      <nav class="variant-tabs" id="variantTabs" aria-label="Inline metadata variations"></nav>
+      <div class="explainer" id="explainer"></div>
+      <section class="capture" aria-label="Live capture mockup">
+        <div class="capture-top"><span class="record-dot" aria-hidden="true"></span><span class="record-state">RECORDING</span><div class="meter-set"><div class="meter"><span>MIC</span><i></i></div><div class="meter system"><span>SYS</span><i></i></div></div><span class="clock">00:12:48</span></div>
+        <div class="capture-actions"><span class="hint mono">ADD AT 12:48</span><button class="button" data-open="Context">+ Context</button><button class="button" data-open="Task">+ Task</button><button class="button" data-open="Notes">+ Note</button><button class="button" data-open="Speakers">+ Speakers</button><button class="button" data-open="Name">+ Name</button><span class="saved-count" id="savedCount"></span></div>
+        <div class="transcript-shell" id="transcriptShell"></div>
+      </section>
+    </main>
+  </div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script>
+    // One in-memory fixture; these tabs change only the presentation.
+    const fixture = {
+      variant:'a', category:'Context', editorOpen:false, editingId:null, anchor:768,
+      draft:{text:'',mic:'',system:''}, drafts:{},
+      speech:[
+        {time:736,mic:'Let us keep the next review short and decide the layout before the afternoon check-in.',system:'',event:''},
+        {time:749,mic:'',system:'The shared notes will be ready for a quick read-through.',event:''},
+        {time:763,mic:'I will capture the decision and follow up with a small draft.',system:'That sounds good.',event:''}
+      ],
+      annotations:[
+        {id:'ctx-1',category:'Context',text:'Design review: metadata entry alternatives.',time:742},
+        {id:'task-1',category:'Task',text:'Review the three capture layouts.',time:756}
+      ]
+    };
+    const variants = {
+      a:{name:'A · TUI-style line',short:'Minimal line between speech rows',description:'A plain [CONTEXT] line at its own timestamp. It is the closest match to the TUI and takes little space.'},
+      b:{name:'B · Event column',short:'Metadata in the existing middle lane',description:'Annotations occupy the Event column of the four-column transcript. Speech lanes stay untouched, but long context wraps.'},
+      c:{name:'C · Inline callout',short:'A full-width, readable event',description:'Each annotation is a full-width line with a subtle tint. It is easier to spot, but uses more vertical space.'}
+    };
+    const categories=['Context','Task','Notes','Speakers','Name'];
+    const blank=()=>({text:'',mic:'',system:''});
+    const esc=value=>String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
+    const time=seconds=>`00:${String(Math.floor(seconds/60)).padStart(2,'0')}:${String(seconds%60).padStart(2,'0')}`;
+    function toast(message){const el=document.getElementById('toast');el.textContent=message;el.classList.add('show');clearTimeout(toast.timer);toast.timer=setTimeout(()=>el.classList.remove('show'),1800);}
+    function speechRow(item){return `<div class="speech-row"><span class="time">${time(item.time)}</span><div class="speech-cell">${item.mic?`<span class="mobile-source">MIC</span>${esc(item.mic)}`:''}</div><div class="speech-cell">${item.event?esc(item.event):''}</div><div class="speech-cell">${item.system?`<span class="mobile-source">SYS</span>${esc(item.system)}`:''}</div><button class="row-add" data-at="${item.time}" aria-label="Add metadata at ${time(item.time)}">+ Add here</button></div>`;}
+    function annotationRow(item){return `<div class="event-row event-${fixture.variant} ${item.category==='Task'?'task':''} ${item.text?'':'empty'}" data-record="${esc(item.id)}"><span class="time">${time(item.time)}</span><div class="event-content"><div class="event-main"><span class="kind">${esc(item.category)}</span><span class="event-text">${item.text?esc(item.text):'Moment flagged'}</span></div><div class="event-actions"><button class="tiny" data-edit="${esc(item.id)}" aria-label="Edit ${esc(item.category)} at ${time(item.time)}">Edit</button><button class="tiny" data-delete="${esc(item.id)}" aria-label="Delete ${esc(item.category)} at ${time(item.time)}">×</button></div></div></div>`;}
+    function formFields(){if(fixture.category==='Speakers')return `<div class="speaker-fields"><div class="field"><label for="micName">Mic name</label><input id="micName" data-field="mic" value="${esc(fixture.draft.mic)}" placeholder="e.g. Avery"></div><div class="field"><label for="systemName">System name</label><input id="systemName" data-field="system" value="${esc(fixture.draft.system)}" placeholder="e.g. Guest"></div></div>`;const placeholder={Context:'Optional background for this moment',Task:'Optional task for this moment',Notes:'Write a note',Name:'Name this recording'}[fixture.category];return `<div class="field"><label for="draftText">${esc(fixture.category==='Notes'?'Note':fixture.category)}</label><textarea id="draftText" data-field="text" placeholder="${esc(placeholder)}">${esc(fixture.draft.text)}</textarea></div>`;}
+    function editorRow(){const editing=!!fixture.editingId;const rule=editing?'Text required when updating a saved item.':fixture.category==='Context'||fixture.category==='Task'?'Text optional; an empty save flags this moment.':fixture.category==='Speakers'?'At least one source name required.':'Text required.';return `<div class="draft-row"><span class="time">${time(fixture.anchor)}</span><div class="draft-content"><div class="draft-head"><div><strong>${editing?'Edit saved annotation':'Add metadata in the transcript'}</strong><span>${time(fixture.anchor)} · ${editing?'saved item':'unsaved draft'}</span></div><button class="tiny" data-close aria-label="Close editor">×</button></div><div class="category-picks" role="tablist" aria-label="Metadata category">${categories.map(cat=>`<button role="tab" aria-selected="${cat===fixture.category}" class="${cat===fixture.category?'selected':''}" data-category="${cat}" ${editing?'disabled':''}>${esc(cat)}</button>`).join('')}</div>${formFields()}<div class="draft-foot"><p>${esc(rule)}</p><div class="draft-buttons"><button class="button ghost" data-clear>Clear</button><button class="button primary" data-save>${editing?'Update':'Save'} ${esc(fixture.category==='Notes'?'Note':fixture.category)}</button></div></div></div></div>`;}
+    function feed(){const events=fixture.speech.map((item,index)=>({kind:'speech',at:item.time,index,item}));fixture.annotations.forEach((item,index)=>events.push({kind:'annotation',at:item.time,index,item}));if(fixture.editorOpen)events.push({kind:'editor',at:fixture.anchor,index:0});const order={speech:0,annotation:1,editor:2};events.sort((a,b)=>a.at-b.at||order[a.kind]-order[b.kind]||a.index-b.index);return events.map(event=>event.kind==='speech'?speechRow(event.item):event.kind==='annotation'?annotationRow(event.item):editorRow()).join('');}
+    function render(){document.getElementById('variantTabs').innerHTML=Object.entries(variants).map(([key,value])=>`<button class="variant-tab ${fixture.variant===key?'active':''}" data-variant="${key}" aria-pressed="${fixture.variant===key}"><strong>${esc(value.name)}</strong><small>${esc(value.short)}</small></button>`).join('');document.getElementById('explainer').textContent=variants[fixture.variant].description;document.getElementById('savedCount').textContent=`${fixture.annotations.length} saved`;const shell=document.getElementById('transcriptShell');shell.className=`transcript-shell variant-${fixture.variant}`;shell.innerHTML=`<div class="transcript-title"><h2>LIVE TRANSCRIPT <span class="live">● LIVE</span></h2><p>Speech and metadata in capture-time order</p></div><div class="column-head"><span>TIME</span><span class="wide-only">MIC</span><span class="wide-only">EVENT</span><span class="wide-only">SYS AUDIO</span></div><div class="feed">${feed()}</div>`;}
+    function reveal(selector){document.querySelector?.(selector)?.scrollIntoView({block:'nearest'});}
+    function rememberDraft(){if(!fixture.editingId)fixture.drafts[fixture.category]={...fixture.draft};}
+    function openEditor(category,at){rememberDraft();fixture.editingId=null;fixture.category=category;fixture.anchor=at;fixture.draft={...(fixture.drafts[category]||blank())};fixture.editorOpen=true;render();reveal('.draft-row');}
+    function closeEditor(){rememberDraft();fixture.editorOpen=false;fixture.editingId=null;render();}
+    function switchCategory(category){if(fixture.editingId)return;rememberDraft();fixture.category=category;fixture.draft={...(fixture.drafts[category]||blank())};render();reveal('.draft-row');}
+    function save(){const editing=!!fixture.editingId;let value=fixture.category==='Speakers'?[fixture.draft.mic.trim()&&`Mic: ${fixture.draft.mic.trim()}`,fixture.draft.system.trim()&&`System: ${fixture.draft.system.trim()}`].filter(Boolean).join(' · '):fixture.draft.text.trim();if(!value&&(editing||!['Context','Task'].includes(fixture.category))){toast(editing?'Saved items cannot be updated to empty text.':`${fixture.category} needs text before saving.`);return;}const item={id:fixture.editingId||`${fixture.category.toLowerCase()}-${Date.now()}`,category:fixture.category,text:value,time:fixture.anchor};if(editing){const index=fixture.annotations.findIndex(record=>record.id===fixture.editingId);if(index<0)return;fixture.annotations[index]=item;toast(`${fixture.category} updated.`);}else{fixture.annotations.push(item);toast(`${fixture.category} saved at ${time(fixture.anchor)}.`);}fixture.drafts[fixture.category]=blank();fixture.draft=blank();fixture.editingId=null;fixture.editorOpen=false;render();reveal(`[data-record="${item.id}"]`);}
+    document.addEventListener('click',event=>{const button=event.target.closest('button');if(!button)return;if(button.dataset.variant){fixture.variant=button.dataset.variant;render();if(fixture.editorOpen)reveal('.draft-row');return;}if(button.dataset.open){openEditor(button.dataset.open,768);return;}if(button.dataset.at){openEditor('Context',Number(button.dataset.at));return;}if(button.dataset.category){switchCategory(button.dataset.category);return;}if(button.hasAttribute('data-close')){closeEditor();return;}if(button.hasAttribute('data-clear')){fixture.draft=blank();rememberDraft();render();reveal('.draft-row');return;}if(button.hasAttribute('data-save')){save();return;}if(button.dataset.edit){const item=fixture.annotations.find(record=>record.id===button.dataset.edit);if(!item)return;rememberDraft();fixture.editingId=item.id;fixture.category=item.category;fixture.anchor=item.time;const mic=item.text.match(/(?:^| · )Mic: ([^·]*)/);const system=item.text.match(/(?:^| · )System: (.*)/);fixture.draft=item.category==='Speakers'?{text:'',mic:mic?.[1]?.trim()||'',system:system?.[1]?.trim()||''}:{text:item.text,mic:'',system:''};fixture.editorOpen=true;render();reveal('.draft-row');return;}if(button.dataset.delete){const item=fixture.annotations.find(record=>record.id===button.dataset.delete);fixture.annotations=fixture.annotations.filter(record=>record.id!==button.dataset.delete);if(fixture.editingId===button.dataset.delete)fixture.editorOpen=false;render();toast(`${item?.category||'Annotation'} deleted.`);}});
+    document.addEventListener('input',event=>{if(event.target.dataset.field)fixture.draft[event.target.dataset.field]=event.target.value;});
+    render();
+  </script>
+</body>
+</html>

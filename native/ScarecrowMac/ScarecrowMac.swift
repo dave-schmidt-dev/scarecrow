@@ -1048,11 +1048,23 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public private(set) var runtimeState: ScarecrowBridgeRuntimeState = .idle
     @Published public private(set) var status = "Preparing local recorder"
     @Published public private(set) var transcriptLines: [ScarecrowTranscriptLine] = []
+    /// Monotonically advances for every appended line, including when bounded
+    /// retention trims an older line and leaves `transcriptLines.count` flat.
+    @Published public private(set) var transcriptAppendRevision = 0
     /// The transcript table's rows, maintained incrementally as lines arrive
     /// rather than rebuilt from `transcriptLines` on every SwiftUI body pass
     /// (which, before this, meant every `micLevel`/`systemLevel` meter tick
     /// re-bucketed the whole session).
     @Published public private(set) var transcriptRows: [ScarecrowTranscriptBucket] = []
+    /// Timestamp of the latest transcript event from the bridge, used for
+    /// delivery latency diagnostics. Content-free and nil outside an active transcript arrival.
+    public private(set) var latestTranscriptEventTimestamp: Date?
+    /// Earliest unobserved transcript event timestamp since last observation or session reset.
+    public private(set) var earliestUnobservedTranscriptTimestamp: Date?
+    /// Latest unobserved transcript event timestamp since last observation or session reset.
+    public private(set) var latestUnobservedTranscriptTimestamp: Date?
+    private var hasPendingTranscriptEvents = false
+    private var lastObservedTranscriptAppendRevision = 0
     /// Wall-clock instant the current recording started, used to label the
     /// transcript's time column. Nil outside a session.
     @Published public private(set) var sessionStart: Date?
@@ -1087,6 +1099,10 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     /// single command slot. Keep one ordered reader and coalesce requests by
     /// session epoch so reconnect/start events cannot race each other.
     private var automaticMetadataRefreshTask: Task<Void, Never>?
+    /// True only while the automatic reader owns the recorder command slot.
+    /// Start waits for this bounded bridge response, but never for a queued
+    /// refresh or the reader's retry backoff.
+    private var automaticMetadataCommandInFlight = false
     private var pendingAutomaticAnnotationEpoch: Int?
     private var pendingAutomaticInputEpoch: Int?
     private var requestedAutomaticAnnotationEpoch: Int?
@@ -1102,6 +1118,21 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public private(set) var capabilities: Set<String> = []
     @Published public private(set) var inputDevices: [ScarecrowBridgeInputDevice] = []
     @Published public private(set) var selectedInputID: Int?
+    @Published public private(set) var hasLoadedInputDevices = false
+
+    /// The text shown by the input menu always identifies the recorder's
+    /// selected microphone. Before the recorder has returned its inventory,
+    /// avoid guessing from a system-default device.
+    public var activeInputLabel: String {
+        guard connectionState == .connected else { return "Active mic: Unavailable" }
+        guard hasLoadedInputDevices else { return "Active mic: Loading…" }
+        guard !inputDevices.isEmpty else { return "Active mic: No microphone available" }
+        guard let selectedInputID else { return "Active mic: No active microphone" }
+        guard let device = inputDevices.first(where: { $0.id == selectedInputID }) else {
+            return "Active mic: Device unavailable"
+        }
+        return "Active mic: \(device.name)"
+    }
     @Published public private(set) var micMuted = false
     @Published public private(set) var systemMuted = false
     @Published public private(set) var micGain = "normal"
@@ -1165,6 +1196,12 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     }
     public var supportsAudioControls: Bool { capabilities.contains("audio_controls") }
     public var supportsInputSelection: Bool { capabilities.contains("input_devices") }
+    public var canSwitchInput: Bool {
+        connectionState == .connected
+            && supportsInputSelection
+            && hasLoadedInputDevices
+            && canStop
+    }
     public var supportsQuickStop: Bool { capabilities.contains("quick_stop") }
     public var supportsSpeakerRecall: Bool { capabilities.contains("speaker_recall") }
     public var unsupportedCapabilityMessage: String? {
@@ -1200,6 +1237,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         guard canStart else { return }
         let payload = sessionName.isEmpty ? [:] : ["session_name": sessionName]
         isStarting = true
+        startLifecycleLeaseActive = true
         requestMicrophonePermission(startPayload: payload)
     }
 
@@ -1215,6 +1253,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             refreshMicrophonePermission()
             guard granted else {
                 isStarting = false
+                finishStartLifecycleLease()
                 status = "Microphone access required"
                 errorMessage = "Microphone access is required to record. Allow Scarecrow in System Settings, then try again."
                 return
@@ -1224,26 +1263,29 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             guard connectionState == .connected,
                   [.idle, .stopped, .discarded].contains(runtimeState) else {
                 isStarting = false
+                finishStartLifecycleLease()
                 return
             }
-            startLifecycleLeaseActive = true
+            // The bridge bounds every command response. Await only the read
+            // that already owns its one command slot; queued metadata stays
+            // held by the lease and cannot turn this into an unbounded wait.
+            await waitForInFlightAutomaticMetadataCommand()
+            guard connectionState == .connected,
+                  [.idle, .stopped, .discarded].contains(runtimeState) else {
+                isStarting = false
+                finishStartLifecycleLease()
+                return
+            }
             command(
                 "start",
                 payload: startPayload,
                 onFailure: { [weak self] in
                     guard let self else { return }
-                    startLifecycleLeaseActive = false
                     isStarting = false
-                    if runtimeState == .recording {
-                        refreshAutomaticMetadata(annotations: true, inputDevices: supportsInputSelection)
-                    }
+                    finishStartLifecycleLease()
                 },
                 onSuccess: { [weak self] in
-                    guard let self else { return }
-                    startLifecycleLeaseActive = false
-                    if runtimeState == .recording || runtimeState == .paused {
-                        refreshAutomaticMetadata(annotations: true, inputDevices: supportsInputSelection)
-                    }
+                    self?.finishStartLifecycleLease()
                 })
         }
     }
@@ -1321,21 +1363,22 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             requestedAutomaticInputEpoch = epoch
             pendingAutomaticInputEpoch = epoch
         }
-        guard automaticMetadataRefreshTask == nil else { return }
+        guard !startLifecycleLeaseActive,
+              automaticMetadataRefreshTask == nil else { return }
         automaticMetadataRefreshTask = Task { @MainActor [weak self] in
             await self?.drainAutomaticMetadataRefreshes()
         }
     }
 
     private func drainAutomaticMetadataRefreshes() async {
-        while connectionState == .connected {
+        while connectionState == .connected, !startLifecycleLeaseActive {
             if let epoch = pendingAutomaticAnnotationEpoch {
                 pendingAutomaticAnnotationEpoch = nil
                 guard epoch == annotationEpoch,
                       Self.activeRuntimeStates.contains(runtimeState) else { continue }
                 requestedAnnotationEpoch = epoch
                 do {
-                    try await bridge.send(command: "annotations", payload: [:])
+                    try await sendAutomaticMetadataCommand("annotations")
                     clearTransientRecorderTimeout()
                 } catch {
                     // Input inventory is independent and is still attempted below.
@@ -1353,7 +1396,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             break
         }
         automaticMetadataRefreshTask = nil
-        if connectionState == .connected,
+        if connectionState == .connected, !startLifecycleLeaseActive,
            pendingAutomaticAnnotationEpoch != nil || pendingAutomaticInputEpoch != nil {
             automaticMetadataRefreshTask = Task { @MainActor [weak self] in
                 await self?.drainAutomaticMetadataRefreshes()
@@ -1361,22 +1404,44 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         }
     }
 
+    private func waitForInFlightAutomaticMetadataCommand() async {
+        guard automaticMetadataCommandInFlight,
+              let task = automaticMetadataRefreshTask else { return }
+        await task.value
+    }
+
+    private func sendAutomaticMetadataCommand(_ name: String) async throws {
+        automaticMetadataCommandInFlight = true
+        defer { automaticMetadataCommandInFlight = false }
+        try await bridge.send(command: name, payload: [:])
+    }
+
+    private func finishStartLifecycleLease() {
+        startLifecycleLeaseActive = false
+        refreshAutomaticMetadata(
+            annotations: Self.activeRuntimeStates.contains(runtimeState),
+            inputDevices: supportsInputSelection)
+    }
+
     /// A user action may briefly own the recorder's command slot. Retry input
     /// discovery once after that lease can resolve, then stop; every other
     /// failure remains best effort and a reconnect can schedule a fresh read.
     private func sendAutomaticInputInventory(epoch: Int) async {
+        guard !startLifecycleLeaseActive else { return }
         do {
-            try await bridge.send(command: "input_devices", payload: [:])
+            try await sendAutomaticMetadataCommand("input_devices")
             clearTransientRecorderTimeout()
         } catch {
             guard error as? ScarecrowBridgeClientError ==
-                    .commandFailed("command operation is active") else { return }
+                    .commandFailed("command operation is active"),
+                  !startLifecycleLeaseActive else { return }
             try? await Task.sleep(for: .milliseconds(150))
             guard epoch == annotationEpoch,
                   connectionState == .connected,
+                  !startLifecycleLeaseActive,
                   supportsInputSelection else { return }
             do {
-                try await bridge.send(command: "input_devices", payload: [:])
+                try await sendAutomaticMetadataCommand("input_devices")
                 clearTransientRecorderTimeout()
             } catch {
                 // One retry is the limit for this session epoch.
@@ -1384,6 +1449,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         }
     }
     public func switchInput(to id: Int) {
+        guard canSwitchInput, inputDevices.contains(where: { $0.id == id }) else { return }
         let previous = selectedInputID
         selectedInputID = id
         command("switch_input", payload: ["device_id": String(id)]) { [weak self] in
@@ -1709,7 +1775,6 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
                 onSuccess?()
             }
             catch {
-                if name == "start" { startLifecycleLeaseActive = false }
                 if name == "pause",
                    error as? ScarecrowBridgeClientError == .commandFailed(
                        "Recorder response timed out.") {
@@ -1762,6 +1827,12 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
                 "lifecycle=connected_session_interrupted state=\(runtimeState.rawValue)")
         }
         connectionState = connection
+        // A device ID is meaningful only for the bridge connection that
+        // supplied it. Do not keep old microphone options visible across a
+        // loss or a newly established connection.
+        hasLoadedInputDevices = false
+        inputDevices = []
+        selectedInputID = nil
         if losesConnectedRecorder {
             isPausing = false
             isStarting = false
@@ -1819,6 +1890,41 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     private static let terminalRuntimeStates: Set<ScarecrowBridgeRuntimeState> = [
         .idle, .stopped, .discarded,
     ]
+    private static let diagnosticCommandNames: Set<String> = [
+        "annotations", "annotation_create", "annotation_delete", "annotation_update",
+        "context", "discard", "discard_processing", "flush", "gain", "input_devices",
+        "mute", "note", "pause", "recover", "resume", "skip_processing", "speaker",
+        "speaker_recall", "start", "stop", "stop_without_summary", "switch_input", "task",
+    ]
+
+    private static func diagnosticErrorCode(_ errorCode: String?) -> String {
+        guard let errorCode,
+              !errorCode.isEmpty,
+              errorCode.count <= 64,
+              errorCode.unicodeScalars.allSatisfy({
+                  (48...57).contains($0.value)
+                      || (65...90).contains($0.value)
+                      || (97...122).contains($0.value)
+                      || $0.value == 45
+                      || $0.value == 95
+              }) else {
+            return "unknown"
+        }
+        return errorCode
+    }
+
+    private func recordRefusedCommandReply(_ event: ScarecrowBridgeEvent) {
+        guard event.success == false else { return }
+        let command = event.responseCommand.flatMap {
+            Self.diagnosticCommandNames.contains($0) ? $0 : nil
+        } ?? "unknown"
+        let state = event.state?.rawValue ?? runtimeState.rawValue
+        // Keep the diagnostic attributable without serializing response text,
+        // request IDs, or payload fields into the native log.
+        ScarecrowLog.shared.warning(
+            ScarecrowLogCategory.bridge,
+            "command_refused command=\(command) error_code=\(Self.diagnosticErrorCode(event.errorCode)) state=\(state)")
+    }
 
     /// Applies a runtime state and clears per-session state on session boundaries.
     ///
@@ -1852,6 +1958,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             return
         }
         if wasActive && Self.terminalRuntimeStates.contains(state) {
+            ScarecrowLog.shared.flush()
             resetSessionTelemetry()
             resetSessionDrafts()
             recorderSessionInterrupted = false
@@ -1926,6 +2033,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     /// rebuilt from the full line history on every SwiftUI body pass.
     private func appendTranscriptLine(_ line: ScarecrowTranscriptLine) {
         transcriptLines.append(line)
+        transcriptAppendRevision += 1
         let cutoff = line.elapsed - Self.transcriptRetentionSeconds
         if cutoff > 0, transcriptLines.first?.elapsed ?? .infinity < cutoff {
             transcriptLines.removeAll { $0.elapsed < cutoff }
@@ -1947,11 +2055,76 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         }
     }
 
+    private func recordUnobservedTranscriptEvent(timestamp: Date?) {
+        if !hasPendingTranscriptEvents {
+            hasPendingTranscriptEvents = true
+            earliestUnobservedTranscriptTimestamp = timestamp
+            latestUnobservedTranscriptTimestamp = timestamp
+        } else {
+            latestUnobservedTranscriptTimestamp = timestamp
+            if let timestamp {
+                if let earliest = earliestUnobservedTranscriptTimestamp {
+                    if timestamp < earliest {
+                        earliestUnobservedTranscriptTimestamp = timestamp
+                    }
+                }
+            }
+        }
+    }
+
+    /// Content-free diagnostic recording the numeric age of the transcript event
+    /// when SwiftUI observes an append revision rather than a line count.
+    public func recordTranscriptAppendRevisionObserved(
+        appendRevision: Int,
+        lineCount: Int,
+        at observationTime: Date = Date()
+    ) {
+        let earliestAgeMs: Int
+        if let timestamp = earliestUnobservedTranscriptTimestamp {
+            earliestAgeMs = max(0, Int((observationTime.timeIntervalSince(timestamp) * 1_000).rounded()))
+        } else {
+            earliestAgeMs = -1
+        }
+        let latestAgeMs: Int
+        if let timestamp = latestUnobservedTranscriptTimestamp {
+            latestAgeMs = max(0, Int((observationTime.timeIntervalSince(timestamp) * 1_000).rounded()))
+        } else {
+            latestAgeMs = -1
+        }
+        let deltaLines = max(0, appendRevision - lastObservedTranscriptAppendRevision)
+        ScarecrowLog.shared.info(
+            ScarecrowLogCategory.bridge,
+            "transcript_delivery stage=swiftui_line_count earliest_age_ms=\(earliestAgeMs) latest_age_ms=\(latestAgeMs) delta_lines=\(deltaLines) lines=\(lineCount)")
+        hasPendingTranscriptEvents = false
+        earliestUnobservedTranscriptTimestamp = nil
+        latestUnobservedTranscriptTimestamp = nil
+        latestTranscriptEventTimestamp = nil
+        lastObservedTranscriptAppendRevision = appendRevision
+    }
+
+    /// Compatibility entry point for non-SwiftUI observers. The production
+    /// view observes `transcriptAppendRevision` so retention never hides an
+    /// append from the follow and content-free timing hook.
+    public func recordTranscriptLineCountObserved(
+        lineCount: Int,
+        at observationTime: Date = Date()
+    ) {
+        recordTranscriptAppendRevisionObserved(
+            appendRevision: transcriptAppendRevision,
+            lineCount: lineCount,
+            at: observationTime)
+    }
+
     /// Clears what the live capture screen displays about the current session.
     private func resetSessionTelemetry() {
         transcriptLines = []
         savedAnnotations = []
         transcriptRows = []
+        latestTranscriptEventTimestamp = nil
+        hasPendingTranscriptEvents = false
+        earliestUnobservedTranscriptTimestamp = nil
+        latestUnobservedTranscriptTimestamp = nil
+        lastObservedTranscriptAppendRevision = transcriptAppendRevision
         isFollowingTranscript = true
         annotationEpoch += 1
         requestedAnnotationEpoch = nil
@@ -1985,6 +2158,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     }
 
     private func apply(event: ScarecrowBridgeEvent) {
+        recordRefusedCommandReply(event)
         if event.name == "capabilities" {
             if capabilities != event.capabilities { capabilities = event.capabilities }
             if capabilities.contains("input_devices"), !startLifecycleLeaseActive {
@@ -1995,6 +2169,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             }
         }
         if event.name == "input_devices" {
+            hasLoadedInputDevices = true
             if inputDevices != event.inputDevices { inputDevices = event.inputDevices }
             if let activeInputID = event.activeInputID, selectedInputID != activeInputID {
                 selectedInputID = activeInputID
@@ -2058,12 +2233,27 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
                 sessionStart = anchor
             }
         }
-        if event.name == "transcript", let text = event.text {
-            appendTranscriptLine(
-                .init(
-                    lane: .init(source: event.source),
-                    text: text,
-                    elapsed: event.elapsed ?? self.elapsed))
+        if event.name == "transcript" {
+            let applyStart = Date()
+            let ageMs: Int
+            if let timestamp = event.timestamp {
+                ageMs = max(0, Int((applyStart.timeIntervalSince(timestamp) * 1_000).rounded()))
+            } else {
+                ageMs = -1
+            }
+            if let text = event.text {
+                recordUnobservedTranscriptEvent(timestamp: event.timestamp)
+                latestTranscriptEventTimestamp = event.timestamp
+                appendTranscriptLine(
+                    .init(
+                        lane: .init(source: event.source),
+                        text: text,
+                        elapsed: event.elapsed ?? self.elapsed))
+            }
+            let durationMs = max(0, Int((Date().timeIntervalSince(applyStart) * 1_000).rounded()))
+            ScarecrowLog.shared.info(
+                ScarecrowLogCategory.bridge,
+                "transcript_delivery stage=apply age_ms=\(ageMs) duration_ms=\(durationMs)")
         }
         if let decision = event.decision {
             pendingDecision = decision
@@ -3080,8 +3270,103 @@ public struct ScarecrowMacSavedAnnotation: Identifiable, Equatable, Sendable {
         ScarecrowMacAnnotationCategory(command: command)?.title ?? "Annotation"
     }
 
+    public var categoryTag: String {
+        ScarecrowMacAnnotationCategory(command: command)?.tag ?? "[\(command.uppercased())]"
+    }
+
+    public var isFlaggedMoment: Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && (ScarecrowMacAnnotationCategory(command: command)?.flagsMomentWhenEmpty == true)
+    }
+
+    public var displayBody: String {
+        if isFlaggedMoment {
+            return "Moment flagged"
+        }
+        return text
+    }
+
+    public var displayLine: String {
+        let body = displayBody
+        if body.isEmpty {
+            return categoryTag
+        }
+        return "\(categoryTag) \(body)"
+    }
+
     public func updating(text: String) -> ScarecrowMacSavedAnnotation {
         .init(id: id, command: command, text: text, elapsed: elapsed, source: source)
+    }
+}
+
+public struct ScarecrowMacTimelineItem: Identifiable, Equatable {
+    public enum Content: Equatable {
+        case bucket(ScarecrowTranscriptBucket)
+        case annotation(ScarecrowMacSavedAnnotation)
+    }
+
+    public let id: String
+    public let elapsed: Double
+    public let content: Content
+
+    public init(bucket: ScarecrowTranscriptBucket) {
+        self.id = "bucket-\(bucket.index)"
+        self.elapsed = bucket.startElapsed
+        self.content = .bucket(bucket)
+    }
+
+    public init(annotation: ScarecrowMacSavedAnnotation) {
+        self.id = "annotation-\(annotation.id.uuidString)"
+        self.elapsed = annotation.elapsed
+        self.content = .annotation(annotation)
+    }
+
+    public var isAnnotation: Bool {
+        if case .annotation = content { return true }
+        return false
+    }
+
+    public var annotation: ScarecrowMacSavedAnnotation? {
+        if case .annotation(let item) = content { return item }
+        return nil
+    }
+
+    public var bucket: ScarecrowTranscriptBucket? {
+        if case .bucket(let item) = content { return item }
+        return nil
+    }
+
+    /// Pure, deterministic merge of transcript buckets and saved annotations into
+    /// chronological timeline order.
+    ///
+    /// When a transcript bucket and an annotation share the exact same elapsed time,
+    /// the annotation sorts first so context/task flags precede the speech of that slice.
+    /// Multiple annotations at the same elapsed time maintain their relative saved order.
+    public static func merge(
+        buckets: [ScarecrowTranscriptBucket],
+        annotations: [ScarecrowMacSavedAnnotation]
+    ) -> [ScarecrowMacTimelineItem] {
+        var items: [ScarecrowMacTimelineItem] = []
+        items.reserveCapacity(buckets.count + annotations.count)
+
+        for bucket in buckets {
+            items.append(ScarecrowMacTimelineItem(bucket: bucket))
+        }
+        for annotation in annotations {
+            items.append(ScarecrowMacTimelineItem(annotation: annotation))
+        }
+
+        return items.enumerated().sorted { first, second in
+            if first.element.elapsed != second.element.elapsed {
+                return first.element.elapsed < second.element.elapsed
+            }
+            let firstIsAnnotation = first.element.isAnnotation
+            let secondIsAnnotation = second.element.isAnnotation
+            if firstIsAnnotation != secondIsAnnotation {
+                return firstIsAnnotation
+            }
+            return first.offset < second.offset
+        }.map(\.element)
     }
 }
 
@@ -3091,6 +3376,16 @@ public enum ScarecrowMacAnnotationCategory: String, CaseIterable, Identifiable, 
     case speakers
     case notes
     case name
+
+    public var tag: String {
+        switch self {
+        case .context: return "[CONTEXT]"
+        case .task: return "[TASK]"
+        case .speakers: return "[SPEAKERS]"
+        case .notes: return "[NOTE]"
+        case .name: return "[NAME]"
+        }
+    }
 
     public init?(command: String) {
         guard let category = Self.allCases.first(where: { $0.command == command }) else {
@@ -3110,6 +3405,7 @@ public enum ScarecrowMacAnnotationCategory: String, CaseIterable, Identifiable, 
         }
     }
     public var symbolName: String {
+
         switch self {
         case .context: return "text.bubble"
         case .task: return "checkmark.circle"
@@ -3148,7 +3444,7 @@ public enum ScarecrowMacAnnotationCategory: String, CaseIterable, Identifiable, 
     public var formatHint: String? {
         switch self {
         case .speakers:
-            return "mic:Dave sys:Mike,Justin  —  bare names are treated as mic. Quote a name to keep its spaces: sys:\"Dr. Smith\""
+            return "Example: mic:Dave sys:Mike,Justin  —  bare names are treated as mic. Quote a name to keep its spaces: sys:\"Dr. Smith\""
         case .context, .task, .notes, .name:
             return nil
         }
@@ -3158,7 +3454,7 @@ public enum ScarecrowMacAnnotationCategory: String, CaseIterable, Identifiable, 
         switch self {
         case .context: return "Quarterly planning with the platform team…"
         case .task: return "Send the revised timeline to Mike…"
-        case .speakers: return "mic:Dave sys:Mike,Justin"
+        case .speakers: return "Add speaker names…"
         case .notes: return "Note…"
         case .name: return "Session name (optional)"
         }
@@ -3768,12 +4064,11 @@ public struct ScarecrowMacContentView: View {
     /// scroll is settling. Ignore that frame so appends do not look like a
     /// manual scroll-away gesture.
     @State private var liveTranscriptProgrammaticScrollUntil: Date?
-    /// The window's actual content width. Measured outside `.frame(minWidth:)`
-    /// via a `.background(GeometryReader)` on the whole view -- measuring
-    /// anywhere inside reports the overflowed intrinsic width of the sidebar
-    /// and workspace content instead of the width the window is actually
-    /// constrained to, which never reads as narrow.
-    @State private var captureContentWidth: CGFloat = .infinity
+    /// The window's actual content width. The root `GeometryReader` receives
+    /// the hosting window's proposal before the sidebar, pane, or editor can
+    /// contribute an intrinsic width. Start from the minimum supported width
+    /// so the first frame is conservative until the proposal arrives.
+    @State private var captureContentWidth: CGFloat = 720
     @AppStorage(ScarecrowMacTextSize.userDefaultsKey)
     private var textSizeRawValue = ScarecrowMacTextSize.defaultChoice.rawValue
     /// Collapsed by default and remembered across launches. Reclaiming the
@@ -3821,10 +4116,14 @@ public struct ScarecrowMacContentView: View {
     }
 
     private var showsSidebar: Bool {
-        Self.showsSidebar(
-            expanded: sidebarExpanded,
-            annotationPaneOpen: annotationPane.selectedCategory != nil,
-            captureContentWidth: captureContentWidth)
+        Self.showsSidebar(expanded: sidebarExpanded)
+    }
+
+    /// The capture controls use the width left after the optional sidebar.
+    private var captureLayout: CaptureLayout {
+        Self.captureLayout(
+            windowWidth: captureContentWidth,
+            sidebarWidth: showsSidebar ? resolvedSidebarWidth + 1 : 0)
     }
 
     public init(model: ScarecrowLocalRecorderViewModel, recordingsDirectory: URL? = nil) {
@@ -3841,52 +4140,60 @@ public struct ScarecrowMacContentView: View {
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            destinationSwitcher
-            HStack(spacing: 0) {
+        GeometryReader { geometry in
+            let proposedWidth = Self.captureContentWidth(windowProposal: geometry.size.width)
+            VStack(spacing: 0) {
+                destinationSwitcher
                 HStack(spacing: 0) {
-                    destinationSidebar
-                    Rectangle()
-                        .fill(Color.scarecrowBorder)
-                        .frame(width: 1)
-                        .overlay(sidebarResizeHandle)
-                }
-                .frame(width: resolvedSidebarWidth + 1)
-                .offset(x: showsSidebar ? 0 : -resolvedSidebarWidth)
-                .frame(
-                    width: showsSidebar ? resolvedSidebarWidth + 1 : 0,
-                    alignment: .leading)
-                .clipped()
-                .opacity(showsSidebar ? 1 : 0)
-                .allowsHitTesting(showsSidebar)
-                .accessibilityHidden(!showsSidebar)
-
-                Group {
-                    switch selection ?? .capture {
-                    case .capture: captureScreen
-                    case .recordings: recordingsScreen
-                    case .inputs: settingsScreen
-                    case .connections: settingsScreen
-                    case .settings: settingsScreen
+                    HStack(spacing: 0) {
+                        destinationSidebar
+                        Rectangle()
+                            .fill(Color.scarecrowBorder)
+                            .frame(width: 1)
+                            .overlay(sidebarResizeHandle)
                     }
+                    .frame(width: resolvedSidebarWidth + 1)
+                    .offset(x: showsSidebar ? 0 : -resolvedSidebarWidth)
+                    .frame(
+                        width: showsSidebar ? resolvedSidebarWidth + 1 : 0,
+                        alignment: .leading)
+                    .clipped()
+                    .opacity(showsSidebar ? 1 : 0)
+                    .allowsHitTesting(showsSidebar)
+                    .accessibilityHidden(!showsSidebar)
+
+                    Group {
+                        switch selection ?? .capture {
+                        case .capture: captureScreen
+                        case .recordings: recordingsScreen
+                        case .inputs: settingsScreen
+                        case .connections: settingsScreen
+                        case .settings: settingsScreen
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .animation(.easeInOut(duration: 0.22), value: showsSidebar)
             }
-            .animation(.easeInOut(duration: 0.22), value: showsSidebar)
+            // Keep every destination inside the hosting window's proposal.
+            // Without this boundary, a fixed annotation pane or editor can
+            // expand the root's fitting width and make `captureLayout` select
+            // its wide branch against a width the user cannot actually see.
+            .frame(
+                width: proposedWidth,
+                height: geometry.size.height,
+                alignment: .topLeading)
+            .clipped()
+            .onAppear { captureContentWidth = proposedWidth }
+            .onChange(of: geometry.size.width) { _, width in
+                captureContentWidth = Self.captureContentWidth(windowProposal: width)
+            }
         }
         .background(Color.scarecrowBackground.ignoresSafeArea())
         .ignoresSafeArea(.container, edges: .top)
         .preferredColorScheme(.dark)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .frame(minWidth: 720, minHeight: 620)
-        .background(
-            GeometryReader { geometry in
-                Color.clear.preference(
-                    key: ScarecrowContentWidthKey.self, value: geometry.size.width)
-            })
-        .onPreferenceChange(ScarecrowContentWidthKey.self) { width in
-            captureContentWidth = width
-        }
         .task { await model.connect() }
         .onChange(of: scenePhase, initial: true) { _, phase in
             nearby.setForegroundEligible(phase == .active)
@@ -4146,33 +4453,16 @@ public struct ScarecrowMacContentView: View {
     private var currentDestination: ScarecrowDesign.Destination { selection ?? .capture }
 
     private var captureScreen: some View {
-        HStack(spacing: 0) {
-            captureWorkspace
-            if annotationPane.selectedCategory != nil {
-                Divider()
-                annotationPaneView
-                    .frame(width: 390)
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
-            }
-        }
-        .animation(.easeInOut(duration: 0.18), value: annotationPane.selectedCategory)
-        .background(Color.scarecrowBackground.ignoresSafeArea())
-        .safeAreaInset(edge: .bottom, spacing: 0) { Color.clear.frame(height: 0) }
-        .accessibilityIdentifier(ScarecrowDesign.Destination.capture.pageIdentifier)
+        captureWorkspace
+            .background(Color.scarecrowBackground.ignoresSafeArea())
+            .safeAreaInset(edge: .bottom, spacing: 0) { Color.clear.frame(height: 0) }
+            .accessibilityIdentifier(ScarecrowDesign.Destination.capture.pageIdentifier)
     }
 
     private var captureWorkspace: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-                HStack(alignment: .center, spacing: ScarecrowDesign.Spacing.m) {
-                    captureUtilityStrip
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .layoutPriority(2)
-                    Divider().frame(height: 52)
-                    recordingRail
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                captureControlRow
 
                 if model.canStop && model.runtimeState != .processing {
                     audioControlStrip
@@ -4215,13 +4505,39 @@ public struct ScarecrowMacContentView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    /// The wide row keeps the ring in its familiar trailing position. At the
+    /// minimum window width the utility controls and paused actions each get a
+    /// complete row, so neither is forced beyond the capture surface.
+    @ViewBuilder
+    private var captureControlRow: some View {
+        if captureLayout.controlsComposition == .stacked {
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                captureUtilityStrip
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: ScarecrowDesign.Spacing.m) {
+                    Spacer(minLength: 0)
+                    recordingRail
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+        } else {
+            HStack(alignment: .center, spacing: ScarecrowDesign.Spacing.m) {
+                captureUtilityStrip
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .layoutPriority(2)
+                Divider().frame(height: 52)
+                recordingRail
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
     private var recordingRail: some View {
         HStack(spacing: ScarecrowDesign.Spacing.m) {
-            recordingControl(accessibilityIdentifier: "scarecrow.captureRing")
-
-            // Terminal actions belong to the paused state. While recording, the
-            // ring is the only control: one deliberate stop-and-decide step
-            // replaces a standalone Stop competing with Start.
+            // Terminal actions belong to the paused state. Keeping them before
+            // the ring makes this right-aligned rail grow leftward, so its
+            // fixed 92-point ring never shifts when they appear.
             if model.canResume {
                 Button("Process") { model.stop() }
                     .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
@@ -4249,6 +4565,8 @@ public struct ScarecrowMacContentView: View {
                     .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .destructive))
                     .accessibilityIdentifier("discard")
             }
+
+            recordingControl(accessibilityIdentifier: "scarecrow.captureRing")
         }
         .accessibilityIdentifier("recording-rail")
     }
@@ -4307,9 +4625,6 @@ public struct ScarecrowMacContentView: View {
                     .font(isIdleStart
                         ? .system(.headline, design: .default, weight: .semibold)
                         : ScarecrowDesign.Typography.eyebrow)
-                if isLive {
-                    ScarecrowMacRecordingElapsedView(telemetry: model.telemetry)
-                }
             }
             .foregroundStyle(foreground)
             .frame(width: controlDiameter, height: controlDiameter)
@@ -4319,22 +4634,12 @@ public struct ScarecrowMacContentView: View {
         }
         .buttonStyle(.plain)
         .disabled(!isEnabled)
-        .frame(minWidth: controlDiameter, minHeight: controlDiameter)
+        .frame(width: controlDiameter, height: controlDiameter)
         .accessibilityIdentifier(accessibilityIdentifier)
         .accessibilityLabel(accessibilityLabel)
         .animation(
             reduceMotion ? nil : .easeInOut(duration: 0.18),
             value: model.runtimeState)
-    }
-
-    private struct ScarecrowMacRecordingElapsedView: View {
-        @ObservedObject var telemetry: ScarecrowMacCaptureTelemetry
-
-        var body: some View {
-            Text(ScarecrowMacContentView.formatElapsed(telemetry.elapsed))
-                .font(.caption2.monospacedDigit())
-                .accessibilityIdentifier("scarecrow.recording.elapsed")
-        }
     }
 
     private var recordingsScreen: some View {
@@ -5028,14 +5333,13 @@ public struct ScarecrowMacContentView: View {
     }
 
     private var inputControl: some View {
-        Menu(model.selectedInputID.flatMap { id in
-            model.inputDevices.first { $0.id == id }?.name
-        } ?? "Input") {
+        Menu(model.activeInputLabel) {
             ForEach(model.inputDevices) { device in
                 Button(device.name) { model.switchInput(to: device.id) }
             }
         }
-        .disabled(!model.supportsInputSelection || !model.canStop)
+        .disabled(!model.canSwitchInput)
+        .accessibilityLabel(model.activeInputLabel)
     }
 
     /// Leading clearance for the standard close/minimize/zoom buttons. The shell
@@ -5055,27 +5359,43 @@ public struct ScarecrowMacContentView: View {
     static let sidebarLabelThreshold: CGFloat = 150
     static let sidebarMaxWidth: CGFloat = 220
 
+    public struct CaptureLayout: Equatable, Sendable {
+        public enum ControlsComposition: Equatable, Sendable {
+            case horizontal
+            case stacked
+        }
+
+        public let controlsComposition: ControlsComposition
+    }
+
+    static let horizontalCaptureControlsMinimumWidth: CGFloat = 840
+
+    public static func captureLayout(
+        windowWidth: CGFloat,
+        sidebarWidth: CGFloat
+    ) -> CaptureLayout {
+        let workspaceWidth = max(0, windowWidth - sidebarWidth)
+        return CaptureLayout(
+            controlsComposition: workspaceWidth < horizontalCaptureControlsMinimumWidth
+                ? .stacked
+                : .horizontal)
+    }
+
+    /// Use the host's width proposal as the sole composition input. Child
+    /// fitting widths are intentionally absent: they can be inflated by a
+    /// fixed annotation pane while the visible window remains narrow.
+    public static func captureContentWidth(windowProposal: CGFloat) -> CGFloat {
+        max(0, windowProposal)
+    }
+
     /// The stored width resolved into one the sidebar can actually draw.
     static func resolvedSidebarWidth(stored: CGFloat) -> CGFloat {
         if stored < sidebarLabelThreshold { return sidebarRailWidth }
         return min(max(stored, sidebarRailWidth), sidebarMaxWidth)
     }
 
-    /// Below this capture-content width, an open annotation pane (390pt fixed)
-    /// leaves too little room for the workspace alongside an expanded sidebar,
-    /// so the sidebar auto-collapses rather than the workspace clipping.
-    static let annotationPaneCollapseThreshold: CGFloat = 900
-
-    /// Whether the sidebar should actually be drawn. Auto-collapse never writes
-    /// to the persisted `sidebarExpanded` preference -- it only hides the
-    /// sidebar while the annotation pane has forced a squeeze, so the user's
-    /// choice reappears once the pane closes or the window widens.
-    static func showsSidebar(
-        expanded: Bool, annotationPaneOpen: Bool, captureContentWidth: CGFloat
-    ) -> Bool {
-        if annotationPaneOpen && captureContentWidth < annotationPaneCollapseThreshold {
-            return false
-        }
+    /// Inline annotations do not change the user's sidebar preference.
+    static func showsSidebar(expanded: Bool) -> Bool {
         return expanded
     }
 
@@ -5094,13 +5414,6 @@ public struct ScarecrowMacContentView: View {
     /// Compact row separation preserves the transcript's continuous reading
     /// rhythm without turning adjacent timestamp buckets into card rows.
     private static let transcriptRowSpacing: CGFloat = 3
-
-    private struct ScarecrowContentWidthKey: PreferenceKey {
-        nonisolated(unsafe) static var defaultValue: CGFloat = .infinity
-        static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-            value = nextValue()
-        }
-    }
 
     private struct ScarecrowTranscriptBottomFrameKey: PreferenceKey {
         nonisolated(unsafe) static var defaultValue: CGRect = .zero
@@ -5121,16 +5434,16 @@ public struct ScarecrowMacContentView: View {
             Text("LIVE TRANSCRIPT")
                 .font(ScarecrowDesign.Typography.label)
                 .foregroundStyle(Color.scarecrowTextPrimary)
-            if !model.transcriptLines.isEmpty {
+            if !model.transcriptLines.isEmpty || !model.savedAnnotations.isEmpty {
                 transcriptColumnHeader
             }
             ZStack(alignment: .bottom) {
-                if model.transcriptLines.isEmpty {
+                if model.transcriptLines.isEmpty && model.savedAnnotations.isEmpty && annotationPane.selectedCategory == nil {
                     transcriptEmptyState
                 }
                 ScrollViewReader { proxy in
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 0) {
+                        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
                             transcriptRows
                         }
                         .accessibilityIdentifier("live-transcript")
@@ -5168,7 +5481,15 @@ public struct ScarecrowMacContentView: View {
                             now: Date()) else { return }
                         model.setIsFollowingTranscript(frame.minY < liveTranscriptViewportHeight + 24)
                     }
-                    .onChange(of: model.transcriptLines.count) { _, _ in
+                    .onChange(of: model.transcriptAppendRevision) { _, newRevision in
+                        model.recordTranscriptAppendRevisionObserved(
+                            appendRevision: newRevision,
+                            lineCount: model.transcriptLines.count)
+                        if model.isFollowingTranscript {
+                            scrollTranscriptToLatest(proxy)
+                        }
+                    }
+                    .onChange(of: model.savedAnnotations.count) { _, _ in
                         if model.isFollowingTranscript {
                             scrollTranscriptToLatest(proxy)
                         }
@@ -5178,37 +5499,45 @@ public struct ScarecrowMacContentView: View {
                             scrollTranscriptToLatest(proxy)
                         }
                     }
-                }
-                if !model.isFollowingTranscript && !model.transcriptLines.isEmpty {
-                    Button {
-                        model.jumpToLatestTranscript()
-                    } label: {
-                        HStack(spacing: ScarecrowDesign.Spacing.xs) {
-                            Image(systemName: "arrow.down")
-                            Text("Jump to latest")
+                    .safeAreaInset(edge: .bottom, spacing: ScarecrowDesign.Spacing.m) {
+                        VStack(alignment: .trailing, spacing: ScarecrowDesign.Spacing.s) {
+                            if !model.isFollowingTranscript && (!model.transcriptLines.isEmpty || !model.savedAnnotations.isEmpty) {
+                                Button {
+                                    model.jumpToLatestTranscript()
+                                } label: {
+                                    HStack(spacing: ScarecrowDesign.Spacing.xs) {
+                                        Image(systemName: "arrow.down")
+                                        Text("Jump to latest")
+                                    }
+                                    .font(ScarecrowDesign.Typography.label)
+                                    .padding(.horizontal, ScarecrowDesign.Spacing.m)
+                                    .padding(.vertical, ScarecrowDesign.Spacing.s)
+                                    .background(
+                                        RoundedRectangle(
+                                            cornerRadius: ScarecrowDesign.Metrics.controlCornerRadius,
+                                            style: .continuous
+                                        )
+                                        .fill(Color.scarecrowSurface)
+                                        .overlay(
+                                            RoundedRectangle(
+                                                cornerRadius: ScarecrowDesign.Metrics.controlCornerRadius,
+                                                style: .continuous
+                                            )
+                                            .strokeBorder(Color.scarecrowBorder)
+                                        )
+                                    )
+                                    .foregroundStyle(Color.scarecrowTextPrimary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("scarecrow.mac.liveTranscript.jumpToLatest")
+                            }
+                            if let category = annotationPane.selectedCategory {
+                                inlineAnnotationEditor(category)
+                                    .id("scarecrow.mac.inlineAnnotationEditor")
+                            }
                         }
-                        .font(ScarecrowDesign.Typography.label)
-                        .padding(.horizontal, ScarecrowDesign.Spacing.m)
-                        .padding(.vertical, ScarecrowDesign.Spacing.s)
-                        .background(
-                            RoundedRectangle(
-                                cornerRadius: ScarecrowDesign.Metrics.controlCornerRadius,
-                                style: .continuous
-                            )
-                            .fill(Color.scarecrowSurface)
-                            .overlay(
-                                RoundedRectangle(
-                                    cornerRadius: ScarecrowDesign.Metrics.controlCornerRadius,
-                                    style: .continuous
-                                )
-                                .strokeBorder(Color.scarecrowBorder)
-                            )
-                        )
-                        .foregroundStyle(Color.scarecrowTextPrimary)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("scarecrow.mac.liveTranscript.jumpToLatest")
-                    .offset(y: -ScarecrowDesign.Spacing.m)
                 }
             }
         }
@@ -5279,30 +5608,102 @@ public struct ScarecrowMacContentView: View {
         .accessibilityElement(children: .combine)
     }
 
+    private var timelineItems: [ScarecrowMacTimelineItem] {
+        ScarecrowMacTimelineItem.merge(
+            buckets: model.transcriptRows,
+            annotations: model.savedAnnotations
+        )
+    }
+
     /// Time-bucketed rows keep late-arriving mic and system batches beside the
-    /// recording position they belong to. Empty cells are deliberate: without
-    /// them a late first mic line renders at the top of its independent column,
-    /// detached from its timestamp.
+    /// recording position they belong to. Saved annotations are interleaved as
+    /// slim rows spanning the transcript columns.
     private var transcriptRows: some View {
-        let rows = model.transcriptRows
-        return Grid(
+        Grid(
             alignment: .topLeading,
             horizontalSpacing: Self.transcriptColumnSpacing,
             verticalSpacing: Self.transcriptRowSpacing
         ) {
-            ForEach(rows) { row in
-                GridRow {
-                    transcriptTimeCell(row)
-                    transcriptLaneCell(row.microphone, lane: .microphone)
-                    transcriptLaneCell(row.events, lane: .event)
-                    transcriptLaneCell(row.system, lane: .system)
-                }
+            ForEach(timelineItems) { item in
+                timelineGridRow(for: item)
             }
         }
         .font(ScarecrowDesign.Typography.body)
         .foregroundStyle(Color.scarecrowTextPrimary)
         .textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    @ViewBuilder
+    private func timelineGridRow(for item: ScarecrowMacTimelineItem) -> some View {
+        switch item.content {
+        case .bucket(let row):
+            GridRow {
+                transcriptTimeCell(row)
+                transcriptLaneCell(row.microphone, lane: .microphone)
+                transcriptLaneCell(row.events, lane: .event)
+                transcriptLaneCell(row.system, lane: .system)
+            }
+        case .annotation(let annotation):
+            GridRow {
+                annotationTimeCell(annotation)
+                annotationRowCell(annotation)
+                    .gridCellColumns(3)
+            }
+        }
+    }
+
+    private func annotationTimeCell(_ annotation: ScarecrowMacSavedAnnotation) -> some View {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+            Text(ScarecrowTranscriptBucket.elapsedLabel(annotation.elapsed))
+                .foregroundStyle(Color.scarecrowTextSecondary)
+            if let start = model.sessionStart {
+                Text(
+                    ScarecrowTranscriptBucket.clockLabel(
+                        start.addingTimeInterval(annotation.elapsed))
+                )
+                .foregroundStyle(Color.scarecrowTextMuted)
+            }
+        }
+        .font(ScarecrowDesign.Typography.eyebrow)
+        .monospacedDigit()
+        .frame(width: Self.transcriptTimeColumnWidth, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func annotationRowCell(_ annotation: ScarecrowMacSavedAnnotation) -> some View {
+        let isSelected = selectedAnnotationID == annotation.id
+        return Button {
+            selectAnnotation(annotation)
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: ScarecrowDesign.Spacing.s) {
+                Text(annotation.categoryTag)
+                    .font(ScarecrowDesign.Typography.eyebrow)
+                    .foregroundStyle(Color.scarecrowAccent)
+                Text(annotation.displayBody)
+                    .font(ScarecrowDesign.Typography.body)
+                    .foregroundStyle(
+                        annotation.isFlaggedMoment
+                            ? Color.scarecrowTextSecondary
+                            : Color.scarecrowTextPrimary
+                    )
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, ScarecrowDesign.Spacing.s)
+            .padding(.vertical, ScarecrowDesign.Spacing.s)
+            .background(
+                Color.scarecrowAccent.opacity(isSelected ? 0.14 : 0.06)
+            )
+            .overlay(alignment: .top) {
+                Color.scarecrowAccent.opacity(0.27).frame(height: 1)
+            }
+            .overlay(alignment: .bottom) {
+                Color.scarecrowAccent.opacity(0.27).frame(height: 1)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("scarecrow.annotation-pane.item.\(annotation.id.uuidString)")
+        .accessibilityLabel(annotation.displayLine)
     }
 
     /// One column of one timestamp row. Cells stay unpadded and unboxed so
@@ -5645,65 +6046,23 @@ public struct ScarecrowMacContentView: View {
         }
     }
 
-    private var annotationPaneView: some View {
-        let category = annotationPane.selectedCategory ?? .notes
-        return HStack(spacing: 0) {
-            annotationItemList
-                .frame(width: 150)
-            Divider()
-            annotationDetail(category)
-        }
-        .background(Color.scarecrowSurface)
-        .accessibilityIdentifier("scarecrow.annotation-pane")
-    }
-
-    private var annotationItemList: some View {
-        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
-            HStack {
-                Text("This session")
-                    .font(ScarecrowDesign.Typography.section)
-                Spacer()
-                Button { beginNewAnnotation() } label: {
-                    Image(systemName: "plus")
-                }
-                .buttonStyle(.plain)
-                .disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)
-                .accessibilityLabel("New annotation")
-                .accessibilityIdentifier("scarecrow.annotation-pane.add")
-            }
-            .padding(.horizontal, 12)
-            .padding(.top, 12)
-            if model.savedAnnotations.isEmpty {
-                Text("No saved items yet.")
-                    .font(ScarecrowDesign.Typography.body)
-                    .foregroundStyle(Color.scarecrowTextSecondary)
-                    .padding(12)
-                    .accessibilityIdentifier("scarecrow.annotation-pane.empty")
-                Spacer()
-            } else {
-                List(selection: $selectedAnnotationID) {
-                    ForEach(model.savedAnnotations) { annotation in
-                        Button { selectAnnotation(annotation) } label: {
-                            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-                                Text(annotation.categoryTitle)
-                                    .font(.callout.weight(.semibold))
-                                Text(annotation.text.isEmpty ? "Moment flagged" : annotation.text)
-                                    .font(.callout)
-                                    .lineLimit(2)
-                                Text(formatElapsed(annotation.elapsed))
-                                    .font(.callout.monospacedDigit())
-                                    .foregroundStyle(Color.scarecrowTextSecondary)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .tag(annotation.id)
-                        .accessibilityIdentifier("scarecrow.annotation-pane.item.\(annotation.id.uuidString)")
-                    }
-                }
-                .listStyle(.sidebar)
-                .accessibilityIdentifier("scarecrow.annotation-pane.list")
-            }
-        }
+    private func inlineAnnotationEditor(_ category: ScarecrowMacAnnotationCategory) -> some View {
+        annotationDetail(category)
+            .background(
+                RoundedRectangle(
+                    cornerRadius: ScarecrowDesign.Metrics.controlCornerRadius,
+                    style: .continuous
+                )
+                .fill(Color.scarecrowSurface)
+            )
+            .overlay(
+                RoundedRectangle(
+                    cornerRadius: ScarecrowDesign.Metrics.controlCornerRadius,
+                    style: .continuous
+                )
+                .strokeBorder(Color.scarecrowBorder, lineWidth: 1)
+            )
+            .accessibilityIdentifier("scarecrow.annotation-pane")
     }
 
     private func annotationDetail(_ category: ScarecrowMacAnnotationCategory) -> some View {
@@ -5720,7 +6079,33 @@ public struct ScarecrowMacContentView: View {
                 .pickerStyle(.menu)
                 .disabled(model.isAnnotationMutationInFlight)
                 .accessibilityIdentifier("scarecrow.annotation-pane.category")
+
+                if let selected {
+                    Text("\(selected.categoryTitle) • \(formatElapsed(selected.elapsed))")
+                        .font(ScarecrowDesign.Typography.eyebrow)
+                        .foregroundStyle(Color.scarecrowTextSecondary)
+                        .accessibilityIdentifier("scarecrow.annotation-pane.metadata")
+                } else {
+                    Text("New \(category.title.lowercased()) item")
+                        .font(ScarecrowDesign.Typography.eyebrow)
+                        .foregroundStyle(Color.scarecrowTextSecondary)
+                        .accessibilityIdentifier("scarecrow.annotation-pane.metadata")
+                }
+
                 Spacer()
+
+                if selected != nil {
+                    Button {
+                        beginNewAnnotation(category)
+                    } label: {
+                        Text("New")
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)
+                    .accessibilityLabel("New annotation")
+                    .accessibilityIdentifier("scarecrow.annotation-pane.add")
+                }
+
                 Button("Close") { annotationPane.close() }
                     .buttonStyle(.plain)
                     .disabled(model.isAnnotationMutationInFlight)
@@ -5729,12 +6114,14 @@ public struct ScarecrowMacContentView: View {
             Text(category.purpose)
                 .font(ScarecrowDesign.Typography.body)
                 .foregroundStyle(Color.scarecrowTextSecondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("scarecrow.annotation-pane.guidance")
             if let hint = category.formatHint {
                 Text(hint)
                     .font(.callout.monospaced())
                     .foregroundStyle(Color.scarecrowTextSecondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("scarecrow.annotation-pane.formatHint")
             }
@@ -5747,8 +6134,15 @@ public struct ScarecrowMacContentView: View {
                 HStack {
                     Text(notice).font(.callout)
                     Spacer()
+                    if notice.hasPrefix("Recalled from"), !model.speakerHints.isEmpty {
+                        Button("Use recalled names") { annotationDraft = model.speakerHints }
+                            .buttonStyle(.plain)
+                            .disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)
+                            .accessibilityIdentifier("scarecrow.speaker-recall.use")
+                    }
                     Button("Dismiss") { model.speakerRecallNotice = nil }
                         .buttonStyle(.plain)
+                        .disabled(model.isAnnotationMutationInFlight)
                         .accessibilityIdentifier("scarecrow.speaker-recall.dismiss")
                 }
                 .padding(8)
@@ -5764,7 +6158,7 @@ public struct ScarecrowMacContentView: View {
             } else {
                 TextEditor(text: $annotationDraft)
                     .font(ScarecrowDesign.Typography.body)
-                    .frame(minHeight: 180)
+                    .frame(minHeight: 70, maxHeight: 140)
                     .overlay(alignment: .topLeading) {
                         if isEmpty {
                             Text(category.prompt)
@@ -5779,17 +6173,6 @@ public struct ScarecrowMacContentView: View {
                     .accessibilityLabel("\(category.title) editor")
                     .accessibilityIdentifier("scarecrow.annotation-pane.editor")
             }
-            if let selected {
-                Text("\(selected.categoryTitle) • \(formatElapsed(selected.elapsed))")
-                    .font(.callout)
-                    .foregroundStyle(Color.scarecrowTextSecondary)
-                    .accessibilityIdentifier("scarecrow.annotation-pane.metadata")
-            } else {
-                Text("New \(category.title.lowercased()) item")
-                    .font(.callout)
-                    .foregroundStyle(Color.scarecrowTextSecondary)
-                    .accessibilityIdentifier("scarecrow.annotation-pane.metadata")
-            }
             if let notice = model.annotationNotice, model.annotationNoticeIsError {
                 annotationStatusNotice(notice, isError: true)
                     .accessibilityIdentifier("scarecrow.annotation-pane.error")
@@ -5803,7 +6186,6 @@ public struct ScarecrowMacContentView: View {
                 }
                 .accessibilityIdentifier("scarecrow.annotation-pane.progress")
             }
-            Spacer(minLength: 0)
             HStack {
                 if category == .speakers && model.supportsSpeakerRecall {
                     Button("Recall") { model.recallSpeakers() }
@@ -5830,7 +6212,7 @@ public struct ScarecrowMacContentView: View {
             }
         }
         .padding(16)
-        .frame(maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
         .accessibilityIdentifier("scarecrow.annotation-pane.detail")
     }
 
@@ -5849,11 +6231,7 @@ public struct ScarecrowMacContentView: View {
         let reopeningDraft = annotationPane.selectedCategory == nil && draftCategory == category
         annotationPane.open(category)
         guard !reopeningDraft else { return }
-        if let annotation = model.savedAnnotations.last(where: { $0.command == category.command }) {
-            selectAnnotation(annotation)
-        } else {
-            beginNewAnnotation(category)
-        }
+        beginNewAnnotation(category)
     }
 
     private func beginNewAnnotation(_ category: ScarecrowMacAnnotationCategory? = nil) {

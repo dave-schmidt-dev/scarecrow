@@ -1277,9 +1277,14 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert "model.annotationNotice" in capture_screen
     assert "annotationStatusNotice" in capture_screen
     assert ".frame(maxHeight: .infinity)" in capture_screen
-    assert capture_screen.index("captureUtilityStrip") < capture_screen.index(
-        "transcript"
-    )
+    workspace = capture_screen[
+        capture_screen.index("private var captureWorkspace") : capture_screen.index(
+            "private var captureControlRow"
+        )
+    ]
+    controls = capture_screen[capture_screen.index("private var captureControlRow") :]
+    assert workspace.index("captureControlRow") < workspace.index("transcript")
+    assert "captureUtilityStrip" in controls
     assert "private var recorderStatusCard" not in content_view
     settings_screen = content_view[
         content_view.index("private var settingsScreen") : content_view.index(
@@ -1308,7 +1313,7 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert "ScrollViewReader" in transcript_view
     assert "ScrollView" in transcript_view
     assert '.id("scarecrow.mac.liveTranscript.bottom")' in transcript_view
-    assert ".onChange(of: model.transcriptLines.count)" in transcript_view
+    assert ".onChange(of: model.transcriptAppendRevision)" in transcript_view
     assert (
         'proxy.scrollTo("scarecrow.mac.liveTranscript.bottom", anchor: .bottom)'
         in transcript_view
@@ -1336,7 +1341,7 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
         assert '"annotation-\\(category.rawValue)"' in utility_strip
     level_gauge = content_view[
         content_view.index("private func levelGauge") : content_view.index(
-            "private var annotationPaneView"
+            "private func inlineAnnotationEditor"
         )
     ]
     # 2026-09-18: the 10pt vertical sliver read as a rendering artifact at Mac
@@ -1361,7 +1366,7 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert ".accessibilityValue(" in level_gauge
 
     editor = content_view[
-        content_view.index("private var annotationPaneView") : content_view.index(
+        content_view.index("private func inlineAnnotationEditor") : content_view.index(
             "private func formatElapsed"
         )
     ]
@@ -1370,7 +1375,6 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
         'Button("Delete", role: .destructive)',
         '"Flag This Moment" : "Save"',
         "TextEditor",
-        "List(selection: $selectedAnnotationID)",
     ):
         assert required in editor
     for command in (
@@ -1379,6 +1383,17 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
         "model.deleteAnnotation(annotation)",
     ):
         assert command in editor
+
+    # The speakers syntax remains instructional only. An empty draft is never
+    # seeded with the example and therefore cannot appear as a saved item.
+    speakers = mac[
+        mac.index("public enum ScarecrowMacAnnotationCategory") : mac.index(
+            "public struct ScarecrowMacAnnotationPaneState"
+        )
+    ]
+    assert 'return "Example: mic:Dave sys:Mike,Justin' in speakers
+    assert 'return "Add speaker names…"' in speakers
+    assert speakers.count("mic:Dave sys:Mike,Justin") == 1
 
     recovery = content_view[
         content_view.index("private var recorderRecovery") : content_view.index(

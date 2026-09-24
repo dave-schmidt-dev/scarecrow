@@ -104,6 +104,19 @@ class BatchSpeechProfile:
     accepted: bool
 
 
+@dataclass(frozen=True, slots=True)
+class BatchMicDrainEnergySummary:
+    """Content-free measurements for one silence-bounded mic drain."""
+
+    chunk_count: int
+    mean_adjusted_energy: float
+    max_adjusted_energy: float
+    below_silence_fraction: float
+    longest_below_silence_ms: float
+    primary_speech_fraction: float
+    low_floor_fraction: float
+
+
 class BatchGatePolicy:
     """Evaluate VAD and absolute-energy gates without owning capture state."""
 
@@ -150,6 +163,42 @@ class BatchGatePolicy:
         return profile, low_ratio, high_rescue
 
     @staticmethod
+    def mic_drain_energy_summary(
+        energies: list[float], *, threshold: float, window_seconds: float
+    ) -> BatchMicDrainEnergySummary:
+        """Summarize adjusted VAD energies without retaining audio content."""
+        chunk_count = len(energies)
+        if not chunk_count:
+            return BatchMicDrainEnergySummary(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+        below = [energy < threshold for energy in energies]
+        longest_run = 0
+        current_run = 0
+        for is_below in below:
+            if is_below:
+                current_run += 1
+                longest_run = max(longest_run, current_run)
+            else:
+                current_run = 0
+        primary_floor = threshold * 0.5
+        low_floor = threshold * 0.15
+        return BatchMicDrainEnergySummary(
+            chunk_count=chunk_count,
+            mean_adjusted_energy=sum(energies) / chunk_count,
+            max_adjusted_energy=max(energies),
+            below_silence_fraction=sum(below) / chunk_count,
+            longest_below_silence_ms=(
+                longest_run * window_seconds * 1000 / chunk_count
+            ),
+            primary_speech_fraction=(
+                sum(energy >= primary_floor for energy in energies) / chunk_count
+            ),
+            low_floor_fraction=(
+                sum(energy >= low_floor for energy in energies) / chunk_count
+            ),
+        )
+
+    @staticmethod
     def absolute_floor_accepts(
         energies: list[float], floor: float, *, preserve_below_floor: bool = False
     ) -> bool:
@@ -164,6 +213,7 @@ __all__ = [
     "BatchCircuitBreakerPolicy",
     "BatchDrainPolicyMixin",
     "BatchGatePolicy",
+    "BatchMicDrainEnergySummary",
     "BatchSpeechProfile",
     "BatchWindowPolicy",
 ]
@@ -508,6 +558,7 @@ class BatchDrainPolicyMixin:
         audio, chunk_energies = result
         if len(audio) == 0:
             return False
+        drained_audio = audio
 
         # Speech-frame-ratio gate: skip if too few chunks have speech, except
         # for a short burst whose mean adjusted energy clears the same absolute
@@ -546,6 +597,9 @@ class BatchDrainPolicyMixin:
             if not profile.accepted and not high_energy_burst_rescue:
                 low_speech_ratio = cfg.VAD_MIN_SPEECH_RATIO * 2
                 if low_ratio < low_speech_ratio:
+                    self._log_mic_drain_diagnostics(
+                        mic, drained_audio, chunk_energies, gate_branch="suppressed"
+                    )
                     log.debug(
                         "Skipping low-speech buffer (%.0f%% < %.0f%%)",
                         speech_ratio * 100,
@@ -560,6 +614,19 @@ class BatchDrainPolicyMixin:
                     self._batch_window_start = elapsed
                     return True
 
+                pending_low_floor_streak = (
+                    self._low_floor_streak + 1 < cfg.VAD_LOW_FLOOR_STREAK
+                )
+                self._log_mic_drain_diagnostics(
+                    mic,
+                    drained_audio,
+                    chunk_energies,
+                    gate_branch=(
+                        "pending_low_floor_streak"
+                        if pending_low_floor_streak
+                        else "submitted"
+                    ),
+                )
                 if self._low_floor_streak == 0:
                     # First qualifying drain of a new streak: capture the
                     # window-start BEFORE it advances, mirroring
@@ -628,6 +695,9 @@ class BatchDrainPolicyMixin:
         )
         pending = self._take_low_floor_pending()
         if pending is not None:
+            self._log_mic_drain_diagnostics(
+                mic, drained_audio, chunk_energies, gate_branch="submitted"
+            )
             pending_audio, pending_elapsed = pending
             audio = (
                 np.concatenate([pending_audio, audio])
@@ -638,15 +708,56 @@ class BatchDrainPolicyMixin:
             self._batch_window_start = elapsed
             self._submit_drain("mic", audio, batch_elapsed, allow_busy=allow_busy)
         elif audio is not None and len(audio) > 0:
+            self._log_mic_drain_diagnostics(
+                mic, drained_audio, chunk_energies, gate_branch="submitted"
+            )
             batch_elapsed = self._batch_window_start
             self._batch_window_start = elapsed
             self._submit_drain("mic", audio, batch_elapsed, allow_busy=allow_busy)
         elif audio is None:
+            self._log_mic_drain_diagnostics(
+                mic, drained_audio, chunk_energies, gate_branch="suppressed"
+            )
             # The abs-floor gate rejected a destructively drained window.
             # Pending low-floor audio was handled above; this increment
             # cannot be merged later, so the next batch starts here.
             self._batch_window_start = elapsed
         return True
+
+    def _log_mic_drain_diagnostics(
+        self,
+        mic: AudioRecorder,
+        audio: np.ndarray,
+        energies: list[float],
+        *,
+        gate_branch: str,
+    ) -> None:
+        """Emit one content-free numeric record for a completed mic drain."""
+        cfg = self._bindings.cfg
+        sample_rate = cfg.SAMPLE_RATE
+        window_seconds = len(audio) / sample_rate if sample_rate > 0 else 0.0
+        summary = self._gate_policy.mic_drain_energy_summary(
+            energies,
+            threshold=cfg.VAD_SILENCE_THRESHOLD,
+            window_seconds=window_seconds,
+        )
+        source_class = "aec" if type(mic).__name__ == "EchoCancelledCapture" else "raw"
+        log.debug(
+            "mic_vad_drain source=%s window_s=%.3f energy_chunks=%d "
+            "mean_adjusted_energy=%.6f max_adjusted_energy=%.6f "
+            "below_silence_fraction=%.3f longest_below_silence_ms=%.1f "
+            "primary_speech_fraction=%.3f low_floor_fraction=%.3f gate=%s",
+            source_class,
+            window_seconds,
+            summary.chunk_count,
+            summary.mean_adjusted_energy,
+            summary.max_adjusted_energy,
+            summary.below_silence_fraction,
+            summary.longest_below_silence_ms,
+            summary.primary_speech_fraction,
+            summary.low_floor_fraction,
+            gate_branch,
+        )
 
     def _clear_low_floor_accumulator(self) -> None:
         """Discard any in-progress low-floor rescue streak (mic-only).

@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Scarecrow · Metadata entry alternatives</title>
+  <style>
+    :root { color-scheme: dark; --bg:#1a1511; --surface:#221c16; --raised:#2a221b; --line:#34302b; --text:#f5ede0; --muted:#b5ada3; --quiet:#8a837b; --accent:#daa520; --recording:#d46a53; --success:#8cb055; --danger:#e08872; --ink:#100d0a; --radius:10px; }
+    * { box-sizing:border-box; }
+    body { margin:0; min-width:320px; background:var(--bg); color:var(--text); font:14px/1.42 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+    button,input,textarea { font:inherit; }
+    button { cursor:pointer; }
+    button:focus-visible,input:focus-visible,textarea:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+    .mono,.eyebrow,.stamp,.meter-label,.count,.key { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+    .app { min-height:100vh; display:grid; grid-template-columns:74px minmax(0,1fr); }
+    .rail { border-right:1px solid var(--line); background:#1d1813; display:flex; flex-direction:column; align-items:center; padding:16px 8px; gap:12px; }
+    .mark { width:42px;height:42px; border:1px solid #53452c; border-radius:12px; display:grid; place-items:center; color:var(--accent); font-size:20px; font-weight:800; margin-bottom:12px; }
+    .rail button { width:48px;height:48px;border:1px solid transparent;border-radius:9px;background:transparent;color:var(--muted);font-size:19px; }
+    .rail button.active { color:var(--accent); background:var(--surface); border-color:var(--line); }
+    .rail .spacer { flex:1; }
+    .workspace { min-width:0; padding:20px clamp(16px,2.5vw,32px) 22px; overflow:hidden; }
+    .topline { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; margin:0 auto 16px; max-width:1420px; }
+    h1 { margin:0; font-size:clamp(19px,2.1vw,26px); letter-spacing:-.025em; }
+    .eyebrow { color:var(--accent); text-transform:uppercase; font-size:10px; letter-spacing:.09em; font-weight:750; margin:0 0 5px; }
+    .subtle { margin:4px 0 0;color:var(--muted);font-size:13px; }
+    .session-pill { border:1px solid var(--line); background:var(--surface); border-radius:999px; padding:7px 10px; color:var(--muted); white-space:nowrap; font-size:12px; }
+    .option-tabs { display:flex; gap:6px; align-items:stretch; max-width:1420px; margin:0 auto 16px; }
+    .option-tab { min-width:0; flex:1; text-align:left; padding:9px 12px; color:var(--muted); border:1px solid var(--line); background:var(--surface); border-radius:9px; }
+    .option-tab.active { color:var(--text); border-color:#745c26; background:#2b2419; box-shadow:inset 0 0 0 1px rgba(218,165,32,.14); }
+    .option-tab b { display:block; font-size:13px; }
+    .option-tab small { display:block; overflow:hidden;text-overflow:ellipsis;white-space:nowrap; font-size:11px; margin-top:2px; color:inherit; opacity:.82; }
+    .rec { color:var(--accent); font:700 10px ui-monospace,monospace; margin-left:5px; }
+    .tradeoff { max-width:1420px; margin:0 auto 16px; border-left:2px solid var(--accent); padding:5px 10px; color:var(--muted); font-size:12px; }
+    .capture { max-width:1420px; margin:auto; height:calc(100vh - 250px); min-height:470px; display:grid; grid-template-rows:auto minmax(0,1fr); border:1px solid var(--line); background:var(--surface); border-radius:12px; overflow:hidden; }
+    .controlbar { display:flex; align-items:center; gap:16px; padding:12px 16px; border-bottom:1px solid var(--line); min-width:0; }
+    .record { width:38px;height:38px; flex:0 0 auto; display:grid;place-items:center;border:0;border-radius:50%;color:#fff;background:var(--recording);box-shadow:0 0 0 4px rgba(212,106,83,.13); }
+    .record-dot { width:10px;height:10px;border-radius:50%;background:currentColor; }
+    .recording-state { min-width:104px; }
+    .recording-state strong { font:700 12px ui-monospace,monospace; color:var(--recording);letter-spacing:.055em; }
+    .recording-state span { display:block; font-size:11px;color:var(--muted); }
+    .meters { display:flex;align-items:center;gap:12px;flex:1;min-width:160px; }
+    .meter { display:grid;grid-template-columns:28px minmax(42px,1fr);align-items:center;gap:7px; min-width:90px; flex:1; }
+    .meter-label { color:var(--quiet);font-size:10px; }
+    .meterbar { height:6px;background:#16120f;border-radius:99px;overflow:hidden; }
+    .meterbar i { display:block;height:100%;border-radius:inherit;background:var(--success); }
+    .meter.system i { background:var(--accent); }
+    .elapsed { color:var(--text);font:650 14px ui-monospace,monospace;white-space:nowrap; }
+    .capture-body { min-height:0; display:grid; grid-template-columns:minmax(0,1fr); }
+    .transcript { min-width:0; min-height:0; padding:18px 20px 24px; overflow:auto; }
+    .section-head { display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:12px; }
+    .section-head h2 { margin:0;font-size:14px;letter-spacing:-.01em; }
+    .count { color:var(--quiet);font-size:11px; }
+    .live { color:var(--success); font:700 10px ui-monospace,monospace;letter-spacing:.08em; }
+    .transcript-row { position:relative; padding:11px 9px 11px 66px; border-radius:8px; border:1px solid transparent; }
+    .transcript-row:hover { background:#261f19; border-color:#3c3329; }
+    .transcript-row .time { position:absolute;left:9px;top:12px;color:var(--quiet);font:11px ui-monospace,monospace; }
+    .transcript-row p { margin:0; max-width:790px; }
+    .source { display:inline-block; min-width:31px; margin-right:6px; color:var(--muted);font:700 10px ui-monospace,monospace; }
+    .row-add { display:none; position:absolute;right:8px;top:8px; color:var(--accent);background:#302619;border:1px solid #624f27;border-radius:6px;padding:4px 7px;font-size:11px; }
+    .transcript-row:hover .row-add { display:block; }
+    .markers-inline { display:flex;gap:6px;flex-wrap:wrap;margin:5px 0 0 66px; }
+    .marker { display:inline-flex;align-items:center;gap:5px;border:1px solid #55452a;background:#2b2419;border-radius:999px;color:#e5d6b5;padding:3px 7px;font-size:11px; }
+    .marker.task { border-color:#4b6234;background:#222a1b; }
+    .marker button { border:0;padding:0;background:transparent;color:var(--muted);font-size:13px;line-height:1; }
+    .empty-note { margin:14px 0;padding:11px 12px;border:1px dashed #4b4137;border-radius:8px;color:var(--muted);font-size:12px; }
+    .button { border:1px solid var(--line); background:var(--raised); color:var(--text); border-radius:7px; min-height:34px; padding:7px 10px; font-weight:620; font-size:12px; }
+    .button:hover { border-color:#665432; }
+    .button.primary { background:var(--accent);border-color:var(--accent);color:var(--ink); }
+    .button.ghost { background:transparent;color:var(--muted); }
+    .button.danger { color:var(--danger); }
+    .quickbar { display:flex;gap:7px;align-items:center;flex-wrap:wrap;padding:10px 0 2px; }
+    .quickbar .button { color:var(--muted); }
+    .quickbar .button.active { color:var(--accent);border-color:#705d2d;background:#2d261b; }
+    .option-a .transcript { display:flex;flex-direction:column;overflow:hidden; }
+    .transcript-feed { flex:1;min-height:110px;overflow:auto; }
+    .inline-entry { flex:0 0 auto;border-top:1px solid var(--line);padding-top:5px; }
+    .option-a .inline-entry .composer { margin-top:6px;padding:10px; }
+    .option-a .inline-entry .category-tabs { display:none; }
+    .option-a .inline-entry textarea { min-height:46px; }
+    .composer { margin-top:12px;padding:14px;border:1px solid #5b4d32;background:#1e1914;border-radius:10px; }
+    .composer-head { display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px; }
+    .composer-head strong { font-size:13px; }
+    .status-line { color:var(--muted);font-size:11px; }
+    .form-grid { display:grid;gap:10px; }
+    .field label { display:block;color:var(--muted);font:700 10px ui-monospace,monospace;letter-spacing:.06em;text-transform:uppercase;margin:0 0 5px; }
+    input,textarea { width:100%;border:1px solid var(--line);background:#191511;color:var(--text);border-radius:7px;padding:8px 9px; }
+    textarea { min-height:62px;resize:vertical; }
+    input::placeholder,textarea::placeholder { color:#827a70; }
+    .speaker-fields { display:grid;grid-template-columns:1fr 1fr;gap:10px; }
+    .form-help { margin:0;color:var(--muted);font-size:11px; }
+    .form-actions { display:flex;justify-content:flex-end;gap:8px;margin-top:2px; }
+    .saved-block { margin-top:16px;border-top:1px solid var(--line);padding-top:12px; }
+    .saved-list { display:grid;gap:7px; }
+    .saved-row { display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:8px;align-items:center;padding:8px 9px;border:1px solid var(--line);border-radius:8px;background:#201a15; }
+    .kind { color:var(--accent);font:700 10px ui-monospace,monospace;letter-spacing:.06em; }
+    .kind.task { color:var(--success); }
+    .saved-row .saved-text { overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px; }
+    .saved-actions { display:flex;gap:3px; }
+    .icon-btn { border:0;background:transparent;color:var(--muted);padding:3px 5px;border-radius:4px; }
+    .icon-btn:hover { color:var(--text);background:var(--raised); }
+    .inspector-shell { display:grid;grid-template-columns:minmax(0,1fr) minmax(315px,390px);min-height:0; }
+    .inspector-shell.closed { grid-template-columns:minmax(0,1fr); }
+    .inspector { min-width:0;border-left:1px solid var(--line);background:#1d1813;display:flex;flex-direction:column; }
+    .inspector-top { padding:16px;border-bottom:1px solid var(--line); }
+    .inspector-title { display:flex;justify-content:space-between;align-items:flex-start;gap:8px; }
+    .inspector-title h2 { font-size:15px;margin:0; }
+    .category-tabs { display:flex;gap:5px;flex-wrap:wrap;margin-top:13px; }
+    .category-tabs button { padding:5px 7px;border-radius:6px;border:1px solid transparent;background:transparent;color:var(--muted);font-size:11px; }
+    .category-tabs button.active { color:var(--text);background:var(--raised);border-color:var(--line); }
+    .draft-pane { padding:16px;overflow:auto;flex:1; }
+    .draft-title { margin:0 0 4px;font-size:13px; }
+    .draft-note { margin:0 0 14px;color:var(--muted);font-size:11px; }
+    .inspector-footer { position:sticky;bottom:0;padding:12px 16px;border-top:1px solid var(--line);background:#211b16;display:flex;justify-content:space-between;gap:8px; }
+    .inspector:not(.open) { display:none; }
+    .open-inspector { display:inline-flex; }
+    .timeline { position:relative; }
+    .timeline .transcript-row { padding-left:79px; }
+    .timeline .transcript-row .time { left:21px; }
+    .timeline .transcript-row:before,.timeline-note:before,.timeline-draft:before { content:"";position:absolute;left:51px;top:0;bottom:0;width:1px;background:#41372d; }
+    .timeline .transcript-row:after { content:"";position:absolute;left:46px;top:16px;width:9px;height:9px;background:var(--surface);border:2px solid #6e5b34;border-radius:50%; }
+    .timeline-note,.timeline-draft { position:relative;margin:0;border:1px solid transparent;padding:7px 9px 7px 79px; }
+    .timeline-note .time,.timeline-draft .time { position:absolute;left:21px;top:14px;color:var(--quiet);font:11px ui-monospace,monospace; }
+    .timeline-note:after,.timeline-draft:after { content:"";position:absolute;left:46px;top:18px;width:9px;height:9px;border-radius:50%;background:var(--accent);border:2px solid var(--accent); }
+    .timeline-note.task:after { background:var(--success);border-color:var(--success); }
+    .timeline-note-body { display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;min-width:0; }
+    .timeline-note-body strong { color:var(--accent);font:700 10px ui-monospace,monospace;letter-spacing:.06em;text-transform:uppercase; }
+    .timeline-note.task .timeline-note-body strong { color:var(--success); }
+    .timeline-note-body span { color:var(--text);font-size:12px;min-width:0;overflow-wrap:anywhere; }
+    .timeline-note.empty .timeline-note-body span { color:var(--muted);font-style:italic; }
+    .timeline-note .saved-actions { position:absolute;right:8px;top:7px;display:flex;background:var(--surface); }
+    .timeline-note { padding-right:75px;background:#2b2419;border-color:#4f422e;border-radius:7px; }
+    .timeline-note.task { background:#222a1b;border-color:#465a35; }
+    .timeline-draft .context-editor { position:static;width:100%;margin:0;box-shadow:none; }
+    .timeline-draft:after { background:var(--surface); }
+    .context-editor[hidden] { display:none; }
+    .toast { position:fixed;left:50%;bottom:18px;transform:translate(-50%,10px);z-index:10;opacity:0;pointer-events:none;padding:8px 11px;border-radius:7px;border:1px solid #566a3e;background:#252c1d;color:#d5e2c2;font-size:12px;transition:opacity .16s ease,transform .16s ease; }
+    .toast.show { opacity:1;transform:translate(-50%,0); }
+    .example { color:#998d7c; font-size:11px; }
+    .hide { display:none!important; }
+    @media (max-width:900px) { .inspector-shell { grid-template-columns:minmax(0,1fr); } .inspector { display:none;position:fixed;inset:auto 0 0 0;z-index:8;max-height:min(78vh,560px);border:1px solid var(--line);border-radius:14px 14px 0 0;box-shadow:0 -18px 45px rgba(0,0,0,.45); } .inspector.open { display:flex; } }
+    @media (max-width:680px) { .app { grid-template-columns:1fr; } .rail { min-height:57px;display:flex;flex-direction:row;justify-content:flex-start;padding:7px 12px;border-right:0;border-bottom:1px solid var(--line); } .mark { width:34px;height:34px;margin:0 5px 0 0; } .rail button { width:38px;height:38px;font-size:16px; } .rail .spacer { flex:1; } .workspace { padding:12px; } .topline { margin-bottom:12px; } .session-pill { display:none; } .option-tabs { overflow:auto;padding-bottom:2px; } .option-tab { min-width:183px; } .tradeoff { margin-bottom:12px; } .capture { height:auto;min-height:calc(100vh - 202px);border-radius:9px; } .controlbar { gap:9px;padding:10px; } .recording-state { display:none; } .meters { min-width:0;gap:7px; } .meter { grid-template-columns:23px minmax(25px,1fr);gap:4px; } .elapsed { font-size:12px; } .transcript { padding:14px 11px 20px; } .option-a .transcript { overflow:visible; } .option-a .transcript-feed { flex:none;min-height:0;overflow:visible; } .transcript-row { padding-left:54px; } .transcript-row .time { left:5px; } .transcript-row p { font-size:13px; } .row-add { display:block;opacity:.82; } .speaker-fields { grid-template-columns:1fr; } .timeline .transcript-row,.timeline-note,.timeline-draft { padding-left:64px; } .timeline .transcript-row .time,.timeline-note .time,.timeline-draft .time { left:8px; } .timeline .transcript-row:before,.timeline-note:before,.timeline-draft:before { left:42px; } .timeline .transcript-row:after,.timeline-note:after,.timeline-draft:after { left:37px; } }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <aside class="rail" aria-label="Scarecrow navigation">
+      <div class="mark" aria-label="Scarecrow">S</div>
+      <button class="active" aria-label="Capture" title="Capture">⌁</button><button aria-label="Recordings" title="Recordings">▤</button><button aria-label="Inputs" title="Inputs">◉</button>
+      <div class="spacer"></div><button aria-label="Settings" title="Settings">⚙</button>
+    </aside>
+    <main class="workspace">
+      <header class="topline"><div><p class="eyebrow">Capture · interaction study</p><h1>Metadata entry alternatives</h1><p class="subtle">One live session; shared local fixture state across every option.</p></div><div class="session-pill mono">REC-024 · 00:12:48</div></header>
+      <nav class="option-tabs" aria-label="Alternative layouts" id="optionTabs"></nav>
+      <div class="tradeoff" id="tradeoff"></div>
+      <section class="capture" id="capture" aria-label="Live capture mockup"><div class="controlbar"><button class="record" aria-label="Stop recording" title="Stop recording"><span class="record-dot"></span></button><div class="recording-state"><strong>RECORDING</strong><span>Mic + system live</span></div><div class="meters"><div class="meter"><span class="meter-label">MIC</span><div class="meterbar"><i style="width:72%"></i></div></div><div class="meter system"><span class="meter-label">SYS</span><div class="meterbar"><i style="width:46%"></i></div></div></div><span class="elapsed">00:12:48</span></div><div class="capture-body" id="view"></div></section>
+    </main>
+  </div><div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script>
+    // The one canonical fixture. Option A, B, and C render these same records and mutate only this page's memory.
+    const fixture = {
+      option: 'c', category: 'Context', editorOpen: false, editingId: null, anchor: 768,
+      draft: { text: '', mic: '', system: '' },
+      transcript: [
+        { time:'00:12:16', source:'MIC', text:'Let us keep the next review short and decide the layout before the afternoon check-in.' },
+        { time:'00:12:29', source:'SYS', text:'The shared notes will be ready for a quick read-through.' },
+        { time:'00:12:43', source:'MIC', text:'I will capture the decision and follow up with a small draft.' }
+      ],
+      annotations: [
+        { id:'ctx-1', category:'Context', text:'Design review: metadata entry alternatives.', time:736 },
+        { id:'task-1', category:'Task', text:'Review the three capture layouts.', time:763 }
+      ]
+    };
+    const options = {
+      a:{ label:'A · Inline composer', tradeoff:'A fixed editor within Capture; transcript and saved items scroll above it. It uses more vertical space while open.', recommended:false },
+      b:{ label:'B · Focused inspector', tradeoff:'A refinement of the current right pane with a fixed Save area; at narrow widths it becomes a sheet.', recommended:false },
+      c:{ label:'C · Transcript events', tradeoff:'Context and other saved metadata appear as timestamped rows between speech, like the TUI. Editing opens in that same stream.', recommended:true }
+    };
+    const categories = ['Name','Context','Task','Speakers','Notes'];
+    const esc = value => String(value ?? '').replace(/[&<>'"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
+    const formatTime = seconds => `00:${String(Math.floor(seconds / 60)).padStart(2,'0')}:${String(seconds % 60).padStart(2,'0')}`;
+    const labelFor = category => category === 'Notes' ? 'Note' : category;
+    const rowTimes = fixture.transcript.map(row => { const parts=row.time.split(':').map(Number); return parts[0]*3600+parts[1]*60+parts[2]; });
+    const currentRecords = () => fixture.annotations.slice().sort((a,b) => a.time - b.time);
+    function noteFor(category) { const requirements = { Name:'Text required · names this recording', Context:'Optional text · bare Context flags this moment', Task:'Optional text · bare Task flags this moment', Speakers:'Separate source names · no command syntax', Notes:'Text required · visible session note' }; return requirements[category]; }
+    function draftFields() {
+      const cat = fixture.category, draft = fixture.draft;
+      if (cat === 'Speakers') return `<div class="speaker-fields"><div class="field"><label for="micName">Mic name</label><input id="micName" data-draft="mic" value="${esc(draft.mic)}" placeholder="e.g. Avery"></div><div class="field"><label for="systemName">System name</label><input id="systemName" data-draft="system" value="${esc(draft.system)}" placeholder="e.g. Guest"></div></div><p class="form-help">Separate fields describe each audio source. They are <span class="example">examples</span> until saved.</p>`;
+      const placeholder = cat === 'Name' ? 'e.g. Weekly design review' : cat === 'Context' ? 'Optional background for this moment' : cat === 'Task' ? 'Optional task for this moment' : 'Write a brief note';
+      return `<div class="field"><label for="draftText">${esc(labelFor(cat))}</label><textarea id="draftText" data-draft="text" placeholder="${esc(placeholder)}">${esc(draft.text)}</textarea></div><p class="form-help">${esc(noteFor(cat))}</p>`;
+    }
+    function categoryTabs() { return `<div class="category-tabs" role="tablist" aria-label="Annotation category">${categories.map(cat => `<button type="button" role="tab" aria-selected="${cat===fixture.category}" class="${cat===fixture.category?'active':''}" data-category="${cat}">${esc(cat)}</button>`).join('')}</div>`; }
+    function composer(title='Draft annotation', compact=false) { return `<section class="composer ${compact?'context-editor':''}" ${fixture.editorOpen?'':'hidden'} aria-label="${esc(title)}"><div class="composer-head"><div><strong>${esc(title)}</strong><div class="status-line">${fixture.editingId ? 'Editing saved annotation' : `At ${formatTime(fixture.anchor)} · unsaved draft`}</div></div><button class="icon-btn" data-action="close" title="Close editor" aria-label="Close editor">×</button></div>${categoryTabs()}<div class="form-grid">${draftFields()}<div class="form-actions"><button class="button ghost" data-action="clear">Clear</button><button class="button primary" data-action="save">${fixture.editingId ? 'Update' : 'Save'} ${esc(labelFor(fixture.category))}</button></div></div></section>`; }
+    function savedRows({limit = Infinity, timeline = false} = {}) { const records = currentRecords(); if (!records.length) return `<p class="empty-note">No saved annotations yet. <span class="example">Category examples are not saved items.</span></p>`; return `<div class="saved-list">${records.slice(0,limit).map(item => `<div class="saved-row" data-fixture-id="${esc(item.id)}"><span class="kind ${item.category==='Task'?'task':''}">${esc(item.category.toUpperCase())}</span><span class="saved-text">${item.text ? esc(item.text) : '<em>Moment flagged</em>'}</span><div class="saved-actions"><button class="icon-btn" data-action="edit" data-id="${esc(item.id)}" title="Edit ${esc(item.category)}" aria-label="Edit ${esc(item.category)}">✎</button><button class="icon-btn" data-action="delete" data-id="${esc(item.id)}" title="Delete ${esc(item.category)}" aria-label="Delete ${esc(item.category)}">×</button></div></div>`).join('')}</div>`; }
+    function speechRow(row, seconds) { return `<article class="transcript-row"><span class="time">${esc(row.time)}</span><p><span class="source">${esc(row.source)}</span>${esc(row.text)}</p><button class="row-add" data-action="open-at" data-time="${seconds}">+ Add here</button></article>`; }
+    function transcriptRows() { return fixture.transcript.map((row,index) => speechRow(row,rowTimes[index])).join(''); }
+    function annotationRow(item) { return `<article class="timeline-note ${item.category==='Task'?'task':''} ${item.text?'':'empty'}" data-fixture-id="${esc(item.id)}"><span class="time">${formatTime(item.time)}</span><div class="timeline-note-body"><strong>${esc(item.category)}</strong><span>${item.text ? esc(item.text) : 'Moment flagged'}</span></div><div class="saved-actions"><button class="icon-btn" data-action="edit" data-id="${esc(item.id)}" title="Edit ${esc(item.category)}" aria-label="Edit ${esc(item.category)}">✎</button><button class="icon-btn" data-action="delete" data-id="${esc(item.id)}" title="Delete ${esc(item.category)}" aria-label="Delete ${esc(item.category)}">×</button></div></article>`; }
+    function timelineRows() { const entries = fixture.transcript.map((row,index) => ({kind:'speech',time:rowTimes[index],order:index,row})); fixture.annotations.forEach((item,index) => entries.push({kind:'annotation',time:item.time,order:index,item})); if(fixture.editorOpen) entries.push({kind:'draft',time:fixture.anchor,order:0}); const rank={speech:0,annotation:1,draft:2}; entries.sort((a,b) => a.time-b.time || rank[a.kind]-rank[b.kind] || a.order-b.order); return entries.map(entry => entry.kind==='speech' ? speechRow(entry.row,entry.time) : entry.kind==='annotation' ? annotationRow(entry.item) : `<div class="timeline-draft"><span class="time">${formatTime(entry.time)}</span>${composer(fixture.editingId?'Edit annotation':'New annotation',true)}</div>`).join(''); }
+    function renderA() { return `<div class="transcript"><div class="transcript-feed"><div class="section-head"><h2>Live transcript <span class="live">● LIVE</span></h2><span class="count">${fixture.annotations.length} saved</span></div>${transcriptRows()}<section class="saved-block"><div class="section-head"><h2>Saved annotations</h2><span class="count">Only saved items appear here</span></div>${savedRows()}</section></div><div class="inline-entry"><div class="quickbar"><span class="count">Add at ${formatTime(fixture.anchor)}</span>${categories.map(cat=>`<button class="button ${cat===fixture.category?'active':''}" data-category="${cat}">+ ${esc(cat)}</button>`).join('')}</div>${fixture.editorOpen ? composer('Quick annotation') : `<button class="button primary" data-action="open">+ Add annotation</button>`}</div></div>`; }
+    function renderB() { return `<div class="inspector-shell ${fixture.editorOpen?'':'closed'}"><div class="transcript"><div class="section-head"><h2>Live transcript <span class="live">● LIVE</span></h2><button class="button open-inspector ${fixture.editorOpen?'hide':''}" data-action="open">Open workspace</button></div>${transcriptRows()}<section class="saved-block"><div class="section-head"><h2>Saved annotations</h2><span class="count">${fixture.annotations.length} saved</span></div>${savedRows()}</section></div><aside class="inspector ${fixture.editorOpen?'open':''}" aria-label="Annotation workspace"><div class="inspector-top"><div class="inspector-title"><div><p class="eyebrow">Annotation workspace</p><h2>Metadata at ${formatTime(fixture.anchor)}</h2></div><button class="icon-btn" data-action="close" aria-label="Close workspace">×</button></div>${categoryTabs()}</div><div class="draft-pane"><h3 class="draft-title">${fixture.editingId?'Edit saved annotation':'New draft'}</h3><p class="draft-note">${esc(noteFor(fixture.category))}</p><div class="form-grid">${draftFields()}</div></div><footer class="inspector-footer"><button class="button ghost" data-action="clear">Clear draft</button><button class="button primary" data-action="save">${fixture.editingId?'Update':'Save'} ${esc(labelFor(fixture.category))}</button></footer></aside></div>`; }
+    function renderC() { return `<div class="transcript timeline"><div class="section-head"><div><h2>Live transcript <span class="live">● LIVE</span></h2><div class="status-line">Speech and saved metadata share one time-ordered stream · ${fixture.annotations.length} saved</div></div><button class="button primary" data-action="open-at" data-time="768">+ Add now</button></div>${timelineRows()}</div>`; }
+    function render() { document.getElementById('optionTabs').innerHTML = Object.entries(options).map(([id,opt]) => `<button class="option-tab ${fixture.option===id?'active':''}" data-option="${id}"><b>${esc(opt.label)} ${opt.recommended?'<span class="rec">RECOMMENDED</span>':''}</b><small>${esc(opt.tradeoff)}</small></button>`).join(''); document.getElementById('tradeoff').textContent = options[fixture.option].tradeoff; const capture = document.getElementById('capture'); capture.className = `capture option-${fixture.option}`; document.getElementById('view').innerHTML = fixture.option==='a' ? renderA() : fixture.option==='b' ? renderB() : renderC(); }
+    function showToast(message) { const el=document.getElementById('toast');el.textContent=message;el.classList.add('show');clearTimeout(showToast.timer);showToast.timer=setTimeout(()=>el.classList.remove('show'),1800); }
+    function resetDraft() { fixture.draft={text:'',mic:'',system:''};fixture.editingId=null; }
+    function switchCategory(category) { fixture.category=category; resetDraft(); fixture.editorOpen=true; }
+    function save() { const cat=fixture.category, text=fixture.draft.text.trim(), mic=fixture.draft.mic.trim(), system=fixture.draft.system.trim(); if ((cat==='Name'||cat==='Notes')&&!text) return showToast(`${labelFor(cat)} needs text before saving.`); if(cat==='Speakers'&&!mic&&!system) return showToast('Add a Mic or System name before saving.'); const value=cat==='Speakers' ? [mic&&`Mic: ${mic}`,system&&`System: ${system}`].filter(Boolean).join(' · ') : text; const record={ id:fixture.editingId||`${cat.toLowerCase()}-${Date.now()}`,category:cat,text:value,time:fixture.anchor }; if(fixture.editingId) { const index=fixture.annotations.findIndex(item=>item.id===fixture.editingId); if(index>=0) fixture.annotations[index]=record; showToast(`${cat} updated in the shared fixture.`); } else { fixture.annotations.push(record); showToast(`${cat} saved at ${formatTime(fixture.anchor)}.`); } resetDraft(); fixture.editorOpen=fixture.option!=='c'; render(); }
+    document.addEventListener('click', event => { const btn=event.target.closest('button');if(!btn)return; if(btn.dataset.option){fixture.option=btn.dataset.option;fixture.editorOpen=fixture.option!=='c';render();return;} if(btn.dataset.category){switchCategory(btn.dataset.category);render();return;} const action=btn.dataset.action;if(!action)return; if(action==='open-at'){fixture.anchor=Number(btn.dataset.time);fixture.editorOpen=true;fixture.editingId=null;resetDraft();render();} if(action==='open'){fixture.editorOpen=true;render();} if(action==='close'){fixture.editorOpen=false;fixture.editingId=null;resetDraft();render();} if(action==='clear'){resetDraft();render();showToast('Draft cleared.');} if(action==='save')save(); if(action==='edit'){const item=fixture.annotations.find(x=>x.id===btn.dataset.id);if(!item)return;fixture.editingId=item.id;fixture.category=item.category;fixture.anchor=item.time;if(item.category==='Speakers'){const parts=item.text.split(' · ');fixture.draft={text:'',mic:(parts.find(x=>x.startsWith('Mic: '))||'').replace('Mic: ',''),system:(parts.find(x=>x.startsWith('System: '))||'').replace('System: ','')};}else fixture.draft={text:item.text,mic:'',system:''};fixture.editorOpen=true;render();} if(action==='delete'){const item=fixture.annotations.find(x=>x.id===btn.dataset.id);fixture.annotations=fixture.annotations.filter(x=>x.id!==btn.dataset.id);if(fixture.editingId===btn.dataset.id)resetDraft();render();showToast(`${item?.category||'Annotation'} deleted from the shared fixture.`);} });
+    document.addEventListener('input', event => { if(event.target.dataset.draft) fixture.draft[event.target.dataset.draft]=event.target.value; });
+    render();
+  </script>
+</body>
+</html>

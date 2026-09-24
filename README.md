@@ -482,10 +482,14 @@ Scarecrow mark and product name lead, destinations stay centered, and recorder
 state remains visible at the trailing edge. Capture is
 transcript-first: idle shows telemetry and Name / Context / Task / Speakers /
 Notes with a prominent 92-point Start that collapses to a 64-point active
-control. Those annotation controls open a persistent right-side workspace for
-the current session: select an item from its list, edit it in the larger detail
-area, add another item, or delete the selected item without obscuring the
-transcript. The always-visible timer, word-count, and metadata labels use
+control. Those annotation controls dock an editor beneath the scrolling live
+transcript, so incoming speech never moves the input. Saved items appear as
+slim timestamped rows within the transcript;
+select a row to edit or delete it. The sidebar keeps its chosen width while
+the editor is open. The transcript follows new lines even after old rows leave
+its bounded memory window, while a manual scroll holds the reader's position.
+The Active mic label waits for fresh recorder inventory after a reconnect.
+The always-visible timer, word-count, and metadata labels use
 scalable semantic type. The two capture meters are segmented ladders led by a
 microphone and a speaker symbol rather than the words Mic and System, stacked
 over one another with the elapsed time and word count beside them; unlit
@@ -571,14 +575,14 @@ speaker recall, and the pending recording name. Editing preserves the original
 creation timestamp and source, while deleting removes the item from those
 derived views without erasing its audit history. Legacy notes without IDs remain
 readable and are intentionally immutable. While a create, edit, or delete is
-waiting for recorder acknowledgement, the pane shows Saving, Updating, or
+waiting for recorder acknowledgement, the inline editor shows Saving, Updating, or
 Deleting progress and disables annotation mutations so one click produces one
 append-only operation.
 
 When no recording is active, an annotation utility shows a `Start a recording`
-alert explaining that annotations attach to the active recording; the pane
-stays closed. Entering processing also closes an open pane. Recording and paused
-states keep the annotation workspace available.
+alert explaining that annotations attach to the active recording; the editor
+stays closed. Entering processing also closes an open editor. Recording and paused
+states keep the inline editor available.
 
 Each Recordings row leads with the session's own date and time; the canonical
 folder name stays below it in muted monospace, because that name is the session
@@ -772,7 +776,7 @@ Detailed error output is written to `.logs/scarecrow.log`. Check this file if Sc
 
 The Mac app runs its Python half as a separate bridge process whose stderr the app discards, so it writes its own logs: `.logs/scarecrow-bridge.log` (the worker, which owns capture) and `.logs/scarecrow-bridge-supervisor.log`. They are separate files because two rotating handlers on one path race on rotation. WARNING and above are always recorded; set `SCARECROW_DEBUG=1` in the app's environment (or pass `--debug` when running the bridge directly) to add the verbose watchdog lines — a GUI launch has no command line of its own, so the environment variable is the only channel. `SCARECROW_DEBUG=1 ./scripts/build_install_mac_app.sh` forwards it to the launch, so an attended debug session still starts the app the way a Dock click does.
 
-Slow capture diagnostics in those logs identify the source and duration of buffering before STT submission, FIFO queue wait, inference, result callback/delivery, and each Pause resource stop. Active lifecycle leases that hold VAD polling are rate-limited. These records contain timing metadata only, not transcript text or audio.
+Slow capture diagnostics in those logs identify the source and duration of buffering before STT submission, FIFO queue wait, inference, result callback/delivery, and each Pause resource stop. With debug logging enabled, `mic_vad_drain` records content-free adjusted-energy and silence-run measurements for each mic drain. The Mac log records `transcript_delivery` ages at bridge receipt, model apply, and SwiftUI observation, plus bounded refused-command codes. Active lifecycle leases that hold VAD polling are rate-limited. These records contain timing plus numeric, content-free VAD measurements, not transcript text or audio.
 
 ## Architecture
 

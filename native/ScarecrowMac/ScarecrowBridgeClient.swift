@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import ScarecrowShared
 
 public enum ScarecrowBridgeConnectionState: Equatable, Sendable {
     case disconnected
@@ -1202,21 +1203,40 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
                 lastInboundAt = receivedAt
                 continue
             }
-            if try consume(frame) {
+            if try consume(frame, receivedAt: receivedAt) {
                 lastInboundAt = receivedAt
             }
         }
     }
 
     @discardableResult
-    private func consume(_ frame: Data) throws -> Bool {
+    func consume(_ frame: Data, receivedAt: Date? = nil) throws -> Bool {
         var parsed = false
         if let response = try ScarecrowBridgeFrameParser.response(from: frame) {
             _ = responseAwaiter.resolve(response)
             parsed = true
         }
         if let event = try ScarecrowBridgeFrameParser.parse(frame) {
-            onEvent?(event)
+            if event.name == "transcript" {
+                let receipt = receivedAt ?? dependencies.now()
+                let ageMs: Int
+                if let timestamp = event.timestamp {
+                    ageMs = max(0, Int((receipt.timeIntervalSince(timestamp) * 1_000).rounded()))
+                } else {
+                    ageMs = -1
+                }
+                ScarecrowLog.shared.info(
+                    ScarecrowLogCategory.bridge,
+                    "transcript_delivery stage=receipt age_ms=\(ageMs)")
+                let invokeStart = dependencies.now()
+                onEvent?(event)
+                let durationMs = max(0, Int((dependencies.now().timeIntervalSince(invokeStart) * 1_000).rounded()))
+                ScarecrowLog.shared.info(
+                    ScarecrowLogCategory.bridge,
+                    "transcript_delivery stage=callback duration_ms=\(durationMs)")
+            } else {
+                onEvent?(event)
+            }
             parsed = true
         }
         return parsed

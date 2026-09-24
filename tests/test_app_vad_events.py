@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import re
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -35,6 +37,37 @@ def _app_with_submit_observer(transcriber, observer, *, cfg=None) -> ScarecrowAp
     )
     app._preflight_check = lambda: True  # type: ignore[method-assign]
     return app
+
+
+def _assert_mic_vad_diagnostics(caplog, expected_gates: list[str]) -> None:
+    """Check one numeric, content-free diagnostic for each expected drain."""
+    diagnostics = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("mic_vad_drain ")
+    ]
+    assert len(diagnostics) == len(expected_gates)
+    for diagnostic, gate in zip(diagnostics, expected_gates, strict=True):
+        assert re.fullmatch(
+            rf"mic_vad_drain source=(?:aec|raw) window_s=\d+\.\d{{3}} "
+            rf"energy_chunks=\d+ mean_adjusted_energy=\d+\.\d{{6}} "
+            rf"max_adjusted_energy=\d+\.\d{{6}} "
+            rf"below_silence_fraction=\d+\.\d{{3}} "
+            rf"longest_below_silence_ms=\d+\.\d "
+            rf"primary_speech_fraction=\d+\.\d{{3}} "
+            rf"low_floor_fraction=\d+\.\d{{3}} gate={re.escape(gate)}",
+            diagnostic,
+        )
+        for forbidden_field in (
+            "audio=",
+            "text=",
+            "transcript=",
+            "waveform=",
+            "path=",
+            "device=",
+            "session=",
+        ):
+            assert forbidden_field not in diagnostic
 
 
 # ---------------------------------------------------------------------------
@@ -234,6 +267,40 @@ async def test_vad_poll_does_not_submit_when_there_is_nothing_to_drain(
         )
 
 
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
+async def test_mic_drain_diagnostic_is_numeric_and_content_free(
+    mock_session_cls, mock_recorder_cls, caplog
+) -> None:
+    """A successful mic drain exposes only approved numeric VAD fields."""
+    mock_recorder = _mock_recorder()
+    mock_recorder.drain_to_silence.return_value = (
+        np.zeros(16000, dtype=np.float32),
+        [0.01] * 10,
+    )
+    mock_recorder_cls.return_value = mock_recorder
+    mock_session_cls.return_value = MagicMock()
+
+    app = _app_with_submit_observer(
+        _mock_transcriber(), lambda _source, _audio, _elapsed: None
+    )
+    with caplog.at_level(logging.DEBUG, logger="scarecrow.batch_policy"):
+        async with app.run_test() as pilot:
+            app = pilot.app
+            app._start_recording()
+            if app._batch_timer is not None:
+                app._batch_timer.pause()
+            await pilot.pause()
+            app._batch.poll_drain(
+                app._runtime_capture.resource_view.mic,
+                app._runtime_capture.resource_view.system,
+                app._elapsed,
+            )
+            await pilot.pause()
+
+    _assert_mic_vad_diagnostics(caplog, ["submitted"])
+
+
 # ---------------------------------------------------------------------------
 # Speech-ratio gate: low-floor path filtering
 # ---------------------------------------------------------------------------
@@ -287,7 +354,7 @@ async def test_vad_skips_near_silent_mic_audio(
 @patch("scarecrow.capture_factories.app_recorder_factory")
 @patch("scarecrow.capture_factories.app_session_factory")
 async def test_vad_low_floor_requires_higher_speech_ratio(
-    mock_session_cls, mock_recorder_cls
+    mock_session_cls, mock_recorder_cls, caplog
 ) -> None:
     """Low-floor path requires 2x the normal speech ratio (30% not 15%).
 
@@ -314,30 +381,71 @@ async def test_vad_low_floor_requires_higher_speech_ratio(
         transcriber, lambda source, audio, elapsed: submit_calls.append(True)
     )
 
-    async with app.run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        app._start_recording()
-        if app._batch_timer is not None:
-            app._batch_timer.pause()
-        await pilot.pause(delay=0.3)
-        assert app.state is AppState.RECORDING
+    with caplog.at_level(logging.DEBUG, logger="scarecrow.batch_policy"):
+        async with app.run_test() as pilot:
+            app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+            app._start_recording()
+            if app._batch_timer is not None:
+                app._batch_timer.pause()
+            await pilot.pause()
+            assert app.state is AppState.RECORDING
 
-        app._batch.poll_drain(
-            app._runtime_capture.resource_view.mic,
-            app._runtime_capture.resource_view.system,
-            app._elapsed,
-        )
-        await pilot.pause()
+            app._batch.poll_drain(
+                app._runtime_capture.resource_view.mic,
+                app._runtime_capture.resource_view.system,
+                app._elapsed,
+            )
+            await pilot.pause()
 
         assert len(submit_calls) == 0, (
             "Low-floor path must require 2x speech ratio (30%), 20% should not pass"
         )
+        assert mock_recorder.drain_to_silence.call_count == 1
+        _assert_mic_vad_diagnostics(caplog, ["suppressed"])
+
+
+@patch("scarecrow.capture_factories.app_recorder_factory")
+@patch("scarecrow.capture_factories.app_session_factory")
+async def test_vad_absolute_energy_floor_suppression_is_diagnostic(
+    mock_session_cls, mock_recorder_cls, caplog
+) -> None:
+    """A primary-ratio pass below the absolute mean floor is diagnosed."""
+    mock_recorder = _mock_recorder()
+    mock_recorder.drain_to_silence.return_value = (
+        np.zeros(16000, dtype=np.float32),
+        [0.0016] * 10,
+    )
+    mock_recorder_cls.return_value = mock_recorder
+    mock_session_cls.return_value = MagicMock()
+
+    submit_calls: list[bool] = []
+    app = _app_with_submit_observer(
+        _mock_transcriber(), lambda _source, _audio, _elapsed: submit_calls.append(True)
+    )
+    with caplog.at_level(logging.DEBUG, logger="scarecrow.batch_policy"):
+        async with app.run_test() as pilot:
+            app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+            app._start_recording()
+            if app._batch_timer is not None:
+                app._batch_timer.pause()
+            await pilot.pause()
+
+            app._batch.poll_drain(
+                app._runtime_capture.resource_view.mic,
+                app._runtime_capture.resource_view.system,
+                app._elapsed,
+            )
+            await pilot.pause()
+
+        assert submit_calls == []
+        assert mock_recorder.drain_to_silence.call_count == 1
+        _assert_mic_vad_diagnostics(caplog, ["suppressed"])
 
 
 @patch("scarecrow.capture_factories.app_recorder_factory")
 @patch("scarecrow.capture_factories.app_session_factory")
 async def test_vad_low_floor_passes_with_sufficient_speech(
-    mock_session_cls, mock_recorder_cls
+    mock_session_cls, mock_recorder_cls, caplog
 ) -> None:
     """Low-floor path proceeds once VAD_LOW_FLOOR_STREAK consecutive drains
     qualify — a SINGLE qualifying drain no longer submits immediately
@@ -374,40 +482,43 @@ async def test_vad_low_floor_passes_with_sufficient_speech(
         lambda source, audio, elapsed: submit_calls.append(True),
         cfg=cfg,
     )
-    async with app.run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        app._start_recording()
-        if app._batch_timer is not None:
-            app._batch_timer.pause()
-        await pilot.pause(delay=0.3)
-        assert app.state is AppState.RECORDING
+    with caplog.at_level(logging.DEBUG, logger="scarecrow.batch_policy"):
+        async with app.run_test() as pilot:
+            app: ScarecrowApp = pilot.app  # type: ignore[assignment]
+            app._start_recording()
+            if app._batch_timer is not None:
+                app._batch_timer.pause()
+            await pilot.pause()
+            assert app.state is AppState.RECORDING
 
-        # First qualifying drain: accumulates only, must NOT submit yet.
-        app._batch.poll_drain(
-            app._runtime_capture.resource_view.mic,
-            app._runtime_capture.resource_view.system,
-            app._elapsed,
-        )
-        await pilot.pause()
+            # First qualifying drain: accumulates only, must NOT submit yet.
+            app._batch.poll_drain(
+                app._runtime_capture.resource_view.mic,
+                app._runtime_capture.resource_view.system,
+                app._elapsed,
+            )
+            await pilot.pause()
 
-        assert len(submit_calls) == 0, (
-            "A single low-floor-qualifying drain must not submit immediately"
-            " — it must accumulate until VAD_LOW_FLOOR_STREAK is reached"
-        )
+            assert len(submit_calls) == 0, (
+                "A single low-floor-qualifying drain must not submit immediately"
+                " — it must accumulate until VAD_LOW_FLOOR_STREAK is reached"
+            )
 
-        # Second consecutive qualifying drain completes the overridden
-        # streak (VAD_LOW_FLOOR_STREAK=2) and submits the accumulated audio.
-        app._batch.poll_drain(
-            app._runtime_capture.resource_view.mic,
-            app._runtime_capture.resource_view.system,
-            app._elapsed,
-        )
-        await pilot.pause()
+            # Second consecutive qualifying drain completes the overridden
+            # streak (VAD_LOW_FLOOR_STREAK=2) and submits the accumulated audio.
+            app._batch.poll_drain(
+                app._runtime_capture.resource_view.mic,
+                app._runtime_capture.resource_view.system,
+                app._elapsed,
+            )
+            await pilot.pause()
 
         assert len(submit_calls) == 1, (
             "Low-floor path must proceed once the streak reaches "
             "VAD_LOW_FLOOR_STREAK consecutive qualifying drains"
         )
+        assert mock_recorder.drain_to_silence.call_count == 2
+        _assert_mic_vad_diagnostics(caplog, ["pending_low_floor_streak", "submitted"])
 
 
 # ---------------------------------------------------------------------------

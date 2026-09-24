@@ -156,10 +156,16 @@ final class ScarecrowMacTests: XCTestCase {
         bridge.emitConnection(.connected)
 
         model.start()
+        bridge.emit(.init(
+            name: "capabilities", state: nil, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            capabilities: ["input_devices"]))
         await waitForPermission(on: permission)
+        await waitForCommandCount(1, on: bridge)
 
         XCTAssertEqual(permission.requestCount, 1)
         XCTAssertFalse(bridge.commands.contains { $0.name == "start" })
+        XCTAssertEqual(bridge.actionCommands.map(\.name), ["input_devices"])
         XCTAssertEqual(model.status, "Microphone access required")
         XCTAssertEqual(
             model.errorMessage,
@@ -243,6 +249,60 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertNil(model.errorMessage)
         XCTAssertEqual(model.selectedInputID, 7)
         XCTAssertEqual(model.inputDevices.first?.name, "USB Mic")
+    }
+
+    func testStartWaitsForIdleInputInventoryWithoutBusyCollision() async {
+        let bridge = FakeBridge()
+        bridge.rejectsOverlappingCommands = true
+        bridge.holdReadCommands = true
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true))
+        bridge.emitConnection(.connected)
+        bridge.beforeCommandReturns = { command in
+            switch command {
+            case "input_devices":
+                bridge.emit(.init(
+                    name: "input_devices", state: .idle, text: nil, source: nil,
+                    micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+                    inputDevices: [.init(id: 7, name: "USB Mic")], activeInputID: 7,
+                    success: true, responseCommand: "input_devices"))
+            case "start":
+                bridge.emit(.init(
+                    name: "state", state: .recording, text: nil, source: nil,
+                    micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+            case "annotations":
+                bridge.emit(.init(
+                    name: "annotation_snapshot", state: .recording, text: nil, source: nil,
+                    micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+                    success: true, annotations: [], annotationRevision: 1,
+                    responseCommand: "annotations"))
+            default:
+                break
+            }
+        }
+
+        bridge.emit(.init(
+            name: "capabilities", state: nil, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            capabilities: ["input_devices"]))
+        await waitForCommandCount(1, on: bridge)
+        XCTAssertEqual(bridge.actionCommands.map(\.name), ["input_devices"])
+
+        model.start()
+        XCTAssertTrue(model.isStarting, "Start must become visibly pending before the inventory read returns")
+        await Task.yield()
+        XCTAssertTrue(model.isStarting, "The held inventory read must not clear Start pending state")
+        XCTAssertEqual(bridge.actionCommands.map(\.name), ["input_devices"])
+
+        try? await Task.sleep(for: .milliseconds(80))
+        await waitForStart(on: bridge)
+        await waitForAnnotationRequest(on: bridge)
+        XCTAssertEqual(bridge.actionCommands.prefix(2).map(\.name), ["input_devices", "start"])
+        XCTAssertEqual(model.runtimeState, .recording)
+        XCTAssertTrue(bridge.commands.contains { $0.name == "annotations" })
+        XCTAssertNil(model.errorMessage)
+        XCTAssertFalse(model.status.contains("operation is active"))
     }
 
     func testPostStartMetadataReadsAreSerializedAndInputDiscoverySurvives() async {
@@ -627,6 +687,30 @@ final class ScarecrowMacTests: XCTestCase {
             "expected the failure to reach the status line, got \(model.status)")
         // The list it could not refresh is left alone rather than emptied.
         XCTAssertEqual(model.savedAnnotations.count, 1)
+    }
+
+    func testRefusedCommandDiagnosticIsContentFree() throws {
+        let sink = ScarecrowMemoryLogSink()
+        ScarecrowLog.shared.replaceSinks([sink])
+        defer { ScarecrowLog.shared.replaceSinks([]) }
+
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        let privateReplyText = "owner-private recorder reply"
+        bridge.emit(.init(
+            name: "command_error", state: .idle, text: privateReplyText, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            success: false, errorCode: "busy", responseCommand: "start"))
+
+        let record = try XCTUnwrap(sink.drain().first {
+            $0.category == ScarecrowLogCategory.bridge
+                && $0.message.contains("command_refused")
+        })
+        XCTAssertEqual(
+            record.message,
+            "command_refused command=start error_code=busy state=idle")
+        XCTAssertFalse(record.message.contains(privateReplyText))
+        XCTAssertFalse(record.message.contains("payload"))
     }
 
     func testEnteringRecordingRequestsTheAnnotationProjection() async {
@@ -1038,11 +1122,13 @@ final class ScarecrowMacTests: XCTestCase {
             name: "state", state: .recording, text: nil, source: nil,
             micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
         XCTAssertEqual(ringAction(), .pause)
+        XCTAssertEqual(ringAction()?.controlDiameter, 92)
 
         bridge.emit(.init(
             name: "state", state: .paused, text: nil, source: nil,
             micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
         XCTAssertEqual(ringAction(), .resume)
+        XCTAssertEqual(ringAction()?.controlDiameter, 92)
         // Terminal actions are offered from the paused state.
         XCTAssertTrue(model.canStop)
 
@@ -1051,6 +1137,70 @@ final class ScarecrowMacTests: XCTestCase {
             micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
         // The rail owns the actions while processing; the ring is inert.
         XCTAssertNil(ringAction())
+    }
+
+    func testActiveMicrophoneLabelUsesSelectedDeviceAndLoadingFallback() {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true))
+        bridge.emitConnection(.connected)
+
+        XCTAssertEqual(model.activeInputLabel, "Active mic: Loading…")
+
+        bridge.emit(.init(
+            name: "input_devices", state: nil, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            inputDevices: [
+                .init(id: 3, name: "Built-in Microphone"),
+                .init(id: 7, name: "USB Mic"),
+            ],
+            activeInputID: 7))
+
+        XCTAssertEqual(model.activeInputLabel, "Active mic: USB Mic")
+
+        bridge.emit(.init(
+            name: "input_devices", state: nil, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            inputDevices: []))
+        XCTAssertEqual(model.activeInputLabel, "Active mic: No microphone available")
+    }
+
+    func testInputInventoryIsInvalidatedAcrossConnectionAndRecoversOnFreshInventory() {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true))
+        bridge.emitConnection(.connected)
+        bridge.emit(.init(
+            name: "capabilities", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            capabilities: ["input_devices"]))
+        bridge.emit(.init(
+            name: "input_devices", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            inputDevices: [.init(id: 7, name: "USB Mic")], activeInputID: 7))
+
+        XCTAssertEqual(model.activeInputLabel, "Active mic: USB Mic")
+        XCTAssertTrue(model.canSwitchInput)
+
+        bridge.emitConnection(.disconnected)
+        XCTAssertFalse(model.hasLoadedInputDevices)
+        XCTAssertTrue(model.inputDevices.isEmpty)
+        XCTAssertNil(model.selectedInputID)
+        XCTAssertEqual(model.activeInputLabel, "Active mic: Unavailable")
+        XCTAssertFalse(model.canSwitchInput)
+
+        bridge.emitConnection(.connected)
+        XCTAssertEqual(model.activeInputLabel, "Active mic: Loading…")
+        XCTAssertFalse(model.canSwitchInput)
+
+        bridge.emit(.init(
+            name: "input_devices", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            inputDevices: [.init(id: 11, name: "Desk Mic")], activeInputID: 11))
+        XCTAssertEqual(model.activeInputLabel, "Active mic: Desk Mic")
+        XCTAssertTrue(model.canSwitchInput)
     }
 
     func testPauseIsPendingImmediatelyAndRepeatedTapsSendOneCommand() async {
@@ -1161,11 +1311,17 @@ final class ScarecrowMacTests: XCTestCase {
         bridge.emitConnection(.connected)
 
         model.start()
+        bridge.emit(.init(
+            name: "capabilities", state: nil, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            capabilities: ["input_devices"]))
         await waitForStart(on: bridge)
+        await waitForCommandCount(2, on: bridge)
         for _ in 0..<100 where model.isStarting { await Task.yield() }
 
         XCTAssertFalse(model.isStarting)
         XCTAssertEqual(model.runtimeState, .idle)
+        XCTAssertEqual(bridge.actionCommands.map(\.name), ["start", "input_devices"])
         XCTAssertEqual(
             ScarecrowMacCaptureRingAction.resolve(
                 canPause: model.canPause, canResume: model.canResume, canStart: model.canStart),
@@ -1305,6 +1461,29 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(newest.elapsed - oldest.elapsed, displayWindow - span)
     }
 
+    func testTranscriptAppendRevisionAdvancesWhenRetentionKeepsLineCountStable() {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true))
+        bridge.emitConnection(.connected)
+
+        bridge.emit(.init(
+            name: "transcript", state: nil, text: "first", source: "mic",
+            micLevel: nil, systemLevel: nil, elapsed: 0, decision: nil))
+        let stableCount = model.transcriptLines.count
+        let firstRevision = model.transcriptAppendRevision
+
+        let elapsedBeyondRetention = Double(ScarecrowTranscriptBucket.retainedRows + 1)
+            * ScarecrowTranscriptBucket.span + 1
+        bridge.emit(.init(
+            name: "transcript", state: nil, text: "second", source: "mic",
+            micLevel: nil, systemLevel: nil, elapsed: elapsedBeyondRetention, decision: nil))
+
+        XCTAssertEqual(model.transcriptLines.count, stableCount)
+        XCTAssertEqual(model.transcriptAppendRevision, firstRevision + 1)
+    }
+
     /// The row projection is maintained by the model as lines arrive, not
     /// recomputed by the view on every render.
     func testTranscriptRowsUpdateIncrementallyAsLinesArrive() {
@@ -1335,6 +1514,368 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(
             model.transcriptRows,
             ScarecrowTranscriptBucket.rows(from: model.transcriptLines))
+    }
+
+    private func parseDiagnosticField(_ message: String, key: String) -> Int? {
+        let components = message.split(separator: " ")
+        for comp in components {
+            let prefix = key + "="
+            if comp.hasPrefix(prefix) {
+                let val = comp.dropFirst(prefix.count)
+                return Int(val)
+            }
+        }
+        return nil
+    }
+
+    func testTranscriptDeliveryProbeEmitsContentFreeTimingDiagnosticsAcrossApplyAndSwiftUIObservation() throws {
+        let sink = ScarecrowMemoryLogSink()
+        ScarecrowLog.shared.replaceSinks([sink])
+        defer { ScarecrowLog.shared.replaceSinks([]) }
+
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true))
+        bridge.emitConnection(.connected)
+
+        // 1. Emit transcript event with timestamp 200ms in the past
+        let eventTimestamp = Date().addingTimeInterval(-0.200)
+        let textContent = "classified-conversation-line"
+        bridge.emit(.init(
+            name: "transcript", state: .recording, text: textContent, source: "mic",
+            micLevel: nil, systemLevel: nil, elapsed: 1.0, decision: nil,
+            timestamp: eventTimestamp))
+
+        let applyRecords = sink.drain()
+        let applyRecord = applyRecords.first { $0.category == ScarecrowLogCategory.bridge && $0.message.contains("stage=apply") }
+        XCTAssertNotNil(applyRecord, "Transcript apply must emit timing diagnostic")
+        guard let applyMsg = applyRecord?.message else { return }
+        XCTAssertTrue(applyMsg.contains("stage=apply"))
+        XCTAssertTrue(applyMsg.contains("age_ms="))
+        XCTAssertTrue(applyMsg.contains("duration_ms="))
+        XCTAssertFalse(applyMsg.contains(textContent), "Transcript text must not be logged")
+        XCTAssertFalse(applyMsg.contains("payload"), "Payload must not be logged")
+        let applyAge = try XCTUnwrap(parseDiagnosticField(applyMsg, key: "age_ms"))
+        XCTAssertGreaterThanOrEqual(applyAge, 150, "Apply age must be non-zero and bounded")
+        XCTAssertLessThanOrEqual(applyAge, 5000, "Apply age must be bounded")
+        XCTAssertEqual(model.latestTranscriptEventTimestamp, eventTimestamp)
+        XCTAssertEqual(model.earliestUnobservedTranscriptTimestamp, eventTimestamp)
+        XCTAssertEqual(model.latestUnobservedTranscriptTimestamp, eventTimestamp)
+
+        // 2. SwiftUI observes the new transcript line count for the first event
+        XCTAssertEqual(model.transcriptRows.count, 1)
+        XCTAssertEqual(model.transcriptLines.count, 1)
+        let observationTime = Date()
+        model.recordTranscriptLineCountObserved(lineCount: model.transcriptLines.count, at: observationTime)
+
+        let uiRecords = sink.drain()
+        let uiRecord = uiRecords.first { $0.category == ScarecrowLogCategory.bridge && $0.message.contains("stage=swiftui_line_count") }
+        XCTAssertNotNil(uiRecord, "SwiftUI line count observation must emit timing diagnostic")
+        guard let uiMsg = uiRecord?.message else { return }
+        XCTAssertTrue(uiMsg.contains("stage=swiftui_line_count"))
+        XCTAssertTrue(uiMsg.contains("earliest_age_ms="))
+        XCTAssertTrue(uiMsg.contains("latest_age_ms="))
+        XCTAssertTrue(uiMsg.contains("delta_lines=1"))
+        XCTAssertTrue(uiMsg.contains("lines=1"))
+        XCTAssertFalse(uiMsg.contains(textContent), "Transcript text must not be logged")
+        XCTAssertFalse(uiMsg.contains("payload"), "Payload must not be logged")
+        let uiEarliest = try XCTUnwrap(parseDiagnosticField(uiMsg, key: "earliest_age_ms"))
+        let uiLatest = try XCTUnwrap(parseDiagnosticField(uiMsg, key: "latest_age_ms"))
+        XCTAssertGreaterThanOrEqual(uiEarliest, 150)
+        XCTAssertLessThanOrEqual(uiEarliest, 5000)
+        XCTAssertEqual(uiEarliest, uiLatest, "Single event observation must have identical earliest and latest ages")
+        XCTAssertNil(model.earliestUnobservedTranscriptTimestamp, "Observation must reset pending earliest timestamp")
+        XCTAssertNil(model.latestUnobservedTranscriptTimestamp, "Observation must reset pending latest timestamp")
+
+        // 2b. Emit second transcript event in the same five-second bucket (elapsed 2.0 lands in bucket index 0)
+        let secondTimestamp = Date().addingTimeInterval(-0.150)
+        let secondTextContent = "classified-second-line-same-bucket"
+        bridge.emit(.init(
+            name: "transcript", state: .recording, text: secondTextContent, source: "sys",
+            micLevel: nil, systemLevel: nil, elapsed: 2.0, decision: nil,
+            timestamp: secondTimestamp))
+
+        let secondApplyRecords = sink.drain()
+        let secondApplyRecord = secondApplyRecords.first { $0.category == ScarecrowLogCategory.bridge && $0.message.contains("stage=apply") }
+        XCTAssertNotNil(secondApplyRecord)
+        guard let secondApplyMsg = secondApplyRecord?.message else { return }
+        XCTAssertTrue(secondApplyMsg.contains("age_ms="))
+        XCTAssertTrue(secondApplyMsg.contains("duration_ms="))
+        XCTAssertFalse(secondApplyMsg.contains(secondTextContent), "Transcript text must not be logged")
+        XCTAssertFalse(secondApplyMsg.contains("payload"), "Payload must not be logged")
+        XCTAssertEqual(model.latestTranscriptEventTimestamp, secondTimestamp)
+        XCTAssertEqual(model.earliestUnobservedTranscriptTimestamp, secondTimestamp)
+        XCTAssertEqual(model.latestUnobservedTranscriptTimestamp, secondTimestamp)
+
+        // Both events are in the same bucket: row count remains 1 while line count advances to 2
+        XCTAssertEqual(model.transcriptRows.count, 1, "Row count must not change when second line is in same bucket")
+        XCTAssertEqual(model.transcriptLines.count, 2, "Line count must increment for second line in same bucket")
+
+        let secondObservationTime = Date()
+        model.recordTranscriptLineCountObserved(lineCount: model.transcriptLines.count, at: secondObservationTime)
+
+        let secondUiRecords = sink.drain()
+        let secondUiRecord = secondUiRecords.first { $0.category == ScarecrowLogCategory.bridge && $0.message.contains("stage=swiftui_line_count") }
+        XCTAssertNotNil(secondUiRecord, "SwiftUI line count observation must emit timing diagnostic for second event in same bucket")
+        guard let secondUiMsg = secondUiRecord?.message else { return }
+        XCTAssertTrue(secondUiMsg.contains("stage=swiftui_line_count"))
+        XCTAssertTrue(secondUiMsg.contains("earliest_age_ms="))
+        XCTAssertTrue(secondUiMsg.contains("latest_age_ms="))
+        XCTAssertTrue(secondUiMsg.contains("delta_lines=1"))
+        XCTAssertTrue(secondUiMsg.contains("lines=2"))
+        XCTAssertFalse(secondUiMsg.contains(secondTextContent), "Transcript text must not be logged")
+        XCTAssertFalse(secondUiMsg.contains("payload"), "Payload must not be logged")
+        let secondEarliest = try XCTUnwrap(parseDiagnosticField(secondUiMsg, key: "earliest_age_ms"))
+        let secondLatest = try XCTUnwrap(parseDiagnosticField(secondUiMsg, key: "latest_age_ms"))
+        XCTAssertGreaterThanOrEqual(secondEarliest, 100)
+        XCTAssertLessThanOrEqual(secondEarliest, 5000)
+        XCTAssertEqual(secondEarliest, secondLatest)
+        XCTAssertNil(model.earliestUnobservedTranscriptTimestamp)
+        XCTAssertNil(model.latestUnobservedTranscriptTimestamp)
+
+        // 3. Test future timestamp clamping
+        let futureTimestamp = Date().addingTimeInterval(10.0)
+        let futureText = "future text"
+        bridge.emit(.init(
+            name: "transcript", state: .recording, text: futureText, source: "sys",
+            micLevel: nil, systemLevel: nil, elapsed: 6.0, decision: nil,
+            timestamp: futureTimestamp))
+        let futureApply = sink.drain().first { $0.message.contains("stage=apply") }
+        XCTAssertNotNil(futureApply)
+        XCTAssertTrue(futureApply?.message.contains("age_ms=0") == true, "Future timestamp must be clamped to 0")
+        XCTAssertFalse(futureApply?.message.contains(futureText) == true, "Transcript text must not be logged")
+        XCTAssertFalse(futureApply?.message.contains("payload") == true, "Payload must not be logged")
+
+        model.recordTranscriptLineCountObserved(lineCount: model.transcriptLines.count, at: Date())
+        let futureUi = sink.drain().first { $0.message.contains("stage=swiftui_line_count") }
+        XCTAssertNotNil(futureUi)
+        XCTAssertTrue(futureUi?.message.contains("earliest_age_ms=0") == true, "Future timestamp must clamp to 0 in observation")
+        XCTAssertTrue(futureUi?.message.contains("latest_age_ms=0") == true, "Future timestamp must clamp to 0 in observation")
+        XCTAssertTrue(futureUi?.message.contains("delta_lines=1") == true)
+        XCTAssertTrue(futureUi?.message.contains("lines=3") == true)
+        XCTAssertFalse(futureUi?.message.contains(futureText) == true, "Transcript text must not be logged")
+        XCTAssertFalse(futureUi?.message.contains("payload") == true, "Payload must not be logged")
+
+        // 4. Test absent timestamp safe handling
+        let noTsText = "no ts"
+        bridge.emit(.init(
+            name: "transcript", state: .recording, text: noTsText, source: "mic",
+            micLevel: nil, systemLevel: nil, elapsed: 7.0, decision: nil,
+            timestamp: nil))
+        let absentApply = sink.drain().first { $0.message.contains("stage=apply") }
+        XCTAssertNotNil(absentApply)
+        XCTAssertTrue(absentApply?.message.contains("age_ms=-1") == true, "Absent timestamp must be safely handled as -1")
+        XCTAssertFalse(absentApply?.message.contains(noTsText) == true, "Transcript text must not be logged")
+        XCTAssertFalse(absentApply?.message.contains("payload") == true, "Payload must not be logged")
+
+        model.recordTranscriptLineCountObserved(lineCount: model.transcriptLines.count, at: Date())
+        let absentUi = sink.drain().first { $0.message.contains("stage=swiftui_line_count") }
+        XCTAssertNotNil(absentUi)
+        XCTAssertTrue(absentUi?.message.contains("earliest_age_ms=-1") == true, "Absent timestamp must be handled safely as -1")
+        XCTAssertTrue(absentUi?.message.contains("latest_age_ms=-1") == true, "Absent timestamp must be handled safely as -1")
+        XCTAssertTrue(absentUi?.message.contains("delta_lines=1") == true)
+        XCTAssertTrue(absentUi?.message.contains("lines=4") == true)
+        XCTAssertFalse(absentUi?.message.contains(noTsText) == true, "Transcript text must not be logged")
+        XCTAssertFalse(absentUi?.message.contains("payload") == true, "Payload must not be logged")
+
+        // 5. Test meter event avoids timing diagnostic logging
+        bridge.emit(.init(
+            name: "meter", state: .recording, text: nil, source: nil,
+            micLevel: 0.8, systemLevel: 0.2, elapsed: 8.0, decision: nil,
+            timestamp: Date().addingTimeInterval(-0.500)))
+        let meterRecords = sink.drain()
+        XCTAssertFalse(meterRecords.contains { $0.message.contains("transcript_delivery") }, "Must avoid per-meter logging")
+    }
+
+    func testTranscriptDeliveryProbeCoalescingMultipleLinesReportsOldestAndLatestAges() throws {
+        let sink = ScarecrowMemoryLogSink()
+        ScarecrowLog.shared.replaceSinks([sink])
+        defer { ScarecrowLog.shared.replaceSinks([]) }
+
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true))
+        bridge.emitConnection(.connected)
+
+        let anchor = Date()
+
+        // 1. Emit an older transcript event (500ms in the past)
+        let olderTimestamp = anchor.addingTimeInterval(-0.500)
+        let olderText = "classified-older-speech"
+        bridge.emit(.init(
+            name: "transcript", state: .recording, text: olderText, source: "mic",
+            micLevel: nil, systemLevel: nil, elapsed: 1.0, decision: nil,
+            timestamp: olderTimestamp))
+
+        // 2. Emit a fresh transcript event (50ms in the past) BEFORE observation occurs
+        let freshTimestamp = anchor.addingTimeInterval(-0.050)
+        let freshText = "classified-fresh-speech"
+        bridge.emit(.init(
+            name: "transcript", state: .recording, text: freshText, source: "sys",
+            micLevel: nil, systemLevel: nil, elapsed: 2.0, decision: nil,
+            timestamp: freshTimestamp))
+
+        // Assert unobserved state before observation
+        XCTAssertEqual(model.transcriptLines.count, 2)
+        XCTAssertEqual(model.earliestUnobservedTranscriptTimestamp, olderTimestamp)
+        XCTAssertEqual(model.latestUnobservedTranscriptTimestamp, freshTimestamp)
+
+        // Clear apply records before observation
+        _ = sink.drain()
+
+        // 3. Single observation occurs for both lines
+        let observationTime = anchor
+        model.recordTranscriptLineCountObserved(lineCount: model.transcriptLines.count, at: observationTime)
+
+        let uiRecords = sink.drain()
+        let uiRecord = try XCTUnwrap(uiRecords.first {
+            $0.category == ScarecrowLogCategory.bridge && $0.message.contains("stage=swiftui_line_count")
+        })
+        let msg = uiRecord.message
+
+        // Verify content-free structure
+        XCTAssertTrue(msg.contains("stage=swiftui_line_count"))
+        XCTAssertTrue(msg.contains("earliest_age_ms="))
+        XCTAssertTrue(msg.contains("latest_age_ms="))
+        XCTAssertTrue(msg.contains("delta_lines=2"), "Must report 2 delta lines for coalesced batch")
+        XCTAssertTrue(msg.contains("lines=2"))
+        XCTAssertFalse(msg.contains(olderText), "Transcript text must not be logged")
+        XCTAssertFalse(msg.contains(freshText), "Transcript text must not be logged")
+        XCTAssertFalse(msg.contains("payload"), "Payload must not be logged")
+
+        // Assert numeric ages with bounded real clock:
+        // Earliest age remains old (~500ms), latest age remains fresh (~50ms)
+        let earliestAge = try XCTUnwrap(parseDiagnosticField(msg, key: "earliest_age_ms"))
+        let latestAge = try XCTUnwrap(parseDiagnosticField(msg, key: "latest_age_ms"))
+        XCTAssertGreaterThanOrEqual(earliestAge, 400, "Earliest age must remain old")
+        XCTAssertLessThanOrEqual(earliestAge, 5000, "Earliest age must be bounded")
+        XCTAssertGreaterThanOrEqual(latestAge, 20, "Latest age must be non-zero and bounded")
+        XCTAssertLessThanOrEqual(latestAge, 350, "Latest age must remain fresh")
+        XCTAssertGreaterThan(earliestAge, latestAge, "Oldest delayed line must not be hidden by fresh line")
+
+        // 4. Assert pending tracking is reset on observation
+        XCTAssertNil(model.earliestUnobservedTranscriptTimestamp)
+        XCTAssertNil(model.latestUnobservedTranscriptTimestamp)
+        XCTAssertNil(model.latestTranscriptEventTimestamp)
+
+        // Re-observation without new events reports -1 and delta_lines=0
+        model.recordTranscriptLineCountObserved(lineCount: model.transcriptLines.count, at: anchor)
+        let emptyUi = try XCTUnwrap(sink.drain().first { $0.message.contains("stage=swiftui_line_count") })
+        XCTAssertTrue(emptyUi.message.contains("earliest_age_ms=-1"))
+        XCTAssertTrue(emptyUi.message.contains("latest_age_ms=-1"))
+        XCTAssertTrue(emptyUi.message.contains("delta_lines=0"))
+        XCTAssertTrue(emptyUi.message.contains("lines=2"))
+
+        // 5. Assert session reset clears pending tracking
+        bridge.emit(.init(
+            name: "transcript", state: .recording, text: "subsequent line", source: "mic",
+            micLevel: nil, systemLevel: nil, elapsed: 3.0, decision: nil,
+            timestamp: anchor.addingTimeInterval(-0.100)))
+        XCTAssertNotNil(model.earliestUnobservedTranscriptTimestamp)
+        bridge.emit(.init(
+            name: "state", state: .stopped, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+        XCTAssertNil(model.earliestUnobservedTranscriptTimestamp, "Session reset must clear pending tracking")
+        XCTAssertNil(model.latestUnobservedTranscriptTimestamp, "Session reset must clear pending tracking")
+
+        // Drain prior transcript and terminal records so meter assertion isolates the meter event
+        _ = sink.drain()
+
+        // 6. Meter event must not emit transcript delivery diagnostics
+        bridge.emit(.init(
+            name: "meter", state: .recording, text: nil, source: nil,
+            micLevel: 0.5, systemLevel: 0.1, elapsed: 4.0, decision: nil,
+            timestamp: anchor.addingTimeInterval(-0.200)))
+        let meterLogs = sink.drain()
+        XCTAssertFalse(meterLogs.contains { $0.message.contains("transcript_delivery") }, "Must avoid per-meter logging")
+    }
+
+    func testTranscriptWithoutTextDoesNotPolluteTheNextAppendedLineTiming() throws {
+        let sink = ScarecrowMemoryLogSink()
+        ScarecrowLog.shared.replaceSinks([sink])
+        defer { ScarecrowLog.shared.replaceSinks([]) }
+
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true))
+        bridge.emitConnection(.connected)
+        let now = Date()
+
+        bridge.emit(.init(
+            name: "transcript", state: .recording, text: nil, source: "mic",
+            micLevel: nil, systemLevel: nil, elapsed: 1, decision: nil,
+            timestamp: now.addingTimeInterval(-10)))
+        XCTAssertTrue(sink.drain().contains { $0.message.contains("stage=apply") })
+        XCTAssertTrue(model.transcriptLines.isEmpty)
+
+        bridge.emit(.init(
+            name: "transcript", state: .recording, text: "valid", source: "mic",
+            micLevel: nil, systemLevel: nil, elapsed: 2, decision: nil,
+            timestamp: now.addingTimeInterval(-0.1)))
+        _ = sink.drain()
+        model.recordTranscriptLineCountObserved(lineCount: model.transcriptLines.count, at: now)
+
+        let observation = try XCTUnwrap(sink.drain().first {
+            $0.message.contains("stage=swiftui_line_count")
+        })
+        XCTAssertTrue(observation.message.contains("delta_lines=1"))
+        XCTAssertLessThan(
+            try XCTUnwrap(parseDiagnosticField(observation.message, key: "earliest_age_ms")),
+            1_000)
+    }
+
+    func testTerminalSessionTransitionFlushesBufferedTimingDiagnosticsToFileSink() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scarecrow-test-\(UUID().uuidString)", isDirectory: true)
+        let fileSink = try ScarecrowFileLogSink(
+            directory: tempDir,
+            flushThreshold: 1 << 20)
+        ScarecrowLog.shared.replaceSinks([fileSink])
+        defer {
+            ScarecrowLog.shared.replaceSinks([])
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true))
+        bridge.emitConnection(.connected)
+
+        let transcriptText = "classified speech content"
+        bridge.emit(.init(
+            name: "transcript", state: .recording, text: transcriptText, source: "mic",
+            micLevel: nil, systemLevel: nil, elapsed: 1.0, decision: nil,
+            timestamp: Date().addingTimeInterval(-0.100)))
+
+        // Confirm its timing record is still buffered
+        let bufferedContents = try String(contentsOf: fileSink.fileURL, encoding: .utf8)
+        XCTAssertFalse(
+            bufferedContents.contains("transcript_delivery"),
+            "Timing diagnostics must remain buffered in ScarecrowFileLogSink before terminal transition")
+
+        // Emit terminal state
+        bridge.emit(.init(
+            name: "state", state: .stopped, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+
+        // Confirm the timing record was written
+        let writtenContents = try String(contentsOf: fileSink.fileURL, encoding: .utf8)
+        XCTAssertTrue(
+            writtenContents.contains("transcript_delivery"),
+            "Terminal session transition must flush buffered timing diagnostics to disk")
+        XCTAssertTrue(
+            writtenContents.contains("stage=apply"),
+            "Must flush stage=apply timing diagnostic")
+        XCTAssertFalse(
+            writtenContents.contains(transcriptText),
+            "Transcript text must not be written to log")
+        XCTAssertFalse(
+            writtenContents.contains("payload"),
+            "Payload must not be written to log")
     }
 
     func testTranscriptElapsedLabelMatchesTheTuiFormat() {
@@ -2702,38 +3243,145 @@ private extension String {
 }
 
 final class ScarecrowCaptureSidebarCollapseTests: XCTestCase {
-    func testSidebarStaysVisibleWhenPaneClosed() {
-        XCTAssertTrue(
-            ScarecrowMacContentView.showsSidebar(
-                expanded: true, annotationPaneOpen: false, captureContentWidth: 720))
+    func testCaptureRootMeasuresTheHostingWindowProposalRatherThanChildFittingWidth() {
+        // The old preference lived below the content tree, so a 390pt pane and
+        // its intrinsic detail could report a fitting width wider than this
+        // hosting window. The root measurement must retain the real proposal.
+        let ownerWindowWidth: CGFloat = 1150
+        XCTAssertEqual(
+            ScarecrowMacContentView.captureContentWidth(windowProposal: ownerWindowWidth),
+            ownerWindowWidth)
+        XCTAssertEqual(
+            ScarecrowMacContentView.captureLayout(
+                windowWidth: ownerWindowWidth, sidebarWidth: 209
+            ).controlsComposition,
+            .horizontal)
+
+        let minimumWindowWidth: CGFloat = 720
+        XCTAssertEqual(
+            ScarecrowMacContentView.captureContentWidth(windowProposal: minimumWindowWidth),
+            minimumWindowWidth)
+        XCTAssertEqual(
+            ScarecrowMacContentView.captureLayout(
+                windowWidth: minimumWindowWidth, sidebarWidth: 0
+            ).controlsComposition,
+            .stacked)
     }
 
-    func testSidebarStaysVisibleWhenWideEnoughWithPaneOpen() {
-        XCTAssertTrue(
-            ScarecrowMacContentView.showsSidebar(
-                expanded: true, annotationPaneOpen: true, captureContentWidth: 1000))
+    func testEmptySpeakersDraftKeepsTheSyntaxExampleOutOfSavedAnnotations() {
+        XCTAssertEqual(
+            ScarecrowMacAnnotationCategory.speakers.formatHint,
+            "Example: mic:Dave sys:Mike,Justin  —  bare names are treated as mic. Quote a name to keep its spaces: sys:\"Dr. Smith\"")
+        XCTAssertEqual(
+            ScarecrowMacAnnotationCategory.speakers.prompt,
+            "Add speaker names…")
     }
 
-    func testSidebarAutoCollapsesWhenPaneOpenAndNarrow() {
-        XCTAssertFalse(
-            ScarecrowMacContentView.showsSidebar(
-                expanded: true, annotationPaneOpen: true, captureContentWidth: 720))
+    func testCaptureControlsUseOnlyAvailableWidth() {
+        XCTAssertEqual(
+            ScarecrowMacContentView.captureLayout(
+                windowWidth: 1150, sidebarWidth: 209).controlsComposition,
+            .horizontal)
+        XCTAssertEqual(
+            ScarecrowMacContentView.captureLayout(
+                windowWidth: 720, sidebarWidth: 0).controlsComposition,
+            .stacked)
+        XCTAssertEqual(
+            ScarecrowMacContentView.captureLayout(
+                windowWidth: 1400, sidebarWidth: 209).controlsComposition,
+            .horizontal)
     }
 
-    func testAutoCollapseDoesNotOverrideAnAlreadyCollapsedPreference() {
-        XCTAssertFalse(
-            ScarecrowMacContentView.showsSidebar(
-                expanded: false, annotationPaneOpen: true, captureContentWidth: 1000))
+    func testInlineAnnotationLeavesSidebarVisibilityUnderUserControl() {
+        XCTAssertTrue(ScarecrowMacContentView.showsSidebar(expanded: true))
+        XCTAssertFalse(ScarecrowMacContentView.showsSidebar(expanded: false))
     }
 
-    func testThresholdIsExclusiveAtTheBoundary() {
-        XCTAssertTrue(
-            ScarecrowMacContentView.showsSidebar(
-                expanded: true, annotationPaneOpen: true,
-                captureContentWidth: ScarecrowMacContentView.annotationPaneCollapseThreshold))
-        XCTAssertFalse(
-            ScarecrowMacContentView.showsSidebar(
-                expanded: true, annotationPaneOpen: true,
-                captureContentWidth: ScarecrowMacContentView.annotationPaneCollapseThreshold - 1))
+    func testTimelineMergesTranscriptBucketsAndSavedAnnotationsWithEqualTimeOrderAndEmptyFlagRendering() {
+        // Transcript buckets at 0s, 5s, 15s (late arrival of 10s will happen later)
+        let bucket0 = ScarecrowTranscriptBucket(index: 0, microphone: ["Hello world"])
+        let bucket1 = ScarecrowTranscriptBucket(index: 1, microphone: ["Second slice"])
+        let bucket3 = ScarecrowTranscriptBucket(index: 3, microphone: ["Fourth slice"])
+
+        // Annotations:
+        // 1. Equal-time at 0s: Context empty (moment flagged)
+        let contextEmpty = ScarecrowMacSavedAnnotation(
+            id: UUID(), command: "context", text: "", elapsed: 0.0)
+        // 2. Annotation at 3.0s: Note
+        let noteMid = ScarecrowMacSavedAnnotation(
+            id: UUID(), command: "note", text: "Team aligned", elapsed: 3.0)
+        // 3. Equal-time at 5.0s: Task empty (moment flagged)
+        let taskEmpty = ScarecrowMacSavedAnnotation(
+            id: UUID(), command: "task", text: "", elapsed: 5.0)
+        // 4. Equal-time at 5.0s: Task nonempty
+        let taskFull = ScarecrowMacSavedAnnotation(
+            id: UUID(), command: "task", text: "Send slides", elapsed: 5.0)
+        // 5. Annotation at 12.0s: Speakers
+        let speakersAnn = ScarecrowMacSavedAnnotation(
+            id: UUID(), command: "speaker", text: "mic:Dave sys:Mike", elapsed: 12.0)
+
+        // Empty flag rendering checks
+        XCTAssertEqual(contextEmpty.categoryTag, "[CONTEXT]")
+        XCTAssertEqual(contextEmpty.displayBody, "Moment flagged")
+        XCTAssertEqual(contextEmpty.displayLine, "[CONTEXT] Moment flagged")
+
+        XCTAssertEqual(taskEmpty.categoryTag, "[TASK]")
+        XCTAssertEqual(taskEmpty.displayBody, "Moment flagged")
+        XCTAssertEqual(taskEmpty.displayLine, "[TASK] Moment flagged")
+
+        XCTAssertEqual(taskFull.categoryTag, "[TASK]")
+        XCTAssertEqual(taskFull.displayBody, "Send slides")
+        XCTAssertEqual(taskFull.displayLine, "[TASK] Send slides")
+
+        XCTAssertEqual(noteMid.categoryTag, "[NOTE]")
+        XCTAssertEqual(noteMid.displayBody, "Team aligned")
+
+        XCTAssertEqual(speakersAnn.categoryTag, "[SPEAKERS]")
+        XCTAssertEqual(speakersAnn.displayBody, "mic:Dave sys:Mike")
+
+        // Non-flag category with empty text does NOT render "Moment flagged"
+        let emptyNote = ScarecrowMacSavedAnnotation(
+            id: UUID(), command: "note", text: "", elapsed: 1.0)
+        XCTAssertEqual(emptyNote.displayBody, "")
+
+        // Timeline merge before late bucket arrives
+        let initialBuckets = [bucket0, bucket1, bucket3]
+        let allAnnotations = [contextEmpty, noteMid, taskEmpty, taskFull, speakersAnn]
+
+        let timeline = ScarecrowMacTimelineItem.merge(
+            buckets: initialBuckets, annotations: allAnnotations)
+
+        // Expected order:
+        // 0.0s: contextEmpty (annotation before bucket in equal-time order)
+        // 0.0s: bucket0
+        // 3.0s: noteMid
+        // 5.0s: taskEmpty (annotations before bucket in equal-time order, keeping annotation order)
+        // 5.0s: taskFull
+        // 5.0s: bucket1
+        // 12.0s: speakersAnn
+        // 15.0s: bucket3
+        XCTAssertEqual(timeline.count, 8)
+        XCTAssertEqual(timeline[0].id, "annotation-\(contextEmpty.id.uuidString)")
+        XCTAssertEqual(timeline[1].id, "bucket-0")
+        XCTAssertEqual(timeline[2].id, "annotation-\(noteMid.id.uuidString)")
+        XCTAssertEqual(timeline[3].id, "annotation-\(taskEmpty.id.uuidString)")
+        XCTAssertEqual(timeline[4].id, "annotation-\(taskFull.id.uuidString)")
+        XCTAssertEqual(timeline[5].id, "bucket-1")
+        XCTAssertEqual(timeline[6].id, "annotation-\(speakersAnn.id.uuidString)")
+        XCTAssertEqual(timeline[7].id, "bucket-3")
+
+        // Now simulate a late-arriving transcript line at elapsed 10.0s (bucket 2)
+        let bucket2Late = ScarecrowTranscriptBucket(index: 2, microphone: ["Late third slice"])
+        let updatedBuckets = [bucket0, bucket1, bucket2Late, bucket3]
+
+        let timelineWithLateArrival = ScarecrowMacTimelineItem.merge(
+            buckets: updatedBuckets, annotations: allAnnotations)
+
+        // bucket2 is at 10.0s, which is BEFORE speakersAnn at 12.0s!
+        // Chronological order is strictly preserved with saved annotations.
+        XCTAssertEqual(timelineWithLateArrival.count, 9)
+        XCTAssertEqual(timelineWithLateArrival[6].id, "bucket-2")
+        XCTAssertEqual(timelineWithLateArrival[7].id, "annotation-\(speakersAnn.id.uuidString)")
+        XCTAssertEqual(timelineWithLateArrival[8].id, "bucket-3")
     }
 }

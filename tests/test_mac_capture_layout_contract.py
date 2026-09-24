@@ -40,23 +40,15 @@ def test_capture_uses_adaptive_controls_without_dock_clearance() -> None:
     transcript = source[transcript_start:transcript_end]
 
     assert "GeometryReader" not in capture
-    primary_row_start = capture.index(
-        "HStack(alignment: .center, spacing: ScarecrowDesign.Spacing.m)"
-    )
-    primary_row_end = capture.index(
-        "                if model.canStop && model.runtimeState != .processing",
-        primary_row_start,
-    )
-    primary_row = capture[primary_row_start:primary_row_end]
-    status_start = capture.index(
-        "                if case .degraded = model.connectionState", primary_row_end
-    )
-    assert status_start > primary_row_end
+    controls_start = capture.index("    private var captureControlRow: some View")
+    controls_end = capture.index("    private var recordingRail", controls_start)
+    primary_row = capture[controls_start:controls_end]
     assert ".frame(maxWidth: .infinity" in primary_row
     assert "captureUtilityStrip" in primary_row
     assert "recordingRail" in primary_row
     assert "audioControlStrip" not in primary_row
-    assert primary_row.count("recordingRail") == 1
+    # The policy contains a wide and narrow branch; each keeps one rail.
+    assert primary_row.count("recordingRail") == 2
     assert "if model.canStop && model.runtimeState != .processing" in capture
     assert capture.count("audioControlStrip") == 1
     assert (
@@ -73,6 +65,67 @@ def test_capture_uses_adaptive_controls_without_dock_clearance() -> None:
     assert "captureTelemetryDockClearance" not in source
     assert ".padding(.top" not in capture
     assert ".padding(.bottom" not in transcript
+
+
+def test_pane_open_capture_has_width_driven_reachable_compositions() -> None:
+    """A pane cannot force either its editor or paused actions off-screen.
+
+    XCTest exercises the policy at 1150pt and 720pt. This contract verifies
+    the policy controls the actual capture branches rather than existing as an
+    unused width helper beside a fixed HStack.
+    """
+    source = MAC_SOURCE.read_text()
+    capture = capture_section(source)
+
+    layout_start = source.index("    public struct CaptureLayout")
+    layout_end = source.index("    /// The stored width resolved", layout_start)
+    layout = source[layout_start:layout_end]
+    screen_start = capture.index("    private var captureScreen: some View")
+    screen_end = capture.index("    private var captureWorkspace", screen_start)
+    screen = capture[screen_start:screen_end]
+    controls_start = capture.index("    private var captureControlRow: some View")
+    controls_end = capture.index("    private var recordingRail", controls_start)
+    controls = capture[controls_start:controls_end]
+
+    root_start = source.index("    public var body: some View {")
+    root_end = source.index("    private var sidebarResizeHandle", root_start)
+    root = source[root_start:root_end]
+    # This regression used to measure after the intrinsic child tree had laid
+    # out, allowing a 1150pt window to report a wide enough width for a pane.
+    assert "GeometryReader { geometry in" in root
+    assert (
+        "let proposedWidth = Self.captureContentWidth("
+        "windowProposal: geometry.size.width)" in root
+    )
+    assert ".frame(\n                width: proposedWidth," in root
+    assert ".clipped()" in root
+    assert "ScarecrowContentWidthKey" not in source
+    assert (
+        "public static func captureContentWidth(windowProposal: CGFloat) -> CGFloat"
+        in source
+    )
+    assert "max(0, windowProposal)" in source
+    assert "windowWidth: captureContentWidth" in source
+    assert "sidebarWidth: showsSidebar ? resolvedSidebarWidth + 1 : 0" in source
+    assert "workspaceWidth = max(0, windowWidth - sidebarWidth)" in layout
+    assert "workspaceWidth < horizontalCaptureControlsMinimumWidth" in layout
+    assert "paneComposition" not in layout
+    assert "captureWorkspace" in screen
+    assert "annotationPaneView" not in screen
+    assert "captureLayout.controlsComposition == .stacked" in controls
+    assert "Spacer(minLength: 0)" in controls
+    assert controls.count("recordingRail") == 2
+    assert ".animation(" not in screen
+
+    detail_start = source.index("    private func annotationDetail")
+    detail_end = source.index("    private var categoryBinding", detail_start)
+    detail = source[detail_start:detail_end]
+    editor_start = source.index("    private func inlineAnnotationEditor")
+    editor_end = source.index("    private func annotationDetail", editor_start)
+    editor = source[editor_start:editor_end]
+    assert "annotationDetail(category)" in editor
+    assert detail.count(".fixedSize(horizontal: false, vertical: true)") >= 2
+    assert detail.count(".frame(maxWidth: .infinity, alignment: .leading)") >= 2
 
 
 def test_mac_controls_and_stacks_use_scarecrow_tokens() -> None:
@@ -241,16 +294,16 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     assert "width: showsSidebar ? resolvedSidebarWidth + 1 : 0" in shell
     assert ".offset(x: showsSidebar ? 0 : -resolvedSidebarWidth)" in shell
     assert ".accessibilityHidden(!showsSidebar)" in shell
-    # Auto-collapse (annotation pane open + narrow window) hides the sidebar
-    # without touching the persisted preference -- it derives visibility
-    # instead of writing sidebarExpanded, so the user's choice reappears once
-    # the pane closes or the window widens.
+    # Inline annotations do not change the user's sidebar choice.
     assert "private var showsSidebar: Bool {" in source
     assert "static func showsSidebar(" in source
-    assert "static let annotationPaneCollapseThreshold: CGFloat = 900" in source
+    assert "static let annotationPaneCollapseThreshold" not in source
     assert "ViewThatFits(in: .horizontal)" in source
     assert "VStack(spacing: ScarecrowDesign.Spacing.s)" in source
-    assert capture.index("captureUtilityStrip") < capture.index("transcript")
+    workspace_start = capture.index("    private var captureWorkspace")
+    workspace_end = capture.index("    private var captureControlRow", workspace_start)
+    workspace = capture[workspace_start:workspace_end]
+    assert workspace.index("captureControlRow") < workspace.index("transcript")
 
 
 def test_settings_use_an_adaptive_desktop_grid() -> None:
@@ -292,7 +345,7 @@ def test_idle_capture_control_labels_do_not_use_caption_type() -> None:
     utility_end = source.index("    private var audioControlStrip", utility_start)
     utility = source[utility_start:utility_end]
     gauge_start = source.index("    private func levelGauge")
-    gauge_end = source.index("    private var annotationPaneView", gauge_start)
+    gauge_end = source.index("    private func inlineAnnotationEditor", gauge_start)
     gauge = source[gauge_start:gauge_end]
 
     assert ".font(.caption)" not in utility
@@ -354,17 +407,15 @@ def test_text_size_is_persisted_and_applied_once_for_every_destination() -> None
 
 
 def test_annotation_pane_is_persistent_and_has_the_required_controls() -> None:
-    """Capture keeps annotation list/detail controls in its reachable layout."""
+    """Capture keeps inline annotation editor controls in its reachable layout."""
     source = MAC_SOURCE.read_text()
-    capture = capture_section(source)
     annotation = annotation_section(source)
 
     assert "annotationEditorSheet" not in source
     assert ".sheet(item: $annotation" not in source
-    assert "annotationPaneView" in capture
+    assert "inlineAnnotationEditor" in source
     for identifier in (
         "scarecrow.annotation-pane",
-        "scarecrow.annotation-pane.list",
         "scarecrow.annotation-pane.detail",
         "scarecrow.annotation-pane.add",
         "scarecrow.annotation-pane.editor",
@@ -372,13 +423,20 @@ def test_annotation_pane_is_persistent_and_has_the_required_controls() -> None:
         "scarecrow.annotation-pane.delete",
         "scarecrow.annotation-pane.close",
         "scarecrow.annotation-pane.category",
-        "scarecrow.annotation-pane.empty",
         "scarecrow.annotation-pane.error",
     ):
         assert identifier in annotation
-    assert "List(selection: $selectedAnnotationID)" in annotation
     assert "TextEditor(text: $annotationDraft)" in annotation
     assert "confirmsAnnotationDelete" in annotation
+    assert "ScarecrowMacTimelineItem.merge" in source
+    assert "annotationRowCell" in source
+    row = source[
+        source.index("    private func annotationRowCell") : source.index(
+            "    /// One column of one timestamp row"
+        )
+    ]
+    assert ".overlay(alignment: .top)" in row
+    assert ".overlay(alignment: .bottom)" in row
 
 
 def test_annotation_pane_preserves_category_behavior_and_readable_guidance() -> None:
@@ -401,8 +459,12 @@ def test_annotation_pane_preserves_category_behavior_and_readable_guidance() -> 
     )
     assert "model.recallSpeakers()" in annotation
     assert 'accessibilityIdentifier("scarecrow.speaker-recall.button")' in annotation
+    assert (
+        'Button("Use recalled names") { annotationDraft = model.speakerHints }'
+        in annotation
+    )
     assert ".font(ScarecrowDesign.Typography.body)" in annotation
-    pane_start = source.index("    private var annotationPaneView")
+    pane_start = source.index("    private func inlineAnnotationEditor")
     pane_end = source.index("    private func formatElapsed", pane_start)
     pane = source[pane_start:pane_end]
     assert ".font(.caption)" not in pane
@@ -411,6 +473,9 @@ def test_annotation_pane_preserves_category_behavior_and_readable_guidance() -> 
     assert "reopeningDraft" in pane
     assert "startsFreshSession" in source
     assert "resetAnnotationPaneForSessionBoundary()" in source
+    assert 'return "Example: mic:Dave sys:Mike,Justin' in annotation
+    assert 'return "Add speaker names…"' in annotation
+    assert annotation.count("mic:Dave sys:Mike,Justin") == 1
 
 
 def test_annotation_pane_stays_closed_without_an_active_session() -> None:
@@ -434,7 +499,7 @@ def test_annotation_pane_stays_closed_without_an_active_session() -> None:
     busy_disabled = (
         ".disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)"
     )
-    assert annotation.count(busy_disabled) == 5
+    assert annotation.count(busy_disabled) == 6
     assert "|| model.isAnnotationMutationInFlight" in annotation
     assert (
         "if model.canAnnotate && category.flagsMomentWhenEmpty && isNew" in annotation
@@ -485,7 +550,7 @@ def test_annotation_mutations_show_progress_and_disable_every_mutation_control()
         annotation.count(
             ".disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)"
         )
-        == 5
+        == 6
     )
     assert annotation.count(".disabled(model.isAnnotationMutationInFlight)") >= 3
     assert "|| model.isAnnotationMutationInFlight" in annotation
@@ -574,3 +639,67 @@ def test_live_transcript_pane_is_unframed_and_full_width() -> None:
     )
     lower_workspace = workspace[workspace.index(transcript_frame) :]
     assert ".padding(.horizontal" not in lower_workspace
+
+
+def test_live_transcript_follow_observes_every_append_revision() -> None:
+    """Retention trimming cannot suppress the follow and timing observation hook."""
+    source = MAC_SOURCE.read_text()
+    transcript_start = source.index("    private var transcript: some View {")
+    transcript_end = source.index(
+        "    private var transcriptColumnHeader", transcript_start
+    )
+    transcript = source[transcript_start:transcript_end]
+
+    assert "@Published public private(set) var transcriptAppendRevision" in source
+    assert "transcriptAppendRevision += 1" in source
+    assert ".onChange(of: model.transcriptAppendRevision)" in transcript
+    assert "recordTranscriptAppendRevisionObserved" in transcript
+    assert ".onChange(of: model.transcriptLines.count)" not in transcript
+
+
+def test_annotation_editor_is_docked_outside_transcript_scroll_rows() -> None:
+    """Opening or selecting an annotation leaves the transcript's scroll
+    position alone.
+    """
+    source = MAC_SOURCE.read_text()
+    transcript_start = source.index("    private var transcript: some View {")
+    transcript_end = source.index(
+        "    private var transcriptColumnHeader", transcript_start
+    )
+    transcript = source[transcript_start:transcript_end]
+
+    scroll_start = transcript.index("ScrollView {")
+    scroll_content_end = transcript.index(
+        "                    .background(\n"
+        "                        GeometryReader { geometry in\n"
+        "                            Color.clear.preference(\n"
+        "                                key: "
+        "ScarecrowTranscriptViewportHeightKey.self",
+        scroll_start,
+    )
+    scroll_content = transcript[scroll_start:scroll_content_end]
+    assert "transcriptRows" in scroll_content
+    assert "scarecrow.mac.liveTranscript.bottom" in scroll_content
+    assert "inlineAnnotationEditor" not in scroll_content
+
+    dock_start = transcript.index(".safeAreaInset(edge: .bottom", scroll_start)
+    assert "inlineAnnotationEditor(category)" in transcript[dock_start:]
+
+    assert "if let category = annotationPane.selectedCategory" in transcript
+    assert "inlineAnnotationEditor(category)" in transcript
+    assert (
+        re.search(
+            r"\.onChange\(of: annotationPane\.selectedCategory\) \{[^}]*"
+            r"scrollTranscriptToLatest",
+            transcript,
+        )
+        is None
+    )
+    assert (
+        re.search(
+            r"\.onChange\(of: selectedAnnotationID\) \{[^}]*"
+            r"scrollTranscriptToLatest",
+            transcript,
+        )
+        is None
+    )
