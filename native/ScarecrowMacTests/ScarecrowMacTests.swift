@@ -180,6 +180,253 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(bridge.commands.map(\.name), ["start"])
     }
 
+    func testLateTranscriptWindowTimestampDoesNotRewindRecordingClock() {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        bridge.emitConnection(.connected)
+
+        bridge.emit(.init(
+            name: "meter", state: .recording, text: nil, source: nil,
+            micLevel: 0.5, systemLevel: 0.2, elapsed: 260, decision: nil))
+        bridge.emit(.init(
+            name: "transcript", state: .recording, text: "late system line",
+            source: "system", micLevel: nil, systemLevel: nil, elapsed: 61,
+            decision: nil))
+
+        XCTAssertEqual(model.elapsed, 260)
+        XCTAssertEqual(model.transcriptLines.map(\.elapsed), [61])
+        XCTAssertEqual(model.transcriptRows.flatMap(\.system), ["late system line"])
+
+        bridge.emit(.init(
+            name: "state", state: .stopped, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+        bridge.emit(.init(
+            name: "meter", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: 2, decision: nil))
+        XCTAssertEqual(model.elapsed, 2)
+    }
+
+    func testStartDefersBusyInputInventoryUntilPostStartRefresh() async {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true))
+        bridge.emitConnection(.connected)
+        bridge.beforeCommandReturns = { command in
+            switch command {
+            case "start":
+                bridge.emit(.init(
+                    name: "capabilities", state: nil, text: nil, source: nil,
+                    micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+                    capabilities: ["input_devices"]))
+                bridge.emit(.init(
+                    name: "state", state: .recording, text: nil, source: nil,
+                    micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+            case "input_devices":
+                bridge.emit(.init(
+                    name: "input_devices", state: .recording, text: nil, source: nil,
+                    micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+                    inputDevices: [.init(id: 7, name: "USB Mic")], activeInputID: 7,
+                    success: true, responseCommand: "input_devices"))
+            default:
+                break
+            }
+        }
+
+        model.start()
+        await waitForStart(on: bridge)
+        await waitForCommandCount(2, on: bridge)
+
+        let inputQueries = bridge.actionCommands.filter { $0.name == "input_devices" }
+        XCTAssertEqual(inputQueries.count, 1)
+        XCTAssertEqual(bridge.actionCommands.map(\.name), ["start", "input_devices"])
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.selectedInputID, 7)
+        XCTAssertEqual(model.inputDevices.first?.name, "USB Mic")
+    }
+
+    func testPostStartMetadataReadsAreSerializedAndInputDiscoverySurvives() async {
+        let bridge = FakeBridge()
+        bridge.rejectsOverlappingCommands = true
+        bridge.holdReadCommands = true
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true))
+        bridge.emitConnection(.connected)
+        bridge.beforeCommandReturns = { command in
+            switch command {
+            case "start":
+                bridge.emit(.init(
+                    name: "capabilities", state: nil, text: nil, source: nil,
+                    micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+                    capabilities: ["input_devices"]))
+                bridge.emit(.init(
+                    name: "state", state: .recording, text: nil, source: nil,
+                    micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+            case "annotations":
+                bridge.emit(.init(
+                    name: "annotation_snapshot", state: .recording, text: nil, source: nil,
+                    micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+                    success: true, annotations: [], annotationRevision: 1,
+                    responseCommand: "annotations"))
+            case "input_devices":
+                bridge.emit(.init(
+                    name: "input_devices", state: .recording, text: nil, source: nil,
+                    micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+                    inputDevices: [.init(id: 7, name: "USB Mic")], activeInputID: 7,
+                    success: true, responseCommand: "input_devices"))
+            default:
+                break
+            }
+        }
+
+        model.start()
+        await waitForStart(on: bridge)
+        try? await Task.sleep(for: .milliseconds(80))
+
+        let readCommands = bridge.commands
+            .filter { $0.name == "annotations" || $0.name == "input_devices" }
+            .map(\.name)
+        XCTAssertEqual(readCommands, ["annotations", "input_devices"])
+        XCTAssertEqual(model.selectedInputID, 7)
+        XCTAssertEqual(model.inputDevices.first?.name, "USB Mic")
+        XCTAssertNil(model.errorMessage)
+        XCTAssertFalse(model.status.contains("operation is active"))
+    }
+
+    func testReconnectMetadataReadsAreSerializedWithoutDuplicateInventory() async {
+        let bridge = FakeBridge()
+        bridge.rejectsOverlappingCommands = true
+        bridge.holdReadCommands = true
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        bridge.emitConnection(.connected)
+        bridge.beforeCommandReturns = { command in
+            switch command {
+            case "annotations":
+                bridge.emit(.init(
+                    name: "annotation_snapshot", state: .recording, text: nil, source: nil,
+                    micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+                    success: true, annotations: [], annotationRevision: 1,
+                    responseCommand: "annotations"))
+            case "input_devices":
+                bridge.emit(.init(
+                    name: "input_devices", state: .recording, text: nil, source: nil,
+                    micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+                    inputDevices: [.init(id: 7, name: "USB Mic")], activeInputID: 7,
+                    success: true, responseCommand: "input_devices"))
+            default:
+                break
+            }
+        }
+
+        bridge.emit(.init(
+            name: "capabilities", state: nil, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            capabilities: ["input_devices"]))
+        bridge.emit(.init(
+            name: "state", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: 10, decision: nil))
+        try? await Task.sleep(for: .milliseconds(80))
+
+        let readCommands = bridge.commands
+            .filter { $0.name == "annotations" || $0.name == "input_devices" }
+            .map(\.name)
+        XCTAssertEqual(readCommands, ["annotations", "input_devices"])
+        XCTAssertEqual(model.selectedInputID, 7)
+        XCTAssertEqual(model.inputDevices.first?.name, "USB Mic")
+        XCTAssertNil(model.errorMessage)
+        XCTAssertFalse(model.status.contains("operation is active"))
+    }
+
+    func testFailedAnnotationRefreshStillLoadsCurrentInput() async {
+        let bridge = FakeBridge()
+        bridge.rejectsOverlappingCommands = true
+        bridge.holdReadCommands = true
+        bridge.commandErrors["annotations"] = ScarecrowBridgeClientError.commandFailed("snapshot refused")
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true))
+        bridge.emitConnection(.connected)
+        bridge.beforeCommandReturns = { command in
+            if command == "start" {
+                bridge.emit(.init(
+                    name: "capabilities", state: nil, text: nil, source: nil,
+                    micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+                    capabilities: ["input_devices"]))
+                bridge.emit(.init(
+                    name: "state", state: .recording, text: nil, source: nil,
+                    micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+            } else if command == "input_devices" {
+                bridge.emit(.init(
+                    name: "input_devices", state: .recording, text: nil, source: nil,
+                    micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+                    inputDevices: [.init(id: 7, name: "USB Mic")], activeInputID: 7,
+                    success: true, responseCommand: "input_devices"))
+            }
+        }
+
+        model.start()
+        await waitForStart(on: bridge)
+        try? await Task.sleep(for: .milliseconds(80))
+
+        XCTAssertEqual(model.selectedInputID, 7)
+        XCTAssertEqual(model.inputDevices.first?.name, "USB Mic")
+        XCTAssertFalse(model.status.contains("operation is active"))
+        XCTAssertNotEqual(model.errorMessage, "command operation is active")
+    }
+
+    func testStaleSessionDoesNotContinueQueuedInputRefresh() async {
+        let bridge = FakeBridge()
+        bridge.holdReadCommands = true
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        bridge.emitConnection(.connected)
+        bridge.beforeCommandReturns = { command in
+            if command == "annotations" {
+                bridge.emit(.init(
+                    name: "state", state: .stopped, text: nil, source: nil,
+                    micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+            }
+        }
+
+        bridge.emit(.init(
+            name: "capabilities", state: nil, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            capabilities: ["input_devices"]))
+        bridge.emit(.init(
+            name: "state", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: 10, decision: nil))
+        await waitForAnnotationRequest(on: bridge)
+        try? await Task.sleep(for: .milliseconds(80))
+
+        XCTAssertEqual(model.runtimeState, .stopped)
+        XCTAssertFalse(bridge.commands.contains { $0.name == "input_devices" })
+    }
+
+    func testInputInventoryRetriesOnceAfterRecorderSlotIsBusy() async {
+        let bridge = FakeBridge()
+        bridge.busyInputResponsesRemaining = 1
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        bridge.emitConnection(.connected)
+        bridge.beforeCommandReturns = { command in
+            guard command == "input_devices" else { return }
+            bridge.emit(.init(
+                name: "input_devices", state: .idle, text: nil, source: nil,
+                micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+                inputDevices: [.init(id: 7, name: "USB Mic")], activeInputID: 7,
+                success: true, responseCommand: "input_devices"))
+        }
+
+        bridge.emit(.init(
+            name: "capabilities", state: nil, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            capabilities: ["input_devices"]))
+        try? await Task.sleep(for: .milliseconds(250))
+
+        XCTAssertEqual(bridge.commands.filter { $0.name == "input_devices" }.count, 2)
+        XCTAssertEqual(model.selectedInputID, 7)
+        XCTAssertEqual(model.inputDevices.first?.name, "USB Mic")
+    }
+
     func testLateStartTimeoutIsSuppressedAfterRecordingStateArrives() async {
         let bridge = FakeBridge()
         let model = ScarecrowLocalRecorderViewModel(
@@ -806,6 +1053,125 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertNil(ringAction())
     }
 
+    func testPauseIsPendingImmediatelyAndRepeatedTapsSendOneCommand() async {
+        let bridge = FakeBridge()
+        let model = modelWithLiveSession(bridge)
+        bridge.delaysCommands = true
+
+        model.pause()
+        model.pause()
+        await waitForCommandCount(1, on: bridge)
+
+        XCTAssertTrue(model.isPausing)
+        XCTAssertEqual(model.status, "Pausing…")
+        XCTAssertEqual(bridge.actionCommands.map(\.name), ["pause"])
+        XCTAssertFalse(model.canPause)
+        XCTAssertTrue(model.canStop)
+        XCTAssertEqual(ScarecrowMacCaptureRingAction.resolve(
+            canPause: model.canPause, canResume: model.canResume, canStart: model.canStart,
+            isPausePending: model.isPausing), .pause)
+
+        bridge.emit(stateEvent(.paused, elapsed: model.elapsed, startedAt: nil))
+        bridge.resumeCommand()
+        XCTAssertFalse(model.isPausing)
+        XCTAssertTrue(model.canResume)
+    }
+
+    func testPauseFailureClearsPendingAndAllowsRetry() async {
+        let bridge = FakeBridge()
+        let model = modelWithLiveSession(bridge)
+        bridge.commandErrors["pause"] = ScarecrowBridgeClientError.commandFailed("pause failed")
+
+        model.pause()
+        await waitForCommandCount(1, on: bridge)
+        for _ in 0..<100 where model.isPausing { await Task.yield() }
+
+        XCTAssertFalse(model.isPausing)
+        XCTAssertEqual(model.errorMessage, "pause failed")
+        XCTAssertTrue(model.canPause)
+
+        bridge.commandErrors.removeValue(forKey: "pause")
+        model.pause()
+        await waitForCommandCount(2, on: bridge)
+        XCTAssertTrue(model.isPausing)
+    }
+
+    func testPauseTimeoutKeepsPendingUntilRecorderStateResolves() async {
+        let bridge = FakeBridge()
+        let model = modelWithLiveSession(bridge)
+        bridge.commandErrors["pause"] = ScarecrowBridgeClientError.commandFailed(
+            "Recorder response timed out.")
+
+        model.pause()
+        await waitForCommandCount(1, on: bridge)
+        for _ in 0..<100 where model.errorMessage == nil { await Task.yield() }
+
+        XCTAssertTrue(model.isPausing)
+        model.pause()
+        XCTAssertEqual(bridge.actionCommands.map(\.name), ["pause"])
+
+        bridge.emit(stateEvent(.paused, elapsed: model.elapsed, startedAt: nil))
+        XCTAssertFalse(model.isPausing)
+        XCTAssertTrue(model.canResume)
+        XCTAssertNil(model.errorMessage)
+    }
+
+    func testCaptureRingKeepsYellowStartPresentationWhileStartIsPending() {
+        XCTAssertEqual(
+            ScarecrowMacCaptureRingAction.resolve(
+                canPause: false, canResume: false, canStart: false, isStartPending: true),
+            .start)
+        XCTAssertNil(
+            ScarecrowMacCaptureRingAction.resolve(
+                canPause: false, canResume: false, canStart: false))
+    }
+
+    func testStartLeaseClearsOnDeniedPermissionAndRecordingState() async {
+        let bridge = FakeBridge()
+        let denied = FakeMicrophonePermission(granted: false)
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge, microphonePermission: denied)
+        bridge.emitConnection(.connected)
+
+        model.start()
+        XCTAssertTrue(model.isStarting)
+        await waitForPermission(on: denied)
+        for _ in 0..<100 where model.isStarting { await Task.yield() }
+        XCTAssertFalse(model.isStarting)
+        XCTAssertEqual(model.runtimeState, .idle)
+
+        let granted = FakeMicrophonePermission(granted: true)
+        let second = ScarecrowLocalRecorderViewModel(bridge: bridge, microphonePermission: granted)
+        bridge.emitConnection(.connected)
+        second.start()
+        XCTAssertTrue(second.isStarting)
+        await waitForStart(on: bridge)
+        XCTAssertTrue(second.isStarting)
+        bridge.emit(.init(
+            name: "state", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+        XCTAssertFalse(second.isStarting)
+    }
+
+    func testFailedStartRestoresActionableStartWithoutRecordingPresentation() async {
+        let bridge = FakeBridge()
+        bridge.commandErrors["start"] = ScarecrowBridgeClientError.commandFailed("start failed")
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true))
+        bridge.emitConnection(.connected)
+
+        model.start()
+        await waitForStart(on: bridge)
+        for _ in 0..<100 where model.isStarting { await Task.yield() }
+
+        XCTAssertFalse(model.isStarting)
+        XCTAssertEqual(model.runtimeState, .idle)
+        XCTAssertEqual(
+            ScarecrowMacCaptureRingAction.resolve(
+                canPause: model.canPause, canResume: model.canResume, canStart: model.canStart),
+            .start)
+    }
+
     func testAnnotationsAreMutableOnlyDuringRecordingOrPause() {
         let bridge = FakeBridge()
         let model = ScarecrowLocalRecorderViewModel(
@@ -833,6 +1199,16 @@ final class ScarecrowMacTests: XCTestCase {
             name: "state", state: .stopped, text: nil, source: nil,
             micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
         XCTAssertFalse(model.canAnnotate)
+    }
+
+    func testLevelMeterUsesNonlinearScaleAndClearsPeakAtZero() {
+        XCTAssertEqual(ScarecrowMacLevelMeterBehavior.litSegments(0), 0)
+        XCTAssertEqual(ScarecrowMacLevelMeterBehavior.litSegments(0.06), 3)
+        XCTAssertEqual(ScarecrowMacLevelMeterBehavior.litSegments(0.20), 6)
+        XCTAssertEqual(ScarecrowMacLevelMeterBehavior.litSegments(0, muted: true), 0)
+        XCTAssertNotNil(ScarecrowMacLevelMeterBehavior.peakIndex(0.20))
+        XCTAssertNil(ScarecrowMacLevelMeterBehavior.peakIndex(0))
+        XCTAssertNil(ScarecrowMacLevelMeterBehavior.peakIndex(0, muted: true))
     }
 
     func testCaptureRingActionTitlesAndSymbolsNeverOfferStop() {
@@ -2142,6 +2518,10 @@ private final class FakeBridge: ScarecrowBridgeServing {
     var beforeCommandReturns: ((String) -> Void)?
     var delaysCommands = false
     var delaysDecisions = false
+    var rejectsOverlappingCommands = false
+    var holdReadCommands = false
+    var busyInputResponsesRemaining = 0
+    private var inFlightCommand: String?
     private var commandContinuation: CheckedContinuation<Void, Never>?
     private var decisionContinuation: CheckedContinuation<Void, Never>?
 
@@ -2152,10 +2532,34 @@ private final class FakeBridge: ScarecrowBridgeServing {
     }
     func send(command: String, payload: [String: String]) async throws {
         commands.append(.init(name: command, payload: payload))
+        var ownsAdmission = false
+        defer {
+            if ownsAdmission { inFlightCommand = nil }
+        }
+        if rejectsOverlappingCommands {
+            if let inFlightCommand {
+                emit(.init(
+                    name: "warning", state: .recording, text: "command operation is active",
+                    source: nil, micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+                throw ScarecrowBridgeClientError.commandFailed("command operation is active")
+            }
+            inFlightCommand = command
+            ownsAdmission = true
+        }
         if delaysCommands {
             await withCheckedContinuation { continuation in
                 commandContinuation = continuation
             }
+        }
+        if holdReadCommands && (command == "annotations" || command == "input_devices") {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        if command == "input_devices", busyInputResponsesRemaining > 0 {
+            busyInputResponsesRemaining -= 1
+            emit(.init(
+                name: "warning", state: .idle, text: "command operation is active",
+                source: nil, micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+            throw ScarecrowBridgeClientError.commandFailed("command operation is active")
         }
         beforeCommandReturns?(command)
         if let error = commandErrors[command] { throw error }

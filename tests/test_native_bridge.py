@@ -598,6 +598,142 @@ def test_closed_writer_cannot_authorize_postprocessing() -> None:
         local.close()
 
 
+def test_socket_writer_coalesces_meter_after_bounded_fifo_backlog() -> None:
+    class BlockedConnection:
+        def __init__(self) -> None:
+            self.started = threading.Event()
+            self.release = threading.Event()
+            self.finished = threading.Event()
+            self.frames: list[bytes] = []
+
+        def sendall(self, frame: bytes) -> None:
+            if not self.frames:
+                self.started.set()
+                if not self.release.wait(2.0):
+                    raise OSError("test send was not released")
+            self.frames.append(frame)
+            if len(self.frames) == 5:
+                self.finished.set()
+
+    connection = BlockedConnection()
+    writer = _SocketWriter(connection, capacity=3)  # type: ignore[arg-type]
+    accepted_meters: list[bool] = []
+    try:
+        writer.start()
+        assert writer.send({"kind": "control", "sequence": 0})
+        assert connection.started.wait(1.0)
+
+        for sequence in range(1, 4):
+            assert writer.send({"kind": "control", "sequence": sequence})
+
+        def send_meters() -> None:
+            for sequence in range(50):
+                accepted_meters.append(
+                    writer.send(
+                        {"event": EventName.METER.value, "sequence": sequence},
+                        event_name=EventName.METER.value,
+                    )
+                )
+
+        producer = threading.Thread(target=send_meters)
+        producer.start()
+        producer.join(timeout=1.0)
+        assert not producer.is_alive(), "meter sends blocked behind socket I/O"
+        assert all(accepted_meters)
+        assert writer.queue.qsize() == writer.queue.maxsize == 3
+
+        connection.release.set()
+        assert connection.finished.wait(1.0)
+        writer.close()
+
+        frames = [decode_frame(frame) for frame in connection.frames]
+        controls = [
+            frame["sequence"] for frame in frames if frame.get("kind") == "control"
+        ]
+        meters = [
+            frame["sequence"] for frame in frames if frame.get("event") == "meter"
+        ]
+        assert controls == [0, 1, 2, 3]
+        assert meters == [49]
+        assert frames[-1]["event"] == EventName.METER.value
+    finally:
+        connection.release.set()
+        writer.close()
+
+
+def test_socket_writer_services_latest_meter_during_backlog() -> None:
+    class BackloggedConnection:
+        def __init__(self) -> None:
+            self.first_started = threading.Event()
+            self.release_first = threading.Event()
+            self.second_started = threading.Event()
+            self.release_second = threading.Event()
+            self.meter_sent = threading.Event()
+            self.post_meter_control_started = threading.Event()
+            self.release_post_meter_control = threading.Event()
+            self.frames: list[bytes] = []
+
+        def sendall(self, data: bytes) -> None:
+            frame = decode_frame(data)
+            if frame.get("sequence") == 0:
+                self.first_started.set()
+                assert self.release_first.wait(2.0)
+            elif frame.get("sequence") == 1:
+                self.second_started.set()
+                assert self.release_second.wait(2.0)
+            elif frame.get("sequence") == 16:
+                self.post_meter_control_started.set()
+                assert self.release_post_meter_control.wait(2.0)
+            self.frames.append(data)
+            if frame.get("event") == EventName.METER.value:
+                self.meter_sent.set()
+
+    connection = BackloggedConnection()
+    writer = _SocketWriter(connection, capacity=32)  # type: ignore[arg-type]
+    try:
+        writer.start()
+        assert writer.send({"kind": "control", "sequence": 0})
+        assert connection.first_started.wait(1.0)
+
+        for sequence in range(1, 17):
+            assert writer.send({"kind": "control", "sequence": sequence})
+        for sequence in range(8):
+            assert writer.send(
+                {"event": EventName.METER.value, "sequence": sequence},
+                event_name=EventName.METER.value,
+            )
+
+        connection.release_first.set()
+        assert connection.second_started.wait(1.0)
+        for sequence in range(17, 21):
+            assert writer.send({"kind": "control", "sequence": sequence})
+        for sequence in range(8, 50):
+            assert writer.send(
+                {"event": EventName.METER.value, "sequence": sequence},
+                event_name=EventName.METER.value,
+            )
+
+        connection.release_second.set()
+        assert connection.meter_sent.wait(1.0)
+        assert connection.post_meter_control_started.wait(1.0)
+        frames = [decode_frame(frame) for frame in connection.frames]
+        controls = [
+            frame["sequence"] for frame in frames if frame.get("kind") == "control"
+        ]
+        meters = [
+            frame["sequence"] for frame in frames if frame.get("event") == "meter"
+        ]
+        assert controls == list(range(16))
+        assert meters == [49]
+        assert frames[-1]["event"] == EventName.METER.value
+        assert not writer.queue.empty()
+    finally:
+        connection.release_first.set()
+        connection.release_second.set()
+        connection.release_post_meter_control.set()
+        writer.close()
+
+
 def test_stop_without_summary_starts_postprocessing_over_the_socket() -> None:
     """Regression: the bridge started the prepared pipeline only after a plain
     ``stop``; ``stop_without_summary`` left the session in PROCESSING until the

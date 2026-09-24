@@ -799,6 +799,58 @@ def test_concrete_headless_owner_shares_capture_batching_and_marker_teardown(
     assert not owner.post_processing_pending
 
 
+def test_paused_poll_keeps_meters_zero_after_pause(tmp_path) -> None:
+    session = _HeadlessSession(tmp_path)
+    mic = _HeadlessResource()
+    system = _HeadlessResource()
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        mic_tap_handle=type("Tap", (), {"sample_rate": 48_000})(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: mic,
+        sys_capture_factory=lambda **_kwargs: system,
+        aec_factory=lambda **_kwargs: _HeadlessResource(),
+    )
+    events: list = []
+    runtime = RuntimeCoordinator(capture=owner, event_sink=events.append)
+
+    assert runtime.dispatch(command("start")).ok
+    assert runtime.dispatch(command("pause", "pause")).ok
+    owner.poll(elapsed=2)
+
+    meters = [event for event in events if event.name is EventName.METER]
+    assert meters[-1].payload["mic"] == 0.0
+    assert meters[-1].payload["system"] == 0.0
+
+
+def test_lifecycle_fenced_poll_emits_meter_without_vad_or_recovery(
+    tmp_path,
+) -> None:
+    fixture = _rotating_owner(tmp_path)
+    assert fixture.runtime.dispatch(command("start")).ok
+    fenced: list[str] = []
+    fixture.owner.recover_aec_if_dead = (  # type: ignore[method-assign]
+        lambda: fenced.append("recovery")
+    )
+
+    entered = threading.Event()
+    release = threading.Event()
+    handle = fixture.runtime.lifecycle.dispatch_operation(
+        OperationKind.ROTATION,
+        lambda _token: (entered.set(), release.wait(1.0))[1],
+        operation_id="meter-fence",
+    )
+    assert entered.wait(1.0)
+    fixture.owner.poll(elapsed=2)
+
+    assert fixture.batch.calls == []
+    assert fenced == []
+    assert any(event.name is EventName.METER for event in fixture.events)
+
+    release.set()
+    assert handle.wait(1.0).ok
+
+
 def test_processing_skip_preserves_session_and_discard_moves_after_stage_exit(
     tmp_path,
 ) -> None:

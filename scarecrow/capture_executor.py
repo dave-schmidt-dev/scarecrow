@@ -46,6 +46,10 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+_SLOW_PAUSE_RESOURCE = 0.5
+_SLOW_ACTIVE_LEASE = 0.5
+_ACTIVE_LEASE_LOG_INTERVAL = 5.0
+
 
 class RebuildGenerationGuard:
     """Compatibility epoch for the executor's legacy direct adapter calls."""
@@ -642,6 +646,8 @@ class HeadlessCaptureExecutor(CaptureExecutor):
         self._capture_generation = 0
         self._stop_event = threading.Event()
         self._poll_thread: threading.Thread | None = None
+        self._last_active_lease_log_at = float("-inf")
+        self._last_active_lease_kind: str | None = None
         self._started_at = 0.0
         # Wall clock, not the monotonic capture clock: it is the anchor a
         # client labels transcript lines against, and it must survive a
@@ -1409,13 +1415,22 @@ class HeadlessCaptureExecutor(CaptureExecutor):
         runtime = self._runtime
         if runtime is None:
             return
-        mic = getattr(self._audio_recorder, "peak_level", 0.0) or 0.0
-        system = getattr(self._sys_capture, "peak_level", None)
+        with self._lock:
+            paused = self._paused
+            mic_resource = self._audio_recorder
+            system_resource = self._sys_capture
+            elapsed = self._elapsed
+        if paused:
+            mic = 0.0
+            system = 0.0 if system_resource is not None else None
+        else:
+            mic = getattr(mic_resource, "peak_level", 0.0) or 0.0
+            system = getattr(system_resource, "peak_level", None)
         with contextlib.suppress(TypeError, ValueError):
             runtime.emit_meter(
                 float(mic),
                 system,
-                elapsed=self.elapsed,
+                elapsed=elapsed,
                 word_count=self.word_count,
             )
 
@@ -1677,29 +1692,61 @@ class HeadlessCaptureExecutor(CaptureExecutor):
         """Drive VAD batching, AEC recovery, and bounded live meters."""
         with self._lock:
             active = self._runtime.lifecycle.active if self._runtime else None
-            if not self._recording or self._paused or active is not None:
+            if not self._recording:
                 return
-            now_elapsed = self.elapsed if elapsed is None else max(0, int(elapsed))
-            self._elapsed = now_elapsed
-            batch = self._batch
-            mic = self._stt_source()
-            system = self._sys_capture
-        if batch is not None:
-            with contextlib.suppress(Exception):
-                batch.poll_drain(mic, system, now_elapsed)
-        # Mirror TUI _check_segment_boundary: rotate at timed segment boundary.
-        _should_rotate = False
-        with self._lock:
-            if self._recording and not self._paused and self._session is not None:
-                cfg = self._default_cfg()
-                seg_duration = cfg.SEGMENT_DURATION_SECONDS
-                if now_elapsed // seg_duration + 1 > self._segment:
-                    _should_rotate = True
-        if _should_rotate:
-            self._rotate_segment(now_elapsed)
-        self._monitor_capture_liveness()
-        self.recover_aec_if_dead()
+            # VAD/recovery work is fenced while a lifecycle operation owns the
+            # capture lease (AEC recovery, rotation, device switch). The meter
+            # must still fire at the poll cadence so the UI does not freeze.
+            # Paused sessions also skip VAD but still emit explicit zero meters.
+            vad_fenced = self._paused or active is not None
+            if active is not None:
+                age = max(0.0, self._monotonic() - active.token.admitted_at)
+                kind = str(active.token.kind)
+                now = self._monotonic()
+                if age >= _SLOW_ACTIVE_LEASE and (
+                    kind != self._last_active_lease_kind
+                    or now - self._last_active_lease_log_at
+                    >= _ACTIVE_LEASE_LOG_INTERVAL
+                ):
+                    log.warning(
+                        "VAD polling held by active lifecycle: kind=%s age=%.3fs",
+                        kind,
+                        age,
+                    )
+                    self._last_active_lease_log_at = now
+                    self._last_active_lease_kind = kind
+            if not vad_fenced:
+                now_elapsed = self.elapsed if elapsed is None else max(0, int(elapsed))
+                self._elapsed = now_elapsed
+                batch = self._batch
+                mic = self._stt_source()
+                system = self._sys_capture
+        if not vad_fenced:
+            if batch is not None:
+                note_elapsed = getattr(batch, "note_live_elapsed", None)
+                if not callable(note_elapsed):
+                    implementation = getattr(batch, "_impl", None)
+                    note_elapsed = getattr(implementation, "_note_live_elapsed", None)
+                if callable(note_elapsed):
+                    note_elapsed(now_elapsed)
+                with contextlib.suppress(Exception):
+                    batch.poll_drain(mic, system, now_elapsed)
+            # Mirror TUI _check_segment_boundary: rotate at timed segment boundary.
+            _should_rotate = False
+            with self._lock:
+                if self._recording and not self._paused and self._session is not None:
+                    cfg = self._default_cfg()
+                    seg_duration = cfg.SEGMENT_DURATION_SECONDS
+                    if now_elapsed // seg_duration + 1 > self._segment:
+                        _should_rotate = True
+            if _should_rotate:
+                self._rotate_segment(now_elapsed)
+            self._monitor_capture_liveness()
+        # Publish before recovery: replacement/restart may wait on lifecycle
+        # work or device resources, but the poll cadence must remain visible.
         self._runtime_meter()
+        if not vad_fenced:
+            self.recover_aec_if_dead()
 
     def _poll_loop(self) -> None:
         interval = getattr(self._default_cfg(), "VAD_POLL_INTERVAL_MS", 250) / 1000
@@ -2206,11 +2253,26 @@ class HeadlessCaptureExecutor(CaptureExecutor):
             pause = getattr(resource, "pause", None)
             if not callable(pause):
                 continue
+            resource_kind = (
+                "aec"
+                if resource is self._aec_capture
+                else "mic"
+                if resource is self._audio_recorder
+                else "sys"
+            )
+            started = self._monotonic()
             with contextlib.suppress(Exception):
                 if resource is self._aec_capture:
                     pause(mic=not self._mic_muted, far=not self._sys_muted)
                 else:
                     pause()
+            duration = max(0.0, self._monotonic() - started)
+            if duration >= _SLOW_PAUSE_RESOURCE:
+                log.warning(
+                    "Slow Pause resource blocking: resource=%s duration=%.3fs",
+                    resource_kind,
+                    duration,
+                )
         with self._lock:
             self._elapsed = elapsed
             self._paused = True
@@ -2226,6 +2288,16 @@ class HeadlessCaptureExecutor(CaptureExecutor):
                 self._pause_drain_thread = thread
                 thread.start()
         self._runtime_status("Paused")
+        # Emit zero meters promptly for both sources: the recorders are now
+        # paused and will not produce new audio, so any non-zero peak_level
+        # they still carry from before the pause is stale.  A connected client
+        # would otherwise see the last non-zero meter frozen until it reconnects.
+        runtime = self._runtime
+        if runtime is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                runtime.emit_meter(
+                    0.0, 0.0, elapsed=elapsed, word_count=self.word_count
+                )
         return None
 
     def resume(self) -> object:

@@ -278,7 +278,7 @@ class Config:
     SYS_VAD_SILENCE_THRESHOLD: float = 0.01  # tuned via sweep (2026-04-09)
     SYS_VAD_MIN_SILENCE_MS: int = 1250  # tuned via sweep (2026-04-09)
     SYS_VAD_MIN_BUFFER_SECONDS: float = 2.0
-    SYS_VAD_MAX_BUFFER_SECONDS: int = 10  # hard drain — must beat mic to echo filter
+    SYS_VAD_MAX_BUFFER_SECONDS: int = 5  # hard drain for responsive continuous speech
     SYS_VAD_MIN_SPEECH_RATIO: float = (
         0.05  # reject silence-only buffers (e.g. paused audio)
     )

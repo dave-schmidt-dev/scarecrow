@@ -141,7 +141,8 @@ final class ScarecrowBridgeClientTests: XCTestCase {
         XCTAssertEqual(
             ScarecrowBridgeClient.responseTimeout(for: "start", defaultTimeout: 2),
             ScarecrowBridgeClient.startResponseTimeout)
-        XCTAssertEqual(ScarecrowBridgeClient.responseTimeout(for: "pause", defaultTimeout: 2), 2)
+        XCTAssertEqual(ScarecrowBridgeClient.responseTimeout(for: "pause", defaultTimeout: 2), 10)
+        XCTAssertEqual(ScarecrowBridgeClient.responseTimeout(for: "pause", defaultTimeout: 15), 15)
         XCTAssertEqual(ScarecrowBridgeClient.responseTimeout(for: "stop", defaultTimeout: 2), 120)
         XCTAssertEqual(ScarecrowBridgeClient.responseTimeout(for: "stop_without_summary", defaultTimeout: 2), 120)
         XCTAssertEqual(ScarecrowBridgeClient.responseTimeout(for: "start", defaultTimeout: 45), 45)
@@ -740,7 +741,7 @@ final class ScarecrowBridgeClientTests: XCTestCase {
         // that is still coming, and then report a timeout that never happened.
         let recall = ScarecrowBridgeClient.responseTimeout(for: "speaker_recall", defaultTimeout: 2)
         XCTAssertGreaterThanOrEqual(recall, 5)
-        XCTAssertEqual(ScarecrowBridgeClient.responseTimeout(for: "pause", defaultTimeout: 2), 2)
+        XCTAssertEqual(ScarecrowBridgeClient.responseTimeout(for: "pause", defaultTimeout: 2), 10)
     }
 
     func testSpeakerDecisionRequestWithSuggestionAndPrefillParses() throws {

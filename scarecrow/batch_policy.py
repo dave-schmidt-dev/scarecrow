@@ -299,7 +299,9 @@ class BatchDrainPolicyMixin:
             sys_result = sys_cap.drain_buffer_with_energies()
             if sys_result is not None:
                 sys_audio, sys_chunk_energies = sys_result
-                sys_audio = self._sys_gate_helper(sys_audio, sys_chunk_energies)
+                sys_audio = self._sys_gate_helper(
+                    sys_audio, sys_chunk_energies, elapsed
+                )
                 if sys_audio is not None and len(sys_audio) > 0:
                     sys_elapsed = self._sys_batch_window_start
                     self._sys_batch_window_start = elapsed
@@ -363,7 +365,9 @@ class BatchDrainPolicyMixin:
             sys_result = sys_cap.drain_buffer_with_energies()
             if sys_result is not None:
                 sys_audio, sys_chunk_energies = sys_result
-                sys_audio = self._sys_gate_helper(sys_audio, sys_chunk_energies)
+                sys_audio = self._sys_gate_helper(
+                    sys_audio, sys_chunk_energies, elapsed
+                )
                 if sys_audio is not None and len(sys_audio) > 0:
                     sys_elapsed = self._sys_batch_window_start
                     self._sys_batch_window_start = elapsed
@@ -425,7 +429,9 @@ class BatchDrainPolicyMixin:
                 sys_result = sys_cap.drain_buffer_with_energies()
                 if sys_result is not None:
                     sys_audio, sys_chunk_energies = sys_result
-                    sys_audio = self._sys_gate_helper(sys_audio, sys_chunk_energies)
+                    sys_audio = self._sys_gate_helper(
+                        sys_audio, sys_chunk_energies, elapsed
+                    )
                     if sys_audio is not None and len(sys_audio) > 0:
                         sys_elapsed = self._sys_batch_window_start
                         self._sys_batch_window_start = elapsed
@@ -826,6 +832,14 @@ class BatchDrainPolicyMixin:
                 max_e,
                 cfg.SYS_VAD_SILENCE_THRESHOLD * 0.5,
             )
+            # The audio was destructively removed from the buffer; the next
+            # accepted buffer must NOT inherit this suppressed window's start
+            # as its timestamp.  Advance the window-start now so a later
+            # accepted batch is stamped with the correct boundary.  Mirrors
+            # the identical advance already present in _soft_drain_mic's
+            # "Skipping low-speech buffer" branch (see batch_policy.py ~L554)
+            # and in _mic_abs_floor_gate_helper's "audio is None" branch.
+            self._sys_batch_window_start = elapsed
             return True
 
         batch_elapsed = self._sys_batch_window_start
@@ -834,7 +848,7 @@ class BatchDrainPolicyMixin:
         return True
 
     def _sys_gate_helper(
-        self, audio: np.ndarray, chunk_energies: list[float]
+        self, audio: np.ndarray, chunk_energies: list[float], elapsed: int
     ) -> np.ndarray | None:
         """Binary near-silence gate for the sys force-flush call sites.
 
@@ -892,6 +906,9 @@ class BatchDrainPolicyMixin:
                     f"Suppressed {self._sys_suppressed_count} near-silence "
                     "sys buffer(s)"
                 )
+            # The drain consumed this window even though no transcript was
+            # admitted; do not stamp the next accepted buffer with its start.
+            self._sys_batch_window_start = elapsed
             return None
         return audio
 

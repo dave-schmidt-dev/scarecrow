@@ -26,6 +26,39 @@ def test_prepare_sets_is_ready() -> None:
     t.shutdown(timeout=0)
 
 
+def test_slow_inference_logs_duration_without_result_payload(caplog) -> None:
+    t = Transcriber()
+    t._ready = True
+    t._model_manager = MagicMock()
+    with (
+        patch("scarecrow.transcriber.time.monotonic", side_effect=(1.0, 2.1)),
+        patch(
+            "scarecrow.transcriber.client.stt_pcm",
+            return_value={"text": "not logged"},
+        ),
+        caplog.at_level("WARNING", logger="scarecrow.transcriber"),
+    ):
+        assert t._transcribe_parakeet(np.zeros(16000, dtype=np.float32)) == "not logged"
+
+    assert "Slow STT inference" in caplog.text
+    assert "not logged" not in caplog.text
+
+
+def test_inference_at_threshold_does_not_warn(caplog) -> None:
+    t = Transcriber()
+    with (
+        patch("scarecrow.transcriber.time.monotonic", side_effect=(1.0, 1.9)),
+        patch(
+            "scarecrow.transcriber.client.stt_pcm",
+            return_value={"text": ""},
+        ),
+        caplog.at_level("WARNING", logger="scarecrow.transcriber"),
+    ):
+        t._transcribe_parakeet(np.zeros(16000, dtype=np.float32))
+
+    assert "Slow STT inference" not in caplog.text
+
+
 def test_shutdown_marks_not_ready() -> None:
     """shutdown() must mark the daemon-backed transcriber not ready."""
     t = Transcriber()

@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,6 +48,7 @@ def test_start_requests_microphone_before_bridge_start_command() -> None:
     source = MAC_SOURCE.read_text()
     start = source.index("public func start()")
     request = source.index("requestMicrophonePermission(startPayload: payload)", start)
-    command = source.index('command("start", payload: startPayload)', request)
-
-    assert request < command
+    request_body = source[request : source.index("public func pause()", request)]
+    assert re.search(
+        r'command\(\s*"start"\s*,\s*payload:\s*startPayload\b', request_body
+    )

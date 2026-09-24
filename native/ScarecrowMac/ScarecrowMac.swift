@@ -1026,7 +1026,7 @@ public final class ScarecrowMacCaptureTelemetry: ObservableObject {
         if let systemLevel, self.systemLevel != systemLevel {
             self.systemLevel = systemLevel
         }
-        if let elapsed, self.elapsed != elapsed {
+        if let elapsed, elapsed >= self.elapsed, self.elapsed != elapsed {
             self.elapsed = elapsed
         }
         if let wordCount, self.wordCount != wordCount {
@@ -1079,6 +1079,18 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     /// edit is discarded instead of overwriting it.
     private var appliedAnnotationRevision = 0
     private var annotationSessionID: String?
+    /// Start owns a short lifecycle lease while its response is pending. The
+    /// recorder refuses read queries during that lease, so refreshes observed
+    /// on capabilities/state events are deferred until start completes.
+    private var startLifecycleLeaseActive = false
+    /// Automatic annotation and input inventory reads share the recorder's
+    /// single command slot. Keep one ordered reader and coalesce requests by
+    /// session epoch so reconnect/start events cannot race each other.
+    private var automaticMetadataRefreshTask: Task<Void, Never>?
+    private var pendingAutomaticAnnotationEpoch: Int?
+    private var pendingAutomaticInputEpoch: Int?
+    private var requestedAutomaticAnnotationEpoch: Int?
+    private var requestedAutomaticInputEpoch: Int?
     /// True once the recorder has sent its own session start. From then on the
     /// locally derived anchor is never used, so a pause cannot move it.
     private var hasAuthoritativeSessionStart = false
@@ -1096,6 +1108,8 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public private(set) var systemGain = "normal"
     @Published public private(set) var processingProgress: String?
     @Published public private(set) var isRequestingMicrophonePermission = false
+    @Published public private(set) var isStarting = false
+    @Published public private(set) var isPausing = false
     @Published public private(set) var microphonePermissionState: ScarecrowMacMicrophonePermissionState
     @Published public private(set) var isAwaitingSummaryRevision = false
     @Published public private(set) var pendingProcessingControl: String?
@@ -1131,10 +1145,11 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
 
     public var canStart: Bool {
         !isRequestingMicrophonePermission
+            && !isStarting
             && connectionState == .connected
             && [.idle, .stopped, .discarded].contains(runtimeState)
     }
-    public var canPause: Bool { runtimeState == .recording }
+    public var canPause: Bool { runtimeState == .recording && !isPausing }
     public var canResume: Bool { runtimeState == .paused }
     public var canStop: Bool { runtimeState == .recording || runtimeState == .paused }
     public var canAnnotate: Bool { runtimeState == .recording || runtimeState == .paused }
@@ -1184,6 +1199,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     public func start() {
         guard canStart else { return }
         let payload = sessionName.isEmpty ? [:] : ["session_name": sessionName]
+        isStarting = true
         requestMicrophonePermission(startPayload: payload)
     }
 
@@ -1198,6 +1214,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             isRequestingMicrophonePermission = false
             refreshMicrophonePermission()
             guard granted else {
+                isStarting = false
                 status = "Microphone access required"
                 errorMessage = "Microphone access is required to record. Allow Scarecrow in System Settings, then try again."
                 return
@@ -1206,12 +1223,38 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             guard let startPayload else { return }
             guard connectionState == .connected,
                   [.idle, .stopped, .discarded].contains(runtimeState) else {
+                isStarting = false
                 return
             }
-            command("start", payload: startPayload)
+            startLifecycleLeaseActive = true
+            command(
+                "start",
+                payload: startPayload,
+                onFailure: { [weak self] in
+                    guard let self else { return }
+                    startLifecycleLeaseActive = false
+                    isStarting = false
+                    if runtimeState == .recording {
+                        refreshAutomaticMetadata(annotations: true, inputDevices: supportsInputSelection)
+                    }
+                },
+                onSuccess: { [weak self] in
+                    guard let self else { return }
+                    startLifecycleLeaseActive = false
+                    if runtimeState == .recording || runtimeState == .paused {
+                        refreshAutomaticMetadata(annotations: true, inputDevices: supportsInputSelection)
+                    }
+                })
         }
     }
-    public func pause() { command("pause") }
+    public func pause() {
+        guard canPause else { return }
+        isPausing = true
+        status = "Pausing…"
+        command(
+            "pause",
+            onFailure: { [weak self] in self?.isPausing = false })
+    }
     public func resume() { command("resume") }
     public func stop() { command("stop") }
     public func stopWithoutSummary() {
@@ -1250,10 +1293,95 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     /// dropped socket, would otherwise show an empty pane over a session full
     /// of notes. Replaying the projection is the only correct repair:
     /// reissuing the create/update/delete commands would duplicate operations.
-    public func refreshAnnotations() {
+    public func refreshAnnotations(reportFailure: Bool = true) {
         guard Self.activeRuntimeStates.contains(runtimeState) else { return }
         requestedAnnotationEpoch = annotationEpoch
-        command("annotations")
+        command("annotations", reportFailure: reportFailure)
+    }
+
+    /// Serializes best-effort metadata reads that the recorder admits one at a
+    /// time. Each session epoch schedules at most one read of each kind. An
+    /// annotation failure is isolated so input discovery still runs.
+    private func refreshAutomaticMetadata(annotations: Bool, inputDevices: Bool) {
+        guard connectionState == .connected else { return }
+        let epoch = annotationEpoch
+        if annotations,
+           Self.activeRuntimeStates.contains(runtimeState),
+           requestedAutomaticAnnotationEpoch != epoch {
+            requestedAutomaticAnnotationEpoch = epoch
+            pendingAutomaticAnnotationEpoch = epoch
+            // Some peers publish the snapshot event before the send waiter
+            // resumes. Correlate it at scheduling time so that early reply
+            // is judged against the session that requested it.
+            requestedAnnotationEpoch = epoch
+        }
+        if inputDevices,
+           supportsInputSelection,
+           requestedAutomaticInputEpoch != epoch {
+            requestedAutomaticInputEpoch = epoch
+            pendingAutomaticInputEpoch = epoch
+        }
+        guard automaticMetadataRefreshTask == nil else { return }
+        automaticMetadataRefreshTask = Task { @MainActor [weak self] in
+            await self?.drainAutomaticMetadataRefreshes()
+        }
+    }
+
+    private func drainAutomaticMetadataRefreshes() async {
+        while connectionState == .connected {
+            if let epoch = pendingAutomaticAnnotationEpoch {
+                pendingAutomaticAnnotationEpoch = nil
+                guard epoch == annotationEpoch,
+                      Self.activeRuntimeStates.contains(runtimeState) else { continue }
+                requestedAnnotationEpoch = epoch
+                do {
+                    try await bridge.send(command: "annotations", payload: [:])
+                    clearTransientRecorderTimeout()
+                } catch {
+                    // Input inventory is independent and is still attempted below.
+                }
+                continue
+            }
+            if let epoch = pendingAutomaticInputEpoch {
+                pendingAutomaticInputEpoch = nil
+                guard epoch == annotationEpoch,
+                      connectionState == .connected,
+                      supportsInputSelection else { continue }
+                await sendAutomaticInputInventory(epoch: epoch)
+                continue
+            }
+            break
+        }
+        automaticMetadataRefreshTask = nil
+        if connectionState == .connected,
+           pendingAutomaticAnnotationEpoch != nil || pendingAutomaticInputEpoch != nil {
+            automaticMetadataRefreshTask = Task { @MainActor [weak self] in
+                await self?.drainAutomaticMetadataRefreshes()
+            }
+        }
+    }
+
+    /// A user action may briefly own the recorder's command slot. Retry input
+    /// discovery once after that lease can resolve, then stop; every other
+    /// failure remains best effort and a reconnect can schedule a fresh read.
+    private func sendAutomaticInputInventory(epoch: Int) async {
+        do {
+            try await bridge.send(command: "input_devices", payload: [:])
+            clearTransientRecorderTimeout()
+        } catch {
+            guard error as? ScarecrowBridgeClientError ==
+                    .commandFailed("command operation is active") else { return }
+            try? await Task.sleep(for: .milliseconds(150))
+            guard epoch == annotationEpoch,
+                  connectionState == .connected,
+                  supportsInputSelection else { return }
+            do {
+                try await bridge.send(command: "input_devices", payload: [:])
+                clearTransientRecorderTimeout()
+            } catch {
+                // One retry is the limit for this session epoch.
+            }
+        }
     }
     public func switchInput(to id: Int) {
         let previous = selectedInputID
@@ -1571,14 +1699,32 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         _ name: String,
         payload: [String: String] = [:],
         reportFailure: Bool = true,
-        onFailure: (@MainActor () -> Void)? = nil
+        onFailure: (@MainActor () -> Void)? = nil,
+        onSuccess: (@MainActor () -> Void)? = nil
     ) {
         Task {
             do {
                 try await bridge.send(command: name, payload: payload)
                 clearTransientRecorderTimeout()
+                onSuccess?()
             }
             catch {
+                if name == "start" { startLifecycleLeaseActive = false }
+                if name == "pause",
+                   error as? ScarecrowBridgeClientError == .commandFailed(
+                       "Recorder response timed out.") {
+                    if runtimeState == .paused {
+                        clearTransientRecorderTimeout()
+                        return
+                    }
+                    if runtimeState == .recording {
+                        // The bridge timeout abandons only its waiter. The
+                        // recorder may still own the Pause operation; keep
+                        // the control pending so another tap cannot collide.
+                        record(error)
+                        return
+                    }
+                }
                 onFailure?()
                 if name == "start",
                    runtimeState == .recording,
@@ -1616,6 +1762,15 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
                 "lifecycle=connected_session_interrupted state=\(runtimeState.rawValue)")
         }
         connectionState = connection
+        if losesConnectedRecorder {
+            isPausing = false
+            isStarting = false
+            startLifecycleLeaseActive = false
+            pendingAutomaticAnnotationEpoch = nil
+            pendingAutomaticInputEpoch = nil
+            requestedAutomaticAnnotationEpoch = nil
+            requestedAutomaticInputEpoch = nil
+        }
         switch connection {
         case .disconnected:
             if recorderSessionInterrupted {
@@ -1674,6 +1829,11 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         guard runtimeState != state else { return }
         let previous = runtimeState
         runtimeState = state
+        if state != .recording { isPausing = false }
+        if state == .paused { clearTransientRecorderTimeout() }
+        if state == .recording || Self.terminalRuntimeStates.contains(state) {
+            isStarting = false
+        }
         let wasActive = Self.activeRuntimeStates.contains(previous)
         if state == .recording && !wasActive {
             // Defensive: a fresh session never inherits stale telemetry, even if the
@@ -1797,6 +1957,10 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         requestedAnnotationEpoch = nil
         appliedAnnotationRevision = 0
         annotationSessionID = nil
+        pendingAutomaticAnnotationEpoch = nil
+        pendingAutomaticInputEpoch = nil
+        requestedAutomaticAnnotationEpoch = nil
+        requestedAutomaticInputEpoch = nil
         sessionStart = nil
         hasAuthoritativeSessionStart = false
         telemetry.reset()
@@ -1823,8 +1987,11 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     private func apply(event: ScarecrowBridgeEvent) {
         if event.name == "capabilities" {
             if capabilities != event.capabilities { capabilities = event.capabilities }
-            if capabilities.contains("input_devices") {
-                refreshInputDevices(reportFailure: false)
+            if capabilities.contains("input_devices"), !startLifecycleLeaseActive {
+                let sessionIsActive = Self.activeRuntimeStates.contains(runtimeState)
+                refreshAutomaticMetadata(
+                    annotations: sessionIsActive,
+                    inputDevices: true)
             }
         }
         if event.name == "input_devices" {
@@ -1853,8 +2020,9 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         if runtimeState == .recording && previousState != .recording {
             // A client that attached mid-session, or reconnected, learns the
             // durable annotations here rather than showing an empty pane.
-            refreshAnnotations()
-            if supportsInputSelection { refreshInputDevices(reportFailure: false) }
+            if !startLifecycleLeaseActive {
+                refreshAutomaticMetadata(annotations: true, inputDevices: supportsInputSelection)
+            }
         }
         // A response may arrive after the awaiter has already timed out. It is
         // still useful activity, but only clears the transient timeout banner;
@@ -1863,7 +2031,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         telemetry.update(
             micLevel: event.micLevel,
             systemLevel: event.systemLevel,
-            elapsed: event.elapsed,
+            elapsed: event.name == "transcript" ? nil : event.elapsed,
             wordCount: event.wordCount
         )
         // The recorder's own session start, when it sends one. `elapsed`
@@ -1874,7 +2042,9 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             hasAuthoritativeSessionStart = true
             if sessionStart != authoritative { sessionStart = authoritative }
         }
-        if let elapsed = event.elapsed, !hasAuthoritativeSessionStart {
+        if let elapsed = event.elapsed,
+           event.name != "transcript",
+           !hasAuthoritativeSessionStart {
             let anchor = Date().addingTimeInterval(-elapsed)
             // Re-anchor only when unset or materially adrift. Recomputing every
             // event would make the wall-clock column jitter with bridge latency;
@@ -1890,7 +2060,10 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         }
         if event.name == "transcript", let text = event.text {
             appendTranscriptLine(
-                .init(lane: .init(source: event.source), text: text, elapsed: elapsed))
+                .init(
+                    lane: .init(source: event.source),
+                    text: text,
+                    elapsed: event.elapsed ?? self.elapsed))
         }
         if let decision = event.decision {
             pendingDecision = decision
@@ -1964,7 +2137,10 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
                 speakerRecallNotice = "No prior speakers found"
             }
         }
-        if event.name == "command_error" { errorMessage = event.text ?? "The recorder rejected this action." }
+        if event.name == "command_error" {
+            if event.responseCommand == "pause" { isPausing = false }
+            errorMessage = event.text ?? "The recorder rejected this action."
+        }
         // A refused annotation refresh already got a message naming what
         // failed; the bare recorder error would replace it with something the
         // owner cannot act on.
@@ -3493,12 +3669,39 @@ public enum ScarecrowMacCaptureRingAction: Equatable, Sendable {
     /// already publishes. `nil` means the ring is inert (for example while
     /// processing, where the rail owns the available actions).
     public static func resolve(
-        canPause: Bool, canResume: Bool, canStart: Bool
+        canPause: Bool, canResume: Bool, canStart: Bool,
+        isStartPending: Bool = false, isPausePending: Bool = false
     ) -> ScarecrowMacCaptureRingAction? {
-        if canPause { return .pause }
+        if canPause || isPausePending { return .pause }
         if canResume { return .resume }
+        if isStartPending { return .start }
         if canStart { return .start }
         return nil
+    }
+}
+
+/// Pure presentation rules for the fixed-width microphone ladder.
+public enum ScarecrowMacLevelMeterBehavior {
+    public static let segmentCount = 12
+
+    /// A square-root curve makes ordinary speech levels visible without
+    /// over-emphasizing the top of the meter.
+    public static func scaledLevel(_ level: Double, muted: Bool = false) -> Double {
+        guard !muted else { return 0 }
+        let clamped = min(max(level, 0), 1)
+        return clamped == 0 ? 0 : sqrt(clamped)
+    }
+
+    public static func litSegments(_ level: Double, muted: Bool = false) -> Int {
+        Int((scaledLevel(level, muted: muted) * Double(segmentCount)).rounded(.up))
+    }
+
+    /// A peak marker is only valid while there is a current nonzero signal.
+    /// This keeps silence visually silent even when the input settles at zero.
+    public static func peakIndex(_ level: Double, muted: Bool = false) -> Int? {
+        let scaled = scaledLevel(level, muted: muted)
+        guard scaled > 0 else { return nil }
+        return min(segmentCount - 1, Int((scaled * Double(segmentCount)).rounded(.up)) - 1)
     }
 }
 
@@ -3542,6 +3745,7 @@ public struct ScarecrowMacContentView: View {
     @StateObject private var nearby: ScarecrowMacNearbyViewModel
     @StateObject private var recordings: ScarecrowMacRecordingsViewModel
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var confirmsDiscard = false
     @State private var isEditingSummary = false
     @State private var selection: ScarecrowDesign.Destination? = .capture
@@ -4051,32 +4255,41 @@ public struct ScarecrowMacContentView: View {
 
     private var captureRingAction: ScarecrowMacCaptureRingAction? {
         ScarecrowMacCaptureRingAction.resolve(
-            canPause: model.canPause, canResume: model.canResume, canStart: model.canStart)
+            canPause: model.canPause, canResume: model.canResume, canStart: model.canStart,
+            isStartPending: model.isStarting, isPausePending: model.isPausing)
     }
 
     private func recordingControl(accessibilityIdentifier: String) -> some View {
         let action = captureRingAction
-        let isEnabled = action != nil
+        let isEnabled = action != nil && !model.isStarting && !model.isPausing
         let isIdleStart = action == .start
         let isLive = model.canStop
+        let isPausePending = model.isPausing
+        let isStartPresentation = isIdleStart
         let controlDiameter = (action ?? .start).controlDiameter
-        let foreground = isEnabled
-            ? ((isLive || isIdleStart) ? Color.scarecrowAccentInk : Color.scarecrowTextPrimary)
-            : Color.scarecrowDisabledForeground
+        let foreground = (isEnabled || isPausePending)
+            ? ((isLive || isStartPresentation) ? Color.scarecrowAccentInk : Color.scarecrowTextPrimary)
+            : (isStartPresentation ? Color.scarecrowAccentInk : Color.scarecrowDisabledForeground)
         let background: Color
-        if !isEnabled {
+        if isStartPresentation {
+            background = Color.scarecrowAccent
+        } else if isPausePending {
+            background = Color.scarecrowRecording
+        } else if !isEnabled {
             background = Color.scarecrowDisabledBackground
         } else if isLive {
             background = Color.scarecrowRecording
-        } else if isIdleStart {
-            background = Color.scarecrowAccent
         } else {
             background = Color.scarecrowSurface
         }
-        let border = isEnabled
-            ? (isLive ? Color.scarecrowRecording : Color.scarecrowAccent)
-            : Color.scarecrowDisabledForeground
-        let accessibilityLabel = (action ?? .start).accessibilityLabel
+        let border: Color = isStartPresentation
+            ? Color.scarecrowAccent
+            : ((isEnabled || isPausePending)
+                ? (isLive ? Color.scarecrowRecording : Color.scarecrowAccent)
+                : Color.scarecrowDisabledForeground)
+        let accessibilityLabel = model.isPausing
+            ? "Pausing recording"
+            : (action ?? .start).accessibilityLabel
 
         return Button {
             switch action {
@@ -4090,7 +4303,7 @@ public struct ScarecrowMacContentView: View {
                 Image(systemName: (action ?? .start).symbolName)
                     .imageScale(isIdleStart ? .large : .medium)
                     .fontWeight(.semibold)
-                Text((action ?? .start).title)
+                Text(model.isPausing ? "Pausing…" : (action ?? .start).title)
                     .font(isIdleStart
                         ? .system(.headline, design: .default, weight: .semibold)
                         : ScarecrowDesign.Typography.eyebrow)
@@ -4109,6 +4322,9 @@ public struct ScarecrowMacContentView: View {
         .frame(minWidth: controlDiameter, minHeight: controlDiameter)
         .accessibilityIdentifier(accessibilityIdentifier)
         .accessibilityLabel(accessibilityLabel)
+        .animation(
+            reduceMotion ? nil : .easeInOut(duration: 0.18),
+            value: model.runtimeState)
     }
 
     private struct ScarecrowMacRecordingElapsedView: View {
@@ -5386,26 +5602,16 @@ public struct ScarecrowMacContentView: View {
         let level: Double
         var isMuted = false
 
-        /// Decays rather than resetting, so a transient peak stays readable for
-        /// a moment after the level drops away from it.
-        @State private var peak: Double = 0
-
         private static let segmentCount = 12
         private static let segmentSpacing: CGFloat = 2
         private static let segmentHeight: CGFloat = 8
-        private static let peakDecayPerUpdate = 0.04
         /// Segment fractions above these switch the ladder into caution and clip.
         private static let cautionFraction = 0.7
         private static let clipFraction = 0.85
 
         var body: some View {
-            let clamped = isMuted ? 0 : min(max(level, 0), 1)
-            let lit = Int((clamped * Double(Self.segmentCount)).rounded(.up))
-            let peakIndex = peak > 0
-                ? min(
-                    Self.segmentCount - 1,
-                    Int((peak * Double(Self.segmentCount)).rounded(.up)) - 1)
-                : -1
+            let lit = ScarecrowMacLevelMeterBehavior.litSegments(level, muted: isMuted)
+            let peakIndex = ScarecrowMacLevelMeterBehavior.peakIndex(level, muted: isMuted) ?? -1
             return HStack(spacing: Self.segmentSpacing) {
                 ForEach(0..<Self.segmentCount, id: \.self) { index in
                     RoundedRectangle(cornerRadius: 1.5, style: .continuous)
@@ -5418,10 +5624,6 @@ public struct ScarecrowMacContentView: View {
                 }
             }
             .frame(height: Self.segmentHeight)
-            .onChange(of: level) { _, newValue in
-                let value = min(max(newValue, 0), 1)
-                peak = value >= peak ? value : max(value, peak - Self.peakDecayPerUpdate)
-            }
         }
 
         private static func segmentColor(

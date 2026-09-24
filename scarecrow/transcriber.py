@@ -23,6 +23,8 @@ log = logging.getLogger(__name__)
 
 _MAX_RETRIES = 2  # total attempts = 3 (1 initial + 2 retries)
 _RETRY_DELAY = 0.5  # seconds between retries
+_SLOW_INFERENCE = 1.0
+_SLOW_RESULT_CALLBACK = 0.25
 
 # Bounded STT deadlines (task 1.5 contract, reports/functionality-recovery-
 # contract.md §3.1). ``client.stt_pcm``'s own default is 600 s, which is ~3400x
@@ -182,12 +184,22 @@ class Transcriber:
         it may include a model load.
         """
         timeout = STT_DEADLINE if self._warmed else STT_WARMUP_DEADLINE
-        text = client.stt_pcm(
-            audio,
-            sample_rate=self._cfg.SAMPLE_RATE,
-            model=self._cfg.PARAKEET_MODEL,
-            timeout=timeout,
-        )["text"]
+        started = time.monotonic()
+        try:
+            text = client.stt_pcm(
+                audio,
+                sample_rate=self._cfg.SAMPLE_RATE,
+                model=self._cfg.PARAKEET_MODEL,
+                timeout=timeout,
+            )["text"]
+        finally:
+            duration = max(0.0, time.monotonic() - started)
+            if duration >= _SLOW_INFERENCE:
+                log.warning(
+                    "Slow STT inference: duration=%.3fs audio_seconds=%.3f",
+                    duration,
+                    len(audio) / max(1, int(self._cfg.SAMPLE_RATE)),
+                )
         # Only a completed call proves the model is resident; a failure may
         # well have been the load itself, so the allowance must not be spent.
         self._warmed = True
@@ -254,16 +266,29 @@ class Transcriber:
                 # Success — reset failure tracking
                 self._consecutive_failures = 0
                 if text and self._is_hallucination(text):
-                    log.debug("Filtered hallucination: %r", text)
+                    log.debug("Filtered hallucinated STT result")
                     return ""
                 if text and emit_callback:
-                    if (
-                        source == "sys"
-                        and self._bindings.on_sys_batch_result is not None
-                    ):
-                        self._bindings.on_sys_batch_result(text, batch_elapsed)
-                    elif self._bindings.on_batch_result is not None:
-                        self._bindings.on_batch_result(text, batch_elapsed)
+                    callback = (
+                        self._bindings.on_sys_batch_result
+                        if source == "sys"
+                        else self._bindings.on_batch_result
+                    )
+                    if callback is None and source == "sys":
+                        callback = self._bindings.on_batch_result
+                    if callback is not None:
+                        started = time.monotonic()
+                        try:
+                            callback(text, batch_elapsed)
+                        finally:
+                            duration = max(0.0, time.monotonic() - started)
+                            if duration >= _SLOW_RESULT_CALLBACK:
+                                log.warning(
+                                    "Slow STT result callback: source=%s "
+                                    "duration=%.3fs",
+                                    source,
+                                    duration,
+                                )
                 return text if text else ""
             except _BUSY:
                 # Daemon backpressure — skip this tick without counting a failure

@@ -194,6 +194,36 @@ def test_submit_rejects_empty_audio() -> None:
     assert coordinator.snapshot.pending_count == 0
 
 
+def test_slow_capture_submit_logs_bounded_timing_metadata(caplog) -> None:
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    clock = iter((10.0, 12.0))
+    coordinator._impl._monotonic = lambda: next(clock)
+    coordinator._impl._note_live_elapsed(12)
+
+    with caplog.at_level("WARNING", logger="scarecrow.batch_jobs"):
+        coordinator._impl._observe_submission("mic", AUDIO, 2)
+
+    assert "Slow capture buffering before STT submit" in caplog.text
+    assert "source=mic" in caplog.text
+    assert "window_elapsed=2" in caplog.text
+    assert "live_elapsed=12" in caplog.text
+    assert "audio_seconds=" in caplog.text
+
+
+def test_fast_capture_submit_does_not_warn(caplog) -> None:
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    clock = iter((10.0, 10.1))
+    coordinator._impl._monotonic = lambda: next(clock)
+    coordinator._impl._note_live_elapsed(2)
+
+    with caplog.at_level("WARNING", logger="scarecrow.batch_jobs"):
+        coordinator._impl._observe_submission("sys", AUDIO, 2)
+
+    assert "Slow capture buffering before STT submit" not in caplog.text
+
+
 def test_public_submit_reports_busy_source_and_loss() -> None:
     transcriber = BlockingTranscriber()
     bindings, *_ = _bindings(transcriber=transcriber)
@@ -405,6 +435,38 @@ def test_mute_boundary_submits_audio_and_updates_window() -> None:
     assert [source for source, _, _ in submissions] == ["mic"]
     assert coordinator.snapshot.mic_window_start == 7
     _wait_pending(coordinator)
+    coordinator.shutdown(wait=True)
+
+
+def test_suppressed_sys_soft_drain_advances_window_start() -> None:
+    submissions: list[tuple[str, object, int]] = []
+    bindings, *_ = _bindings(_submissions=submissions)
+    coordinator = BatchCoordinator(bindings)
+    sys_cap = FakeRecorder(
+        drain_to_silence_result=(AUDIO, [0.0] * 10),
+    )
+
+    coordinator.poll_drain(None, sys_cap, elapsed=5)
+    sys_cap.drain_to_silence_result = (AUDIO, [1.0] * 10)
+    coordinator.poll_drain(None, sys_cap, elapsed=9)
+
+    assert [(source, elapsed) for source, _, elapsed in submissions] == [("sys", 5)]
+    coordinator.shutdown(wait=True)
+
+
+def test_suppressed_sys_force_flush_advances_window_start() -> None:
+    submissions: list[tuple[str, object, int]] = []
+    bindings, *_ = _bindings(_submissions=submissions)
+    coordinator = BatchCoordinator(bindings)
+    sys_cap = FakeRecorder(
+        drain_buffer_with_energies_result=(AUDIO, [0.0] * 10),
+    )
+
+    coordinator.boundary_drain(None, sys_cap, elapsed=5, check_busy=True)
+    sys_cap.drain_buffer_with_energies_result = (AUDIO, [1.0] * 10)
+    coordinator.boundary_drain(None, sys_cap, elapsed=9, check_busy=True)
+
+    assert [(source, elapsed) for source, _, elapsed in submissions] == [("sys", 5)]
     coordinator.shutdown(wait=True)
 
 

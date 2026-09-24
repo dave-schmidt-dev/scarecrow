@@ -14,6 +14,7 @@ import contextlib
 import json
 import logging
 import logging.handlers
+import math
 import os
 import socket
 import subprocess
@@ -113,6 +114,7 @@ DEFAULT_RESTART_LIMIT = 3
 DEFAULT_RESTART_WINDOW = 60.0
 SHUTDOWN_WAIT_TIMEOUT = 1.0
 WRITER_JOIN_TIMEOUT = 1.0
+METER_SERVICE_INTERVAL = 16
 
 T = TypeVar("T")
 
@@ -205,6 +207,17 @@ class _SocketWriter:
         self.conn = conn
         self.queue: Queue[bytes | None] = Queue(maxsize=capacity)
         self.dropped = 0
+        self._meter_lock = threading.Lock()
+        self._pending_meter: bytes | None = None
+        self._meter_received = 0
+        self._meter_delivered = 0
+        self._meter_coalesced = 0
+        self._meter_send_errors = 0
+        self._meter_shutdown_dropped = 0
+        self._meter_max_mic = 0.0
+        self._meter_max_system = 0.0
+        self._last_meter_log = time.monotonic()
+        self._last_meter_snapshot = (0, 0, 0, 0, 0)
         self._stop = threading.Event()
         self._close_lock = threading.Lock()
         self._thread = threading.Thread(
@@ -226,18 +239,35 @@ class _SocketWriter:
         except BridgeProtocolError:
             log.exception("failed to encode bridge message")
             return False
+        if event_name == EventName.METER.value:
+            with self._meter_lock:
+                if self._stop.is_set():
+                    return False
+                self._meter_received += 1
+                payload = message.get("payload")
+                if isinstance(payload, Mapping):
+                    self._meter_max_mic = max(
+                        self._meter_max_mic, self._nonzero_level(payload.get("mic"))
+                    )
+                    self._meter_max_system = max(
+                        self._meter_max_system,
+                        self._nonzero_level(payload.get("system")),
+                    )
+                if self._pending_meter is not None:
+                    self._meter_coalesced += 1
+                    self.dropped += 1
+                self._pending_meter = frame
+            self._log_meter_stats()
+            return True
         try:
             self.queue.put_nowait(frame)
             return True
         except Full:
-            # Meter events are disposable; all other events remain visible by
-            # dropping the oldest queued event and counting the loss.
-            if event_name == EventName.METER.value:
-                self.dropped += 1
-                return False
+            # Preserve the existing bounded-queue policy for non-meter events.
             with contextlib.suppress(Empty):
                 self.queue.get_nowait()
-            self.dropped += 1
+            with self._meter_lock:
+                self.dropped += 1
             try:
                 self.queue.put_nowait(frame)
                 return True
@@ -247,7 +277,12 @@ class _SocketWriter:
     def close(self) -> None:
         """Stop the writer without attempting to join its own thread."""
         with self._close_lock:
-            self._stop.set()
+            with self._meter_lock:
+                self._stop.set()
+                if self._pending_meter is not None:
+                    self._pending_meter = None
+                    self._meter_shutdown_dropped += 1
+                    self.dropped += 1
             join_writer = self._thread.is_alive()
             if join_writer:
                 with contextlib.suppress(Full):
@@ -256,24 +291,95 @@ class _SocketWriter:
             self._thread.join(timeout=WRITER_JOIN_TIMEOUT)
             if self._thread.is_alive():
                 raise TimeoutError("bridge writer did not stop before the deadline")
+        self._log_meter_stats(force=True)
 
     def runs_on_current_thread(self) -> bool:
         """Return whether a caller is executing in this writer's thread."""
         return self._thread is threading.current_thread()
 
     def _run(self) -> None:
+        nonmeter_frames_since_meter = 0
         while not self._stop.is_set():
-            try:
-                frame = self.queue.get(timeout=0.2)
-            except Empty:
-                continue
+            is_meter = False
+            frame = None
+            if nonmeter_frames_since_meter >= METER_SERVICE_INTERVAL:
+                with self._meter_lock:
+                    frame = self._pending_meter
+                    self._pending_meter = None
+                if frame is not None:
+                    is_meter = True
+                else:
+                    nonmeter_frames_since_meter = 0
+            if frame is None:
+                try:
+                    frame = self.queue.get(timeout=0.2)
+                except Empty:
+                    with self._meter_lock:
+                        frame = self._pending_meter
+                        self._pending_meter = None
+                    if frame is None:
+                        continue
+                    is_meter = True
             if frame is None:
                 return
             try:
                 self.conn.sendall(frame)
             except OSError:
+                if is_meter:
+                    with self._meter_lock:
+                        self._meter_send_errors += 1
                 self._stop.set()
+                self._log_meter_stats(force=True)
                 return
+            if is_meter:
+                with self._meter_lock:
+                    self._meter_delivered += 1
+                self._log_meter_stats()
+                nonmeter_frames_since_meter = 0
+            else:
+                nonmeter_frames_since_meter += 1
+
+    def _log_meter_stats(self, *, force: bool = False) -> None:
+        """Log aggregate numeric meter transport stats at most every 30 sec."""
+        if not log.isEnabledFor(logging.DEBUG):
+            return
+        now = time.monotonic()
+        with self._meter_lock:
+            if not force and now - self._last_meter_log < 30.0:
+                return
+            snapshot = (
+                self._meter_received,
+                self._meter_delivered,
+                self._meter_coalesced,
+                self._meter_send_errors,
+                self._meter_shutdown_dropped,
+            )
+            if snapshot == self._last_meter_snapshot:
+                return
+            self._last_meter_snapshot = snapshot
+            self._last_meter_log = now
+            pending = int(self._pending_meter is not None)
+            max_mic = self._meter_max_mic
+            max_system = self._meter_max_system
+            self._meter_max_mic = 0.0
+            self._meter_max_system = 0.0
+        log.debug(
+            "bridge meter transport received=%d delivered=%d coalesced=%d "
+            "send_errors=%d shutdown_dropped=%d pending=%d "
+            "max_mic_nonzero=%.6f max_system_nonzero=%.6f",
+            *snapshot,
+            pending,
+            max_mic,
+            max_system,
+        )
+
+    @staticmethod
+    def _nonzero_level(value: object) -> float:
+        """Return a finite positive level for aggregate diagnostics only."""
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return 0.0
+        level = float(value)
+        return level if math.isfinite(level) and level > 0 else 0.0
 
 
 class NativeBridgeServer:

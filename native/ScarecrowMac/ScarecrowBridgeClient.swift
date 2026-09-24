@@ -907,6 +907,9 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
     /// Outwaits the recorder's bounded 32-second synchronous dispatch while
     /// retaining a finite failure for a Start request that never answers.
     public static let startResponseTimeout: TimeInterval = 35
+    /// Pause synchronously stops the recorder's audio resources before it
+    /// replies. Keep this beyond the expected stop interval, but finite.
+    public static let pauseResponseTimeout: TimeInterval = 10
     /// Matches `scarecrow.speaker_recall.RECALL_SCAN_DEADLINE` (3s) plus room
     /// for the round trip, so a bounded scan always outlives the client's wait.
     public static let recallResponseTimeout: TimeInterval = 6
@@ -1016,6 +1019,8 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
             return max(defaultTimeout, startResponseTimeout)
         case "stop", "stop_without_summary":
             return max(defaultTimeout, durableCloseResponseTimeout)
+        case "pause":
+            return max(defaultTimeout, pauseResponseTimeout)
         case "speaker_recall":
             // The recorder bounds the library scan itself and dispatches it
             // inline on its reader thread. Abandoning the request earlier than

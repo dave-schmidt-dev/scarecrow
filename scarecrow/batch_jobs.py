@@ -95,6 +95,10 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+_SLOW_CAPTURE_SUBMIT = 1.0
+_SLOW_STT_QUEUE = 0.5
+_SLOW_RESULT_DELIVERY = 0.25
+
 
 @dataclass(slots=True)
 class BatchCoordinatorBindings:
@@ -303,6 +307,13 @@ class _BatchCoordinatorCore(BatchDrainPolicyMixin):
         # al., below) — not a replacement for it. See
         # _mic_abs_floor_gate_helper's docstring.
         self._mic_abs_floor_suppressed_count: int = 0
+        self._live_elapsed: int | None = None
+        self._poll_started_at: float | None = None
+
+    def _note_live_elapsed(self, elapsed: int) -> None:
+        """Stamp the current VAD poll for text-free submission diagnostics."""
+        self._live_elapsed = elapsed
+        self._poll_started_at = self._monotonic()
 
     @property
     def _batch_window_start(self) -> int:
@@ -434,6 +445,27 @@ class _BatchCoordinatorCore(BatchDrainPolicyMixin):
 
     def _observe_submission(self, source: str, audio, elapsed: int) -> None:
         """Notify the optional observer without changing job admission."""
+        submitted_at = self._monotonic()
+        live_elapsed = self._live_elapsed
+        capture_to_submit = 0.0
+        if self._poll_started_at is not None and live_elapsed is not None:
+            capture_to_submit = max(
+                0.0,
+                submitted_at
+                - (self._poll_started_at - max(0.0, float(live_elapsed - elapsed))),
+            )
+        audio_seconds = len(audio) / max(1, self._sample_rate())
+        if capture_to_submit >= _SLOW_CAPTURE_SUBMIT:
+            log.warning(
+                "Slow capture buffering before STT submit: source=%s "
+                "window_elapsed=%d live_elapsed=%d capture_to_submit=%.3fs "
+                "audio_seconds=%.3f",
+                source,
+                elapsed,
+                live_elapsed if live_elapsed is not None else elapsed,
+                capture_to_submit,
+                audio_seconds,
+            )
         observer = self._bindings.on_submit
         if observer is None:
             return
@@ -513,8 +545,9 @@ class _BatchCoordinatorCore(BatchDrainPolicyMixin):
 
         self._observe_submission(source, audio, elapsed)
 
+        queued_at = self._monotonic()
         fn = functools.partial(
-            self._run_batch, self._generation_value, source, is_probe
+            self._run_batch, self._generation_value, source, is_probe, queued_at
         )
         future = self._ensure_executor().submit(fn, audio, elapsed)
         if source == "mic":
@@ -632,7 +665,7 @@ class _BatchCoordinatorCore(BatchDrainPolicyMixin):
 
     @staticmethod
     def _monotonic() -> float:
-        """Seam for tests; the breaker lease is the only wall-clock consumer."""
+        """Clock seam shared by breaker and bounded timing diagnostics."""
         return time.monotonic()
 
     def _sample_rate(self) -> int:
@@ -675,6 +708,7 @@ class _BatchCoordinatorCore(BatchDrainPolicyMixin):
         token: int,
         source: str,
         is_probe: bool,
+        queued_at: float,
         audio,
         elapsed: int,
     ):
@@ -688,6 +722,13 @@ class _BatchCoordinatorCore(BatchDrainPolicyMixin):
         """
         self._result_token.value = token
         try:
+            queue_wait = max(0.0, self._monotonic() - queued_at)
+            if queue_wait >= _SLOW_STT_QUEUE:
+                log.warning(
+                    "Slow STT FIFO queue wait: source=%s wait=%.3fs",
+                    source,
+                    queue_wait,
+                )
             return self._bindings.transcriber.transcribe_batch(
                 audio, elapsed, source=source
             )
@@ -1095,11 +1136,20 @@ class _BatchCoordinatorCore(BatchDrainPolicyMixin):
             log.debug("Dropping late/stale mic batch result")
             self._loss.record("stale_drops", sample_rate=self._sample_rate())
             return
-        self._bindings.post_to_ui(
-            functools.partial(self._bindings.on_transcript, source="mic"),
-            text,
-            elapsed,
-        )
+        started = self._monotonic()
+        try:
+            self._bindings.post_to_ui(
+                functools.partial(self._bindings.on_transcript, source="mic"),
+                text,
+                elapsed,
+            )
+        finally:
+            delivery = max(0.0, self._monotonic() - started)
+            if delivery >= _SLOW_RESULT_DELIVERY:
+                log.warning(
+                    "Slow STT result delivery: source=mic duration=%.3fs",
+                    delivery,
+                )
 
     def _on_sys_batch_result(self, text: str, elapsed: int) -> None:
         """app.py origin: ``_on_sys_batch_result`` (1268-1280)."""
@@ -1107,11 +1157,20 @@ class _BatchCoordinatorCore(BatchDrainPolicyMixin):
             log.debug("Dropping late/stale sys batch result")
             self._loss.record("stale_drops", sample_rate=self._sample_rate())
             return
-        self._bindings.post_to_ui(
-            functools.partial(self._bindings.on_transcript, source="sys"),
-            text,
-            elapsed,
-        )
+        started = self._monotonic()
+        try:
+            self._bindings.post_to_ui(
+                functools.partial(self._bindings.on_transcript, source="sys"),
+                text,
+                elapsed,
+            )
+        finally:
+            delivery = max(0.0, self._monotonic() - started)
+            if delivery >= _SLOW_RESULT_DELIVERY:
+                log.warning(
+                    "Slow STT result delivery: source=sys duration=%.3fs",
+                    delivery,
+                )
 
     # ------------------------------------------------------------------
     # Private helpers

@@ -11,6 +11,8 @@ import numpy as np
 import pytest
 
 from scarecrow.audio_util import ChunkBuffer
+from scarecrow.batching import BatchCoordinator, BatchCoordinatorBindings
+from scarecrow.config import Config
 
 
 @pytest.fixture()
@@ -41,6 +43,88 @@ def _append_buffer_chunks(capture, *chunks: tuple[np.ndarray, float]) -> None:
     """Populate the production ChunkBuffer through its one supported seam."""
     for chunk, energy in chunks:
         capture._transcription_buffer.append(chunk, energy)
+
+
+def test_sys_poll_drain_hard_cap_preserves_order_and_vad_boundary(
+    output_path: Path, mock_sf
+) -> None:
+    """Continuous system speech drains at five seconds with no sample loss."""
+    from scarecrow.sys_audio import SystemAudioCapture
+
+    submissions: list[tuple[str, np.ndarray, int]] = []
+    transcriber = MagicMock()
+    transcriber.transcribe_batch.return_value = "ok"
+    transcriber.consecutive_failures = 0
+    coordinator = BatchCoordinator(
+        BatchCoordinatorBindings(
+            transcriber=transcriber,
+            on_transcript=MagicMock(),
+            on_warning=MagicMock(),
+            on_error=MagicMock(),
+            post_to_ui=lambda callback, *args: callback(*args),
+            cfg=Config(),
+            mic_muted=lambda: True,
+            sys_muted=lambda: False,
+            rotation_guard=lambda: False,
+            on_submit=lambda source, audio, elapsed: submissions.append(
+                (source, audio, elapsed)
+            ),
+        )
+    )
+    capture = SystemAudioCapture(output_path, sample_rate=48000)
+    capture.start()
+
+    speech_chunks = [
+        np.full(12000, 0.15 + index * 0.002, dtype=np.float32) for index in range(28)
+    ]
+    silence_chunk = np.zeros(12000, dtype=np.float32)
+    expected_speech = np.concatenate(
+        [
+            np.full(
+                4000,
+                np.int16(chunk[0] * 32768) / 32768.0,
+                dtype=np.float32,
+            )
+            for chunk in speech_chunks
+        ]
+    )
+
+    def ingest_and_poll(chunk: np.ndarray, quarter_seconds: int) -> None:
+        capture.ingest_frames(chunk)
+        coordinator.poll_drain(None, capture, quarter_seconds // 4)
+
+    try:
+        # Twenty 250ms chunks are exactly five seconds; the hard cap must
+        # submit this continuous stream without waiting for a silence boundary.
+        for index, chunk in enumerate(speech_chunks[:20], start=1):
+            ingest_and_poll(chunk, index)
+        assert len(submissions) == 1, "continuous system audio was not submitted at 5s"
+        assert submissions[0][0] == "sys"
+        assert submissions[0][2] == 0
+        assert len(submissions[0][1]) == 5 * 16000
+        np.testing.assert_allclose(submissions[0][1], expected_speech[: 5 * 16000])
+
+        # The remaining two seconds stay buffered until five 250ms silent
+        # chunks establish the configured 1.25-second VAD boundary.
+        for index, chunk in enumerate(speech_chunks[20:], start=21):
+            ingest_and_poll(chunk, index)
+        assert len(submissions) == 1
+        for index in range(29, 33):
+            ingest_and_poll(silence_chunk, index)
+        assert len(submissions) == 1
+        assert capture.buffer_seconds == pytest.approx(3.0)
+        ingest_and_poll(silence_chunk, 33)
+
+        assert len(submissions) == 2
+        assert submissions[1][0] == "sys"
+        assert submissions[1][2] == 5
+        expected_silent_tail = np.zeros(5 * 4000, dtype=np.float32)
+        expected_submitted = np.concatenate([expected_speech, expected_silent_tail])
+        submitted = np.concatenate([audio for _, audio, _ in submissions])
+        np.testing.assert_allclose(submitted, expected_submitted, atol=1e-6)
+    finally:
+        coordinator.shutdown(wait=True)
+        capture.stop()
 
 
 def test_sys_capture_start_stop_uses_aggregate_format(
