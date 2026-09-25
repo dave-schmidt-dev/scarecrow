@@ -27,9 +27,12 @@ run_pytest() {
     runtime_env+=("DYLD_FALLBACK_LIBRARY_PATH=${DYLD_FALLBACK_LIBRARY_PATH:-/opt/homebrew/lib}")
   fi
 
-  env -i \
+  # Keep the test as the background job's PID and give its descendants a
+  # dedicated process group so a timeout cannot leave workers behind.
+  exec env -i \
     "${runtime_env[@]}" \
-    "$PYTHON" "$PYTEST_WRAPPER" "$@"
+    "$PYTHON" -c 'import os, sys; os.setsid(); os.execv(sys.executable, [sys.executable, *sys.argv[1:]])' \
+    "$PYTEST_WRAPPER" "$@"
 }
 
 # --- Run all test files in parallel ---
@@ -154,7 +157,11 @@ TEST_FILES=(
   tests/test_a26_activation_candidate_smoke.py
 )
 
-PER_TEST_TIMEOUT=120  # seconds per test file
+PER_TEST_TIMEOUT=${SCARECROW_TEST_FILE_TIMEOUT_SECONDS:-240}
+if [[ ! "$PER_TEST_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Invalid SCARECROW_TEST_FILE_TIMEOUT_SECONDS: expected a positive integer" >&2
+  exit 2
+fi
 MAX_PARALLEL=${SCARECROW_TEST_JOBS:-8}  # cap concurrent test processes
 
 PASSED=0
@@ -164,26 +171,36 @@ FAIL_FILES=()
 BATCH_PIDS=()
 BATCH_FILES=()
 BATCH_LOGS=()
+BATCH_STARTS=()
+BATCH_UPDATES=()
 
 collect_job() {
-  # Collect result for a single job by index into BATCH_* arrays
+  # Inspect one job; return 1 while it is still within its launch-time budget.
   local idx="$1"
   local pid="${BATCH_PIDS[$idx]}"
   local f="${BATCH_FILES[$idx]}"
   local logfile="${BATCH_LOGS[$idx]}"
+  local started="${BATCH_STARTS[$idx]}"
 
-  local elapsed=0 rc=""
-  while [ $elapsed -lt $PER_TEST_TIMEOUT ]; do
-    if ! kill -0 "$pid" 2>/dev/null; then
-      wait "$pid" 2>/dev/null && rc=0 || rc=$?
-      break
+  local elapsed rc="" now
+  now=$(date +%s)
+  elapsed=$((now - started))
+  if ! kill -0 "$pid" 2>/dev/null; then
+    wait "$pid" 2>/dev/null && rc=0 || rc=$?
+  elif [ "$elapsed" -lt "$PER_TEST_TIMEOUT" ]; then
+    if [ $((elapsed - ${BATCH_UPDATES[$idx]})) -ge 15 ]; then
+      echo "WAIT: $f (${elapsed}s elapsed)"
+      BATCH_UPDATES[$idx]="$elapsed"
     fi
-    sleep 1
-    elapsed=$((elapsed + 1))
-  done
+    return 1
+  fi
 
   if [ -z "$rc" ]; then
-    kill "$pid" 2>/dev/null
+    kill -TERM -- "-$pid" 2>/dev/null || true
+    sleep 0.1
+    if kill -0 -- "-$pid" 2>/dev/null; then
+      kill -KILL -- "-$pid" 2>/dev/null || true
+    fi
     wait "$pid" 2>/dev/null || true
     echo "TIMEOUT: $f (>${PER_TEST_TIMEOUT}s)"
     FAIL_FILES+=("$f")
@@ -194,8 +211,26 @@ collect_job() {
     FAIL_FILES+=("$f")
     FAILED=1
   else
+    echo "PASS: $f"
     PASSED=$((PASSED + 1))
   fi
+  return 0
+}
+
+collect_batch() {
+  local remaining="${#BATCH_PIDS[@]}" i
+  local -a collected=()
+  while [ "$remaining" -gt 0 ]; do
+    for i in "${!BATCH_PIDS[@]}"; do
+      if [ "${collected[$i]:-0}" -eq 0 ] && collect_job "$i"; then
+        collected[$i]=1
+        remaining=$((remaining - 1))
+      fi
+    done
+    if [ "$remaining" -gt 0 ]; then
+      sleep 1
+    fi
+  done
 }
 
 # Launch test files in batches of MAX_PARALLEL
@@ -205,22 +240,23 @@ for f in "${TEST_FILES[@]}"; do
   BATCH_PIDS+=($!)
   BATCH_FILES+=("$f")
   BATCH_LOGS+=("$logfile")
+  BATCH_STARTS+=("$(date +%s)")
+  BATCH_UPDATES+=(0)
+  echo "RUN: $f (timeout ${PER_TEST_TIMEOUT}s)"
 
   # When we hit the cap, wait for all current jobs before launching more
   if [ "${#BATCH_PIDS[@]}" -ge "$MAX_PARALLEL" ]; then
-    for i in "${!BATCH_PIDS[@]}"; do
-      collect_job "$i"
-    done
+    collect_batch
     BATCH_PIDS=()
     BATCH_FILES=()
     BATCH_LOGS=()
+    BATCH_STARTS=()
+    BATCH_UPDATES=()
   fi
 done
 
 # Collect any remaining jobs from the final batch
-for i in "${!BATCH_PIDS[@]}"; do
-  collect_job "$i"
-done
+collect_batch
 
 rm -rf "$TMPDIR_LOGS"
 

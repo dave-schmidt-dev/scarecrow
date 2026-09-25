@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -29,6 +31,103 @@ def test_runner_script_runs_isolated_processes_for_files() -> None:
     assert "wait" in script
     # No SIGSEGV suppression — segfaults are real failures
     assert "139" not in script
+
+
+def _suite_fixture(tmp_path: Path, worker_source: str) -> Path:
+    """Run the real shell runner against one synthetic test file."""
+    root = tmp_path / "repo"
+    (root / "scripts").mkdir(parents=True)
+    (root / ".venv/bin").mkdir(parents=True)
+    (root / "tests").mkdir()
+    script = Path("scripts/run_test_suite.sh").read_text(encoding="utf-8")
+    script = re.sub(
+        r"^TEST_FILES=\(\n.*?^\)$",
+        "TEST_FILES=(\n  tests/test_synthetic.py\n)",
+        script,
+        count=1,
+        flags=re.DOTALL | re.MULTILINE,
+    )
+    (root / "scripts/run_test_suite.sh").write_text(script, encoding="utf-8")
+    (root / "scripts/run_pytest_file.py").write_text(worker_source, encoding="utf-8")
+    (root / "tests/test_synthetic.py").write_text("", encoding="utf-8")
+    (root / ".venv/bin/python").symlink_to(sys.executable)
+    return root
+
+
+def _run_suite_fixture(
+    root: Path, timeout: str | None
+) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "TMPDIR": str(root), "SCARECROW_TEST_JOBS": "1"}
+    if timeout is not None:
+        env["SCARECROW_TEST_FILE_TIMEOUT_SECONDS"] = timeout
+    else:
+        env.pop("SCARECROW_TEST_FILE_TIMEOUT_SECONDS", None)
+    return subprocess.run(
+        ["bash", "scripts/run_test_suite.sh"],
+        cwd=root,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=12,
+        check=False,
+    )
+
+
+def _process_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def test_suite_timeout_kills_test_process_and_descendant(tmp_path: Path) -> None:
+    root = _suite_fixture(
+        tmp_path,
+        "import os, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "root = Path(os.environ['TMPDIR'])\n"
+        "child = subprocess.Popen([sys.executable, '-c', "
+        "'import time; time.sleep(30)'])\n"
+        "(root / 'test_pid').write_text(str(os.getpid()))\n"
+        "(root / 'child_pid').write_text(str(child.pid))\n"
+        "time.sleep(30)\n",
+    )
+    result = _run_suite_fixture(root, "5")
+    assert result.returncode != 0
+    assert "TIMEOUT: tests/test_synthetic.py (>5s)" in result.stdout
+    assert "1 failed, 0 passed" in result.stdout
+    for name in ("test_pid", "child_pid"):
+        pid = int((root / name).read_text(encoding="utf-8"))
+        for _ in range(20):
+            if not _process_running(pid):
+                break
+            time.sleep(0.1)
+        assert not _process_running(pid), f"{name} survived timeout: {pid}"
+
+
+@pytest.mark.parametrize("timeout", ["0", "-1", "abc", "1.5", "01"])
+def test_suite_rejects_invalid_timeout_before_launch(
+    tmp_path: Path, timeout: str
+) -> None:
+    root = _suite_fixture(
+        tmp_path,
+        "from pathlib import Path\n"
+        "import os\n"
+        "(Path(os.environ['TMPDIR']) / 'started').write_text('yes')\n",
+    )
+    result = _run_suite_fixture(root, timeout)
+    assert result.returncode == 2
+    assert "expected a positive integer" in result.stderr
+    assert not (root / "started").exists()
+
+
+def test_suite_uses_240_second_default(tmp_path: Path) -> None:
+    root = _suite_fixture(tmp_path, "print('done')\n")
+    result = _run_suite_fixture(root, None)
+    assert result.returncode == 0, result.stderr
+    assert "RUN: tests/test_synthetic.py (timeout 240s)" in result.stdout
+    assert "PASS: tests/test_synthetic.py" in result.stdout
 
 
 # Files deliberately kept out of the gate. Every entry needs a reason here,
