@@ -1,0 +1,441 @@
+import AppKit
+import AVFAudio
+import CloudKit
+import CryptoKit
+import Darwin
+import Foundation
+import SwiftUI
+import ScarecrowShared
+
+extension ScarecrowLocalRecorderViewModel {
+    public var canStart: Bool {
+        !isRequestingMicrophonePermission
+            && !isStarting
+            && connectionState == .connected
+            && [.idle, .stopped, .discarded].contains(runtimeState)
+    }
+    public var canPause: Bool { runtimeState == .recording && !isPausing }
+    public var canResume: Bool { runtimeState == .paused }
+    public var canStop: Bool { runtimeState == .recording || runtimeState == .paused }
+    public var canAnnotate: Bool { runtimeState == .recording || runtimeState == .paused }
+    public var canChangeRecordingsDirectory: Bool {
+        ![.recording, .paused, .processing].contains(runtimeState)
+    }
+    public var showsConnectionProgress: Bool {
+        if isRetrying { return true }
+        switch connectionState {
+        case .connecting, .restarting: return true
+        default: return false
+        }
+    }
+    public var supportsAudioControls: Bool { capabilities.contains("audio_controls") }
+    public var supportsInputSelection: Bool { capabilities.contains("input_devices") }
+    public var canSwitchInput: Bool {
+        connectionState == .connected
+            && supportsInputSelection
+            && hasLoadedInputDevices
+            && canStop
+    }
+    public var supportsQuickStop: Bool { capabilities.contains("quick_stop") }
+    public var supportsSpeakerRecall: Bool { capabilities.contains("speaker_recall") }
+    public var unsupportedCapabilityMessage: String? {
+        guard connectionState == .connected, !supportsAudioControls else { return nil }
+        return "This recorder does not advertise audio controls. Update or reconnect the local recorder."
+    }
+
+    public func connect() async { await bridge.connect() }
+    public func disconnect() { bridge.disconnect() }
+    public func reconfigure(recordingsDirectory: URL) async {
+        guard canChangeRecordingsDirectory else { return }
+        status = "Switching recording folder…"
+        await bridge.reconfigure(recordingsDirectory: recordingsDirectory.standardizedFileURL)
+    }
+    public func retryConnection() {
+        isRetrying = true
+        status = "Reconnecting local recorder…"
+        bridge.disconnect()
+        Task { await bridge.connect() }
+    }
+
+    public func refreshMicrophonePermission() {
+        microphonePermissionState = microphonePermission.recordingPermission
+    }
+
+    public func requestMicrophonePermission() {
+        guard microphonePermissionState == .notRequested,
+              !isRequestingMicrophonePermission else { return }
+        requestMicrophonePermission(startPayload: nil)
+    }
+
+    public func start() {
+        guard canStart else { return }
+        let payload = sessionName.isEmpty ? [:] : ["session_name": sessionName]
+        isStarting = true
+        startLifecycleLeaseActive = true
+        requestMicrophonePermission(startPayload: payload)
+    }
+
+    private func requestMicrophonePermission(startPayload: [String: String]?) {
+        isRequestingMicrophonePermission = true
+        errorMessage = nil
+        status = "Requesting microphone access…"
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let granted = await microphonePermission.requestRecordingPermission()
+            guard !Task.isCancelled else { return }
+            isRequestingMicrophonePermission = false
+            refreshMicrophonePermission()
+            guard granted else {
+                isStarting = false
+                finishStartLifecycleLease()
+                status = "Microphone access required"
+                errorMessage = "Microphone access is required to record. Allow Scarecrow in System Settings, then try again."
+                return
+            }
+            status = "Microphone access allowed"
+            guard let startPayload else { return }
+            guard connectionState == .connected,
+                  [.idle, .stopped, .discarded].contains(runtimeState) else {
+                isStarting = false
+                finishStartLifecycleLease()
+                return
+            }
+            // The bridge bounds every command response. Await only the read
+            // that already owns its one command slot; queued metadata stays
+            // held by the lease and cannot turn this into an unbounded wait.
+            await waitForInFlightAutomaticMetadataCommand()
+            guard connectionState == .connected,
+                  [.idle, .stopped, .discarded].contains(runtimeState) else {
+                isStarting = false
+                finishStartLifecycleLease()
+                return
+            }
+            command(
+                "start",
+                payload: startPayload,
+                onFailure: { [weak self] in
+                    guard let self else { return }
+                    isStarting = false
+                    finishStartLifecycleLease()
+                },
+                onSuccess: { [weak self] in
+                    self?.finishStartLifecycleLease()
+                })
+        }
+    }
+    public func pause() {
+        guard canPause else { return }
+        isPausing = true
+        status = "Pausing…"
+        command(
+            "pause",
+            onFailure: { [weak self] in self?.isPausing = false })
+    }
+    public func resume() { command("resume") }
+    public func stop() { command("stop") }
+    public func stopWithoutSummary() {
+        guard canStop else { return }
+        guard supportsQuickStop else {
+            errorMessage = "This recorder does not advertise quick stop. Update or reconnect the local recorder."
+            return
+        }
+        command("stop_without_summary")
+    }
+    public func discard() {
+        if runtimeState == .processing {
+            requestProcessingControl("discard")
+        } else {
+            command("discard")
+        }
+    }
+    public func skipProcessing() { requestProcessingControl("skip") }
+    public func flush() { command("flush") }
+    public func refreshInputDevices(reportFailure: Bool = true) {
+        command("input_devices", reportFailure: reportFailure)
+    }
+    /// The transcript view reports whether its bottom sentinel is visible,
+    /// i.e. whether the owner is at the live edge or has scrolled up.
+    public func setIsFollowingTranscript(_ following: Bool) {
+        isFollowingTranscript = following
+    }
+    /// "Jump to latest" -- resumes auto-scroll on the next appended line.
+    public func jumpToLatestTranscript() {
+        isFollowingTranscript = true
+    }
+    /// Asks the recorder what the durable annotation history currently means.
+    ///
+    /// The saved-annotation list is maintained optimistically, so a client
+    /// that connects to a capture already in progress, or reconnects after a
+    /// dropped socket, would otherwise show an empty pane over a session full
+    /// of notes. Replaying the projection is the only correct repair:
+    /// reissuing the create/update/delete commands would duplicate operations.
+    public func refreshAnnotations(reportFailure: Bool = true) {
+        guard Self.activeRuntimeStates.contains(runtimeState) else { return }
+        requestedAnnotationEpoch = annotationEpoch
+        command("annotations", reportFailure: reportFailure)
+    }
+
+    /// Serializes best-effort metadata reads that the recorder admits one at a
+    /// time. Each session epoch schedules at most one read of each kind. An
+    /// annotation failure is isolated so input discovery still runs.
+    func refreshAutomaticMetadata(annotations: Bool, inputDevices: Bool) {
+        guard connectionState == .connected else { return }
+        let epoch = annotationEpoch
+        if annotations,
+           Self.activeRuntimeStates.contains(runtimeState),
+           requestedAutomaticAnnotationEpoch != epoch {
+            requestedAutomaticAnnotationEpoch = epoch
+            pendingAutomaticAnnotationEpoch = epoch
+            // Some peers publish the snapshot event before the send waiter
+            // resumes. Correlate it at scheduling time so that early reply
+            // is judged against the session that requested it.
+            requestedAnnotationEpoch = epoch
+        }
+        if inputDevices,
+           supportsInputSelection,
+           requestedAutomaticInputEpoch != epoch {
+            requestedAutomaticInputEpoch = epoch
+            pendingAutomaticInputEpoch = epoch
+        }
+        guard !startLifecycleLeaseActive,
+              automaticMetadataRefreshTask == nil else { return }
+        automaticMetadataRefreshTask = Task { @MainActor [weak self] in
+            await self?.drainAutomaticMetadataRefreshes()
+        }
+    }
+
+    private func drainAutomaticMetadataRefreshes() async {
+        while connectionState == .connected, !startLifecycleLeaseActive {
+            if let epoch = pendingAutomaticAnnotationEpoch {
+                pendingAutomaticAnnotationEpoch = nil
+                guard epoch == annotationEpoch,
+                      Self.activeRuntimeStates.contains(runtimeState) else { continue }
+                requestedAnnotationEpoch = epoch
+                do {
+                    try await sendAutomaticMetadataCommand("annotations")
+                    clearTransientRecorderTimeout()
+                } catch {
+                    // Input inventory is independent and is still attempted below.
+                }
+                continue
+            }
+            if let epoch = pendingAutomaticInputEpoch {
+                pendingAutomaticInputEpoch = nil
+                guard epoch == annotationEpoch,
+                      connectionState == .connected,
+                      supportsInputSelection else { continue }
+                await sendAutomaticInputInventory(epoch: epoch)
+                continue
+            }
+            break
+        }
+        automaticMetadataRefreshTask = nil
+        if connectionState == .connected, !startLifecycleLeaseActive,
+           pendingAutomaticAnnotationEpoch != nil || pendingAutomaticInputEpoch != nil {
+            automaticMetadataRefreshTask = Task { @MainActor [weak self] in
+                await self?.drainAutomaticMetadataRefreshes()
+            }
+        }
+    }
+
+    private func waitForInFlightAutomaticMetadataCommand() async {
+        guard automaticMetadataCommandInFlight,
+              let task = automaticMetadataRefreshTask else { return }
+        await task.value
+    }
+
+    private func sendAutomaticMetadataCommand(_ name: String) async throws {
+        automaticMetadataCommandInFlight = true
+        defer { automaticMetadataCommandInFlight = false }
+        try await bridge.send(command: name, payload: [:])
+    }
+
+    private func finishStartLifecycleLease() {
+        startLifecycleLeaseActive = false
+        refreshAutomaticMetadata(
+            annotations: Self.activeRuntimeStates.contains(runtimeState),
+            inputDevices: supportsInputSelection)
+    }
+
+    /// A user action may briefly own the recorder's command slot. Retry input
+    /// discovery once after that lease can resolve, then stop; every other
+    /// failure remains best effort and a reconnect can schedule a fresh read.
+    private func sendAutomaticInputInventory(epoch: Int) async {
+        guard !startLifecycleLeaseActive else { return }
+        do {
+            try await sendAutomaticMetadataCommand("input_devices")
+            clearTransientRecorderTimeout()
+        } catch {
+            guard error as? ScarecrowBridgeClientError ==
+                    .commandFailed("command operation is active"),
+                  !startLifecycleLeaseActive else { return }
+            try? await Task.sleep(for: .milliseconds(150))
+            guard epoch == annotationEpoch,
+                  connectionState == .connected,
+                  !startLifecycleLeaseActive,
+                  supportsInputSelection else { return }
+            do {
+                try await sendAutomaticMetadataCommand("input_devices")
+                clearTransientRecorderTimeout()
+            } catch {
+                // One retry is the limit for this session epoch.
+            }
+        }
+    }
+    public func switchInput(to id: Int) {
+        guard canSwitchInput, inputDevices.contains(where: { $0.id == id }) else { return }
+        let previous = selectedInputID
+        selectedInputID = id
+        command("switch_input", payload: ["device_id": String(id)]) { [weak self] in
+            self?.selectedInputID = previous
+        }
+    }
+    public func setMuted(source: String, muted: Bool) {
+        let previous = source == "mic" ? micMuted : systemMuted
+        if source == "mic" { micMuted = muted } else { systemMuted = muted }
+        command("mute", payload: ["source": source, "muted": String(muted)]) { [weak self] in
+            if source == "mic" { self?.micMuted = previous } else { self?.systemMuted = previous }
+        }
+    }
+    public func setGain(source: String, preset: String) {
+        let previous = source == "mic" ? micGain : systemGain
+        if source == "mic" { micGain = preset } else { systemGain = preset }
+        command("gain", payload: ["source": source, "preset": preset]) { [weak self] in
+            if source == "mic" { self?.micGain = previous } else { self?.systemGain = previous }
+        }
+    }
+    public func recoverProcessing(sessionID: String) {
+        // Targeted recovery asks the runtime to resume one named protected
+        // session in place. It must never disconnect the bridge: a bare
+        // reconnect would kill the very work Reprocess/Resume Decision
+        // claims to resume, and would recover whatever session the runtime
+        // discovers rather than the one the user selected.
+        guard runtimeState != .processing else { return }
+        command("recover", payload: ["session_dir": sessionID])
+    }
+
+    private func requestProcessingControl(_ action: String) {
+        guard runtimeState == .processing,
+              action == "discard" || pendingProcessingControl == nil else { return }
+        pendingProcessingControl = action
+        processingProgress = action == "discard"
+            ? "Discard requested; finishing the current step safely…"
+            : "Skip requested; finishing the current step safely…"
+        Task {
+            do {
+                try await bridge.send(
+                    command: action == "discard"
+                        ? "discard_processing"
+                        : "skip_processing",
+                    payload: [:])
+                errorMessage = nil
+            } catch {
+                pendingProcessingControl = nil
+                record(error)
+            }
+        }
+    }
+
+    public func recallSpeakers() {
+        guard supportsSpeakerRecall else { return }
+        command("speaker_recall")
+    }
+
+    public func submitContext() { submitAnnotation(.context) }
+    public func submitTask() { submitAnnotation(.task) }
+    public func submitSpeakerHints() { submitAnnotation(.speakers) }
+    public func submitNote() { submitAnnotation(.notes) }
+    public func submitName() { submitAnnotation(.name) }
+
+    public func resolveDecision(accepted: Bool) {
+        guard let request = pendingDecision else { return }
+        let value = decisionText.trimmingCharacters(in: .whitespacesAndNewlines)
+        submitDecision(request, value: value, accepted: accepted, note: nil)
+    }
+
+    public func acceptSpeakerSuggestion() {
+        guard let request = pendingDecision,
+              request.kind.caseInsensitiveCompare("speaker") == .orderedSame,
+              let suggestion = request.suggestion else { return }
+        submitDecision(request, value: suggestion.name, accepted: true, note: nil)
+    }
+
+    public func acceptSummary() {
+        guard let request = pendingDecision, request.kind.caseInsensitiveCompare("summary") == .orderedSame else { return }
+        let editedBody = decisionText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !editedBody.isEmpty else {
+            errorMessage = "The summary cannot be empty."
+            return
+        }
+        submitDecision(request, value: "accept", accepted: true, note: editedBody)
+    }
+
+    public func sendSummaryForRevision() {
+        guard let request = pendingDecision, request.kind.caseInsensitiveCompare("summary") == .orderedSame else { return }
+        let instructions = summaryRevisionInstructions.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !instructions.isEmpty else {
+            errorMessage = "Enter revision instructions before sending."
+            return
+        }
+        submitDecision(
+            request,
+            value: "edit",
+            accepted: true,
+            note: instructions,
+            keepPendingForSummaryRevision: true)
+    }
+
+    public func applySummaryChanges() { sendSummaryForRevision() }
+
+    public func acceptTasks() {
+        guard let request = pendingDecision, request.kind.caseInsensitiveCompare("task") == .orderedSame else { return }
+        submitDecision(request, value: "accept", accepted: true, note: nil)
+    }
+
+    public func replaceTasks() {
+        guard let request = pendingDecision, request.kind.caseInsensitiveCompare("task") == .orderedSame else { return }
+        let replacement = decisionText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !replacement.isEmpty else {
+            errorMessage = "Enter replacement tasks before applying changes."
+            return
+        }
+        submitDecision(request, value: "replace", accepted: true, note: replacement)
+    }
+
+    private func submitDecision(
+        _ request: ScarecrowBridgeDecisionRequest,
+        value: String,
+        accepted: Bool,
+        note: String?,
+        keepPendingForSummaryRevision: Bool = false
+    ) {
+        let requestID = request.id
+        Task {
+            do {
+                try await bridge.sendDecision(request, value: value, accepted: accepted, note: note)
+                errorMessage = nil
+                guard pendingDecision?.id == requestID else {
+                    ScarecrowLog.shared.debug(
+                        ScarecrowLogCategory.bridge,
+                        "Discarding decision ack for a request no longer on screen")
+                    return
+                }
+                if keepPendingForSummaryRevision {
+                    isAwaitingSummaryRevision = true
+                    summaryRevisionInstructions = ""
+                } else {
+                    pendingDecision = nil
+                    decisionText = ""
+                    summaryRevisionInstructions = ""
+                }
+            } catch {
+                if pendingDecision?.id == requestID {
+                    isAwaitingSummaryRevision = false
+                }
+                record(error)
+            }
+        }
+    }
+
+}

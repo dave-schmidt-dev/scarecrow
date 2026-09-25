@@ -1,10 +1,12 @@
 from pathlib import Path
 
+from tests.mac_source import mac_source
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_mac_parity_surface_and_recovery_contract_is_present() -> None:
-    app = (ROOT / "native/ScarecrowMac/ScarecrowMac.swift").read_text(encoding="utf-8")
+    app = mac_source()
     bridge = (ROOT / "native/ScarecrowMac/ScarecrowBridgeClient.swift").read_text(
         encoding="utf-8"
     )
@@ -40,7 +42,7 @@ def test_stop_finalization_and_native_timeout_preserve_bridge_heartbeat() -> Non
 
 
 def test_processing_controls_are_persistent_across_processing_and_review_ui() -> None:
-    app = (ROOT / "native/ScarecrowMac/ScarecrowMac.swift").read_text(encoding="utf-8")
+    app = mac_source()
     protocol = (ROOT / "scarecrow/runtime_protocol.py").read_text(encoding="utf-8")
     pipeline = (ROOT / "scarecrow/pipeline.py").read_text(encoding="utf-8")
     for command in ("skip_processing", "discard_processing"):

@@ -453,6 +453,9 @@ content rejection retains phone bytes and never falls through to CloudKit retry.
 The project predeclares synchronized Shared, iOS, Mac, and matching test folders
 so app lanes do not edit the project file. The shared contract performs no Apple-side
 writes without entitlements.
+The Mac app code is split by role under `native/ScarecrowMac/` (`App/`, `Models/`,
+`Services/`, `ViewModels/`, `Views/`). Contract tests scan it through `mac_source()` in
+`tests/mac_source.py`, which joins those files in their original order.
 
 Use the bounded native gate for the shared foundation:
 

@@ -1,0 +1,334 @@
+import AppKit
+import AVFAudio
+import CloudKit
+import CryptoKit
+import Darwin
+import Foundation
+import SwiftUI
+import ScarecrowShared
+
+extension ScarecrowLocalRecorderViewModel {
+    /// Appends one transcript line, trims lines older than the retention
+    /// window, and folds the line into `transcriptRows` in place -- so the
+    /// row projection is maintained as data arrives instead of being
+    /// rebuilt from the full line history on every SwiftUI body pass.
+    private func appendTranscriptLine(_ line: ScarecrowTranscriptLine) {
+        transcriptLines.append(line)
+        transcriptAppendRevision += 1
+        let cutoff = line.elapsed - Self.transcriptRetentionSeconds
+        if cutoff > 0, transcriptLines.first?.elapsed ?? .infinity < cutoff {
+            transcriptLines.removeAll { $0.elapsed < cutoff }
+        }
+
+        let index = max(0, Int((line.elapsed / ScarecrowTranscriptBucket.span).rounded(.down)))
+        if let last = transcriptRows.indices.last, transcriptRows[last].index == index {
+            transcriptRows[last].append(line)
+        } else if let position = transcriptRows.firstIndex(where: { $0.index == index }) {
+            transcriptRows[position].append(line)
+        } else {
+            var bucket = ScarecrowTranscriptBucket(index: index)
+            bucket.append(line)
+            let insertAt = transcriptRows.firstIndex(where: { $0.index > index }) ?? transcriptRows.count
+            transcriptRows.insert(bucket, at: insertAt)
+        }
+        if transcriptRows.count > ScarecrowTranscriptBucket.retainedRows {
+            transcriptRows.removeFirst(transcriptRows.count - ScarecrowTranscriptBucket.retainedRows)
+        }
+    }
+
+    private func recordUnobservedTranscriptEvent(timestamp: Date?) {
+        if !hasPendingTranscriptEvents {
+            hasPendingTranscriptEvents = true
+            earliestUnobservedTranscriptTimestamp = timestamp
+            latestUnobservedTranscriptTimestamp = timestamp
+        } else {
+            latestUnobservedTranscriptTimestamp = timestamp
+            if let timestamp {
+                if let earliest = earliestUnobservedTranscriptTimestamp {
+                    if timestamp < earliest {
+                        earliestUnobservedTranscriptTimestamp = timestamp
+                    }
+                }
+            }
+        }
+    }
+
+    /// Content-free diagnostic recording the numeric age of the transcript event
+    /// when SwiftUI observes an append revision rather than a line count.
+    public func recordTranscriptAppendRevisionObserved(
+        appendRevision: Int,
+        lineCount: Int,
+        at observationTime: Date = Date()
+    ) {
+        let earliestAgeMs: Int
+        if let timestamp = earliestUnobservedTranscriptTimestamp {
+            earliestAgeMs = max(0, Int((observationTime.timeIntervalSince(timestamp) * 1_000).rounded()))
+        } else {
+            earliestAgeMs = -1
+        }
+        let latestAgeMs: Int
+        if let timestamp = latestUnobservedTranscriptTimestamp {
+            latestAgeMs = max(0, Int((observationTime.timeIntervalSince(timestamp) * 1_000).rounded()))
+        } else {
+            latestAgeMs = -1
+        }
+        let deltaLines = max(0, appendRevision - lastObservedTranscriptAppendRevision)
+        ScarecrowLog.shared.info(
+            ScarecrowLogCategory.bridge,
+            "transcript_delivery stage=swiftui_line_count earliest_age_ms=\(earliestAgeMs) latest_age_ms=\(latestAgeMs) delta_lines=\(deltaLines) lines=\(lineCount)")
+        hasPendingTranscriptEvents = false
+        earliestUnobservedTranscriptTimestamp = nil
+        latestUnobservedTranscriptTimestamp = nil
+        latestTranscriptEventTimestamp = nil
+        lastObservedTranscriptAppendRevision = appendRevision
+    }
+
+    /// Compatibility entry point for non-SwiftUI observers. The production
+    /// view observes `transcriptAppendRevision` so retention never hides an
+    /// append from the follow and content-free timing hook.
+    public func recordTranscriptLineCountObserved(
+        lineCount: Int,
+        at observationTime: Date = Date()
+    ) {
+        recordTranscriptAppendRevisionObserved(
+            appendRevision: transcriptAppendRevision,
+            lineCount: lineCount,
+            at: observationTime)
+    }
+
+    /// Clears what the live capture screen displays about the current session.
+    func resetSessionTelemetry() {
+        transcriptLines = []
+        savedAnnotations = []
+        transcriptRows = []
+        latestTranscriptEventTimestamp = nil
+        hasPendingTranscriptEvents = false
+        earliestUnobservedTranscriptTimestamp = nil
+        latestUnobservedTranscriptTimestamp = nil
+        lastObservedTranscriptAppendRevision = transcriptAppendRevision
+        isFollowingTranscript = true
+        annotationEpoch += 1
+        requestedAnnotationEpoch = nil
+        appliedAnnotationRevision = 0
+        annotationSessionID = nil
+        pendingAutomaticAnnotationEpoch = nil
+        pendingAutomaticInputEpoch = nil
+        requestedAutomaticAnnotationEpoch = nil
+        requestedAutomaticInputEpoch = nil
+        sessionStart = nil
+        hasAuthoritativeSessionStart = false
+        telemetry.reset()
+        speakerRecallNotice = nil
+        processingProgress = nil
+    }
+
+    /// Clears the per-session text the owner typed. Device preferences
+    /// (selected input, gains, mutes) are not session state and are left alone.
+    func resetSessionDrafts() {
+        sessionName = ""
+        contextText = ""
+        taskText = ""
+        speakerHints = ""
+        noteText = ""
+        // decisionText/summaryRevisionInstructions are deliberately absent:
+        // they belong to the decision lifecycle, which sets them when a request
+        // arrives and clears them when it resolves or the pipeline fails. A
+        // request can outlive the terminal state (skip-summary emits
+        // pipeline_finished without clearing it, then LIFECYCLE stopped), so
+        // blanking them here would empty a card still on screen.
+    }
+
+    func apply(event: ScarecrowBridgeEvent) {
+        recordRefusedCommandReply(event)
+        if event.name == "capabilities" {
+            if capabilities != event.capabilities { capabilities = event.capabilities }
+            if capabilities.contains("input_devices"), !startLifecycleLeaseActive {
+                let sessionIsActive = Self.activeRuntimeStates.contains(runtimeState)
+                refreshAutomaticMetadata(
+                    annotations: sessionIsActive,
+                    inputDevices: true)
+            }
+        }
+        if event.name == "input_devices" {
+            hasLoadedInputDevices = true
+            if inputDevices != event.inputDevices { inputDevices = event.inputDevices }
+            if let activeInputID = event.activeInputID, selectedInputID != activeInputID {
+                selectedInputID = activeInputID
+            }
+        }
+        let previousState = runtimeState
+        if let state = event.state { applyRuntimeState(state) }
+        // After the state, so a snapshot is judged against the session that is
+        // live now rather than the one that was live a line ago.
+        if event.name == "annotation_snapshot" {
+            if event.success == false {
+                // Correlation is what makes this reachable: a refused reply
+                // carries no projection, so before it this was just another
+                // anonymous error and the pane went on showing a list it
+                // could no longer vouch for.
+                status = "Could not refresh annotations — \(event.text ?? "the recorder refused")"
+            } else {
+                applyAnnotationSnapshot(event)
+            }
+        } else if let live = event.annotationSessionID, !live.isEmpty {
+            annotationSessionID = live
+        }
+        if runtimeState == .recording && previousState != .recording {
+            // A client that attached mid-session, or reconnected, learns the
+            // durable annotations here rather than showing an empty pane.
+            if !startLifecycleLeaseActive {
+                refreshAutomaticMetadata(annotations: true, inputDevices: supportsInputSelection)
+            }
+        }
+        // A response may arrive after the awaiter has already timed out. It is
+        // still useful activity, but only clears the transient timeout banner;
+        // warnings and lifecycle/interruption errors remain visible.
+        if event.success == true { clearTransientRecorderTimeout() }
+        telemetry.update(
+            micLevel: event.micLevel,
+            systemLevel: event.systemLevel,
+            elapsed: event.name == "transcript" ? nil : event.elapsed,
+            wordCount: event.wordCount
+        )
+        // The recorder's own session start, when it sends one. `elapsed`
+        // excludes paused time while wall time keeps running, so deriving the
+        // anchor locally slides it forward by the length of every pause and
+        // relabels every transcript line recorded before it.
+        if let authoritative = event.sessionStartedAt {
+            hasAuthoritativeSessionStart = true
+            if sessionStart != authoritative { sessionStart = authoritative }
+        }
+        if let elapsed = event.elapsed,
+           event.name != "transcript",
+           !hasAuthoritativeSessionStart {
+            let anchor = Date().addingTimeInterval(-elapsed)
+            // Re-anchor only when unset or materially adrift. Recomputing every
+            // event would make the wall-clock column jitter with bridge latency;
+            // the drift branch is what corrects a session picked up mid-flight,
+            // where the first elapsed is already minutes in.
+            if let existing = sessionStart {
+                if abs(existing.timeIntervalSince(anchor)) > 2, sessionStart != anchor {
+                    sessionStart = anchor
+                }
+            } else {
+                sessionStart = anchor
+            }
+        }
+        if event.name == "transcript" {
+            let applyStart = Date()
+            let ageMs: Int
+            if let timestamp = event.timestamp {
+                ageMs = max(0, Int((applyStart.timeIntervalSince(timestamp) * 1_000).rounded()))
+            } else {
+                ageMs = -1
+            }
+            if let text = event.text {
+                recordUnobservedTranscriptEvent(timestamp: event.timestamp)
+                latestTranscriptEventTimestamp = event.timestamp
+                appendTranscriptLine(
+                    .init(
+                        lane: .init(source: event.source),
+                        text: text,
+                        elapsed: event.elapsed ?? self.elapsed))
+            }
+            let durationMs = max(0, Int((Date().timeIntervalSince(applyStart) * 1_000).rounded()))
+            ScarecrowLog.shared.info(
+                ScarecrowLogCategory.bridge,
+                "transcript_delivery stage=apply age_ms=\(ageMs) duration_ms=\(durationMs)")
+        }
+        if let decision = event.decision {
+            pendingDecision = decision
+            isAwaitingSummaryRevision = false
+            summaryRevisionInstructions = ""
+            if decision.kind.caseInsensitiveCompare("summary") == .orderedSame {
+                decisionText = decision.summary?.trimmingCharacters(
+                    in: .whitespacesAndNewlines) ?? ""
+            } else if decision.kind.caseInsensitiveCompare("task") == .orderedSame {
+                decisionText = ""
+            } else if decision.kind.caseInsensitiveCompare("speaker") == .orderedSame {
+                if let prefill = decision.prefill?.trimmingCharacters(in: .whitespacesAndNewlines), !prefill.isEmpty {
+                    decisionText = prefill
+                } else {
+                    decisionText = decision.options.first ?? ""
+                }
+            } else {
+                decisionText = decision.options.first ?? ""
+            }
+            errorMessage = nil
+            processingProgress = nil
+        }
+        if runtimeState == .processing, event.name == "status", let text = event.text {
+            processingProgress = text
+            errorMessage = nil
+        }
+        if event.name == "pipeline_finished" {
+            pendingProcessingControl = nil
+            if event.success == true {
+                if event.discarded == true {
+                    processingProgress = "Recording discarded"
+                    status = "Recording discarded"
+                    pendingDecision = nil
+                } else if event.processingSkipped == true {
+                    processingProgress = "Remaining processing skipped"
+                    status = "Recording saved; remaining processing skipped"
+                    pendingDecision = nil
+                } else if event.summarySkipped == true {
+                    processingProgress = "Saved without summary"
+                    status = "Saved without summary"
+                } else {
+                    processingProgress = "Processing complete"
+                }
+                errorMessage = nil
+            } else if errorMessage == nil {
+                processingProgress = "Processing interrupted — retry is available"
+            } else {
+                processingProgress = nil
+            }
+            if event.success != true,
+               pendingDecision?.kind.caseInsensitiveCompare("summary") == .orderedSame {
+                pendingDecision = nil
+                decisionText = ""
+                summaryRevisionInstructions = ""
+                isAwaitingSummaryRevision = false
+            }
+        }
+        if event.name == "speaker_recall" {
+            if let hint = event.recallHint, !hint.isEmpty {
+                speakerHints = hint
+                if let prior = event.recallPriorSession, !prior.isEmpty {
+                    speakerRecallNotice = "Recalled from \(prior)"
+                } else {
+                    speakerRecallNotice = "Recalled from prior session"
+                }
+            } else if let prior = event.recallPriorSession, !prior.isEmpty {
+                speakerRecallNotice = "Recalled from \(prior)"
+            } else if event.recallTimedOut == true {
+                speakerRecallNotice = "Speaker recall timed out — try again"
+            } else {
+                speakerRecallNotice = "No prior speakers found"
+            }
+        }
+        if event.name == "command_error" {
+            if event.responseCommand == "pause" { isPausing = false }
+            errorMessage = event.text ?? "The recorder rejected this action."
+        }
+        // A refused annotation refresh already got a message naming what
+        // failed; the bare recorder error would replace it with something the
+        // owner cannot act on.
+        let hasSpecificFailureMessage = event.name == "annotation_snapshot" && event.success == false
+        let isReplacementIdleSnapshot = recorderSessionInterrupted
+            && event.name == "state"
+            && event.state == .idle
+        if let text = event.text, event.name != "transcript", event.name != "command_error",
+           !hasSpecificFailureMessage, !isReplacementIdleSnapshot {
+            if status != text { status = text }
+        }
+        if event.name == "warning" || event.name == "error" {
+            if errorMessage != event.text { errorMessage = event.text }
+        }
+    }
+
+    func record(_ error: Error) {
+        errorMessage = error.localizedDescription
+    }
+}

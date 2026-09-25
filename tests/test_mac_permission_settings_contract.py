@@ -1,12 +1,10 @@
 import re
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-MAC_SOURCE = ROOT / "native" / "ScarecrowMac" / "ScarecrowMac.swift"
+from tests.mac_source import mac_source
 
 
 def test_mac_settings_exposes_truthful_recording_permission_actions() -> None:
-    source = MAC_SOURCE.read_text()
+    source = mac_source()
     access_card = source[
         source.index("private var accessCard") : source.index(
             "private var retryRecorderButton"
@@ -33,7 +31,7 @@ def test_mac_settings_exposes_truthful_recording_permission_actions() -> None:
 
 
 def test_system_audio_guidance_never_claims_a_preflight_status() -> None:
-    source = MAC_SOURCE.read_text()
+    source = mac_source()
 
     assert (
         '"macOS requests System Audio Recording when the first tap-backed '
@@ -45,7 +43,7 @@ def test_system_audio_guidance_never_claims_a_preflight_status() -> None:
 
 
 def test_start_requests_microphone_before_bridge_start_command() -> None:
-    source = MAC_SOURCE.read_text()
+    source = mac_source()
     start = source.index("public func start()")
     request = source.index("requestMicrophonePermission(startPayload: payload)", start)
     request_body = source[request : source.index("public func pause()", request)]

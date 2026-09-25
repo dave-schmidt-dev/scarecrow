@@ -1,0 +1,258 @@
+import AppKit
+import AVFAudio
+import CloudKit
+import CryptoKit
+import Darwin
+import Foundation
+import SwiftUI
+import ScarecrowShared
+
+public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
+    public enum Source: String, Sendable { case local = "Mac", phone = "iPhone" }
+
+    public enum Location: String, Sendable {
+        case mac = "Mac"
+        case both = "Both"
+    }
+
+    public enum TransferBadge: String, Sendable {
+        case received = "Received"
+    }
+
+    public enum Action: String, CaseIterable, Sendable {
+        case rename
+        case editDetails
+        case shareAudio
+        case reprocess
+        case recover
+    }
+
+    public enum ProcessingState: String, Sendable {
+        case complete
+        case interrupted
+        case interruptedRecording = "interrupted-recording"
+        case interruptedRecordingManual = "interrupted-recording-manual"
+        case awaitingDecision = "awaiting-decision"
+    }
+
+    public struct Artifact: Identifiable, Equatable, Sendable {
+        public enum Kind: String, CaseIterable, Sendable {
+            case transcript, summary, html, pdf
+
+            var filename: String {
+                switch self {
+                case .transcript: return "transcript.jsonl"
+                case .summary: return "summary.md"
+                case .html: return "summary.html"
+                case .pdf: return "summary.pdf"
+                }
+            }
+        }
+        public var id: Kind { kind }
+        public let kind: Kind
+        public let url: URL
+    }
+
+    public let id: String
+    public let canonicalDirectoryName: String
+    public let displayTitle: String?
+    public let details: String?
+    public let recordedAt: Date
+    public let source: Source
+    public let byteCount: Int64?
+    public let location: Location
+    public let transferBadge: TransferBadge?
+    public let enabledActions: Set<Action>
+    public let audioURL: URL
+    public let artifacts: [Artifact]
+    public let processingState: ProcessingState
+
+    public var name: String { displayTitle ?? canonicalDirectoryName }
+
+    public init(
+        id: String,
+        canonicalDirectoryName: String,
+        displayTitle: String? = nil,
+        details: String? = nil,
+        recordedAt: Date,
+        source: Source,
+        byteCount: Int64?,
+        location: Location,
+        transferBadge: TransferBadge?,
+        enabledActions: Set<Action>,
+        audioURL: URL,
+        artifacts: [Artifact] = [],
+        processingState: ProcessingState = .complete
+    ) {
+        self.id = id
+        self.canonicalDirectoryName = canonicalDirectoryName
+        self.displayTitle = displayTitle
+        self.details = details
+        self.recordedAt = recordedAt
+        self.source = source
+        self.byteCount = byteCount
+        self.location = location
+        self.transferBadge = transferBadge
+        self.enabledActions = enabledActions
+        self.audioURL = audioURL
+        self.artifacts = artifacts
+        self.processingState = processingState
+    }
+}
+
+public struct ScarecrowMacArtifactDocument: Equatable, Sendable {
+    public let kind: ScarecrowMacRecordingRow.Artifact.Kind
+    public let title: String
+    public let text: String
+}
+
+public enum ScarecrowSummaryMarkdownBlock: Equatable, Sendable {
+    case heading(level: Int, text: String)
+    case paragraph(String)
+    case unorderedList([String])
+    case orderedList([String])
+    case code(language: String?, text: String)
+    case plain(String)
+}
+
+public enum ScarecrowSummaryMarkdown {
+    private static let codeFence = "\u{60}\u{60}\u{60}"
+
+    private enum ParseError: Error {
+        case unclosedCodeFence
+    }
+
+    public static func blocks(from markdown: String) -> [ScarecrowSummaryMarkdownBlock] {
+        do {
+            return try parse(markdown)
+        } catch {
+            return [.plain(markdown)]
+        }
+    }
+
+    public static func inlineAttributedString(_ markdown: String) -> AttributedString? {
+        try? AttributedString(markdown: markdown)
+    }
+
+    private static func parse(_ markdown: String) throws -> [ScarecrowSummaryMarkdownBlock] {
+        let lines = markdown.components(separatedBy: .newlines)
+        var blocks: [ScarecrowSummaryMarkdownBlock] = []
+        var index = 0
+        while index < lines.count {
+            let line = lines[index]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                index += 1
+                continue
+            }
+            if trimmed.hasPrefix(codeFence) {
+                let languageText = String(trimmed.dropFirst(codeFence.count))
+                    .trimmingCharacters(in: .whitespaces)
+                var codeLines: [String] = []
+                index += 1
+                while index < lines.count,
+                      !lines[index].trimmingCharacters(in: .whitespaces)
+                        .hasPrefix(codeFence) {
+                    codeLines.append(lines[index])
+                    index += 1
+                }
+                guard index < lines.count else { throw ParseError.unclosedCodeFence }
+                blocks.append(.code(
+                    language: languageText.isEmpty ? nil : languageText,
+                    text: codeLines.joined(separator: "\n")))
+                index += 1
+                continue
+            }
+            if let heading = heading(from: line) {
+                blocks.append(.heading(level: heading.level, text: heading.text))
+                index += 1
+                continue
+            }
+            if unorderedItem(from: line) != nil {
+                var items: [String] = []
+                while index < lines.count, let item = unorderedItem(from: lines[index]) {
+                    items.append(item)
+                    index += 1
+                }
+                blocks.append(.unorderedList(items))
+                continue
+            }
+            if orderedItem(from: line) != nil {
+                var items: [String] = []
+                while index < lines.count, let item = orderedItem(from: lines[index]) {
+                    items.append(item)
+                    index += 1
+                }
+                blocks.append(.orderedList(items))
+                continue
+            }
+            var paragraphLines: [String] = []
+            while index < lines.count, !startsBlock(lines[index]) {
+                paragraphLines.append(lines[index].trimmingCharacters(in: .whitespaces))
+                index += 1
+            }
+            blocks.append(.paragraph(paragraphLines.joined(separator: " ")))
+        }
+        return blocks
+    }
+
+    private static func startsBlock(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        return trimmed.isEmpty
+            || trimmed.hasPrefix(codeFence)
+            || heading(from: line) != nil
+            || unorderedItem(from: line) != nil
+            || orderedItem(from: line) != nil
+    }
+
+    private static func heading(from line: String) -> (level: Int, text: String)? {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        let hashes = trimmed.prefix { $0 == "#" }
+        guard (1...6).contains(hashes.count) else { return nil }
+        let remainder = trimmed.dropFirst(hashes.count)
+        guard remainder.first == " " else { return nil }
+        return (
+            hashes.count,
+            String(remainder.dropFirst()).trimmingCharacters(in: .whitespaces))
+    }
+
+    private static func unorderedItem(from line: String) -> String? {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard let prefix = ["- ", "* ", "+ "].first(where: trimmed.hasPrefix) else {
+            return nil
+        }
+        return String(trimmed.dropFirst(prefix.count))
+    }
+
+    private static func orderedItem(from line: String) -> String? {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        let digits = trimmed.prefix { $0.isNumber }
+        guard !digits.isEmpty else { return nil }
+        let remainder = trimmed.dropFirst(digits.count)
+        if remainder.hasPrefix(". ") || remainder.hasPrefix(") ") {
+            return String(remainder.dropFirst(2))
+        }
+        return nil
+    }
+}
+
+public enum ScarecrowMacArtifactLoadError: Error, Equatable, LocalizedError {
+    case unsupported
+    case outsideLibrary
+    case invalidFile
+    case tooLarge(maximumBytes: Int)
+    case unreadable
+    case malformedTranscript(line: Int)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unsupported: "This artifact opens in its default app."
+        case .outsideLibrary: "The artifact is outside the Scarecrow recordings library."
+        case .invalidFile: "The canonical artifact is no longer available."
+        case .tooLarge(let maximumBytes):
+            "The artifact exceeds the \(ByteCountFormatter.string(fromByteCount: Int64(maximumBytes), countStyle: .file)) viewer limit."
+        case .unreadable: "The artifact could not be read as UTF-8 text."
+        case .malformedTranscript(let line): "Transcript line \(line) is not valid JSONL."
+        }
+    }
+}

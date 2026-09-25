@@ -1,0 +1,372 @@
+import AppKit
+import AVFAudio
+import CloudKit
+import CryptoKit
+import Darwin
+import Foundation
+import SwiftUI
+import ScarecrowShared
+
+extension ScarecrowMacContentView {
+    var destinationSwitcher: some View {
+        HStack(spacing: 0) {
+            HStack(spacing: 0) {
+                Spacer(minLength: ScarecrowMacContentView.trafficLightInset)
+                sidebarToggle
+                Spacer(minLength: 0)
+            }
+            .padding(.trailing, showsSidebar ? 10 : 0)
+            .frame(width: sidebarHeaderColumnWidth, alignment: .leading)
+
+            HStack(spacing: ScarecrowDesign.Spacing.m) {
+                Image("BrandMark")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 36, height: 36)
+                    .accessibilityHidden(true)
+                Text("Scarecrow")
+                    .font(.system(.title2, design: .default, weight: .bold))
+                    .foregroundStyle(Color.scarecrowTextPrimary)
+                Text(currentDestination.title)
+                    .font(.system(.body, design: .default, weight: .semibold))
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                    .accessibilityIdentifier("scarecrow.header.destination")
+            }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Label(recorderAccess.label, systemImage: recorderAccess.symbolName)
+                .font(.system(.caption, design: .monospaced, weight: .bold))
+                .foregroundStyle(
+                    model.connectionState == .connected
+                        ? Color.scarecrowAccent : Color.scarecrowTextSecondary)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .accessibilityIdentifier("scarecrow.header.recorderStatus")
+        }
+        .padding(.trailing, 16)
+        .padding(.vertical, 10)
+        .background(Color.scarecrowSurface)
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .fill(Color.scarecrowBorder)
+                .frame(width: 1)
+                .offset(x: sidebarHeaderColumnWidth)
+                .opacity(showsSidebar && showsSidebarLabels ? 1 : 0)
+        }
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Color.scarecrowBorder).frame(height: 1)
+        }
+        .animation(.easeInOut(duration: 0.22), value: showsSidebar)
+    }
+
+    /// Opens and closes the destination sidebar.
+    ///
+    /// The window runs with a hidden title bar and no toolbar -- an empty
+    /// toolbar band was rejected once already, and hiding the band takes the
+    /// close/minimize/zoom buttons with it -- so the toggle lives in the
+    /// expanded sidebar header or beside the brand when collapsed.
+    private var sidebarToggle: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.22)) { sidebarExpanded.toggle() }
+        } label: {
+            Image(systemName: "sidebar.leading")
+                .font(.system(.title2, design: .default, weight: .semibold))
+                .foregroundStyle(Color.scarecrowTextSecondary)
+                .frame(width: 30, height: 30)
+                .contentShape(Rectangle())
+        }
+        .offset(y: Self.trafficLightControlOffset)
+        .buttonStyle(.plain)
+        .help(sidebarExpanded ? "Hide the sidebar" : "Show the sidebar")
+        .accessibilityLabel(sidebarExpanded ? "Hide sidebar" : "Show sidebar")
+        .accessibilityIdentifier("scarecrow.header.sidebarToggle")
+    }
+
+    /// Drags the boundary between the sidebar and the workspace. Released
+    /// below the label threshold, the sidebar snaps to the icon rail rather
+    /// than resting at an in-between width that truncates every label.
+    var sidebarResizeHandle: some View {
+        Rectangle()
+            .fill(Color.clear)
+            .frame(width: 8)
+            .contentShape(Rectangle())
+            .onHover { inside in
+                setSidebarHandleCursor(active: inside)
+            }
+            .onChange(of: showsSidebar) { _, visible in
+                if !visible { setSidebarHandleCursor(active: false) }
+            }
+            .onDisappear { setSidebarHandleCursor(active: false) }
+            .gesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                    .onChanged { value in
+                        let start = sidebarDragStartWidth ?? resolvedSidebarWidth
+                        sidebarDragStartWidth = start
+                        sidebarDragWidth = min(
+                            max(start + value.translation.width, Self.sidebarRailWidth),
+                            Self.sidebarMaxWidth)
+                    }
+                    .onEnded { _ in
+                        let finished = sidebarDragWidth ?? resolvedSidebarWidth
+                        sidebarDragStartWidth = nil
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            storedSidebarWidth = Double(
+                                finished < Self.sidebarLabelThreshold
+                                    ? Self.sidebarRailWidth
+                                    : finished)
+                            sidebarDragWidth = nil
+                        }
+                    }
+            )
+            .accessibilityHidden(true)
+    }
+
+    /// Pushes and pops the resize cursor exactly once per hover, so no path
+    /// can leave the stack unbalanced.
+    private func setSidebarHandleCursor(active: Bool) {
+        guard active != isHoveringSidebarHandle else { return }
+        isHoveringSidebarHandle = active
+        if active {
+            NSCursor.resizeLeftRight.push()
+        } else {
+            NSCursor.pop()
+        }
+    }
+
+    /// Capture, Recordings and Settings, in a sidebar rather than the header.
+    /// At rail width the row is the symbol alone; the title stays as the
+    /// tooltip and the accessibility label, so nothing is lost with the words.
+    var destinationSidebar: some View {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+            ForEach(Self.availableDestinations) { destination in
+                Button {
+                    selection = destination
+                } label: {
+                    Group {
+                        if showsSidebarLabels {
+                            Label(destination.title, systemImage: destination.symbolName)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            Image(systemName: destination.symbolName)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                        }
+                    }
+                    .font(.system(.body, design: .default, weight: .semibold))
+                    .padding(.horizontal, showsSidebarLabels ? 12 : 4)
+                    .padding(.vertical, 9)
+                    .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+                    .background(
+                        selection == destination ? Color.scarecrowAccent : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 8))
+                    .foregroundStyle(
+                        selection == destination
+                            ? Color.scarecrowAccentInk : Color.scarecrowTextSecondary)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(destination.title)
+                .accessibilityLabel(destination.title)
+                .accessibilityIdentifier(destination.navigationIdentifier)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 12)
+        .frame(width: resolvedSidebarWidth, alignment: .topLeading)
+        .background(Color.scarecrowSurface)
+        .accessibilityIdentifier("scarecrow.sidebar")
+    }
+
+    private var currentDestination: ScarecrowDesign.Destination { selection ?? .capture }
+
+    var captureScreen: some View {
+        captureWorkspace
+            .background(Color.scarecrowBackground.ignoresSafeArea())
+            .safeAreaInset(edge: .bottom, spacing: 0) { Color.clear.frame(height: 0) }
+            .accessibilityIdentifier(ScarecrowDesign.Destination.capture.pageIdentifier)
+    }
+
+    private var captureWorkspace: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                captureControlRow
+
+                if model.canStop && model.runtimeState != .processing {
+                    audioControlStrip
+                        .frame(maxWidth: .infinity, alignment: .center)
+                }
+
+                if case .degraded = model.connectionState {
+                    recorderRecovery
+                } else if model.showsConnectionProgress || model.isRequestingMicrophonePermission {
+                    recorderConnectionStatus
+                } else if let error = model.errorMessage {
+                    recorderActionError(error)
+                }
+                if let notice = model.annotationNotice {
+                    annotationStatusNotice(notice, isError: model.annotationNoticeIsError)
+                }
+                if let progress = model.processingProgress, model.runtimeState == .processing {
+                    Label(progress, systemImage: "arrow.triangle.2.circlepath")
+                        .font(.caption)
+                        .accessibilityIdentifier("scarecrow.processing.progress")
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color.scarecrowSurface, in: RoundedRectangle(cornerRadius: 12))
+
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
+                if let request = model.pendingDecision,
+                   request.kind.caseInsensitiveCompare("summary") == .orderedSame {
+                    summaryReviewPage(request)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    transcript
+                        .frame(maxHeight: .infinity)
+                    if let request = model.pendingDecision { decisionCard(request) }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// The wide row keeps the ring in its familiar trailing position. At the
+    /// minimum window width the utility controls and paused actions each get a
+    /// complete row, so neither is forced beyond the capture surface.
+    @ViewBuilder
+    private var captureControlRow: some View {
+        if captureLayout.controlsComposition == .stacked {
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                captureUtilityStrip
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: ScarecrowDesign.Spacing.m) {
+                    Spacer(minLength: 0)
+                    recordingRail
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+        } else {
+            HStack(alignment: .center, spacing: ScarecrowDesign.Spacing.m) {
+                captureUtilityStrip
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .layoutPriority(2)
+                Divider().frame(height: 52)
+                recordingRail
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var recordingRail: some View {
+        HStack(spacing: ScarecrowDesign.Spacing.m) {
+            // Terminal actions belong to the paused state. Keeping them before
+            // the ring makes this right-aligned rail grow leftward, so its
+            // fixed 92-point ring never shifts when they appear.
+            if model.canResume {
+                Button("Process") { model.stop() }
+                    .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
+                    .accessibilityIdentifier("process")
+            }
+
+            if model.runtimeState == .processing {
+                Button("Skip Processing") { model.skipProcessing() }
+                    .disabled(model.pendingProcessingControl != nil)
+                    .buttonStyle(ScarecrowMacActionButtonStyle())
+                    .accessibilityIdentifier("skip-processing")
+                Button("Discard Recording", role: .destructive) {
+                    confirmsDiscard = true
+                }
+                .disabled(model.pendingProcessingControl == "discard")
+                .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .destructive))
+                .accessibilityIdentifier("discard-processing")
+            } else if model.supportsQuickStop && model.canResume {
+                Button("Skip Summary") { model.stopWithoutSummary() }
+                    .buttonStyle(ScarecrowMacActionButtonStyle())
+                    .accessibilityIdentifier("stop-without-summary")
+            }
+            if model.runtimeState != .processing && model.canResume {
+                Button("Discard", role: .destructive) { confirmsDiscard = true }
+                    .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .destructive))
+                    .accessibilityIdentifier("discard")
+            }
+
+            recordingControl(accessibilityIdentifier: "scarecrow.captureRing")
+        }
+        .accessibilityIdentifier("recording-rail")
+    }
+
+    private var captureRingAction: ScarecrowMacCaptureRingAction? {
+        ScarecrowMacCaptureRingAction.resolve(
+            canPause: model.canPause, canResume: model.canResume, canStart: model.canStart,
+            isStartPending: model.isStarting, isPausePending: model.isPausing)
+    }
+
+    private func recordingControl(accessibilityIdentifier: String) -> some View {
+        let action = captureRingAction
+        let isEnabled = action != nil && !model.isStarting && !model.isPausing
+        let isIdleStart = action == .start
+        let isLive = model.canStop
+        let isPausePending = model.isPausing
+        let isStartPresentation = isIdleStart
+        let controlDiameter = (action ?? .start).controlDiameter
+        let foreground = (isEnabled || isPausePending)
+            ? ((isLive || isStartPresentation) ? Color.scarecrowAccentInk : Color.scarecrowTextPrimary)
+            : (isStartPresentation ? Color.scarecrowAccentInk : Color.scarecrowDisabledForeground)
+        let background: Color
+        if isStartPresentation {
+            background = Color.scarecrowAccent
+        } else if isPausePending {
+            background = Color.scarecrowRecording
+        } else if !isEnabled {
+            background = Color.scarecrowDisabledBackground
+        } else if isLive {
+            background = Color.scarecrowRecording
+        } else {
+            background = Color.scarecrowSurface
+        }
+        let border: Color = isStartPresentation
+            ? Color.scarecrowAccent
+            : ((isEnabled || isPausePending)
+                ? (isLive ? Color.scarecrowRecording : Color.scarecrowAccent)
+                : Color.scarecrowDisabledForeground)
+        let accessibilityLabel = model.isPausing
+            ? "Pausing recording"
+            : (action ?? .start).accessibilityLabel
+
+        return Button {
+            switch action {
+            case .start: model.start()
+            case .pause: model.pause()
+            case .resume: model.resume()
+            case nil: break
+            }
+        } label: {
+            VStack(spacing: ScarecrowDesign.Spacing.xs) {
+                Image(systemName: (action ?? .start).symbolName)
+                    .imageScale(isIdleStart ? .large : .medium)
+                    .fontWeight(.semibold)
+                Text(model.isPausing ? "Pausing…" : (action ?? .start).title)
+                    .font(isIdleStart
+                        ? .system(.headline, design: .default, weight: .semibold)
+                        : ScarecrowDesign.Typography.eyebrow)
+            }
+            .foregroundStyle(foreground)
+            .frame(width: controlDiameter, height: controlDiameter)
+            .background(background)
+            .clipShape(Circle())
+            .overlay(Circle().stroke(border, lineWidth: 2))
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+        .frame(width: controlDiameter, height: controlDiameter)
+        .accessibilityIdentifier(accessibilityIdentifier)
+        .accessibilityLabel(accessibilityLabel)
+        .animation(
+            reduceMotion ? nil : .easeInOut(duration: 0.18),
+            value: model.runtimeState)
+    }
+
+}

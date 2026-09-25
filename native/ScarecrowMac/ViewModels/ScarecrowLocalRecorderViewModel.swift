@@ -1,0 +1,142 @@
+import AppKit
+import AVFAudio
+import CloudKit
+import CryptoKit
+import Darwin
+import Foundation
+import SwiftUI
+import ScarecrowShared
+
+@MainActor
+public final class ScarecrowLocalRecorderViewModel: ObservableObject {
+    @Published public internal(set) var connectionState: ScarecrowBridgeConnectionState = .disconnected
+    @Published public internal(set) var runtimeState: ScarecrowBridgeRuntimeState = .idle
+    @Published public internal(set) var status = "Preparing local recorder"
+    @Published public internal(set) var transcriptLines: [ScarecrowTranscriptLine] = []
+    /// Monotonically advances for every appended line, including when bounded
+    /// retention trims an older line and leaves `transcriptLines.count` flat.
+    @Published public internal(set) var transcriptAppendRevision = 0
+    /// The transcript table's rows, maintained incrementally as lines arrive
+    /// rather than rebuilt from `transcriptLines` on every SwiftUI body pass
+    /// (which, before this, meant every `micLevel`/`systemLevel` meter tick
+    /// re-bucketed the whole session).
+    @Published public internal(set) var transcriptRows: [ScarecrowTranscriptBucket] = []
+    /// Timestamp of the latest transcript event from the bridge, used for
+    /// delivery latency diagnostics. Content-free and nil outside an active transcript arrival.
+    public internal(set) var latestTranscriptEventTimestamp: Date?
+    /// Earliest unobserved transcript event timestamp since last observation or session reset.
+    public internal(set) var earliestUnobservedTranscriptTimestamp: Date?
+    /// Latest unobserved transcript event timestamp since last observation or session reset.
+    public internal(set) var latestUnobservedTranscriptTimestamp: Date?
+    var hasPendingTranscriptEvents = false
+    var lastObservedTranscriptAppendRevision = 0
+    /// Wall-clock instant the current recording started, used to label the
+    /// transcript's time column. Nil outside a session.
+    @Published public internal(set) var sessionStart: Date?
+    public let telemetry: ScarecrowMacCaptureTelemetry
+    public var micLevel: Double { telemetry.micLevel }
+    public var systemLevel: Double { telemetry.systemLevel }
+    public var elapsed: Double { telemetry.elapsed }
+    public var wordCount: Int { telemetry.wordCount }
+    @Published public internal(set) var pendingDecision: ScarecrowBridgeDecisionRequest?
+    @Published public internal(set) var errorMessage: String?
+    @Published public internal(set) var annotationNotice: String?
+    @Published public internal(set) var annotationNoticeIsError = false
+    @Published public internal(set) var isAnnotationMutationInFlight = false
+    @Published public internal(set) var annotationMutationLabel: String?
+    /// Annotations saved since this session started, oldest first.
+    @Published public internal(set) var savedAnnotations: [ScarecrowMacSavedAnnotation] = []
+    /// Local session counter, bumped at every session boundary. A snapshot
+    /// reply is adopted only if no boundary happened between the request and
+    /// the reply — otherwise a reply about the PREVIOUS session would repaint
+    /// the new one's (empty) list with the old one's annotations.
+    var annotationEpoch = 0
+    var requestedAnnotationEpoch: Int?
+    /// Highest revision already applied, so a snapshot that raced past a newer
+    /// edit is discarded instead of overwriting it.
+    var appliedAnnotationRevision = 0
+    var annotationSessionID: String?
+    /// Start owns a short lifecycle lease while its response is pending. The
+    /// recorder refuses read queries during that lease, so refreshes observed
+    /// on capabilities/state events are deferred until start completes.
+    var startLifecycleLeaseActive = false
+    /// Automatic annotation and input inventory reads share the recorder's
+    /// single command slot. Keep one ordered reader and coalesce requests by
+    /// session epoch so reconnect/start events cannot race each other.
+    var automaticMetadataRefreshTask: Task<Void, Never>?
+    /// True only while the automatic reader owns the recorder command slot.
+    /// Start waits for this bounded bridge response, but never for a queued
+    /// refresh or the reader's retry backoff.
+    var automaticMetadataCommandInFlight = false
+    var pendingAutomaticAnnotationEpoch: Int?
+    var pendingAutomaticInputEpoch: Int?
+    var requestedAutomaticAnnotationEpoch: Int?
+    var requestedAutomaticInputEpoch: Int?
+    /// True once the recorder has sent its own session start. From then on the
+    /// locally derived anchor is never used, so a pause cannot move it.
+    var hasAuthoritativeSessionStart = false
+    @Published public internal(set) var isRetrying = false
+    /// A live capture lost its connected recorder before an explicit terminal
+    /// lifecycle event. Its visible telemetry stays available until the owner
+    /// starts another capture or explicitly stops/discards it.
+    @Published public internal(set) var recorderSessionInterrupted = false
+    @Published public internal(set) var capabilities: Set<String> = []
+    @Published public internal(set) var inputDevices: [ScarecrowBridgeInputDevice] = []
+    @Published public internal(set) var selectedInputID: Int?
+    @Published public internal(set) var hasLoadedInputDevices = false
+
+    /// The text shown by the input menu always identifies the recorder's
+    /// selected microphone. Before the recorder has returned its inventory,
+    /// avoid guessing from a system-default device.
+    public var activeInputLabel: String {
+        guard connectionState == .connected else { return "Active mic: Unavailable" }
+        guard hasLoadedInputDevices else { return "Active mic: Loading…" }
+        guard !inputDevices.isEmpty else { return "Active mic: No microphone available" }
+        guard let selectedInputID else { return "Active mic: No active microphone" }
+        guard let device = inputDevices.first(where: { $0.id == selectedInputID }) else {
+            return "Active mic: Device unavailable"
+        }
+        return "Active mic: \(device.name)"
+    }
+    @Published public internal(set) var micMuted = false
+    @Published public internal(set) var systemMuted = false
+    @Published public internal(set) var micGain = "normal"
+    @Published public internal(set) var systemGain = "normal"
+    @Published public internal(set) var processingProgress: String?
+    @Published public internal(set) var isRequestingMicrophonePermission = false
+    @Published public internal(set) var isStarting = false
+    @Published public internal(set) var isPausing = false
+    @Published public internal(set) var microphonePermissionState: ScarecrowMacMicrophonePermissionState
+    @Published public internal(set) var isAwaitingSummaryRevision = false
+    @Published public internal(set) var pendingProcessingControl: String?
+    @Published public var speakerRecallNotice: String?
+    /// Whether the live transcript should auto-scroll to new lines. True by
+    /// default; false once the owner has scrolled up to read history, so a
+    /// new line arriving mid-recording does not yank them back to the bottom.
+    @Published public internal(set) var isFollowingTranscript = true
+
+    @Published public var sessionName = ""
+    @Published public var contextText = ""
+    @Published public var taskText = ""
+    @Published public var speakerHints = ""
+    @Published public var noteText = ""
+    @Published public var decisionText = ""
+    @Published public var summaryRevisionInstructions = ""
+
+    let bridge: any ScarecrowBridgeServing
+    let microphonePermission: any ScarecrowMacMicrophonePermissionProviding
+
+    public init(
+        bridge: any ScarecrowBridgeServing,
+        microphonePermission: any ScarecrowMacMicrophonePermissionProviding = LiveScarecrowMacMicrophonePermissionProvider(),
+        telemetry: ScarecrowMacCaptureTelemetry = ScarecrowMacCaptureTelemetry()
+    ) {
+        self.bridge = bridge
+        self.microphonePermission = microphonePermission
+        self.telemetry = telemetry
+        microphonePermissionState = microphonePermission.recordingPermission
+        bridge.onConnectionState = { [weak self] state in self?.apply(connection: state) }
+        bridge.onEvent = { [weak self] event in self?.apply(event: event) }
+    }
+
+}

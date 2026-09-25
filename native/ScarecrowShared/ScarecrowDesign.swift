@@ -125,7 +125,7 @@ public enum ScarecrowDesign: Sendable {
         public static let minimumHitTarget: Double = 44.0
         /// iOS capture-ring diameters. The Mac shell sizes its own ring against a
         /// desktop toolbar rather than a thumb, so it does not read these; see
-        /// `recordingControl(accessibilityIdentifier:)` in ScarecrowMac.swift.
+        /// `recordingControl(accessibilityIdentifier:)` in ScarecrowMacContentView+Capture.swift.
         public static let idleCaptureControlDiameter: Double = 152.0
         public static let recordingCaptureControlDiameter: Double = 72.0
     }

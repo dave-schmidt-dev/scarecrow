@@ -3,12 +3,8 @@
 import re
 from pathlib import Path
 
-MAC_SOURCE = (
-    Path(__file__).resolve().parents[1]
-    / "native"
-    / "ScarecrowMac"
-    / "ScarecrowMac.swift"
-)
+from tests.mac_source import mac_source
+
 DESIGN_SOURCE = (
     Path(__file__).resolve().parents[1]
     / "native"
@@ -19,8 +15,8 @@ DESIGN_SOURCE = (
 
 def capture_section(source: str) -> str:
     """Return the Capture implementation without unrelated screen code."""
-    start = source.index("    private var captureScreen: some View {")
-    end = source.index("    private var recordingsScreen: some View {")
+    start = source.index("    var captureScreen: some View {")
+    end = source.index("    var recordingsScreen: some View {")
     return source[start:end]
 
 
@@ -33,9 +29,9 @@ def annotation_section(source: str) -> str:
 
 def test_capture_uses_adaptive_controls_without_dock_clearance() -> None:
     """Capture shows only useful control rows directly above the transcript."""
-    source = MAC_SOURCE.read_text()
+    source = mac_source()
     capture = capture_section(source)
-    transcript_start = source.index("    private var transcript: some View {")
+    transcript_start = source.index("    var transcript: some View {")
     transcript_end = source.index("    private var transcriptColumnHeader")
     transcript = source[transcript_start:transcript_end]
 
@@ -74,13 +70,13 @@ def test_pane_open_capture_has_width_driven_reachable_compositions() -> None:
     the policy controls the actual capture branches rather than existing as an
     unused width helper beside a fixed HStack.
     """
-    source = MAC_SOURCE.read_text()
+    source = mac_source()
     capture = capture_section(source)
 
     layout_start = source.index("    public struct CaptureLayout")
     layout_end = source.index("    /// The stored width resolved", layout_start)
     layout = source[layout_start:layout_end]
-    screen_start = capture.index("    private var captureScreen: some View")
+    screen_start = capture.index("    var captureScreen: some View")
     screen_end = capture.index("    private var captureWorkspace", screen_start)
     screen = capture[screen_start:screen_end]
     controls_start = capture.index("    private var captureControlRow: some View")
@@ -88,7 +84,7 @@ def test_pane_open_capture_has_width_driven_reachable_compositions() -> None:
     controls = capture[controls_start:controls_end]
 
     root_start = source.index("    public var body: some View {")
-    root_end = source.index("    private var sidebarResizeHandle", root_start)
+    root_end = source.index("    var sidebarResizeHandle", root_start)
     root = source[root_start:root_end]
     # This regression used to measure after the intrinsic child tree had laid
     # out, allowing a 1150pt window to report a wide enough width for a pane.
@@ -120,7 +116,7 @@ def test_pane_open_capture_has_width_driven_reachable_compositions() -> None:
     detail_start = source.index("    private func annotationDetail")
     detail_end = source.index("    private var categoryBinding", detail_start)
     detail = source[detail_start:detail_end]
-    editor_start = source.index("    private func inlineAnnotationEditor")
+    editor_start = source.index("    func inlineAnnotationEditor")
     editor_end = source.index("    private func annotationDetail", editor_start)
     editor = source[editor_start:editor_end]
     assert "annotationDetail(category)" in editor
@@ -130,7 +126,7 @@ def test_pane_open_capture_has_width_driven_reachable_compositions() -> None:
 
 def test_mac_controls_and_stacks_use_scarecrow_tokens() -> None:
     """Mac controls keep the warm treatment and the shared layout rhythm."""
-    source = MAC_SOURCE.read_text()
+    source = mac_source()
 
     assert not re.search(r"\.buttonStyle\(\.(?:bordered|borderedProminent)\)", source)
 
@@ -148,7 +144,7 @@ def test_mac_controls_and_stacks_use_scarecrow_tokens() -> None:
 
     # These named values are precise transcript and meter geometry, not layout
     # rhythm. Their call sites make the exception auditable.
-    assert "private static let transcriptRowSpacing: CGFloat = 3" in source
+    assert "static let transcriptRowSpacing: CGFloat = 3" in source
     assert "verticalSpacing: Self.transcriptRowSpacing" in source
     assert "private static let segmentSpacing: CGFloat = 2" in source
     assert "HStack(spacing: Self.segmentSpacing)" in source
@@ -164,8 +160,8 @@ def test_sidebar_resize_drag_cannot_fight_itself() -> None:
     the very handle it was moving, so the view sliding under a stationary
     cursor distorted the following frame's translation.
     """
-    source = MAC_SOURCE.read_text()
-    handle_start = source.index("    private var sidebarResizeHandle: some View")
+    source = mac_source()
+    handle_start = source.index("    var sidebarResizeHandle: some View")
     handle_end = source.index("    private func setSidebarHandleCursor")
     handle = source[handle_start:handle_end]
 
@@ -177,8 +173,8 @@ def test_sidebar_resize_drag_cannot_fight_itself() -> None:
     assert "finished < Self.sidebarLabelThreshold" in handle
 
     # The live width wins over the snapped resolver while a drag is in flight.
-    resolver_start = source.index("    private var resolvedSidebarWidth: CGFloat {")
-    resolver_end = source.index("    private var showsSidebarLabels")
+    resolver_start = source.index("    var resolvedSidebarWidth: CGFloat {")
+    resolver_end = source.index("    var showsSidebarLabels")
     resolver = source[resolver_start:resolver_end]
     assert "if let dragging = sidebarDragWidth {" in resolver
     stored_read = "stored: CGFloat(storedSidebarWidth)"
@@ -192,7 +188,7 @@ def test_sidebar_resize_cursor_is_balanced() -> None:
     container hit-testing before SwiftUI reports the hover exit, so the pop
     that would balance the push never arrives on its own.
     """
-    source = MAC_SOURCE.read_text()
+    source = mac_source()
     helper_start = source.index("    private func setSidebarHandleCursor")
     helper_end = source.index("    /// Capture, Recordings and Settings")
     helper = source[helper_start:helper_end]
@@ -200,7 +196,7 @@ def test_sidebar_resize_cursor_is_balanced() -> None:
     assert helper.count("NSCursor.resizeLeftRight.push()") == 1
     assert helper.count("NSCursor.pop()") == 1
 
-    handle_start = source.index("    private var sidebarResizeHandle: some View")
+    handle_start = source.index("    var sidebarResizeHandle: some View")
     handle = source[handle_start:helper_start]
     # Every path that ends a hover releases the cursor, not just the exit event.
     assert ".onChange(of: showsSidebar)" in handle
@@ -210,7 +206,7 @@ def test_sidebar_resize_cursor_is_balanced() -> None:
 
 def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     """Destinations live in a collapsible sidebar; audio controls can wrap."""
-    source = MAC_SOURCE.read_text()
+    source = mac_source()
     capture = capture_section(source)
 
     # The sidebar is hand-rolled rather than a NavigationSplitView: the window
@@ -223,8 +219,8 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     # the standard close/minimize/zoom buttons live in it. The owner rejected a
     # window with no window buttons, so the shell must not hide it.
     assert ".toolbar(.hidden, for: .windowToolbar)" not in source
-    assert "private var destinationSwitcher: some View" in source
-    switcher_start = source.index("    private var destinationSwitcher: some View")
+    assert "var destinationSwitcher: some View" in source
+    switcher_start = source.index("    var destinationSwitcher: some View")
     switcher_end = source.index("    private var sidebarToggle: some View")
     switcher = source[switcher_start:switcher_end]
     assert "Spacer(minLength: 24)" not in switcher
@@ -243,7 +239,7 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     assert ".windowStyle(.hiddenTitleBar)" in source
     shell_root = source[
         source.index("    public var body: some View {") : source.index(
-            "    private var destinationSwitcher",
+            "    var destinationSwitcher",
             source.index("    public var body: some View {"),
         )
     ]
@@ -269,9 +265,9 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     # width it was given when the split view came out, remembered across
     # launches, and reachable from a toggle in the header.
     assert '@AppStorage("ScarecrowMacSidebarExpanded")' in source
-    assert "private var sidebarExpanded = false" in source
+    assert "var sidebarExpanded = false" in source
     assert "static let sidebarWidth: CGFloat = 208" in source
-    sidebar_start = source.index("    private var destinationSidebar: some View")
+    sidebar_start = source.index("    var destinationSidebar: some View")
     sidebar_end = source.index("    private var currentDestination:")
     sidebar = source[sidebar_start:sidebar_end]
     assert "ForEach(Self.availableDestinations)" in sidebar
@@ -279,12 +275,12 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     assert "accessibilityIdentifier(destination.navigationIdentifier)" in sidebar
     assert 'accessibilityIdentifier("scarecrow.sidebar")' in sidebar
     toggle_start = source.index("    private var sidebarToggle: some View")
-    toggle = source[toggle_start : source.index("    private var destinationSidebar")]
+    toggle = source[toggle_start : source.index("    var destinationSidebar")]
     assert "sidebarExpanded.toggle()" in toggle
     assert 'accessibilityIdentifier("scarecrow.header.sidebarToggle")' in toggle
     shell = source[
         source.index("    public var body: some View {") : source.index(
-            "    private var destinationSwitcher",
+            "    var destinationSwitcher",
             source.index("    public var body: some View {"),
         )
     ]
@@ -295,7 +291,7 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     assert ".offset(x: showsSidebar ? 0 : -resolvedSidebarWidth)" in shell
     assert ".accessibilityHidden(!showsSidebar)" in shell
     # Inline annotations do not change the user's sidebar choice.
-    assert "private var showsSidebar: Bool {" in source
+    assert "var showsSidebar: Bool {" in source
     assert "static func showsSidebar(" in source
     assert "static let annotationPaneCollapseThreshold" not in source
     assert "ViewThatFits(in: .horizontal)" in source
@@ -308,8 +304,8 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
 
 def test_settings_use_an_adaptive_desktop_grid() -> None:
     """Settings fill desktop width and collapse to fewer columns when needed."""
-    source = MAC_SOURCE.read_text()
-    start = source.index("    private var settingsScreen: some View")
+    source = mac_source()
+    start = source.index("    var settingsScreen: some View")
     end = source.index("    @ViewBuilder", start)
     settings = source[start:end]
 
@@ -322,9 +318,9 @@ def test_settings_use_an_adaptive_desktop_grid() -> None:
 
 def test_capture_ring_keeps_a_fixed_footprint_across_runtime_states() -> None:
     """Start, Pause, and Resume use one footprint without a size bounce."""
-    source = MAC_SOURCE.read_text()
+    source = mac_source()
     start = source.index("    private func recordingControl")
-    end = source.index("    private var recordingsScreen", start)
+    end = source.index("    var recordingsScreen", start)
     control = source[start:end]
 
     # The ring is Start/Pause/Resume and never Stop (row 0p), so "idle" is now
@@ -340,12 +336,12 @@ def test_capture_ring_keeps_a_fixed_footprint_across_runtime_states() -> None:
 
 def test_idle_capture_control_labels_do_not_use_caption_type() -> None:
     """Every always-visible Capture control label has an explicit readable size."""
-    source = MAC_SOURCE.read_text()
-    utility_start = source.index("    private var captureUtilityStrip")
-    utility_end = source.index("    private var audioControlStrip", utility_start)
+    source = mac_source()
+    utility_start = source.index("    var captureUtilityStrip")
+    utility_end = source.index("    var audioControlStrip", utility_start)
     utility = source[utility_start:utility_end]
-    gauge_start = source.index("    private func levelGauge")
-    gauge_end = source.index("    private func inlineAnnotationEditor", gauge_start)
+    gauge_start = source.index("    func levelGauge")
+    gauge_end = source.index("    func inlineAnnotationEditor", gauge_start)
     gauge = source[gauge_start:gauge_end]
 
     assert ".font(.caption)" not in utility
@@ -390,7 +386,7 @@ def test_idle_capture_control_labels_do_not_use_caption_type() -> None:
 
 def test_text_size_is_persisted_and_applied_once_for_every_destination() -> None:
     """One Settings choice drives Dynamic Type for the complete Mac shell."""
-    source = MAC_SOURCE.read_text()
+    source = mac_source()
 
     assert 'public static let userDefaultsKey = "ScarecrowMacTextSize"' in source
     assert "public static let defaultChoice = ScarecrowMacTextSize.large" in source
@@ -408,7 +404,7 @@ def test_text_size_is_persisted_and_applied_once_for_every_destination() -> None
 
 def test_annotation_pane_is_persistent_and_has_the_required_controls() -> None:
     """Capture keeps inline annotation editor controls in its reachable layout."""
-    source = MAC_SOURCE.read_text()
+    source = mac_source()
     annotation = annotation_section(source)
 
     assert "annotationEditorSheet" not in source
@@ -441,11 +437,11 @@ def test_annotation_pane_is_persistent_and_has_the_required_controls() -> None:
 
 def test_annotation_pane_preserves_category_behavior_and_readable_guidance() -> None:
     """All utility categories remain reachable without caption-sized explanations."""
-    source = MAC_SOURCE.read_text()
+    source = mac_source()
     annotation = annotation_section(source)
     utility = source[
-        source.index("    private var captureUtilityStrip") : source.index(
-            "    private var audioControlStrip"
+        source.index("    var captureUtilityStrip") : source.index(
+            "    var audioControlStrip"
         )
     ]
 
@@ -464,7 +460,7 @@ def test_annotation_pane_preserves_category_behavior_and_readable_guidance() -> 
         in annotation
     )
     assert ".font(ScarecrowDesign.Typography.body)" in annotation
-    pane_start = source.index("    private func inlineAnnotationEditor")
+    pane_start = source.index("    func inlineAnnotationEditor")
     pane_end = source.index("    private func formatElapsed", pane_start)
     pane = source[pane_start:pane_end]
     assert ".font(.caption)" not in pane
@@ -480,7 +476,7 @@ def test_annotation_pane_preserves_category_behavior_and_readable_guidance() -> 
 
 def test_annotation_pane_stays_closed_without_an_active_session() -> None:
     """Idle annotation actions show an alert instead of opening the pane."""
-    source = MAC_SOURCE.read_text()
+    source = mac_source()
     annotation = annotation_section(source)
 
     assert (
@@ -508,7 +504,7 @@ def test_annotation_pane_stays_closed_without_an_active_session() -> None:
 
 def test_annotation_model_uses_durable_ids_and_append_only_mutations() -> None:
     """The local projection changes only after its matching bridge command succeeds."""
-    source = MAC_SOURCE.read_text()
+    source = mac_source()
     model_start = source.index("public final class ScarecrowLocalRecorderViewModel")
     model_end = source.index("public struct ScarecrowMacRecordingRow", model_start)
     model = source[model_start:model_end]
@@ -529,14 +525,14 @@ def test_annotation_mutations_show_progress_and_disable_every_mutation_control()
     None
 ):
     """One model-owned busy state fences commands and every pane mutation control."""
-    source = MAC_SOURCE.read_text()
+    source = mac_source()
     annotation = annotation_section(source)
     model_start = source.index("public final class ScarecrowLocalRecorderViewModel")
     model_end = source.index("public struct ScarecrowMacRecordingRow", model_start)
     model = source[model_start:model_end]
 
-    assert "@Published public private(set) var isAnnotationMutationInFlight" in model
-    assert "@Published public private(set) var annotationMutationLabel" in model
+    assert "@Published public internal(set) var isAnnotationMutationInFlight" in model
+    assert "@Published public internal(set) var annotationMutationLabel" in model
     assert 'guard beginAnnotationMutation(label: "Saving…") else { return }' in model
     assert 'guard beginAnnotationMutation(label: "Updating…") else { return }' in model
     assert 'guard beginAnnotationMutation(label: "Deleting…") else { return }' in model
@@ -559,10 +555,10 @@ def test_annotation_mutations_show_progress_and_disable_every_mutation_control()
 def test_recording_artifacts_do_not_paint_the_system_link_colour():
     """`.link` and a bare `Link` both render system blue, the one colour the
     warm palette does not contain. Artifact chips carry accent text instead."""
-    source = MAC_SOURCE.read_text()
+    source = mac_source()
 
     assert ".buttonStyle(.link)" not in source
-    assert "private struct ScarecrowMacArtifactChipStyle: ButtonStyle" in source
+    assert "struct ScarecrowMacArtifactChipStyle: ButtonStyle" in source
     assert source.count(".buttonStyle(ScarecrowMacArtifactChipStyle())") == 2
     assert "foregroundStyle(Color.scarecrowAccent)" in source
 
@@ -570,7 +566,7 @@ def test_recording_artifacts_do_not_paint_the_system_link_colour():
 def test_recording_rows_lead_with_the_date_and_keep_the_session_key():
     """The folder name is the session's lookup key for `recoverProcessing` and
     for Finder, so it survives below the headline rather than replacing it."""
-    source = MAC_SOURCE.read_text()
+    source = mac_source()
 
     headline = source.index("private static func recordingHeadline")
     subtitle = source.index("private static func recordingSubtitle")
@@ -585,8 +581,8 @@ def test_recording_rows_lead_with_the_date_and_keep_the_session_key():
 
 def test_recording_list_uses_a_tighter_card_than_the_capture_surface():
     """149 recordings at the standard 16pt card inset show six at a time."""
-    source = MAC_SOURCE.read_text()
-    design = MAC_SOURCE.parent.parent / "ScarecrowShared" / "ScarecrowDesign.swift"
+    source = mac_source()
+    design = DESIGN_SOURCE
     shared = design.read_text()
 
     card_init = "public init(\n        padding: Double = "
@@ -598,10 +594,10 @@ def test_recording_list_uses_a_tighter_card_than_the_capture_surface():
 def test_artifact_chip_hover_state_lives_in_a_view():
     """A ButtonStyle is not in the view graph, so `@State` on the style itself
     has no storage to attach to and the hover would never redraw."""
-    source = MAC_SOURCE.read_text()
+    source = mac_source()
 
-    start = source.index("private struct ScarecrowMacArtifactChipStyle")
-    style = source[start : source.index("private struct ScarecrowSettingsRowStyle")]
+    start = source.index("struct ScarecrowMacArtifactChipStyle")
+    style = source[start : source.index("struct ScarecrowSettingsRowStyle")]
 
     assert "private struct Chip: View" in style
     assert "@State private var isHovering = false" in style
@@ -612,9 +608,9 @@ def test_artifact_chip_hover_state_lives_in_a_view():
 
 def test_live_transcript_pane_is_unframed_and_full_width() -> None:
     """Live Transcript is an unframed, full-width capture workspace."""
-    source = MAC_SOURCE.read_text()
+    source = mac_source()
 
-    transcript_start = source.index("    private var transcript: some View {")
+    transcript_start = source.index("    var transcript: some View {")
     transcript_end = source.index("    private var transcriptColumnHeader")
     transcript = source[transcript_start:transcript_end]
 
@@ -643,14 +639,14 @@ def test_live_transcript_pane_is_unframed_and_full_width() -> None:
 
 def test_live_transcript_follow_observes_every_append_revision() -> None:
     """Retention trimming cannot suppress the follow and timing observation hook."""
-    source = MAC_SOURCE.read_text()
-    transcript_start = source.index("    private var transcript: some View {")
+    source = mac_source()
+    transcript_start = source.index("    var transcript: some View {")
     transcript_end = source.index(
         "    private var transcriptColumnHeader", transcript_start
     )
     transcript = source[transcript_start:transcript_end]
 
-    assert "@Published public private(set) var transcriptAppendRevision" in source
+    assert "@Published public internal(set) var transcriptAppendRevision" in source
     assert "transcriptAppendRevision += 1" in source
     assert ".onChange(of: model.transcriptAppendRevision)" in transcript
     assert "recordTranscriptAppendRevisionObserved" in transcript
@@ -661,8 +657,8 @@ def test_annotation_editor_is_docked_outside_transcript_scroll_rows() -> None:
     """Opening or selecting an annotation leaves the transcript's scroll
     position alone.
     """
-    source = MAC_SOURCE.read_text()
-    transcript_start = source.index("    private var transcript: some View {")
+    source = mac_source()
+    transcript_start = source.index("    var transcript: some View {")
     transcript_end = source.index(
         "    private var transcriptColumnHeader", transcript_start
     )

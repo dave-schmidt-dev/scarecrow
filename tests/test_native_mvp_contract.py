@@ -9,6 +9,8 @@ import struct
 import subprocess
 from pathlib import Path
 
+from tests.mac_source import mac_source
+
 ROOT = Path(__file__).resolve().parents[1]
 SHARED_DIR = ROOT / "native" / "ScarecrowShared"
 SHARED = SHARED_DIR / "ScarecrowShared.swift"
@@ -48,7 +50,6 @@ IOS_RECORDING_LIBRARY = (
 )
 IOS_SHARE_EXPORTER = ROOT / "native" / "ScarecrowiOS" / "ScarecrowShareExporter.swift"
 IOS_OUTBOX = ROOT / "native" / "ScarecrowiOS" / "ScarecrowOutbox.swift"
-MAC_APP = ROOT / "native" / "ScarecrowMac" / "ScarecrowMac.swift"
 MAC_NEARBY_RECEIVER = ROOT / "native" / "ScarecrowMac" / "ScarecrowNearbyReceiver.swift"
 MAC_SHARE_EXPORTER = ROOT / "native" / "ScarecrowMac" / "ScarecrowShareExporter.swift"
 SHARED_LOG = SHARED_DIR / "ScarecrowLog.swift"
@@ -710,7 +711,7 @@ def test_ios_recording_has_no_hidden_cap_and_compact_editors_are_informative() -
 
     metadata_editor = app[
         app.index("private func recordingMetadataEditor") : app.index(
-            "private var settingsScreen"
+            "var settingsScreen"
         )
     ]
     for required_copy in (
@@ -963,7 +964,7 @@ def test_ios_spoken_annotations_and_bounded_transcript_contract() -> None:
 
 
 def test_mac_recording_library_identity_and_non_destructive_actions() -> None:
-    app = MAC_APP.read_text()
+    app = mac_source()
     exporter = MAC_SHARE_EXPORTER.read_text()
 
     assert "public struct ScarecrowMacRecordingMetadataStore" in app
@@ -979,9 +980,7 @@ def test_mac_recording_library_identity_and_non_destructive_actions() -> None:
     assert ".contextMenu {" in app
     for action in ('Button("Rename"', 'Button("Edit Details"', 'Button("Share Audio"'):
         assert action in app
-    recording_actions = app[
-        app.index("private var recordingsScreen") : app.index("private func share")
-    ]
+    recording_actions = app[app.index("var recordingsScreen") : app.index("func share")]
     assert 'Button("Retry' not in recording_actions
     assert 'Button("Send to iPhone' not in app
     assert "resolvingSymlinksInPath" in exporter
@@ -990,7 +989,7 @@ def test_mac_recording_library_identity_and_non_destructive_actions() -> None:
 
 
 def test_mac_library_location_picker_and_reconfiguration_contract() -> None:
-    app = MAC_APP.read_text()
+    app = mac_source()
     bridge = (
         ROOT / "native" / "ScarecrowMac" / "ScarecrowBridgeClient.swift"
     ).read_text()
@@ -1107,7 +1106,7 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     """Both native clients expose the reviewed shell and a stable primary control."""
     design = DESIGN.read_text()
     ios = IOS_APP.read_text()
-    mac = MAC_APP.read_text()
+    mac = mac_source()
 
     for destination in ("capture", "recordings", "inputs", "connections", "settings"):
         assert f"case {destination}" in design
@@ -1193,7 +1192,7 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     ]
     switcher = content_view[
         content_view.index(
-            "    private var destinationSwitcher: some View"
+            "    var destinationSwitcher: some View"
         ) : content_view.index("    private var sidebarToggle: some View")
     ]
     assert switcher.count("sidebarToggle") == 1
@@ -1215,7 +1214,7 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert "withAnimation(.easeInOut(duration: 0.22))" in content_view
     shell = content_view[
         content_view.index("    public var body: some View") : content_view.index(
-            "    private var destinationSwitcher: some View"
+            "    var destinationSwitcher: some View"
         )
     ]
     assert "destinationSidebar" in shell
@@ -1229,7 +1228,7 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     # Auto-collapse derives visibility rather than writing the persisted
     # preference, so the user's choice reappears once the pane closes or the
     # window widens.
-    assert "private var showsSidebar: Bool {" in content_view
+    assert "var showsSidebar: Bool {" in content_view
     assert "static func showsSidebar(" in content_view
     assert ".transition(.move(edge: .leading)" not in content_view
     assert ".frame(width: resolvedSidebarWidth, alignment: .topLeading)" in content_view
@@ -1261,7 +1260,7 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     ):
         assert banned_copy not in content_view
     capture_screen = content_view[
-        content_view.index("private var captureScreen") : content_view.index(
+        content_view.index("var captureScreen") : content_view.index(
             "private var recordingRail"
         )
     ]
@@ -1287,7 +1286,7 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert "captureUtilityStrip" in controls
     assert "private var recorderStatusCard" not in content_view
     settings_screen = content_view[
-        content_view.index("private var settingsScreen") : content_view.index(
+        content_view.index("var settingsScreen") : content_view.index(
             "private func settingsCard(for"
         )
     ]
@@ -1306,8 +1305,8 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert mac.count(destination_label) == 1
 
     transcript_view = content_view[
-        content_view.index("private var transcript") : content_view.index(
-            "private func decisionCard"
+        content_view.index("var transcript: some View") : content_view.index(
+            "func decisionCard"
         )
     ]
     assert "ScrollViewReader" in transcript_view
@@ -1321,8 +1320,8 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert transcript_view.count("maxHeight: .infinity") >= 2
 
     utility_strip = content_view[
-        content_view.index("private var captureUtilityStrip") : content_view.index(
-            "private var transcript"
+        content_view.index("var captureUtilityStrip") : content_view.index(
+            "var transcript: some View"
         )
     ]
     assert utility_strip.count("levelGauge(") == 2
@@ -1340,8 +1339,8 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
         assert f"case {annotation}" in mac
         assert '"annotation-\\(category.rawValue)"' in utility_strip
     level_gauge = content_view[
-        content_view.index("private func levelGauge") : content_view.index(
-            "private func inlineAnnotationEditor"
+        content_view.index("func levelGauge") : content_view.index(
+            "func inlineAnnotationEditor"
         )
     ]
     # 2026-09-18: the 10pt vertical sliver read as a rendering artifact at Mac
@@ -1366,7 +1365,7 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert ".accessibilityValue(" in level_gauge
 
     editor = content_view[
-        content_view.index("private func inlineAnnotationEditor") : content_view.index(
+        content_view.index("func inlineAnnotationEditor") : content_view.index(
             "private func formatElapsed"
         )
     ]
@@ -1396,15 +1395,15 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert speakers.count("mic:Dave sys:Mike,Justin") == 1
 
     recovery = content_view[
-        content_view.index("private var recorderRecovery") : content_view.index(
-            "private func destinationContainer"
+        content_view.index("var recorderRecovery") : content_view.index(
+            "func destinationContainer"
         )
     ]
     assert 'Button("Retry") { model.retryConnection() }' in recovery
 
     summary = content_view[
         content_view.index("private var recordingsSettingsCard") : content_view.index(
-            "private var recorderRecovery"
+            "var recorderRecovery"
         )
     ]
     for fact in (
@@ -1465,7 +1464,7 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
 
 def test_nearby_pairing_ui_and_bonjour_contract() -> None:
     ios = IOS_APP.read_text()
-    mac = MAC_APP.read_text()
+    mac = mac_source()
     project = PROJECT.read_text()
     mac_plist = (ROOT / "native" / "ScarecrowMac-Info.plist").read_text()
     nearby = (SHARED_DIR / "ScarecrowNearbyProtocol.swift").read_text()
@@ -1518,7 +1517,7 @@ def test_nearby_pairing_ui_and_bonjour_contract() -> None:
 
 def test_public_app_and_paired_device_names_hide_internal_identifiers() -> None:
     """User-facing labels stay stable while pairing identifiers stay internal."""
-    mac = MAC_APP.read_text()
+    mac = mac_source()
     ios = IOS_APP.read_text()
     project = PROJECT.read_text()
     mac_plist = (ROOT / "native" / "ScarecrowMac-Info.plist").read_text()
@@ -1547,7 +1546,7 @@ def test_public_app_and_paired_device_names_hide_internal_identifiers() -> None:
     )
 
     mac_card = mac[
-        mac.index("private var deviceDetails") : mac.index("private var settingsScreen")
+        mac.index("private var deviceDetails") : mac.index("var settingsScreen")
     ]
     ios_card = ios[
         ios.index("private var deviceAndTransferCard") : ios.index(
@@ -1580,7 +1579,7 @@ def test_public_app_and_paired_device_names_hide_internal_identifiers() -> None:
 
 def test_settings_cards_share_visual_hierarchy_and_keep_platform_content() -> None:
     design = DESIGN.read_text()
-    mac = MAC_APP.read_text()
+    mac = mac_source()
     ios = IOS_APP.read_text()
 
     assert "public enum SettingsCard: CaseIterable, Identifiable, Sendable" in design
@@ -1593,11 +1592,11 @@ def test_settings_cards_share_visual_hierarchy_and_keep_platform_content() -> No
     assert all(title in design for title in ordered_titles)
 
     for source, peer, details_end in (
-        (mac, "iPhone", "private var settingsScreen"),
-        (ios, "Mac", "private func settingsCardTitle"),
+        (mac, "iPhone", "var settingsScreen"),
+        (ios, "Mac", "func settingsCardTitle"),
     ):
         settings = source[
-            source.index("private var settingsScreen") : source.index(
+            source.index("var settingsScreen") : source.index(
                 "private func settingsCard(for"
             )
         ]
@@ -1636,7 +1635,7 @@ def test_settings_cards_share_visual_hierarchy_and_keep_platform_content() -> No
             assert f'"{label}"' in details
         assert details.count("LabeledContent") >= 4
 
-        title_helper = source[source.index("private func settingsCardTitle") :]
+        title_helper = source[source.index("func settingsCardTitle") :]
         assert "Image(systemName: card.symbolName)" in title_helper
         assert ".foregroundStyle(Color.scarecrowAccent)" in title_helper
         assert "ScarecrowDesign.Typography.section" in title_helper
@@ -1652,7 +1651,7 @@ def test_settings_cards_share_visual_hierarchy_and_keep_platform_content() -> No
 
     library_card = mac[
         mac.index("private var recordingsSettingsCard") : mac.index(
-            "private func settingsCardTitle"
+            "func settingsCardTitle"
         )
     ]
     assert "settingsCardTitle(.recordings)" in library_card
@@ -1780,8 +1779,8 @@ def test_shared_logging_is_retrievable_from_a_device() -> None:
         "Warnings must reach disk before the process can die on them."
     )
 
-    for client, source in (("ios", IOS_APP), ("mac", MAC_APP)):
-        assert f'ScarecrowLog.bootstrapForApp("{client}")' in source.read_text(), (
+    for client, source in (("ios", IOS_APP.read_text()), ("mac", mac_source())):
+        assert f'ScarecrowLog.bootstrapForApp("{client}")' in source, (
             f"The {client} app must install the log sinks at launch."
         )
 
@@ -1889,11 +1888,9 @@ def test_mac_summary_review_renders_markdown_instead_of_raw_text() -> None:
     the prose is the deliverable, while the renderer built for exactly this was
     adopted only by the artifact viewer.
     """
-    mac = MAC_APP.read_text()
+    mac = mac_source()
     summary_page = mac[
-        mac.index("private func summaryReviewPage") : mac.index(
-            "private func decisionCard"
-        )
+        mac.index("func summaryReviewPage") : mac.index("func decisionCard")
     ]
     # Rendered by default, editable behind an explicit toggle.
     assert "ScarecrowSummaryMarkdownView(markdown: model.decisionText)" in summary_page
@@ -1908,10 +1905,8 @@ def test_mac_summary_review_renders_markdown_instead_of_raw_text() -> None:
 
 def test_mac_decision_card_renders_markdown_prompt_and_tasks() -> None:
     """Decision prompts and task candidates render inline markdown, not raw text."""
-    mac = MAC_APP.read_text()
-    card = mac[
-        mac.index("private func decisionCard") : mac.index("private func levelGauge")
-    ]
+    mac = mac_source()
+    card = mac[mac.index("func decisionCard") : mac.index("func levelGauge")]
     assert "inlineMarkdown(request.prompt)" in card
     assert "inlineMarkdown(task)" in card
     assert 'Text("• \\(task)")' not in card
@@ -1924,7 +1919,7 @@ def test_mac_transcript_is_a_four_column_time_aligned_table() -> None:
     a mic line captured near the end of playback appeared at the top of the mic
     column. Shared rows preserve the actual time relationship across lanes.
     """
-    mac = MAC_APP.read_text()
+    mac = mac_source()
     pane = mac[
         mac.index("static let transcriptTimeColumnWidth") : mac.index(
             "    private func transcriptLaneForeground"
@@ -1967,7 +1962,7 @@ def test_mac_transcript_gives_the_speech_lanes_the_width() -> None:
     captured audio wrapped early beside blank pane. The TUI this mirrors is
     ``Time width=8`` fixed with ``Mic`` and ``Sys`` at ``ratio=1``.
     """
-    mac = MAC_APP.read_text()
+    mac = mac_source()
     pane = mac[
         mac.index("static let transcriptTimeColumnWidth") : mac.index(
             "    private func transcriptLaneForeground"
@@ -1986,7 +1981,7 @@ def test_mac_transcript_gives_the_speech_lanes_the_width() -> None:
 
 def test_mac_capture_ring_is_pause_primary_with_no_standalone_stop() -> None:
     """Start becomes Pause; terminal actions are offered from the paused state."""
-    mac = MAC_APP.read_text()
+    mac = mac_source()
     rail = mac[
         mac.index("private var recordingRail") : mac.index(
             "private var captureRingAction"
@@ -2002,9 +1997,7 @@ def test_mac_capture_ring_is_pause_primary_with_no_standalone_stop() -> None:
     assert "model.runtimeState != .processing && model.canResume" in rail
     # The ring drives pause/resume directly.
     ring = mac[
-        mac.index("private func recordingControl") : mac.index(
-            "private var recordingsScreen"
-        )
+        mac.index("private func recordingControl") : mac.index("var recordingsScreen")
     ]
     assert "case .pause: model.pause()" in ring
     assert "case .resume: model.resume()" in ring
