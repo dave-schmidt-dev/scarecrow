@@ -64,6 +64,7 @@ TEST_FILES=(
   tests/test_recorder.py
   tests/test_recorder_restart_stream.py
   tests/test_repo_policy.py
+  tests/test_check_file_size.py
   tests/test_no_stray_build_artifacts.py
   tests/test_xcodebuild_derived_data_policy.py
   tests/test_sensitive_content.py

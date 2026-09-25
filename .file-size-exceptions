@@ -1,0 +1,59 @@
+# Format: <path> <reason>. Source and test files target 500 lines; commits warn above 500
+# and fail above 800 unless the file is listed here. A reason must say why the file cannot
+# reasonably be split; "not refactored yet" is not one. Legacy entries record files already
+# over 800 lines when this rule was adopted: split them when next substantially changed,
+# then delete the entry. Entries record a reason, never a line cap.
+benchmarks/aec_spike/aec3_ceiling.py legacy 2026-09-25: over 800 lines when the rule was adopted
+benchmarks/aec_spike/archive_quality.py legacy 2026-09-25: over 800 lines when the rule was adopted
+benchmarks/aec_spike/measure.py legacy 2026-09-25: over 800 lines when the rule was adopted
+benchmarks/aec_spike/mic_tap_aggregate.py legacy 2026-09-25: over 800 lines when the rule was adopted
+benchmarks/bench_diarization.py legacy 2026-09-25: over 800 lines when the rule was adopted
+benchmarks/bench_summarizer.py legacy 2026-09-25: over 800 lines when the rule was adopted
+native/ScarecrowMac/ScarecrowBridgeClient.swift legacy 2026-09-25: over 800 lines when the rule was adopted
+native/ScarecrowMac/ScarecrowImport.swift legacy 2026-09-25: over 800 lines when the rule was adopted
+native/ScarecrowMacTests/ScarecrowBridgeClientTests.swift legacy 2026-09-25: over 800 lines when the rule was adopted
+native/ScarecrowMacTests/ScarecrowMacTests.swift legacy 2026-09-25: over 800 lines when the rule was adopted
+native/ScarecrowShared/ScarecrowNearbyProtocol.swift legacy 2026-09-25: over 800 lines when the rule was adopted
+native/ScarecrowShared/ScarecrowShared.swift legacy 2026-09-25: over 800 lines when the rule was adopted
+native/ScarecrowSharedTests/ScarecrowSharedTests.swift legacy 2026-09-25: over 800 lines when the rule was adopted
+native/ScarecrowiOS/ScarecrowOutbox.swift legacy 2026-09-25: over 800 lines when the rule was adopted
+native/ScarecrowiOS/ScarecrowSpeechEngine.swift legacy 2026-09-25: over 800 lines when the rule was adopted
+native/ScarecrowiOS/ScarecrowiOS.swift legacy 2026-09-25: over 800 lines when the rule was adopted
+native/ScarecrowiOSTests/ScarecrowOutboxTests.swift legacy 2026-09-25: over 800 lines when the rule was adopted
+native/ScarecrowiOSTests/ScarecrowSpeechEngineTests.swift legacy 2026-09-25: over 800 lines when the rule was adopted
+native/ScarecrowiOSTests/ScarecrowiOSTests.swift legacy 2026-09-25: over 800 lines when the rule was adopted
+scarecrow/aec_capture.py legacy 2026-09-25: over 800 lines when the rule was adopted
+scarecrow/app.py legacy 2026-09-25: over 800 lines when the rule was adopted
+scarecrow/batch_jobs.py legacy 2026-09-25: over 800 lines when the rule was adopted
+scarecrow/batch_policy.py legacy 2026-09-25: over 800 lines when the rule was adopted
+scarecrow/capture_executor.py legacy 2026-09-25: over 800 lines when the rule was adopted
+scarecrow/devices.py legacy 2026-09-25: over 800 lines when the rule was adopted
+scarecrow/diarizer.py legacy 2026-09-25: over 800 lines when the rule was adopted
+scarecrow/html_report.py legacy 2026-09-25: over 800 lines when the rule was adopted
+scarecrow/native_bridge.py legacy 2026-09-25: over 800 lines when the rule was adopted
+scarecrow/native_import.py legacy 2026-09-25: over 800 lines when the rule was adopted
+scarecrow/native_runtime.py legacy 2026-09-25: over 800 lines when the rule was adopted
+scarecrow/session.py legacy 2026-09-25: over 800 lines when the rule was adopted
+scarecrow/speaker_bootstrap.py legacy 2026-09-25: over 800 lines when the rule was adopted
+scarecrow/speaker_library.py legacy 2026-09-25: over 800 lines when the rule was adopted
+scarecrow/summarizer.py legacy 2026-09-25: over 800 lines when the rule was adopted
+scripts/efficacy_hallucination_corpus.py legacy 2026-09-25: over 800 lines when the rule was adopted
+scripts/replay_test.py legacy 2026-09-25: over 800 lines when the rule was adopted
+tests/test_aec_capture.py legacy 2026-09-25: over 800 lines when the rule was adopted
+tests/test_app_aec_routing.py legacy 2026-09-25: over 800 lines when the rule was adopted
+tests/test_app_notes.py legacy 2026-09-25: over 800 lines when the rule was adopted
+tests/test_app_recording.py legacy 2026-09-25: over 800 lines when the rule was adopted
+tests/test_app_shutdown.py legacy 2026-09-25: over 800 lines when the rule was adopted
+tests/test_diarizer.py legacy 2026-09-25: over 800 lines when the rule was adopted
+tests/test_html_report.py legacy 2026-09-25: over 800 lines when the rule was adopted
+tests/test_native_bridge.py legacy 2026-09-25: over 800 lines when the rule was adopted
+tests/test_native_mvp_contract.py legacy 2026-09-25: over 800 lines when the rule was adopted
+tests/test_native_runtime.py legacy 2026-09-25: over 800 lines when the rule was adopted
+tests/test_recorder.py legacy 2026-09-25: over 800 lines when the rule was adopted
+tests/test_session.py legacy 2026-09-25: over 800 lines when the rule was adopted
+tests/test_session_pipeline.py legacy 2026-09-25: over 800 lines when the rule was adopted
+tests/test_speaker_bootstrap.py legacy 2026-09-25: over 800 lines when the rule was adopted
+tests/test_speaker_library.py legacy 2026-09-25: over 800 lines when the rule was adopted
+tests/test_speaker_review.py legacy 2026-09-25: over 800 lines when the rule was adopted
+tests/test_startup.py legacy 2026-09-25: over 800 lines when the rule was adopted
+tests/test_summarizer.py legacy 2026-09-25: over 800 lines when the rule was adopted

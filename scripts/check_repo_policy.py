@@ -297,6 +297,23 @@ def check_daemon_launch_contract() -> list[str]:
     return failures
 
 
+def check_file_sizes() -> list[str]:
+    """Check staged source sizes and forward advisory warnings unchanged."""
+    result = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "check_file_size.py"), "--staged"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.stdout:
+        sys.stdout.write(result.stdout)
+    if result.returncode:
+        lines = [line for line in result.stderr.splitlines() if line]
+        return lines or [f"file-size check exited {result.returncode}"]
+    return []
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -314,6 +331,7 @@ def main() -> int:
     failures.extend(check_daemon_launch_contract())
     if args.staged_only:
         failures.extend(check_history_updated(staged_files))
+        failures.extend(check_file_sizes())
 
     if failures:
         for failure in failures:
