@@ -107,6 +107,7 @@ def inspect_files(
     exceptions_path: str,
     *,
     staged: bool,
+    legacy_notice_paths: set[str],
 ) -> list[str]:
     """Print advisory notes and return hard-limit or file-read errors."""
     errors: list[str] = []
@@ -136,6 +137,15 @@ def inspect_files(
             errors.append(
                 f"file-size: {path} has {count} lines (maximum {maximum}); "
                 f"add a reasoned entry to {exceptions_path}"
+            )
+        elif (
+            count > maximum
+            and exceptions.get(path, "").startswith("legacy ")
+            and path in legacy_notice_paths
+        ):
+            print(
+                f"file-size: {path} is a legacy exception ({count} lines); "
+                "extract a clean seam from it in this piece of work"
             )
         elif path in exceptions and count <= maximum:
             print(
@@ -170,13 +180,15 @@ def main(arguments: list[str] | None = None) -> int:
     try:
         if options.staged:
             changed = git_output("diff", "--cached", "--name-only", "--", EXCEPTIONS)
-            paths = (
-                paths_from_git("ls-files", "-z")
-                if changed
-                else paths_from_git(
-                    "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"
-                )
+            staged_paths = paths_from_git(
+                "diff",
+                "--cached",
+                "--name-only",
+                "-z",
+                "--diff-filter=ACMR",
             )
+            paths = paths_from_git("ls-files", "-z") if changed else staged_paths
+            legacy_notice_paths = set(staged_paths)
             exceptions, format_errors = staged_exceptions()
             exceptions_path = EXCEPTIONS
         else:
@@ -185,6 +197,7 @@ def main(arguments: list[str] | None = None) -> int:
                 if options.all
                 else options.files
             )
+            legacy_notice_paths = set() if options.all else set(paths)
             exceptions, format_errors = working_exceptions(options.exceptions)
             exceptions_path = options.exceptions
         errors.extend(format_errors)
@@ -196,6 +209,7 @@ def main(arguments: list[str] | None = None) -> int:
                 options.max_lines,
                 exceptions_path,
                 staged=options.staged,
+                legacy_notice_paths=legacy_notice_paths,
             )
         )
     except RuntimeError as error:

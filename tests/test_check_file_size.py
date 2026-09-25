@@ -104,6 +104,71 @@ def test_reasoned_exceptions_and_removal_note(tmp_path: Path) -> None:
     assert "small.py has 10 lines" in result.stdout
 
 
+def test_legacy_exception_notice_in_file_mode(tmp_path: Path) -> None:
+    repo = repo_at(tmp_path / "repo")
+    source(repo, "old.swift", 850)
+    (repo / ".file-size-exceptions").write_text("old.swift legacy source\n")
+
+    result = check(repo, "old.swift")
+
+    assert result.returncode == 0
+    assert result.stdout == (
+        "file-size: old.swift is a legacy exception (850 lines); "
+        "extract a clean seam from it in this piece of work\n"
+    )
+    assert result.stderr == ""
+
+
+def test_staged_legacy_exception_notice_only_for_changed_source_paths(
+    tmp_path: Path,
+) -> None:
+    repo = committed_exception_repo(tmp_path / "repo")
+    source(repo, "old.swift", 851)
+    git(repo, "add", "old.swift")
+
+    result = check(repo, "--staged")
+
+    assert result.returncode == 0
+    assert result.stdout == (
+        "file-size: old.swift is a legacy exception (851 lines); "
+        "extract a clean seam from it in this piece of work\n"
+    )
+    assert result.stderr == ""
+
+
+def test_exceptions_only_staged_does_not_notice_unchanged_legacy_file(
+    tmp_path: Path,
+) -> None:
+    repo = committed_exception_repo(tmp_path / "repo")
+    (repo / ".file-size-exceptions").write_text(
+        "# refreshed policy\nold.swift legacy source\n"
+    )
+    git(repo, "add", ".file-size-exceptions")
+
+    result = check(repo, "--staged")
+
+    assert result.returncode == 0
+    assert result.stdout == ""
+    assert result.stderr == ""
+
+
+def test_all_and_nonlegacy_exception_never_print_legacy_notice(
+    tmp_path: Path,
+) -> None:
+    repo = committed_exception_repo(tmp_path / "repo")
+
+    all_result = check(repo, "--all")
+    assert all_result.returncode == 0
+    assert all_result.stdout == ""
+
+    (repo / ".file-size-exceptions").write_text(
+        "old.swift retained generated interface\n"
+    )
+    file_result = check(repo, "old.swift")
+    assert file_result.returncode == 0
+    assert file_result.stdout == ""
+
+
 @pytest.mark.parametrize(
     ("entry", "error"),
     [
