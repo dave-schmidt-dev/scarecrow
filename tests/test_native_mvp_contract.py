@@ -1690,7 +1690,11 @@ def test_gate_has_finite_timeout_and_project_argument() -> None:
     assert '"ScarecrowSharedTests"' in source
     assert '"ScarecrowiOSTests"' in source
     assert "first_available_simulator()" in source
-    assert 'if ".SimRuntime.iOS-" not in runtime:' in source
+    assert "IOS_RUNTIME_PATTERN" in source
+    assert "version[0] == 26" in source
+    assert 'device.get("state") == "Shutdown"' in source
+    assert "refusing fallback to an older runtime" in source
+    assert "simulator_destination_from_payload(payload)" in source
     assert '"ScarecrowMacTests"' in source
     assert '"xcrun", "simctl"' in source
     assert source.count('TemporaryDirectory(prefix="scarecrow-native-mvp-")') == 1

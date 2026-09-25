@@ -624,6 +624,9 @@ a live process is never shown or changed by this path.
 Every native `xcodebuild` invocation must include
 `-project native/ScarecrowMVP.xcodeproj` and an explicit `-derivedDataPath`
 inside the tree being built, including ad-hoc invocations typed at a shell.
+The native iOS gate selects a shut-down iPhone on the newest installed iOS
+26.x Simulator runtime. It skips booted devices that another project may own
+and stops if that runtime has no eligible iPhone; it does not select iOS 27.x.
 Xcode keys its shared `~/Library/Developer/Xcode/DerivedData` on the project's
 absolute path, so an invocation without the flag mints a permanent entry for
 every copy of the tree it is ever run from; a mutation-testing campaign against

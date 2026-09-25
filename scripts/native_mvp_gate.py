@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,11 @@ PROJECT = ROOT / "native" / "ScarecrowMVP.xcodeproj"
 MODES = {"shared", "ios", "mac", "companion", "all"}
 DEFAULT_XCODE_TIMEOUT_SECONDS = 600.0
 SIMULATOR_DISCOVERY_TIMEOUT_SECONDS = 30.0
+IOS_RUNTIME_PATTERN = re.compile(r"(?:^|\.)iOS-(\d+(?:-\d+)+)$")
+GENERIC_IPHONE_NAME = re.compile(
+    r"iPhone(?: \d{1,2}[A-Za-z]?(?: (?:Pro(?: Max)?|Plus|mini|Max|Air))?"
+    r"| SE(?: \(\d+(?:st|nd|rd|th) generation\))?)?"
+)
 
 
 def progress(message: str) -> None:
@@ -117,8 +123,78 @@ def run_tests(
     )
 
 
+def _ios_26_runtime_version(runtime: str) -> tuple[int, ...] | None:
+    """Return the numeric version for an iOS 26.x runtime key."""
+    match = IOS_RUNTIME_PATTERN.search(runtime)
+    if match is None:
+        return None
+    version = tuple(int(part) for part in match.group(1).split("-"))
+    return version if version[0] == 26 and len(version) >= 2 else None
+
+
+def _is_iphone(device: dict[str, object]) -> bool:
+    """Recognize iPhone simulator devices by their type, with a name fallback."""
+    device_type = device.get("deviceTypeIdentifier")
+    if isinstance(device_type, str) and device_type:
+        return ".iPhone-" in device_type
+    name = device.get("name")
+    return isinstance(name, str) and (name == "iPhone" or name.startswith("iPhone "))
+
+
+def _generic_iphone_preference(device: dict[str, object]) -> tuple[int, str, str]:
+    """Rank stock simulator names before custom names used by other projects."""
+    name = device.get("name")
+    udid = device.get("udid")
+    safe_name = name if isinstance(name, str) else ""
+    safe_udid = udid if isinstance(udid, str) else ""
+    generic = GENERIC_IPHONE_NAME.fullmatch(safe_name) is not None
+    return (0 if generic else 1, safe_name.casefold(), safe_udid)
+
+
+def simulator_destination_from_payload(payload: object) -> tuple[str, str]:
+    """Select a shut-down iPhone in the newest represented iOS 26.x runtime."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("devices"), dict):
+        raise SystemExit("native gate simulator discovery error: invalid simctl JSON")
+
+    devices_by_runtime = payload["devices"]
+    runtime_versions = {
+        runtime: version
+        for runtime in devices_by_runtime
+        if isinstance(runtime, str)
+        and (version := _ios_26_runtime_version(runtime)) is not None
+    }
+    if not runtime_versions:
+        raise SystemExit("no installed iOS 26.x runtime in simctl device list")
+
+    newest_runtime = max(runtime_versions, key=runtime_versions.__getitem__)
+    runtime_devices = devices_by_runtime[newest_runtime]
+    if not isinstance(runtime_devices, list):
+        runtime_devices = []
+    eligible = [
+        device
+        for device in runtime_devices
+        if isinstance(device, dict)
+        and device.get("isAvailable") is True
+        and device.get("state") == "Shutdown"
+        and isinstance(device.get("udid"), str)
+        and device["udid"]
+        and _is_iphone(device)
+    ]
+    if not eligible:
+        raise SystemExit(
+            "no available shut-down iPhone in newest iOS 26.x runtime "
+            f"{newest_runtime}; refusing fallback to an older runtime"
+        )
+
+    device = min(eligible, key=_generic_iphone_preference)
+    name = device.get("name")
+    udid = device["udid"]
+    display_name = name if isinstance(name, str) else udid
+    return f"platform=iOS Simulator,id={udid}", display_name
+
+
 def first_available_simulator() -> str:
-    progress("discovering an available iOS Simulator")
+    progress("discovering a shut-down iPhone in the newest iOS 26.x runtime")
     try:
         result = subprocess.run(
             ["xcrun", "simctl", "list", "devices", "available", "--json"],
@@ -137,15 +213,15 @@ def first_available_simulator() -> str:
         raise SystemExit(
             f"native gate COMMAND_FAILED exit={result.returncode}: xcrun simctl"
         )
-    devices = json.loads(result.stdout).get("devices", {})
-    for runtime in sorted(devices, reverse=True):
-        if ".SimRuntime.iOS-" not in runtime:
-            continue
-        for device in devices[runtime]:
-            if device.get("isAvailable") and device.get("udid"):
-                progress(f"using iOS Simulator {device.get('name', device['udid'])}")
-                return f"platform=iOS Simulator,id={device['udid']}"
-    raise SystemExit("no available iOS Simulator")
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(
+            "native gate simulator discovery error: invalid simctl JSON"
+        ) from exc
+    destination, name = simulator_destination_from_payload(payload)
+    progress(f"using iOS Simulator {name}")
+    return destination
 
 
 def main() -> int:

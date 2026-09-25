@@ -37,6 +37,7 @@ TEST_FILES=(
   tests/test_mac_installer.py
   tests/test_build_install_mac_app.py
   tests/test_native_mvp_contract.py
+  tests/test_native_simulator_selection.py
   tests/test_capture_lifecycle.py
   tests/test_capture_lifecycle_contract.py
   tests/test_shared_capture_rotation.py
