@@ -89,6 +89,9 @@ else
   done <"$paths_file"
 fi
 
+progress "cleaning Scarecrow-owned simulator leftovers"
+"$PYTHON" "$ROOT/scripts/native_mvp_gate.py" cleanup
+
 progress "running isolated Python suite"
 bash "$ROOT/scripts/run_test_suite.sh"
 

@@ -294,7 +294,12 @@ def test_publication_hook_replays_refs_and_selects_mac_only(tmp_path: Path) -> N
     result = _run_publication_fixture(root, log, refs)
     assert result.returncode == 0
     assert (Path(str(log) + ".stdin")).read_text() == refs
-    assert log.read_text().splitlines() == ["sensitive", "python", "native:mac"]
+    assert log.read_text().splitlines() == [
+        "sensitive",
+        "native:cleanup",
+        "python",
+        "native:mac",
+    ]
 
 
 def test_publication_hook_first_push_propagates_injected_swift_gate_failure(
@@ -309,6 +314,7 @@ def test_publication_hook_first_push_propagates_injected_swift_gate_failure(
     assert result.returncode != 0
     assert log.read_text().splitlines() == [
         "sensitive",
+        "native:cleanup",
         "python",
         "native:shared",
         "native:ios",
@@ -349,7 +355,12 @@ def test_publication_hook_path_map(
     refs = f"refs/heads/main {after} refs/heads/main {before}\n"
     result = _run_publication_fixture(root, log, refs)
     assert result.returncode == 0, result.stderr
-    assert log.read_text().splitlines() == ["sensitive", "python", *native_calls]
+    assert log.read_text().splitlines() == [
+        "sensitive",
+        "native:cleanup",
+        "python",
+        *native_calls,
+    ]
 
 
 def test_publication_hook_selects_deleted_paths_and_rejects_partial_refs(
@@ -365,7 +376,12 @@ def test_publication_hook_selects_deleted_paths_and_rejects_partial_refs(
     refs = f"refs/heads/main {after} refs/heads/main {with_mac}\n"
     result = _run_publication_fixture(root, log, refs)
     assert result.returncode == 0, result.stderr
-    assert log.read_text().splitlines() == ["sensitive", "python", "native:mac"]
+    assert log.read_text().splitlines() == [
+        "sensitive",
+        "native:cleanup",
+        "python",
+        "native:mac",
+    ]
 
     log.unlink()
     partial = _run_publication_fixture(
@@ -390,7 +406,29 @@ def test_publication_hook_uses_complete_pre_commit_ref_fallback(
     )
     assert result.returncode == 0, result.stderr
     assert Path(str(log) + ".stdin").read_bytes() == b""
-    assert log.read_text().splitlines() == ["sensitive", "python", "native:ios"]
+    assert log.read_text().splitlines() == [
+        "sensitive",
+        "native:cleanup",
+        "python",
+        "native:ios",
+    ]
+
+
+def test_publication_hook_branch_deletion_skips_native_build_lanes(
+    tmp_path: Path,
+) -> None:
+    root, log = _publication_fixture(tmp_path)
+    after = subprocess.check_output(
+        ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
+    ).strip()
+    refs = f"refs/heads/main {'0' * 40} refs/heads/main {after}\n"
+    result = _run_publication_fixture(root, log, refs)
+    assert result.returncode == 0, result.stderr
+    assert log.read_text().splitlines() == [
+        "sensitive",
+        "native:cleanup",
+        "python",
+    ]
 
 
 def test_conftest_registers_portaudio_cleanup() -> None:

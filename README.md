@@ -643,6 +643,7 @@ fortnight. `tests/test_xcodebuild_derived_data_policy.py` enforces the flags for
 everything under `scripts/`, and `tests/test_no_stray_build_artifacts.py` fails
 if build output appears inside the source tree anyway. Signing, entitlements, Production,
 TestFlight, and physical-device acceptance remain separate owner gates.
+Native iOS gates hold `apple-ui-test-lock`, shut down only the simulator they boot, and remove only their newly created XCTest clones.
 
 #### Install a signed Mac candidate
 
