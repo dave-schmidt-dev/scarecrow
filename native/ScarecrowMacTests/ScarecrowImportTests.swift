@@ -35,7 +35,7 @@ final class ScarecrowImportTests: XCTestCase {
     }
 
     func testCursorAdvancesOnlyAfterEveryTerminalDisposition() async throws {
-        let fixture = try ImportFixture()
+        let fixture = try ImportFixture(testCase: self)
         let token = ScarecrowServerChangeToken(tokenString: "token-1")
         let transport = ImportTransport(
             results: [.init(
@@ -68,7 +68,7 @@ final class ScarecrowImportTests: XCTestCase {
     }
 
     func testReceiverFailureLeavesCursorUnchanged() async throws {
-        let fixture = try ImportFixture()
+        let fixture = try ImportFixture(testCase: self)
         let token = ScarecrowServerChangeToken(tokenString: "token-fail")
         let transport = ImportTransport(results: [.init(
             changedRecords: fixture.packageRecords,
@@ -92,8 +92,8 @@ final class ScarecrowImportTests: XCTestCase {
     }
 
     func testProductionReceiverCommitsReceiptIndexClearsMarkerThenAckAndReplays() async throws {
-        let fixture = try ImportFixture()
-        let destination = try temporaryImportDirectory()
+        let fixture = try ImportFixture(testCase: self)
+        let destination = try temporaryImportDirectory(for: self)
         let transport = ImportTransport(results: [])
         let receiver = ScarecrowMacCanonicalPackageReceiver(
             transport: transport,
@@ -139,8 +139,8 @@ final class ScarecrowImportTests: XCTestCase {
     }
 
     func testForeignOrUnreadableMarkerDoesNotBlockAckOrDelete() async throws {
-        let fixture = try ImportFixture()
-        let destination = try temporaryImportDirectory()
+        let fixture = try ImportFixture(testCase: self)
+        let destination = try temporaryImportDirectory(for: self)
         let transport = ImportTransport(results: [])
         let receiver = ScarecrowMacCanonicalPackageReceiver(
             transport: transport,
@@ -180,8 +180,8 @@ final class ScarecrowImportTests: XCTestCase {
     }
 
     func testDestinationIndexRepairRejectsCorruptOptionalEvents() async throws {
-        let fixture = try ImportFixture()
-        let destination = try temporaryImportDirectory()
+        let fixture = try ImportFixture(testCase: self)
+        let destination = try temporaryImportDirectory(for: self)
         let transport = ImportTransport(results: [])
         let receiver = ScarecrowMacCanonicalPackageReceiver(
             transport: transport,
@@ -217,8 +217,8 @@ final class ScarecrowImportTests: XCTestCase {
     }
 
     func testDurabilityFailureBeforeIndexCommitNeverAcknowledges() async throws {
-        let fixture = try ImportFixture()
-        let destination = try temporaryImportDirectory()
+        let fixture = try ImportFixture(testCase: self)
+        let destination = try temporaryImportDirectory(for: self)
         let transport = ImportTransport(results: [])
         let durability = FailingImportDurability(failingFile: ".native-import-index.json")
         let receiver = ScarecrowMacCanonicalPackageReceiver(
@@ -241,8 +241,8 @@ final class ScarecrowImportTests: XCTestCase {
     }
 
     func testRestartRepairsPublishedDirectoryMissingIndexAndReturnsExactReceipt() async throws {
-        let fixture = try ImportFixture()
-        let destination = try temporaryImportDirectory()
+        let fixture = try ImportFixture(testCase: self)
+        let destination = try temporaryImportDirectory(for: self)
         let firstTransport = ImportTransport(results: [])
         let failing = ScarecrowMacCanonicalPackageReceiver(
             transport: firstTransport,
@@ -278,8 +278,8 @@ final class ScarecrowImportTests: XCTestCase {
     }
 
     func testCommitRejectsSourceMutationBetweenValidationAndCanonicalCopy() async throws {
-        let sourceDirectory = try temporaryImportDirectory()
-        let destination = try temporaryImportDirectory()
+        let sourceDirectory = try temporaryImportDirectory(for: self)
+        let destination = try temporaryImportDirectory(for: self)
         let audio = Data("closed-audio".utf8)
         let replacement = Data("tamper-audio".utf8)
         XCTAssertEqual(audio.count, replacement.count)
@@ -315,7 +315,7 @@ final class ScarecrowImportTests: XCTestCase {
     }
 
     func testRecordingCatalogIncludesCanonicalCommitAndCompletedLocalOnly() async throws {
-        let destination = try temporaryImportDirectory()
+        let destination = try temporaryImportDirectory(for: self)
         let audio = Data("catalog-audio".utf8)
         let audioDigest = SHA256.hash(data: audio).map { String(format: "%02x", $0) }.joined()
         let made = try SessionManifestDocument.make(
@@ -379,7 +379,7 @@ final class ScarecrowImportTests: XCTestCase {
     }
 
     func testIndexWritesSnakeCaseReadsLegacyAndSkipsCorruptForeignEntry() async throws {
-        let destination = try temporaryImportDirectory()
+        let destination = try temporaryImportDirectory(for: self)
         let committer = ScarecrowMacCanonicalCommitter(recordingsDirectory: destination)
 
         func package(sessionID: String, createdAt: Date, bytes: String) throws -> ScarecrowMacCanonicalPackage {
@@ -450,8 +450,8 @@ final class ScarecrowImportTests: XCTestCase {
     }
 
     func testSameSecondDestinationCollisionNeverEvictsFirstCanonicalCommit() async throws {
-        let sourceDirectory = try temporaryImportDirectory()
-        let destination = try temporaryImportDirectory()
+        let sourceDirectory = try temporaryImportDirectory(for: self)
+        let destination = try temporaryImportDirectory(for: self)
         let createdAt = Date(timeIntervalSince1970: 1_777_000_200)
         let firstAudio = Data("first-closed-audio".utf8)
         let secondAudio = Data("second-closed-audio".utf8)
@@ -512,8 +512,8 @@ final class ScarecrowImportTests: XCTestCase {
     }
 
     func testIndexRepairRejectsSymlinkedCanonicalAsset() async throws {
-        let fixture = try ImportFixture()
-        let destination = try temporaryImportDirectory()
+        let fixture = try ImportFixture(testCase: self)
+        let destination = try temporaryImportDirectory(for: self)
         let receiver = ScarecrowMacCanonicalPackageReceiver(
             transport: ImportTransport(results: []),
             recordingsDirectory: destination)
@@ -658,8 +658,8 @@ private struct ImportFixture {
     let unknownRecord: CKRecord
     let deletedID: CKRecord.ID
 
-    init() throws {
-        let directory = try temporaryImportDirectory()
+    init(testCase: XCTestCase) throws {
+        let directory = try temporaryImportDirectory(for: testCase)
         let audio = Data("closed-audio".utf8)
         let audioURL = directory.appendingPathComponent("audio.wav")
         try audio.write(to: audioURL)
@@ -724,9 +724,14 @@ private struct ImportFixture {
     }
 }
 
-private func temporaryImportDirectory() throws -> URL {
+private func temporaryImportDirectory(for testCase: XCTestCase) throws -> URL {
     let url = FileManager.default.temporaryDirectory
         .appendingPathComponent("scarecrow-import-\(UUID().uuidString)", isDirectory: true)
-    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    // Create a unique leaf atomically so teardown cannot claim a path another
+    // process created after a UUID collision.
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+    testCase.addTeardownBlock {
+        try? FileManager.default.removeItem(at: url)
+    }
     return url
 }

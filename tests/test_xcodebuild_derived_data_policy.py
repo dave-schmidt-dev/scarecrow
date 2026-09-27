@@ -1,5 +1,4 @@
-"""Every ``xcodebuild`` invocation under ``scripts/`` must place its build
-directories inside the tree it builds.
+"""Every ``xcodebuild`` invocation under ``scripts/`` must set derived data.
 
 Xcode keys its shared ``~/Library/Developer/Xcode/DerivedData`` directory on the
 project's absolute path.  An invocation that leaves the build directories at
@@ -10,18 +9,10 @@ they name is gone.  Eighty-six such entries holding 11 GiB were swept from this
 machine on 2026-09-04.  Redirected, the same copied-tree build leaves a 24 KB
 log stub.
 
-Two spellings satisfy the rule, because xcodebuild accepts only one of them per
-invocation:
-
-``-derivedDataPath``
-    One flag for all of it, but xcodebuild rejects it unless ``-scheme``,
-    ``-testProductsPath`` or ``-xctestrun`` is also given.  The gate in
-    ``scripts/native_mvp_gate.py`` passes ``-scheme``, so it uses this.
-
-``OBJROOT`` + ``SYMROOT``
-    Build settings, accepted on any invocation.  The deployment wrapper in
-    ``scripts/build_install_mac_app.sh`` is a ``-target`` build of an app with
-    no scheme, so this is its only option.
+Xcode requires a scheme, testProductsPath, or xctestrun when
+``-derivedDataPath`` is present. The Mac deployment wrapper uses a shared
+app-only scheme so it can pass the flag and still place the app candidate in
+its disposable root.
 
 The check is static: it reads the scripts and never shells out to ``xcodebuild``,
 so it costs nothing and runs anywhere.
@@ -37,7 +28,6 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 
 DERIVED_DATA_FLAG = "-derivedDataPath"
-BUILD_ROOT_SETTINGS = ("OBJROOT=", "SYMROOT=")
 
 #: Directories under ``scripts/`` that hold no scripts of ours.
 SKIP_DIRECTORIES = {"__pycache__", "fixtures"}
@@ -148,14 +138,9 @@ def _all_invocations() -> dict[Path, list[list[str]]]:
 
 
 def redirects_its_build_directories(tokens: list[str]) -> bool:
-    """True when an invocation keeps its build directories out of the default."""
+    """True when an invocation explicitly sets its derived-data root."""
     bare = [token.strip("\"'") for token in tokens]
-    if DERIVED_DATA_FLAG in bare:
-        return True
-    return all(
-        any(token.startswith(setting) for token in bare)
-        for setting in BUILD_ROOT_SETTINGS
-    )
+    return DERIVED_DATA_FLAG in bare
 
 
 def test_every_scripted_xcodebuild_redirects_its_build_directories() -> None:
@@ -169,8 +154,8 @@ def test_every_scripted_xcodebuild_redirects_its_build_directories() -> None:
     assert not offenders, (
         f"xcodebuild invocations that do not redirect their build directories: "
         f"{offenders}. Pass {DERIVED_DATA_FLAG} where the invocation has a "
-        f"-scheme, otherwise {' and '.join(BUILD_ROOT_SETTINGS)}, pointing "
-        "inside the tree being built so they are removed when it is."
+        "scheme or target supported by Xcode, pointing inside a disposable "
+        "project-owned or temporary root."
     )
 
 
@@ -207,8 +192,8 @@ def test_the_scan_catches_an_invocation_that_drops_the_flag() -> None:
     assert len(python) == 1, python
     assert not redirects_its_build_directories(python[0])
 
-    # Half the pair is not enough: SYMROOT alone still files the intermediates
-    # under the shared directory.
+    # Redirecting only build settings is not enough; every scripted call must
+    # use the supported derived-data flag.
     assert not redirects_its_build_directories(
         shell_invocations('xcodebuild build "SYMROOT=$root/Products"\n')[0]
     )
@@ -218,8 +203,8 @@ def test_the_scan_accepts_an_invocation_that_keeps_the_flag() -> None:
     """The complement, so the guard cannot pass by finding nothing at all."""
     shell = shell_invocations(
         '"$xcodebuild_command" build \\\n'
-        '  "OBJROOT=$candidate_root/BuildRoot/Intermediates" \\\n'
-        '  "SYMROOT=$candidate_root/BuildRoot/Products"\n'
+        "  -scheme ScarecrowMac \\\n"
+        '  -derivedDataPath "$candidate_root/DerivedData"\n'
     )
     assert shell and redirects_its_build_directories(shell[0])
 

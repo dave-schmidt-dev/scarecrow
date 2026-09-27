@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -97,6 +99,7 @@ def test_suite_timeout_kills_test_process_and_descendant(tmp_path: Path) -> None
     assert result.returncode != 0
     assert "TIMEOUT: tests/test_synthetic.py (>5s)" in result.stdout
     assert "1 failed, 0 passed" in result.stdout
+    assert not list(root.glob("scarecrow-test-*")), "failed run left its log directory"
     for name in ("test_pid", "child_pid"):
         pid = int((root / name).read_text(encoding="utf-8"))
         for _ in range(20):
@@ -128,6 +131,53 @@ def test_suite_uses_240_second_default(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert "RUN: tests/test_synthetic.py (timeout 240s)" in result.stdout
     assert "PASS: tests/test_synthetic.py" in result.stdout
+
+
+def test_suite_signal_removes_its_temp_log_directory(tmp_path: Path) -> None:
+    """An interrupted runner removes its own log directory through EXIT cleanup."""
+    root = _suite_fixture(
+        tmp_path,
+        "import os, time\n"
+        "from pathlib import Path\n"
+        "(Path(os.environ['TMPDIR']) / 'worker_pid').write_text(str(os.getpid()))\n"
+        "time.sleep(30)\n",
+    )
+    env = {**os.environ, "TMPDIR": str(root), "SCARECROW_TEST_JOBS": "1"}
+    env.pop("SCARECROW_TEST_FILE_TIMEOUT_SECONDS", None)
+    runner = subprocess.Popen(
+        ["bash", "scripts/run_test_suite.sh"],
+        cwd=root,
+        env=env,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    log_directory = root / f"scarecrow-test-{runner.pid}"
+    worker_marker = root / "worker_pid"
+    worker_pid: int | None = None
+    try:
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and not worker_marker.exists():
+            if runner.poll() is not None:
+                break
+            time.sleep(0.05)
+        assert worker_marker.exists(), "synthetic test worker did not start"
+        worker_pid = int(worker_marker.read_text(encoding="utf-8"))
+        assert log_directory.is_dir()
+
+        runner.send_signal(signal.SIGTERM)
+        stdout, stderr = runner.communicate(timeout=8)
+        assert runner.returncode == 143, (stdout, stderr)
+        assert not log_directory.exists()
+        assert not _process_running(worker_pid), "test worker survived runner signal"
+    finally:
+        if runner.poll() is None:
+            runner.send_signal(signal.SIGTERM)
+            runner.wait(timeout=8)
+        if worker_pid is not None:
+            with suppress(ProcessLookupError):
+                os.killpg(worker_pid, signal.SIGTERM)
 
 
 # Files deliberately kept out of the gate. Every entry needs a reason here,

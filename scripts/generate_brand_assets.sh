@@ -6,8 +6,15 @@ source_mark="$repo_root/design/brand/scarecrow-mark.svg"
 app_icon="$repo_root/design/brand/scarecrow-app-icon.png"
 ios_catalog="$repo_root/native/ScarecrowiOS/Assets.xcassets"
 mac_catalog="$repo_root/native/ScarecrowMac/Assets.xcassets"
+brand_tmp=''
+cleanup() {
+  [[ -z "$brand_tmp" ]] || rm -rf -- "$brand_tmp"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 brand_tmp="$(mktemp -d "${TMPDIR:-/tmp}/scarecrow-brand.XXXXXX")"
-trap 'rm -rf "$brand_tmp"' EXIT
 
 command -v magick >/dev/null || { echo "ImageMagick is required" >&2; exit 1; }
 test -f "$app_icon" || { echo "Approved app-icon master is missing" >&2; exit 1; }

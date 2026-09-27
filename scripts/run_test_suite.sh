@@ -9,6 +9,71 @@ cd "$ROOT"
 
 FAILED=0
 TMPDIR_LOGS="${TMPDIR:-/tmp}/scarecrow-test-$$"
+BATCH_PIDS=()
+
+terminate_test_groups() {
+  local pid deadline
+  local -a remaining=()
+
+  if [ "${#BATCH_PIDS[@]}" -gt 0 ]; then
+    for pid in "${BATCH_PIDS[@]:-}"; do
+      if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 -- "-$pid" 2>/dev/null; then
+        kill -TERM -- "-$pid" 2>/dev/null || true
+      fi
+    done
+  fi
+
+  deadline=$((SECONDS + 5))
+  while :; do
+    remaining=()
+    for pid in "${BATCH_PIDS[@]:-}"; do
+      if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 -- "-$pid" 2>/dev/null; then
+        remaining+=("$pid")
+      fi
+    done
+    if [ "${#remaining[@]}" -eq 0 ] || [ "$SECONDS" -ge "$deadline" ]; then
+      break
+    fi
+    sleep 0.1
+  done
+
+  if [ "${#remaining[@]}" -gt 0 ]; then
+    for pid in "${remaining[@]:-}"; do
+      if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+        kill -KILL -- "-$pid" 2>/dev/null || true
+      fi
+    done
+  fi
+  if [ "${#BATCH_PIDS[@]}" -gt 0 ]; then
+    for pid in "${BATCH_PIDS[@]:-}"; do
+      if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+        wait "$pid" 2>/dev/null || true
+      fi
+    done
+  fi
+}
+
+cleanup_test_logs() {
+  local status=$?
+  trap - EXIT
+  trap '' HUP INT TERM
+  if [ "$status" -ne 0 ]; then
+    terminate_test_groups
+  fi
+  if ! rm -rf -- "$TMPDIR_LOGS"; then
+    echo "Failed to remove test log directory: $TMPDIR_LOGS" >&2
+    if [ "$status" -eq 0 ]; then
+      status=1
+    fi
+  fi
+  exit "$status"
+}
+
+trap cleanup_test_logs EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 mkdir -p "$TMPDIR_LOGS"
 
 run_pytest() {
@@ -42,6 +107,7 @@ TEST_FILES=(
   tests/test_native_mvp_contract.py
   tests/test_native_simulator_selection.py
   tests/test_native_simulator_cleanup.py
+  tests/test_native_temp_hygiene.py
   tests/test_capture_lifecycle.py
   tests/test_capture_lifecycle_contract.py
   tests/test_shared_capture_rotation.py
@@ -258,8 +324,7 @@ done
 
 # Collect any remaining jobs from the final batch
 collect_batch
-
-rm -rf "$TMPDIR_LOGS"
+BATCH_PIDS=()
 
 echo ""
 if [ "$FAILED" -ne 0 ]; then

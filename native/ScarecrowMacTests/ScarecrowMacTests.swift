@@ -2529,7 +2529,7 @@ final class ScarecrowMacTests: XCTestCase {
     }
 
     func testExactManifestThenChunkFetchAndTranscript() async throws {
-        let fixture = try Fixture()
+        let fixture = try Fixture(testCase: self)
         let database = FakeDatabase(records: fixture.records)
         let speech = FakeSpeech(result: "hello from mac")
         let coordinator = fixture.coordinator(database: database, speech: speech)
@@ -2540,8 +2540,8 @@ final class ScarecrowMacTests: XCTestCase {
     }
 
     func testAssetsAreCopiedBeforeRead() async throws {
-        let fixture = try Fixture()
-        let staging = try temporaryDirectory()
+        let fixture = try Fixture(testCase: self)
+        let staging = try temporaryDirectory(for: self)
         let database = FakeDatabase(records: fixture.records)
         let coordinator = fixture.coordinator(database: database, speech: FakeSpeech(result: "ok"), staging: staging)
         _ = try await coordinator.run(sessionID: fixture.sessionID, onProgress: { _ in }, onTranscript: { _ in })
@@ -2551,7 +2551,7 @@ final class ScarecrowMacTests: XCTestCase {
     }
 
     func testSizeDigestWAVAndVADFailures() async throws {
-        let fixture = try Fixture()
+        let fixture = try Fixture(testCase: self)
         do {
             let db = FakeDatabase(records: fixture.records, mutateChunk: { record in
                 record["sha256"] = "0".repeated(64) as NSString
@@ -2562,7 +2562,7 @@ final class ScarecrowMacTests: XCTestCase {
             guard case .invalidRecord = error else { return XCTFail("unexpected error: \(error)") }
         }
 
-        let badFixture = try Fixture(audio: Data(repeating: 0, count: 20))
+        let badFixture = try Fixture(testCase: self, audio: Data(repeating: 0, count: 20))
         do {
             _ = try await badFixture.coordinator(database: FakeDatabase(records: badFixture.records), speech: FakeSpeech(result: "unused")).run(sessionID: badFixture.sessionID, onProgress: { _ in }, onTranscript: { _ in })
             XCTFail("expected WAV failure")
@@ -2570,7 +2570,7 @@ final class ScarecrowMacTests: XCTestCase {
             guard case .invalidWAV = error else { return XCTFail("unexpected error: \(error)") }
         }
 
-        let silent = try Fixture(audio: Fixture.wav(samples: Array(repeating: 0, count: 800)))
+        let silent = try Fixture(testCase: self, audio: Fixture.wav(samples: Array(repeating: 0, count: 800)))
         do {
             _ = try await silent.coordinator(database: FakeDatabase(records: silent.records), speech: FakeSpeech(result: "unused")).run(sessionID: silent.sessionID, onProgress: { _ in }, onTranscript: { _ in })
             XCTFail("expected VAD failure")
@@ -2580,7 +2580,7 @@ final class ScarecrowMacTests: XCTestCase {
     }
 
     func testBusyTimeoutAndAccountErrors() async throws {
-        let fixture = try Fixture()
+        let fixture = try Fixture(testCase: self)
         do {
             _ = try await fixture.coordinator(database: FakeDatabase(records: fixture.records), speech: FakeSpeech(error: .busy)).run(sessionID: fixture.sessionID, onProgress: { _ in }, onTranscript: { _ in })
             XCTFail("expected busy")
@@ -2635,7 +2635,7 @@ final class ScarecrowMacTests: XCTestCase {
     }
 
     func testRecordingMetadataUsesSessionSidecarWithoutMovingCanonicalAssets() throws {
-        let root = try temporaryDirectory()
+        let root = try temporaryDirectory(for: self)
         defer { try? FileManager.default.removeItem(at: root) }
         let sessionID = "2026-08-29_11-00-00"
         let session = root.appendingPathComponent(sessionID, isDirectory: true)
@@ -2664,7 +2664,7 @@ final class ScarecrowMacTests: XCTestCase {
     }
 
     func testArtifactLoaderNormalizesTranscriptAndBoundsCanonicalReads() async throws {
-        let root = try temporaryDirectory()
+        let root = try temporaryDirectory(for: self)
         defer { try? FileManager.default.removeItem(at: root) }
         let session = root.appendingPathComponent("2026-08-30_18-30-59")
         try FileManager.default.createDirectory(at: session, withIntermediateDirectories: true)
@@ -2907,7 +2907,7 @@ final class ScarecrowMacTests: XCTestCase {
             environment: ["SCARECROW_DEFAULT_RECORDINGS_DIR": "/tmp/override"]))
         XCTAssertFalse(ScarecrowMacLibraryLocation.hasEnvironmentOverride(environment: [:]))
 
-        let root = try temporaryDirectory()
+        let root = try temporaryDirectory(for: self)
         let suiteName = "scarecrow.tests.library-location.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer {
@@ -2957,7 +2957,7 @@ final class ScarecrowMacTests: XCTestCase {
     }
 
     func testCatalogRejectsSameSizeTamperingOfImportedAudio() async throws {
-        let root = try temporaryDirectory()
+        let root = try temporaryDirectory(for: self)
         defer { try? FileManager.default.removeItem(at: root) }
         let audio = Data("original-audio".utf8)
         let digest = SHA256.hash(data: audio).map { String(format: "%02x", $0) }.joined()
@@ -2983,8 +2983,8 @@ final class ScarecrowMacTests: XCTestCase {
     }
 
     func testShareExporterSanitizesCopyAndRejectsOutsideOrGuardedAssets() throws {
-        let root = try temporaryDirectory()
-        let exports = try temporaryDirectory()
+        let root = try temporaryDirectory(for: self)
+        let exports = try temporaryDirectory(for: self)
         defer {
             try? FileManager.default.removeItem(at: root)
             try? FileManager.default.removeItem(at: exports)
@@ -3199,8 +3199,8 @@ private struct Fixture {
     let chunkName: String
     let records: [String: CKRecord]
 
-    init(audio: Data? = nil) throws {
-        let directory = try temporaryDirectory()
+    init(testCase: XCTestCase, audio: Data? = nil) throws {
+        let directory = try temporaryDirectory(for: testCase)
         let audioData = audio ?? Self.wav(samples: Array(repeating: 9000, count: 1600))
         audioURL = directory.appendingPathComponent("audio.wav")
         manifestURL = directory.appendingPathComponent("manifest.json")
@@ -3232,9 +3232,15 @@ private struct Fixture {
     private static func appendUInt32(_ data: inout Data, _ value: UInt32) { appendUInt16(&data, UInt16(value & 65535)); appendUInt16(&data, UInt16(value >> 16)) }
 }
 
-private func temporaryDirectory() throws -> URL {
-    let url = FileManager.default.temporaryDirectory.appendingPathComponent("scarecrow-mac-\(UUID().uuidString)")
-    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+private func temporaryDirectory(for testCase: XCTestCase) throws -> URL {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("scarecrow-mac-\(UUID().uuidString)", isDirectory: true)
+    // Create a unique leaf atomically so teardown cannot claim a path another
+    // process created after a UUID collision.
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+    testCase.addTeardownBlock {
+        try? FileManager.default.removeItem(at: url)
+    }
     return url
 }
 

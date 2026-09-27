@@ -1,6 +1,36 @@
 #!/usr/bin/env bash
 # Identity-safe helpers for installing the Scarecrow Mac application.
 
+SCARECROW_TEMP_FILES=()
+SCARECROW_QUARANTINE_SEQUENCE=0
+
+scarecrow_track_temp_file() {
+  SCARECROW_TEMP_FILES+=("$1")
+}
+
+scarecrow_untrack_temp_file() {
+  local path="$1" existing
+  local -a remaining=()
+  ((${#SCARECROW_TEMP_FILES[@]} > 0)) || return 0
+  for existing in "${SCARECROW_TEMP_FILES[@]}"; do
+    [[ "$existing" == "$path" ]] || remaining+=("$existing")
+  done
+  if ((${#remaining[@]} > 0)); then
+    SCARECROW_TEMP_FILES=("${remaining[@]}")
+  else
+    SCARECROW_TEMP_FILES=()
+  fi
+}
+
+scarecrow_cleanup_temp_files() {
+  local path
+  ((${#SCARECROW_TEMP_FILES[@]} > 0)) || return 0
+  for path in "${SCARECROW_TEMP_FILES[@]}"; do
+    [[ -z "$path" ]] || rm -f -- "$path" || printf 'install.warning temp cleanup failed: %s\n' "$path" >&2
+  done
+  SCARECROW_TEMP_FILES=()
+}
+
 scarecrow_bundle_identifier() {
   local app="$1"
   /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \
@@ -105,19 +135,56 @@ scarecrow_restore_bundle_metadata() {
 # existing quarantine item. The non-.app name and disabled metadata keep the
 # recoverable directory from being launchable or identified by LaunchServices.
 scarecrow_move_bundle_to_quarantine() {
-  local app="$1" quarantine_dir="$2" destination basename stem suffix=0
+  local app="$1" quarantine_dir="$2" destination basename stem suffix=0 timestamp
   SCARECROW_QUARANTINED_PATH=''
   mkdir -p "$quarantine_dir" || return 1
   basename="$(basename "$app")"
   stem="${basename//.app/}"
-  destination="$quarantine_dir/$stem.scarecrow-bundle"
+  timestamp="$(date '+%Y%m%dT%H%M%S')" || return 1
+  [[ "$timestamp" =~ ^[0-9]{8}T[0-9]{6}$ ]] || return 1
+  SCARECROW_QUARANTINE_SEQUENCE=$((SCARECROW_QUARANTINE_SEQUENCE + 1))
+  destination="$quarantine_dir/$timestamp-$$-$SCARECROW_QUARANTINE_SEQUENCE-$stem.scarecrow-bundle"
   while [[ -e "$destination" ]]; do
     suffix=$((suffix + 1))
-    destination="$quarantine_dir/$stem.scarecrow-bundle.$suffix"
+    destination="$quarantine_dir/$timestamp-$$-$SCARECROW_QUARANTINE_SEQUENCE-$stem.scarecrow-bundle.$suffix"
   done
+  touch "$app" || return 1
   mv "$app" "$destination" || return 1
   scarecrow_disable_bundle_metadata "$destination" || return 1
   SCARECROW_QUARANTINED_PATH="$destination"
+}
+
+# Keep two recent full app copies for recovery, leaving receipt/evidence files.
+scarecrow_prune_quarantine_bundles() {
+  local quarantine_dir="$1" maximum="${2:-2}" bundle basename mtime excess
+  local -a entries=() ordered=()
+  [[ -d "$quarantine_dir" ]] || return 0
+  [[ "$maximum" =~ ^[0-9]+$ ]] || return 2
+
+  for bundle in "$quarantine_dir"/*.scarecrow-bundle*; do
+    [[ -d "$bundle" && -f "$bundle/Contents/Info.plist.scarecrow-disabled" ]] || continue
+    mtime="$(stat -f '%m' "$bundle")" || {
+      printf 'install.error quarantine-retention stat-failed=%s\n' "$bundle" >&2
+      return 1
+    }
+    [[ "$mtime" =~ ^[0-9]+$ ]] || return 1
+    entries+=("$mtime"$'\t'"$bundle")
+  done
+  if ((${#entries[@]} > 0)); then
+    while IFS=$'\t' read -r mtime bundle; do
+      [[ -z "$bundle" ]] || ordered+=("$bundle")
+    done < <(printf '%s\n' "${entries[@]}" | LC_ALL=C sort -t $'\t' -k1,1n -k2,2)
+  fi
+
+  excess=$((${#ordered[@]} - maximum))
+  ((excess > 0)) || return 0
+  for bundle in "${ordered[@]:0:excess}"; do
+    printf 'install.quarantine-retention remove=%s\n' "$bundle" >&2
+    rm -rf -- "$bundle" || {
+      printf 'install.error quarantine-retention remove-failed=%s\n' "$bundle" >&2
+      return 1
+    }
+  done
 }
 
 # Move exact-identifier bundles under the supplied roots to quarantine, preserving keep.
@@ -131,21 +198,27 @@ scarecrow_prune_duplicate_bundles() {
       printf 'install.error prune scan-failed root=%s reason=temporary-list\n' "$root" >&2
       return 1
     }
+    scarecrow_track_temp_file "$raw"
     listing="$(mktemp "${TMPDIR:-/tmp}/scarecrow-app-bundles.XXXXXX")" || {
-      rm -f "$raw"
+      rm -f "$raw" || true
+      scarecrow_untrack_temp_file "$raw"
       printf 'install.error prune scan-failed root=%s reason=temporary-list\n' "$root" >&2
       return 1
     }
+    scarecrow_track_temp_file "$listing"
     scan_partial=0
     if ! find "$root" -type d -name '*.app' -prune -print >"$raw" 2>/dev/null; then
       scan_partial=1
     fi
     if ! sort "$raw" >"$listing"; then
-      rm -f "$raw" "$listing"
+      rm -f "$raw" "$listing" || true
+      scarecrow_untrack_temp_file "$raw"
+      scarecrow_untrack_temp_file "$listing"
       printf 'install.error prune scan-failed root=%s reason=list-storage\n' "$root" >&2
       return 1
     fi
     rm -f "$raw"
+    scarecrow_untrack_temp_file "$raw"
     failed=0
     while IFS= read -r app; do
       [[ -n "$app" && -d "$app" ]] || continue
@@ -165,6 +238,7 @@ scarecrow_prune_duplicate_bundles() {
         "$app" "$SCARECROW_QUARANTINED_PATH" >&2
     done <"$listing"
     rm -f "$listing"
+    scarecrow_untrack_temp_file "$listing"
     ((failed == 0)) || return 1
     if ((scan_partial == 1)); then
       printf 'install.warning prune scan-partial root=%s\n' "$root" >&2

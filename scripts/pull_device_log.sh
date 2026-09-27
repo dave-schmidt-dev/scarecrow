@@ -15,6 +15,15 @@ BUNDLE_ID="com.zerodelta.scarecrow.ios"
 CONTAINER_PATH="Library/Application Support/Scarecrow/Logs"
 DEVICE="${1:-}"
 DEST="${2:-.logs/device}"
+devices_json=''
+
+cleanup() {
+    [[ -z "$devices_json" ]] || rm -f -- "$devices_json"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [ -z "$DEVICE" ]; then
     # --json-output needs a real file: devicectl opens it for writing and
@@ -26,7 +35,6 @@ if [ -z "$DEVICE" ]; then
     # only when the pairing list is unambiguous, and otherwise name the
     # candidates rather than telling the caller to go run another command.
     devices_json=$(mktemp -t scarecrow-devices)
-    trap 'rm -f "$devices_json"' EXIT
     xcrun devicectl list devices --quiet --json-output "$devices_json" >/dev/null 2>&1 || true
     DEVICE=$(python3 "$(dirname "$0")/pick_device.py" "$devices_json") || exit 2
 fi

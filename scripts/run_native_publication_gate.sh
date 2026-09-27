@@ -14,9 +14,18 @@ if [[ ! -x "$PYTHON" ]]; then
   exit 2
 fi
 
+ref_input=''
+paths_file=''
+cleanup() {
+  [[ -z "$ref_input" ]] || rm -f -- "$ref_input"
+  [[ -z "$paths_file" ]] || rm -f -- "$paths_file"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 ref_input="$(mktemp "${TMPDIR:-/tmp}/scarecrow-push-refs.XXXXXX")"
 paths_file="$(mktemp "${TMPDIR:-/tmp}/scarecrow-push-paths.XXXXXX")"
-trap 'rm -f "$ref_input" "$paths_file"' EXIT
 cat >"$ref_input"
 
 progress "checking sensitive content"

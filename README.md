@@ -626,7 +626,11 @@ a live process is never shown or changed by this path.
 
 Every native `xcodebuild` invocation must include
 `-project native/ScarecrowMVP.xcodeproj` and an explicit `-derivedDataPath`
-inside the tree being built, including ad-hoc invocations typed at a shell.
+inside a disposable project-owned or temporary root, including ad-hoc
+invocations typed at a shell. The Mac deployment wrapper uses the shared
+app-only `ScarecrowMac` scheme and sets `CONFIGURATION_BUILD_DIR` to its
+temporary candidate root. `tests/test_xcodebuild_derived_data_policy.py`
+rejects scripted invocations that omit the derived-data flag.
 The native iOS gate selects a shut-down iPhone on the newest installed iOS
 26.x Simulator runtime. It skips booted devices that another project may own
 and stops if that runtime has no eligible iPhone; it does not select iOS 27.x.
@@ -659,12 +663,14 @@ Replacing the existing matching app requires `--replace`; a foreign bundle at
 that path is always refused. The installer verifies the
 `com.zerodelta.scarecrow.mac` identity and signature, stops running copies by
 bundle identity, moves duplicate build products from repository, DerivedData,
-and temporary build roots to Trash under recoverable non-`.app` names with
-their identifying plist disabled, and neutralizes matching app bundles already in Trash before making LaunchServices
-resolve exactly one copy at `/Applications/ScarecrowMac.app`. Each potentially
-slow phase reports progress on stderr. Installation changes host application
+and temporary build roots into `.logs/mac-app-quarantine` under recoverable
+non-`.app` names with their identifying plist disabled. It removes duplicate
+LaunchServices registrations before registering exactly one copy at
+`/Applications/ScarecrowMac.app`. Each potentially slow phase reports progress
+on stderr. Installation changes host application
 and LaunchServices state and therefore remains an attended, owner-authorized
-step.
+step. The local quarantine retains the two newest full recoverable app copies;
+receipt and evidence files remain available after that retention pass.
 
 For normal local development, build, replace the canonical app, normalize
 LaunchServices, and open the installed copy in one command:

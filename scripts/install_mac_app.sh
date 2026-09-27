@@ -126,6 +126,7 @@ install_complete=0
 target_installed=0
 backup_metadata_disabled=0
 cleanup() {
+  scarecrow_cleanup_temp_files
   [[ ! -e "$staging" ]] || scarecrow_move_bundle_to_quarantine "$staging" "$quarantine_dir" >/dev/null 2>&1 || true
   if [[ -e "$backup" && "$install_complete" -eq 0 ]]; then
     if [[ "$backup_metadata_disabled" -eq 1 ]]; then
@@ -138,6 +139,9 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 status 'install.copy stage-candidate'
 ditto "$candidate" "$staging"
@@ -210,6 +214,9 @@ if [[ -e "$backup" ]]; then
   scarecrow_move_bundle_to_quarantine "$backup" "$quarantine_dir" >/dev/null
 fi
 install_complete=1
+if ! scarecrow_prune_quarantine_bundles "$quarantine_dir" 2; then
+  status 'install.warning quarantine retention could not enforce the two-bundle limit'
+fi
 trap - EXIT
 version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$target/Contents/Info.plist" 2>/dev/null || printf unknown)"
 # Read only. The plist is sealed by the code signature, so writing the stamp

@@ -3,7 +3,9 @@ from __future__ import annotations
 import os
 import plistlib
 import shutil
+import signal
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -45,6 +47,14 @@ def _plant_bundle(
             },
             stream,
         )
+
+
+def _plant_quarantined_bundle(path: Path, *, marker: str, mtime: float) -> None:
+    """Create a non-launchable recoverable app with a controlled mtime."""
+    _plant_bundle(path, marker=marker)
+    info = path / "Contents/Info.plist"
+    info.rename(path / "Contents/Info.plist.scarecrow-disabled")
+    os.utime(path, (mtime, mtime))
 
 
 def _bash(
@@ -153,16 +163,132 @@ def test_quarantine_retains_recoverable_non_launchable_bundle(tmp_path: Path) ->
 
     assert result.returncode == 0, result.stderr
     quarantined = sorted(quarantine.iterdir())
-    assert [item.name for item in quarantined] == [
-        "ScarecrowMac.scarecrow-bundle",
-        "ScarecrowMac.scarecrow-bundle.1",
-    ]
+    assert len(quarantined) == 2
+    assert all(
+        item.name.endswith("-ScarecrowMac.scarecrow-bundle") for item in quarantined
+    )
     assert all(".app" not in item.name for item in quarantined)
     assert all(not (item / "Contents/Info.plist").exists() for item in quarantined)
     assert all(
         (item / "Contents/Info.plist.scarecrow-disabled").is_file()
         for item in quarantined
     )
+
+
+def test_quarantine_touch_failure_leaves_source_bundle_in_place(tmp_path: Path) -> None:
+    source = tmp_path / "one/ScarecrowMac.app"
+    quarantine = tmp_path / "quarantine"
+    _plant_bundle(source)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_touch = bin_dir / "touch"
+    fake_touch.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+    fake_touch.chmod(0o755)
+
+    result = _bash(
+        f'source "{LIBRARY}"; scarecrow_move_bundle_to_quarantine '
+        f'"{source}" "{quarantine}"',
+        env={"PATH": f"{bin_dir}:{os.environ['PATH']}"},
+    )
+
+    assert result.returncode != 0
+    assert (source / "Contents/Info.plist").is_file()
+    assert not list(quarantine.glob("*.scarecrow-bundle*"))
+
+
+def test_duplicate_prune_removes_first_temp_file_when_second_mktemp_fails(
+    tmp_path: Path,
+) -> None:
+    build = tmp_path / "repo/build"
+    keep = tmp_path / "Applications/ScarecrowMac.app"
+    build.mkdir(parents=True)
+    _plant_bundle(keep)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_mktemp = bin_dir / "mktemp"
+    fake_mktemp.write_text(
+        """#!/usr/bin/env bash
+if [[ -e "$FAKE_MKTEMP_COUNT" ]]; then exit 71; fi
+: > "$FAKE_MKTEMP_COUNT"
+exec /usr/bin/mktemp "$@"
+""",
+        encoding="utf-8",
+    )
+    fake_mktemp.chmod(0o755)
+
+    result = _bash(
+        f'source "{LIBRARY}"; scarecrow_prune_duplicate_bundles '
+        f'"{BUNDLE_ID}" "{keep}" "{tmp_path}/quarantine" "{build}"',
+        env={
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "TMPDIR": str(tmp_path),
+            "FAKE_MKTEMP_COUNT": str(tmp_path / "mktemp-count"),
+        },
+    )
+
+    assert result.returncode != 0
+    assert not list(tmp_path.glob("scarecrow-app-bundles-*"))
+
+
+def test_installer_signal_cleans_prune_temp_files(tmp_path: Path) -> None:
+    applications = tmp_path / "Applications"
+    applications.mkdir()
+    candidate = tmp_path / "candidate/ScarecrowMac.app"
+    _plant_bundle(candidate)
+    repo_build = tmp_path / "repo/build"
+    repo_build.mkdir(parents=True)
+    ls_state = tmp_path / "registrations"
+    ls_state.write_text("", encoding="utf-8")
+    env = _installer_env(tmp_path, applications, ls_state)
+    marker = tmp_path / "find-started"
+    bin_dir = tmp_path / "bin"
+    fake_find = bin_dir / "find"
+    fake_find.write_text(
+        """#!/usr/bin/env bash
+if [[ "${1:-}" == "$FAKE_BLOCK_FIND_ROOT" ]]; then
+  : > "$FAKE_FIND_STARTED"
+  while true; do /bin/sleep 1; done
+fi
+exec /usr/bin/find "$@"
+""",
+        encoding="utf-8",
+    )
+    fake_find.chmod(0o755)
+    env.update(
+        {
+            "TMPDIR": str(tmp_path),
+            "FAKE_BLOCK_FIND_ROOT": str(repo_build),
+            "FAKE_FIND_STARTED": str(marker),
+        }
+    )
+    process = subprocess.Popen(
+        [str(INSTALLER), "--candidate", str(candidate)],
+        cwd=ROOT,
+        env={**os.environ, **env},
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+
+    try:
+        deadline = time.monotonic() + 5
+        while (
+            not marker.exists()
+            and process.poll() is None
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.05)
+        assert marker.exists(), "installer did not reach the blocked find shim"
+        os.killpg(process.pid, signal.SIGTERM)
+        _stdout, stderr = process.communicate(timeout=5)
+        assert process.returncode == 143, stderr
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=5)
+
+    assert not list(tmp_path.glob("scarecrow-app-bundles-*"))
 
 
 def test_cleanup_removes_production_identity_from_app_and_quarantine_containers(
@@ -358,6 +484,16 @@ def test_installer_happy_path_replaces_prunes_and_registers_once(
     _plant_bundle(candidate, marker="candidate")
     _plant_bundle(derived_duplicate, marker="derived-duplicate")
     _plant_bundle(user_tmp_duplicate, marker="user-tmp-duplicate")
+    quarantine = tmp_path / "repo/.logs/mac-app-quarantine"
+    old_bundles = [
+        quarantine / f"ScarecrowMac.scarecrow-bundle.{index}" for index in range(3)
+    ]
+    for index, bundle in enumerate(old_bundles):
+        _plant_quarantined_bundle(
+            bundle, marker=f"old-copy-{index}", mtime=1_600_000_000 + index
+        )
+    receipt = quarantine / "install-receipt.json"
+    receipt.write_text('{"run":"kept"}\n', encoding="utf-8")
     ls_state = tmp_path / "registrations"
     ls_state.write_text(
         f"{target}\n{derived_duplicate}\n{user_tmp_duplicate}\n",
@@ -375,25 +511,35 @@ def test_installer_happy_path_replaces_prunes_and_registers_once(
     )
 
     assert result.returncode == 0, result.stderr
-    assert (target / "Contents/MacOS/build-marker").read_text() == "candidate"
+    assert (target / "Contents/MacOS/build-marker").read_text() == "candidate", (
+        result.stderr
+    )
     assert ls_state.read_text(encoding="utf-8").splitlines() == [str(target)]
     assert not candidate.exists()
     assert not derived_duplicate.exists()
     assert not user_tmp_duplicate.exists()
-    quarantine = tmp_path / "repo/.logs/mac-app-quarantine"
-    quarantined_markers = {
-        path.read_text(encoding="utf-8") for path in quarantine.rglob("build-marker")
-    }
-    assert {
-        "old-target",
-        "candidate",
-        "derived-duplicate",
-        "user-tmp-duplicate",
-    } <= quarantined_markers
-    assert all(".app" not in item.name for item in quarantine.iterdir())
+    quarantined = [
+        item
+        for item in quarantine.iterdir()
+        if item.is_dir() and (item / "Contents/Info.plist.scarecrow-disabled").is_file()
+    ]
+    assert len(quarantined) == 2
+    assert all(".app" not in item.name for item in quarantined)
+    assert all(not (item / "Contents/Info.plist").exists() for item in quarantined)
     assert all(
-        not (item / "Contents/Info.plist").exists() for item in quarantine.iterdir()
+        (item / "Contents/Info.plist.scarecrow-disabled").is_file()
+        for item in quarantined
     )
+    retained_markers = {
+        (item / "Contents/MacOS/build-marker").read_text() for item in quarantined
+    }
+    assert retained_markers.isdisjoint({f"old-copy-{index}" for index in range(3)})
+    assert all(
+        not (quarantine / f"ScarecrowMac.scarecrow-bundle.{index}").exists()
+        for index in range(3)
+    )
+    assert receipt.read_text(encoding="utf-8") == '{"run":"kept"}\n'
+    assert "install.quarantine-retention remove=" in result.stderr
     assert "install.copy stage-candidate" in result.stderr
     assert f"install.prune scan={tmp_path / 'DerivedData'}" in result.stderr
     assert f"install.prune moved={derived_duplicate}" in result.stderr
@@ -479,6 +625,16 @@ def test_installer_restores_prior_target_when_duplicate_registration_survives(
     stale_registration = tmp_path / "gone/ScarecrowMac.app"
     _plant_bundle(target, marker="old-target")
     _plant_bundle(candidate, marker="candidate")
+    quarantine = tmp_path / "repo/.logs/mac-app-quarantine"
+    old_bundles = [
+        quarantine / f"ScarecrowMac.scarecrow-bundle.{index}" for index in range(3)
+    ]
+    for index, bundle in enumerate(old_bundles):
+        _plant_quarantined_bundle(
+            bundle, marker=f"old-copy-{index}", mtime=1_600_000_000 + index
+        )
+    receipt = quarantine / "install-receipt.json"
+    receipt.write_text('{"run":"kept"}\n', encoding="utf-8")
     ls_state = tmp_path / "registrations"
     ls_state.write_text(f"{target}\n{stale_registration}\n", encoding="utf-8")
     env = _installer_env(tmp_path, applications, ls_state)
@@ -494,7 +650,11 @@ def test_installer_restores_prior_target_when_duplicate_registration_survives(
 
     assert result.returncode != 0
     assert "expected exactly one registration" in result.stderr
-    assert (target / "Contents/MacOS/build-marker").read_text() == "old-target"
+    assert (target / "Contents/MacOS/build-marker").read_text() == "old-target", (
+        result.stderr
+    )
+    assert all(bundle.is_dir() for bundle in old_bundles)
+    assert receipt.read_text(encoding="utf-8") == '{"run":"kept"}\n'
 
 
 def test_installer_escalates_quit_term_kill_without_live_signals(
