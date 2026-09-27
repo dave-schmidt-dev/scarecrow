@@ -2,17 +2,11 @@
 early-out on ``_capture_busy``.
 
 This is a pure AST scan of the ``scarecrow/app`` source — it never imports or
-instantiates ``ScarecrowApp``. It complements (does not replace) the
-runtime INV-3 gate in ``test_app_shutdown.py``, which drives the off-loop
-teardown OWNERS (``_switch_input_device``, ``_finalize_rotation``,
-``_sync_audio_devices_if_stale``, ``_execute_discard_quit``, and — since the
-2026-08-01 TUI-freeze fix — ``_check_device_loss``) and proves their
-blocking bodies run off the event loop.
+instantiates ``ScarecrowApp``.
 
 Those owners take ownership of ``_capture_busy`` themselves (guard,
 then set it ``True``, then dispatch via ``_run_teardown_off_loop``) and are
-out of scope here — "helper-mediated paths ... covered elsewhere at
-runtime". This test instead covers the CONSUMERS: on-loop callbacks that
+out of scope here. This test instead covers the CONSUMERS: on-loop callbacks that
 touch the executor's ``resource_view.mic``/``resource_view.system`` handles
 (never dispatching off loop) and therefore must defer to an in-progress
 rotation rather than racing its blocking ``.stop()``/rebuild.

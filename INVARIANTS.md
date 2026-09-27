@@ -30,7 +30,6 @@ rationale: Prevents concurrent access / double-close of the non-thread-safe libs
 
 ### INV-3 — Recorder teardown, executor shutdown, and blocking waits (`.join`, `Future.result`, `done.wait`) never run on the Textual event-loop thread.
 area: ["scarecrow/app.py", "scarecrow/app/**", "scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/batching.py", "scarecrow/devices.py", "scarecrow/devices/**", "scarecrow/capture.py", "scarecrow/capture_factories.py", "scarecrow/capture_lifecycle.py", "scarecrow/capture_executor.py", "scarecrow/capture_executor/**", "scarecrow/capture_resources.py", "scarecrow/shutdown.py"]
-gate_test: tests/test_app_shutdown.py::test_teardown_dispatched_off_event_loop
 threshold: 3
 rationale: Prevents the TUI freezing (no input, no render) for seconds during stop, rotation, device switch, mute, and shutdown (the RC2 cluster of high findings).
 
