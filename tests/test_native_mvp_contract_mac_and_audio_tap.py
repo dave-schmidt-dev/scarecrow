@@ -1,0 +1,321 @@
+"""
+Mac recording library/location picker, live-session tap handoff and realtime tap block,
+and Mac summary/decision/transcript/capture-ring rendering.
+"""
+
+from tests._native_mvp_contract_support import (
+    IOS_AUDIO_WORKER,
+    IOS_SPEECH_ENGINE,
+    ROOT,
+    SHARED_DIR,
+)
+from tests.mac_source import mac_source
+
+MAC_SHARE_EXPORTER = ROOT / "native" / "ScarecrowMac" / "ScarecrowShareExporter.swift"
+
+
+SHARED_AUDIO_DIAGNOSTICS = SHARED_DIR / "ScarecrowAudioDiagnostics.swift"
+
+
+def test_mac_recording_library_identity_and_non_destructive_actions() -> None:
+    app = mac_source()
+    exporter = MAC_SHARE_EXPORTER.read_text()
+
+    assert "public struct ScarecrowMacRecordingMetadataStore" in app
+    assert 'sidecarName = ".recording-library-metadata.json"' in app
+    assert "public enum ScarecrowMacRecordingResolver" in app
+    assert "id: indexed.sessionID" in app
+    assert "hasValidatedMacAsset && isComplete && !isQuarantined" in app
+    assert "fileSHA256(audioURL) == receipt.audioSHA256" in app
+    assert "fileSHA256(iphoneEventsURL) == expectedDigest" in app
+    assert 'case mac = "Mac"' in app
+    assert 'case both = "Both"' in app
+    assert 'case received = "Received"' in app
+    assert ".contextMenu {" in app
+    for action in ('Button("Rename"', 'Button("Edit Details"', 'Button("Share Audio"'):
+        assert action in app
+    recording_actions = app[app.index("var recordingsScreen") : app.index("func share")]
+    assert 'Button("Retry' not in recording_actions
+    assert 'Button("Send to iPhone' not in app
+    assert "resolvingSymlinksInPath" in exporter
+    assert "source.path.hasPrefix(rootPrefix)" in exporter
+    assert "Data(contentsOf: source" in exporter
+
+
+def test_mac_library_location_picker_and_reconfiguration_contract() -> None:
+    app = mac_source()
+    bridge = (
+        ROOT / "native" / "ScarecrowMac" / "ScarecrowBridgeClient.swift"
+    ).read_text()
+
+    assert "public enum ScarecrowMacLibraryLocation" in app
+    assert 'userDefaultsKey = "ScarecrowMacRecordingsDirectory"' in app
+    assert 'environment["SCARECROW_DEFAULT_RECORDINGS_DIR"]' in app
+    assert "defaults.set(standardized.path, forKey: userDefaultsKey)" in app
+    assert "private var refreshGeneration = 0" in app
+    assert "guard generation == refreshGeneration else { return }" in app
+    assert "ScarecrowMacLibraryLocation.hasEnvironmentOverride()" in app
+    assert 'Button("Choose Folder…")' in app
+    assert "panel.canChooseDirectories = true" in app
+    assert "panel.canChooseFiles = false" in app
+    assert "panel.allowsMultipleSelection = false" in app
+    assert "panel.canCreateDirectories = true" in app
+    assert "panel.directoryURL = recordingsDirectory" in app
+    assert "choosing a new folder does not move existing recordings" in app
+    assert "nearby.isTransferActive" in app
+    assert "Wait for the current phone transfer to finish" in app
+    assert "recordings.reconfigure(recordingsDirectory: directory)" in app
+    assert "nearby.reconfigure(recordingsDirectory: directory)" in app
+    assert "await model.reconfigure(recordingsDirectory: directory)" in app
+    assert "func reconfigure(recordingsDirectory: URL) async" in bridge
+    assert "return try dependencies.launch(" in bridge
+    assert 'Array(bridgeCommand.dropFirst()) + ["--socket", socketPath],' in bridge
+    assert "bridgeEnvironment)" in bridge
+    assert "SCARECROW_DEFAULT_RECORDINGS_DIR" in bridge
+
+
+def test_the_tap_handoff_is_sized_from_the_live_session() -> None:
+    """The empty-capture defect and its two-part repair.
+
+    `installTap(bufferSize:)` is a request the engine may ignore, and the
+    system default IO buffer duration of roughly 0.1s is 4800 frames at the
+    48 kHz an iPhone reports. Those did not fit the 4096-frame slots the
+    handoff allocated at init, so every callback was rejected and the capture
+    produced a structurally valid 44-byte WAV with no error anywhere.
+
+    So the slots are sized from the live session rather than from a guess, and
+    a capture that wrote no samples fails instead of shipping.
+    """
+    engine = IOS_SPEECH_ENGINE.read_text()
+
+    assert "func reserve(frames: Int, channels: Int)" in engine, (
+        "The handoff must be able to grow to the format the session reports."
+    )
+    assert "private var maximumFrames: Int" in engine, "reserve() cannot grow a let."
+    assert "setPreferredIOBufferDuration" in engine, (
+        "Ask for a delivery size rather than discovering one."
+    )
+    assert "handoff.reserve(" in engine, (
+        "installInputTap must size the slots before the first buffer arrives."
+    )
+    assert "session.ioBufferDuration * format.sampleRate" in engine, (
+        "The reservation must come from the live session, not a constant."
+    )
+    assert "minimumTapFrames = 8_192" in engine, (
+        "The floor must clear the 4800-frame system default outright."
+    )
+
+    reserve_start = engine.index("func reserve(frames: Int, channels: Int)")
+    reserve_end = engine.index("\n    }\n", reserve_start)
+    reserve = engine[reserve_start:reserve_end]
+    assert "max(maximumFrames, frames)" in reserve, (
+        "reserve() must only grow: a narrower later route must not shrink "
+        "slots that already work."
+    )
+
+    worker = IOS_AUDIO_WORKER.read_text()
+    assert "self.writtenSamples == 0 {" in worker, (
+        "A capture that wrote no samples must be treated as a failure."
+    )
+    assert 'onFailure(\n                        "Recorded no audio.' in worker, (
+        "The empty capture must reach the failure surface, not just the log."
+    )
+    marker_removal = worker.index("removeItem(at: marker)")
+    guarded = worker[worker.index("self.writtenSamples == 0 {") : marker_removal]
+    assert "} else {" in guarded, (
+        "The marker must only be cleared on the non-empty branch, or the "
+        "outbox still sees a 44-byte package as a finished recording."
+    )
+
+
+def test_the_realtime_tap_block_only_touches_counters() -> None:
+    """No file or lock work on AVFAudio's realtime thread.
+
+    The tap block runs on the audio render thread. A file write or a contended
+    lock there can make the audio thread wait on a lower-priority one, and the
+    result is a dropout in the recording being diagnosed. Counters are bumped
+    on the realtime side; the drain queue turns them into log lines.
+    """
+    worker = IOS_AUDIO_WORKER.read_text()
+    start = worker.index("func scarecrowTapBlock(")
+    block = worker[start : worker.index("\n}\n", start)]
+
+    assert "counters.record(" in block
+    for banned in ("FileHandle", "ScarecrowLog", "print(", "NSLock"):
+        assert banned not in block, (
+            f"{banned} on the realtime audio thread risks a dropout."
+        )
+
+    # The invariant is the realtime *path*, not the realtime *function*. The
+    # block above calls straight into ScarecrowTapCounters.record, so a log
+    # statement added there is a file write on the audio thread that the
+    # slice-and-ban check on scarecrowTapBlock alone would never see.
+    diagnostics = SHARED_AUDIO_DIAGNOSTICS.read_text()
+    record_start = diagnostics.index("public func record(")
+    record_end = diagnostics.index("\n    }\n", record_start)
+    record_body = diagnostics[record_start:record_end]
+
+    assert "state.withLock" in record_body, (
+        "record() must stay a single uncontended lock acquisition."
+    )
+    for banned in ("FileHandle", "ScarecrowLog", "print(", "NSLock", "await"):
+        assert banned not in record_body, (
+            f"{banned} inside record() puts it on the realtime audio thread "
+            "by way of the tap block."
+        )
+
+
+def test_a_dropped_audio_buffer_is_distinguishable_from_silence() -> None:
+    """``copyFromTap`` must report why it refused a buffer.
+
+    It returned ``Bool`` and its only caller discarded it, so a rejected buffer
+    produced a valid WAV containing nothing: no crash, no error, no signal at
+    all. Every rejection reason is now named, counted, and logged at warning.
+    """
+    engine = IOS_SPEECH_ENGINE.read_text()
+    diagnostics = SHARED_AUDIO_DIAGNOSTICS.read_text()
+
+    assert (
+        "func copyFromTap(_ buffer: AVAudioPCMBuffer) -> ScarecrowTapRejection?"
+        in engine
+    )
+    for reason in (
+        "noChannelData",
+        "emptyBuffer",
+        "framesExceedCapacity",
+        "channelsExceedCapacity",
+        "queueFull",
+    ):
+        assert f"case {reason}" in diagnostics
+        assert f".{reason}" in engine, (
+            f"{reason} is defined but never returned, so it can never be diagnosed."
+        )
+
+    worker = IOS_AUDIO_WORKER.read_text()
+    assert "counters.report(" in worker, (
+        "Counters nobody reports are the same silence, one layer down."
+    )
+
+
+def test_mac_summary_review_renders_markdown_instead_of_raw_text() -> None:
+    """The summary review pane renders markdown by default, editing on request.
+
+    Regression guard for the 2026-09-04 walkthrough: the summary body went into
+    a bare ``TextEditor``, so the owner saw raw markdown on the one screen where
+    the prose is the deliverable, while the renderer built for exactly this was
+    adopted only by the artifact viewer.
+    """
+    mac = mac_source()
+    summary_page = mac[
+        mac.index("func summaryReviewPage") : mac.index("func decisionCard")
+    ]
+    # Rendered by default, editable behind an explicit toggle.
+    assert "ScarecrowSummaryMarkdownView(markdown: model.decisionText)" in summary_page
+    assert '"scarecrow.summary-preview"' in summary_page
+    assert '"scarecrow.summary-edit-toggle"' in summary_page
+    assert "if isEditingSummary {" in summary_page
+    # The editor survives for editing, so unsaved work still has a home.
+    assert '"scarecrow.summary-editor"' in summary_page
+    # Each review opens rendered rather than inheriting the previous mode.
+    assert ".onAppear { isEditingSummary = false }" in summary_page
+
+
+def test_mac_decision_card_renders_markdown_prompt_and_tasks() -> None:
+    """Decision prompts and task candidates render inline markdown, not raw text."""
+    mac = mac_source()
+    card = mac[mac.index("func decisionCard") : mac.index("func levelGauge")]
+    assert "inlineMarkdown(request.prompt)" in card
+    assert "inlineMarkdown(task)" in card
+    assert 'Text("• \\(task)")' not in card
+
+
+def test_mac_transcript_is_a_four_column_time_aligned_table() -> None:
+    """A late first mic batch must render beside its recording timestamp.
+
+    The 2026-09-06 owner test exposed the failure in independent prose streams:
+    a mic line captured near the end of playback appeared at the top of the mic
+    column. Shared rows preserve the actual time relationship across lanes.
+    """
+    mac = mac_source()
+    pane = mac[
+        mac.index("static let transcriptTimeColumnWidth") : mac.index(
+            "    private func transcriptLaneForeground"
+        )
+    ]
+    assert "Grid(" in pane
+    assert "GridRow" in pane
+    assert "containerRelativeFrame(" not in pane
+    assert "transcriptTimeCell(row)" in pane
+    assert "transcriptLaneCell(row.microphone, lane: .microphone)" in pane
+    assert "transcriptLaneCell(row.events, lane: .event)" in pane
+    assert "transcriptLaneCell(row.system, lane: .system)" in pane
+    order = [pane.index(f"row.{name}") for name in ("microphone", "events", "system")]
+    assert order == sorted(order)
+    assert "ScarecrowTranscriptBucket.elapsedLabel(row.startElapsed)" in pane
+    assert "ScarecrowTranscriptBucket.clockLabel(" in pane
+    assert ".fixedSize(horizontal: false, vertical: true)" in pane
+    # No per-line card: padding and bubbles are what broke the vertical flow.
+    assert ".padding(.vertical, 5)" not in pane
+    assert "transcriptLaneBackground" not in pane
+    # Scoped to row rendering: the pane's only rounded shape is the
+    # jump-to-latest control, which is an overlay and not a per-line card.
+    rows = pane[pane.index("Grid(") :]
+    assert "RoundedRectangle" not in rows
+    assert pane.count("RoundedRectangle") == pane[
+        pane.index("scarecrow.mac.liveTranscript.jumpToLatest") - 2000 : pane.index(
+            "scarecrow.mac.liveTranscript.jumpToLatest"
+        )
+    ].count("RoundedRectangle")
+    # The prefix survives where there is no column position to read.
+    assert "Text(line.displayText)" not in pane
+    assert ".displayText)" in pane
+
+
+def test_mac_transcript_gives_the_speech_lanes_the_width() -> None:
+    """The system-message column is a gutter, not a third speech lane.
+
+    From the owner's live 2026-09-04 run: four equal columns gave the gutter --
+    empty for most of a session -- the same width as the speech lanes, so the
+    captured audio wrapped early beside blank pane. The TUI this mirrors is
+    ``Time width=8`` fixed with ``Mic`` and ``Sys`` at ``ratio=1``.
+    """
+    mac = mac_source()
+    pane = mac[
+        mac.index("static let transcriptTimeColumnWidth") : mac.index(
+            "    private func transcriptLaneForeground"
+        )
+    ]
+    assert "static let transcriptEventColumnWidth: CGFloat = 168" in pane
+    cell = pane[pane.index("private func transcriptLaneCell") :]
+    assert (
+        "maxWidth: lane == .event ? Self.transcriptEventColumnWidth : .infinity" in cell
+    )
+    header = pane[pane.index("private var transcriptColumnHeader") :]
+    assert (
+        ".frame(width: Self.transcriptEventColumnWidth, alignment: .leading)" in header
+    )
+
+
+def test_mac_capture_ring_is_pause_primary_with_no_standalone_stop() -> None:
+    """Start becomes Pause; terminal actions are offered from the paused state."""
+    mac = mac_source()
+    rail = mac[
+        mac.index("private var recordingRail") : mac.index(
+            "private var captureRingAction"
+        )
+    ]
+    # No standalone Stop competing with Start.
+    assert 'Button("Stop")' not in rail
+    assert "model.canStop {" not in rail
+    # Terminal actions appear once paused.
+    assert '"process"' in rail
+    assert 'Button("Process") { model.stop() }' in rail
+    assert "model.supportsQuickStop && model.canResume" in rail
+    assert "model.runtimeState != .processing && model.canResume" in rail
+    # The ring drives pause/resume directly.
+    ring = mac[
+        mac.index("private func recordingControl") : mac.index("var recordingsScreen")
+    ]
+    assert "case .pause: model.pause()" in ring
+    assert "case .resume: model.resume()" in ring
+    assert "model.stop()" not in ring

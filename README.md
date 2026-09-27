@@ -461,7 +461,7 @@ Use the bounded native gate for the shared foundation:
 
 ```bash
 python3 scripts/native_mvp_gate.py shared
-python3 tests/test_native_mvp_contract.py
+python3 tests/test_native_mvp_contract_cloudkit_gate.py
 ```
 
 ### iOS foreground capture and transcription

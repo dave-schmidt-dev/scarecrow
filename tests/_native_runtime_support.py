@@ -1,0 +1,242 @@
+"""Shared helpers and fixtures for the test_native_runtime_* test modules."""
+
+from __future__ import annotations
+
+from typing import NamedTuple
+
+from scarecrow.native_runtime import (
+    CommandName,
+    RuntimeCommand,
+    RuntimeCoordinator,
+    ScarecrowHeadlessCaptureOwner,
+)
+
+
+class FakeCapture:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, object]] = []
+
+    def start(self, payload) -> object:
+        self.calls.append(("start", dict(payload)))
+        return "capture-1"
+
+    def pause(self) -> object:
+        self.calls.append(("pause", None))
+        return None
+
+    def resume(self) -> object:
+        self.calls.append(("resume", None))
+        return None
+
+    def stop(self) -> object:
+        self.calls.append(("stop", None))
+        return "closed"
+
+    def discard(self) -> object:
+        self.calls.append(("discard", None))
+        return "discarded"
+
+
+class _HeadlessSession:
+    def __init__(self, tmp_path) -> None:
+        self.session_dir = tmp_path / "session"
+        self.session_dir.mkdir()
+        self.audio_path = self.session_dir / "audio.wav"
+        self.audio_sys_path = self.session_dir / "audio_sys.wav"
+        self.events: list[dict] = []
+        self.finalized = False
+        self.released = False
+        self.pending_name = None
+        self.flushes = 0
+        self.boundaries: list[dict] = []
+
+    def audio_path_for_segment(self, segment) -> object:
+        return self.session_dir / f"audio_seg{segment}.wav"
+
+    def audio_sys_path_for_segment(self, segment) -> object:
+        return self.session_dir / f"audio_sys_seg{segment}.wav"
+
+    def append_event(self, event) -> None:
+        self.events.append(event)
+
+    def set_pending_name(self, name) -> None:
+        self.pending_name = name
+
+    def force_flush(self) -> None:
+        self.flushes += 1
+
+    def write_end_header(self) -> None:
+        self.events.append({"type": "session_end"})
+
+    def write_segment_boundary(self, segment: int, elapsed: int) -> None:
+        self.boundaries.append(
+            {"type": "segment_boundary", "segment": segment, "elapsed": elapsed}
+        )
+        self.events.append(
+            {"type": "segment_boundary", "segment": segment, "elapsed": elapsed}
+        )
+
+    def finalize(self) -> None:
+        self.finalized = True
+
+    def release_active_marker(self) -> None:
+        self.released = True
+
+
+class _HeadlessResource:
+    def __init__(self, *, alive: bool = True) -> None:
+        self.started = False
+        self.stopped = False
+        self.paused = False
+        self.peak_level = 0.25
+        self.is_alive = alive
+        self.has_received_callback = alive
+        self.buffer_seconds = 0.0
+        self.drains = 0
+
+    def start(self) -> None:
+        self.started = True
+
+    def stop(self) -> None:
+        self.stopped = True
+
+    def pause(self, **_kwargs) -> None:
+        self.paused = True
+
+    def resume(self, **_kwargs) -> None:
+        self.paused = False
+
+    def ingest_frames(self, _frames) -> None:
+        pass
+
+    def drain_to_silence(self) -> None:
+        self.drains += 1
+
+
+class _HeadlessBatch:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.pause_sources: list[tuple[object, object]] = []
+
+    def poll_drain(self, _mic, _system, _elapsed) -> None:
+        self.calls.append("poll")
+
+    def pause_drain(self, _mic, _system, _elapsed) -> None:
+        self.calls.append("pause-drain")
+        self.pause_sources.append((_mic, _system))
+
+    def flush_final(self, _mic, _system, *, include_ui) -> None:
+        assert include_ui is False
+        self.calls.append("flush")
+
+    def shutdown(self, *, wait) -> None:
+        assert wait is True
+        self.calls.append("shutdown")
+
+
+class _RotatingHeadlessBatch(_HeadlessBatch):
+    """Batch fake exposing the TUI rotation seams (`BatchCoordinator`)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.boundary_drain_calls: list[tuple[object, object, int]] = []
+        self.reap_count = 0
+        self.reset_windows_calls: list[int] = []
+        self.both_done_result = True
+
+    def boundary_drain(self, mic, system, elapsed, *, check_busy=False) -> None:
+        self.calls.append("boundary-drain")
+        self.boundary_drain_calls.append((mic, system, elapsed))
+
+    def both_done(self) -> bool:
+        self.calls.append("both-done")
+        return self.both_done_result
+
+    def reap(self) -> None:
+        self.calls.append("reap")
+        self.reap_count += 1
+
+    def reset_windows(self, elapsed: int) -> None:
+        self.calls.append("reset-windows")
+        self.reset_windows_calls.append(elapsed)
+
+    def pending(self) -> list:
+        return []
+
+    def set_ignore_results(self, value) -> None:
+        self.calls.append(f"ignore={value}")
+
+
+class _HeadlessTranscriber:
+    is_ready = True
+
+    def bind(self, _bindings) -> None:
+        pass
+
+    def shutdown(self) -> None:
+        pass
+
+
+def command(name: str, request_id: str = "r1", **payload: object) -> RuntimeCommand:
+    return RuntimeCommand(CommandName(name), request_id, payload)
+
+
+class _RecordingFactory:
+    """Recorder/system-capture factory that records each ``output_path``."""
+
+    def __init__(self) -> None:
+        self.paths: list[object] = []
+        self.kwargs: list[dict[str, object]] = []
+        self.made: list[_HeadlessResource] = []
+        self.raise_on_call: int | None = None
+
+    def __call__(self, **kwargs: object) -> _HeadlessResource:
+        self.paths.append(kwargs.get("output_path"))
+        self.kwargs.append(dict(kwargs))
+        if self.raise_on_call == len(self.paths):
+            raise RuntimeError("replacement device unavailable")
+        resource = _HeadlessResource()
+        self.made.append(resource)
+        return resource
+
+
+class _RotationFixture(NamedTuple):
+    """The real owner/coordinator pair wired for timed segment rotation."""
+
+    cfg: object
+    session: _HeadlessSession
+    owner: ScarecrowHeadlessCaptureOwner
+    runtime: RuntimeCoordinator
+    events: list
+    batch: _RotatingHeadlessBatch
+    mic_factory: _RecordingFactory
+    sys_factory: _RecordingFactory
+
+
+def _rotating_owner(tmp_path, **overrides) -> _RotationFixture:
+    """Build a real headless owner whose segment boundary lands at 30 s."""
+    from scarecrow.config import Config
+
+    cfg = Config()
+    cfg.SEGMENT_DURATION_SECONDS = 30
+    session = _HeadlessSession(tmp_path)
+    mic_factory = _RecordingFactory()
+    sys_factory = _RecordingFactory()
+    batch = _RotatingHeadlessBatch()
+    events: list = []
+    owner = ScarecrowHeadlessCaptureOwner(
+        cfg=cfg,
+        transcriber=_HeadlessTranscriber(),
+        mic_tap_handle=type("Tap", (), {"sample_rate": 48_000})(),
+        sys_audio=True,
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=mic_factory,
+        sys_capture_factory=sys_factory,
+        aec_factory=lambda **_kwargs: _HeadlessResource(),
+        batch_factory=lambda **_kwargs: batch,
+        **overrides,
+    )
+    runtime = RuntimeCoordinator(capture=owner, event_sink=events.append)
+    return _RotationFixture(
+        cfg, session, owner, runtime, events, batch, mic_factory, sys_factory
+    )

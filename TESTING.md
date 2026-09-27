@@ -10,7 +10,7 @@ are covered separately by human-run scripts (see below).
 
 ```bash
 bash scripts/run_test_suite.sh                       # full gate -> "80 passed (80 files)"
-.venv/bin/python scripts/run_pytest_file.py tests/test_aec_capture.py   # one file, while iterating
+.venv/bin/python scripts/run_pytest_file.py tests/test_aec_capture_lifecycle.py   # one file, while iterating
 uv run ruff check scarecrow/ tests/                  # lint
 ```
 
@@ -61,7 +61,7 @@ clean run.
 | File | Passes | What it proves |
 |------|:------:|----------------|
 | `tests/test_config.py` | 41 | Runtime environment overrides and validation for `Config` fields |
-| `tests/test_aec_capture.py` | 40 | Post-AEC capture hook: writer on its own `aec-corpus-writer` thread, true no-op when the flag is off, durable `.wav.tmp`→`.wav` rename-on-clean-close (a crash leaves an orphaned `.tmp` the corpus glob never matches), queue-overflow drops the **oldest** frame with a rate-limited WARNING, a write failure disables **only** the hook and AEC keeps running (INV-6) |
+| `tests/test_aec_capture_*.py` | 40 | Post-AEC capture hook: writer on its own `aec-corpus-writer` thread, true no-op when the flag is off, durable `.wav.tmp`→`.wav` rename-on-clean-close (a crash leaves an orphaned `.tmp` the corpus glob never matches), queue-overflow drops the **oldest** frame with a rate-limited WARNING, a write failure disables **only** the hook and AEC keeps running (INV-6) |
 | `tests/test_app_pause_resume.py` | 1 | Pause **mid-utterance** force-flushes both panes; resume still transcribes both — exactly 2 events per source, no loss/duplication |
 | `tests/test_app_segment_rotation.py` | 1 | Segment rotation resolves deterministically, transcript spans the boundary with no loss/duplication, and **zero real `sd.InputStream`** is constructed (including the rotation-rebuilt recorder) |
 | `tests/test_speech_stack_smoke.py` | 3 | `speech_stack.stt` API drift — import + signature param names, no model load |

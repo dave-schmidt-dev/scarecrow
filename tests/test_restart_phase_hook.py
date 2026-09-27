@@ -17,7 +17,7 @@ from scarecrow.config import Config
 # Reuse the established capture-test environments rather than rebuilding them:
 # aec_env installs fake livekit + sounddevice + aggregate builders, and
 # mock_sd/mock_sf keep SystemAudioCapture off real hardware and off disk.
-from tests.test_aec_capture import aec_env  # noqa: F401
+from tests._aec_capture_support import aec_env  # noqa: F401
 
 PHASES = ["pre_close", "closed", "opened", "started"]
 

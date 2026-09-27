@@ -104,7 +104,12 @@ run_pytest() {
 TEST_FILES=(
   tests/test_mac_installer.py
   tests/test_build_install_mac_app.py
-  tests/test_native_mvp_contract.py
+  tests/test_native_mvp_contract_cloudkit_gate.py
+  tests/test_native_mvp_contract_sharing_nearby_and_logging.py
+  tests/test_native_mvp_contract_assets.py
+  tests/test_native_mvp_contract_ios.py
+  tests/test_native_mvp_contract_mac_and_audio_tap.py
+  tests/test_native_mvp_contract_adaptive_shell.py
   tests/test_native_simulator_selection.py
   tests/test_native_simulator_cleanup.py
   tests/test_native_temp_hygiene.py
@@ -125,14 +130,36 @@ TEST_FILES=(
   tests/test_invariant_coverage.py
   tests/test_mac_capture_layout_contract.py
   tests/test_mac_permission_settings_contract.py
-  tests/test_native_runtime.py
-  tests/test_native_bridge.py
+  tests/test_native_runtime_liveness.py
+  tests/test_native_runtime_dead_aec.py
+  tests/test_native_runtime_rotation_pause_commit.py
+  tests/test_native_runtime_annotations.py
+  tests/test_native_runtime_lifecycle_decisions.py
+  tests/test_native_runtime_processing_control.py
+  tests/test_native_runtime_recovery.py
+  tests/test_native_runtime_mute_switch.py
+  tests/test_native_runtime_input_switch.py
+  tests/test_native_runtime_rotation_boundary.py
+  tests/test_native_runtime_stop_metrics.py
+  tests/test_native_runtime_recall.py
+  tests/test_native_runtime_response_status.py
+  tests/test_native_runtime_terminal_latch.py
+  tests/test_native_bridge_close_and_teardown.py
+  tests/test_native_bridge_protocol_framing.py
+  tests/test_native_bridge_stop_ordering_heartbeat.py
+  tests/test_native_bridge_meter_backlog_postprocessing.py
+  tests/test_native_bridge_relaunch_handshake.py
+  tests/test_native_bridge_hygiene_and_logging.py
   tests/test_mac_tui_parity_contract.py
   tests/test_mac_tui_parity_receipt.py
   tests/test_native_import.py
   tests/test_app.py
   tests/test_jsonl_schema.py
-  tests/test_recorder.py
+  tests/test_recorder_lifecycle.py
+  tests/test_recorder_silence_drain.py
+  tests/test_recorder_writer_resilience.py
+  tests/test_recorder_batch_buffer.py
+  tests/test_recorder_durable_close.py
   tests/test_recorder_restart_stream.py
   tests/test_repo_policy.py
   tests/test_check_file_size.py
@@ -140,18 +167,31 @@ TEST_FILES=(
   tests/test_xcodebuild_derived_data_policy.py
   tests/test_sensitive_content.py
   tests/test_restart_phase_hook.py
-  tests/test_session.py
+  tests/test_session_creation.py
+  tests/test_session_compression.py
+  tests/test_session_active_marker.py
+  tests/test_session_resolve_audio_path.py
   tests/test_marker_liveness.py
   tests/test_setup.py
-  tests/test_startup.py
+  tests/test_startup_imports_and_env.py
+  tests/test_startup_main_wiring.py
+  tests/test_startup_transcriber_review.py
+  tests/test_startup_logging_detection.py
   tests/test_suite_runner.py
-  tests/test_summarizer.py
+  tests/test_summarizer_discovery.py
+  tests/test_summarizer_prompt.py
+  tests/test_summarizer_generation.py
+  tests/test_summarizer_backend.py
+  tests/test_summarizer_targeted_edit.py
+  tests/test_summarizer_segments.py
   tests/test_summary_review.py
   tests/test_task_review.py
   tests/test_sys_audio.py
   tests/test_audio_tap.py
   tests/test_pipeline.py
-  tests/test_session_pipeline.py
+  tests/test_session_pipeline_sequencing.py
+  tests/test_session_pipeline_parity.py
+  tests/test_session_pipeline_segments.py
   tests/test_segments.py
   tests/test_transcriber.py
   tests/test_batching.py
@@ -162,8 +202,16 @@ TEST_FILES=(
   tests/test_audio_plane.py
   tests/test_stt_backend.py
   tests/test_app_infobar.py
-  tests/test_app_notes.py
-  tests/test_app_shutdown.py
+  tests/test_app_notes_submission.py
+  tests/test_app_notes_counts_display.py
+  tests/test_app_notes_speakers_rename.py
+  tests/test_app_notes_label.py
+  tests/test_app_notes_bare_sp.py
+  tests/test_app_shutdown_dispatch.py
+  tests/test_app_shutdown_flush_finalize.py
+  tests/test_app_shutdown_circuit_flush.py
+  tests/test_app_shutdown_post_exit.py
+  tests/test_app_shutdown_discard_quit.py
   tests/test_app_pending_batch_marker.py
   tests/test_app_interrupted_sessions.py
   tests/test_aec_warmup_analyzer.py
@@ -171,7 +219,11 @@ TEST_FILES=(
   tests/test_shutdown_steps.py
   tests/test_app_rotation_guard.py
   tests/test_app_segment_rotation.py
-  tests/test_app_recording.py
+  tests/test_app_recording_lifecycle.py
+  tests/test_app_recording_ui_state.py
+  tests/test_app_recording_preflight.py
+  tests/test_app_recording_pause_resume.py
+  tests/test_app_recording_rotation.py
   tests/test_app_format_elapsed.py
   tests/test_app_pause_resume.py
   tests/test_app_vad_events.py
@@ -180,7 +232,12 @@ TEST_FILES=(
   tests/test_app_mute_controls.py
   tests/test_app_sys_vad.py
   tests/test_app_context_menu.py
-  tests/test_diarizer.py
+  tests/test_diarizer_notes_and_paths.py
+  tests/test_diarizer_label_events.py
+  tests/test_diarizer_label_provenance.py
+  tests/test_diarizer_channel_cleanup.py
+  tests/test_diarizer_embeddings.py
+  tests/test_diarizer_load_pipeline.py
   tests/test_speaker_bootstrap_rename_failure.py
   tests/test_replay_test_segment.py
   tests/test_report.py
@@ -188,12 +245,21 @@ TEST_FILES=(
   tests/test_inv9_single_tap.py
   tests/test_audio_util.py
   tests/test_chunk_buffer.py
-  tests/test_aec_capture.py
+  tests/test_aec_capture_lifecycle.py
+  tests/test_aec_capture_stream.py
+  tests/test_aec_capture_corpus_hook.py
+  tests/test_aec_capture_engine.py
   tests/test_mic_residual_echo_drain.py
   tests/test_aec_far_tee.py
   tests/test_sys_tee_rotation.py
   tests/test_aec_recovery_policy.py
-  tests/test_app_aec_routing.py
+  tests/test_app_aec_routing_stt_source.py
+  tests/test_app_aec_routing_teardown_rebuild.py
+  tests/test_app_aec_routing_identity_rotation.py
+  tests/test_app_aec_routing_recovery_tiers.py
+  tests/test_app_aec_routing_recovery_grace_periods.py
+  tests/test_app_aec_routing_recovery_logging.py
+  tests/test_app_aec_routing_fast_detect.py
   tests/test_app_aec_start_stamp.py
   tests/test_app_warmup_threshold.py
   tests/test_app_rebuild_generation.py
@@ -202,13 +268,28 @@ TEST_FILES=(
   tests/test_app_two_column.py
   tests/test_tui_snapshots.py
   tests/test_coreaudio_helpers.py
-  tests/test_html_report.py
+  tests/test_html_report_core.py
+  tests/test_html_report_flags.py
+  tests/test_html_report_print_mode.py
   tests/test_footer_marker.py
-  tests/test_speaker_review.py
+  tests/test_speaker_review_prompt_basics.py
+  tests/test_speaker_review_library_prefill.py
+  tests/test_speaker_review_admit_provenance.py
+  tests/test_speaker_review_live_multi_segment.py
+  tests/test_speaker_review_decisions.py
   tests/test_pdf_report.py
-  tests/test_speaker_library.py
+  tests/test_speaker_library_persistence.py
+  tests/test_speaker_library_matching.py
+  tests/test_speaker_library_management.py
+  tests/test_speaker_library_validation.py
   tests/test_speaker_library_concurrency.py
-  tests/test_speaker_bootstrap.py
+  tests/test_speaker_bootstrap_discovery.py
+  tests/test_speaker_bootstrap_artifacts.py
+  tests/test_speaker_bootstrap_precompute_mocked.py
+  tests/test_speaker_bootstrap_precompute_basic.py
+  tests/test_speaker_bootstrap_label_loop.py
+  tests/test_speaker_bootstrap_calibration.py
+  tests/test_speaker_bootstrap_management.py
   tests/test_speaker_recall.py
   tests/test_cleanup.py
   tests/test_tcc_spike_harness.py

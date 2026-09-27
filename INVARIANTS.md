@@ -18,13 +18,13 @@
 
 ### INV-1 — A recording's audio file is never read (compressed, summarized, diarized) until its writer thread has flushed and durably closed it; an unclean close marks the segment incomplete, never silently truncated.
 area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/__main__.py", "scarecrow/segments.py", "scarecrow/app.py", "scarecrow/app/**", "scarecrow/capture.py", "scarecrow/shutdown.py", "scarecrow/capture_executor.py", "scarecrow/capture_executor/**", "scarecrow/capture_lifecycle.py", "scarecrow/native_runtime.py", "scarecrow/native_runtime/**", "scarecrow/native_bridge.py", "scarecrow/native_bridge/**", "scarecrow/pipeline.py"]
-gate_test: tests/test_recorder.py::test_durable_close_before_downstream_read
+gate_test: tests/test_recorder_durable_close.py::test_durable_close_before_downstream_read
 threshold: 3
 rationale: Prevents the critical writer-close race — the tail of a recording being cut or a partial WAV compressed because a consumer read the file before the writer finished (2026-07-01 CR-1, recorder.py:389).
 
 ### INV-2 — Each capture's SoundFile handle is owned and closed by exactly one thread; no other thread ever closes it.
 area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py"]
-gate_test: tests/test_recorder.py::test_soundfile_closed_once_by_writer
+gate_test: tests/test_recorder_durable_close.py::test_soundfile_closed_once_by_writer
 threshold: 3
 rationale: Prevents concurrent access / double-close of the non-thread-safe libsndfile handle when the caller closes while the writer may still be writing (the root of the critical corruption finding).
 
@@ -36,7 +36,7 @@ rationale: Prevents the TUI freezing (no input, no render) for seconds during st
 
 ### INV-4 — A failed `start()` releases every resource it opened before returning, and a single-item failure never destroys another item's already-good output.
 area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/app.py", "scarecrow/app/**", "scarecrow/diarizer.py", "scarecrow/diarizer/**", "scarecrow/devices.py", "scarecrow/devices/**", "scarecrow/capture.py", "scarecrow/capture_factories.py", "scarecrow/capture_lifecycle.py", "scarecrow/capture_executor.py", "scarecrow/capture_executor/**", "scarecrow/capture_resources.py", "scarecrow/shutdown.py", "scarecrow/aec_capture.py", "scarecrow/aec_capture/**"]
-gate_test: tests/test_recorder.py::test_failed_start_releases_resources
+gate_test: tests/test_recorder_durable_close.py::test_failed_start_releases_resources
 threshold: 3
 rationale: Prevents fd/thread leaks on a failed device open, and prevents a broad `except` from wiping already-completed segments' sidecars (RC3 + RC5).
 
@@ -54,13 +54,13 @@ rationale: Prevents silent data loss the user only discovers later — sys-audio
 
 ### INV-7 — Speaker identity is per-segment provenance: an ephemeral per-clustering `SPEAKER_xx` ordinal is never persisted as a durable cross-segment or cross-chunk identity.
 area: ["scarecrow/speaker_review.py", "scarecrow/speaker_bootstrap.py", "scarecrow/speaker_bootstrap/**", "scarecrow/segments.py", "scarecrow/diarizer.py", "scarecrow/diarizer/**"]
-gate_test: tests/test_speaker_review.py::test_live_multi_segment_review_no_name_swap
+gate_test: tests/test_speaker_review_live_multi_segment.py::test_live_multi_segment_review_no_name_swap
 threshold: 3
 rationale: pyannote renumbers SPEAKER_xx independently per clustering unit (segment, and any pre-chunk), so treating a bare label as a stable identity conflates unrelated speakers — producing wrong names in summaries and, worse, admitting a wrong-person embedding into the voice-fingerprint library (F9/F9b; Tasks 12 + 10b). Prevents the biometric-provenance corruption class. Added 2026-07-17 (Tier B plan, warp review CR-7).
 
 ### INV-8 — The speaker library never persists non-finite numeric values (NaN/Infinity); `save()` validates and raises on any non-finite threshold or embedding component, and the mutators (`set_thresholds`, `admit`) reject non-finite input.
 area: ["scarecrow/speaker_library.py", "scarecrow/speaker_library/**", "scarecrow/speaker_bootstrap.py", "scarecrow/speaker_bootstrap/**"]
-gate_test: tests/test_speaker_library.py::test_save_rejects_non_finite
+gate_test: tests/test_speaker_library_validation.py::test_save_rejects_non_finite
 threshold: 3
 rationale: A NaN/Inf threshold silently disables all speaker auto-suggest — `score >= NaN` is always False, so every match tiers to "none" — and the poison persists across loads because `json.dump` emits non-standard `NaN` and the loader re-reads it faithfully. Read-side guards alone are scattered defenses around an unvalidated store; the class is eliminated only by failing loudly at the write boundary. Calibration (`compute_calibration`) must also never return a non-finite threshold. Added 2026-07-18 (integrity consolidation, contrarian CR-5/CR-9).
 
@@ -72,6 +72,6 @@ rationale: Two independent taps on the global system-audio source are the precon
 
 ### INV-10 — Native CloudKit upload starts only after local audio and event assets are durably closed before publishing a manifest, saves records in deterministic order (events and audio chunks before manifest, acknowledgements after import), and surfaces every bounded wait while preserving legacy package compatibility.
 area: ["native/ScarecrowShared/**", "native/ScarecrowiOS/**", "native/ScarecrowMac/**", "scripts/native_mvp_gate.py"]
-gate_test: tests/test_native_mvp_contract.py
+gate_test: tests/test_native_mvp_contract_*.py
 threshold: 3
 rationale: Preserves recording integrity, exact phone-event identity through retry and legacy projection, the custom-zone CloudKit transport contract, visible progress, and signing-neutral local validation without claiming Apple-side execution.
