@@ -99,10 +99,10 @@ def real_capture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     handle = _handle()
     monkeypatch.setattr(
-        "scarecrow.aec_capture.create_mic_tap_aggregate", lambda _uid: handle
+        "scarecrow.aec_capture.capture.create_mic_tap_aggregate", lambda _uid: handle
     )
     monkeypatch.setattr(
-        "scarecrow.aec_capture.destroy_mic_tap_aggregate", lambda _handle: None
+        "scarecrow.aec_capture.capture.destroy_mic_tap_aggregate", lambda _handle: None
     )
 
     output_path = tmp_path / "audio_sys.flac"

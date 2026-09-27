@@ -1,0 +1,466 @@
+"""Post-processing handoff, decision recovery, and processing-control file I/O."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+from scarecrow.capture_resources import ResourceState
+from scarecrow.decision_runtime import DurableDecisionAdapter
+from scarecrow.runtime_protocol import (
+    PROCESSING_CONTROL_FILENAME,
+    DecisionRequest,
+)
+from scarecrow.session import (
+    PHASE_AWAITING_DECISION,
+    Session,
+    durable_wav_capture_layout,
+    read_active_marker,
+)
+
+from .primitives import log
+
+
+class PostprocessingMixin:
+    """Post-processing handoff, decision recovery, and processing-control file I/O."""
+
+    def complete_postprocessing(self) -> None:
+        """Release the session marker after all post-processing is done."""
+        session = self._session
+        if session is not None and self.post_processing_pending:
+            with contextlib.suppress(Exception):
+                session.release_active_marker()
+        with self._lock:
+            self._post_processing_pending = False
+
+    def begin_postprocessing(self, on_complete: Callable[..., object]) -> bool:
+        """Start the native post-session pipeline on one owned worker."""
+        with self._lock:
+            if not self._post_processing_pending or not self._postprocessing_resumable:
+                return False
+            if self._pipeline_thread is not None and self._pipeline_thread.is_alive():
+                self._pipeline_retry_requested = True
+                return True
+            session = self._session
+            runtime = self._runtime
+            if session is None or runtime is None:
+                return False
+            adapter = runtime.decision_adapter
+            bind_session = getattr(adapter, "bind_session", None)
+            if callable(bind_session):
+                bind_session(session.session_dir)
+
+            def run() -> None:
+                error: str | None = None
+                success = False
+                summary_skipped = False
+                processing_skipped = False
+                discarded = False
+                try:
+                    from scarecrow.pipeline import (
+                        NativePipelineControlRequestedError,
+                        run_native_post_session_pipeline,
+                    )
+
+                    result = run_native_post_session_pipeline(
+                        session,
+                        n_segments=self._segment,
+                        sys_audio_enabled=self._sys_audio,
+                        cfg=self._default_cfg(),
+                        request_decision=runtime.request_decision,
+                        progress_callback=lambda message: runtime.emit_status(message),
+                        skip_summary=self.skip_summary,
+                        processing_control=self.processing_control,
+                    )
+                    summary_skipped = bool(getattr(result, "skipped", False))
+                    self.complete_postprocessing()
+                    success = True
+                    if summary_skipped:
+                        # The quick stop has been honored; any later run of
+                        # this owner is a deliberate full pipeline.
+                        self.skip_summary = False
+                except NativePipelineControlRequestedError as control:
+                    try:
+                        self.finish_processing_control(control.action)
+                        success = True
+                        processing_skipped = control.action == "skip"
+                        discarded = control.action == "discard"
+                    except Exception as exc:
+                        error = str(exc)
+                        log.exception("native processing control failed")
+                        runtime.emit_status(
+                            f"Processing control failed: {error}", warning=True
+                        )
+                except Exception as exc:
+                    control = None
+                    with contextlib.suppress(Exception):
+                        control = self.processing_control()
+                    if control in {"skip", "discard"}:
+                        try:
+                            self.finish_processing_control(control)
+                            success = True
+                            processing_skipped = control == "skip"
+                            discarded = control == "discard"
+                        except Exception as control_exc:
+                            error = str(control_exc)
+                            log.exception("native processing control failed")
+                    else:
+                        error = str(exc)
+                        log.exception("native post-session pipeline incomplete")
+                        runtime.emit_status(
+                            f"Post-processing incomplete: {error}", warning=True
+                        )
+                finally:
+                    with self._lock:
+                        self._pipeline_thread = None
+                        retry = self._pipeline_retry_requested and not success
+                        self._pipeline_retry_requested = False
+                    on_complete(
+                        success,
+                        error,
+                        summary_skipped=summary_skipped,
+                        processing_skipped=processing_skipped,
+                        discarded=discarded,
+                    )
+                    if retry:
+                        self.begin_postprocessing(on_complete)
+
+            self._pipeline_thread = threading.Thread(
+                target=run,
+                name="scarecrow-native-post-session",
+                daemon=True,
+            )
+            self._pipeline_thread.start()
+            return True
+
+    def prepare_decision(self, request: DecisionRequest) -> None:
+        """Atomically stamp the exact durable wait before blocking."""
+        session = self._session
+        if session is None:
+            raise RuntimeError("decision has no active session")
+
+        if not session.update_active_metadata(
+            phase=PHASE_AWAITING_DECISION,
+            phase_start=time.strftime("%Y-%m-%dT%H:%M:%S"),
+            decision={
+                "request_id": request.request_id,
+                "kind": request.kind.value,
+                "context": request.context,
+            },
+        ):
+            raise RuntimeError("active marker could not record decision wait")
+
+    def recover_postprocessing(self, session_name: str | None = None) -> str | None:
+        """Discover one exact protected local pipeline or decision journal.
+
+        When `session_name` is given, recover exactly that directory (a bare
+        name under the recordings root) instead of requiring auto-discovery
+        to find exactly one candidate under it.
+        """
+        root = Path(self._default_cfg().DEFAULT_RECORDINGS_DIR)
+        from scarecrow.session import (
+            session_is_live,
+        )
+
+        if session_name is not None:
+            child = root / session_name
+            marker_path = child / ".active"
+            if not marker_path.exists():
+                return None
+            marker = read_active_marker(child)
+            checkpoint_exists = (child / ".native-pipeline.json").exists()
+            control_exists = (child / PROCESSING_CONTROL_FILENAME).exists()
+            decisions_exist = (child / DurableDecisionAdapter.JOURNAL_DIR).exists()
+            protected_evidence = checkpoint_exists or control_exists or decisions_exist
+            if marker is None:
+                if protected_evidence:
+                    self._recovery_warning = (
+                        "Protected native session has a malformed active marker; "
+                        f"manual recovery required: {child.name}"
+                    )
+                    return "protected"
+                return None
+            if marker.get("owner") != "local-capture":
+                return None
+            interrupted_recording = marker.get("phase") is None
+            wav_layout = (
+                durable_wav_capture_layout(child)
+                if interrupted_recording
+                and not protected_evidence
+                and not session_is_live(child)
+                else None
+            )
+            if not protected_evidence and wav_layout is None:
+                if interrupted_recording:
+                    self._recovery_warning = (
+                        "Interrupted recording has incomplete or unreadable WAV files; "
+                        f"manual recovery required: {child.name}"
+                    )
+                    return "protected"
+                return None
+            decision_only_candidates = (
+                [child]
+                if decisions_exist and not (checkpoint_exists or control_exists)
+                else []
+            )
+            candidate_markers = {child: marker}
+            all_candidates = [child]
+        else:
+            if not root.exists():
+                return None
+            pipeline_candidates: list[Path] = []
+            decision_only_candidates = []
+            candidate_markers = {}
+            wav_layout = None
+            for child in sorted(path for path in root.iterdir() if path.is_dir()):
+                marker_path = child / ".active"
+                if not marker_path.exists():
+                    continue
+                marker = read_active_marker(child)
+                checkpoint_exists = (child / ".native-pipeline.json").exists()
+                control_exists = (child / PROCESSING_CONTROL_FILENAME).exists()
+                decisions_exist = (child / DurableDecisionAdapter.JOURNAL_DIR).exists()
+                protected_evidence = (
+                    checkpoint_exists or control_exists or decisions_exist
+                )
+                if marker is None:
+                    if protected_evidence:
+                        self._recovery_warning = (
+                            "Protected native session has a malformed active "
+                            f"marker; manual recovery required: {child.name}"
+                        )
+                        return "protected"
+                    continue
+                if marker.get("owner") != "local-capture":
+                    continue
+                candidate_markers[child] = marker
+                if checkpoint_exists or control_exists:
+                    pipeline_candidates.append(child)
+                elif decisions_exist:
+                    decision_only_candidates.append(child)
+            all_candidates = pipeline_candidates + decision_only_candidates
+            # A no-phase marker has no durable stop/checkpoint contract. Keep
+            # it for the explicit, session-targeted Recordings action instead
+            # of silently beginning old-audio processing during worker startup.
+            if not all_candidates:
+                return None
+            if len(all_candidates) != 1:
+                self._recovery_warning = (
+                    "Multiple protected native sessions require manual recovery"
+                )
+                return "protected"
+
+        session_dir = all_candidates[0]
+        if session_dir in decision_only_candidates:
+            with self._lock:
+                self._session = Session.open_existing(session_dir)
+                self._post_processing_pending = True
+                self._postprocessing_resumable = False
+                self._recovery_warning = (
+                    "Protected native decisions were recovered, but the pipeline "
+                    "checkpoint is missing; answers will be saved and manual "
+                    "reprocessing is required"
+                )
+                self._sync_resource_projection(state=ResourceState.CLOSED)
+            return "protected"
+        checkpoint_path = session_dir / ".native-pipeline.json"
+        marker_adopted = False
+        interrupted_recording = candidate_markers[session_dir].get("phase") is None
+        if (
+            interrupted_recording
+            and not checkpoint_path.exists()
+            and not (session_dir / PROCESSING_CONTROL_FILENAME).exists()
+        ):
+            wav_layout = durable_wav_capture_layout(session_dir)
+            if wav_layout is None:
+                self._recovery_warning = (
+                    "Interrupted recording has incomplete or unreadable WAV files; "
+                    f"manual recovery required: {session_dir.name}"
+                )
+                return "protected"
+            recovered_session = Session.open_existing(session_dir)
+            if not recovered_session.adopt_stale_active_marker(
+                candidate_markers[session_dir]
+            ):
+                self._recovery_warning = (
+                    "Interrupted recording ownership changed during recovery; "
+                    f"manual recovery required: {session_dir.name}"
+                )
+                return "protected"
+            marker_adopted = True
+            try:
+                DurableDecisionAdapter._atomic_write(
+                    checkpoint_path,
+                    {
+                        "version": 1,
+                        "completed": [],
+                        "n_segments": wav_layout[0],
+                        "sys_audio_enabled": wav_layout[1],
+                        "skip_summary": False,
+                    },
+                )
+            except OSError:
+                self._recovery_warning = (
+                    "Interrupted recording could not create a recovery checkpoint; "
+                    f"manual recovery required: {session_dir.name}"
+                )
+                return "protected"
+        else:
+            recovered_session = Session.open_existing(session_dir)
+        try:
+            if not checkpoint_path.exists():
+                control = json.loads(
+                    (session_dir / PROCESSING_CONTROL_FILENAME).read_text(
+                        encoding="utf-8"
+                    )
+                )
+                DurableDecisionAdapter._atomic_write(
+                    checkpoint_path,
+                    {
+                        "version": 1,
+                        "completed": [],
+                        "n_segments": int(control["n_segments"]),
+                        "sys_audio_enabled": bool(control["sys_audio_enabled"]),
+                        "skip_summary": bool(control.get("skip_summary", False)),
+                    },
+                )
+            checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+            if not isinstance(checkpoint, dict) or checkpoint.get("version") != 1:
+                raise ValueError("unsupported checkpoint")
+            segments = int(checkpoint["n_segments"])
+            sys_audio = bool(checkpoint["sys_audio_enabled"])
+            if segments < 1:
+                raise ValueError("invalid segment count")
+        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+            self._recovery_warning = (
+                "Protected native pipeline checkpoint is malformed; manual "
+                f"recovery required: {session_dir.name}"
+            )
+            return "protected"
+        if not marker_adopted and not recovered_session.adopt_stale_active_marker(
+            candidate_markers[session_dir]
+        ):
+            self._recovery_warning = (
+                "Protected native pipeline ownership changed during recovery; "
+                f"manual recovery required: {session_dir.name}"
+            )
+            return "protected"
+        with self._lock:
+            self._session = recovered_session
+            self._segment = segments
+            self._sys_audio = sys_audio
+            self._post_processing_pending = True
+            self._postprocessing_resumable = True
+            # A recovered pipeline always resumes into the summary steps; the
+            # persisted "skip_summary" flag records the original quick stop
+            # but never suppresses recovery.
+            self._skip_summary = False
+            self._sync_resource_projection(state=ResourceState.CLOSED)
+        return "resumable"
+
+    @property
+    def postprocessing_resumable(self) -> bool:
+        """Whether durable evidence is sufficient to restart pipeline work."""
+        with self._lock:
+            return self._postprocessing_resumable
+
+    @property
+    def recovery_warning(self) -> str | None:
+        """Bounded actionable recovery warning, when automatic resume is unsafe."""
+        with self._lock:
+            return self._recovery_warning
+
+    @property
+    def skip_summary(self) -> bool:
+        """Whether post-processing summary generation should be skipped."""
+        with self._lock:
+            return self._skip_summary
+
+    @skip_summary.setter
+    def skip_summary(self, value: bool) -> None:
+        with self._lock:
+            self._skip_summary = bool(value)
+
+    def request_processing_control(self, action: str) -> dict[str, object]:
+        """Persist a skip/discard intent without interrupting an active writer."""
+        if action not in {"skip", "discard"}:
+            raise ValueError("processing control must be skip or discard")
+        with self._lock:
+            session = self._session
+            if session is None:
+                raise RuntimeError("processing session is unavailable")
+            path = session.session_dir / PROCESSING_CONTROL_FILENAME
+            existing = self.processing_control()
+            effective = "discard" if "discard" in {existing, action} else "skip"
+            payload = {
+                "version": 1,
+                "action": effective,
+                "requested_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "n_segments": self._segment,
+                "sys_audio_enabled": self._sys_audio,
+                "skip_summary": self.skip_summary,
+            }
+            temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+            with temp.open("w", encoding="utf-8") as handle:
+                json.dump(payload, handle, sort_keys=True, separators=(",", ":"))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp, path)
+        return {"action": effective, "pending": True}
+
+    def processing_control(self) -> str | None:
+        """Return the durable processing intent, failing closed if malformed."""
+        with self._lock:
+            session = self._session
+            if session is None:
+                return None
+            path = session.session_dir / PROCESSING_CONTROL_FILENAME
+            if not path.exists():
+                return None
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                action = payload.get("action") if payload.get("version") == 1 else None
+            except (OSError, json.JSONDecodeError, AttributeError) as exc:
+                raise RuntimeError("processing control is malformed") from exc
+            if action not in {"skip", "discard"}:
+                raise RuntimeError("processing control is malformed")
+            return str(action)
+
+    def finish_processing_control(self, action: str) -> str | None:
+        """Apply a durable control after the active pipeline stage has unwound."""
+        with self._lock:
+            session = self._session
+        if session is None:
+            return None
+        source = session.session_dir
+        control_path = source / PROCESSING_CONTROL_FILENAME
+        if action == "skip":
+            self.complete_postprocessing()
+            control_path.unlink(missing_ok=True)
+            self._runtime_status("Remaining processing skipped")
+            return str(source)
+        if action != "discard":
+            raise ValueError("processing control must be skip or discard")
+        target = source.parent / ".discarded" / source.name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        source.rename(target)
+        try:
+            (target / ".active").unlink(missing_ok=True)
+        except OSError:
+            # Do not leave a protected marker in ``.discarded``.  Restore the
+            # original path so a later recovery/cleanup pass can retry.
+            with contextlib.suppress(OSError):
+                target.rename(source)
+            raise
+        with self._lock:
+            self._post_processing_pending = False
+            self._session = None
+            self._discarded = True
+            self._sync_resource_projection(state=ResourceState.EMPTY)
+        self._runtime_status("Recording discarded")
+        return str(target)

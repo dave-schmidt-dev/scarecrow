@@ -83,7 +83,9 @@ async def test_executor_cancel_branch_discards_started_recorder(
         on_cancel = MagicMock()
         fake_worker = MagicMock(is_cancelled=True)
 
-        with patch("scarecrow.app.get_current_worker", return_value=fake_worker):
+        with patch(
+            "scarecrow.app.runtime_workers.get_current_worker", return_value=fake_worker
+        ):
             app._run_teardown_off_loop(
                 _blocking,
                 on_complete,

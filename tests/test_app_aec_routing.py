@@ -817,9 +817,9 @@ async def test_switch_input_device_clears_maturity_clock_for_fresh_aec(
         assert app._aec_policy.recovery_failing is True
 
 
-@patch("scarecrow.devices.device_name")
+@patch("scarecrow.devices.switching.device_name")
 @patch("scarecrow._coreaudio.list_device_ids")
-@patch("scarecrow.devices.refresh_devices")
+@patch("scarecrow.devices.switching.refresh_devices")
 @patch("scarecrow.capture_factories.aggregate_factory")
 @patch("scarecrow.capture_factories.fresh_aec_factory")
 @patch("scarecrow.capture_factories.app_recorder_factory")

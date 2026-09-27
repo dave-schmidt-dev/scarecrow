@@ -1345,7 +1345,9 @@ def test_start_does_not_publish_socket_after_concurrent_close(
             bound.set()
             assert release_bind.wait(1.0)
 
-    monkeypatch.setattr(native_bridge_module.os, "chmod", pause_after_bind)
+    monkeypatch.setattr(
+        native_bridge_module.logging_setup.os, "chmod", pause_after_bind
+    )
     start_errors: list[BaseException] = []
 
     def start_server() -> None:
@@ -1393,7 +1395,7 @@ def test_concurrent_close_wait_is_bounded_and_eventually_retryable(
         short_socket_path, runtime=runtime
     )
     server.start()
-    monkeypatch.setattr(native_bridge_module, "SHUTDOWN_WAIT_TIMEOUT", 0.05)
+    monkeypatch.setattr(native_bridge_module.framing, "SHUTDOWN_WAIT_TIMEOUT", 0.05)
     owner = threading.Thread(target=server.close)
     owner.start()
     assert runtime.entered.wait(0.5)
@@ -1709,7 +1711,9 @@ def test_configure_bridge_logging_writes_warnings(tmp_path, monkeypatch) -> None
 
     log_path = tmp_path / ".logs" / "scarecrow-bridge.log"
     monkeypatch.setattr(
-        native_bridge_module, "_bridge_log_path", lambda *, worker: log_path
+        native_bridge_module.logging_setup,
+        "_bridge_log_path",
+        lambda *, worker: log_path,
     )
     previous = logging.root.handlers[:]
     previous_level = logging.root.level
@@ -1740,7 +1744,7 @@ def test_configure_bridge_logging_survives_an_unwritable_location(
     blocked = tmp_path / "not-a-dir"
     blocked.write_text("")
     monkeypatch.setattr(
-        native_bridge_module,
+        native_bridge_module.logging_setup,
         "_bridge_log_path",
         lambda *, worker: blocked / ".logs" / "scarecrow-bridge.log",
     )

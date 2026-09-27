@@ -460,7 +460,9 @@ def test_rebuild_does_not_lose_concurrent_admit(tmp_path: Path, monkeypatch) -> 
         barrier.wait(timeout=5)
         return result
 
-    monkeypatch.setattr(sb, "collect_labeled_embeddings", _rendezvousing_collect)
+    monkeypatch.setattr(
+        sb.calibration_collect, "collect_labeled_embeddings", _rendezvousing_collect
+    )
 
     errors: list[BaseException] = []
     rebuild_codes: list[int] = []

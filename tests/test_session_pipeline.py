@@ -783,9 +783,11 @@ def test_reprocess_model_override_multisegment_consistent_output_name(
             return_value=(None, False),
         ),
         patch("scarecrow.config.PDF_REPORT_ENABLED", False),
-        patch("scarecrow.summarizer._discover_gguf", return_value=fake_gguf),
-        patch("scarecrow.summarizer._generate", side_effect=mock_generate),
-        patch("scarecrow.summarizer._load_model", return_value=MagicMock()),
+        patch(
+            "scarecrow.summarizer.gguf_discovery._discover_gguf", return_value=fake_gguf
+        ),
+        patch("scarecrow.summarizer.backends._generate", side_effect=mock_generate),
+        patch("scarecrow.summarizer.backends._load_model", return_value=MagicMock()),
         # Undo conftest's autouse `_no_summarizer` no-op patch for this test
         # only — we need the real multi-segment summarization path to run.
         patch(

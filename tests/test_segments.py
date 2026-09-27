@@ -150,9 +150,11 @@ def test_precompute_session_degrades_on_transcript_oserror(
     def _raise_oserror(_transcript: Path) -> int:
         raise OSError("simulated transient transcript read failure")
 
-    monkeypatch.setattr(speaker_bootstrap, "_count_segments", _raise_oserror)
+    monkeypatch.setattr(speaker_bootstrap.precompute, "_count_segments", _raise_oserror)
     # Stub diarization so the run terminates deterministically without models.
-    monkeypatch.setattr(speaker_bootstrap, "diarize_session", lambda *a, **k: False)
+    monkeypatch.setattr(
+        speaker_bootstrap.precompute, "diarize_session", lambda *a, **k: False
+    )
 
     with caplog.at_level(logging.WARNING, logger="scarecrow.speaker_bootstrap"):
         # force=True bypasses skip-if-done so the _count_segments call is reached.

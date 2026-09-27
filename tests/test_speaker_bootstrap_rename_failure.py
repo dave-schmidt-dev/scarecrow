@@ -49,7 +49,9 @@ def test_failed_sidecar_rename_survives_precompute_diarize_cleanup(
         real_cleanup(session_dir, renames, protected_names)
 
     monkeypatch.setattr(Path, "replace", fail_this_safety_rename)
-    monkeypatch.setattr(speaker_bootstrap, "_cleanup_new_sidecars", record_cleanup)
+    monkeypatch.setattr(
+        speaker_bootstrap.precompute, "_cleanup_new_sidecars", record_cleanup
+    )
     monkeypatch.setattr(
         scarecrow.diarizer, "_load_pipeline", lambda *args: (object(), "cpu")
     )

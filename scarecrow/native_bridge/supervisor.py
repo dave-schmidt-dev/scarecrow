@@ -1,0 +1,173 @@
+"""BridgeSupervisor worker respawn loop and the process entry point."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import os
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from .framing import DEFAULT_RESTART_LIMIT, DEFAULT_RESTART_WINDOW, default_socket_path
+from .logging_setup import _configure_bridge_logging, _debug_requested, log
+from .server import NativeBridgeServer
+
+
+class BridgeSupervisor:
+    """Bounded child-process supervisor used outside a terminal shell."""
+
+    def __init__(
+        self,
+        command: Sequence[str],
+        *,
+        max_restarts: int = DEFAULT_RESTART_LIMIT,
+        restart_window: float = DEFAULT_RESTART_WINDOW,
+        backoff: float = 0.2,
+        env: Mapping[str, str] | None = None,
+        process_factory: Callable[..., subprocess.Popen[Any]] = subprocess.Popen,
+    ) -> None:
+        if max_restarts < 0:
+            raise ValueError("max_restarts must be non-negative")
+        self.command = list(command)
+        self.max_restarts = max_restarts
+        self.restart_window = max(0.0, restart_window)
+        self.backoff = max(0.0, backoff)
+        self.env = dict(env) if env is not None else None
+        self._process_factory = process_factory
+        self._stop = threading.Event()
+        self.process: subprocess.Popen[Any] | None = None
+        self.restart_count = 0
+
+    def stop(self) -> None:
+        self._stop.set()
+        process = self.process
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=2.0)
+
+    def run(self) -> int:
+        started: list[float] = []
+        while not self._stop.is_set():
+            try:
+                self.process = self._process_factory(
+                    self.command,
+                    env=self.env,
+                    stdin=subprocess.DEVNULL,
+                    close_fds=True,
+                )
+            except OSError:
+                # The command/environment can contain private paths; log only
+                # the bounded lifecycle outcome, never child output or args.
+                result = 127
+                log.warning("bridge worker launch failed exit_status=%d", result)
+            else:
+                result = self.process.wait()
+            if self._stop.is_set() or result == 0:
+                return int(result or 0)
+            log.warning(
+                "bridge worker exited unexpectedly exit_status=%d restart_attempt=%d",
+                result,
+                self.restart_count + 1,
+            )
+            now = time.monotonic()
+            started = [stamp for stamp in started if now - stamp <= self.restart_window]
+            if len(started) >= self.max_restarts:
+                log.error(
+                    "bridge worker restart exhausted exit_status=%d restarts=%d",
+                    result,
+                    self.restart_count,
+                )
+                return int(result)
+            started.append(now)
+            self.restart_count += 1
+            log.warning(
+                "bridge worker restart scheduled attempt=%d", self.restart_count
+            )
+            if self._stop.wait(self.backoff * self.restart_count):
+                return 0
+        return 0
+
+
+def _worker_command(
+    socket_path: Path,
+    *,
+    owner_pids: Sequence[int] = (),
+    owner_token: str | None = None,
+    debug: bool = False,
+) -> list[str]:
+    command = [
+        sys.executable,
+        "-m",
+        "scarecrow.native_bridge",
+        "--worker",
+        "--socket",
+        str(socket_path),
+    ]
+    for pid in owner_pids:
+        command.extend(("--owner-pid", str(pid)))
+    if owner_token:
+        command.extend(("--owner-token", owner_token))
+    if debug:
+        command.append("--debug")
+    return command
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Scarecrow native bridge")
+    parser.add_argument("--socket", type=Path, default=None)
+    parser.add_argument("--worker", action="store_true")
+    parser.add_argument("--max-restarts", type=int, default=DEFAULT_RESTART_LIMIT)
+    parser.add_argument("--owner-pid", action="append", type=int, default=[])
+    parser.add_argument(
+        "--owner-token", default=os.environ.get("SCARECROW_BRIDGE_OWNER_TOKEN")
+    )
+    parser.add_argument("--debug", action="store_true")
+    args = parser.parse_args(argv)
+    debug = _debug_requested(args.debug)
+    _configure_bridge_logging(worker=args.worker, debug=debug)
+    socket_path = args.socket or default_socket_path()
+    owner_pids = list(args.owner_pid)
+    if not owner_pids:
+        with contextlib.suppress(ValueError):
+            owner_pids.append(int(os.environ.get("SCARECROW_BRIDGE_OWNER_PID", "")))
+    if args.worker:
+        server = NativeBridgeServer(
+            socket_path,
+            owner_token=args.owner_token,
+            owner_pids=owner_pids,
+        )
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            return 0
+        finally:
+            server.close()
+        return 0
+    supervisor = BridgeSupervisor(
+        _worker_command(
+            socket_path,
+            owner_pids=[*owner_pids, os.getpid()],
+            owner_token=args.owner_token,
+            debug=debug,
+        ),
+        max_restarts=args.max_restarts,
+        env={
+            **os.environ,
+            "SCARECROW_BRIDGE_SOCKET": str(socket_path),
+            "PYTHONUNBUFFERED": "1",
+        },
+    )
+    try:
+        return supervisor.run()
+    except KeyboardInterrupt:
+        supervisor.stop()
+        return 0

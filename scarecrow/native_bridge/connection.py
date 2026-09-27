@@ -1,0 +1,333 @@
+"""NativeBridgeServer's per-connection serve loop, frame dispatch, and event fan-out."""
+
+from __future__ import annotations
+
+import contextlib
+import socket
+import threading
+from collections.abc import Mapping
+
+from scarecrow.runtime_protocol import (
+    CommandName,
+    EventName,
+    RuntimeEvent,
+)
+
+from .framing import (
+    BRIDGE_PROTOCOL,
+    BRIDGE_VERSION,
+    BridgeProtocolError,
+    _version_from_hello,
+    decode_frame,
+)
+from .logging_setup import log
+from .writer import _SocketWriter
+
+
+class ConnectionMixin:
+    """
+    NativeBridgeServer's per-connection serve loop, frame dispatch, and event fan-out.
+    """
+
+    def serve_forever(self) -> None:
+        self.start()
+        with self._shutdown_condition:
+            self._serving_thread = threading.get_ident()
+        try:
+            while not self._stop.is_set():
+                try:
+                    conn, _ = (
+                        self._server.accept()
+                        if self._server is not None
+                        else (None, None)
+                    )
+                except TimeoutError:
+                    continue
+                except OSError:
+                    if self._stop.is_set():
+                        break
+                    log.exception("bridge accept failed")
+                    continue
+                if conn is None:
+                    continue
+                with self._client_lock:
+                    if self._connection is not None:
+                        conn.close()
+                        continue
+                    self._connection = conn
+                try:
+                    self.serve_connection(conn)
+                finally:
+                    with self._client_lock:
+                        self._connection = None
+        finally:
+            try:
+                self.close()
+            finally:
+                with self._shutdown_condition:
+                    if self._serving_thread == threading.get_ident():
+                        self._serving_thread = None
+
+    def serve_connection(self, conn: socket.socket) -> None:
+        """Serve a connected socket; exposed for socketpair tests."""
+        conn.settimeout(self.handshake_timeout)
+        reader = conn.makefile("rb")
+        writer = _SocketWriter(conn, capacity=self.outbound_capacity)
+        try:
+            with self._shutdown_condition:
+                if self._stop.is_set():
+                    raise OSError("bridge shutdown is already in progress")
+                self._writer = writer
+            # Start before the handshake so a protocol error can still be
+            # returned as a framed response before the connection closes.
+            writer.start()
+            hello = self._read(reader)
+            version = _version_from_hello(hello)
+            if (
+                self.owner_token is not None
+                and hello.get("owner_token") != self.owner_token
+            ):
+                raise BridgeProtocolError("bridge ownership mismatch")
+            self._version = version
+            acknowledgement: dict[str, object] = {
+                "protocol": BRIDGE_PROTOCOL,
+                "version": version,
+                "type": "hello_ack",
+                "capabilities": [
+                    "commands",
+                    "events",
+                    "decisions",
+                    "audio_controls",
+                    "input_devices",
+                    "processing_recovery",
+                    "meters",
+                    "transcripts",
+                    "quick_stop",
+                    "speaker_recall",
+                ],
+            }
+            if self.owner_token is not None:
+                acknowledgement["owner_token"] = self.owner_token
+            writer.send(acknowledgement)
+            buffered_decisions = self._send_pending_events()
+            self.runtime.replay_pending_decisions(skip_ids=buffered_decisions)
+            self.runtime.start_pending_postprocessing()
+            conn.settimeout(self.idle_timeout)
+            while not self._stop.is_set():
+                try:
+                    frame = self._read(reader)
+                except TimeoutError:
+                    self.runtime.emit_status(
+                        "bridge client heartbeat timeout", warning=True
+                    )
+                    break
+                if frame is None:
+                    break
+                if not self._handle_frame(frame):
+                    break
+        except (BridgeProtocolError, OSError) as exc:
+            self._safe_send(
+                {
+                    "protocol": BRIDGE_PROTOCOL,
+                    "version": self._version or BRIDGE_VERSION,
+                    "type": "error",
+                    "error": str(exc),
+                }
+            )
+        finally:
+            with contextlib.suppress(OSError):
+                reader.close()
+            writer.close()
+            with self._shutdown_condition:
+                if self._writer is writer:
+                    self._writer = None
+            with contextlib.suppress(OSError):
+                conn.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                conn.close()
+
+    def _read(self, reader) -> dict[str, object] | None:
+        line = reader.readline(self.max_frame_bytes + 1)
+        if not line:
+            return None
+        if not line.endswith(b"\n"):
+            raise BridgeProtocolError("unterminated frame")
+        return decode_frame(line, max_bytes=self.max_frame_bytes)
+
+    def _handle_frame(self, frame: Mapping[str, object]) -> bool:
+        frame_type = frame.get("type", frame.get("kind"))
+        if frame_type in {"ping", "heartbeat"}:
+            request_id = frame.get("request_id", frame.get("id"))
+            self._safe_send(
+                {
+                    "protocol": BRIDGE_PROTOCOL,
+                    "version": self._version or BRIDGE_VERSION,
+                    "type": "pong",
+                    "request_id": request_id,
+                    "state": self.runtime.state.value,
+                }
+            )
+            return True
+        if frame_type in {"command", "request"}:
+            command = frame.get("command", frame.get("name"))
+            if self._stop_finalizing.is_set():
+                self._send_stop_busy(frame)
+                return True
+            if command in {
+                CommandName.STOP.value,
+                CommandName.STOP_WITHOUT_SUMMARY.value,
+            }:
+                writer = self._writer
+                if writer is not None:
+                    self._stop_finalizing.set()
+                    threading.Thread(
+                        target=self._finalize_stop,
+                        args=(dict(frame), writer),
+                        name="scarecrow-bridge-stop",
+                        daemon=True,
+                    ).start()
+                return True
+            dispatch_operation = getattr(self.runtime, "dispatch_operation", None)
+            if callable(dispatch_operation) and command not in {
+                CommandName.STATUS.value,
+                CommandName.HEARTBEAT.value,
+            }:
+                dispatch_operation(
+                    frame,
+                    on_complete=lambda outcome: self._send_operation_outcome(outcome),
+                )
+            else:
+                response = self.runtime.dispatch(frame)
+                self._safe_send({"protocol": BRIDGE_PROTOCOL, **response.to_message()})
+                if response.ok and command == CommandName.SHUTDOWN.value:
+                    self._stop.set()
+            return True
+        if frame_type == "decision":
+            if self._stop_finalizing.is_set():
+                self._send_stop_busy(frame, CommandName.DECISION.value)
+                return True
+            body = dict(frame)
+            body["command"] = CommandName.DECISION.value
+            body["payload"] = (
+                dict(frame.get("payload", {}))
+                if isinstance(frame.get("payload", {}), Mapping)
+                else {}
+            )
+            for key in ("request_id", "id", "kind", "value", "accepted", "note"):
+                if key in frame and key not in body["payload"]:
+                    body["payload"][key] = frame[key]
+            response = self.runtime.dispatch(body)
+            self._safe_send({"protocol": BRIDGE_PROTOCOL, **response.to_message()})
+            if response.ok:
+                self.runtime.start_pending_postprocessing()
+            return True
+        self._safe_send(
+            {
+                "protocol": BRIDGE_PROTOCOL,
+                "version": self._version or BRIDGE_VERSION,
+                "type": "error",
+                "error": f"unknown frame type: {frame_type!r}",
+            }
+        )
+        return False
+
+    def _send_stop_busy(
+        self, frame: Mapping[str, object], command: str | None = None
+    ) -> None:
+        """Reject command concurrency while durable Stop closure is running.
+
+        A refusal carries no payload, so a client cannot recognise it by shape
+        the way it recognises a device list or an annotation snapshot.  Name
+        the command it answers, exactly as :meth:`RuntimeResponse.to_message`
+        does for every routed reply.
+        """
+        request_id = frame.get("request_id", frame.get("id", ""))
+        if command is None:
+            raw = frame.get("command", frame.get("name", ""))
+            command = raw.strip()[:64] if isinstance(raw, str) else ""
+        self._safe_send(
+            {
+                "protocol": BRIDGE_PROTOCOL,
+                "version": self._version or BRIDGE_VERSION,
+                "type": "response",
+                "command": command,
+                "request_id": str(request_id),
+                "ok": False,
+                "state": self.runtime.state.value,
+                "payload": {},
+                "error_code": "busy",
+                "error": "stop finalization is in progress",
+            }
+        )
+
+    def _send_operation_outcome(self, outcome) -> None:
+        """Queue one asynchronous lifecycle response without blocking reader I/O."""
+        response = getattr(outcome, "response", None)
+        if response is not None and hasattr(response, "to_message"):
+            self._safe_send({"protocol": BRIDGE_PROTOCOL, **response.to_message()})
+            if (
+                getattr(response, "ok", False)
+                and response.command == CommandName.SHUTDOWN.value
+            ):
+                self._stop.set()
+            return
+        self._safe_send(
+            {
+                "protocol": BRIDGE_PROTOCOL,
+                "version": self._version or BRIDGE_VERSION,
+                "type": "response",
+                "request_id": getattr(outcome, "operation_id", ""),
+                "command": getattr(getattr(outcome, "kind", None), "value", ""),
+                "ok": False,
+                "state": self.runtime.state.value,
+                "payload": {},
+                "error_code": (
+                    "busy"
+                    if getattr(outcome, "error_code", None) == "busy"
+                    else "shutting_down"
+                    if getattr(outcome, "error_code", None) == "closed"
+                    else "timeout"
+                    if getattr(outcome, "quarantined", False)
+                    else "capture_failure"
+                ),
+                "error": getattr(outcome, "error", None) or "operation failed",
+            }
+        )
+
+    def _finalize_stop(
+        self, frame: Mapping[str, object], writer: _SocketWriter
+    ) -> None:
+        """Close capture away from the reader, then queue its durable response."""
+        try:
+            response = self.runtime.dispatch(frame)
+            queued = writer.send({"protocol": BRIDGE_PROTOCOL, **response.to_message()})
+            if response.ok and queued:
+                self.runtime.start_pending_postprocessing()
+        finally:
+            self._stop_finalizing.clear()
+
+    def _on_runtime_event(self, event: RuntimeEvent) -> None:
+        with self._shutdown_condition:
+            writer = self._writer
+        if writer is None:
+            return
+        writer.send(
+            {"protocol": BRIDGE_PROTOCOL, **event.to_message()},
+            event_name=event.name.value,
+        )
+
+    def _send_pending_events(self) -> set[str]:
+        decision_ids: set[str] = set()
+        for event in self.runtime.drain_events():
+            if event.name is EventName.DECISION_REQUEST:
+                request_id = event.payload.get("request_id")
+                if isinstance(request_id, str):
+                    decision_ids.add(request_id)
+            self._on_runtime_event(event)
+        return decision_ids
+
+    def _safe_send(self, message: Mapping[str, object]) -> None:
+        with self._shutdown_condition:
+            writer = self._writer
+        if writer is not None:
+            writer.send(message)

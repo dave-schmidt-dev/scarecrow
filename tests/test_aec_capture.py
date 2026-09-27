@@ -138,10 +138,12 @@ def aec_env(monkeypatch: pytest.MonkeyPatch):
         created.append(mic_uid)
         return handle
 
-    monkeypatch.setattr("scarecrow.aec_capture.create_mic_tap_aggregate", _create)
+    monkeypatch.setattr(
+        "scarecrow.aec_capture.capture.create_mic_tap_aggregate", _create
+    )
     destroyed: list[MicTapHandle] = []
     monkeypatch.setattr(
-        "scarecrow.aec_capture.destroy_mic_tap_aggregate",
+        "scarecrow.aec_capture.capture.destroy_mic_tap_aggregate",
         lambda h: destroyed.append(h),
     )
 
@@ -746,7 +748,7 @@ def test_aggregate_none_degrades_gracefully(
     aec_env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
-        "scarecrow.aec_capture.create_mic_tap_aggregate", lambda mic_uid: None
+        "scarecrow.aec_capture.capture.create_mic_tap_aggregate", lambda mic_uid: None
     )
     cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
 
@@ -786,7 +788,9 @@ def test_stream_start_failure_falls_back(aec_env) -> None:
 
 def test_capture_hook_noop_when_disabled(aec_env, tmp_path, monkeypatch) -> None:
     """Flag off (default): no corpus thread/queue, nothing written."""
-    monkeypatch.setattr("scarecrow.aec_capture._corpus_sink_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        "scarecrow.aec_capture.corpus._corpus_sink_dir", lambda: tmp_path
+    )
     cfg = Config(SAMPLE_RATE=16000)
     assert cfg.AEC_CAPTURE_CORPUS is False
     cap = EchoCancelledCapture(cfg=cfg)
@@ -809,7 +813,9 @@ def test_capture_hook_writer_on_own_thread_when_enabled(
     aec_env, tmp_path, monkeypatch
 ) -> None:
     """Flag on: writer runs on its own thread and a frame reaches the sink."""
-    monkeypatch.setattr("scarecrow.aec_capture._corpus_sink_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        "scarecrow.aec_capture.corpus._corpus_sink_dir", lambda: tmp_path
+    )
     cfg = Config(SAMPLE_RATE=16000, AEC_CAPTURE_CORPUS=True)
     cap = EchoCancelledCapture(cfg=cfg)
 
@@ -910,7 +916,9 @@ def test_capture_hook_start_failure_releases_resources(
         blocker.write_text("not a directory")
         return blocker / "aec-corpus"
 
-    monkeypatch.setattr("scarecrow.aec_capture._corpus_sink_dir", _unwritable_sink_dir)
+    monkeypatch.setattr(
+        "scarecrow.aec_capture.corpus._corpus_sink_dir", _unwritable_sink_dir
+    )
     cfg = Config(SAMPLE_RATE=16000, AEC_CAPTURE_CORPUS=True)
     cap = EchoCancelledCapture(cfg=cfg)
 
@@ -943,7 +951,9 @@ def test_capture_hook_write_failure_is_surfaced_and_non_fatal(
     WARNING and disable ONLY the corpus hook -- never raise into AEC
     processing (INV-6).
     """
-    monkeypatch.setattr("scarecrow.aec_capture._corpus_sink_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        "scarecrow.aec_capture.corpus._corpus_sink_dir", lambda: tmp_path
+    )
 
     class _FailingWaveFile:
         """Minimal ``wave.open()`` stand-in whose ``writeframes`` always
@@ -964,7 +974,7 @@ def test_capture_hook_write_failure_is_surfaced_and_non_fatal(
             return False
 
     monkeypatch.setattr(
-        "scarecrow.aec_capture.wave.open", lambda *a, **k: _FailingWaveFile()
+        "scarecrow.aec_capture.corpus.wave.open", lambda *a, **k: _FailingWaveFile()
     )
 
     cfg = Config(SAMPLE_RATE=16000, AEC_CAPTURE_CORPUS=True)

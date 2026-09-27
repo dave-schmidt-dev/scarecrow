@@ -223,7 +223,7 @@ def test_refine_tasks_with_feedback_injects_permanent_context(
         encoding="utf-8",
     )
     monkeypatch.setattr(
-        "scarecrow.summarizer._permanent_context_path", lambda: permanent_file
+        "scarecrow.summarizer.prompts._permanent_context_path", lambda: permanent_file
     )
 
     captured_system_prompts: list[str] = []

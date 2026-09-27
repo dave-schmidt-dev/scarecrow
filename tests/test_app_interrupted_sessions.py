@@ -174,7 +174,7 @@ def test_session_is_live_true_when_pid_owned_by_another_user(tmp_path: Path) -> 
     sess = _session_dir(tmp_path, "2026-08-14_10-00-00")
     _write_marker(sess, pid=_DEAD_PID, phase=PHASE_SUMMARIZE)
 
-    with patch("scarecrow.session.os.kill", side_effect=PermissionError):
+    with patch("scarecrow.session.audio_layout.os.kill", side_effect=PermissionError):
         assert session_is_live(sess) is True
         assert find_interrupted_sessions(tmp_path) == []
 

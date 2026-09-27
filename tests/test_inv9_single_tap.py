@@ -153,9 +153,9 @@ def test_legacy_stereo_and_aggregate_mono_archives_remain_consumable(
         def wait(self) -> None:
             return None
 
-    monkeypatch.setattr(speaker_bootstrap.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(speaker_bootstrap.playback.shutil, "which", lambda _name: None)
     monkeypatch.setattr(
-        speaker_bootstrap.subprocess,
+        speaker_bootstrap.playback.subprocess,
         "Popen",
         lambda *_args, **_kwargs: _CompletedProcess(),
     )

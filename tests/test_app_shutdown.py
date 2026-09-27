@@ -425,7 +425,7 @@ def test_cleanup_after_exit_step_order_and_no_swallowed_errors(tmp_path: Path) -
     with contextlib.ExitStack() as stack:
         for patcher in patches:
             stack.enter_context(patcher)
-        mock_log = stack.enter_context(patch("scarecrow.app.log"))
+        mock_log = stack.enter_context(patch("scarecrow.app.state.log"))
         app.cleanup_after_exit()
 
     assert order == step_names, (

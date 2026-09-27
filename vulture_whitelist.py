@@ -14,7 +14,7 @@ from scarecrow.diarizer import (
 from scarecrow.recorder import AudioRecorder
 from scarecrow.session import segment_wav_is_incomplete
 
-# scarecrow/speaker_bootstrap.py — Phase 3 + Phase 4a + Phase 4b public surface
+# scarecrow/speaker_bootstrap/ — Phase 3 + Phase 4a + Phase 4b public surface
 from scarecrow.speaker_bootstrap import (
     CalibrationReport,
     LabelResult,
@@ -31,7 +31,7 @@ from scarecrow.speaker_bootstrap import (
     run_calibration,
 )
 
-# scarecrow/speaker_library.py — consumed by speaker_bootstrap (Phases 3-5)
+# scarecrow/speaker_library/ — consumed by speaker_bootstrap (Phases 3-5)
 from scarecrow.speaker_library import AdmitResult, SampleMeta, SpeakerLibrary
 from scarecrow.speaker_review import prompt_for_speaker_review
 from scarecrow.sys_audio import SystemAudioCapture, find_system_audio_device

@@ -1,0 +1,77 @@
+"""
+Executor/future ledger (BatchJobLedger) plus the module logger and slow-operation
+diagnostic thresholds shared by the coordinator's shutdown and callback mixins.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections.abc import Iterable
+from concurrent.futures import Future, ThreadPoolExecutor
+
+
+class BatchJobLedger:
+    """Own the temporary executor/future graph behind ``BatchCoordinator``."""
+
+    def __init__(self) -> None:
+        self.executor: ThreadPoolExecutor | None = None
+        self.futures: set[Future] = set()
+        self.meta: dict[Future, tuple[str, int]] = {}
+        self.current: dict[str, Future | None] = {"mic": None, "sys": None}
+        self.queues: dict[str, list[Future]] = {"mic": [], "sys": []}
+        self.lock = threading.Lock()
+
+    def ensure_executor(self) -> ThreadPoolExecutor:
+        if self.executor is None:
+            self.executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="batch-transcribe",
+            )
+        return self.executor
+
+    def track(self, future: Future, source: str, elapsed: int) -> None:
+        self.futures.add(future)
+        self.meta[future] = (source, elapsed)
+
+    def source_future(self, source: str) -> Future | None:
+        return self.current[source]
+
+    def set_source_future(self, source: str, future: Future | None) -> None:
+        self.current[source] = future
+
+    def source_queue(self, source: str) -> list[Future]:
+        return self.queues[source]
+
+    def discard(self, future: Future) -> None:
+        self.futures.discard(future)
+        self.meta.pop(future, None)
+
+    def clear(self) -> None:
+        self.futures.clear()
+        self.meta.clear()
+        self.queues["mic"].clear()
+        self.queues["sys"].clear()
+
+    def close(self, *, wait: bool, cancel_futures: bool = True) -> None:
+        if self.executor is not None:
+            self.executor.shutdown(wait=wait, cancel_futures=cancel_futures)
+        self.executor = None
+        self.queues["mic"].clear()
+        self.queues["sys"].clear()
+
+    def ordered_futures(self) -> list[Future]:
+        futures = list(self.meta)
+        futures.extend(f for f in self.futures if f not in self.meta)
+        futures.sort(key=lambda future: self.meta.get(future, ("mic", 0))[1])
+        return futures
+
+    def snapshot(self) -> Iterable[Future]:
+        return tuple(self.futures)
+
+
+log = logging.getLogger("scarecrow.batch_jobs")
+
+_SLOW_CAPTURE_SUBMIT = 1.0
+_SLOW_STT_QUEUE = 0.5
+_SLOW_RESULT_DELIVERY = 0.25

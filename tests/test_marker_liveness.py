@@ -157,6 +157,6 @@ def test_create_time_unreadable_fail_safes_to_live(tmp_path: Path) -> None:
         sess,
         {"pid": os.getpid(), "create_time": psutil.Process().create_time()},
     )
-    with patch("scarecrow.session.psutil.Process") as mock_proc:
+    with patch("scarecrow.session.active_marker.psutil.Process") as mock_proc:
         mock_proc.side_effect = psutil.AccessDenied(os.getpid())
         assert session_is_live(sess) is True

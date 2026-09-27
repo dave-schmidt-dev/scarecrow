@@ -1,0 +1,216 @@
+"""AEC dead-tap detection and tiered recovery."""
+
+from __future__ import annotations
+
+import contextlib
+import time
+
+from scarecrow.aec_recovery import (
+    AECObservation,
+    AECRecoveryDecision,
+    AECRecoveryOutcome,
+)
+from scarecrow.capture_aec import AECReplacementTransaction, prepare_aec_replacement
+from scarecrow.capture_lifecycle import OperationKind, OperationToken
+from scarecrow.capture_resources import ResourceState
+
+from .primitives import log
+
+
+class AecRecoveryMixin:
+    """AEC dead-tap detection and tiered recovery."""
+
+    def recover_aec_if_dead(self) -> bool:
+        """Two-tier AEC recovery, at parity with ``ScarecrowApp``.
+
+        Until TASKS.md row 0a this method gave up on its first dead-AEC
+        observation, so the Mac app degraded permanently to the raw mic where
+        the TUI would have recovered on identical hardware. The decision now
+        lives in ``scarecrow.aec_recovery``; only the effects are here.
+
+        Tier 1 reopens the AEC's own stream against the aggregate that already
+        exists. Tier 2 replaces the instance, transferring that same live
+        handle. Neither creates an aggregate while the raw recorder is open —
+        that is the reverted ``sd._terminate``/``sd._initialize`` regression
+        guarded by ``scripts/repro_25_raw_mic_dies_on_aec_tier2_reinit.py``.
+
+        Returns True when this tick actually touched a capture.
+        """
+        token = self.current_operation_token
+        with self._lock:
+            if not self._recording or self._paused or self._mic_muted:
+                return False
+            aec = self._aec_capture
+            obs = AECObservation(
+                now=self._monotonic(),
+                aec_present=aec is not None,
+                aec_alive=bool(getattr(aec, "is_alive", False)),
+                aec_has_callback=bool(getattr(aec, "has_received_callback", False)),
+                # EchoCancelledCapture has no start clock of its own, and
+                # this stamp is the only one resume() and tier 1 re-arm.
+                aec_started_at=self._aec_liveness_started_at,
+                raw_healthy=self._raw_mic_healthy is True,
+                raw_unsettled=self._raw_mic_healthy is False,
+            )
+        outcome = self._aec_policy.evaluate(obs)
+        self._log_aec_outcome(outcome, obs)
+        if outcome.warning is not None:
+            self._runtime_status(outcome.warning, warning=True)
+        if outcome.decision is AECRecoveryDecision.NONE:
+            return False
+        if token is not None:
+            return self._recover_aec_admitted(token, aec, obs, outcome.decision)
+        if self._runtime is None:
+            raise RuntimeError("AEC recovery requires lifecycle admission")
+        handle = self._runtime.dispatch_capture_operation(
+            OperationKind.AEC_REPLACEMENT,
+            lambda admitted: self._recover_aec_admitted(
+                admitted, aec, obs, outcome.decision
+            ),
+            operation_id=f"aec-recovery-{time.monotonic_ns()}",
+            metadata={"decision": outcome.decision.value},
+        )
+        with contextlib.suppress(Exception):
+            outcome = handle.wait(timeout=32.0)
+            return bool(outcome.ok and outcome.result)
+        return False
+
+    def _recover_aec_admitted(
+        self,
+        token: OperationToken,
+        aec: object | None,
+        obs: AECObservation,
+        decision: AECRecoveryDecision,
+    ) -> bool:
+        """Apply one previously-admitted AEC recovery effect."""
+        if decision is AECRecoveryDecision.TIER1_RESTART:
+            return self._aec_tier1_restart(aec, obs, token=token)
+        if decision is AECRecoveryDecision.TIER2_REPLACE:
+            return self._aec_tier2_replace(token=token)
+        return False
+
+    def _log_aec_outcome(
+        self, outcome: AECRecoveryOutcome, obs: AECObservation
+    ) -> None:
+        """Emit the watchdog lines the attended ``--debug`` gate reads.
+
+        Same schema as the TUI's, so one analyzer covers both owners.
+        """
+        if outcome.alive_flipped:
+            log.debug(
+                "watchdog tag=aec event=alive_flip from=%s to=%s t=%.3f",
+                outcome.alive_flipped_from,
+                outcome.alive_flipped_to,
+                obs.now,
+            )
+        if outcome.decision is not AECRecoveryDecision.NONE:
+            log.debug(
+                "watchdog tag=aec event=%s t=%.3f",
+                outcome.decision.value,
+                obs.now,
+            )
+
+    def _aec_tier1_restart(
+        self,
+        aec: object | None,
+        obs: AECObservation,
+        *,
+        token: OperationToken | None = None,
+    ) -> bool:
+        """Reopen the existing capture's stream; fall through to tier 2."""
+        log.debug("watchdog tag=aec event=restart_call t=%.3f", obs.now)
+        try:
+            aec.restart_stream()
+        except Exception:
+            log.exception(
+                "AEC tier-1 restart_stream failed — falling back to an AEC replacement"
+            )
+            outcome = self._aec_policy.after_tier1_failure(obs)
+            self._log_aec_outcome(outcome, obs)
+            if outcome.warning is not None:
+                self._runtime_status(outcome.warning, warning=True)
+            if outcome.decision is AECRecoveryDecision.TIER2_REPLACE:
+                return self._aec_tier2_replace(token=token)
+            return False
+        self._aec_policy.note_tier1_restarted()
+        with self._lock:
+            # The reopened stream is entitled to its own cold-start allowance;
+            # without this re-stamp the next tick judges it against the dead
+            # instance's age and restarts it again immediately.
+            self._aec_liveness_started_at = self._monotonic()
+        return True
+
+    def _aec_tier2_replace(self, *, token: OperationToken | None = None) -> bool:
+        """Replace the AEC instance inside an admitted lifecycle operation."""
+        if token is None:
+            if self._runtime is None:
+                raise RuntimeError("AEC replacement requires lifecycle admission")
+            handle = self._runtime.dispatch_capture_operation(
+                OperationKind.AEC_REPLACEMENT,
+                lambda admitted: self._aec_tier2_replace(token=admitted),
+                operation_id=f"aec-replacement-{time.monotonic_ns()}",
+            )
+            with contextlib.suppress(Exception):
+                outcome = handle.wait(timeout=32.0)
+                return bool(outcome.ok and outcome.result)
+            return False
+        with self._lock:
+            old_aec = self._aec_capture
+            mic_muted = self._mic_muted
+            # Fall back to raw for the replacement window: _stt_source must
+            # never hand a half-torn-down capture to the batcher.
+            self._aec_capture = None
+            self._sync_resource_projection(state=ResourceState.LIVE)
+        transaction = AECReplacementTransaction(
+            prepare=lambda: self._build_fresh_aec(old_aec, mic_muted=mic_muted)
+        )
+        fresh = None
+        retryable = False
+        try:
+            fresh = transaction.prepare()
+            if fresh is not None:
+                active = self._runtime.lifecycle.active if self._runtime else None
+                if active is None or active.token.operation_id != token.operation_id:
+                    raise RuntimeError("stale AEC replacement result")
+                transaction.commit()
+        except Exception:
+            # Not abandonment: a later tick retries once the tier-2 backoff
+            # elapses, and the give-up counter already advanced at dispatch,
+            # so MAX_REBUILD_ATTEMPTS still bounds the retries.
+            retryable = True
+            log.exception("AEC tier-2 replacement failed — remaining on raw mic")
+            transaction.rollback()
+            fresh = None
+        finally:
+            with self._lock:
+                if fresh is not None:
+                    self._aec_capture = fresh
+                    self._aec_liveness_started_at = self._monotonic()
+                    self._sync_resource_projection(state=ResourceState.LIVE)
+        if fresh is None:
+            if not retryable:
+                # The aggregate is gone; no later attempt can rebuild on it.
+                self._runtime_status(
+                    self._aec_policy.note_tier2_unavailable(), warning=True
+                )
+            return False
+        # A fresh instance inherits no alive run, so it cannot clear the
+        # give-up budget on its very first alive tick.
+        self._aec_policy.note_fresh_capture()
+        return True
+
+    def _build_fresh_aec(self, old_aec: object, *, mic_muted: bool) -> object | None:
+        """Transfer the live aggregate handle into a brand-new AEC instance.
+
+        A new object, not stop()/start(): the resampler carriers and AEC3
+        adaptive-filter state are stale for a reopened device. Mirrors
+        ``ScarecrowApp._build_fresh_aec(reuse_old_handle=True)``, but builds
+        through ``_make_aec`` so an injected factory still applies. Returning
+        None means stay degraded — never create a second aggregate here.
+        """
+        prepared = prepare_aec_replacement(
+            old_aec,
+            self._make_aec,
+            mic_muted=mic_muted,
+        )
+        return None if prepared is None else prepared.capture

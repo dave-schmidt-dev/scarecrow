@@ -1,0 +1,211 @@
+"""EchoCancelledCapture's audio callback and AEC processing loop."""
+
+from __future__ import annotations
+
+import contextlib
+import queue
+import time
+
+import numpy as np
+
+from scarecrow.audio_util import frame_rms
+
+from .constants import APM_SAMPLE_RATE, FRAME_SAMPLES, log
+
+
+class ProcessingMixin:
+    """EchoCancelledCapture's audio callback and AEC processing loop."""
+
+    def _stop_processing_thread(self) -> None:
+        if self._queue is not None:
+            with contextlib.suppress(Exception):
+                self._queue.put_nowait(None)
+        if self._processing_thread is not None:
+            self._processing_thread.join(timeout=2.0)
+            self._processing_thread = None
+        self._queue = None
+
+        # Mirrors the aec-processing teardown above -- no-op (both already
+        # None) when AEC_CAPTURE_CORPUS was never on for this session.
+        if self._corpus_queue is not None:
+            with contextlib.suppress(Exception):
+                self._corpus_queue.put_nowait(None)
+        if self._corpus_thread is not None:
+            self._corpus_thread.join(timeout=2.0)
+            self._corpus_thread = None
+        self._corpus_queue = None
+
+    # -- capture path ------------------------------------------------------
+
+    def _callback(self, indata: np.ndarray, _frames: int, _time, status) -> None:
+        """PortAudio callback — must stay fast, no DSP here."""
+        try:
+            self._callback_inner(indata, status)
+        except Exception:
+            log.exception("Unexpected error in AEC audio callback")
+
+    def _callback_inner(self, indata: np.ndarray, status) -> None:
+        self._last_callback_time = time.monotonic()
+        self._first_callback_received = True
+        if status:
+            log.warning("AEC aggregate stream status: %s", status)
+
+        with self._lock:
+            mic_paused = self._mic_paused
+            far_paused = self._far_paused
+        if mic_paused and far_paused:
+            return
+
+        mic_channels = self._mic_channels
+        far_block = np.ascontiguousarray(
+            indata[:, mic_channels:].mean(axis=1), dtype=np.float32
+        )
+        if not far_paused:
+            self._tee_far_frames(far_block)
+        if far_paused:
+            far_block = np.zeros_like(far_block)
+        if not mic_paused:
+            mic_block = np.ascontiguousarray(
+                indata[:, :mic_channels].mean(axis=1), dtype=np.float32
+            )
+        else:
+            # Keep the near stream frame-for-frame with the live far stream
+            # while muted.  An empty near block lets the far resampler/carry
+            # run ahead, so the first unmuted block is paired with stale
+            # system audio and AEC can feed that audio into the mic lane.
+            mic_block = np.zeros_like(far_block)
+        if self._queue is not None and (not mic_paused or not far_paused):
+            with contextlib.suppress(queue.Full):
+                # Carry the pause bit through the queue: the processing thread
+                # may observe a later resume before this callback's block is
+                # processed, but muted output must never enter the STT buffer.
+                self._queue.put_nowait((mic_block, far_block, mic_paused))
+
+    def _tee_far_frames(self, far_block: np.ndarray) -> None:
+        """Hand raw far frames to the holder's current sink without waiting.
+
+        Delivery goes through ``holder.deliver`` rather than a read-then-call
+        on ``holder.target``: the read and the call must not be separable by a
+        rotation swap, or the frame lands in neither segment (see
+        ``FarFrameSinkHolder``). Uncontended in the common case -- only a live
+        rotation makes this wait, and only for one hand-off.
+        """
+        holder = self._far_sink_holder
+        if holder is None:
+            return
+        try:
+            delivered = holder.deliver(far_block)
+        except Exception:
+            log.exception("AEC far-frame tee failed (INV-6)")
+            return
+        if not delivered and holder.required and not self._far_sink_warned:
+            self._far_sink_warned = True
+            log.error("AEC far-frame tee has no active system-audio sink (INV-6)")
+
+    def _processing_loop(self) -> None:
+        q = self._queue
+        if q is None:
+            return
+        while True:
+            item = q.get()
+            try:
+                if item is None:
+                    break
+                self._process_pair(*item)
+            except Exception:
+                log.exception("AEC processing loop error")
+            finally:
+                q.task_done()
+
+    def _process_pair(
+        self,
+        mic_block: np.ndarray,
+        far_block: np.ndarray,
+        mic_paused: bool = False,
+    ) -> None:
+        near_16k = self._near_resampler.push(mic_block)
+        far_16k = self._far_resampler.push(far_block)
+        self._near_carry = np.concatenate([self._near_carry, near_16k])
+        self._far_carry = np.concatenate([self._far_carry, far_16k])
+
+        n_frames = min(len(self._near_carry), len(self._far_carry)) // FRAME_SAMPLES
+        for i in range(n_frames):
+            s = i * FRAME_SAMPLES
+            e = s + FRAME_SAMPLES
+            near_chunk = self._near_carry[s:e]
+            far_chunk = self._far_carry[s:e]
+            # 10ms guard: a non-exact-FRAME_SAMPLES AudioFrame is a Rust
+            # SIGABRT (aec3_ceiling.py's module docstring), not a catchable
+            # exception -- the slicing above guarantees exact-length frames,
+            # this is defense-in-depth against a future refactor breaking that.
+            if len(near_chunk) != FRAME_SAMPLES or len(far_chunk) != FRAME_SAMPLES:
+                raise RuntimeError(
+                    f"AEC frame guard violated: near={len(near_chunk)} "
+                    f"far={len(far_chunk)}, expected {FRAME_SAMPLES} samples "
+                    "each -- refusing to risk an APM SIGABRT"
+                )
+            self._process_frame(near_chunk, far_chunk, retain_output=not mic_paused)
+
+        used = n_frames * FRAME_SAMPLES
+        self._near_carry = self._near_carry[used:]
+        self._far_carry = self._far_carry[used:]
+
+    def _process_frame(
+        self,
+        near_f32: np.ndarray,
+        far_f32: np.ndarray,
+        *,
+        retain_output: bool = True,
+    ) -> None:
+        near_i16 = np.clip(near_f32 * 32767.0, -32768, 32767).astype(np.int16)
+        far_i16 = np.clip(far_f32 * 32767.0, -32768, 32767).astype(np.int16)
+
+        far_frame = self._rtc.AudioFrame(
+            far_i16.tobytes(), APM_SAMPLE_RATE, 1, FRAME_SAMPLES
+        )
+        near_frame = self._rtc.AudioFrame(
+            near_i16.tobytes(), APM_SAMPLE_RATE, 1, FRAME_SAMPLES
+        )
+        # far (reverse/reference stream) BEFORE near -- proven order in
+        # benchmarks/aec_spike/aec3_ceiling.py's _run_apm.
+        self._apm.process_reverse_stream(far_frame)
+        self._apm.process_stream(near_frame)
+
+        # The muted near frames above are still consumed by AEC so its
+        # reference stream remains aligned, but they are never admitted to
+        # the transcription buffer or optional corpus sink.
+        if not retain_output:
+            return
+
+        cleaned_i16 = np.frombuffer(near_frame.data, dtype=np.int16)
+        cleaned_f32 = cleaned_i16.astype(np.float32) / 32768.0
+
+        # RMS from the pre-gain cleaned signal, mirroring AudioRecorder's
+        # pre-gain RMS convention (recorder.py's _callback_inner), then
+        # discounted by the far-end level so residual speaker bleed does not
+        # score as speech (row 0t). With no far signal (no system audio)
+        # this is exactly the cleaned RMS.
+        rms = self._residual.near_energy(frame_rms(cleaned_f32), frame_rms(far_f32))
+
+        # cfg.MIC_GAIN applied exactly as the recorder applies it (PM-8),
+        # adapted to this path's float32 domain (recorder gains in int16).
+        gain = self._cfg.MIC_GAIN
+        if gain != 1.0:
+            gained = np.clip(cleaned_f32 * gain, -1.0, 1.0).astype(np.float32)
+        else:
+            gained = cleaned_f32
+
+        # Opt-in post-AEC corpus capture (Config.AEC_CAPTURE_CORPUS, task
+        # A.2): non-blocking hand-off to the dedicated aec-corpus-writer
+        # thread -- .copy() because `gained` may alias a reused frame
+        # buffer. A full queue (task A.4) drops the OLDEST pending frame
+        # rather than the newest -- see _handle_corpus_queue_full -- and
+        # this never blocks / never raises into this (aec-processing)
+        # thread (INV-6).
+        if self._corpus_queue is not None:
+            try:
+                self._corpus_queue.put_nowait(gained.copy())
+            except queue.Full:
+                self._handle_corpus_queue_full(gained)
+
+        self._buffer.append(gained, rms)

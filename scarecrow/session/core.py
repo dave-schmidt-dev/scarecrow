@@ -1,0 +1,236 @@
+"""
+The composed Session class: construction/lifecycle (__init__, open_existing), path
+properties, transcript append/flush, segment/end markers, and finalize.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import threading
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from . import audio_layout
+from .active_marker import (
+    SessionMarkerMixin,
+    _atomic_active_marker,
+    _this_process_create_time,
+)
+from .audio_compression import AudioCompressionMixin
+from .audio_layout import log, resolve_audio_path
+from .rename import RenameMixin
+
+if TYPE_CHECKING:
+    from scarecrow.config import Config
+
+
+class Session(SessionMarkerMixin, RenameMixin, AudioCompressionMixin):
+    """Manages a recording session's files."""
+
+    def __init__(
+        self,
+        base_dir: Path | None = None,
+        *,
+        cfg: Config | None = None,
+        name: str | None = None,
+    ) -> None:
+        if base_dir is None:
+            if cfg is not None:
+                base_dir = cfg.DEFAULT_RECORDINGS_DIR
+            else:
+                base_dir = Path("recordings")
+
+        # ``now`` remains the real creation moment, used below for the
+        # session_start event + active-marker timestamps (audit records of when
+        # the session was actually created).
+        now = audio_layout.datetime.now()
+        # Single source of truth for the session's directory *name*. The caller
+        # (``ScarecrowApp`` via ``__main__``) generates the launch timestamp
+        # ONCE and threads it in as ``name`` so the startup banner's advertised
+        # path matches the directory actually created here. Without a shared
+        # value the banner computes its own ``datetime.now()`` and this __init__
+        # computes another, so the two race across a second boundary and the
+        # banner advertises a path that never gets made. ``name=None`` (the
+        # default, e.g. tests / direct construction) preserves the original
+        # behavior of stamping the creation time into the basename. ``name``
+        # must be a single path component (no separators) — it is the sole
+        # directory basename.
+        base = name if name is not None else now.strftime("%Y-%m-%d_%H-%M-%S")
+        session_dir = base_dir / base
+        counter = 1
+        while True:
+            try:
+                session_dir.mkdir(parents=True, exist_ok=False)
+                break
+            except FileExistsError:
+                counter += 1
+                session_dir = base_dir / f"{base}-{counter}"
+        # mkdir(parents=True) may have just created base_dir (the recordings
+        # root) too. chmod both EXPLICITLY — mkdir's default mode is subject
+        # to umask, which can leave these group/world-readable even though
+        # they hold raw audio and transcripts. Idempotent and cheap to repeat
+        # on every session.
+        with contextlib.suppress(OSError):
+            os.chmod(base_dir, 0o700)
+        try:
+            os.chmod(session_dir, 0o700)
+        except OSError:
+            # Filesystems without Unix permission bits (exFAT USB, some
+            # network mounts) can't chmod. Degrade to default perms with a
+            # visible warning rather than blocking recording entirely — a
+            # crash here would mean no session at all.
+            log.warning(
+                "Could not restrict permissions on session dir %s "
+                "(recording continues with default perms)",
+                session_dir,
+                exc_info=True,
+            )
+        self._session_dir = session_dir
+
+        self._transcript_file = None
+        # Every canonical session mutation shares this lock.  In particular,
+        # rename/finalize can never close the JSONL handle between an
+        # append's write and flush.
+        self._mutation_lock = threading.RLock()
+        self._finalized = False
+        self._write_failed: bool = False
+        self._pending_name: str | None = None
+        self._pending_slug: str | None = None
+        self.append_event(
+            {
+                "type": "session_start",
+                "schema_version": 1,
+                "timestamp": now.isoformat(timespec="seconds"),
+                "session_dir": str(self._session_dir),
+            }
+        )
+        with contextlib.suppress(OSError):
+            marker = {
+                "pid": os.getpid(),
+                "start": now.isoformat(timespec="seconds"),
+                "owner": "local-capture",
+            }
+            create_time = _this_process_create_time()
+            if create_time is not None:
+                marker["create_time"] = create_time
+            _atomic_active_marker(self.active_marker_path, marker)
+
+    @classmethod
+    def open_existing(cls, session_dir: Path) -> Session:
+        """Open a durably closed session without creating or appending files."""
+        instance = cls.__new__(cls)
+        instance._session_dir = Path(session_dir)
+        instance._transcript_file = None
+        instance._mutation_lock = threading.RLock()
+        instance._finalized = True
+        instance._write_failed = False
+        instance._pending_name = None
+        instance._pending_slug = None
+        return instance
+
+    @property
+    def session_dir(self) -> Path:
+        """Returns the session directory."""
+        return self._session_dir
+
+    @property
+    def audio_path(self) -> Path:
+        """Returns path to audio.wav in session dir."""
+        return self._session_dir / "audio.wav"
+
+    @property
+    def audio_sys_path(self) -> Path:
+        """Returns path to system audio WAV in session dir."""
+        return self._session_dir / "audio_sys.wav"
+
+    def audio_path_for_segment(self, n: int) -> Path:
+        """Return audio WAV path for segment *n* (1-based)."""
+        if n == 1:
+            return self._session_dir / "audio.wav"
+        return self._session_dir / f"audio_seg{n}.wav"
+
+    def audio_sys_path_for_segment(self, n: int) -> Path:
+        """Return sys-audio WAV path for segment *n* (1-based)."""
+        if n == 1:
+            return self._session_dir / "audio_sys.wav"
+        return self._session_dir / f"audio_sys_seg{n}.wav"
+
+    @property
+    def final_audio_path(self) -> Path:
+        """Returns the audio file path — FLAC if compressed, WAV otherwise."""
+        return resolve_audio_path(self._session_dir, "mic", 1) or self.audio_path
+
+    @property
+    def transcript_path(self) -> Path:
+        """Returns path to transcript.jsonl in session dir."""
+        return self._session_dir / "transcript.jsonl"
+
+    @property
+    def write_failed(self) -> bool:
+        """True if a transcript write has failed (e.g. disk full)."""
+        return self._write_failed
+
+    def append_event(self, event: dict) -> None:
+        """Appends a JSON event to transcript.jsonl, flushes immediately."""
+        with self._mutation_lock:
+            if self._finalized or self._write_failed:
+                return
+            try:
+                if self._transcript_file is None:
+                    self._transcript_file = self.transcript_path.open(
+                        "a", encoding="utf-8"
+                    )
+                self._transcript_file.write(json.dumps(event) + "\n")
+                self._transcript_file.flush()
+            except (OSError, ValueError):
+                log.exception("Failed to write to transcript file")
+                self._write_failed = True
+
+    def force_flush(self) -> None:
+        """Durably flush the current JSONL handle without finalizing it."""
+        with self._mutation_lock:
+            if self._write_failed:
+                raise OSError("session transcript is unavailable")
+            if self._transcript_file is None:
+                return
+            try:
+                self._transcript_file.flush()
+                os.fsync(self._transcript_file.fileno())
+            except (OSError, ValueError) as exc:
+                self._write_failed = True
+                raise OSError("could not flush session transcript") from exc
+
+    def write_segment_boundary(self, segment: int, elapsed: int) -> None:
+        """Write a segment_boundary event to the transcript."""
+        self.append_event(
+            {
+                "type": "segment_boundary",
+                "segment": segment,
+                "elapsed": elapsed,
+                "timestamp": audio_layout.datetime.now().isoformat(timespec="seconds"),
+            }
+        )
+
+    def write_end_header(self) -> None:
+        """Write session end timestamp to transcript."""
+        ts = audio_layout.datetime.now().isoformat(timespec="seconds")
+        self.append_event({"type": "session_end", "timestamp": ts})
+
+    def finalize(self) -> None:
+        """Closes any open file handles (phase-1 / TUI-shutdown teardown).
+
+        Deliberately does NOT release the ``.active`` liveness marker — a
+        session's phase-2 post-processing (compress/diarize/summarize, see
+        ``ScarecrowApp.post_exit_cleanup``) can still be running after this
+        returns, and ``scripts/cleanup.py`` / ``scripts/report.py`` must keep
+        treating the session as live until that work finishes (INV-5). Call
+        ``release_active_marker()`` once phase-2 has actually completed (or
+        been skipped for good, e.g. a discard).
+        """
+        with self._mutation_lock:
+            self._finalized = True
+            if self._transcript_file is not None:
+                self._transcript_file.close()
+                self._transcript_file = None

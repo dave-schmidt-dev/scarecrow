@@ -1,0 +1,332 @@
+"""Liveness tracking, batch/transcriber construction, and transcript/meter relay."""
+
+from __future__ import annotations
+
+import contextlib
+import functools
+import time
+from collections.abc import Mapping
+from pathlib import Path
+
+from scarecrow.capture_lifecycle import OperationKind
+
+from .primitives import log
+
+
+class MonitoringMixin:
+    """Liveness tracking, batch/transcriber construction, and transcript/meter relay."""
+
+    def _clear_liveness_alerts(self, *sources: str) -> None:
+        """Forget outstanding incidents for the named sources."""
+        selected = set(sources or ("mic", "sys", "aec"))
+        self._liveness_alerts = {
+            key for key in self._liveness_alerts if key.split(":", 1)[0] not in selected
+        }
+
+    def _reset_liveness(self, *sources: str) -> None:
+        """Rearm checks and restart their grace after a capture boundary."""
+        selected = set(sources or ("mic", "sys", "aec"))
+        self._clear_liveness_alerts(*selected)
+        # The owner keeps its own rearm stamp rather than trusting a resource
+        # to rebase its published start: pause, mute and rebuild are owner
+        # events, and a resource that survives one may keep an older clock.
+        now = self._monotonic()
+        for source in selected:
+            self._liveness_source_ids.pop(source, None)
+            self._liveness_rearm[source] = now
+
+    def _liveness_event(
+        self, key: str, message: str | None, *, error: bool = False
+    ) -> None:
+        """Emit an incident once, then rearm it after observed recovery."""
+        if message is None:
+            self._liveness_alerts.discard(key)
+            return
+        if key in self._liveness_alerts:
+            return
+        self._liveness_alerts.add(key)
+        self._runtime_status(message, warning=not error, error=error)
+
+    def _progress_health(
+        self, source: str, resource: object | None, *, muted: bool
+    ) -> bool | None:
+        """Check public frame and archive progress without inspecting internals."""
+        if resource is None or muted:
+            self._reset_liveness(source)
+            return None
+        snapshot = getattr(resource, "capture_progress", None)
+        if not isinstance(snapshot, Mapping):
+            return None
+        identity = id(resource)
+        if self._liveness_source_ids.get(source) != identity:
+            # A replacement source publishes its own fresh start, so only the
+            # stale incidents are dropped; the grace is not extended here.
+            self._clear_liveness_alerts(source)
+            self._liveness_source_ids[source] = identity
+        now = self._monotonic()
+        rearmed = self._liveness_rearm.get(source, 0.0)
+        started = max(float(snapshot.get("started_at", now) or now), rearmed)
+        frame_count = int(snapshot.get("frame_count", 0) or 0)
+        last_frame = max(float(snapshot.get("last_frame_at", 0.0) or 0.0), rearmed)
+        write_count = int(snapshot.get("write_count", 0) or 0)
+        last_write = float(snapshot.get("last_write_at", 0.0) or 0.0)
+        first_frame = float(snapshot.get("first_frame_at", 0.0) or 0.0)
+
+        frame_problem: str | None = None
+        if frame_count == 0 and now - started >= self._WARMUP_SECONDS:
+            frame_problem = (
+                f"Capture failure: {source} delivered no frames within "
+                f"{self._WARMUP_SECONDS:.0f}s"
+            )
+        elif frame_count and now - last_frame >= self._CAPTURE_STALE_SECONDS:
+            frame_problem = (
+                f"Capture failure: {source} frames stalled for "
+                f"{self._CAPTURE_STALE_SECONDS:.0f}s"
+            )
+        self._liveness_event(f"{source}:frames", frame_problem, error=True)
+
+        writer_problem: str | None = None
+        if bool(snapshot.get("write_failed", False)):
+            writer_problem = f"Archive failure: {source} audio file write failed"
+        elif frame_count > write_count:
+            writer_baseline = max(last_write or first_frame or started, rearmed)
+            if now - writer_baseline >= self._WRITER_STALE_SECONDS:
+                writer_problem = (
+                    f"Archive failure: {source} writer made no progress for "
+                    f"{self._WRITER_STALE_SECONDS:.0f}s"
+                )
+        self._liveness_event(f"{source}:writer", writer_problem, error=True)
+        return frame_problem is None
+
+    def _monitor_capture_liveness(self) -> None:
+        """Monitor raw/AEC ingress and archive writers while capture is expected."""
+        with self._lock:
+            active = self._runtime.lifecycle.active if self._runtime else None
+            if (
+                not self._recording
+                or self._paused
+                or (active is not None and active.token.kind is OperationKind.ROTATION)
+            ):
+                self._reset_liveness()
+                return
+            mic = self._audio_recorder
+            system = self._sys_capture
+            aec = self._aec_capture
+            mic_muted = self._mic_muted
+            sys_muted = self._sys_muted
+        raw_healthy = self._progress_health("mic", mic, muted=mic_muted)
+        self._raw_mic_healthy = raw_healthy
+        self._progress_health("sys", system, muted=sys_muted)
+
+        if aec is None or mic_muted or raw_healthy is not True:
+            self._liveness_event("aec:frames", None)
+            return
+        now = self._monotonic()
+        received = bool(getattr(aec, "has_received_callback", False))
+        age = float(getattr(aec, "seconds_since_last_callback", 0.0) or 0.0)
+        started = float(
+            getattr(aec, "started_at", self._aec_liveness_started_at)
+            or self._aec_liveness_started_at
+        )
+        degraded = (not received and now - started >= self._WARMUP_SECONDS) or (
+            received and age >= self._CAPTURE_STALE_SECONDS
+        )
+        self._liveness_event(
+            "aec:frames",
+            "AEC degraded: cleaned microphone frames stalled; continuing with raw mic"
+            if degraded
+            else None,
+        )
+
+    def _runtime_transcript(
+        self, text: str, *, source: str, elapsed: int, final: bool = False
+    ) -> None:
+        runtime = self._runtime
+        if runtime is not None:
+            with contextlib.suppress(ValueError):
+                runtime.emit_transcript(
+                    text, source=source, elapsed=elapsed, final=final
+                )
+
+    def _runtime_meter(self) -> None:
+        runtime = self._runtime
+        if runtime is None:
+            return
+        with self._lock:
+            paused = self._paused
+            mic_resource = self._audio_recorder
+            system_resource = self._sys_capture
+            elapsed = self._elapsed
+        if paused:
+            mic = 0.0
+            system = 0.0 if system_resource is not None else None
+        else:
+            mic = getattr(mic_resource, "peak_level", 0.0) or 0.0
+            system = getattr(system_resource, "peak_level", None)
+        with contextlib.suppress(TypeError, ValueError):
+            runtime.emit_meter(
+                float(mic),
+                system,
+                elapsed=elapsed,
+                word_count=self.word_count,
+            )
+
+    def _ensure_transcriber(self):
+        if self._transcriber is None:
+            from scarecrow.transcriber import Transcriber
+
+            self._transcriber = Transcriber(cfg=self._default_cfg())
+        if not getattr(self._transcriber, "is_ready", True):
+            self._transcriber.prepare()
+        return self._transcriber
+
+    def _build_batch(self):
+        transcriber = self._ensure_transcriber()
+        if self._batch_factory is not None:
+            return self._batch_factory(transcriber=transcriber, owner=self)
+        from scarecrow.batching import BatchCoordinatorBindings
+
+        # Bind the transcript callback to THIS session (contract §3.4). The
+        # coordinator's generation fence already refuses a superseded
+        # submission, but the owner outlives every session it opens, so
+        # reading ``self._session`` when the result lands would attach a late
+        # transcript to whichever session happened to be current. Capturing it
+        # at build time makes that impossible rather than unlikely.
+        session = self._session
+        batch = self._factories.batch_factory(
+            BatchCoordinatorBindings(
+                transcriber=transcriber,
+                on_transcript=functools.partial(
+                    self._on_batch_transcript, session=session
+                ),
+                on_busy=lambda source: self._runtime_status(
+                    f"Transcription backlog on {source}; skipped a batch",
+                    warning=True,
+                ),
+                on_warning=lambda message, **_kw: self._runtime_status(
+                    str(message), warning=True
+                ),
+                on_error=lambda message: self._runtime_status(
+                    str(message), warning=True
+                ),
+                post_to_ui=lambda callback, *args, **kwargs: callback(*args, **kwargs),
+                cfg=self._default_cfg(),
+                mic_muted=lambda: self._mic_muted,
+                sys_muted=lambda: self._sys_muted,
+                rotation_guard=lambda: False,
+                on_status=lambda message, **_kw: self._runtime_status(str(message)),
+            )
+        )
+        from scarecrow.transcriber import TranscriberBindings
+
+        transcriber.bind(
+            TranscriberBindings(
+                on_batch_result=lambda text, elapsed: batch.on_result(
+                    text, elapsed, source="mic"
+                ),
+                on_sys_batch_result=lambda text, elapsed: batch.on_result(
+                    text, elapsed, source="sys"
+                ),
+                on_loss=lambda source, bucket, samples: batch.record_loss(
+                    bucket, samples
+                ),
+                on_error=lambda source, message: self._runtime_status(
+                    f"{source}: {message}", warning=True
+                ),
+                on_busy=lambda source: self._runtime_status(
+                    f"{source} transcription queued", warning=True
+                ),
+            )
+        )
+        return batch
+
+    def _make_session(self, payload: Mapping[str, object]):
+        cfg = self._default_cfg()
+        name = payload.get("session_name", payload.get("name"))
+        if name is not None and not isinstance(name, str):
+            raise ValueError("session_name must be a string")
+        base_dir = payload.get("recordings_dir")
+        if base_dir is not None and not isinstance(base_dir, (str, Path)):
+            raise ValueError("recordings_dir must be a path")
+        return self._session_factory(
+            base_dir=Path(base_dir) if base_dir is not None else None,
+            cfg=cfg,
+            name=name,
+        )
+
+    def _make_recorder(self, session):
+        cfg = self._default_cfg()
+        return self._recorder_factory(
+            output_path=session.audio_path,
+            sample_rate=cfg.RECORDING_SAMPLE_RATE,
+            cfg=cfg,
+        )
+
+    def _prepare_tap(self):
+        if self._mic_tap_handle is not None:
+            return self._mic_tap_handle
+        with contextlib.suppress(Exception):
+            return self._aggregate_factory()
+        return None
+
+    def _make_system_capture(self, session, handle):
+        if not self._sys_audio or handle is None:
+            return None
+        sample_rate = getattr(handle, "sample_rate", None)
+        if sample_rate is None:
+            return None
+        capture = self._sys_capture_factory(
+            output_path=session.audio_sys_path, sample_rate=int(sample_rate)
+        )
+        capture._gain = self._default_cfg().SYS_GAIN
+        return capture
+
+    def _make_aec(self, handle):
+        return self._aec_factory(
+            cfg=self._default_cfg(),
+            mic_tap_handle=handle,
+            far_sink_holder=self._far_sink_holder,
+        )
+
+    def _on_batch_transcript(
+        self,
+        text: str,
+        batch_elapsed: int | None = None,
+        *,
+        include_ui: bool = True,
+        source: str = "mic",
+        session: object | None = None,
+    ) -> None:
+        """Persist and emit live or final transcript callbacks.
+
+        ``BatchCoordinator.flush_final`` includes its presentation flag in the
+        callback even though this owner publishes through the runtime event
+        surface.  Accepting it keeps the shared batching contract intact; a
+        false value also identifies the native shutdown-only final flush.
+        """
+        if not text:
+            return
+        with self._lock:
+            self._word_count += len(text.split())
+        elapsed = self.elapsed if batch_elapsed is None else int(batch_elapsed)
+        # ``session`` is the one bound at _build_batch time; fall back to the
+        # live one only for callers that predate the binding (tests, the
+        # _batch_factory seam).
+        if session is None:
+            session = self._session
+        elif session is not self._session:
+            log.info("Dropping transcript from a superseded session")
+            return
+        if session is not None:
+            session.append_event(
+                {
+                    "type": "transcript",
+                    "elapsed": elapsed,
+                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "text": text,
+                    "source": source,
+                }
+            )
+        self._runtime_transcript(
+            text, source=source, elapsed=elapsed, final=not include_ui
+        )

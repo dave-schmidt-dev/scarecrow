@@ -627,7 +627,7 @@ def test_same_second_sessions_get_distinct_directories(
     fixed_dt = real_datetime(2026, 1, 15, 10, 0, 0)
     mock_datetime = MagicMock(spec=real_datetime)
     mock_datetime.now.return_value = fixed_dt
-    monkeypatch.setattr(scarecrow.session, "datetime", mock_datetime)
+    monkeypatch.setattr(scarecrow.session.audio_layout, "datetime", mock_datetime)
 
     session1 = Session(base_dir=tmp_path)
     session2 = Session(base_dir=tmp_path)

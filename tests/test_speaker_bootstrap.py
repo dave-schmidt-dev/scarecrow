@@ -732,7 +732,7 @@ class TestPrecomputeFailAndRestore:
         _touch_audio(tmp_path)
 
         monkeypatch.setattr(
-            scarecrow.speaker_bootstrap,
+            scarecrow.speaker_bootstrap.precompute,
             "diarize_session",
             lambda *a, **k: False,
         )
@@ -1049,7 +1049,7 @@ class TestForceRetryPreservesGoodDiarization:
         diar, emb, stale_bak, diar_content, emb_content = self._make_session(tmp_path)
 
         monkeypatch.setattr(
-            scarecrow.speaker_bootstrap,
+            scarecrow.speaker_bootstrap.precompute,
             "diarize_session",
             lambda *a, **k: False,
         )
@@ -1085,7 +1085,7 @@ class TestForceRetryPreservesGoodDiarization:
             raise RuntimeError("diarizer internal failure")
 
         monkeypatch.setattr(
-            scarecrow.speaker_bootstrap,
+            scarecrow.speaker_bootstrap.precompute,
             "diarize_session",
             _wipe_and_raise,
         )
@@ -2288,7 +2288,7 @@ class TestCalibration:
             calibration_calls.append(True)
             return compute_calibration([])
 
-        monkeypatch.setattr(sb, "run_calibration", _fake_run_calibration)
+        monkeypatch.setattr(sb.calibration, "run_calibration", _fake_run_calibration)
 
         session_dir = tmp_path / "2026-01-06_10-00-00"
         session_dir.mkdir()

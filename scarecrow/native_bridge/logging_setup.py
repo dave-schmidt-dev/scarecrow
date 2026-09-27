@@ -1,0 +1,75 @@
+"""Bridge log file path and handler configuration."""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import logging.handlers
+import os
+from pathlib import Path
+
+log = logging.getLogger("scarecrow.native_bridge")
+
+
+def _bridge_log_path(*, worker: bool) -> Path:
+    """Project-local log for one bridge process.
+
+    Supervisor and worker are separate processes; two ``RotatingFileHandler``s
+    on one path race on rotation and interleave a truncated file, so each gets
+    its own name.
+    """
+    name = "scarecrow-bridge.log" if worker else "scarecrow-bridge-supervisor.log"
+    return Path(__file__).resolve().parent.parent.parent / ".logs" / name
+
+
+def _configure_bridge_logging(*, worker: bool, debug: bool) -> Path | None:
+    """Give the bridge a log file. Without this it has none at all.
+
+    The Mac app routes this process's stderr to ``/dev/null``, so before this
+    existed every Python-side warning the app produced — including which AEC
+    failure branch fired — was unrecoverable, and the attended ``--debug``
+    hardware gate had nothing to inspect. WARNING and above are always
+    recorded; ``--debug`` (or ``SCARECROW_DEBUG``) adds the verbose watchdog
+    lines. Mirrors ``scarecrow.__main__``'s handler, without importing it:
+    that module pulls in the whole TUI stack.
+    """
+    path = _bridge_log_path(worker=worker)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(path.parent, 0o700)
+        handler = logging.handlers.RotatingFileHandler(
+            str(path), maxBytes=1_048_576, backupCount=2
+        )
+    except OSError:
+        # A read-only or unwritable location must not stop the bridge from
+        # serving; it only costs diagnostics.
+        return None
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s")
+    )
+    logging.basicConfig(
+        level=logging.DEBUG if debug else logging.WARNING,
+        handlers=[handler],
+        force=True,
+    )
+    # chmod after the handler opens the file: it can capture paths and stack
+    # traces even with content scrubbed elsewhere.
+    with contextlib.suppress(OSError):
+        os.chmod(path, 0o600)
+    return path
+
+
+def _debug_requested(argv_debug: bool) -> bool:
+    """``--debug`` on the command line, or ``SCARECROW_DEBUG`` in the env.
+
+    The Mac app has no command line of its own for the bridge but forwards its
+    ambient environment, so the variable is the only channel a GUI launch has.
+    """
+    if argv_debug:
+        return True
+    value = os.environ.get("SCARECROW_DEBUG", "").strip().lower()
+    # Same falsey vocabulary as config.py's boolean variables, minus the raise:
+    # an unparsable value here costs log verbosity, not a bridge that refuses
+    # to serve.
+    return value not in ("", "0", "false", "no", "off")

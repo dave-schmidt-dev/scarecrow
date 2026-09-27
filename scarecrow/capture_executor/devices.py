@@ -1,0 +1,296 @@
+"""Mute/gain/device-inventory control and input-switch preparation."""
+
+from __future__ import annotations
+
+import contextlib
+import time
+from collections.abc import Mapping
+from concurrent.futures import Future
+
+from scarecrow.capture_devices import DeviceRebuildTransaction
+from scarecrow.capture_lifecycle import OperationKind, OperationToken
+from scarecrow.capture_resources import ResourceState
+
+from .primitives import _PreparedInputSwitch
+
+
+class DeviceControlMixin:
+    """Mute/gain/device-inventory control and input-switch preparation."""
+
+    def force_flush(self) -> object:
+        """Drain both active VAD windows and fsync the canonical JSONL."""
+        with self._lock:
+            if not self._recording or self._session is None:
+                raise RuntimeError("capture is not active")
+            batch = self._batch
+            mic = self._stt_source()
+            system = self._sys_capture
+            elapsed = self.elapsed
+            if batch is not None:
+                boundary_drain = getattr(batch, "boundary_drain", None)
+                if callable(boundary_drain):
+                    boundary_drain(mic, system, elapsed, check_busy=True)
+                else:
+                    batch.pause_drain(mic, system, elapsed)
+            self._session.force_flush()
+        return {"elapsed": elapsed}
+
+    @staticmethod
+    def _validate_source(source: str) -> str:
+        if source not in {"mic", "sys"}:
+            raise ValueError("source must be 'mic' or 'sys'")
+        return source
+
+    def set_muted(self, source: str, muted: bool) -> object:
+        source = self._validate_source(source)
+        with self._lock:
+            if not self._recording or self._session is None:
+                raise RuntimeError("capture is not active")
+            resource = self._audio_recorder if source == "mic" else self._sys_capture
+            if resource is None:
+                raise RuntimeError(f"{source} capture is unavailable")
+            setattr(self, f"_{source}_muted", bool(muted))
+            paused = self._paused
+            if muted and not paused:
+                drain_source = self._stt_source() if source == "mic" else resource
+                if self._batch is not None:
+                    # A mute is a hard capture boundary: retain the buffered
+                    # pre-mute speech through the same submit path as pause,
+                    # scoped to the source being muted.
+                    self._batch.pause_drain(
+                        drain_source if source == "mic" else None,
+                        resource if source == "sys" else None,
+                        self.elapsed,
+                    )
+                else:
+                    drain = getattr(drain_source, "drain_buffer", None)
+                    if callable(drain):
+                        drain()
+            if not paused:
+                action = getattr(resource, "pause" if muted else "resume", None)
+                if callable(action):
+                    action()
+                aec_action = getattr(
+                    self._aec_capture, "pause" if muted else "resume", None
+                )
+                if callable(aec_action):
+                    aec_action(mic=source == "mic", far=source == "sys")
+            self._reset_liveness(source, "aec")
+            if source == "mic" and not muted:
+                self._aec_liveness_started_at = self._monotonic()
+            self._session.append_event(
+                {
+                    "type": "mute" if muted else "unmute",
+                    "source": source,
+                    **self._event_provenance("native"),
+                }
+            )
+        return {"source": source, "muted": bool(muted)}
+
+    def set_gain(self, source: str, preset: str) -> object:
+        source = self._validate_source(source)
+        presets = {"low": 0.5, "normal": 1.0, "high": 2.0}
+        if preset not in presets:
+            raise ValueError("gain preset must be low, normal, or high")
+        with self._lock:
+            if not self._recording or self._session is None:
+                raise RuntimeError("capture is not active")
+            cfg = self._default_cfg()
+            setattr(cfg, "MIC_GAIN" if source == "mic" else "SYS_GAIN", presets[preset])
+            if source == "sys" and self._sys_capture is not None:
+                self._sys_capture._gain = presets[preset]
+            self._session.append_event(
+                {
+                    "type": "input_gain",
+                    "source": source,
+                    "preset": preset,
+                    "gain": presets[preset],
+                    **self._event_provenance("native"),
+                }
+            )
+        return {"source": source, "preset": preset, "gain": presets[preset]}
+
+    def input_devices(self) -> object:
+        provider = self._device_provider
+        if provider is None:
+            import sounddevice as sd
+
+            provider = sd.query_devices
+        try:
+            raw = provider()
+        except Exception as exc:
+            raise RuntimeError("input device inventory is unavailable") from exc
+        entries = [raw] if isinstance(raw, Mapping) else list(raw)
+        devices = [
+            {"id": index, "name": str(device.get("name", f"Device {index}"))}
+            for index, device in enumerate(entries)
+            if isinstance(device, Mapping)
+            and int(device.get("max_input_channels", 0) or 0) > 0
+        ]
+        active_device_id = self._mic_device_id
+        if active_device_id is None:
+            opened_device_id = getattr(self._audio_recorder, "_opened_device_id", None)
+            if isinstance(opened_device_id, int) and not isinstance(
+                opened_device_id, bool
+            ):
+                active_device_id = opened_device_id
+        return {"devices": devices, "active_device_id": active_device_id}
+
+    def _input_device_entries(self) -> list[Mapping[str, object]]:
+        """Return the inventory rows for internal validation and switching."""
+        inventory = self.input_devices()
+        if isinstance(inventory, Mapping):
+            raw_devices = inventory.get("devices", [])
+        else:
+            raw_devices = inventory
+        return [item for item in raw_devices if isinstance(item, Mapping)]
+
+    def switch_input(self, device_id: int) -> object:
+        """Switch the mic through the shared lifecycle admission seam."""
+        token = self.current_operation_token
+        if token is None and self._runtime is not None:
+            handle = self._runtime.dispatch_capture_operation(
+                OperationKind.DEVICE_SWITCH,
+                lambda admitted: self._switch_input_admitted(device_id, admitted),
+                operation_id=f"device-switch-{time.monotonic_ns()}",
+                metadata={"device_id": device_id},
+            )
+            outcome = handle.wait(timeout=32.0)
+            if not outcome.ok:
+                raise RuntimeError(outcome.error or "input device switch failed")
+            return outcome.result
+        if token is None:
+            raise RuntimeError("input device switch requires lifecycle admission")
+        return self._switch_input_admitted(device_id, token)
+
+    def _switch_input_admitted(self, device_id: int, token: OperationToken) -> object:
+        """Prepare and commit a device switch under one lifecycle lease."""
+        with self._lock:
+            if not self._recording or self._session is None:
+                raise RuntimeError("capture is not active")
+            devices = self._input_device_entries()
+            if not any(item["id"] == device_id for item in devices):
+                raise RuntimeError("input device is unavailable")
+        transaction = DeviceRebuildTransaction(
+            prepare=lambda: self._input_switcher(device_id),
+            resources=lambda result: (
+                (result.mic_recorder, result.aec_capture)
+                if isinstance(result, _PreparedInputSwitch)
+                else (),
+            ),
+            label="input device switch",
+        )
+        result = transaction.prepare()
+        try:
+            with self._lock:
+                lease = self._runtime.lifecycle.active if self._runtime else None
+                if lease is None or lease.token.operation_id != token.operation_id:
+                    raise RuntimeError("stale input switch result")
+                transaction.commit()
+                if isinstance(result, _PreparedInputSwitch):
+                    self._audio_recorder = result.mic_recorder
+                    self._aec_capture = result.aec_capture
+                    self._aec_liveness_started_at = self._monotonic()
+                    self._reset_liveness("mic", "aec")
+                    self._segment += 1
+                    device_id = result.actual_device_id
+                    self._mic_device_id = device_id
+                    self._sync_resource_projection(state=ResourceState.LIVE)
+                self._session.append_event(
+                    {
+                        "type": "input_device_changed",
+                        "device_id": device_id,
+                        **self._event_provenance("native"),
+                    }
+                )
+            return {
+                "device_id": device_id,
+                "generation": token.generation,
+                "result": result,
+            }
+        except BaseException:
+            transaction.rollback()
+            raise
+
+    @staticmethod
+    def _discard_prepared_switch(result: object) -> None:
+        if not isinstance(result, _PreparedInputSwitch):
+            return
+        for resource in (result.aec_capture, result.mic_recorder):
+            stop = getattr(resource, "stop", None)
+            if callable(stop):
+                with contextlib.suppress(Exception):
+                    stop()
+
+    def _prepare_input_switch(self, device_id: int) -> _PreparedInputSwitch:
+        """Build and start a real replacement mic/AEC pair for production."""
+        from scarecrow import devices
+
+        with self._lock:
+            session = self._session
+            old_recorder = self._audio_recorder
+            old_aec = self._aec_capture
+            batch = self._batch
+            next_segment = self._segment + 1
+            mic_muted = self._mic_muted
+            cfg = self._default_cfg()
+        if session is None:
+            raise RuntimeError("microphone capture is unavailable")
+        device_name = next(
+            (
+                str(item["name"])
+                for item in self._input_device_entries()
+                if item["id"] == device_id
+            ),
+            None,
+        )
+        pre_futures: list[Future[str | None]] = []
+        if batch is not None:
+            reap = getattr(batch, "reap", None)
+            if callable(reap):
+                reap()
+            pending = getattr(batch, "pending", None)
+            if callable(pending):
+                pre_futures = list(pending())
+        if old_aec is not None:
+            old_aec.stop()
+        if old_recorder is None:
+            # A failed segment reopen leaves no raw archive recorder to hand
+            # to the normal switch worker. Constructing the replacement here
+            # keeps DEVICE_SWITCH as the recovery path for that live session.
+            new_recorder = self._recorder_factory(
+                output_path=session.audio_path_for_segment(next_segment),
+                sample_rate=cfg.RECORDING_SAMPLE_RATE,
+                device=device_id,
+                cfg=cfg,
+            )
+        else:
+            result = self._factories.input_switcher(
+                new_mic_path=session.audio_path_for_segment(next_segment),
+                device_id=device_id,
+                device_name=device_name,
+                cfg=cfg,
+                mic_muted=mic_muted,
+                pre_futures=pre_futures,
+                old_recorder=old_recorder,
+                start_recorder=False,
+                require_old_stop=True,
+                factories=self._factories,
+            )
+            new_recorder = result.mic_recorder
+        fresh_aec = None
+        try:
+            fresh_aec = self._make_aec(None)
+            fresh_aec.start()
+            actual_device_id = devices.start_input_device(
+                new_recorder,
+                mic_muted=mic_muted,
+                device_id=device_id,
+                device_name=device_name,
+            )
+        except Exception:
+            self._discard_prepared_switch(
+                _PreparedInputSwitch(new_recorder, fresh_aec, device_id)
+            )
+            raise
+        return _PreparedInputSwitch(new_recorder, fresh_aec, actual_device_id)

@@ -57,9 +57,15 @@ def test_discover_gguf_finds_model(tmp_path: Path) -> None:
     gguf_file.touch()
 
     with (
-        patch("scarecrow.summarizer.Path.home", return_value=tmp_path),
-        patch("scarecrow.summarizer._resolve_configured_gguf", return_value=None),
-        patch("scarecrow.summarizer._resolve_standard_gguf", return_value=None),
+        patch("scarecrow.summarizer.gguf_discovery.Path.home", return_value=tmp_path),
+        patch(
+            "scarecrow.summarizer.gguf_discovery._resolve_configured_gguf",
+            return_value=None,
+        ),
+        patch(
+            "scarecrow.summarizer.gguf_discovery._resolve_standard_gguf",
+            return_value=None,
+        ),
     ):
         result = _discover_gguf()
 
@@ -100,9 +106,15 @@ def test_discover_gguf_finds_google_lowercase_repo(tmp_path: Path) -> None:
     main_gguf.touch()
 
     with (
-        patch("scarecrow.summarizer.Path.home", return_value=tmp_path),
-        patch("scarecrow.summarizer._resolve_configured_gguf", return_value=None),
-        patch("scarecrow.summarizer._resolve_standard_gguf", return_value=None),
+        patch("scarecrow.summarizer.gguf_discovery.Path.home", return_value=tmp_path),
+        patch(
+            "scarecrow.summarizer.gguf_discovery._resolve_configured_gguf",
+            return_value=None,
+        ),
+        patch(
+            "scarecrow.summarizer.gguf_discovery._resolve_standard_gguf",
+            return_value=None,
+        ),
     ):
         result = _discover_gguf()
 
@@ -117,9 +129,15 @@ def test_discover_gguf_skips_mmproj(tmp_path: Path) -> None:
     (snapshot_dir / "mmproj-vision.gguf").touch()
 
     with (
-        patch("scarecrow.summarizer.Path.home", return_value=tmp_path),
-        patch("scarecrow.summarizer._resolve_configured_gguf", return_value=None),
-        patch("scarecrow.summarizer._resolve_standard_gguf", return_value=None),
+        patch("scarecrow.summarizer.gguf_discovery.Path.home", return_value=tmp_path),
+        patch(
+            "scarecrow.summarizer.gguf_discovery._resolve_configured_gguf",
+            return_value=None,
+        ),
+        patch(
+            "scarecrow.summarizer.gguf_discovery._resolve_standard_gguf",
+            return_value=None,
+        ),
     ):
         result = _discover_gguf()
 
@@ -134,9 +152,15 @@ def test_discover_gguf_skips_download_in_progress(tmp_path: Path) -> None:
     (snapshot_dir / "file.gguf.downloadInProgress").touch()
 
     with (
-        patch("scarecrow.summarizer.Path.home", return_value=tmp_path),
-        patch("scarecrow.summarizer._resolve_configured_gguf", return_value=None),
-        patch("scarecrow.summarizer._resolve_standard_gguf", return_value=None),
+        patch("scarecrow.summarizer.gguf_discovery.Path.home", return_value=tmp_path),
+        patch(
+            "scarecrow.summarizer.gguf_discovery._resolve_configured_gguf",
+            return_value=None,
+        ),
+        patch(
+            "scarecrow.summarizer.gguf_discovery._resolve_standard_gguf",
+            return_value=None,
+        ),
     ):
         result = _discover_gguf()
 
@@ -145,9 +169,15 @@ def test_discover_gguf_skips_download_in_progress(tmp_path: Path) -> None:
 
 def test_discover_gguf_returns_none_empty_cache(tmp_path: Path) -> None:
     with (
-        patch("scarecrow.summarizer.Path.home", return_value=tmp_path),
-        patch("scarecrow.summarizer._resolve_configured_gguf", return_value=None),
-        patch("scarecrow.summarizer._resolve_standard_gguf", return_value=None),
+        patch("scarecrow.summarizer.gguf_discovery.Path.home", return_value=tmp_path),
+        patch(
+            "scarecrow.summarizer.gguf_discovery._resolve_configured_gguf",
+            return_value=None,
+        ),
+        patch(
+            "scarecrow.summarizer.gguf_discovery._resolve_standard_gguf",
+            return_value=None,
+        ),
     ):
         result = _discover_gguf()
 
@@ -171,9 +201,15 @@ def test_discover_gguf_deterministic_across_two_repos(
         (snapshot_dir / filename).touch()
 
     with (
-        patch("scarecrow.summarizer.Path.home", return_value=tmp_path),
-        patch("scarecrow.summarizer._resolve_configured_gguf", return_value=None),
-        patch("scarecrow.summarizer._resolve_standard_gguf", return_value=None),
+        patch("scarecrow.summarizer.gguf_discovery.Path.home", return_value=tmp_path),
+        patch(
+            "scarecrow.summarizer.gguf_discovery._resolve_configured_gguf",
+            return_value=None,
+        ),
+        patch(
+            "scarecrow.summarizer.gguf_discovery._resolve_standard_gguf",
+            return_value=None,
+        ),
     ):
         first = _discover_gguf()
         second = _discover_gguf()
@@ -204,9 +240,15 @@ def test_discover_gguf_deprioritizes_full_precision(tmp_path: Path) -> None:
     quant.touch()
 
     with (
-        patch("scarecrow.summarizer.Path.home", return_value=tmp_path),
-        patch("scarecrow.summarizer._resolve_configured_gguf", return_value=None),
-        patch("scarecrow.summarizer._resolve_standard_gguf", return_value=None),
+        patch("scarecrow.summarizer.gguf_discovery.Path.home", return_value=tmp_path),
+        patch(
+            "scarecrow.summarizer.gguf_discovery._resolve_configured_gguf",
+            return_value=None,
+        ),
+        patch(
+            "scarecrow.summarizer.gguf_discovery._resolve_standard_gguf",
+            return_value=None,
+        ),
     ):
         result = _discover_gguf()
 
@@ -230,9 +272,15 @@ def test_discover_gguf_prefers_configured_token(tmp_path: Path) -> None:
     configured.touch()
 
     with (
-        patch("scarecrow.summarizer.Path.home", return_value=tmp_path),
-        patch("scarecrow.summarizer._resolve_configured_gguf", return_value=None),
-        patch("scarecrow.summarizer._resolve_standard_gguf", return_value=None),
+        patch("scarecrow.summarizer.gguf_discovery.Path.home", return_value=tmp_path),
+        patch(
+            "scarecrow.summarizer.gguf_discovery._resolve_configured_gguf",
+            return_value=None,
+        ),
+        patch(
+            "scarecrow.summarizer.gguf_discovery._resolve_standard_gguf",
+            return_value=None,
+        ),
     ):
         result = _discover_gguf()
 
@@ -259,9 +307,12 @@ def test_discover_gguf_prefers_standard_dir(tmp_path: Path) -> None:
     (snapshot_dir / "model.gguf").touch()
 
     with (
-        patch("scarecrow.summarizer.Path.home", return_value=tmp_path),
+        patch("scarecrow.summarizer.gguf_discovery.Path.home", return_value=tmp_path),
         patch.dict(os.environ, {"LOCAL_MODELS_DIR": str(models_root)}),
-        patch("scarecrow.summarizer._resolve_configured_gguf", return_value=None),
+        patch(
+            "scarecrow.summarizer.gguf_discovery._resolve_configured_gguf",
+            return_value=None,
+        ),
     ):
         result = _discover_gguf()
 
@@ -271,10 +322,10 @@ def test_discover_gguf_prefers_standard_dir(tmp_path: Path) -> None:
     configured_path = tmp_path / "configured.gguf"
     configured_path.touch()
     with (
-        patch("scarecrow.summarizer.Path.home", return_value=tmp_path),
+        patch("scarecrow.summarizer.gguf_discovery.Path.home", return_value=tmp_path),
         patch.dict(os.environ, {"LOCAL_MODELS_DIR": str(models_root)}),
         patch(
-            "scarecrow.summarizer._resolve_configured_gguf",
+            "scarecrow.summarizer.gguf_discovery._resolve_configured_gguf",
             return_value=configured_path,
         ),
     ):
@@ -410,7 +461,9 @@ def test_permanent_context_path_points_at_prompts_dir() -> None:
 def test_build_prompt_injects_permanent_context(tmp_path: Path, monkeypatch) -> None:
     f = tmp_path / "permanent-context.md"
     f.write_text("Dave = David Schmidt, CTO Meridian", encoding="utf-8")
-    monkeypatch.setattr("scarecrow.summarizer._permanent_context_path", lambda: f)
+    monkeypatch.setattr(
+        "scarecrow.summarizer.prompts._permanent_context_path", lambda: f
+    )
     events = [_make_event("transcript", text="hello world")]
     system_prompt, user_content, _ = _build_prompt(events)
     assert "Dave = David Schmidt, CTO Meridian" in system_prompt
@@ -423,7 +476,9 @@ def test_build_prompt_permanent_context_precedes_session_context(
 ) -> None:
     f = tmp_path / "permanent-context.md"
     f.write_text("PERMANENT_MARKER", encoding="utf-8")
-    monkeypatch.setattr("scarecrow.summarizer._permanent_context_path", lambda: f)
+    monkeypatch.setattr(
+        "scarecrow.summarizer.prompts._permanent_context_path", lambda: f
+    )
     events = [
         _make_event("note", tag="CONTEXT", text="SESSION_MARKER"),
         _make_event("transcript", text="hi"),
@@ -771,10 +826,12 @@ def test_summarize_session_success(tmp_path: Path) -> None:
     fake_gguf.touch()
 
     with (
-        patch("scarecrow.summarizer._discover_gguf", return_value=fake_gguf),
-        patch("scarecrow.summarizer._load_model", return_value=MagicMock()),
         patch(
-            "scarecrow.summarizer._generate",
+            "scarecrow.summarizer.gguf_discovery._discover_gguf", return_value=fake_gguf
+        ),
+        patch("scarecrow.summarizer.backends._load_model", return_value=MagicMock()),
+        patch(
+            "scarecrow.summarizer.backends._generate",
             return_value=("Summary text here", 500),
         ),
     ):
@@ -806,7 +863,7 @@ def test_summarize_session_no_gguf(tmp_path: Path) -> None:
     ]
     _write_transcript(tmp_path, events)
 
-    with patch("scarecrow.summarizer._discover_gguf", return_value=None):
+    with patch("scarecrow.summarizer.gguf_discovery._discover_gguf", return_value=None):
         result = summarize_session(tmp_path, backend="gguf")
 
     assert result is not None
@@ -827,9 +884,11 @@ def test_summarize_session_generate_error(tmp_path: Path) -> None:
     fake_gguf.touch()
 
     with (
-        patch("scarecrow.summarizer._discover_gguf", return_value=fake_gguf),
         patch(
-            "scarecrow.summarizer._generate",
+            "scarecrow.summarizer.gguf_discovery._discover_gguf", return_value=fake_gguf
+        ),
+        patch(
+            "scarecrow.summarizer.backends._generate",
             side_effect=RuntimeError("Metal OOM"),
         ),
     ):
@@ -971,9 +1030,11 @@ def test_summarize_session_segments_multi(tmp_path: Path) -> None:
         return "## Summary\nOverall synthesized summary", 200
 
     with (
-        patch("scarecrow.summarizer._discover_gguf", return_value=fake_gguf),
-        patch("scarecrow.summarizer._generate", side_effect=mock_generate),
-        patch("scarecrow.summarizer._load_model", return_value=MagicMock()),
+        patch(
+            "scarecrow.summarizer.gguf_discovery._discover_gguf", return_value=fake_gguf
+        ),
+        patch("scarecrow.summarizer.backends._generate", side_effect=mock_generate),
+        patch("scarecrow.summarizer.backends._load_model", return_value=MagicMock()),
     ):
         result = summarize_session_segments(tmp_path, 2, backend="gguf")
 
@@ -997,7 +1058,7 @@ def test_summarize_session_segments_injects_permanent_context_into_synthesis(
     permanent_file = tmp_path / "permanent-context.md"
     permanent_file.write_text("PERMANENT_SYNTH_MARKER", encoding="utf-8")
     monkeypatch.setattr(
-        "scarecrow.summarizer._permanent_context_path", lambda: permanent_file
+        "scarecrow.summarizer.prompts._permanent_context_path", lambda: permanent_file
     )
 
     events = [
@@ -1130,10 +1191,12 @@ def test_summarize_session_footer_contains_session_duration(tmp_path: Path) -> N
     fake_gguf.touch()
 
     with (
-        patch("scarecrow.summarizer._discover_gguf", return_value=fake_gguf),
-        patch("scarecrow.summarizer._load_model", return_value=MagicMock()),
         patch(
-            "scarecrow.summarizer._generate",
+            "scarecrow.summarizer.gguf_discovery._discover_gguf", return_value=fake_gguf
+        ),
+        patch("scarecrow.summarizer.backends._load_model", return_value=MagicMock()),
+        patch(
+            "scarecrow.summarizer.backends._generate",
             return_value=("## Summary\nMeeting summary", 400),
         ),
     ):
@@ -1228,7 +1291,9 @@ def test_create_backend_gguf(tmp_path: Path) -> None:
     fake_gguf = tmp_path / "model.gguf"
     fake_gguf.touch()
 
-    with patch("scarecrow.summarizer._discover_gguf", return_value=fake_gguf):
+    with patch(
+        "scarecrow.summarizer.gguf_discovery._discover_gguf", return_value=fake_gguf
+    ):
         be = _create_backend("gguf", ctx_size=8192)
 
     assert isinstance(be, _GgufBackend)
@@ -1243,7 +1308,7 @@ def test_create_backend_mlx() -> None:
 def test_create_backend_gguf_not_found() -> None:
     """_create_backend('gguf') raises FileNotFoundError when no GGUF exists."""
     with (
-        patch("scarecrow.summarizer._discover_gguf", return_value=None),
+        patch("scarecrow.summarizer.gguf_discovery._discover_gguf", return_value=None),
         pytest.raises(FileNotFoundError),
     ):
         _create_backend("gguf")
@@ -1256,7 +1321,7 @@ def test_create_backend_gguf_not_found_default_path_names_standard_dir() -> None
     HF-cache glob (regression for the misleading "check download" message).
     """
     with (
-        patch("scarecrow.summarizer._discover_gguf", return_value=None),
+        patch("scarecrow.summarizer.gguf_discovery._discover_gguf", return_value=None),
         pytest.raises(FileNotFoundError) as exc_info,
     ):
         _create_backend("gguf")
@@ -1276,7 +1341,7 @@ def test_create_backend_gguf_not_found_benchmark_path_names_hf_cache_only() -> N
     that was never searched.
     """
     with (
-        patch("scarecrow.summarizer._discover_gguf", return_value=None),
+        patch("scarecrow.summarizer.gguf_discovery._discover_gguf", return_value=None),
         pytest.raises(FileNotFoundError) as exc_info,
     ):
         _create_backend("gguf", model="gemma4")
@@ -1537,9 +1602,11 @@ def test_summarize_session_segments_empty_segment_placeholder(tmp_path: Path) ->
         return "## Summary\nOverall synthesized summary", 200
 
     with (
-        patch("scarecrow.summarizer._discover_gguf", return_value=fake_gguf),
-        patch("scarecrow.summarizer._generate", side_effect=mock_generate),
-        patch("scarecrow.summarizer._load_model", return_value=MagicMock()),
+        patch(
+            "scarecrow.summarizer.gguf_discovery._discover_gguf", return_value=fake_gguf
+        ),
+        patch("scarecrow.summarizer.backends._generate", side_effect=mock_generate),
+        patch("scarecrow.summarizer.backends._load_model", return_value=MagicMock()),
     ):
         result = summarize_session_segments(tmp_path, 3, backend="gguf")
 
@@ -1802,8 +1869,8 @@ def test_apply_targeted_edits_resyncs_obsidian_and_renders_html(
 
     with (
         patch("scarecrow.summarizer._create_backend", return_value=_FakeBackend()),
-        patch("scarecrow.summarizer._sync_to_obsidian") as mock_sync,
-        patch("scarecrow.summarizer._render_html_report") as mock_html,
+        patch("scarecrow.summarizer.postprocess._sync_to_obsidian") as mock_sync,
+        patch("scarecrow.summarizer.postprocess._render_html_report") as mock_html,
     ):
         apply_targeted_edits(tmp_path, ["x"], obsidian_dir=obsidian_dir)
 

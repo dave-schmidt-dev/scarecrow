@@ -13,11 +13,11 @@
 > The future ownership and lease enforcement shared by the TUI and native
 > runtime is bounded in `docs/capture-lifecycle-owner-contract.md`. The Phase 3
 > admission substrate is implemented in `scarecrow/capture_lifecycle.py` and
-> `scarecrow/capture_executor.py`; hardware and attended acceptance remain
+> `scarecrow/capture_executor/`; hardware and attended acceptance remain
 > separate gates.
 
 ### INV-1 — A recording's audio file is never read (compressed, summarized, diarized) until its writer thread has flushed and durably closed it; an unclean close marks the segment incomplete, never silently truncated.
-area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/__main__.py", "scarecrow/segments.py", "scarecrow/app.py", "scarecrow/capture.py", "scarecrow/shutdown.py", "scarecrow/capture_executor.py", "scarecrow/capture_lifecycle.py", "scarecrow/native_runtime.py", "scarecrow/native_bridge.py", "scarecrow/pipeline.py"]
+area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/__main__.py", "scarecrow/segments.py", "scarecrow/app.py", "scarecrow/app/**", "scarecrow/capture.py", "scarecrow/shutdown.py", "scarecrow/capture_executor.py", "scarecrow/capture_executor/**", "scarecrow/capture_lifecycle.py", "scarecrow/native_runtime.py", "scarecrow/native_runtime/**", "scarecrow/native_bridge.py", "scarecrow/native_bridge/**", "scarecrow/pipeline.py"]
 gate_test: tests/test_recorder.py::test_durable_close_before_downstream_read
 threshold: 3
 rationale: Prevents the critical writer-close race — the tail of a recording being cut or a partial WAV compressed because a consumer read the file before the writer finished (2026-07-01 CR-1, recorder.py:389).
@@ -29,43 +29,43 @@ threshold: 3
 rationale: Prevents concurrent access / double-close of the non-thread-safe libsndfile handle when the caller closes while the writer may still be writing (the root of the critical corruption finding).
 
 ### INV-3 — Recorder teardown, executor shutdown, and blocking waits (`.join`, `Future.result`, `done.wait`) never run on the Textual event-loop thread.
-area: ["scarecrow/app.py", "scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/batching.py", "scarecrow/devices.py", "scarecrow/capture.py", "scarecrow/capture_factories.py", "scarecrow/capture_lifecycle.py", "scarecrow/capture_executor.py", "scarecrow/capture_resources.py", "scarecrow/shutdown.py"]
+area: ["scarecrow/app.py", "scarecrow/app/**", "scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/batching.py", "scarecrow/devices.py", "scarecrow/devices/**", "scarecrow/capture.py", "scarecrow/capture_factories.py", "scarecrow/capture_lifecycle.py", "scarecrow/capture_executor.py", "scarecrow/capture_executor/**", "scarecrow/capture_resources.py", "scarecrow/shutdown.py"]
 gate_test: tests/test_app_shutdown.py::test_teardown_dispatched_off_event_loop
 threshold: 3
 rationale: Prevents the TUI freezing (no input, no render) for seconds during stop, rotation, device switch, mute, and shutdown (the RC2 cluster of high findings).
 
 ### INV-4 — A failed `start()` releases every resource it opened before returning, and a single-item failure never destroys another item's already-good output.
-area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/app.py", "scarecrow/diarizer.py", "scarecrow/devices.py", "scarecrow/capture.py", "scarecrow/capture_factories.py", "scarecrow/capture_lifecycle.py", "scarecrow/capture_executor.py", "scarecrow/capture_resources.py", "scarecrow/shutdown.py", "scarecrow/aec_capture.py"]
+area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/app.py", "scarecrow/app/**", "scarecrow/diarizer.py", "scarecrow/diarizer/**", "scarecrow/devices.py", "scarecrow/devices/**", "scarecrow/capture.py", "scarecrow/capture_factories.py", "scarecrow/capture_lifecycle.py", "scarecrow/capture_executor.py", "scarecrow/capture_executor/**", "scarecrow/capture_resources.py", "scarecrow/shutdown.py", "scarecrow/aec_capture.py", "scarecrow/aec_capture/**"]
 gate_test: tests/test_recorder.py::test_failed_start_releases_resources
 threshold: 3
 rationale: Prevents fd/thread leaks on a failed device open, and prevents a broad `except` from wiping already-completed segments' sidecars (RC3 + RC5).
 
 ### INV-5 — No tool or script moves, renames, or deletes a session directory while it has a live `.active` marker (the original owner process, identified by PID plus recorded process start time). An existing marker that cannot be read is treated as live (fail-safe). A native import remains protected through post-processing and the named `awaiting-decision` phase; only resolution of every durable decision or an explicit user archive clears ownership.
-area: ["scripts/cleanup.py", "scripts/report.py", "scarecrow/session.py", "scarecrow/native_import.py", "scarecrow/app.py", "scarecrow/native_runtime.py", "scarecrow/native_bridge.py", "scarecrow/capture_executor.py", "scarecrow/capture_lifecycle.py", "scarecrow/pipeline.py"]
+area: ["scripts/cleanup.py", "scripts/report.py", "scarecrow/session.py", "scarecrow/session/**", "scarecrow/native_import.py", "scarecrow/native_import/**", "scarecrow/app.py", "scarecrow/app/**", "scarecrow/native_runtime.py", "scarecrow/native_runtime/**", "scarecrow/native_bridge.py", "scarecrow/native_bridge/**", "scarecrow/capture_executor.py", "scarecrow/capture_executor/**", "scarecrow/capture_lifecycle.py", "scarecrow/pipeline.py"]
 gate_test: tests/test_cleanup.py::test_live_session_never_discarded
 threshold: 3
 rationale: Prevents cleanup from moving an in-progress recording or unresolved imported session out from under its owner, corrupting/losing work or silently skipping required speaker, summary, or task decisions. PID-only checks are not enough: a reused PID must not protect a crashed session, and a wall-clock step must not make a still-running owner look reclaimable. Unreadable markers fail safe toward protection rather than cleanup.
 
 ### INV-6 — Dropped audio frames, transcript/recording write failures, and dead capture streams are always surfaced to the user, never silently swallowed.
-area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/session.py", "scarecrow/audio_tap.py", "scarecrow/app.py", "scarecrow/transcriber.py", "scarecrow/batching.py", "scarecrow/devices.py", "scarecrow/shutdown.py", "scarecrow/aec_capture.py"]
+area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/session.py", "scarecrow/session/**", "scarecrow/audio_tap.py", "scarecrow/app.py", "scarecrow/app/**", "scarecrow/transcriber.py", "scarecrow/batching.py", "scarecrow/devices.py", "scarecrow/devices/**", "scarecrow/shutdown.py", "scarecrow/aec_capture.py", "scarecrow/aec_capture/**"]
 gate_test: tests/test_sys_audio.py::test_sys_write_failure_is_surfaced; tests/test_stt_backend.py::test_daemon_stt_failure_is_surfaced
 threshold: 3
 rationale: Prevents silent data loss the user only discovers later — sys-audio frame drops, ongoing transcript-write failures, a dead Process Tap, a swallowed PortAudio re-init that breaks the mic (RC6), or a daemon-only STT failure vanishing instead of surfacing (M1: scarecrow's batch STT has no in-process fallback, so a daemon failure must reach the user, never be silently dropped).
 
 ### INV-7 — Speaker identity is per-segment provenance: an ephemeral per-clustering `SPEAKER_xx` ordinal is never persisted as a durable cross-segment or cross-chunk identity.
-area: ["scarecrow/speaker_review.py", "scarecrow/speaker_bootstrap.py", "scarecrow/segments.py", "scarecrow/diarizer.py"]
+area: ["scarecrow/speaker_review.py", "scarecrow/speaker_bootstrap.py", "scarecrow/speaker_bootstrap/**", "scarecrow/segments.py", "scarecrow/diarizer.py", "scarecrow/diarizer/**"]
 gate_test: tests/test_speaker_review.py::test_live_multi_segment_review_no_name_swap
 threshold: 3
 rationale: pyannote renumbers SPEAKER_xx independently per clustering unit (segment, and any pre-chunk), so treating a bare label as a stable identity conflates unrelated speakers — producing wrong names in summaries and, worse, admitting a wrong-person embedding into the voice-fingerprint library (F9/F9b; Tasks 12 + 10b). Prevents the biometric-provenance corruption class. Added 2026-07-17 (Tier B plan, warp review CR-7).
 
 ### INV-8 — The speaker library never persists non-finite numeric values (NaN/Infinity); `save()` validates and raises on any non-finite threshold or embedding component, and the mutators (`set_thresholds`, `admit`) reject non-finite input.
-area: ["scarecrow/speaker_library.py", "scarecrow/speaker_bootstrap.py"]
+area: ["scarecrow/speaker_library.py", "scarecrow/speaker_library/**", "scarecrow/speaker_bootstrap.py", "scarecrow/speaker_bootstrap/**"]
 gate_test: tests/test_speaker_library.py::test_save_rejects_non_finite
 threshold: 3
 rationale: A NaN/Inf threshold silently disables all speaker auto-suggest — `score >= NaN` is always False, so every match tiers to "none" — and the poison persists across loads because `json.dump` emits non-standard `NaN` and the loader re-reads it faithfully. Read-side guards alone are scattered defenses around an unvalidated store; the class is eliminated only by failing loudly at the write boundary. Calibration (`compute_calibration`) must also never return a non-finite threshold. Added 2026-07-18 (integrity consolidation, contrarian CR-5/CR-9).
 
 ### INV-9 — Exactly one CoreAudio Process Tap is live per session; archived system audio is derived from the far channel of the mic+tap aggregate, never from an independent capture stream.
-area: ["scarecrow/audio_tap.py", "scarecrow/sys_audio.py", "scarecrow/aec_capture.py", "scarecrow/app.py", "scarecrow/__main__.py"]
+area: ["scarecrow/audio_tap.py", "scarecrow/sys_audio.py", "scarecrow/aec_capture.py", "scarecrow/aec_capture/**", "scarecrow/app.py", "scarecrow/app/**", "scarecrow/__main__.py"]
 gate_test: tests/test_inv9_single_tap.py
 threshold: 3
 rationale: Two independent taps on the global system-audio source are the precondition for the tap-wedging failure behind INV-6's repeated recoveries. The aggregate is created before live streams open, and its far frames feed the single system-audio writer. The invariant is unconditional: no focus or fallback path may create a second tap. Added 2026-08-07 (unified aggregate capture plan).
