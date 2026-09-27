@@ -3,12 +3,6 @@
 # reasonably be split; "not refactored yet" is not one. Legacy entries record files already
 # over 800 lines when this rule was adopted: split them when next substantially changed,
 # then delete the entry. Entries record a reason, never a line cap.
-benchmarks/aec_spike/aec3_ceiling.py legacy 2026-09-25: over 800 lines when the rule was adopted
-benchmarks/aec_spike/archive_quality.py legacy 2026-09-25: over 800 lines when the rule was adopted
-benchmarks/aec_spike/measure.py legacy 2026-09-25: over 800 lines when the rule was adopted
-benchmarks/aec_spike/mic_tap_aggregate.py legacy 2026-09-25: over 800 lines when the rule was adopted
-benchmarks/bench_diarization.py legacy 2026-09-25: over 800 lines when the rule was adopted
-benchmarks/bench_summarizer.py legacy 2026-09-25: over 800 lines when the rule was adopted
 native/ScarecrowMac/ScarecrowBridgeClient.swift legacy 2026-09-25: over 800 lines when the rule was adopted
 native/ScarecrowMac/ScarecrowImport.swift legacy 2026-09-25: over 800 lines when the rule was adopted
 native/ScarecrowMacTests/ScarecrowBridgeClientTests.swift legacy 2026-09-25: over 800 lines when the rule was adopted
