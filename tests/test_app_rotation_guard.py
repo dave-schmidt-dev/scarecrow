@@ -1,7 +1,7 @@
 """Task 1.4b — static guard: every recorder-touching ON-LOOP callback must
 early-out on ``_capture_busy``.
 
-This is a pure AST scan of ``scarecrow/app.py`` — it never imports or
+This is a pure AST scan of the ``scarecrow/app`` source — it never imports or
 instantiates ``ScarecrowApp``. It complements (does not replace) the
 runtime INV-3 gate in ``test_app_shutdown.py``, which drives the off-loop
 teardown OWNERS (``_switch_input_device``, ``_finalize_rotation``,
@@ -29,9 +29,8 @@ instead of quietly shrinking the coverage.
 from __future__ import annotations
 
 import ast
-from pathlib import Path
 
-APP_PY = Path(__file__).resolve().parent.parent / "scarecrow" / "app.py"
+from tests.python_source import class_methods
 
 RECORDER_ATTRS = {"mic", "system"}
 NAMED_HELPERS = {"_check_device_loss", "_handle_flush", "_on_vad_poll"}
@@ -125,21 +124,12 @@ def _has_capture_busy_guard(func: ast.AST) -> bool:
     return False
 
 
-def _load_scarecrow_app_class(tree: ast.Module) -> ast.ClassDef:
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and node.name == "ScarecrowApp":
-            return node
-    raise AssertionError("class ScarecrowApp not found in scarecrow/app.py")
-
-
 def _find_scoped_methods(
-    class_node: ast.ClassDef,
+    methods: list[ast.FunctionDef | ast.AsyncFunctionDef],
 ) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
     """Recorder-touching, on-loop (non-off-loop-dispatching) callbacks."""
     scoped: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
-    for item in class_node.body:
-        if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
+    for item in methods:
         if not (item.name.startswith("action_") or item.name in NAMED_HELPERS):
             continue
         if _touches_recorder(item) and not _calls_off_loop_dispatch(item):
@@ -156,9 +146,7 @@ def test_scoped_method_set_matches_expected() -> None:
     ``EXPECTED_SCOPED_METHODS`` rather than the guard assertion below
     silently covering a different set than intended.
     """
-    tree = ast.parse(APP_PY.read_text(encoding="utf-8"), filename=str(APP_PY))
-    class_node = _load_scarecrow_app_class(tree)
-    scoped = _find_scoped_methods(class_node)
+    scoped = _find_scoped_methods(class_methods("scarecrow/app", "ScarecrowApp"))
 
     assert set(scoped) == EXPECTED_SCOPED_METHODS, (
         "Recorder-touching on-loop callback set has drifted from expectation. "
@@ -176,9 +164,7 @@ def test_every_recorder_touching_on_loop_callback_guards_on_capture_busy() -> No
     Fails if the ``_capture_busy`` guard is removed, or weakened to no
     longer gate the recorder-touching code, from any in-scope method.
     """
-    tree = ast.parse(APP_PY.read_text(encoding="utf-8"), filename=str(APP_PY))
-    class_node = _load_scarecrow_app_class(tree)
-    scoped = _find_scoped_methods(class_node)
+    scoped = _find_scoped_methods(class_methods("scarecrow/app", "ScarecrowApp"))
 
     unguarded = sorted(
         name for name, func in scoped.items() if not _has_capture_busy_guard(func)

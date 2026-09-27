@@ -121,6 +121,7 @@ TEST_FILES=(
   tests/test_capture_factories.py
   tests/test_capture_slot_inventory.py
   tests/test_decomposition_boundaries.py
+  tests/test_python_source.py
   tests/test_invariant_coverage.py
   tests/test_mac_capture_layout_contract.py
   tests/test_mac_permission_settings_contract.py

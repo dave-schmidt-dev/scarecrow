@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from tests.mac_source import mac_source
+from tests.python_source import module_text
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -30,7 +31,7 @@ def test_mac_parity_surface_and_recovery_contract_is_present() -> None:
 
 
 def test_stop_finalization_and_native_timeout_preserve_bridge_heartbeat() -> None:
-    python_bridge = (ROOT / "scarecrow/native_bridge.py").read_text(encoding="utf-8")
+    python_bridge = module_text("scarecrow/native_bridge")
     mac_bridge = (ROOT / "native/ScarecrowMac/ScarecrowBridgeClient.swift").read_text(
         encoding="utf-8"
     )

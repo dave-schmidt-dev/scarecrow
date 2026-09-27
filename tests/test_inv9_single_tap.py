@@ -14,6 +14,7 @@ import numpy as np
 import soundfile as sf
 
 from scarecrow.session import Session, resolve_audio_path
+from tests.python_source import module_tree
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PRODUCTION_ROOT = PROJECT_ROOT / "scarecrow"
@@ -44,7 +45,7 @@ def _tree(path: Path) -> ast.Module:
 def test_no_standalone_tap_symbols_remain_in_production_ast() -> None:
     """No deleted tap/recovery API may return through a production call site."""
     findings: list[str] = []
-    for path in sorted(PRODUCTION_ROOT.glob("*.py")):
+    for path in sorted(PRODUCTION_ROOT.rglob("*.py")):
         tree = _tree(path)
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -109,7 +110,7 @@ def test_startup_prebuilds_one_aggregate_and_recording_does_not_create_another()
     ]
     assert len(startup_calls) == 1
 
-    app_tree = _tree(PRODUCTION_ROOT / "app.py")
+    app_tree = module_tree("scarecrow/app")
     start_methods = [
         node
         for node in ast.walk(app_tree)

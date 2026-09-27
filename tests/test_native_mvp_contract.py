@@ -10,6 +10,7 @@ import subprocess
 from pathlib import Path
 
 from tests.mac_source import mac_source
+from tests.python_source import module_text
 
 ROOT = Path(__file__).resolve().parents[1]
 SHARED_DIR = ROOT / "native" / "ScarecrowShared"
@@ -1426,12 +1427,12 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
 
     runtime_protocol = (ROOT / "scarecrow" / "runtime_protocol.py").read_text()
     assert 'NOTE = "note"' in runtime_protocol
-    native_runtime = (ROOT / "scarecrow" / "native_runtime.py").read_text()
+    native_runtime = module_text("scarecrow/native_runtime")
     assert "CommandName.NOTE" in native_runtime
 
     bridge_path = ROOT / "native" / "ScarecrowMac" / "ScarecrowBridgeClient.swift"
     bridge = bridge_path.read_text()
-    python_bridge = (ROOT / "scarecrow" / "native_bridge.py").read_text()
+    python_bridge = module_text("scarecrow/native_bridge")
     assert "heartbeatInterval" in bridge
     assert "private func monitorConnection(" in bridge
     assert (
@@ -2026,7 +2027,7 @@ def test_the_client_outwaits_the_bounded_recall_scan() -> None:
 
 def test_the_client_outwaits_the_bounded_start_dispatch() -> None:
     """Start must not time out before the recorder's finite dispatch wait."""
-    runtime = (ROOT / "scarecrow" / "native_runtime.py").read_text()
+    runtime = module_text("scarecrow/native_runtime")
     bridge = (
         ROOT / "native" / "ScarecrowMac" / "ScarecrowBridgeClient.swift"
     ).read_text()

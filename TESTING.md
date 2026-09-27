@@ -89,6 +89,14 @@ Drive time-based flows (rotation, VAD polls) explicitly — call the production 
 (`_check_segment_boundary()`, `_on_vad_poll()`) and resolve async chains through a bounded
 `await pilot.pause(delay=...)` loop. Never `asyncio.sleep` or `future.result()` in a test.
 
+## Static source checks — `tests/python_source.py`
+
+Tests that inspect Scarecrow source by path (decomposition budgets, slot and anchor guards,
+Python/Swift parity strings) read it through `tests/python_source.py`, the Python counterpart
+of `tests/mac_source.py`. A module is named by its path without `.py` and read whole, whether
+it is one file or a package split from one; a class check covers the class plus the mixins
+it inherits from its own module. A missing module raises instead of passing.
+
 ## Hardware / manual scripts (NOT in the gate)
 
 Human-run, on real hardware; they touch CoreAudio + mic TCC and never assert/fail, so they

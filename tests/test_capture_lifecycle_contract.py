@@ -1,7 +1,8 @@
 """Static authority and completeness guards for the lifecycle substrate."""
 
-import ast
 from pathlib import Path
+
+from tests import python_source
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT = ROOT / "docs" / "capture-lifecycle-owner-contract.md"
@@ -133,8 +134,8 @@ def test_lifecycle_and_resource_modules_do_not_construct_capture_hardware() -> N
 
 
 def test_runtime_exposes_one_async_admission_entrypoint_and_executor_contract() -> None:
-    runtime = (ROOT / "scarecrow/native_runtime.py").read_text(encoding="utf-8")
-    executor = (ROOT / "scarecrow/capture_executor.py").read_text(encoding="utf-8")
+    runtime = python_source.module_text("scarecrow/native_runtime")
+    executor = python_source.module_text("scarecrow/capture_executor")
     assert "def dispatch_operation(" in runtime
     assert "self.lifecycle = CaptureLifecycle(" in runtime
     assert "class CaptureExecutor:" in executor
@@ -146,16 +147,11 @@ def test_runtime_exposes_one_async_admission_entrypoint_and_executor_contract() 
 def test_migrated_device_and_aec_paths_have_no_local_admission_authority() -> None:
     forbidden = ("_capture_operation_lock", "_rebuild_busy", "_rebuild_guard")
 
-    def method_source(relative: str, name: str) -> str:
-        source = (ROOT / relative).read_text(encoding="utf-8")
-        tree = ast.parse(source)
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                and node.name == name
-            ):
-                return ast.get_source_segment(source, node) or ""
-        raise AssertionError(f"missing {relative}::{name}")
+    def method_sources(module: str, name: str) -> list[str]:
+        sources = python_source.function_sources(module, name)
+        if not sources:
+            raise AssertionError(f"missing {module}::{name}")
+        return sources
 
     native_paths = (
         "switch_input",
@@ -164,10 +160,10 @@ def test_migrated_device_and_aec_paths_have_no_local_admission_authority() -> No
         "_aec_tier2_replace",
     )
     for name in native_paths:
-        source = method_source("scarecrow/capture_executor.py", name)
-        assert not any(token in source for token in forbidden), name
+        for source in method_sources("scarecrow/capture_executor", name):
+            assert not any(token in source for token in forbidden), name
 
     app_paths = ("_runtime_switch_input",)
     for name in app_paths:
-        source = method_source("scarecrow/app.py", name)
-        assert "_rebuild_generation" not in source, name
+        for source in method_sources("scarecrow/app", name):
+            assert "_rebuild_generation" not in source, name

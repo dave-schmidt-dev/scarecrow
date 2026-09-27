@@ -32,6 +32,7 @@ from scarecrow.native_runtime import (
     ScarecrowHeadlessCaptureOwner,
 )
 from scarecrow.session import Session
+from tests.python_source import module_text
 
 
 @pytest.fixture
@@ -1561,7 +1562,7 @@ def test_writer_thread_can_trigger_asynchronous_terminal_cleanup(
 
 
 def test_bridge_source_has_no_terminal_or_editor_access() -> None:
-    source = Path("scarecrow/native_bridge.py").read_text(encoding="utf-8")
+    source = module_text("scarecrow/native_bridge")
     tree = ast.parse(source)
     imported = {
         alias.name.split(".")[0]

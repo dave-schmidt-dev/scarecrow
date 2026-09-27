@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from tests.python_source import module_text
+
 
 def test_capture_modules_route_construction_through_factories() -> None:
-    app = Path("scarecrow/app.py").read_text(encoding="utf-8")
+    app = module_text("scarecrow/app")
     capture = Path("scarecrow/capture.py").read_text(encoding="utf-8")
-    executor = Path("scarecrow/capture_executor.py").read_text(encoding="utf-8")
-    devices = Path("scarecrow/devices.py").read_text(encoding="utf-8")
+    executor = module_text("scarecrow/capture_executor")
+    devices = module_text("scarecrow/devices")
 
     assert "self._runtime_capture = CaptureExecutor(" in app
     assert "app._factories.session_factory(" in capture
@@ -27,13 +29,13 @@ def test_capture_modules_route_construction_through_factories() -> None:
 
 
 def test_native_owner_accepts_the_typed_bundle() -> None:
-    executor = Path("scarecrow/capture_executor.py").read_text(encoding="utf-8")
+    executor = module_text("scarecrow/capture_executor")
     assert "factories: CaptureFactories | None = None" in executor
     assert "self._factories = factories or CaptureFactories.defaults()" in executor
 
 
 def test_tui_resource_projection_is_explicit_and_immutable() -> None:
-    executor = Path("scarecrow/capture_executor.py").read_text(encoding="utf-8")
+    executor = module_text("scarecrow/capture_executor")
     assert "class CaptureResourceView" in executor
     assert "@dataclass(frozen=True, slots=True)" in executor
     assert "def resource_view" in executor
@@ -43,7 +45,7 @@ def test_tui_resource_projection_is_explicit_and_immutable() -> None:
 
 
 def test_app_has_no_capture_resource_storage_slots() -> None:
-    source = Path("scarecrow/app.py").read_text(encoding="utf-8")
+    source = module_text("scarecrow/app")
     for name in (
         "_session",
         "_audio_recorder",
@@ -103,7 +105,7 @@ def test_constructor_anchor_guard_fails_closed() -> None:
         f"{path}: {needle}"
         for path in paths
         for needle in forbidden
-        if needle in path.read_text(encoding="utf-8")
+        if needle in module_text(path.with_suffix("").as_posix())
     ]
     assert not violations, "legacy constructor patch targets remain: " + "; ".join(
         violations

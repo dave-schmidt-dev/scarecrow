@@ -34,9 +34,9 @@ from pathlib import Path
 from scarecrow import capture_aec
 from scarecrow.app import ScarecrowApp
 from tests.helpers import _app
+from tests.python_source import class_methods
 
-APP_PY = Path(__file__).resolve().parent.parent / "scarecrow" / "app.py"
-CAPTURE_AEC_PY = APP_PY.with_name("capture_aec.py")
+CAPTURE_AEC_PY = Path(__file__).resolve().parents[1] / "scarecrow" / "capture_aec.py"
 
 # The recovery reasons that reset the warm-up clock. Cross-checked against the
 # source below so adding a start path without naming it here fails loudly
@@ -48,14 +48,9 @@ EXPECTED_REASONS = {"recovery", "tier1_restart"}
 ALLOWED_ASSIGNERS = {"__init__", "_stamp_aec_started"}
 
 
-def _load_scarecrow_app_class(tree: ast.Module) -> ast.ClassDef:
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef) and node.name == "ScarecrowApp":
-            return node
-    raise AssertionError("ScarecrowApp class not found in scarecrow/app.py")
-
-
-def _methods_assigning_started_at(class_node: ast.ClassDef) -> set[str]:
+def _methods_assigning_started_at(
+    methods: list[ast.FunctionDef | ast.AsyncFunctionDef],
+) -> set[str]:
     """Return every method name containing a ``self._aec_started_at = ...``.
 
     Walks each method body (so nested closures like the off-loop ``_done``
@@ -64,9 +59,7 @@ def _methods_assigning_started_at(class_node: ast.ClassDef) -> set[str]:
     about — those closures are exactly where two of the five sites live).
     """
     found: set[str] = set()
-    for item in class_node.body:
-        if not isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
-            continue
+    for item in methods:
         for node in ast.walk(item):
             if not isinstance(node, ast.Assign):
                 continue
@@ -89,9 +82,8 @@ def test_aec_started_at_assigned_only_via_stamp_helper() -> None:
     leave that path's warm-up invisible in ``debug.log`` and silently
     re-open the measurement gap this instrumentation exists to close.
     """
-    tree = ast.parse(APP_PY.read_text(encoding="utf-8"), filename=str(APP_PY))
-    class_node = _load_scarecrow_app_class(tree)
-    assigners = _methods_assigning_started_at(class_node)
+    methods = class_methods("scarecrow/app", "ScarecrowApp")
+    assigners = _methods_assigning_started_at(methods)
 
     unexpected = sorted(assigners - ALLOWED_ASSIGNERS)
     assert not unexpected, (
