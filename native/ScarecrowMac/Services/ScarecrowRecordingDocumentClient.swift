@@ -1,0 +1,405 @@
+import Foundation
+import Darwin
+
+/// Swift client for archive recording document operations over the bridge.
+@MainActor
+public final class ScarecrowRecordingDocumentClient {
+    public let bridge: any ScarecrowBridgeServing
+    public let recordingsDirectory: URL
+
+    public init(bridge: any ScarecrowBridgeServing, recordingsDirectory: URL) {
+        self.bridge = bridge
+        self.recordingsDirectory = recordingsDirectory
+    }
+
+    /// Load the revisioned document by aggregating all paged entries.
+    /// Falls back to read-only state if the peer lacks document support and no sidecar exists.
+    public func loadDocument(
+        sessionID: String,
+        byteBudget: Int = 120_000,
+        maxEntries: Int = 50_000
+    ) async throws -> ScarecrowRecordingDocument {
+        var currentCursor: Int? = 0
+        var allEntries: [ScarecrowRecordingEntry] = []
+        var allHistory: [ScarecrowRecordingHistoryEntry] = []
+        var allReceipts: [ScarecrowRecordingMutationReceipt] = []
+        var retained: [[String: Any]] = []
+        var summaryChunks: [String] = []
+        var totalBytes = 0
+        var pageCount = 0
+        var initialDoc: ScarecrowRecordingDocument? = nil
+        var expectedRevision: Int? = nil
+        var expectedSourceSHA: String? = nil
+
+        while let cursor = currentCursor {
+            let requestID = UUID().uuidString
+            var payload: [String: Any] = [
+                "session_id": sessionID,
+                "cursor": cursor,
+                "byte_budget": byteBudget,
+            ]
+
+            if let revision = expectedRevision, let source = expectedSourceSHA {
+                payload["expected_revision"] = revision
+                payload["expected_source_sha256"] = source
+            }
+            pageCount += 1
+            guard pageCount <= 5000 else { throw ScarecrowBridgeClientError.invalidFrame }
+            let response: ScarecrowRecordingDocumentResponse
+            do {
+                response = try await bridge.sendDocumentCommand(
+                    name: "recording_document",
+                    payload: payload,
+                    requestID: requestID
+                )
+            } catch let error as ScarecrowBridgeClientError {
+                if case .unsupportedDocuments = error {
+                    return try loadLocalReadOnlyDocument(sessionID: sessionID)
+                }
+                throw error
+            }
+
+            guard response.requestID == requestID, response.command == "recording_document" else {
+                throw ScarecrowBridgeClientError.invalidFrame
+            }
+            if !response.ok {
+                throw ScarecrowBridgeClientError.commandFailed(response.error ?? "Failed to load document", code: response.errorCode)
+            }
+
+            let dict = response.payloadDictionary
+            guard let doc = ScarecrowRecordingDocument.fromPayload(dict), doc.sessionID == sessionID else {
+                throw ScarecrowBridgeClientError.invalidFrame
+            }
+
+            if let rev = expectedRevision, doc.revision != rev {
+                throw ScarecrowBridgeClientError.commandFailed("Document revision changed during pagination")
+            }
+            if let sha = expectedSourceSHA, doc.sourceSHA256 != sha {
+                throw ScarecrowBridgeClientError.commandFailed("Document source hash changed during pagination")
+            }
+            if expectedRevision == nil {
+                expectedRevision = doc.revision
+                expectedSourceSHA = doc.sourceSHA256
+                initialDoc = doc
+            }
+
+            totalBytes += response.payloadData.count
+            guard totalBytes <= 20 * 1024 * 1024 else {
+                throw ScarecrowBridgeClientError.commandFailed("Document exceeds safe memory budget")
+            }
+            if let first = initialDoc {
+                guard doc.hasConflict == first.hasConflict, doc.isReadOnly == first.isReadOnly,
+                      doc.conflictReason == first.conflictReason else { throw ScarecrowBridgeClientError.invalidFrame }
+            }
+            allEntries.append(contentsOf: doc.entries)
+            allHistory.append(contentsOf: doc.history)
+            allReceipts.append(contentsOf: doc.receipts)
+            retained.append(contentsOf: dict["retained_corrections"] as? [[String: Any]] ?? [])
+            if let chunks = dict["summary_chunks"] as? [String] { summaryChunks.append(contentsOf: chunks) }
+            if allEntries.count > maxEntries {
+                throw ScarecrowBridgeClientError.commandFailed("Document entries exceeded safe capacity limit")
+            }
+
+            let hasMore = dict["has_more"] as? Bool ?? false
+            if hasMore {
+                guard let next = recordingWireInteger(dict["next_cursor"]) else {
+                    throw ScarecrowBridgeClientError.invalidFrame
+                }
+                if next <= cursor {
+                    throw ScarecrowBridgeClientError.invalidFrame
+                }
+                currentCursor = next
+            } else {
+                currentCursor = nil
+            }
+        }
+
+        guard let base = initialDoc else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        return ScarecrowRecordingDocument(
+            sessionID: base.sessionID,
+            sourceSHA256: base.sourceSHA256,
+            revision: base.revision,
+            entries: allEntries,
+            history: allHistory,
+            receipts: allReceipts,
+            retainedCorrectionsData: try JSONSerialization.data(withJSONObject: retained),
+            hasConflict: base.hasConflict,
+            conflictReason: base.conflictReason,
+            summaryText: summaryChunks.isEmpty ? base.summaryText : summaryChunks.joined(),
+            isReadOnly: base.isReadOnly,
+            nextCursor: nil,
+            hasMore: false
+        )
+    }
+
+    /// Apply human corrections additively to the document sidecar.
+    /// Reconciles the same mutationID if a timeout leaves the outcome uncertain.
+    public func applyEdits(
+        sessionID: String,
+        mutationID: String = UUID().uuidString,
+        expectedRevision: Int,
+        expectedSourceSHA256: String,
+        edits: [ScarecrowRecordingEntryEdit]
+    ) async throws -> ScarecrowRecordingMutationReceipt {
+        let requestID = UUID().uuidString
+        let payload: [String: Any] = [
+            "session_id": sessionID,
+            "mutation_id": mutationID,
+            "expected_revision": expectedRevision,
+            "expected_source_sha256": expectedSourceSHA256,
+            "edits": edits.map(\.toDictionary),
+        ]
+
+        let response: ScarecrowRecordingDocumentResponse
+        do {
+            response = try await bridge.sendDocumentCommand(
+                name: "recording_edit",
+                payload: payload,
+                requestID: requestID
+            )
+        } catch {
+            if let failure = error as? ScarecrowBridgeClientError, case .commandFailed = failure { throw error }
+            // Reconcile unknown outcome using the exact same mutationID
+            if let reconciled = await reconcileMutation(sessionID: sessionID, mutationID: mutationID),
+               reconciled.revision == expectedRevision + 1,
+               reconciled.sourceSHA256 == expectedSourceSHA256 {
+                return reconciled
+            }
+            throw error
+        }
+
+        guard response.requestID == requestID, response.command == "recording_edit" else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        guard response.ok else {
+            throw ScarecrowBridgeClientError.commandFailed(response.error ?? "Edit rejected", code: response.errorCode)
+        }
+
+        guard let receipt = ScarecrowRecordingMutationReceipt.fromPayload(response.payloadDictionary) else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        guard receipt.mutationID == mutationID, receipt.sessionID == sessionID,
+              receipt.ok, receipt.revision == expectedRevision + 1,
+              receipt.sourceSHA256 == expectedSourceSHA256 else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        return receipt
+    }
+
+    /// Undo to a prior revision by recording an additive reversal.
+    /// Reconciles the same mutationID if a timeout leaves the outcome uncertain.
+    public func undo(
+        sessionID: String,
+        mutationID: String = UUID().uuidString,
+        expectedRevision: Int,
+        targetRevision: Int? = nil,
+        expectedSourceSHA256: String
+    ) async throws -> ScarecrowRecordingMutationReceipt {
+        let requestID = UUID().uuidString
+        var payload: [String: Any] = [
+            "session_id": sessionID,
+            "mutation_id": mutationID,
+            "expected_revision": expectedRevision,
+        ]
+        payload["expected_source_sha256"] = expectedSourceSHA256
+        if let targetRevision {
+            payload["target_revision"] = targetRevision
+        }
+
+        let response: ScarecrowRecordingDocumentResponse
+        do {
+            response = try await bridge.sendDocumentCommand(
+                name: "recording_undo",
+                payload: payload,
+                requestID: requestID
+            )
+        } catch {
+            if let failure = error as? ScarecrowBridgeClientError, case .commandFailed = failure { throw error }
+            // Reconcile unknown outcome using the exact same mutationID
+            if let reconciled = await reconcileMutation(sessionID: sessionID, mutationID: mutationID),
+               reconciled.revision == expectedRevision + 1,
+               reconciled.sourceSHA256 == expectedSourceSHA256 {
+                return reconciled
+            }
+            throw error
+        }
+
+        guard response.requestID == requestID, response.command == "recording_undo" else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        guard response.ok else {
+            throw ScarecrowBridgeClientError.commandFailed(response.error ?? "Undo rejected", code: response.errorCode)
+        }
+
+        guard let receipt = ScarecrowRecordingMutationReceipt.fromPayload(response.payloadDictionary) else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        guard receipt.mutationID == mutationID, receipt.sessionID == sessionID,
+              receipt.ok, receipt.revision == expectedRevision + 1,
+              !receipt.sourceSHA256.isEmpty,
+              receipt.sourceSHA256 == expectedSourceSHA256 else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        return receipt
+    }
+
+    /// Bounded corrected-text recording search with opaque cursors.
+    public func search(
+        query: String,
+        cursor: String? = nil,
+        batchSize: Int = 10
+    ) async throws -> ScarecrowRecordingSearchPage {
+        let requestID = UUID().uuidString
+        var payload: [String: Any] = [
+            "query": query,
+            "batch_size": batchSize,
+        ]
+        if let cursor {
+            payload["cursor"] = cursor
+        }
+
+        let response = try await bridge.sendDocumentCommand(
+            name: "recording_search",
+            payload: payload,
+            requestID: requestID
+        )
+        guard response.requestID == requestID, response.command == "recording_search" else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        guard response.ok else {
+            throw ScarecrowBridgeClientError.commandFailed(response.error ?? "Search failed", code: response.errorCode)
+        }
+        guard let page = ScarecrowRecordingSearchPage.fromPayload(response.payloadDictionary) else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        return page
+    }
+
+    /// Reconcile whether a pending or timed-out mutation committed on the store.
+    private func reconcileMutation(sessionID: String, mutationID: String) async -> ScarecrowRecordingMutationReceipt? {
+        guard let doc = try? await loadDocument(sessionID: sessionID) else {
+            return nil
+        }
+        return doc.receipts.first {
+            $0.mutationID == mutationID && $0.sessionID == sessionID && $0.ok
+                && $0.sourceSHA256 == doc.sourceSHA256 && $0.revision <= doc.revision
+        }
+    }
+
+    /// Local fallback when the bridge peer is older and does not support document commands.
+    /// Strictly requires containment, no symlinks, and NO existing sidecar file.
+    private func loadLocalReadOnlyDocument(sessionID: String) throws -> ScarecrowRecordingDocument {
+        // Enforce address containment
+        if sessionID.isEmpty || sessionID.contains("/") || sessionID.contains("\\") || sessionID.hasPrefix(".") {
+            throw ScarecrowBridgeClientError.commandFailed("Invalid session address format")
+        }
+
+        let sessionDir = recordingsDirectory.appendingPathComponent(sessionID).standardizedFileURL
+        guard sessionDir.deletingLastPathComponent() == recordingsDirectory.standardizedFileURL else {
+            throw ScarecrowBridgeClientError.commandFailed("Session address escapes recording root")
+        }
+
+        // Check for symlinks
+        let resourceValues = try sessionDir.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+        if resourceValues.isSymbolicLink == true || resourceValues.isDirectory != true {
+            throw ScarecrowBridgeClientError.commandFailed("Symlinked session directory rejected")
+        }
+
+        // Offline peer with existing sidecar must reject fallback rather than disguising lost edits
+        let sidecarURL1 = sessionDir.appendingPathComponent("recording_document.json")
+        let sidecarURL2 = sessionDir.appendingPathComponent("corrections.json")
+        if pathExists(sidecarURL1) || pathExists(sidecarURL2) || pathExists(sessionDir.appendingPathComponent(".discarded")) {
+            throw ScarecrowBridgeClientError.unavailable("Cannot fall back to raw legacy transcript: session has existing corrections sidecar")
+        }
+
+        let transcriptURL = sessionDir.appendingPathComponent("transcript.jsonl")
+        guard FileManager.default.fileExists(atPath: transcriptURL.path) else {
+            throw ScarecrowBridgeClientError.unavailable("Recording document operations not supported and transcript missing")
+        }
+
+        let data = try boundedFileData(transcriptURL)
+        guard let raw = String(data: data, encoding: .utf8) else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        var entries: [ScarecrowRecordingEntry] = []
+        for (idx, line) in raw.components(separatedBy: .newlines).enumerated() {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            guard let lineData = trimmed.data(using: .utf8),
+                  let obj = try JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
+                throw ScarecrowBridgeClientError.invalidFrame
+            }
+            let type = obj["type"] as? String ?? ""
+            if type == "annotation_update" || type == "annotation_delete" {
+                throw ScarecrowBridgeClientError.unavailable("Annotation history requires the document service")
+            }
+            guard type == "transcript" || type == "note" else { continue }
+            let text = obj["text"] as? String ?? ""
+            entries.append(
+                ScarecrowRecordingEntry(
+                    id: "line_\(idx)",
+                    lineIndex: idx,
+                    sourceDigest: "",
+                    entryType: type,
+                    source: obj["source"] as? String ?? "mic",
+                    elapsed: (obj["elapsed"] as? NSNumber)?.doubleValue ?? 0.0,
+                    timestamp: obj["timestamp"] as? String ?? "",
+                    text: text,
+                    originalText: text,
+                    isModified: false,
+                    isDeleted: false
+                )
+            )
+        }
+
+        var summaryText: String?
+        let summaryURL = sessionDir.appendingPathComponent("summary.md")
+        if pathExists(summaryURL) {
+            let summaryData = try boundedFileData(summaryURL)
+            guard let text = String(data: summaryData, encoding: .utf8) else {
+                throw ScarecrowBridgeClientError.invalidFrame
+            }
+            summaryText = text
+        }
+
+        return ScarecrowRecordingDocument(
+            sessionID: sessionID,
+            sourceSHA256: "",
+            revision: 0,
+            entries: entries,
+            history: [],
+            hasConflict: false,
+            conflictReason: nil,
+            summaryText: summaryText,
+            isReadOnly: true,
+            nextCursor: nil,
+            hasMore: false
+        )
+    }
+    private func pathExists(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0
+    }
+
+    private func boundedFileData(_ url: URL) throws -> Data {
+        let descriptor = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else { throw ScarecrowBridgeClientError.invalidFrame }
+        defer { Darwin.close(descriptor) }
+        var info = stat()
+        let limit = 10 * 1024 * 1024
+        guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size <= limit else { throw ScarecrowBridgeClientError.invalidFrame }
+        var result = Data()
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let count = Darwin.read(descriptor, &buffer, min(buffer.count, limit + 1 - result.count))
+            guard count >= 0 else { throw ScarecrowBridgeClientError.invalidFrame }
+            if count == 0 { return result }
+            result.append(contentsOf: buffer.prefix(count))
+            guard result.count <= limit else { throw ScarecrowBridgeClientError.invalidFrame }
+        }
+    }
+
+}

@@ -57,9 +57,11 @@ def _suite_fixture(tmp_path: Path, worker_source: str) -> Path:
 
 
 def _run_suite_fixture(
-    root: Path, timeout: str | None
+    root: Path, timeout: str | None, **extra_env: str
 ) -> subprocess.CompletedProcess[str]:
     env = {**os.environ, "TMPDIR": str(root), "SCARECROW_TEST_JOBS": "1"}
+    env.pop("SCARECROW_TEST_FILES", None)
+    env.update(extra_env)
     if timeout is not None:
         env["SCARECROW_TEST_FILE_TIMEOUT_SECONDS"] = timeout
     else:
@@ -144,6 +146,7 @@ def test_suite_signal_removes_its_temp_log_directory(tmp_path: Path) -> None:
     )
     env = {**os.environ, "TMPDIR": str(root), "SCARECROW_TEST_JOBS": "1"}
     env.pop("SCARECROW_TEST_FILE_TIMEOUT_SECONDS", None)
+    env.pop("SCARECROW_TEST_FILES", None)
     runner = subprocess.Popen(
         ["bash", "scripts/run_test_suite.sh"],
         cwd=root,
@@ -486,3 +489,64 @@ def test_conftest_registers_portaudio_cleanup() -> None:
     assert "atexit" in conftest
     assert "_terminate" in conftest
     assert "sounddevice" in conftest
+
+
+def test_suite_focused_files_selection_and_validation(tmp_path: Path) -> None:
+    root = _suite_fixture(tmp_path, "print('done')\n")
+    (root / "tests/test_synthetic_2.py").write_text("", encoding="utf-8")
+    script = (root / "scripts/run_test_suite.sh").read_text(encoding="utf-8")
+    script = script.replace(
+        "TEST_FILES=(\n  tests/test_synthetic.py\n)",
+        "TEST_FILES=(\n  tests/test_synthetic.py\n  tests/test_synthetic_2.py\n)",
+    )
+    (root / "scripts/run_test_suite.sh").write_text(script, encoding="utf-8")
+
+    # Valid subset selection
+    res = _run_suite_fixture(root, None, SCARECROW_TEST_FILES="tests/test_synthetic.py")
+    assert res.returncode == 0, res.stderr
+    assert "RUN: tests/test_synthetic.py" in res.stdout
+    assert "tests/test_synthetic_2.py" not in res.stdout
+    assert "1 passed (1 files)" in res.stdout
+
+    # Reject unknown file
+    res = _run_suite_fixture(root, None, SCARECROW_TEST_FILES="tests/test_unknown.py")
+    assert res.returncode == 2
+    assert "unregistered file" in res.stderr
+
+    # Reject duplicate file
+    res = _run_suite_fixture(
+        root,
+        None,
+        SCARECROW_TEST_FILES="tests/test_synthetic.py,tests/test_synthetic.py",
+    )
+    assert res.returncode == 2
+    assert "duplicate file" in res.stderr
+
+    # Reject empty list
+    res = _run_suite_fixture(root, None, SCARECROW_TEST_FILES="")
+    assert res.returncode == 2
+    assert "expected non-empty list" in res.stderr
+
+
+def test_suite_custom_python_executable(tmp_path: Path) -> None:
+    root = _suite_fixture(tmp_path, "print('done')\n")
+    custom_python = root / "custom_python"
+    custom_python.symlink_to(sys.executable)
+
+    # Valid custom python
+    res = _run_suite_fixture(
+        root, None, SCARECROW_TEST_PYTHON=str(custom_python.resolve())
+    )
+    assert res.returncode == 0, res.stderr
+
+    # Reject non-absolute path
+    res = _run_suite_fixture(root, None, SCARECROW_TEST_PYTHON="python3")
+    assert res.returncode == 2
+    assert "expected an absolute executable path" in res.stderr
+
+    # Reject non-executable path
+    res = _run_suite_fixture(
+        root, None, SCARECROW_TEST_PYTHON="/nonexistent/bin/python"
+    )
+    assert res.returncode == 2
+    assert "expected an absolute executable path" in res.stderr

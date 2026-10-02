@@ -11,6 +11,9 @@ def test_mac_parity_surface_and_recovery_contract_is_present() -> None:
     bridge = (ROOT / "native/ScarecrowMac/ScarecrowBridgeClient.swift").read_text(
         encoding="utf-8"
     )
+    wire_types = (
+        ROOT / "native/ScarecrowMac/Models/ScarecrowBridgeWireTypes.swift"
+    ).read_text(encoding="utf-8")
     for command in (
         "input_devices",
         "switch_input",
@@ -22,12 +25,12 @@ def test_mac_parity_surface_and_recovery_contract_is_present() -> None:
     ):
         assert f'"{command}"' in app
     for command in ("stop_without_summary", "speaker_recall"):
-        assert f'"{command}"' in bridge
+        assert f'"{command}"' in bridge or f'"{command}"' in wire_types
     for artifact in ("transcript.jsonl", "summary.md", "summary.html", "summary.pdf"):
         assert f'"{artifact}"' in app
     assert "unsupportedCapabilityMessage" in app
     assert "recoverProcessing" in app
-    assert "typedPayload" in bridge
+    assert "typedPayload" in wire_types or "typedPayload" in bridge
 
 
 def test_stop_finalization_and_native_timeout_preserve_bridge_heartbeat() -> None:

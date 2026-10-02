@@ -859,13 +859,13 @@ final class ScarecrowBridgeClientTests: XCTestCase {
 }
 
 @MainActor
-private final class BridgeTestClock {
+final class BridgeTestClock {
     private(set) var value = Date(timeIntervalSince1970: 1_000)
     func advance(_ interval: TimeInterval) { value = value.addingTimeInterval(interval) }
 }
 
 @MainActor
-private final class BridgeTestChild: ScarecrowBridgeOwnedChild {
+final class BridgeTestChild: ScarecrowBridgeOwnedChild {
     var isRunning: Bool
     private var storedExitStatus: Int32?
     private(set) var terminateCount = 0
@@ -890,7 +890,7 @@ private final class BridgeTestChild: ScarecrowBridgeOwnedChild {
 }
 
 @MainActor
-private final class BridgeTestTransport: ScarecrowBridgeTransport {
+final class BridgeTestTransport: ScarecrowBridgeTransport {
     private let clock: BridgeTestClock
     private var frames: [Data]
     private let failRead: Bool
@@ -899,6 +899,7 @@ private final class BridgeTestTransport: ScarecrowBridgeTransport {
     private let automaticCommandResponses: Bool
     private let heartbeatResponseDelay: TimeInterval
     private var timedFrames: [(availableAt: Date, data: Data)] = []
+    var yieldReads = false
     private(set) var writes: [Data] = []
     private(set) var readCount = 0
     private(set) var isClosed = false
@@ -965,6 +966,7 @@ private final class BridgeTestTransport: ScarecrowBridgeTransport {
         }
     }
     func readFrame(timeout: TimeInterval) async throws -> Data? {
+        if yieldReads { await Task.yield() }
         readCount += 1
         guard !isClosed else { throw ScarecrowBridgeClientError.invalidFrame }
         if failRead { throw ScarecrowBridgeClientError.invalidFrame }
@@ -989,7 +991,7 @@ private final class BridgeTestTransport: ScarecrowBridgeTransport {
 }
 
 @MainActor
-private final class BridgeLifecycleRig {
+final class BridgeLifecycleRig {
     static let ownerToken = "bridge-test-owner"
     static let ack = Data(#"{"protocol":"scarecrow.native.bridge","version":1,"type":"hello_ack","owner_token":"bridge-test-owner"}"#.utf8)
 

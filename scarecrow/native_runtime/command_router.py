@@ -20,6 +20,7 @@ from scarecrow.decision_runtime import (
     TUIDecisionAdapter,  # noqa: F401 - legacy import path for TUI callers
 )
 from scarecrow.runtime_protocol import (
+    ARCHIVE_COMMANDS,
     CommandName,
     EventName,
     RuntimeCommand,
@@ -465,6 +466,19 @@ class CommandRouterMixin:
                 f"Recovering session {raw_session_dir}" if not warning else str(warning)
             )
             return {"result": "recovered", "warning": warning}
+        if name in ARCHIVE_COMMANDS:
+            dispatch_archive = getattr(self, "dispatch_archive_command", None)
+            if callable(dispatch_archive):
+                resp = dispatch_archive(command)
+                if not resp.ok:
+                    raise RuntimeCommandError(
+                        resp.error_code or RuntimeErrorCode.CAPTURE_FAILURE,
+                        resp.error or "archive operation failed",
+                    )
+                return resp.payload
+            raise RuntimeCommandError(
+                RuntimeErrorCode.UNAVAILABLE, "archive document service unavailable"
+            )
         raise RuntimeCommandError(
             RuntimeErrorCode.INVALID_COMMAND, f"unsupported command {name.value}"
         )

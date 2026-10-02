@@ -104,6 +104,8 @@ class ConnectionMixin:
                     "transcripts",
                     "quick_stop",
                     "speaker_recall",
+                    "recording_documents",
+                    "recording_search",
                 ],
             }
             if self.owner_token is not None:
@@ -170,7 +172,14 @@ class ConnectionMixin:
             return True
         if frame_type in {"command", "request"}:
             command = frame.get("command", frame.get("name"))
-            if self._stop_finalizing.is_set():
+            archive_command_names = {
+                CommandName.RECORDING_DOCUMENT.value,
+                CommandName.RECORDING_READ.value,
+                CommandName.RECORDING_EDIT.value,
+                CommandName.RECORDING_UNDO.value,
+                CommandName.RECORDING_SEARCH.value,
+            }
+            if self._stop_finalizing.is_set() and command not in archive_command_names:
                 self._send_stop_busy(frame)
                 return True
             if command in {
@@ -262,22 +271,34 @@ class ConnectionMixin:
 
     def _send_operation_outcome(self, outcome) -> None:
         """Queue one asynchronous lifecycle response without blocking reader I/O."""
+        archive_names = {
+            CommandName.RECORDING_DOCUMENT.value,
+            CommandName.RECORDING_READ.value,
+            CommandName.RECORDING_EDIT.value,
+            CommandName.RECORDING_UNDO.value,
+            CommandName.RECORDING_SEARCH.value,
+        }
         response = getattr(outcome, "response", None)
         if response is not None and hasattr(response, "to_message"):
-            self._safe_send({"protocol": BRIDGE_PROTOCOL, **response.to_message()})
+            is_archive = getattr(response, "command", "") in archive_names
+            self._safe_send(
+                {"protocol": BRIDGE_PROTOCOL, **response.to_message()},
+                is_archive=is_archive,
+            )
             if (
                 getattr(response, "ok", False)
                 and response.command == CommandName.SHUTDOWN.value
             ):
                 self._stop.set()
             return
+        cmd = getattr(getattr(outcome, "kind", None), "value", "")
         self._safe_send(
             {
                 "protocol": BRIDGE_PROTOCOL,
                 "version": self._version or BRIDGE_VERSION,
                 "type": "response",
                 "request_id": getattr(outcome, "operation_id", ""),
-                "command": getattr(getattr(outcome, "kind", None), "value", ""),
+                "command": cmd,
                 "ok": False,
                 "state": self.runtime.state.value,
                 "payload": {},
@@ -285,13 +306,15 @@ class ConnectionMixin:
                     "busy"
                     if getattr(outcome, "error_code", None) == "busy"
                     else "shutting_down"
-                    if getattr(outcome, "error_code", None) == "closed"
+                    if getattr(outcome, "error_code", None)
+                    in {"closed", "shutting_down"}
                     else "timeout"
                     if getattr(outcome, "quarantined", False)
                     else "capture_failure"
                 ),
                 "error": getattr(outcome, "error", None) or "operation failed",
-            }
+            },
+            is_archive=cmd in archive_names,
         )
 
     def _finalize_stop(
@@ -326,8 +349,40 @@ class ConnectionMixin:
             self._on_runtime_event(event)
         return decision_ids
 
-    def _safe_send(self, message: Mapping[str, object]) -> None:
+    def _safe_send(
+        self, message: Mapping[str, object], *, is_archive: bool = False
+    ) -> bool:
         with self._shutdown_condition:
             writer = self._writer
-        if writer is not None:
-            writer.send(message)
+        if writer is None:
+            return False
+        sent = writer.send(message, is_archive=is_archive)
+        if not sent and is_archive:
+            cmd = message.get("command", "")
+            req_id = message.get("request_id", "")
+            is_ok = bool(message.get("ok", False))
+            if not is_ok or cmd in {
+                CommandName.RECORDING_EDIT.value,
+                CommandName.RECORDING_UNDO.value,
+            }:
+                sent = writer.send(message, is_archive_control=True)
+            else:
+                overload_response = {
+                    "protocol": BRIDGE_PROTOCOL,
+                    "version": self._version or BRIDGE_VERSION,
+                    "type": "response",
+                    "request_id": str(req_id),
+                    "command": str(cmd),
+                    "ok": False,
+                    "state": self.runtime.state.value,
+                    "payload": {},
+                    "error_code": "busy",
+                    "error": "archive response queue overloaded",
+                }
+                sent = writer.send(overload_response, is_archive_control=True)
+        if not sent and is_archive:
+            # Saturated control admission is fail-visible; persisted mutation
+            # receipts allow the peer to reconcile after reconnecting.
+            with contextlib.suppress(OSError):
+                writer.conn.shutdown(socket.SHUT_RDWR)
+        return sent

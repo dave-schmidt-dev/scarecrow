@@ -28,9 +28,19 @@ from .logging_setup import log
 class _SocketWriter:
     """Single outbound writer with a bounded queue."""
 
-    def __init__(self, conn: socket.socket, *, capacity: int) -> None:
+    def __init__(
+        self,
+        conn: socket.socket,
+        *,
+        capacity: int,
+        archive_capacity: int | None = None,
+    ) -> None:
         self.conn = conn
         self.queue: Queue[bytes | None] = Queue(maxsize=capacity)
+        self.archive_queue: Queue[bytes | None] = Queue(
+            maxsize=archive_capacity if archive_capacity is not None else capacity
+        )
+        self.archive_control_queue: Queue[bytes | None] = Queue(maxsize=16)
         self.dropped = 0
         self._meter_lock = threading.Lock()
         self._pending_meter: bytes | None = None
@@ -55,7 +65,12 @@ class _SocketWriter:
                 self._thread.start()
 
     def send(
-        self, message: Mapping[str, object], *, event_name: str | None = None
+        self,
+        message: Mapping[str, object],
+        *,
+        event_name: str | None = None,
+        is_archive: bool = False,
+        is_archive_control: bool = False,
     ) -> bool:
         if self._stop.is_set():
             return False
@@ -84,6 +99,20 @@ class _SocketWriter:
                 self._pending_meter = frame
             self._log_meter_stats()
             return True
+        if is_archive_control:
+            try:
+                self.archive_control_queue.put_nowait(frame)
+                return True
+            except Full:
+                return False
+        if is_archive:
+            try:
+                # Dedicated bounded archive queue: archive traffic never
+                # evicts capture frames.
+                self.archive_queue.put_nowait(frame)
+                return True
+            except Full:
+                return False
         try:
             self.queue.put_nowait(frame)
             return True
@@ -112,6 +141,8 @@ class _SocketWriter:
             if join_writer:
                 with contextlib.suppress(Full):
                     self.queue.put_nowait(None)
+                with contextlib.suppress(Full):
+                    self.archive_queue.put_nowait(None)
         if join_writer and self._thread is not threading.current_thread():
             self._thread.join(timeout=WRITER_JOIN_TIMEOUT)
             if self._thread.is_alive():
@@ -137,14 +168,23 @@ class _SocketWriter:
                     nonmeter_frames_since_meter = 0
             if frame is None:
                 try:
-                    frame = self.queue.get(timeout=0.2)
+                    frame = self.queue.get(timeout=0.05)
                 except Empty:
                     with self._meter_lock:
                         frame = self._pending_meter
                         self._pending_meter = None
-                    if frame is None:
-                        continue
-                    is_meter = True
+                    if frame is not None:
+                        is_meter = True
+                    else:
+                        try:
+                            frame = self.archive_control_queue.get_nowait()
+                        except Empty:
+                            try:
+                                frame = self.archive_queue.get(timeout=0.05)
+                            except Empty:
+                                continue
+                        if frame is None:
+                            return
             if frame is None:
                 return
             try:

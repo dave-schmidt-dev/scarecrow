@@ -45,8 +45,16 @@ def test_mac_recording_library_identity_and_non_destructive_actions() -> None:
 def test_mac_library_location_picker_and_reconfiguration_contract() -> None:
     app = mac_source()
     bridge = (
-        ROOT / "native" / "ScarecrowMac" / "ScarecrowBridgeClient.swift"
-    ).read_text()
+        (ROOT / "native" / "ScarecrowMac" / "ScarecrowBridgeClient.swift").read_text()
+        + "\n"
+        + (
+            ROOT
+            / "native"
+            / "ScarecrowMac"
+            / "Models"
+            / "ScarecrowBridgeWireTypes.swift"
+        ).read_text()
+    )
 
     assert "public enum ScarecrowMacLibraryLocation" in app
     assert 'userDefaultsKey = "ScarecrowMacRecordingsDirectory"' in app

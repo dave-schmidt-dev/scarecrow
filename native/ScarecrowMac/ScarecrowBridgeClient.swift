@@ -2,593 +2,6 @@ import Darwin
 import Foundation
 import ScarecrowShared
 
-public enum ScarecrowBridgeConnectionState: Equatable, Sendable {
-    case disconnected
-    case connecting
-    case connected
-    case restarting(attempt: Int)
-    case degraded(String)
-}
-
-public enum ScarecrowBridgeStartupPhase: String, Equatable, Sendable {
-    case launcherValidation = "launcher-validation"
-    case childLaunch = "child-launch"
-    case socketReadiness = "socket-readiness"
-    case acknowledgement = "acknowledgement"
-    case connected
-    case heartbeat
-    case disconnect
-    case restartExhausted = "restart-exhausted"
-}
-
-public enum ScarecrowBridgeFailureKind: String, Equatable, Sendable {
-    case launcherUnavailable = "launcher-unavailable"
-    case childLaunchFailed = "child-launch-failed"
-    case childExitedBeforeBind = "child-exited-before-bind"
-    case socketRefused = "socket-refused"
-    case socketReadinessTimeout = "socket-readiness-timeout"
-    case acknowledgementMissing = "acknowledgement-missing"
-    case acknowledgementTimeout = "acknowledgement-timeout"
-    case acknowledgementInvalid = "acknowledgement-invalid"
-    case staleEndpoint = "stale-endpoint"
-    case childExitedBeforeAcknowledgement = "child-exited-before-acknowledgement"
-    case peerDisconnected = "peer-disconnected"
-    case heartbeatTimeout = "heartbeat-timeout"
-    case restartExhausted = "restart-exhausted"
-}
-
-/// The complete allowlist for bridge lifecycle evidence. No child output,
-/// environment value, path, prompt, or exception text can enter this value.
-public struct ScarecrowBridgeDiagnostic: Equatable, Sendable {
-    public let phase: ScarecrowBridgeStartupPhase
-    public let errorKind: ScarecrowBridgeFailureKind
-    public let exitStatus: Int32?
-    public let elapsedMilliseconds: Int
-
-    public init(
-        phase: ScarecrowBridgeStartupPhase,
-        errorKind: ScarecrowBridgeFailureKind,
-        exitStatus: Int32? = nil,
-        elapsedMilliseconds: Int
-    ) {
-        self.phase = phase
-        self.errorKind = errorKind
-        self.exitStatus = exitStatus
-        self.elapsedMilliseconds = max(0, elapsedMilliseconds)
-    }
-
-    public var presentation: String {
-        var fields = [
-            "phase=\(phase.rawValue)",
-            "error=\(errorKind.rawValue)",
-        ]
-        if let exitStatus { fields.append("exit=\(exitStatus)") }
-        fields.append("elapsed_ms=\(elapsedMilliseconds)")
-        return fields.joined(separator: " ")
-    }
-}
-
-public enum ScarecrowBridgeRuntimeState: String, Sendable {
-    case idle, recording, paused, processing, stopped, discarded, error
-}
-
-public struct ScarecrowBridgeDecisionSuggestion: Equatable, Sendable {
-    public let name: String
-    public let confidence: String
-    public let score: Double
-
-    public init(name: String, confidence: String, score: Double) {
-        self.name = name
-        self.confidence = confidence
-        self.score = score
-    }
-
-    public var displayLabel: String {
-        let conf = confidence.prefix(1).uppercased() + confidence.dropFirst()
-        return String(format: "%@ %@ (%.2f)", conf, name, score)
-    }
-}
-
-public struct ScarecrowBridgeDecisionRequest: Equatable, Sendable, Identifiable {
-    public let id: String
-    public let kind: String
-    public let prompt: String
-    public let options: [String]
-    public let summary: String?
-    public let tasks: [String]?
-    public let suggestion: ScarecrowBridgeDecisionSuggestion?
-    public let prefill: String?
-
-    public init(
-        id: String,
-        kind: String,
-        prompt: String,
-        options: [String],
-        summary: String? = nil,
-        tasks: [String]? = nil,
-        suggestion: ScarecrowBridgeDecisionSuggestion? = nil,
-        prefill: String? = nil
-    ) {
-        self.id = id
-        self.kind = kind
-        self.prompt = prompt
-        self.options = options
-        self.summary = summary
-        self.tasks = tasks
-        self.suggestion = suggestion
-        self.prefill = prefill
-    }
-}
-
-public struct ScarecrowBridgeInputDevice: Equatable, Sendable, Identifiable {
-    public let id: Int
-    public let name: String
-
-    public init(id: Int, name: String) {
-        self.id = id
-        self.name = name
-    }
-}
-
-/// One durable annotation as the recorder projects it.
-///
-/// The recorder owns the canonical create/update/delete history; this is what
-/// a (re)connecting client is told that history currently means. The tag ->
-/// command mapping is done by the recorder, not here, so the two surfaces
-/// cannot drift.
-public struct ScarecrowBridgeAnnotation: Equatable, Sendable {
-    public let id: String
-    public let command: String
-    public let text: String
-    public let elapsed: Double
-    public let source: String
-
-    public init(id: String, command: String, text: String, elapsed: Double, source: String) {
-        self.id = id
-        self.command = command
-        self.text = text
-        self.elapsed = elapsed
-        self.source = source
-    }
-}
-
-public struct ScarecrowBridgeEvent: Equatable, Sendable {
-    public let name: String
-    public let state: ScarecrowBridgeRuntimeState?
-    public let text: String?
-    public let source: String?
-    public let micLevel: Double?
-    public let systemLevel: Double?
-    public let elapsed: Double?
-    public let decision: ScarecrowBridgeDecisionRequest?
-    public let capabilities: Set<String>
-    public let inputDevices: [ScarecrowBridgeInputDevice]
-    /// The recorder's actual active input, when the inventory response carries it.
-    /// A missing value is not inferred from the inventory order.
-    public let activeInputID: Int?
-    public let success: Bool?
-    public let errorCode: String?
-    public let requestID: String?
-    public let wordCount: Int?
-    public let summarySkipped: Bool?
-    public let processingSkipped: Bool?
-    public let discarded: Bool?
-    public let recallHint: String?
-    public let recallPriorSession: String?
-    /// Non-nil only on an `annotation_snapshot` reply. An EMPTY array is
-    /// meaningful — it means every annotation was deleted — so this must stay
-    /// optional rather than defaulting to `[]`.
-    public let annotations: [ScarecrowBridgeAnnotation]?
-    public let annotationRevision: Int?
-    public let annotationSessionID: String?
-    /// The command a response answers, as the recorder named it. Nil on live
-    /// events, and on replies from a recorder too old to send it.
-    public let responseCommand: String?
-    /// The recorder's own wall clock for this frame.
-    public let timestamp: Date?
-    /// The recorder's canonical session start. Nil when nothing is recording,
-    /// or when the peer does not send one.
-    public let sessionStartedAt: Date?
-    /// Counters the recorder actually measured. Nil means "not measured" --
-    /// which is not the same as measured zeroes.
-    public let telemetry: [String: Double]?
-    /// True only when a speaker recall gave up part-way through its scan.
-    public let recallTimedOut: Bool?
-
-    public init(
-        name: String,
-        state: ScarecrowBridgeRuntimeState?,
-        text: String?,
-        source: String?,
-        micLevel: Double?,
-        systemLevel: Double?,
-        elapsed: Double?,
-        decision: ScarecrowBridgeDecisionRequest?,
-        capabilities: Set<String> = [],
-        inputDevices: [ScarecrowBridgeInputDevice] = [],
-        activeInputID: Int? = nil,
-        success: Bool? = nil,
-        errorCode: String? = nil,
-        requestID: String? = nil,
-        wordCount: Int? = nil,
-        summarySkipped: Bool? = nil,
-        processingSkipped: Bool? = nil,
-        discarded: Bool? = nil,
-        recallHint: String? = nil,
-        recallPriorSession: String? = nil,
-        annotations: [ScarecrowBridgeAnnotation]? = nil,
-        annotationRevision: Int? = nil,
-        annotationSessionID: String? = nil,
-        responseCommand: String? = nil,
-        timestamp: Date? = nil,
-        sessionStartedAt: Date? = nil,
-        telemetry: [String: Double]? = nil,
-        recallTimedOut: Bool? = nil
-    ) {
-        self.name = name
-        self.state = state
-        self.text = text
-        self.source = source
-        self.micLevel = micLevel
-        self.systemLevel = systemLevel
-        self.elapsed = elapsed
-        self.decision = decision
-        self.capabilities = capabilities
-        self.inputDevices = inputDevices
-        self.activeInputID = activeInputID
-        self.success = success
-        self.errorCode = errorCode
-        self.requestID = requestID
-        self.wordCount = wordCount
-        self.summarySkipped = summarySkipped
-        self.processingSkipped = processingSkipped
-        self.discarded = discarded
-        self.recallHint = recallHint
-        self.recallPriorSession = recallPriorSession
-        self.responseCommand = responseCommand
-        self.timestamp = timestamp
-        self.sessionStartedAt = sessionStartedAt
-        self.telemetry = telemetry
-        self.recallTimedOut = recallTimedOut
-        self.annotations = annotations
-        self.annotationRevision = annotationRevision
-        self.annotationSessionID = annotationSessionID
-    }
-}
-
-public struct ScarecrowBridgeResponse: Equatable, Sendable {
-    public let requestID: String
-    public let succeeded: Bool
-    public let message: String?
-    public let errorCode: String?
-
-    public init(requestID: String, succeeded: Bool, message: String?, errorCode: String?) {
-        self.requestID = requestID
-        self.succeeded = succeeded
-        self.message = message
-        self.errorCode = errorCode
-    }
-}
-
-public enum ScarecrowBridgeClientError: Error, Equatable, LocalizedError, Sendable {
-    case unavailable(String)
-    case invalidFrame
-    case commandFailed(String)
-    case lifecycle(ScarecrowBridgeDiagnostic)
-
-    public var errorDescription: String? {
-        switch self {
-        case .unavailable(let message): return message
-        case .invalidFrame: return "The local recorder sent an invalid message."
-        case .commandFailed(let message): return message
-        case .lifecycle(let diagnostic): return diagnostic.presentation
-        }
-    }
-}
-
-public enum ScarecrowBridgeConfiguration {
-    public static func socketPath(
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        applicationSupport: URL? = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-    ) -> String {
-        if let configured = environment["SCARECROW_BRIDGE_SOCKET"], !configured.isEmpty { return configured }
-        return (applicationSupport ?? FileManager.default.temporaryDirectory)
-            .appendingPathComponent("Scarecrow/Runtime/native-bridge.sock").path
-    }
-
-    public static func launcherCommand(
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        infoLauncher: String? = Bundle.main.object(forInfoDictionaryKey: "ScarecrowBridgeLauncher") as? String
-    ) -> [String] {
-        if let override = environment["SCARECROW_NATIVE_BRIDGE_LAUNCHER"], !override.isEmpty { return [override] }
-        if let stamped = infoLauncher, !stamped.isEmpty { return [stamped] }
-        return []
-    }
-
-    /// Preserve the launcher's ambient environment while supplying the active
-    /// local recording root to the Python bridge.
-    public static func environment(
-        byInjectingRecordingsDirectory recordingsDirectory: URL,
-        into environment: [String: String]
-    ) -> [String: String] {
-        var result = environment
-        result["SCARECROW_DEFAULT_RECORDINGS_DIR"] = recordingsDirectory.standardizedFileURL.path
-        return result
-    }
-}
-
-/// Test seam and presentation-facing contract for the local recorder bridge.
-@MainActor
-public protocol ScarecrowBridgeServing: AnyObject {
-    var onEvent: ((ScarecrowBridgeEvent) -> Void)? { get set }
-    var onConnectionState: ((ScarecrowBridgeConnectionState) -> Void)? { get set }
-    func connect() async
-    func disconnect()
-    func reconfigure(recordingsDirectory: URL) async
-    func send(command: String, payload: [String: String]) async throws
-    func sendDecision(_ request: ScarecrowBridgeDecisionRequest, value: String, accepted: Bool, note: String?) async throws
-    func stopWithoutSummary() async throws
-    func speakerRecall() async throws
-}
-
-public extension ScarecrowBridgeServing {
-    func stopWithoutSummary() async throws {
-        try await send(command: "stop_without_summary", payload: [:])
-    }
-
-    func speakerRecall() async throws {
-        try await send(command: "speaker_recall", payload: [:])
-    }
-}
-
-public enum ScarecrowBridgeFrameParser {
-    public static let protocolName = "scarecrow.native.bridge"
-    public static let version = 1
-
-    public static func hello(ownerToken: String? = nil) throws -> Data {
-        var frame: [String: Any] = ["protocol": protocolName, "type": "hello", "versions": [version]]
-        if let ownerToken { frame["owner_token"] = ownerToken }
-        return try encode(frame)
-    }
-
-    public static func heartbeat(requestID: String = UUID().uuidString) throws -> Data {
-        try encode(["protocol": protocolName, "version": version, "type": "heartbeat", "request_id": requestID])
-    }
-
-    public static func validatesHelloAcknowledgement(_ data: Data, ownerToken: String? = nil) -> Bool {
-        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
-        let ownerMatches = ownerToken == nil || object["owner_token"] as? String == ownerToken
-        return ownerMatches
-            && object["protocol"] as? String == protocolName
-            && object["version"] as? Int == version
-            && object["type"] as? String == "hello_ack"
-    }
-
-    public static func capabilities(fromHelloAcknowledgement data: Data) -> Set<String> {
-        guard validatesHelloAcknowledgement(data),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
-        return Set(object["capabilities"] as? [String] ?? [])
-    }
-
-    public static func pongRequestID(from data: Data) throws -> String? {
-        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw ScarecrowBridgeClientError.invalidFrame
-        }
-        guard object["type"] as? String == "pong" else { return nil }
-        return object["request_id"] as? String
-    }
-
-    public static func command(_ name: String, payload: [String: String], requestID: String) throws -> Data {
-        var typedPayload = Dictionary(uniqueKeysWithValues: payload.map { ($0.key, $0.value as Any) })
-        if let muted = payload["muted"] { typedPayload["muted"] = muted == "true" }
-        if let deviceID = payload["device_id"], let value = Int(deviceID) { typedPayload["device_id"] = value }
-        return try encode([
-            "protocol": protocolName,
-            "version": version,
-            "type": "command",
-            "command": name,
-            "request_id": requestID,
-            "payload": typedPayload,
-        ])
-    }
-
-    public static func decision(_ request: ScarecrowBridgeDecisionRequest, value: String, accepted: Bool, note: String? = nil) throws -> Data {
-        var payload: [String: Any] = [
-            "protocol": protocolName,
-            "version": version,
-            "type": "decision",
-            "request_id": request.id,
-            "kind": request.kind,
-            "value": value,
-            "accepted": accepted,
-        ]
-        if let note, !note.isEmpty { payload["note"] = note }
-        return try encode(payload)
-    }
-
-    public static func parse(_ data: Data) throws -> ScarecrowBridgeEvent? {
-        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw ScarecrowBridgeClientError.invalidFrame
-        }
-        if object["type"] as? String == "error" {
-            throw ScarecrowBridgeClientError.commandFailed(object["error"] as? String ?? "Bridge error")
-        }
-        if object["type"] as? String == "response" {
-            let payload = object["payload"] as? [String: Any] ?? [:]
-            let devicePayload = payload["devices"] as? [[String: Any]]
-            let devices = (devicePayload ?? []).compactMap { item -> ScarecrowBridgeInputDevice? in
-                guard let id = (item["id"] as? NSNumber)?.intValue,
-                      let name = item["name"] as? String else { return nil }
-                return .init(id: id, name: name)
-            }
-            let activeInputID = (payload["active_device_id"] as? NSNumber)?.intValue
-            let isRecall = payload.keys.contains("hint") || payload.keys.contains("prior_session")
-            let annotationPayload = payload["annotations"] as? [[String: Any]]
-            let annotations = annotationPayload.map { items in
-                items.compactMap { item -> ScarecrowBridgeAnnotation? in
-                    guard let id = item["annotation_id"] as? String,
-                          let command = item["command"] as? String else { return nil }
-                    return .init(
-                        id: id,
-                        command: command,
-                        text: item["text"] as? String ?? "",
-                        elapsed: (item["elapsed"] as? NSNumber)?.doubleValue ?? 0,
-                        source: item["source"] as? String ?? "")
-                }
-            }
-            let recallHint = payload["hint"] as? String
-            let recallPriorSession = payload["prior_session"] as? String
-            let ok = object["ok"] as? Bool
-            // The recorder names the command it is answering. A refused reply
-            // carries no payload at all, so without that name the only way to
-            // identify one is to guess from contents that are not there.
-            let responseCommand = object["command"] as? String
-            let eventName: String
-            if let responseCommand, let named = responseEventName(for: responseCommand, ok: ok) {
-                eventName = named
-            } else if devicePayload != nil {
-                // No command field: an older recorder, so fall back to the
-                // previous shape-based guess rather than dropping the reply.
-                eventName = "input_devices"
-            } else if annotationPayload != nil {
-                eventName = "annotation_snapshot"
-            } else if isRecall {
-                eventName = "speaker_recall"
-            } else if ok == false {
-                eventName = "command_error"
-            } else {
-                eventName = "command_response"
-            }
-            return .init(
-                name: eventName,
-                state: (object["state"] as? String).flatMap(ScarecrowBridgeRuntimeState.init(rawValue:)),
-                text: object["error"] as? String,
-                source: nil, micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
-                inputDevices: devices, activeInputID: activeInputID, success: ok,
-                errorCode: object["error_code"] as? String,
-                requestID: object["request_id"] as? String,
-                recallHint: recallHint,
-                recallPriorSession: recallPriorSession,
-                annotations: annotations,
-                annotationRevision: (payload["revision"] as? NSNumber)?.intValue,
-                annotationSessionID: payload["session_id"] as? String,
-                responseCommand: responseCommand,
-                timestamp: date(object["timestamp"]),
-                sessionStartedAt: date(payload["started_at"]),
-                telemetry: telemetry(payload["telemetry"]),
-                recallTimedOut: payload["timed_out"] as? Bool)
-        }
-        guard object["type"] as? String == "event", let name = object["event"] as? String else { return nil }
-        let payload = object["payload"] as? [String: Any] ?? [:]
-        let state = (object["state"] as? String).flatMap(ScarecrowBridgeRuntimeState.init(rawValue:))
-        let decision: ScarecrowBridgeDecisionRequest?
-        if name == "decision_request", let id = payload["request_id"] as? String, let kind = payload["kind"] as? String {
-            let context = payload["context"] as? [String: Any]
-            let suggestion: ScarecrowBridgeDecisionSuggestion?
-            if let suggDict = context?["suggestion"] as? [String: Any],
-               let suggName = suggDict["name"] as? String,
-               let confidence = suggDict["confidence"] as? String,
-               let score = (suggDict["score"] as? NSNumber)?.doubleValue {
-                suggestion = .init(name: suggName, confidence: confidence, score: score)
-            } else {
-                suggestion = nil
-            }
-            let prefill = context?["prefill"] as? String
-            decision = .init(
-                id: id,
-                kind: kind,
-                prompt: payload["prompt"] as? String ?? "Review this decision",
-                options: payload["options"] as? [String] ?? [],
-                summary: context?["summary"] as? String,
-                tasks: context?["tasks"] as? [String],
-                suggestion: suggestion,
-                prefill: prefill)
-        } else {
-            decision = nil
-        }
-        let wordCount = (payload["word_count"] as? NSNumber)?.intValue
-        let summarySkipped = payload["summary_skipped"] as? Bool
-        let processingSkipped = payload["processing_skipped"] as? Bool
-        let discarded = payload["discarded"] as? Bool
-        return .init(
-            name: name,
-            state: state,
-            text: payload["text"] as? String ?? payload["message"] as? String,
-            source: payload["source"] as? String,
-            micLevel: number(payload["mic"]),
-            systemLevel: number(payload["system"]),
-            elapsed: number(payload["elapsed"]),
-            decision: decision,
-            success: payload["success"] as? Bool,
-            errorCode: payload["code"] as? String,
-            wordCount: wordCount,
-            summarySkipped: summarySkipped,
-            processingSkipped: processingSkipped,
-            discarded: discarded,
-            // Carried on every event so a client can tell which session a
-            // reply it is holding actually belongs to.
-            annotationSessionID: payload["session_id"] as? String,
-            timestamp: date(object["timestamp"]),
-            sessionStartedAt: date(payload["started_at"]))
-    }
-
-    /// The canonical reply name for a command, or nil when the command is not
-    /// one whose reply the UI routes by kind.
-    private static func responseEventName(for command: String, ok: Bool?) -> String? {
-        switch command {
-        case "input_devices": return "input_devices"
-        case "annotations": return "annotation_snapshot"
-        case "speaker_recall": return "speaker_recall"
-        default: return ok == false ? "command_error" : "command_response"
-        }
-    }
-
-    /// Epoch seconds to a `Date`. Zero means "nothing is recording", which is
-    /// not the same as 1970 and must not be rendered as a clock.
-    private static func date(_ value: Any?) -> Date? {
-        guard let seconds = (value as? NSNumber)?.doubleValue, seconds > 0 else { return nil }
-        return Date(timeIntervalSince1970: seconds)
-    }
-
-    /// Measured counters, or nil when the recorder reported none. An empty
-    /// dictionary would claim the recorder measured nothing; nil says it did
-    /// not measure at all.
-    private static func telemetry(_ value: Any?) -> [String: Double]? {
-        guard let raw = value as? [String: Any] else { return nil }
-        var counters: [String: Double] = [:]
-        for (key, item) in raw {
-            if let number = item as? NSNumber { counters[key] = number.doubleValue }
-        }
-        return counters
-    }
-
-    public static func response(from data: Data) throws -> ScarecrowBridgeResponse? {
-        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw ScarecrowBridgeClientError.invalidFrame
-        }
-        guard object["type"] as? String == "response" else { return nil }
-        guard let requestID = object["request_id"] as? String,
-              let succeeded = object["ok"] as? Bool else {
-            throw ScarecrowBridgeClientError.invalidFrame
-        }
-        return .init(
-            requestID: requestID,
-            succeeded: succeeded,
-            message: object["error"] as? String,
-            errorCode: object["error_code"] as? String)
-    }
-
-    private static func number(_ value: Any?) -> Double? {
-        (value as? NSNumber)?.doubleValue
-    }
-
-    private static func encode(_ object: [String: Any]) throws -> Data {
-        var data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
-        data.append(0x0A)
-        return data
-    }
-}
-
 @MainActor
 public protocol ScarecrowBridgeOwnedChild: AnyObject {
     var isRunning: Bool { get }
@@ -889,6 +302,65 @@ public final class ScarecrowBridgeResponseAwaiter {
     }
 }
 
+@MainActor
+public final class ScarecrowBridgeDocumentResponseAwaiter {
+    private struct Pending {
+        let command: String?
+        let continuation: CheckedContinuation<ScarecrowRecordingDocumentResponse, Error>
+        let timeoutTask: Task<Void, Never>
+    }
+    private var pending: [String: Pending] = [:]
+
+    public init() {}
+
+    public func wait(
+        requestID: String,
+        command: String? = nil,
+        timeout: TimeInterval,
+        send: () throws -> Void
+    ) async throws -> ScarecrowRecordingDocumentResponse {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<ScarecrowRecordingDocumentResponse, Error>) in
+            guard pending[requestID] == nil else {
+                continuation.resume(throwing: ScarecrowBridgeClientError.commandFailed(
+                    "A response for this request is already pending."))
+                return
+            }
+            let timeoutTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(max(0.01, timeout)))
+                guard !Task.isCancelled else { return }
+                self?.fail(requestID: requestID, error: ScarecrowBridgeClientError.unavailable("Recorder document response timed out; mutation outcome is unknown."))
+            }
+            pending[requestID] = .init(command: command, continuation: continuation, timeoutTask: timeoutTask)
+            do { try send() }
+            catch { fail(requestID: requestID, error: error) }
+        }
+    }
+
+    @discardableResult
+    public func resolve(_ response: ScarecrowRecordingDocumentResponse) -> Bool {
+        guard let item = pending[response.requestID], item.command == nil || item.command == response.command else { return false }
+        pending.removeValue(forKey: response.requestID)
+        item.timeoutTask.cancel()
+        item.continuation.resume(returning: response)
+        return true
+    }
+
+    public func failAll(_ error: Error) {
+        let items = pending.values
+        pending.removeAll()
+        for item in items {
+            item.timeoutTask.cancel()
+            item.continuation.resume(throwing: error)
+        }
+    }
+
+    private func fail(requestID: String, error: Error) {
+        guard let item = pending.removeValue(forKey: requestID) else { return }
+        item.timeoutTask.cancel()
+        item.continuation.resume(throwing: error)
+    }
+}
+
 /// Owns exactly one Python bridge child at a time and validates transport,
 /// acknowledgement, and heartbeat liveness before presenting readiness.
 @MainActor
@@ -930,6 +402,8 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
     private let responseTimeout: TimeInterval
     private let dependencies: ScarecrowBridgeLifecycleDependencies
     private let responseAwaiter = ScarecrowBridgeResponseAwaiter()
+    private let documentAwaiter = ScarecrowBridgeDocumentResponseAwaiter()
+    private var documentListeners: [UUID: @Sendable (ScarecrowRecordingDocumentResponse) -> Void] = [:]
     private var process: (any ScarecrowBridgeOwnedChild)?
     private var transport: (any ScarecrowBridgeTransport)?
     private var supervisionTask: Task<Void, Never>?
@@ -980,12 +454,14 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
     }
 
     public func disconnect() {
+        documentCapability = nil
         generation += 1
         supervisionTask?.cancel()
         supervisionTask = nil
         transport?.close()
         transport = nil
         responseAwaiter.failAll(ScarecrowBridgeClientError.unavailable("Local recorder disconnected before confirming the action."))
+        documentAwaiter.failAll(ScarecrowBridgeClientError.unavailable("Local recorder disconnected before confirming the action."))
         if let child = process {
             process = nil
             let sleep = dependencies.sleep
@@ -1048,6 +524,38 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
         try await send(command: "speaker_recall")
     }
 
+    public func subscribeDocumentEvents(
+        _ handler: @escaping @Sendable (ScarecrowRecordingDocumentResponse) -> Void
+    ) -> ScarecrowBridgeCancellable {
+        let id = UUID()
+        documentListeners[id] = handler
+        return ScarecrowBridgeAnyCancellable { [weak self] in
+            Task { @MainActor in
+                self?.documentListeners.removeValue(forKey: id)
+            }
+        }
+    }
+
+    private var documentCapability: Bool?
+
+    public func sendDocumentCommand(
+        name: String,
+        payload: [String: Any],
+        requestID: String = UUID().uuidString
+    ) async throws -> ScarecrowRecordingDocumentResponse {
+        guard let transport else { throw ScarecrowBridgeClientError.unavailable("Local recorder is disconnected.") }
+        guard let documentCapability else { throw ScarecrowBridgeClientError.unavailable("Recorder capabilities are not confirmed.") }
+        guard documentCapability else { throw ScarecrowBridgeClientError.unsupportedDocuments }
+        let frame = try ScarecrowBridgeFrameParser.documentCommand(name, payload: payload, requestID: requestID)
+        return try await documentAwaiter.wait(
+            requestID: requestID,
+            command: name,
+            timeout: max(responseTimeout, 10.0)
+        ) {
+            try transport.write(frame)
+        }
+    }
+
     private func supervise(generation expectedGeneration: Int) async {
         for attempt in 0...maximumRestarts {
             guard generation == expectedGeneration, !Task.isCancelled else { return }
@@ -1062,6 +570,7 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
                     throw lifecycle(.acknowledgement, .childExitedBeforeAcknowledgement, child: child, startedAt: startedAt)
                 }
                 guard generation == expectedGeneration, !Task.isCancelled else { return }
+                documentCapability = ScarecrowBridgeFrameParser.capabilities(fromHelloAcknowledgement: acknowledgement).contains("recording_documents")
                 onConnectionState?(.connected)
                 onEvent?(.init(
                     name: "capabilities", state: nil, text: nil, source: nil,
@@ -1071,8 +580,11 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
             } catch {
                 responseAwaiter.failAll(ScarecrowBridgeClientError.unavailable(
                     "Local recorder disconnected before confirming the action."))
+                documentAwaiter.failAll(ScarecrowBridgeClientError.unavailable(
+                    "Local recorder disconnected before confirming the action."))
                 transport?.close()
                 transport = nil
+                documentCapability = nil
                 if let child = process {
                     process = nil
                     await Self.reap(child, sleep: dependencies.sleep)
@@ -1211,6 +723,14 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
 
     @discardableResult
     func consume(_ frame: Data, receivedAt: Date? = nil) throws -> Bool {
+        if let docResponse = try? ScarecrowBridgeFrameParser.parseDocumentResponse(frame),
+           ScarecrowBridgeFrameParser.documentCommands.contains(docResponse.command) {
+            _ = documentAwaiter.resolve(docResponse)
+            for listener in documentListeners.values {
+                listener(docResponse)
+            }
+            return true
+        }
         var parsed = false
         if let response = try ScarecrowBridgeFrameParser.response(from: frame) {
             _ = responseAwaiter.resolve(response)

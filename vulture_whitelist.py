@@ -12,6 +12,24 @@ from scarecrow.diarizer import (
     save_speaker_overrides,
 )
 from scarecrow.recorder import AudioRecorder
+from scarecrow.recording_document import (
+    DocumentConflictError,
+    DocumentCorruptError,
+    DocumentNotFoundError,
+    HistoryEntry,
+    MutationReceipt,
+    RecordingDocument,
+    RecordingEntry,
+    RecordingEntryEdit,
+    RecordingSearchPage,
+    RecordingSearchResult,
+    compute_entry_digest,
+    compute_source_sha256,
+)
+from scarecrow.recording_document_store import (
+    RecordingDocumentStore,
+    validate_session_address,
+)
 from scarecrow.session import segment_wav_is_incomplete
 
 # scarecrow/speaker_bootstrap/ — Phase 3 + Phase 4a + Phase 4b public surface
@@ -114,4 +132,18 @@ _ = (
     label_session,
     precompute_session,
     run_calibration,
+    RecordingDocument,
+    RecordingEntry,
+    RecordingEntryEdit,
+    HistoryEntry,
+    MutationReceipt,
+    RecordingSearchResult,
+    RecordingSearchPage,
+    compute_entry_digest,
+    compute_source_sha256,
+    DocumentConflictError,
+    DocumentCorruptError,
+    DocumentNotFoundError,
+    RecordingDocumentStore,
+    validate_session_address,
 )

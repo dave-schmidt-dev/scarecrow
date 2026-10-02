@@ -9,6 +9,8 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
+from concurrent.futures import Future
+from pathlib import Path
 
 from scarecrow.capture_executor import (
     CaptureOwner,
@@ -20,6 +22,7 @@ from scarecrow.capture_lifecycle import (
     OperationHandle,
     OperationKind,
     OperationOutcome,
+    OperationState,
     OperationToken,
 )
 from scarecrow.decision_runtime import (
@@ -29,6 +32,7 @@ from scarecrow.decision_runtime import (
     TUIDecisionAdapter,  # noqa: F401 - legacy import path for TUI callers
 )
 from scarecrow.runtime_protocol import (
+    ARCHIVE_COMMANDS,
     DEFAULT_EVENT_CAPACITY,
     EventName,
     RuntimeCommand,
@@ -49,10 +53,14 @@ from .primitives import (
     _attempted_command,
     log,
 )
+from .recording_documents import RecordingDocumentsMixin
 
 
 class RuntimeCoordinator(
-    CommandRouterMixin, EventsStateMixin, PostprocessingDecisionsMixin
+    CommandRouterMixin,
+    EventsStateMixin,
+    PostprocessingDecisionsMixin,
+    RecordingDocumentsMixin,
 ):
     """Headless lifecycle owner consumed by TUI and native bridge clients."""
 
@@ -69,6 +77,8 @@ class RuntimeCoordinator(
         operation_scheduler=None,
         operation_clock: Callable[[], float] = time.monotonic,
         operation_deadline: float = 30.0,
+        recordings_root: Path | str | None = None,
+        archive_workers: int = 2,
     ) -> None:
         self.owner_id = _request_id(owner_id)
         self.capture: CaptureOwner = capture or NullCaptureOwner()
@@ -91,6 +101,9 @@ class RuntimeCoordinator(
             clock=operation_clock,
             default_deadline=operation_deadline,
             on_progress=self._on_lifecycle_progress,
+        )
+        self._init_recording_documents(
+            recordings_root=recordings_root, max_workers=archive_workers
         )
         bind_runtime = getattr(self.capture, "bind_runtime", None)
         if callable(bind_runtime):
@@ -221,6 +234,8 @@ class RuntimeCoordinator(
                 error=str(exc),
                 command=_attempted_command(command),
             )
+        if parsed.name in ARCHIVE_COMMANDS:
+            return self.dispatch_archive_command(parsed)
         # The synchronous compatibility entrypoint may receive a reused
         # transport request id from older clients.  Lifecycle operation IDs
         # remain unique here; explicit async callers still control replay IDs.
@@ -291,31 +306,226 @@ class RuntimeCoordinator(
                 else RuntimeCommand.from_message(command)
             )
         except (ValueError, TypeError) as exc:
-            # Invalid frames have no lifecycle operation to schedule.  Use a
-            # short-lived synthetic operation so adapters still receive a
-            # Future-style, inspectable failure rather than a blocking raise.
-            error_message = str(exc)
-            return self.lifecycle.dispatch_operation(
-                OperationKind.START,
-                lambda _token: RuntimeResponse(
-                    request_id=_request_id(None),
-                    ok=False,
-                    state=self.state,
-                    error_code=RuntimeErrorCode.INVALID_COMMAND,
-                    error=error_message,
-                    command=_attempted_command(command),
-                ),
-                operation_id=operation_id,
-                deadline=deadline,
-                success=lambda response: (
-                    isinstance(response, RuntimeResponse) and response.ok
-                ),
-                on_complete=on_complete,
-                inline=inline,
+            # Protocol rejection must not acquire the capture START lane.
+            now = time.monotonic()
+            raw_id = command.get("request_id") if isinstance(command, Mapping) else None
+            try:
+                request_id = _request_id(raw_id)
+            except ValueError:
+                request_id = _request_id(None)
+            token = OperationToken(
+                operation_id=operation_id or request_id,
+                generation=0,
+                kind=OperationKind.COMMAND,
+                admitted_at=now,
+                deadline=now,
             )
+            response = RuntimeResponse(
+                request_id=request_id,
+                ok=False,
+                state=self.state,
+                error_code=RuntimeErrorCode.INVALID_COMMAND,
+                error=str(exc),
+                command=_attempted_command(command),
+            )
+            outcome = OperationOutcome(
+                operation_id=token.operation_id,
+                generation=0,
+                kind=OperationKind.COMMAND,
+                state=OperationState.FAILED,
+                ok=False,
+                result=response,
+                admitted_at=now,
+                completed_at=now,
+            )
+            future = Future()
+            future.set_result(outcome)
+            if on_complete is not None:
+                try:
+                    on_complete(outcome)
+                except Exception:
+                    log.exception("runtime on_complete failed")
+            return OperationHandle(token, future)
         kind = self._operation_kind(parsed.name)
         requested_id = operation_id or str(parsed.payload.get("operation_id", ""))
         requested_id = requested_id or parsed.request_id
+
+        if parsed.name in ARCHIVE_COMMANDS:
+            now = time.monotonic()
+            rel_deadline = deadline if deadline is not None else 30.0
+            abs_deadline = now + rel_deadline
+            token = OperationToken(
+                operation_id=requested_id,
+                generation=0,
+                kind=OperationKind.COMMAND,
+                admitted_at=now,
+                deadline=abs_deadline,
+            )
+            future: Future[OperationOutcome] = Future()
+
+            if getattr(self, "_archive_shutting_down", False) or not getattr(
+                self, "_accepting", True
+            ):
+                outcome = OperationOutcome(
+                    operation_id=requested_id,
+                    generation=0,
+                    kind=OperationKind.COMMAND,
+                    state=OperationState.FAILED,
+                    ok=False,
+                    error="archive service is shutting down",
+                    error_code=RuntimeErrorCode.SHUTTING_DOWN.value,
+                    result=RuntimeResponse(
+                        parsed.request_id,
+                        False,
+                        self.state,
+                        error_code=RuntimeErrorCode.SHUTTING_DOWN,
+                        error="archive service is shutting down",
+                        command=parsed.name.value,
+                    ),
+                    admitted_at=now,
+                    completed_at=time.monotonic(),
+                )
+                future.set_result(outcome)
+                if on_complete is not None:
+                    try:
+                        on_complete(outcome)
+                    except Exception:
+                        log.exception("runtime on_complete failed")
+                return OperationHandle(token, future)
+
+            with self._archive_pending_lock:
+                if self._archive_pending >= self._archive_max_pending:
+                    outcome = OperationOutcome(
+                        operation_id=requested_id,
+                        generation=0,
+                        kind=OperationKind.COMMAND,
+                        state=OperationState.FAILED,
+                        ok=False,
+                        error="archive task queue full",
+                        error_code=RuntimeErrorCode.BUSY.value,
+                        result=RuntimeResponse(
+                            parsed.request_id,
+                            False,
+                            self.state,
+                            error_code=RuntimeErrorCode.BUSY,
+                            error="archive task queue full",
+                            command=parsed.name.value,
+                        ),
+                        admitted_at=now,
+                        completed_at=time.monotonic(),
+                    )
+                    future.set_result(outcome)
+                    if on_complete is not None:
+                        try:
+                            on_complete(outcome)
+                        except Exception:
+                            log.exception("runtime on_complete failed")
+                    return OperationHandle(token, future)
+                self._archive_pending += 1
+
+            def run_archive() -> None:
+                try:
+                    if time.monotonic() >= abs_deadline:
+                        response = RuntimeResponse(
+                            request_id=parsed.request_id,
+                            command=parsed.name.value,
+                            ok=False,
+                            state=self.state,
+                            error_code=RuntimeErrorCode.TIMEOUT,
+                            error="archive deadline expired before execution",
+                        )
+                    else:
+                        response = self.dispatch_archive_command(parsed)
+                    outcome = OperationOutcome(
+                        operation_id=requested_id,
+                        generation=0,
+                        kind=OperationKind.COMMAND,
+                        state=(
+                            OperationState.COMPLETED
+                            if response.ok
+                            else OperationState.FAILED
+                        ),
+                        ok=response.ok,
+                        result=response,
+                        admitted_at=now,
+                        completed_at=time.monotonic(),
+                    )
+                    future.set_result(outcome)
+                    if on_complete is not None:
+                        try:
+                            on_complete(outcome)
+                        except Exception:
+                            log.exception("archive on_complete failed")
+                except Exception as exc:
+                    log.exception("archive execution failed")
+                    outcome = OperationOutcome(
+                        operation_id=requested_id,
+                        generation=0,
+                        kind=OperationKind.COMMAND,
+                        state=OperationState.FAILED,
+                        ok=False,
+                        error=str(exc),
+                        error_code=RuntimeErrorCode.CAPTURE_FAILURE.value,
+                        result=RuntimeResponse(
+                            parsed.request_id,
+                            False,
+                            self.state,
+                            error_code=RuntimeErrorCode.CAPTURE_FAILURE,
+                            error=str(exc),
+                            command=parsed.name.value,
+                        ),
+                        admitted_at=now,
+                        completed_at=time.monotonic(),
+                    )
+                    future.set_result(outcome)
+                    if on_complete is not None:
+                        try:
+                            on_complete(outcome)
+                        except Exception:
+                            log.exception("archive on_complete failed")
+                finally:
+                    with self._archive_pending_lock:
+                        self._archive_pending = max(0, self._archive_pending - 1)
+
+            if inline:
+                run_archive()
+            else:
+                try:
+                    self._archive_executor.submit(run_archive)
+                except RuntimeError as exc:
+                    with self._archive_pending_lock:
+                        self._archive_pending = max(0, self._archive_pending - 1)
+                    admission_code = (
+                        RuntimeErrorCode.BUSY
+                        if str(exc) == "archive executor queue full"
+                        else RuntimeErrorCode.SHUTTING_DOWN
+                    )
+                    outcome = OperationOutcome(
+                        operation_id=requested_id,
+                        generation=0,
+                        kind=OperationKind.COMMAND,
+                        state=OperationState.FAILED,
+                        ok=False,
+                        error=str(exc),
+                        error_code=admission_code.value,
+                        result=RuntimeResponse(
+                            parsed.request_id,
+                            False,
+                            self.state,
+                            error_code=admission_code,
+                            error=str(exc),
+                            command=parsed.name.value,
+                        ),
+                        admitted_at=now,
+                        completed_at=time.monotonic(),
+                    )
+                    future.set_result(outcome)
+                    if on_complete is not None:
+                        try:
+                            on_complete(outcome)
+                        except Exception:
+                            log.exception("runtime on_complete failed")
+            return OperationHandle(token, future)
 
         def execute(_token: OperationToken) -> object:
             bind = getattr(self.capture, "bind_operation", None)
@@ -410,6 +620,7 @@ class RuntimeCoordinator(
         )
 
     def shutdown(self) -> None:
+        self.fence_recording_documents()
         active_operation = self.lifecycle.active
         self.lifecycle.stop_admission(
             expire_active=(
@@ -439,6 +650,7 @@ class RuntimeCoordinator(
                 self.writer_lease.release(self.owner_id)
         with self._lock:
             self._state = RuntimeState.STOPPED
+        self.shutdown_recording_documents()
         self._emit(EventName.LIFECYCLE, action="shutdown")
         self._closed.set()
         if active_operation is None:

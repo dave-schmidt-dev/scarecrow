@@ -1,0 +1,700 @@
+"""Durable additive recording documents with immutable source anchors."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from enum import StrEnum
+from pathlib import Path
+
+from .runtime_protocol import (
+    budget_document_response_payload as budget_document_response_payload,
+)
+
+DOCUMENT_VERSION = 1
+RECORDING_DOCUMENT_FILENAME = "recording_document.json"
+RECORDING_DOCUMENT_LOCK_FILENAME = ".recording_document.lock"
+
+MAX_DOCUMENT_BYTES = 10 * 1024 * 1024  # 10 MiB hard ceiling
+MAX_ENTRY_TEXT_BYTES = 64 * 1024  # 64 KiB single entry budget
+MAX_HISTORY_ENTRIES = 500  # bounded history retention
+MAX_MUTATION_RECEIPTS = 256  # bounded client receipt reconciliation
+DEFAULT_PAGE_BYTES = 120_000  # conservative byte budget under 256 KiB frame cap
+MAX_FRAME_BYTES = 256 * 1024  # 256 KiB frame cap
+
+
+class DocumentAction(StrEnum):
+    """Logical actions tracked in recording document history."""
+
+    EDIT = "edit"
+    UNDO = "undo"
+    NOTE = "note"
+    TASK = "task"
+
+
+class RecordingDocumentError(Exception):
+    """Base exception for recording document store failures."""
+
+
+class DocumentNotFoundError(RecordingDocumentError):
+    """Recording directory or address not found."""
+
+
+class DocumentConflictError(RecordingDocumentError):
+    """Base class for document conflict errors."""
+
+
+class DocumentRevisionConflictError(DocumentConflictError):
+    """Expected revision does not match the current document revision."""
+
+
+class DocumentSourceConflictError(DocumentConflictError):
+    """Source transcript SHA-256 does not match sidecar expectation."""
+
+
+class DocumentCapacityError(RecordingDocumentError):
+    """Sidecar or history capacity exceeded."""
+
+
+class DocumentCorruptError(RecordingDocumentError):
+    """Sidecar file exists but is malformed JSON or invalid schema."""
+
+
+class DocumentValidationError(RecordingDocumentError):
+    """Entry text, address, or mutation request failed validation."""
+
+
+class DocumentReadOnlyError(RecordingDocumentError):
+    """Mutation attempted on an uneditable or read-only recording."""
+
+
+def compute_digest(content: str | bytes) -> str:
+    """Compute hex SHA-256 digest of string or bytes."""
+    data = content.encode("utf-8") if isinstance(content, str) else content
+    return hashlib.sha256(data).hexdigest()
+
+
+def compute_entry_digest(data: Mapping[str, object] | str | bytes) -> str:
+    """Compute canonical full record digest."""
+    if isinstance(data, Mapping):
+        encoded = json.dumps(dict(data), sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    if isinstance(data, str):
+        return compute_digest(data.strip())
+    return compute_digest(data)
+
+
+def validate_session_address(recordings_root: Path, address: str) -> Path:
+    """Validate and resolve a contained recording directory address."""
+    if not isinstance(address, str) or not address.strip():
+        raise DocumentValidationError("recording address must be a non-empty string")
+    clean_name = address.strip()
+    if (
+        "/" in clean_name
+        or "\\" in clean_name
+        or clean_name in (".", "..")
+        or clean_name.startswith(".")
+    ):
+        raise DocumentValidationError(
+            f"invalid recording address format: {clean_name!r}"
+        )
+
+    raw_path = recordings_root / clean_name
+    if raw_path.is_symlink():
+        raise DocumentValidationError(
+            f"symlinks rejected for recording address: {clean_name}"
+        )
+
+    try:
+        resolved = raw_path.resolve(strict=True)
+    except (OSError, FileNotFoundError) as exc:
+        raise DocumentNotFoundError(
+            f"recording directory not found: {clean_name}"
+        ) from exc
+
+    if not resolved.is_relative_to(recordings_root) or resolved == recordings_root:
+        raise DocumentValidationError(f"address escapes recording root: {clean_name}")
+    if not resolved.is_dir():
+        raise DocumentNotFoundError(
+            f"recording address is not a directory: {clean_name}"
+        )
+    if resolved.name.startswith("."):
+        raise DocumentValidationError(
+            f"hidden recording directory rejected: {clean_name}"
+        )
+    if (resolved / ".discarded").exists():
+        raise DocumentValidationError(
+            f"discarded recording session rejected: {clean_name}"
+        )
+    return resolved
+
+
+def decode_search_cursor(cursor: str | None, binding: str = "") -> int:
+    """Decode an opaque offset bound to query and catalog identity."""
+    if cursor is None:
+        return 0
+    try:
+        if not isinstance(cursor, str) or len(cursor) > 4096:
+            raise ValueError("invalid cursor")
+        data = json.loads(base64.b64decode(cursor, altchars=b"-_", validate=True))
+        offset = data["offset"]
+        if type(offset) is not int or offset < 0 or data.get("binding") != binding:
+            raise ValueError("cursor identity or offset mismatch")
+        return offset
+    except (ValueError, KeyError, TypeError) as exc:
+        raise DocumentValidationError("invalid search cursor") from exc
+
+
+def encode_search_cursor(offset: int, binding: str = "") -> str:
+    """Encode offset and query/catalog binding."""
+    return base64.urlsafe_b64encode(
+        json.dumps({"offset": offset, "binding": binding}).encode("utf-8")
+    ).decode("ascii")
+
+
+def validate_fields(
+    data: object, required: dict[str, type], optional: dict[str, type] | None = None
+) -> None:
+    """Reject coerced scalar types and non-finite numbers in stored/request data."""
+    if not isinstance(data, dict):
+        raise DocumentValidationError("expected an object")
+    for key, expected in {**required, **(optional or {})}.items():
+        if key not in data or data[key] is None:
+            if key in required:
+                raise DocumentValidationError(f"missing required field: {key}")
+            continue
+        value = data[key]
+        valid = type(value) is expected
+        if expected is float:
+            valid = type(value) in (int, float) and math.isfinite(value)
+        if not valid:
+            raise DocumentValidationError(f"invalid type for {key}")
+
+
+def validate_corrections(corrections: object) -> None:
+    """Validate complete anchored corrections, including retained snapshots."""
+    if not isinstance(corrections, dict):
+        raise DocumentCorruptError("corrections must be an object")
+    for entry_id, corr in corrections.items():
+        if not isinstance(entry_id, str) or not entry_id:
+            raise DocumentCorruptError("invalid correction identity")
+        try:
+            validate_fields(
+                corr,
+                {
+                    "text": str,
+                    "is_deleted": bool,
+                    "line_index": int,
+                    "source_digest": str,
+                },
+                {
+                    "entry_type": str,
+                    "source": str,
+                    "elapsed": float,
+                    "timestamp": str,
+                    "tag": str,
+                    "speaker": str,
+                    "annotation_id": str,
+                    "is_sidecar_addition": bool,
+                },
+            )
+            if len(corr["text"].encode("utf-8")) > MAX_ENTRY_TEXT_BYTES:
+                raise DocumentValidationError("correction text exceeds limit")
+            if corr.get("is_sidecar_addition") and corr.get("entry_type") != "note":
+                raise DocumentValidationError("only explicit notes may be added")
+        except DocumentValidationError as exc:
+            raise DocumentCorruptError(str(exc)) from exc
+
+
+def parse_sidecar_data(
+    raw_sidecar: bytes,
+    expected_session_id: str | None = None,
+) -> tuple[
+    int,
+    str,
+    dict[str, dict[str, object]],
+    list[HistoryEntry],
+    list[MutationReceipt],
+]:
+    """Parse sidecar schema; legacy expected address is informational only.
+
+    Retain the argument for callers that previously supplied the directory name.
+    Immutable source hashes and anchors establish identity across directory renames.
+    """
+    del expected_session_id
+    try:
+        data = json.loads(raw_sidecar.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise DocumentCorruptError("malformed recording document sidecar") from exc
+
+    if not isinstance(data, dict):
+        raise DocumentCorruptError("sidecar root must be a JSON object")
+    if type(data.get("version")) is not int or data.get("version") != DOCUMENT_VERSION:
+        raise DocumentCorruptError(
+            f"unsupported recording document version: {data.get('version')}"
+        )
+
+    if (
+        "revision" not in data
+        or type(data["revision"]) is not int
+        or data["revision"] < 0
+    ):
+        raise DocumentCorruptError("sidecar revision must be a non-negative integer")
+    if "source_sha256" not in data or not isinstance(data["source_sha256"], str):
+        raise DocumentCorruptError("sidecar source_sha256 must be a string")
+    if "corrections" in data and not isinstance(data["corrections"], dict):
+        raise DocumentCorruptError("sidecar corrections must be a dictionary")
+    if "history" in data and not isinstance(data["history"], list):
+        raise DocumentCorruptError("sidecar history must be a list")
+    if "receipts" in data and not isinstance(data["receipts"], list):
+        raise DocumentCorruptError("sidecar receipts must be a list")
+
+    # The directory is a current address, not durable identity. Anchors below
+    # bind portable sidecars to the immutable transcript across directory renames.
+    if not isinstance(data.get("session_id"), str):
+        raise DocumentCorruptError("sidecar session address must be a string")
+    revision = data["revision"]
+    source_sha256 = data["source_sha256"]
+    if len(source_sha256) != 64 or any(
+        c not in "0123456789abcdef" for c in source_sha256
+    ):
+        raise DocumentCorruptError("invalid source digest")
+    corrections = data.get("corrections", {})
+    validate_corrections(corrections)
+    if (
+        len(data.get("history", [])) > MAX_HISTORY_ENTRIES
+        or len(data.get("receipts", [])) > MAX_MUTATION_RECEIPTS
+    ):
+        raise DocumentCorruptError("sidecar exceeds history or receipt capacity")
+
+    history: list[HistoryEntry] = []
+    for h_idx, h_raw in enumerate(data.get("history", [])):
+        if (
+            not isinstance(h_raw, dict)
+            or "revision" not in h_raw
+            or "mutation_id" not in h_raw
+        ):
+            raise DocumentCorruptError(f"malformed history entry at index {h_idx}")
+        try:
+            history.append(HistoryEntry.from_dict(h_raw))
+        except Exception as exc:
+            raise DocumentCorruptError(
+                f"invalid history entry at index {h_idx}: {exc}"
+            ) from exc
+
+    receipts: list[MutationReceipt] = []
+    for r_idx, r_raw in enumerate(data.get("receipts", [])):
+        if not isinstance(r_raw, dict) or "mutation_id" not in r_raw:
+            raise DocumentCorruptError(f"malformed receipt entry at index {r_idx}")
+        try:
+            receipts.append(MutationReceipt.from_dict(r_raw))
+        except Exception as exc:
+            raise DocumentCorruptError(
+                f"invalid receipt entry at index {r_idx}: {exc}"
+            ) from exc
+
+    if [h.revision for h in history] != list(range(1, revision + 1)):
+        raise DocumentCorruptError("history revisions do not match document revision")
+    if len({h.mutation_id for h in history}) != len(history):
+        raise DocumentCorruptError("duplicate history mutation identity")
+    if len({r.mutation_id for r in receipts}) != len(receipts):
+        raise DocumentCorruptError("duplicate mutation receipt")
+    if any(r.revision > revision or r.source_sha256 != source_sha256 for r in receipts):
+        raise DocumentCorruptError("receipt identity conflicts with sidecar")
+    return revision, source_sha256, corrections, history, receipts
+
+
+@dataclass(frozen=True, slots=True)
+class RecordingEntry:
+    """One immutable-original entry with anchored human corrections."""
+
+    entry_id: str
+    line_index: int
+    source_digest: str
+    entry_type: str = "transcript"
+    source: str = "mic"
+    elapsed: float = 0.0
+    timestamp: str = ""
+    text: str = ""
+    original_text: str = ""
+    speaker: str | None = None
+    annotation_id: str | None = None
+    tag: str | None = None
+    is_modified: bool = False
+    is_deleted: bool = False
+    is_sidecar_addition: bool = False
+
+    def to_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "entry_id": self.entry_id,
+            "line_index": self.line_index,
+            "source_digest": self.source_digest,
+            "entry_type": self.entry_type,
+            "source": self.source,
+            "elapsed": self.elapsed,
+            "timestamp": self.timestamp,
+            "text": self.text,
+            "original_text": self.original_text,
+            "is_modified": self.is_modified,
+            "is_deleted": self.is_deleted,
+        }
+        if self.speaker is not None:
+            payload["speaker"] = self.speaker
+        if self.annotation_id is not None:
+            payload["annotation_id"] = self.annotation_id
+        if self.tag is not None:
+            payload["tag"] = self.tag
+        if self.is_sidecar_addition:
+            payload["is_sidecar_addition"] = True
+        return payload
+
+    @property
+    def entry_digest(self) -> str:
+        return self.source_digest
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> RecordingEntry:
+        validate_fields(
+            data,
+            {"entry_id": str, "line_index": int, "source_digest": str},
+            {
+                "entry_type": str,
+                "source": str,
+                "elapsed": float,
+                "timestamp": str,
+                "text": str,
+                "original_text": str,
+                "speaker": str,
+                "annotation_id": str,
+                "tag": str,
+                "is_modified": bool,
+                "is_deleted": bool,
+                "is_sidecar_addition": bool,
+            },
+        )
+        return cls(
+            **{
+                key: value
+                for key, value in data.items()
+                if key in cls.__dataclass_fields__
+            }
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class RecordingEntryEdit:
+    """One requested correction against an entry anchor."""
+
+    entry_id: str
+    expected_digest: str | None = None
+    text: str = ""
+    is_deleted: bool = False
+    tag: str | None = None
+    entry_type: str | None = None
+    elapsed: float | None = None
+    timestamp: str | None = None
+    source: str | None = None
+    speaker: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "entry_id": self.entry_id,
+            "text": self.text,
+            "is_deleted": self.is_deleted,
+        }
+        if self.expected_digest is not None:
+            payload["expected_digest"] = self.expected_digest
+        if self.tag is not None:
+            payload["tag"] = self.tag
+        if self.entry_type is not None:
+            payload["entry_type"] = self.entry_type
+        if self.elapsed is not None:
+            payload["elapsed"] = self.elapsed
+        if self.timestamp is not None:
+            payload["timestamp"] = self.timestamp
+        if self.source is not None:
+            payload["source"] = self.source
+        if self.speaker is not None:
+            payload["speaker"] = self.speaker
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> RecordingEntryEdit:
+        validate_fields(
+            data,
+            {"entry_id": str, "text": str},
+            {
+                "expected_digest": str,
+                "is_deleted": bool,
+                "tag": str,
+                "entry_type": str,
+                "elapsed": float,
+                "timestamp": str,
+                "source": str,
+                "speaker": str,
+            },
+        )
+        return cls(
+            **{
+                key: value
+                for key, value in data.items()
+                if key in cls.__dataclass_fields__
+            }
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryEntry:
+    """Audit entry recording one durable mutation."""
+
+    revision: int
+    timestamp: float
+    mutation_id: str
+    action: str
+    details: dict[str, object] = field(default_factory=dict)
+    reverted_revision: int | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        """Bounded public audit metadata; local undo snapshots stay on disk."""
+        payload = self.to_storage_dict()
+        payload.pop("details")
+        return payload
+
+    def to_storage_dict(self) -> dict[str, object]:
+        """Complete local revision including immutable undo reconstruction data."""
+        payload: dict[str, object] = {
+            "revision": self.revision,
+            "timestamp": self.timestamp,
+            "mutation_id": self.mutation_id,
+            "action": self.action,
+            "details": dict(self.details),
+        }
+        if self.reverted_revision is not None:
+            payload["reverted_revision"] = self.reverted_revision
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> HistoryEntry:
+        validate_fields(
+            data,
+            {
+                "revision": int,
+                "timestamp": float,
+                "mutation_id": str,
+                "action": str,
+                "details": dict,
+            },
+            {"reverted_revision": int},
+        )
+        if data["revision"] <= 0 or not data["mutation_id"]:
+            raise DocumentValidationError("invalid history identity")
+        validate_corrections(data["details"].get("snapshot"))
+        return cls(
+            **{
+                key: value
+                for key, value in data.items()
+                if key in cls.__dataclass_fields__
+            }
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class MutationReceipt:
+    """Small mutation outcome token retained for client reconciliation."""
+
+    mutation_id: str
+    revision: int
+    source_sha256: str
+    timestamp: float
+    ok: bool = True
+    error: str | None = None
+    session_id: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        res: dict[str, object] = {
+            "mutation_id": self.mutation_id,
+            "session_id": self.session_id,
+            "revision": self.revision,
+            "source_sha256": self.source_sha256,
+            "timestamp": self.timestamp,
+            "ok": self.ok,
+        }
+        if self.error:
+            res["error"] = self.error
+        return res
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> MutationReceipt:
+        validate_fields(
+            data,
+            {
+                "mutation_id": str,
+                "revision": int,
+                "source_sha256": str,
+                "timestamp": float,
+                "ok": bool,
+            },
+            {"error": str, "session_id": str},
+        )
+        if data["revision"] <= 0 or not data["mutation_id"]:
+            raise DocumentValidationError("invalid receipt identity")
+        return cls(
+            **{
+                key: value
+                for key, value in data.items()
+                if key in cls.__dataclass_fields__
+            }
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class RecordingSearchResult:
+    """One search hit from the archive catalog."""
+
+    address: str
+    snippet: str
+    match_count: int
+    revision: int
+
+    @property
+    def session_id(self) -> str:
+        return self.address
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "address": self.address,
+            "session_id": self.address,
+            "snippet": self.snippet,
+            "match_count": self.match_count,
+            "revision": self.revision,
+        }
+
+    def __getitem__(self, item: str) -> object:
+        return {
+            "address": self.address,
+            "session_id": self.address,
+            "snippet": self.snippet,
+            "match_count": self.match_count,
+            "revision": self.revision,
+        }[item]
+
+    def get(self, item: str, default: object = None) -> object:
+        try:
+            return self[item]
+        except KeyError:
+            return default
+
+
+@dataclass(frozen=True, slots=True)
+class RecordingSearchPage:
+    """Paged archive search result envelope."""
+
+    results: list[RecordingSearchResult]
+    next_cursor: str | None
+    has_more: bool
+    incomplete: bool = False
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "results": [r.to_dict() for r in self.results],
+            "next_cursor": self.next_cursor,
+            "has_more": self.has_more,
+            "incomplete": self.incomplete,
+        }
+
+    def __getitem__(self, item: str) -> object:
+        return {
+            "results": self.results,
+            "next_cursor": self.next_cursor,
+            "has_more": self.has_more,
+            "incomplete": self.incomplete,
+        }[item]
+
+    def get(self, item: str, default: object = None) -> object:
+        try:
+            return self[item]
+        except KeyError:
+            return default
+
+
+@dataclass(slots=True)
+class RecordingDocument:
+    """Canonical memory model for an additive, revisioned recording document."""
+
+    session_id: str
+    source_sha256: str
+    revision: int = 0
+    entries: list[RecordingEntry] = field(default_factory=list)
+    history: list[HistoryEntry] = field(default_factory=list)
+    receipts: list[MutationReceipt] = field(default_factory=list)
+    has_conflict: bool = False
+    conflict_reason: str | None = None
+    summary_text: str | None = None
+    is_read_only: bool = False
+    retained_corrections: dict[str, dict[str, object]] = field(default_factory=dict)
+
+    def get_corrected_transcript_text(self) -> str:
+        """Export non-deleted entries as clean corrected text."""
+        if self.has_conflict:
+            raise DocumentSourceConflictError(
+                f"cannot export transcript with source hash conflict: "
+                f"{self.conflict_reason or 'source mismatch'}"
+            )
+        lines = [e.text for e in self.entries if not e.is_deleted and e.text.strip()]
+        return "\n".join(lines)
+
+    def page_entries(
+        self,
+        cursor: int = 0,
+        byte_budget: int = DEFAULT_PAGE_BYTES,
+        *,
+        request_id: str = "",
+        command_name: str = "recording_document",
+        state_str: str = "idle",
+    ) -> tuple[list[dict[str, object]], int | None, bool]:
+        """Return entry section and next whole-document cursor."""
+        payload = budget_document_response_payload(
+            self, cursor, byte_budget, request_id, command_name, state_str
+        )
+        return payload["entries"], payload["next_cursor"], payload["has_more"]
+
+    def to_summary_dict(self) -> dict[str, object]:
+        """Compact presentation summary of the document."""
+        return {
+            "session_id": self.session_id,
+            "source_sha256": self.source_sha256,
+            "revision": self.revision,
+            "has_conflict": self.has_conflict,
+            "conflict_reason": self.conflict_reason,
+            "is_read_only": self.is_read_only,
+            "entry_count": len(self.entries),
+            "history_count": len(self.history),
+            "summary_available": self.summary_text is not None,
+        }
+
+
+def _read_file_safe(path: Path, max_bytes: int = MAX_DOCUMENT_BYTES) -> bytes:
+    """Compatibility entry point for contained bounded artifact reads."""
+    from .recording_document_io import _read_file_safe as read
+
+    return read(path, max_bytes)
+
+
+def _write_sidecar_atomic(
+    session_dir: Path, payload: dict[str, object], publish=None
+) -> None:
+    """Compatibility entry point for atomic sidecar publication."""
+    from .recording_document_io import _write_sidecar_atomic as write
+
+    write(session_dir, payload, publish)
+
+
+def verify_import_provenance(root: Path, session: Path, cache=None) -> None:
+    """Compatibility entry point for current import integrity verification."""
+    from .recording_document_io import verify_import_provenance as verify
+
+    verify(root, session, cache)

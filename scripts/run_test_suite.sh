@@ -3,6 +3,13 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON="$ROOT/.venv/bin/python"
+if [ -n "${SCARECROW_TEST_PYTHON:-}" ]; then
+  if [[ "$SCARECROW_TEST_PYTHON" != /* ]] || [ ! -x "$SCARECROW_TEST_PYTHON" ]; then
+    echo "Invalid SCARECROW_TEST_PYTHON: expected an absolute executable path" >&2
+    exit 2
+  fi
+  PYTHON="$SCARECROW_TEST_PYTHON"
+fi
 PYTEST_WRAPPER="$ROOT/scripts/run_pytest_file.py"
 
 cd "$ROOT"
@@ -17,8 +24,12 @@ terminate_test_groups() {
 
   if [ "${#BATCH_PIDS[@]}" -gt 0 ]; then
     for pid in "${BATCH_PIDS[@]:-}"; do
-      if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 -- "-$pid" 2>/dev/null; then
-        kill -TERM -- "-$pid" 2>/dev/null || true
+      if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ "$pid" -ne "$$" ]; then
+        if kill -0 -- "-$pid" 2>/dev/null; then
+          kill -TERM -- "-$pid" 2>/dev/null || true
+        elif kill -0 "$pid" 2>/dev/null; then
+          kill -TERM "$pid" 2>/dev/null || true
+        fi
       fi
     done
   fi
@@ -27,8 +38,10 @@ terminate_test_groups() {
   while :; do
     remaining=()
     for pid in "${BATCH_PIDS[@]:-}"; do
-      if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 -- "-$pid" 2>/dev/null; then
-        remaining+=("$pid")
+      if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ "$pid" -ne "$$" ]; then
+        if kill -0 -- "-$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null; then
+          remaining+=("$pid")
+        fi
       fi
     done
     if [ "${#remaining[@]}" -eq 0 ] || [ "$SECONDS" -ge "$deadline" ]; then
@@ -39,8 +52,12 @@ terminate_test_groups() {
 
   if [ "${#remaining[@]}" -gt 0 ]; then
     for pid in "${remaining[@]:-}"; do
-      if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
-        kill -KILL -- "-$pid" 2>/dev/null || true
+      if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ "$pid" -ne "$$" ]; then
+        if kill -0 -- "-$pid" 2>/dev/null; then
+          kill -KILL -- "-$pid" 2>/dev/null || true
+        elif kill -0 "$pid" 2>/dev/null; then
+          kill -KILL "$pid" 2>/dev/null || true
+        fi
       fi
     done
   fi
@@ -52,6 +69,7 @@ terminate_test_groups() {
     done
   fi
 }
+
 
 cleanup_test_logs() {
   local status=$?
@@ -87,6 +105,7 @@ run_pytest() {
     "TERM=${TERM:-xterm-256color}"
     "LANG=${LANG:-en_US.UTF-8}"
     "LC_ALL=${LC_ALL:-en_US.UTF-8}"
+    "PYTHONPATH=$ROOT"
   )
   if [ "$(uname -s)" = "Darwin" ]; then
     runtime_env+=("DYLD_FALLBACK_LIBRARY_PATH=${DYLD_FALLBACK_LIBRARY_PATH:-/opt/homebrew/lib}")
@@ -96,7 +115,7 @@ run_pytest() {
   # dedicated process group so a timeout cannot leave workers behind.
   exec env -i \
     "${runtime_env[@]}" \
-    "$PYTHON" -c 'import os, sys; os.setsid(); os.execv(sys.executable, [sys.executable, *sys.argv[1:]])' \
+    "$PYTHON" -c 'import os, sys, runpy; os.setsid(); sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")' \
     "$PYTEST_WRAPPER" "$@"
 }
 
@@ -153,6 +172,9 @@ TEST_FILES=(
   tests/test_mac_tui_parity_contract.py
   tests/test_mac_tui_parity_receipt.py
   tests/test_native_import.py
+  tests/test_recording_document.py
+  tests/test_recording_document_regressions.py
+  tests/test_native_runtime_recording_documents.py
   tests/test_app.py
   tests/test_jsonl_schema.py
   tests/test_recorder_lifecycle.py
@@ -306,6 +328,47 @@ TEST_FILES=(
   tests/test_a26_activation_candidate_smoke.py
 )
 
+if [ -n "${SCARECROW_TEST_FILES+x}" ]; then
+  if [ -z "$SCARECROW_TEST_FILES" ]; then
+    echo "Invalid SCARECROW_TEST_FILES: expected non-empty list of test files" >&2
+    exit 2
+  fi
+
+  selected_files=()
+  IFS=',' read -ra split_files <<< "$SCARECROW_TEST_FILES"
+  if [ "${#split_files[@]}" -eq 0 ]; then
+    echo "Invalid SCARECROW_TEST_FILES: no files specified" >&2
+    exit 2
+  fi
+  for f in "${split_files[@]}"; do
+    f_trimmed="${f#"${f%%[![:space:]]*}"}"
+    f_trimmed="${f_trimmed%"${f_trimmed##*[![:space:]]}"}"
+    if [ -z "$f_trimmed" ]; then
+      echo "Invalid SCARECROW_TEST_FILES: contains empty file entry" >&2
+      exit 2
+    fi
+    for prev in "${selected_files[@]:-}"; do
+      if [ "$prev" = "$f_trimmed" ]; then
+        echo "Invalid SCARECROW_TEST_FILES: duplicate file entry '$f_trimmed'" >&2
+        exit 2
+      fi
+    done
+    found=0
+    for rf in "${TEST_FILES[@]}"; do
+      if [ "$rf" = "$f_trimmed" ]; then
+        found=1
+        break
+      fi
+    done
+    if [ "$found" -eq 0 ]; then
+      echo "Invalid SCARECROW_TEST_FILES: unregistered file '$f_trimmed'" >&2
+      exit 2
+    fi
+    selected_files+=("$f_trimmed")
+  done
+  TEST_FILES=("${selected_files[@]}")
+fi
+
 PER_TEST_TIMEOUT=${SCARECROW_TEST_FILE_TIMEOUT_SECONDS:-240}
 if [[ ! "$PER_TEST_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
   echo "Invalid SCARECROW_TEST_FILE_TIMEOUT_SECONDS: expected a positive integer" >&2
@@ -331,9 +394,8 @@ collect_job() {
   local logfile="${BATCH_LOGS[$idx]}"
   local started="${BATCH_STARTS[$idx]}"
 
-  local elapsed rc="" now
-  now=$(date +%s)
-  elapsed=$((now - started))
+  local elapsed rc=""
+  elapsed=$((SECONDS - started))
   if ! kill -0 "$pid" 2>/dev/null; then
     wait "$pid" 2>/dev/null && rc=0 || rc=$?
   elif [ "$elapsed" -lt "$PER_TEST_TIMEOUT" ]; then
@@ -345,12 +407,20 @@ collect_job() {
   fi
 
   if [ -z "$rc" ]; then
-    kill -TERM -- "-$pid" 2>/dev/null || true
-    sleep 0.1
-    if kill -0 -- "-$pid" 2>/dev/null; then
-      kill -KILL -- "-$pid" 2>/dev/null || true
+    if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ "$pid" -ne "$$" ]; then
+      if kill -0 -- "-$pid" 2>/dev/null; then
+        kill -TERM -- "-$pid" 2>/dev/null || true
+      elif kill -0 "$pid" 2>/dev/null; then
+        kill -TERM "$pid" 2>/dev/null || true
+      fi
+      sleep 0.1
+      if kill -0 -- "-$pid" 2>/dev/null; then
+        kill -KILL -- "-$pid" 2>/dev/null || true
+      elif kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null || true
+      fi
+      wait "$pid" 2>/dev/null || true
     fi
-    wait "$pid" 2>/dev/null || true
     echo "TIMEOUT: $f (>${PER_TEST_TIMEOUT}s)"
     FAIL_FILES+=("$f")
     FAILED=1
@@ -389,7 +459,7 @@ for f in "${TEST_FILES[@]}"; do
   BATCH_PIDS+=($!)
   BATCH_FILES+=("$f")
   BATCH_LOGS+=("$logfile")
-  BATCH_STARTS+=("$(date +%s)")
+  BATCH_STARTS+=("$SECONDS")
   BATCH_UPDATES+=(0)
   echo "RUN: $f (timeout ${PER_TEST_TIMEOUT}s)"
 

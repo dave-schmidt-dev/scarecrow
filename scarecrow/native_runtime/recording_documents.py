@@ -1,0 +1,319 @@
+"""RuntimeCoordinator mixin for bounded archive recording documents and search."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from concurrent.futures import Future
+from pathlib import Path
+from queue import Empty, Full, Queue
+
+from scarecrow.config import DEFAULT_RECORDINGS_DIR
+from scarecrow.recording_document import (
+    DEFAULT_PAGE_BYTES,
+    DocumentCapacityError,
+    DocumentConflictError,
+    DocumentCorruptError,
+    DocumentNotFoundError,
+    DocumentReadOnlyError,
+    DocumentValidationError,
+    budget_document_response_payload,
+    validate_fields,
+)
+from scarecrow.recording_document_store import RecordingDocumentStore
+from scarecrow.runtime_protocol import (
+    CommandName,
+    RuntimeCommand,
+    RuntimeErrorCode,
+    RuntimeResponse,
+)
+
+log = logging.getLogger("scarecrow.native_runtime.recording_documents")
+
+
+class _ArchiveExecutor:
+    """Owned bounded daemon workers; terminal queued commands still get outcomes."""
+
+    def __init__(self, max_workers: int) -> None:
+        self._queue = Queue(maxsize=16)
+        self._stopping = threading.Event()
+        self._admission_lock = threading.Lock()
+        self._threads = [
+            threading.Thread(
+                target=self._run, daemon=True, name=f"scarecrow-archive-{i}"
+            )
+            for i in range(max_workers)
+        ]
+        for worker in self._threads:
+            worker.start()
+
+    def submit(self, callback) -> Future:
+        with self._admission_lock:
+            if self._stopping.is_set():
+                raise RuntimeError("archive executor is shutting down")
+            future = Future()
+            try:
+                self._queue.put_nowait((callback, future))
+            except Full as exc:
+                raise RuntimeError("archive executor queue full") from exc
+        return future
+
+    def _run(self) -> None:
+        while True:
+            try:
+                callback, future = self._queue.get(timeout=0.05)
+            except Empty:
+                if self._stopping.is_set():
+                    return
+                continue
+            try:
+                future.set_result(callback())
+            except Exception as exc:
+                future.set_exception(exc)
+
+    def shutdown(self, wait_timeout: float) -> None:
+        with self._admission_lock:
+            self._stopping.set()
+        deadline = time.monotonic() + max(0.0, wait_timeout)
+        for worker in self._threads:
+            worker.join(timeout=max(0.0, deadline - time.monotonic()))
+        if any(worker.is_alive() for worker in self._threads):
+            log.warning("Archive drain deadline reached; reconcile in-flight outcomes")
+
+
+class RecordingDocumentsMixin:
+    """Bounded library/archive operations independent of live capture lifecycle."""
+
+    def _init_recording_documents(
+        self,
+        recordings_root: Path | str | None = None,
+        max_workers: int = 2,
+    ) -> None:
+        root = Path(recordings_root or DEFAULT_RECORDINGS_DIR).expanduser().resolve()
+        self.document_store = RecordingDocumentStore(root)
+        self._archive_executor = _ArchiveExecutor(max_workers=max_workers)
+        self._archive_shutting_down = False
+        self._archive_pending = 0
+        self._archive_pending_lock = threading.Lock()
+        self._archive_max_pending = 16
+
+    def fence_recording_documents(self) -> None:
+        """Stop admission and publication before capture durable close."""
+        self._archive_shutting_down = True
+        if not self.document_store.close():
+            log.warning("Publication already in flight; reconcile its durable receipt")
+
+    def shutdown_recording_documents(self, wait_timeout: float = 5.0) -> None:
+        """Finitely drain workers after capture has durably closed."""
+        self.fence_recording_documents()
+        self._archive_executor.shutdown(wait_timeout)
+
+    def dispatch_archive_command(self, command: RuntimeCommand) -> RuntimeResponse:
+        """Validate and dispatch one archive command synchronously or via executor."""
+        if self._archive_shutting_down:
+            return RuntimeResponse(
+                request_id=command.request_id,
+                ok=False,
+                state=self.state,
+                error_code=RuntimeErrorCode.SHUTTING_DOWN,
+                error="archive service is shutting down",
+                command=command.name.value,
+            )
+
+        name = command.name
+        payload = command.payload
+
+        try:
+            if name is CommandName.RECORDING_SEARCH:
+                validate_fields(
+                    payload, {"query": str}, {"cursor": str, "batch_size": int}
+                )
+            else:
+                validate_fields(
+                    payload,
+                    {},
+                    {
+                        "session_id": str,
+                        "address": str,
+                        "mutation_id": str,
+                        "cursor": int,
+                        "byte_budget": int,
+                        "expected_revision": int,
+                        "target_revision": int,
+                        "expected_source_sha256": str,
+                        "edits": list,
+                    },
+                )
+            if name in {CommandName.RECORDING_DOCUMENT, CommandName.RECORDING_READ}:
+                session_id = str(payload.get("session_id", payload.get("address", "")))
+                cursor = int(payload.get("cursor", 0))
+                byte_budget = int(payload.get("byte_budget", DEFAULT_PAGE_BYTES))
+                doc = self.document_store.load_document(session_id)
+                if cursor > 0 and (
+                    payload.get("expected_revision") != doc.revision
+                    or payload.get("expected_source_sha256") != doc.source_sha256
+                ):
+                    raise DocumentConflictError("document cursor identity changed")
+                response_payload = budget_document_response_payload(
+                    doc=doc,
+                    cursor=cursor,
+                    byte_budget=byte_budget,
+                    request_id=command.request_id,
+                    command_name=name.value,
+                    state_str=(
+                        self.state.value
+                        if hasattr(self.state, "value")
+                        else str(self.state)
+                    ),
+                )
+                return RuntimeResponse(
+                    request_id=command.request_id,
+                    ok=True,
+                    state=self.state,
+                    payload=response_payload,
+                    command=name.value,
+                )
+
+            if name in {CommandName.RECORDING_EDIT, CommandName.RECORDING_UNDO}:
+                if (
+                    "expected_revision" not in payload
+                    or "expected_source_sha256" not in payload
+                ):
+                    raise DocumentValidationError(
+                        "revision and source SHA guards are required"
+                    )
+                source_sha = payload["expected_source_sha256"]
+                if (
+                    not isinstance(source_sha, str)
+                    or len(source_sha) != 64
+                    or any(c not in "0123456789abcdef" for c in source_sha)
+                ):
+                    raise DocumentValidationError("invalid expected source SHA")
+            if name is CommandName.RECORDING_EDIT:
+                session_id = str(payload.get("session_id", payload.get("address", "")))
+                mutation_id = str(payload.get("mutation_id", ""))
+                edits = list(payload.get("edits", []))
+                expected_rev = payload.get("expected_revision")
+                expected_hash = payload.get("expected_source_sha256")
+                exp_rev_int = int(expected_rev) if expected_rev is not None else None
+                exp_hash_str = str(expected_hash) if expected_hash is not None else None
+                receipt = self.document_store.apply_edits(
+                    session_id,
+                    edits=edits,
+                    mutation_id=mutation_id,
+                    expected_revision=exp_rev_int,
+                    expected_source_sha256=exp_hash_str,
+                )
+                return RuntimeResponse(
+                    request_id=command.request_id,
+                    ok=True,
+                    state=self.state,
+                    payload=receipt.to_dict(),
+                    command=name.value,
+                )
+
+            if name is CommandName.RECORDING_UNDO:
+                session_id = str(payload.get("session_id", payload.get("address", "")))
+                mutation_id = str(payload.get("mutation_id", ""))
+                expected_rev = payload.get("expected_revision")
+                target_rev = payload.get("target_revision")
+                exp_rev_int = int(expected_rev) if expected_rev is not None else None
+                tgt_rev_int = int(target_rev) if target_rev is not None else None
+                receipt = self.document_store.undo(
+                    session_id,
+                    mutation_id=mutation_id,
+                    expected_revision=exp_rev_int,
+                    target_revision=tgt_rev_int,
+                    expected_source_sha256=payload["expected_source_sha256"],
+                )
+                return RuntimeResponse(
+                    request_id=command.request_id,
+                    ok=True,
+                    state=self.state,
+                    payload=receipt.to_dict(),
+                    command=name.value,
+                )
+
+            if name is CommandName.RECORDING_SEARCH:
+                query = str(payload.get("query", ""))
+                cursor = payload.get("cursor")
+                batch_size = int(payload.get("batch_size", 10))
+                result = self.document_store.search(
+                    query,
+                    cursor=str(cursor) if cursor is not None else None,
+                    batch_size=batch_size,
+                )
+                return RuntimeResponse(
+                    request_id=command.request_id,
+                    ok=True,
+                    state=self.state,
+                    payload=result.to_dict() if hasattr(result, "to_dict") else result,
+                    command=name.value,
+                )
+
+            return RuntimeResponse(
+                request_id=command.request_id,
+                ok=False,
+                state=self.state,
+                error_code=RuntimeErrorCode.INVALID_COMMAND,
+                error=f"unsupported archive command {name.value}",
+                command=name.value,
+            )
+
+        except DocumentConflictError as exc:
+            return RuntimeResponse(
+                request_id=command.request_id,
+                ok=False,
+                state=self.state,
+                error_code=RuntimeErrorCode.STALE,
+                error=str(exc),
+                command=name.value,
+            )
+        except DocumentNotFoundError as exc:
+            return RuntimeResponse(
+                request_id=command.request_id,
+                ok=False,
+                state=self.state,
+                error_code=RuntimeErrorCode.UNAVAILABLE,
+                error=str(exc),
+                command=name.value,
+            )
+        except DocumentReadOnlyError as exc:
+            return RuntimeResponse(
+                request_id=command.request_id,
+                ok=False,
+                state=self.state,
+                error_code=RuntimeErrorCode.INVALID_STATE,
+                error=str(exc),
+                command=name.value,
+            )
+        except (DocumentValidationError, DocumentCorruptError) as exc:
+            return RuntimeResponse(
+                request_id=command.request_id,
+                ok=False,
+                state=self.state,
+                error_code=RuntimeErrorCode.DOCUMENT_VALIDATION,
+                error=str(exc),
+                command=name.value,
+            )
+        except DocumentCapacityError as exc:
+            return RuntimeResponse(
+                request_id=command.request_id,
+                ok=False,
+                state=self.state,
+                error_code=RuntimeErrorCode.DOCUMENT_CAPACITY,
+                error=str(exc),
+                command=name.value,
+            )
+        except Exception as exc:
+            log.exception("archive command %s failed", name.value)
+            # Never set self._state to ERROR on archive operation failures.
+            return RuntimeResponse(
+                request_id=command.request_id,
+                ok=False,
+                state=self.state,
+                error_code=RuntimeErrorCode.CAPTURE_FAILURE,
+                error=str(exc),
+                command=name.value,
+            )

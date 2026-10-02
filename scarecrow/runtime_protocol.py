@@ -60,8 +60,24 @@ class CommandName(StrEnum):
     INPUT_DEVICES = "input_devices"
     SWITCH_INPUT = "switch_input"
     DECISION = "decision"
+    RECORDING_DOCUMENT = "recording_document"
+    RECORDING_READ = "recording_read"
+    RECORDING_EDIT = "recording_edit"
+    RECORDING_UNDO = "recording_undo"
+    RECORDING_SEARCH = "recording_search"
     HEARTBEAT = "heartbeat"
     RECOVER = "recover"
+
+
+ARCHIVE_COMMANDS = frozenset(
+    {
+        CommandName.RECORDING_DOCUMENT,
+        CommandName.RECORDING_READ,
+        CommandName.RECORDING_EDIT,
+        CommandName.RECORDING_UNDO,
+        CommandName.RECORDING_SEARCH,
+    }
+)
 
 
 class EventName(StrEnum):
@@ -92,6 +108,8 @@ class RuntimeErrorCode(StrEnum):
 
     INVALID_COMMAND = "invalid_command"
     INVALID_STATE = "invalid_state"
+    DOCUMENT_VALIDATION = "document_validation"
+    DOCUMENT_CAPACITY = "document_capacity"
     BUSY = "busy"
     CAPTURE_FAILURE = "capture_failure"
     TIMEOUT = "timeout"
@@ -268,6 +286,7 @@ class DecisionResult:
 
 
 __all__ = [
+    "ARCHIVE_COMMANDS",
     "DEFAULT_EVENT_CAPACITY",
     "MAX_DECISION_WAIT_SECONDS",
     "MAX_EVENT_TEXT",
@@ -287,3 +306,91 @@ __all__ = [
     "_bounded_text",
     "_request_id",
 ]
+
+
+def budget_document_response_payload(
+    doc,
+    cursor: int,
+    byte_budget: int,
+    request_id: str,
+    command_name: str,
+    state_str: str,
+) -> dict[str, object]:
+    """Page all sections using the actual encoded bridge response size."""
+    from .native_bridge.framing import BRIDGE_PROTOCOL, encode_frame
+    from .recording_document import (
+        MAX_DOCUMENT_BYTES,
+        MAX_FRAME_BYTES,
+        DocumentCapacityError,
+        DocumentValidationError,
+    )
+
+    units = [("entries", e.to_dict()) for e in doc.entries]
+    units += [("history", h.to_dict()) for h in doc.history]
+    units += [("receipts", r.to_dict()) for r in doc.receipts]
+    units += [
+        ("retained_corrections", {"entry_id": k, **v})
+        for k, v in doc.retained_corrections.items()
+    ]
+    summary = doc.summary_text or ""
+    units += [
+        ("summary_chunks", summary[i : i + 8192]) for i in range(0, len(summary), 8192)
+    ]
+    if type(cursor) is not int or cursor < 0 or cursor > len(units):
+        raise DocumentValidationError("invalid document cursor")
+    if type(byte_budget) is not int or byte_budget <= 0:
+        raise DocumentValidationError("invalid byte budget")
+    budget = min(byte_budget, MAX_FRAME_BYTES)
+    payload = {
+        "session_id": doc.session_id,
+        "source_sha256": doc.source_sha256,
+        "revision": doc.revision,
+        "has_conflict": doc.has_conflict,
+        "conflict_reason": doc.conflict_reason,
+        "is_read_only": doc.is_read_only,
+        "entries": [],
+        "history": [],
+        "receipts": [],
+        "retained_corrections": [],
+        "summary_chunks": [],
+        "summary_available": doc.summary_text is not None,
+        "next_cursor": None,
+        "has_more": False,
+    }
+
+    def size() -> int:
+        response = RuntimeResponse(
+            request_id=request_id,
+            command=command_name,
+            ok=True,
+            state=RuntimeState(state_str),
+            payload=payload,
+        )
+        return len(
+            encode_frame(
+                {"protocol": BRIDGE_PROTOCOL, **response.to_message()},
+                max_bytes=MAX_DOCUMENT_BYTES * 2,
+            )
+        )
+
+    idx = cursor
+    payload["has_more"] = idx < len(units)
+    payload["next_cursor"] = idx if idx < len(units) else None
+    if size() > budget:
+        raise DocumentCapacityError("byte budget too small for response envelope")
+    while idx < len(units):
+        section, value = units[idx]
+        payload[section].append(value)
+        payload["has_more"] = idx + 1 < len(units)
+        payload["next_cursor"] = idx + 1 if idx + 1 < len(units) else None
+        if size() > budget:
+            payload[section].pop()
+            payload["has_more"] = True
+            payload["next_cursor"] = idx
+            if idx == cursor:
+                raise DocumentCapacityError(
+                    f"{section} row exceeds complete frame budget"
+                )
+            break
+        idx += 1
+    return payload

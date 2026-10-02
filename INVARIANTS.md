@@ -75,3 +75,11 @@ area: ["native/ScarecrowShared/**", "native/ScarecrowiOS/**", "native/ScarecrowM
 gate_test: tests/test_native_mvp_contract_*.py
 threshold: 3
 rationale: Preserves recording integrity, exact phone-event identity through retry and legacy projection, the custom-zone CloudKit transport contract, visible progress, and signing-neutral local validation without claiming Apple-side execution.
+
+### INV-11 — Raw original recording artifacts (audio, transcript.jsonl, summaries) remain byte-for-byte immutable; user corrections and notes are persisted exclusively via an atomically replaced versioned sidecar document anchored by canonical content digest and source SHA-256.
+area: ["scarecrow/recording_document.py", "scarecrow/recording_document_store.py", "scarecrow/native_runtime/recording_documents.py"]
+gate_test: tests/test_recording_document.py::test_source_bytes_and_artifacts_remain_immutable
+threshold: 3
+rationale: Original recording captures, timestamps, and model transcripts must never be overwritten, destructively edited, or lost during human correction. Edit history and reversals are append-only and conflict-checked against source revisions. Added 2026-10-01 (connected native library and durable corrections).
+
+Archive shutdown fences prepared sidecar publications under the same lock as atomic rename. `RecordingDocumentStore.close()` returns `false` when a publication syscall already owns that lock and cannot be drained within 0.1 seconds; this is an explicit unknown outcome, never a cancellation receipt. The runtime reports that condition and the finite worker-drain deadline. Clients reconcile the original mutation ID through persisted receipts after reconnecting. Gate regressions: `tests/test_recording_document.py::test_shutdown_fences_prepared_write_before_atomic_publish` and `tests/test_recording_document.py::test_shutdown_reports_already_publishing_outcome_as_unknown`.
