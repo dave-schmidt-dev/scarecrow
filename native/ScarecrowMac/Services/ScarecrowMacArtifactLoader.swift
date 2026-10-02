@@ -46,6 +46,15 @@ public struct ScarecrowMacArtifactLoader: Sendable {
               resolvedURL.lastPathComponent == artifact.kind.filename else {
             throw ScarecrowMacArtifactLoadError.outsideLibrary
         }
+        if artifact.kind == .transcript {
+            let session = resolvedURL.deletingLastPathComponent()
+            for name in ["recording_document.json", "corrections.json"] {
+                var info = stat()
+                if lstat(session.appendingPathComponent(name).path, &info) == 0 {
+                    throw ScarecrowMacArtifactLoadError.unreadable
+                }
+            }
+        }
         let values: URLResourceValues
         do {
             values = try resolvedURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])

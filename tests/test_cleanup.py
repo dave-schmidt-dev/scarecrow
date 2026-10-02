@@ -245,3 +245,161 @@ def test_no_marker_session_is_cleanable(tmp_path: Path) -> None:
     assert sess in results, (
         "find_sessions must include a session with no .active marker"
     )
+
+
+def test_archived_task_and_corrupt_sidecar_are_protected(tmp_path: Path) -> None:
+    from scarecrow.recording_document_store import RecordingDocumentStore
+
+    session = _make_session(tmp_path)
+    store = RecordingDocumentStore(tmp_path)
+    doc = store.load_document(session.name)
+    store.apply_edits(
+        session.name,
+        expected_revision=doc.revision,
+        expected_source_sha256=doc.source_sha256,
+        mutation_id="test-task",
+        edits=[
+            {
+                "entry_id": "archived-task",
+                "entry_type": "note",
+                "text": "Follow up",
+                "tag": "TASK",
+            }
+        ],
+    )
+    assert cleanup_script.cleanup_protection(session, force=False) == "archived Tasks"
+    assert cleanup_script.cleanup_protection(session, force=True) is None
+    (session / "recording_document.json").write_text("broken", encoding="utf-8")
+    assert (
+        cleanup_script.cleanup_protection(session, force=False)
+        == "unreadable correction sidecar"
+    )
+    assert (
+        cleanup_script.cleanup_protection(session, force=True)
+        == "unreadable correction sidecar"
+    )
+
+
+def test_task_added_during_confirmation_blocks_move(tmp_path: Path) -> None:
+    from scarecrow import config as cfg
+    from scarecrow.recording_document_store import RecordingDocumentStore
+
+    session = _make_session(tmp_path)
+    store = RecordingDocumentStore(tmp_path)
+
+    def confirm(_prompt: str) -> str:
+        doc = store.load_document(session.name)
+        store.apply_edits(
+            session.name,
+            expected_revision=doc.revision,
+            expected_source_sha256=doc.source_sha256,
+            mutation_id="confirmation-task",
+            edits=[
+                {
+                    "entry_id": "late-task",
+                    "entry_type": "note",
+                    "text": "Keep",
+                    "tag": "TASK",
+                }
+            ],
+        )
+        return "y"
+
+    with (
+        patch.object(cfg.config, "DEFAULT_RECORDINGS_DIR", tmp_path),
+        patch.object(cleanup_script, "find_sessions", return_value=[session]),
+        patch("builtins.input", side_effect=confirm),
+        patch.object(sys, "argv", ["cleanup.py", "--all"]),
+    ):
+        assert cleanup_script.main() == 0
+    assert session.exists()
+    assert not (tmp_path / ".discarded" / session.name).exists()
+
+
+def test_absent_transcript_has_no_archive_evidence_but_main_skips_it(
+    tmp_path, monkeypatch
+):
+    from report import read_session_meta
+
+    from scarecrow import config as cfg
+
+    session = _make_session(tmp_path)
+    (session / "transcript.jsonl").unlink()
+    assert read_session_meta(session) is None
+    monkeypatch.setattr(cfg.config, "DEFAULT_RECORDINGS_DIR", tmp_path)
+    for force in (False, True):
+        assert cleanup_script.cleanup_protection(session, force=force) is None
+        monkeypatch.setattr(
+            sys, "argv", ["cleanup.py", "--all"] + (["--force"] if force else [])
+        )
+        assert cleanup_script.main() == 0
+        assert session.exists()
+    (session / "recording_document.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "session_id": session.name,
+                "source_sha256": "0" * 64,
+                "revision": 0,
+                "corrections": {},
+                "history": [],
+                "receipts": [],
+            }
+        )
+    )
+    for force in (False, True):
+        assert (
+            cleanup_script.cleanup_protection(session, force=force)
+            == "unreadable archived notes"
+        )
+
+
+def test_normal_candidate_moves_with_and_without_force(tmp_path, monkeypatch):
+    from scarecrow import config as cfg
+
+    for force in (False, True):
+        root = tmp_path / str(force)
+        session = _make_session(root)
+        monkeypatch.setattr(cfg.config, "DEFAULT_RECORDINGS_DIR", root)
+        monkeypatch.setattr("builtins.input", lambda _: "y")
+        monkeypatch.setattr(
+            sys, "argv", ["cleanup.py", "--all"] + (["--force"] if force else [])
+        )
+        assert cleanup_script.main() == 0
+        assert not session.exists()
+        assert (root / ".discarded" / session.name).is_dir()
+
+
+def test_unreadable_transcript_evidence_stays_protected_even_force(
+    tmp_path, monkeypatch
+):
+    session = _make_session(tmp_path)
+    transcript = session / "transcript.jsonl"
+    transcript.unlink()
+    transcript.symlink_to(session / "missing")
+    for force in (False, True):
+        assert (
+            cleanup_script.cleanup_protection(session, force=force)
+            == "unreadable archived notes"
+        )
+    transcript.unlink()
+    transcript.mkdir()
+    assert (
+        cleanup_script.cleanup_protection(session, force=True)
+        == "unreadable archived notes"
+    )
+    transcript.rmdir()
+    transcript.write_text("{}\n")
+    original = os.open
+
+    def inaccessible(path, flags, *args, **kwargs):
+        if Path(path) == transcript:
+            raise PermissionError("synthetic permission denial")
+        return original(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(cleanup_script.os, "open", inaccessible)
+    for force in (False, True):
+        assert (
+            cleanup_script.cleanup_protection(session, force=force)
+            == "unreadable archived notes"
+        )

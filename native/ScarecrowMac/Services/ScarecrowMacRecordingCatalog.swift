@@ -7,7 +7,7 @@ import Foundation
 import SwiftUI
 import ScarecrowShared
 
-/// Reads only completed local sessions and durably indexed phone imports.
+/// Reads validated local lifecycle rows and durably indexed phone imports.
 public struct ScarecrowMacRecordingCatalog: Sendable {
     private struct ImportIndexEntry: Decodable {
         let audioSHA256: String
@@ -198,7 +198,7 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
         if active, marker == nil { return nil }
         // This mirrors the Python session liveness protection: a process that
         // still owns the marker is never exposed or mutated by the catalog.
-        if active, markerOwnerIsLive(marker, markerURL: activeURL) { return nil }
+        let liveOwner = active && markerOwnerIsLive(marker, markerURL: activeURL)
         guard let files = try? FileManager.default.contentsOfDirectory(
             at: directory,
             includingPropertiesForKeys: nil,
@@ -207,9 +207,9 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
             let filename = file.lastPathComponent.lowercased()
             return isRegularFile(file)
                 && filename.hasPrefix("audio")
-                && (filename.hasSuffix(".wav") || filename.hasSuffix(".flac"))
-                && !filename.hasSuffix(".incomplete")
-                && !filename.hasSuffix(".partial")
+                && (filename.hasSuffix(".wav") || filename.hasSuffix(".flac")
+                    || (liveOwner && (filename.hasSuffix(".incomplete") || filename.hasSuffix(".partial"))))
+                && (liveOwner || (!filename.hasSuffix(".incomplete") && !filename.hasSuffix(".partial")))
         }) else { return nil }
         let hasUnsafeAudio = files.contains { file in
             let name = file.lastPathComponent.lowercased()
@@ -218,7 +218,11 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
                 && (name.hasSuffix(".incomplete") || name.hasSuffix(".partial"))
         }
         let processingState: ScarecrowMacRecordingRow.ProcessingState
-        if active, let phase = marker?["phase"] as? String {
+        if liveOwner {
+            guard marker?["owner"] as? String == "local-capture" || marker?["phase"] is String else { return nil }
+            processingState = ["compress", "diarize", "summarize", "review", "awaiting-decision"].contains(marker?["phase"] as? String ?? "")
+                ? .processing : .active
+        } else if active, let phase = marker?["phase"] as? String {
             if phase == "awaiting-decision" {
                 processingState = .awaitingDecision
             } else if ["compress", "diarize", "summarize", "review"].contains(phase) {
@@ -252,10 +256,12 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
             byteCount: safeDirectoryByteCount(directory),
             location: resolved.location,
             transferBadge: resolved.transferBadge,
-            enabledActions: processingState == .complete ? resolved.enabledActions : [.recover, .reprocess],
+            enabledActions: processingState == .complete ? resolved.enabledActions
+                : (liveOwner ? [] : [.recover, .reprocess]),
             audioURL: audioURL,
             artifacts: canonicalArtifacts(in: directory),
-            processingState: processingState
+            processingState: processingState,
+            processingPhase: marker?["phase"] as? String
         )
     }
 

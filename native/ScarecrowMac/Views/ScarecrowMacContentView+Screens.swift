@@ -10,170 +10,18 @@ import ScarecrowShared
 extension ScarecrowMacContentView {
     var recordingsScreen: some View {
         destinationContainer(.recordings) {
-            HStack {
-                Text("Completed recordings on this Mac")
-                    .font(ScarecrowDesign.Typography.body)
-                    .foregroundStyle(Color.scarecrowTextSecondary)
-                Spacer()
-                Button("Refresh", systemImage: "arrow.clockwise") { recordings.refresh() }
-                    .buttonStyle(ScarecrowMacActionButtonStyle())
-                    .disabled(recordings.isRefreshing)
-                    .accessibilityIdentifier("scarecrow.recordings.refresh")
-            }
-            if recordings.isRefreshing && recordings.rows.isEmpty {
-                ProgressView("Refreshing recordings…")
-            } else if let error = recordings.errorMessage {
-                ScarecrowSessionCard { Text(error) }
-            } else if recordings.rows.isEmpty {
-                ScarecrowSessionCard {
-                    Text("No completed recordings yet.")
-                        .foregroundStyle(Color.scarecrowTextSecondary)
-                        .accessibilityIdentifier("scarecrow.recordings.empty")
-                }
-            } else {
-                LazyVStack(spacing: ScarecrowDesign.Spacing.s) {
-                    ForEach(recordings.rows) { row in
-                        ScarecrowSessionCard(padding: ScarecrowDesign.Spacing.m) {
-                            HStack(alignment: .top, spacing: ScarecrowDesign.Spacing.m) {
-                                Image(systemName: row.source == .phone ? "iphone" : "desktopcomputer")
-                                    .foregroundStyle(Color.scarecrowAccent)
-                                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-                                    Text(Self.recordingHeadline(row))
-                                        .font(.headline)
-                                    Text(Self.recordingSubtitle(row))
-                                        .font(.system(.caption, design: .monospaced))
-                                        .foregroundStyle(Color.scarecrowTextMuted)
-                                    if let details = row.details {
-                                        Text(details)
-                                            .font(.caption)
-                                            .foregroundStyle(Color.scarecrowTextSecondary)
-                                    }
-                                    if row.processingState != .complete {
-                                        Text(Self.recordingRecoveryLabel(
-                                            row.processingState,
-                                            runtimeState: model.runtimeState))
-                                            .font(.caption)
-                                            .foregroundStyle(Color.scarecrowError)
-                                    }
-                                    if !row.artifacts.isEmpty {
-                                        HStack(spacing: ScarecrowDesign.Spacing.m) {
-                                            ForEach(row.artifacts) { artifact in
-                                                if artifact.kind == .transcript || artifact.kind == .summary {
-                                                    Button(artifact.kind.rawValue.capitalized) {
-                                                        artifactViewer = .init(artifact: artifact)
-                                                    }
-                                                    .buttonStyle(ScarecrowMacArtifactChipStyle())
-                                                    .accessibilityIdentifier(
-                                                        Self.artifactButtonIdentifier(
-                                                            sessionID: row.id,
-                                                            kind: artifact.kind))
-                                                    .accessibilityLabel(
-                                                        Self.artifactButtonAccessibilityLabel(
-                                                            sessionID: row.id,
-                                                            kind: artifact.kind))
-                                                } else {
-                                                    Link(artifact.kind.rawValue.capitalized, destination: artifact.url)
-                                                        .buttonStyle(ScarecrowMacArtifactChipStyle())
-                                                }
-                                            }
-                                        }
-                                        .font(.caption)
-                                    }
-                                }
-                                Spacer()
-                                VStack(alignment: .trailing, spacing: ScarecrowDesign.Spacing.xs) {
-                                    Text(row.location.rawValue)
-                                        .font(ScarecrowDesign.Typography.caption)
-                                        .foregroundStyle(Color.scarecrowTextMuted)
-                                        .accessibilityIdentifier("scarecrow.recording.location.\(row.id)")
-                                    if let transferBadge = row.transferBadge {
-                                        Text(transferBadge.rawValue)
-                                            .foregroundStyle(Color.scarecrowTextSecondary)
-                                            .accessibilityIdentifier("scarecrow.recording.transfer.\(row.id)")
-                                    }
-                                    if let bytes = row.byteCount {
-                                        Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
-                                            .font(ScarecrowDesign.Typography.caption)
-                                            .foregroundStyle(Color.scarecrowTextSecondary)
-                                    }
-                                }
-                            }
-                        }
-                        .contextMenu {
-                            if row.enabledActions.contains(.rename) {
-                                Button("Rename") {
-                                    editDraft = row.displayTitle ?? ""
-                                    renameTarget = row
-                                }
-                            }
-                            if row.enabledActions.contains(.editDetails) {
-                                Button("Edit Details") {
-                                    editDraft = row.details ?? ""
-                                    detailsTarget = row
-                                }
-                            }
-                            if row.enabledActions.contains(.shareAudio) {
-                                Button("Share Audio", systemImage: "square.and.arrow.up") { share(row) }
-                            }
-                            if row.processingState != .complete,
-                               model.runtimeState != .processing,
-                               row.enabledActions.contains(.reprocess) || row.enabledActions.contains(.recover) {
-                                Button(Self.recoveryActionLabel(row.processingState)) {
-                                    selection = .capture
-                                    model.recoverProcessing(sessionID: row.canonicalDirectoryName)
-                                }
-                            }
-                        }
-                        .accessibilityIdentifier("scarecrow.recording.\(row.id)")
-                    }
-                }
-                .accessibilityIdentifier("scarecrow.recordings.catalog")
-            }
+            ScarecrowRecordingLibraryView(
+                library: recordings,
+                client: ScarecrowRecordingDocumentClient(bridge: model.bridge, recordingsDirectory: recordingsDirectory),
+                runtimeState: model.runtimeState,
+                rename: { row in editDraft = row.displayTitle ?? ""; renameTarget = row },
+                editDetails: { row in editDraft = row.details ?? ""; detailsTarget = row },
+                share: share,
+                recover: { row in
+                    selection = .capture
+                    model.recoverProcessing(sessionID: row.canonicalDirectoryName)
+                })
         }
-        .task { recordings.refresh() }
-    }
-
-    /// A recording's own timestamp reads better than the folder name macOS
-    /// gives it, but the folder name is the session's lookup key -- it is what
-    /// `recoverProcessing(sessionID:)` takes and what the owner sees in Finder.
-    /// So the date leads and the key survives on the line below.
-    private static func recordingRecoveryLabel(
-        _ state: ScarecrowMacRecordingRow.ProcessingState,
-        runtimeState: ScarecrowBridgeRuntimeState
-    ) -> String {
-        switch state {
-        case .complete:
-            return ""
-        case .awaitingDecision:
-            return "Awaiting a decision"
-        case .interrupted:
-            return runtimeState == .processing ? "Processing" : "Processing interrupted"
-        case .interruptedRecording:
-            return "Interrupted during recording — review recovery"
-        case .interruptedRecordingManual:
-            return "Interrupted during recording — manual recovery required"
-        }
-    }
-
-    private static func recoveryActionLabel(
-        _ state: ScarecrowMacRecordingRow.ProcessingState
-    ) -> String {
-        switch state {
-        case .awaitingDecision: return "Resume Decision"
-        case .interruptedRecording: return "Review Recovery"
-        case .interruptedRecordingManual: return "Review Recovery"
-        case .complete, .interrupted: return "Reprocess"
-        }
-    }
-
-    private static func recordingHeadline(_ row: ScarecrowMacRecordingRow) -> String {
-        row.displayTitle ?? row.recordedAt.formatted(date: .abbreviated, time: .shortened)
-    }
-
-    private static func recordingSubtitle(_ row: ScarecrowMacRecordingRow) -> String {
-        guard row.displayTitle != nil else { return row.canonicalDirectoryName }
-        let stamp = row.recordedAt.formatted(date: .abbreviated, time: .shortened)
-        return "\(stamp)  ·  \(row.canonicalDirectoryName)"
     }
 
     func share(_ row: ScarecrowMacRecordingRow) {

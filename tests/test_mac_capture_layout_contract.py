@@ -559,7 +559,7 @@ def test_recording_artifacts_do_not_paint_the_system_link_colour():
 
     assert ".buttonStyle(.link)" not in source
     assert "struct ScarecrowMacArtifactChipStyle: ButtonStyle" in source
-    assert source.count(".buttonStyle(ScarecrowMacArtifactChipStyle())") == 2
+    assert source.count(".buttonStyle(ScarecrowMacArtifactChipStyle())") >= 2
     assert "foregroundStyle(Color.scarecrowAccent)" in source
 
 

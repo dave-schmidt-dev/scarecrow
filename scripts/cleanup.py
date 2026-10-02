@@ -15,7 +15,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import shutil
+import stat
 import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -33,6 +36,80 @@ from report import (  # noqa: E402
     session_awaits_decision,
     session_is_live,
 )
+
+
+def archived_task_protection(session_dir: Path) -> str | None:
+    """Protect archive Tasks, treating unreadable correction evidence conservatively."""
+    from scarecrow.recording_document import (
+        MAX_DOCUMENT_BYTES,
+        parse_sidecar_data,
+    )
+
+    corrections: dict = {}
+    has_sidecar_evidence = False
+    for filename in ("recording_document.json", "corrections.json"):
+        path = session_dir / filename
+        if not path.exists() and not path.is_symlink():
+            continue
+        has_sidecar_evidence = True
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as source:
+                info = os.fstat(source.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_DOCUMENT_BYTES:
+                    return "unreadable correction sidecar"
+                raw = source.read(MAX_DOCUMENT_BYTES + 1)
+            _, _, parsed, _, _ = parse_sidecar_data(raw, session_dir.name)
+            corrections.update(parsed)
+        except (OSError, ValueError):
+            return "unreadable correction sidecar"
+        except Exception:
+            # Canonical parser validation errors must not allow data loss.
+            return "unreadable correction sidecar"
+    if any(
+        c.get("tag") == "TASK" and not c.get("is_deleted") for c in corrections.values()
+    ):
+        return "archived Tasks"
+    transcript = session_dir / "transcript.jsonl"
+    try:
+        fd = os.open(transcript, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                return "unreadable archived notes"
+            for line_number, line in enumerate(source):
+                if len(line) > 1024 * 1024 or line_number > 50_000:
+                    return "unreadable archived notes"
+                if not line.strip():
+                    continue
+                event = json.loads(line)
+                if not isinstance(event, dict):
+                    return "unreadable archived notes"
+                if event.get("type") == "note" and event.get("tag") == "TASK":
+                    # Preserve original Tasks, including prior annotations.
+                    return "archived Tasks"
+    except FileNotFoundError:
+        # A dangling link is evidence, while a genuinely absent transcript is not.
+        try:
+            transcript.lstat()
+        except FileNotFoundError:
+            if not has_sidecar_evidence:
+                return None
+        except OSError:
+            pass
+        return "unreadable archived notes"
+    except (OSError, ValueError):
+        return "unreadable archived notes"
+    return None
+
+
+def cleanup_protection(session_dir: Path, *, force: bool) -> str | None:
+    """Re-evaluate archive protection at proposal and immediately before move."""
+    archive = archived_task_protection(session_dir)
+    if archive and (archive != "archived Tasks" or not force):
+        return archive
+    if not force and extract_action_items(session_dir / "summary.md"):
+        return "action items"
+    return None
 
 
 def _this_week() -> tuple[date, date]:
@@ -63,7 +140,10 @@ def main() -> int:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Include sessions that have action items",
+        help=(
+            "Include action items or archived Tasks "
+            "(unreadable evidence stays protected)"
+        ),
     )
     parser.add_argument(
         "--threshold",
@@ -127,12 +207,11 @@ def main() -> int:
         if not below_threshold and not (args.no_summary and not has_summary):
             continue
 
-        # Protect sessions with action items unless --force
-        if not args.force:
-            items = extract_action_items(sess_dir / "summary.md")
-            if items:
-                action_protected += 1
-                continue
+        protection = cleanup_protection(sess_dir, force=args.force)
+        if protection:
+            print(f"  {sess_dir.name}: {protection} (protected)")
+            action_protected += 1
+            continue
 
         preview = extract_transcript_preview(sess_dir)
         meta["preview"] = f'"{preview}"' if preview else "(no speech)"
@@ -142,7 +221,10 @@ def main() -> int:
     if not candidates:
         print("No sessions to discard.")
         if action_protected:
-            print(f"  ({action_protected} session(s) protected — have action items)")
+            print(
+                f"  ({action_protected} session(s) protected — "
+                "action items, archived Tasks or unreadable evidence)"
+            )
         if decision_pending:
             print(f"  ({decision_pending} session(s) protected — decision pending)")
         return 0
@@ -182,7 +264,10 @@ def main() -> int:
     print()
     size_mb = total_size / (1024 * 1024)
     if action_protected:
-        print(f"  ({action_protected} brief session(s) protected — have action items)")
+        print(
+            f"  ({action_protected} brief session(s) protected — "
+            "action items, archived Tasks or unreadable evidence)"
+        )
     if decision_pending:
         print(f"  ({decision_pending} session(s) protected — decision pending)")
     print(f"  {size_mb:.0f} MB would be freed")
@@ -218,6 +303,10 @@ def main() -> int:
                 else "recording is still active"
             )
             print(f"  Skipping {src.name}: {reason}", file=sys.stderr)
+            continue
+        protection = cleanup_protection(src, force=args.force)
+        if protection:
+            print(f"  Skipping {src.name}: {protection} (protected)", file=sys.stderr)
             continue
         try:
             shutil.move(str(src), str(dest))

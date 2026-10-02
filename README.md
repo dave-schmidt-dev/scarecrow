@@ -622,7 +622,7 @@ during recording**. Its Review Recovery action creates a minimal pipeline
 checkpoint only when every WAV is structurally readable, contiguous, and has
 no `.incomplete` or `.partial` sentinel; otherwise the row remains visible and
 is labeled manual recovery required. A marker still owned by
-a live process is never shown or changed by this path.
+a live process is shown as Active or Processing with no mutation or recovery action.
 
 Every native `xcodebuild` invocation must include
 `-project native/ScarecrowMVP.xcodeproj` and an explicit `-derivedDataPath`
@@ -856,3 +856,45 @@ tests/
   for clean PortAudio teardown. Integration tests (@pytest.mark.integration) are opt-in and
   not included in the default suite.
 ```
+
+### Revisioned recording library candidate
+
+Recordings provides title and corrected transcript search, lifecycle filters, and
+Transcript/Summary detail. Archived wording and Note/Task additions save through
+the revisioned Python document service; failed or uncertain saves retain drafts
+and require reload reconciliation. Change history supports additive undo. Export
+text uses the accepted document corrections. Summary Markdown, HTML, PDF and
+reports remain original-source snapshots and are marked out of date after edits.
+Active, processing and recovery rows remain read-only. A confirmed hello that
+lacks the `recording_documents` capability permits read-only legacy text only
+when no correction sidecar exists. Disconnected peers, unconfirmed capabilities,
+and document errors remain unavailable; corrections never silently fall back to
+raw export. Cleanup protects archived
+Tasks at proposal and again before move; `--force` includes known Tasks while
+unreadable correction evidence remains protected.
+
+The bridge commands `recording_edit` and `recording_undo` require
+`expected_revision` and `expected_source_sha256` from the loaded document; an
+existing-entry edit also includes its `expected_digest`. Retry an operation with
+the same `mutation_id` and original preconditions. The store checks persisted
+receipts before revision guards, returning the accepted receipt for an already
+committed mutation rather than applying it again. A timeout is an unknown outcome:
+reread the document and reconcile its receipts before another write. An accepted
+receipt followed by a failed reread still requires reconciliation and retains the
+draft and mutation identity. Retry save reuses the frozen mutation identity,
+preconditions and edits; a reread without a receipt never creates a fresh retry.
+Pending outcomes disable export. Discard draft abandons only local text and
+requires a reread before further editing/export. Expired or stale retry rejection
+retains the draft for copying or discarding; do not retry an expired receipt.
+
+`document_validation` reports invalid guards, entry data or correction evidence;
+`document_capacity` reports document/history/receipt limits. Neither is `busy`,
+which indicates transient archive admission/backpressure. Show these failures
+explicitly and retain the draft; do not treat them as unsupported capabilities or
+silently export raw text.
+
+The source candidate passed the canonical 206-file Python gate and 254 native
+tests, including synthetic normal/narrow renders. Installed behavior and owner
+acceptance remain separate barriers. Native
+synthetic offscreen tests can preserve PNG evidence by setting
+`SCARECROW_RECORDINGS_RENDER_DIR`; otherwise test temporary images are removed.

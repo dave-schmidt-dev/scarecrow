@@ -148,6 +148,7 @@ TEST_FILES=(
   tests/test_python_source.py
   tests/test_invariant_coverage.py
   tests/test_mac_capture_layout_contract.py
+  tests/test_recording_library_ui_contract.py
   tests/test_mac_permission_settings_contract.py
   tests/test_native_runtime_liveness.py
   tests/test_native_runtime_dead_aec.py

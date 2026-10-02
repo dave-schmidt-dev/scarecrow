@@ -1,0 +1,145 @@
+import SwiftUI
+import ScarecrowShared
+
+struct ScarecrowRecordingLibraryView: View {
+    @ObservedObject var library: ScarecrowMacRecordingsViewModel
+    @StateObject private var detail: ScarecrowRecordingDetailViewModel
+    let runtimeState: ScarecrowBridgeRuntimeState
+    let autoRefresh: Bool
+    let client: ScarecrowRecordingDocumentClient
+    let rename: (ScarecrowMacRecordingRow) -> Void
+    let editDetails: (ScarecrowMacRecordingRow) -> Void
+    let share: (ScarecrowMacRecordingRow) -> Void
+    let recover: (ScarecrowMacRecordingRow) -> Void
+    @State private var selectedID: String?
+    @State private var searchText = ""
+
+    init(library: ScarecrowMacRecordingsViewModel, client: ScarecrowRecordingDocumentClient,
+         autoRefresh: Bool = true, runtimeState: ScarecrowBridgeRuntimeState = .idle,
+         rename: @escaping (ScarecrowMacRecordingRow) -> Void,
+         editDetails: @escaping (ScarecrowMacRecordingRow) -> Void,
+         share: @escaping (ScarecrowMacRecordingRow) -> Void,
+         recover: @escaping (ScarecrowMacRecordingRow) -> Void) {
+        self.library = library; self.client = client; self.autoRefresh = autoRefresh; self.runtimeState = runtimeState
+        self.rename = rename; self.editDetails = editDetails; self.share = share; self.recover = recover
+        _detail = StateObject(wrappedValue: ScarecrowRecordingDetailViewModel(client: client))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
+            if selectedID != nil {
+                ScarecrowRecordingDetailView(detail: detail, back: {
+                    selectedID = nil; Task { await detail.select(nil) }
+                }, recover: recover, runtimeState: runtimeState)
+            } else {
+                HStack {
+                    Text("Library").font(.title2)
+                    Spacer()
+                    Button("Refresh", systemImage: "arrow.clockwise") { library.refresh() }
+                        .buttonStyle(ScarecrowMacActionButtonStyle()).disabled(library.isRefreshing)
+                        .accessibilityIdentifier("scarecrow.recordings.refresh")
+                }
+                TextField("Search title or transcript", text: $searchText)
+                    .textFieldStyle(.roundedBorder).onChange(of: searchText) { _, value in library.search(value) }
+                Picker("Filter", selection: $library.filter) {
+                    ForEach(ScarecrowMacRecordingsViewModel.Filter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.menu)
+                if library.isRefreshing { ProgressView("Refreshing recordings…") }
+                if library.isSearching { ProgressView("Searching corrected transcripts…") }
+                if let error = library.errorMessage { Text(error).foregroundStyle(Color.scarecrowError) }
+                if let error = library.searchError { Text(error).foregroundStyle(Color.scarecrowError) }
+                if library.searchIncomplete { Text("Results are incomplete; some recording text could not be searched.").foregroundStyle(Color.scarecrowError) }
+                if library.visibleRows.isEmpty && !library.isRefreshing && !library.isSearching {
+                    Text(searchText.isEmpty ? "No recordings in this filter." : (library.searchIncomplete ? "No matches in the readable results." : "No matching recordings."))
+                        .accessibilityIdentifier("scarecrow.recordings.empty")
+                }
+                LazyVStack(spacing: ScarecrowDesign.Spacing.s) {
+                    ForEach(library.visibleRows) { row in
+                        recordingCard(row)
+                    }
+                }.accessibilityIdentifier("scarecrow.recordings.catalog")
+            }
+        }
+        .task { if autoRefresh { library.configureSearch(client: client); library.refresh() } }
+        .onChange(of: runtimeState) { _, _ in if autoRefresh { library.refresh() } }
+        .onChange(of: library.recordingsDirectory) { _, directory in
+            let refreshedClient = ScarecrowRecordingDocumentClient(bridge: client.bridge, recordingsDirectory: directory)
+            detail.reconfigure(client: refreshedClient)
+            library.configureSearch(client: refreshedClient)
+            selectedID = nil; searchText = ""
+        }
+        .onChange(of: library.rows) { _, rows in
+            if let selectedID {
+                if let row = rows.first(where: { $0.canonicalDirectoryName == selectedID }) {
+                    detail.updateRow(row)
+                } else {
+                    self.selectedID = nil
+                    Task { await detail.select(nil) }
+                }
+            }
+        }
+    }
+
+    private func recordingCard(_ row: ScarecrowMacRecordingRow) -> some View {
+        ScarecrowSessionCard(padding: ScarecrowDesign.Spacing.m) {
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                Button {
+                    selectedID = row.canonicalDirectoryName
+                    Task { await detail.select(row) }
+                } label: {
+                    VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                        Text(Self.recordingHeadline(row)).font(.headline)
+                        Text(Self.recordingSubtitle(row)).font(.caption.monospaced()).foregroundStyle(Color.scarecrowTextMuted)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.buttonStyle(.plain)
+                Text(row.processingState.libraryLabel).font(.caption).foregroundStyle(Color.scarecrowTextSecondary)
+                if let phase = row.processingPhase { Text(phase).font(.caption.monospaced()) }
+                if let details = row.details { Text(details).font(.caption).foregroundStyle(Color.scarecrowTextSecondary) }
+                if let result = library.searchResults.first(where: { $0.address == row.canonicalDirectoryName }) {
+                    Text(result.snippet).font(.caption).lineLimit(3)
+                }
+                Text(Self.locationLabel(row)).font(.caption).foregroundStyle(Color.scarecrowTextMuted)
+                if let badge = row.transferBadge { Text(badge.rawValue).font(.caption) }
+                Text(row.artifacts.contains(where: { $0.kind == .summary }) ? "Summary saved" : "No summary saved")
+                    .font(.caption).foregroundStyle(Color.scarecrowTextMuted)
+                HStack {
+                    Button("Transcript") { open(row, tab: "Transcript") }
+                        .buttonStyle(ScarecrowMacArtifactChipStyle())
+                        .accessibilityIdentifier(ScarecrowMacContentView.artifactButtonIdentifier(sessionID: row.id, kind: .transcript))
+                        .accessibilityLabel(ScarecrowMacContentView.artifactButtonAccessibilityLabel(sessionID: row.id, kind: .transcript))
+                    Button("Summary") { open(row, tab: "Summary") }
+                        .buttonStyle(ScarecrowMacArtifactChipStyle())
+                        .accessibilityIdentifier(ScarecrowMacContentView.artifactButtonIdentifier(sessionID: row.id, kind: .summary))
+                        .accessibilityLabel(ScarecrowMacContentView.artifactButtonAccessibilityLabel(sessionID: row.id, kind: .summary))
+                }
+                ForEach(row.artifacts.filter { $0.kind == .html || $0.kind == .pdf }) { artifact in
+                    Link("\(artifact.kind.rawValue.uppercased()) · original-source snapshot", destination: artifact.url)
+                        .buttonStyle(ScarecrowMacArtifactChipStyle())
+                }
+            }
+        }
+        .contextMenu {
+            if row.enabledActions.contains(.rename) { Button("Rename") { rename(row) } }
+            if row.enabledActions.contains(.editDetails) { Button("Edit Details") { editDetails(row) } }
+            if row.enabledActions.contains(.shareAudio) { Button("Share Audio", systemImage: "square.and.arrow.up") { share(row) } }
+            if row.enabledActions.contains(.recover) { Button(ScarecrowRecordingDetailView.recoveryLabel(row.processingState)) { recover(row) }.disabled(runtimeState == .processing) }
+        }
+        .accessibilityIdentifier("scarecrow.recording.\(row.id)")
+    }
+    private func open(_ row: ScarecrowMacRecordingRow, tab: String) {
+        selectedID = row.canonicalDirectoryName
+        detail.selectedTab = tab
+        Task { await detail.select(row) }
+    }
+    private static func locationLabel(_ row: ScarecrowMacRecordingRow) -> String {
+        if row.location == .both { return "Available on Mac and iPhone" }
+        return row.source == .phone ? "From iPhone · saved on this Mac" : "Saved on this Mac"
+    }
+    private static func recordingHeadline(_ row: ScarecrowMacRecordingRow) -> String {
+        row.displayTitle ?? row.recordedAt.formatted(date: .abbreviated, time: .shortened)
+    }
+    private static func recordingSubtitle(_ row: ScarecrowMacRecordingRow) -> String {
+        guard row.displayTitle != nil else { return row.canonicalDirectoryName }
+        return "\(row.recordedAt.formatted(date: .abbreviated, time: .shortened)) · \(row.canonicalDirectoryName)"
+    }
+}

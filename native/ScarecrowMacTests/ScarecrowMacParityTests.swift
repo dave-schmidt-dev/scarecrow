@@ -166,7 +166,7 @@ final class ScarecrowMacParityTests: XCTestCase {
         XCTAssertTrue(rows.allSatisfy { $0.enabledActions.contains(.recover) && $0.enabledActions.contains(.reprocess) })
     }
 
-    func testDeadOwnerNoPhaseSessionIsAnInterruptedRecordingAndLiveOwnerIsHidden() throws {
+    func testDeadOwnerNoPhaseRecoveryAndLiveOwnerReadOnlyVisibility() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let dead = root.appendingPathComponent("2026-09-21_10-42-29")
@@ -183,9 +183,13 @@ final class ScarecrowMacParityTests: XCTestCase {
 
         let rows = try ScarecrowMacRecordingCatalog(recordingsDirectory: root).load()
 
-        XCTAssertEqual(rows.map(\.canonicalDirectoryName), [dead.lastPathComponent])
-        XCTAssertEqual(rows.first?.processingState, .interruptedRecording)
-        XCTAssertTrue(rows.first?.enabledActions.contains(.recover) == true)
+        XCTAssertEqual(Set(rows.map(\.canonicalDirectoryName)), [dead.lastPathComponent, live.lastPathComponent])
+        let interrupted = try XCTUnwrap(rows.first { $0.canonicalDirectoryName == dead.lastPathComponent })
+        XCTAssertEqual(interrupted.processingState, .interruptedRecording)
+        XCTAssertTrue(interrupted.enabledActions.contains(.recover))
+        let active = try XCTUnwrap(rows.first { $0.canonicalDirectoryName == live.lastPathComponent })
+        XCTAssertEqual(active.processingState, .active)
+        XCTAssertTrue(active.enabledActions.isEmpty)
     }
 
     func testInterruptedRecordingWithIncompleteAudioStaysVisibleAsManualRecovery() throws {

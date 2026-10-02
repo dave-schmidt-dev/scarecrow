@@ -29,6 +29,8 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
 
     public enum ProcessingState: String, Sendable {
         case complete
+        case active
+        case processing
         case interrupted
         case interruptedRecording = "interrupted-recording"
         case interruptedRecordingManual = "interrupted-recording-manual"
@@ -65,6 +67,7 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
     public let enabledActions: Set<Action>
     public let audioURL: URL
     public let artifacts: [Artifact]
+    public let processingPhase: String?
     public let processingState: ProcessingState
 
     public var name: String { displayTitle ?? canonicalDirectoryName }
@@ -82,7 +85,8 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
         enabledActions: Set<Action>,
         audioURL: URL,
         artifacts: [Artifact] = [],
-        processingState: ProcessingState = .complete
+        processingState: ProcessingState = .complete,
+        processingPhase: String? = nil
     ) {
         self.id = id
         self.canonicalDirectoryName = canonicalDirectoryName
@@ -97,6 +101,7 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
         self.audioURL = audioURL
         self.artifacts = artifacts
         self.processingState = processingState
+        self.processingPhase = processingPhase
     }
 }
 
