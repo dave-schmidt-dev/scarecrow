@@ -118,7 +118,14 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
     private var nonce = ""
     private var directory: URL?
     private var receiptFile: URL?
-    private var window: XCUIElement { app!.windows["Scarecrow Root Fixture \(nonce)"] }
+    // AppKit may expose the fixture window as Window or Dialog.
+    private var window: XCUIElement {
+        app!.descendants(matching: .any).matching(NSPredicate(
+            format: "(elementType == %@ OR elementType == %@) AND title == %@",
+            NSNumber(value: XCUIElement.ElementType.window.rawValue),
+            NSNumber(value: XCUIElement.ElementType.dialog.rawValue),
+            "Scarecrow Root Fixture \(nonce)")).firstMatch
+    }
     private var path: XCUIElement { window.textFields["models.gguf.path"] }
     private let explanation = "Refresh checks readiness without loading or downloading models. Saved GGUF references do not activate models or change work already in progress."
 
@@ -283,17 +290,6 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
             try data.write(to: retainedMetadata, options: .atomic)
         } catch { XCTFail("Owned mounted-content evidence failed: \(error)") }
     }
-    private func resize(_ width: CGFloat) {
-        let frame = window.frame
-        let edge = window.coordinate(withNormalizedOffset: CGVector(dx: 1, dy: 1)).withOffset(CGVector(dx: -2, dy: -2))
-        edge.press(forDuration: 0.2, thenDragTo: edge.withOffset(CGVector(dx: width - frame.width, dy: 0)))
-        let settled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            abs(self.window.frame.width - width) <= 4
-        }, object: nil)
-        XCTAssertEqual(XCTWaiter.wait(for: [settled], timeout: 5), .completed,
-                       "Actual window resize did not settle")
-        XCTAssertEqual(window.frame.width, width, accuracy: 4, "Actual window resize did not settle")
-    }
     private func waitEnabled(_ id: String) {
         let item = element(id)
         let expectation = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: item)
@@ -337,18 +333,17 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
     }
     func testRootHelpFocusRecovery() throws {
         try launch(); require(path, "Models path"); enter("/synthetic/help-draft.gguf")
-        for width: CGFloat in [720, 1040] {
-            resize(width); path.click(); assertPathKeyboardFocus()
-            let help = window.buttons["Models help"]; require(help, "Models help"); help.click()
-            let actual = app!.staticTexts.matching(NSPredicate(format: "label == %@ OR value == %@", explanation, explanation)).firstMatch
-            XCTAssertTrue(actual.waitForExistence(timeout: 5)); XCTAssertTrue(actual.isHittable)
-            attach("help.open.\(Int(width))")
-            actual.typeKey(.escape, modifierFlags: [])
-            XCTAssertTrue(actual.waitForNonExistence(timeout: 5), "Escape did not dismiss actual Help")
-            XCTAssertEqual(path.value as? String, "/synthetic/help-draft.gguf")
-            assertPathKeyboardFocus()
-            attach("help.dismissed.\(Int(width))")
-        }
+        // ScarecrowModelsRootRenderTests covers exact 720/1040 layout headlessly; this GUI journey does not drag-resize.
+        path.click(); assertPathKeyboardFocus()
+        let help = window.buttons["Models help"]; require(help, "Models help"); help.click()
+        let actual = app!.staticTexts.matching(NSPredicate(format: "label == %@ OR value == %@", explanation, explanation)).firstMatch
+        XCTAssertTrue(actual.waitForExistence(timeout: 5)); XCTAssertTrue(actual.isHittable)
+        attach("help.open.720")
+        app!.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(actual.waitForNonExistence(timeout: 5), "Escape did not dismiss actual Help")
+        XCTAssertEqual(path.value as? String, "/synthetic/help-draft.gguf")
+        assertPathKeyboardFocus()
+        attach("help.dismissed.720")
         try writeReceipt(completed: true)
     }
     func testRootExpandedMetadataReachability() throws {
@@ -405,15 +400,13 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
                 XCTAssertNotEqual(inspect.frame.minY, before, "Actual scroll did not move the Models target")
             }
             require(inspect, "Returned Models controls")
-            for width: CGFloat in [720, 1040] {
-                resize(width)
-                for id in ["inspect", "save", "verify", "reload"] {
-                    let control = element("models.gguf.\(id)")
-                    XCTAssertTrue(control.exists)
-                    XCTAssertTrue(window.frame.contains(control.frame), "Expanded metadata hides \(id)")
-                }
-                attach("metadata.expanded.\(size).\(Int(width))")
+            // ScarecrowModelsRootRenderTests covers exact 720/1040 layout headlessly; this GUI journey does not drag-resize.
+            for id in ["inspect", "save", "verify", "reload"] {
+                let control = element("models.gguf.\(id)")
+                XCTAssertTrue(control.exists)
+                XCTAssertTrue(window.frame.contains(control.frame), "Expanded metadata hides \(id)")
             }
+            attach("metadata.expanded.\(size).720")
         }
         try writeReceipt(completed: true)
     }

@@ -5,6 +5,11 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ## [Unreleased]
 
+### Changed
+- Prerelease Mac UI journeys locate the fixture window as Window or Dialog,
+  dismiss Help through the application, and no longer drag-resize the window;
+  720/1040-point layout stays covered by headless mounted render tests.
+
 ## [2.0.0] - 2026-10-04
 
 ### Added
