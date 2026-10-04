@@ -48,6 +48,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
   validation/capacity/busy errors preserve truthful read-only and failure states.
 
 ### Fixed
+- Compare the UI fixture’s exact canonical executable path so macOS `/var` aliases
+  preserve ownership checks without accepting another binary in the bundle.
 - Keep normal `mac`/`all` checks and commit/publication hooks headless; screen-seizing
   Mac root XCUI journeys run only through the explicit prerelease milestone gate.
 - Confirm removal before Settings Re-pair or Forget iPhone; Cancel leaves the

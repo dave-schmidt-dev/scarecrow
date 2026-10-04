@@ -185,7 +185,9 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
         let receipt = try audit()
         XCTAssertEqual(receipt["nonce"] as? String, nonce)
         XCTAssertEqual(receipt["bundle_id"] as? String, "com.zerodelta.scarecrow.mac.root-ui-fixture")
-        XCTAssertTrue((receipt["executable"] as? String)?.hasPrefix(url.path + "/") == true)
+        let executable = URL(fileURLWithPath: try XCTUnwrap(receipt["executable"] as? String)).resolvingSymlinksInPath()
+        let expectedExecutable = url.appendingPathComponent("Contents/MacOS/ScarecrowMacUIFixture").resolvingSymlinksInPath()
+        XCTAssertEqual(executable.path, expectedExecutable.path)
         let pid = try XCTUnwrap(receipt["pid"] as? Int32)
         var info = proc_bsdinfo()
         let count = withUnsafeMutableBytes(of: &info) {

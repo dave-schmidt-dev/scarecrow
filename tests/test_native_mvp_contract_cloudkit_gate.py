@@ -7,7 +7,9 @@ client behavior.
 import hashlib
 import json
 import re
+import shutil
 import subprocess
+import sys
 
 from tests._native_mvp_contract_support import (
     DESIGN,
@@ -21,12 +23,9 @@ from tests.python_source import module_text
 
 SHARED = SHARED_DIR / "ScarecrowShared.swift"
 
-
 DOMAIN = SHARED_DIR / "ScarecrowDomain.swift"
 
-
 GATE = ROOT / "scripts" / "native_mvp_gate.py"
-
 
 CONTRACT_DOC = ROOT / "docs" / "native" / "mvp-cloudkit-contract.md"
 CAPTURE_LIFECYCLE_CONTRACT = ROOT / "docs" / "capture-lifecycle-owner-contract.md"
@@ -451,17 +450,6 @@ def test_gate_has_finite_timeout_and_project_argument() -> None:
         assert result.returncode == 0, result.stderr
 
 
-if "tests.test_native_mvp_contract" == "__main__":
-    test_shared_contract_symbols()
-    test_versioned_events_asset_and_canonical_jsonl_schema()
-    test_custom_zone_pagination_cursor_and_acks()
-    test_inv10_invariants_and_documentation()
-    test_project_is_signing_neutral_and_uses_synchronized_groups()
-    test_ios_26_speech_engine_contract_isolated_from_shared_floor()
-    test_gate_has_finite_timeout_and_project_argument()
-    print("native MVP contract checks passed")
-
-
 def test_the_client_outwaits_the_bounded_recall_scan() -> None:
     """The two deadlines are coupled by nothing but a comment, so pin them.
 
@@ -535,7 +523,7 @@ def test_fixture_target_excludes_production_entry_only(tmp_path) -> None:
     assert_fixture_scratch_ownership(source, runner, tmp_path)
 
 
-def test_ui_scheme_targets_owned_fixture_and_registers_three_cases() -> None:
+def test_ui_scheme_targets_owned_fixture_and_registers_three_cases(tmp_path) -> None:
     import xml.etree.ElementTree as ET
 
     scheme = MAC_TEST_SCHEME.with_name("ScarecrowMacUITests.xcscheme")
@@ -565,6 +553,38 @@ def test_ui_scheme_targets_owned_fixture_and_registers_three_cases() -> None:
     assert "assertPathKeyboardFocus()" in source
     assert '"Architecture: " + String(repeating: "A", count: 512)' in source
     assert '"scarecrow.nav.\\(destination)"' in source
+    guard = source.split("let executable =", 1)[1]
+    guard = "let executable =" + guard.split("XCTAssertEqual(", 1)[0]
+    guard = guard.replace('try XCTUnwrap(receipt["executable"] as? String)', "receipt")
+    assert "XCTAssertEqual(executable.path, expectedExecutable.path)" in source
+    if sys.platform != "darwin" or shutil.which("swift") is None:
+        print("SKIP: Foundation path behavior probe needs macOS with Swift")
+        return
+    binary = tmp_path / "ScarecrowMacUIFixture.app/Contents/MacOS/ScarecrowMacUIFixture"
+    binary.parent.mkdir(parents=True)
+    binary.touch()
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    probe = tmp_path / "executable.swift"
+    probe.write_text(
+        """import Foundation
+let leaf = "Contents/MacOS/ScarecrowMacUIFixture"
+let url = URL(fileURLWithPath: CommandLine.arguments[1] + "/ScarecrowMacUIFixture.app")
+let real = CommandLine.arguments[2] + "/ScarecrowMacUIFixture.app/"
+for (receipt, matches) in [(real + leaf, true), (url.path + "/" + leaf, true),
+    (real + "Contents/MacOS/Foreign", false),
+    (CommandLine.arguments[2] + "/Other.app/" + leaf, false)] {
+"""
+        + guard
+        + "\nprecondition((executable.path == expectedExecutable.path) == matches)\n}\n"
+    )
+    result = subprocess.run(
+        ["swift", str(probe), str(alias), str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_fixture_product_rejects_wrong_identity(tmp_path) -> None:
