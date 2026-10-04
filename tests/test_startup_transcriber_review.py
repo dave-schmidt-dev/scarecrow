@@ -11,6 +11,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from scarecrow.summary_review import SummaryReviewOutcome
+
 # ---------------------------------------------------------------------------
 # 4. Transcriber construction
 # ---------------------------------------------------------------------------
@@ -59,14 +61,17 @@ def test_reprocess_review_loop_accepts_immediately(tmp_path: Path) -> None:
 
     with (
         patch(
-            "scarecrow.summary_review.prompt_for_summary_review",
-            return_value=(True, False),
+            "scarecrow.summary_review.prompt_for_summary_version_review",
+            side_effect=lambda path, **kw: SummaryReviewOutcome(path, True, False),
         ),
         patch(
             "scarecrow.task_review.prompt_for_task_review",
             return_value=(None, False),
         ),
-        patch("scarecrow.summarizer.render_html_and_pdf_from_disk"),
+        patch(
+            "scarecrow.summarizer.render_html_and_pdf_from_disk",
+            side_effect=lambda root, **kw: kw["summary_path"],
+        ),
         patch("builtins.input", return_value="y"),
     ):
         result = __main__._review_reprocessed_summary(
@@ -77,7 +82,9 @@ def test_reprocess_review_loop_accepts_immediately(tmp_path: Path) -> None:
             initial_result=summary,
         )
 
-    assert result == summary
+    assert result != summary and result.is_file()
+    assert result.is_relative_to(tmp_path / "legacy_derivatives")
+    assert summary.read_text() == "## Summary\n\nDraft.\n"
 
 
 def test_reprocess_review_loop_can_review_again_then_accept(tmp_path: Path) -> None:
@@ -90,14 +97,17 @@ def test_reprocess_review_loop_can_review_again_then_accept(tmp_path: Path) -> N
     answers = iter(["e", "y"])
     with (
         patch(
-            "scarecrow.summary_review.prompt_for_summary_review",
-            return_value=(True, False),
+            "scarecrow.summary_review.prompt_for_summary_version_review",
+            side_effect=lambda path, **kw: SummaryReviewOutcome(path, True, False),
         ) as review_mock,
         patch(
             "scarecrow.task_review.prompt_for_task_review",
             return_value=(None, False),
         ),
-        patch("scarecrow.summarizer.render_html_and_pdf_from_disk"),
+        patch(
+            "scarecrow.summarizer.render_html_and_pdf_from_disk",
+            side_effect=lambda root, **kw: kw["summary_path"],
+        ),
         patch("builtins.input", side_effect=lambda _: next(answers)),
     ):
         result = __main__._review_reprocessed_summary(
@@ -108,7 +118,9 @@ def test_reprocess_review_loop_can_review_again_then_accept(tmp_path: Path) -> N
             initial_result=summary,
         )
 
-    assert result == summary
+    assert result != summary and result.is_file()
+    assert result.is_relative_to(tmp_path / "legacy_derivatives")
+    assert summary.read_text() == "## Summary\n\nDraft.\n"
     assert review_mock.call_count == 2
 
 
@@ -123,14 +135,17 @@ def test_reprocess_review_loop_renders_html_pdf_without_obsidian_on_no_edits(
 
     with (
         patch(
-            "scarecrow.summary_review.prompt_for_summary_review",
-            return_value=(True, False),
+            "scarecrow.summary_review.prompt_for_summary_version_review",
+            side_effect=lambda path, **kw: SummaryReviewOutcome(path, True, False),
         ),
         patch(
             "scarecrow.task_review.prompt_for_task_review",
             return_value=(None, False),
         ),
-        patch("scarecrow.summarizer.render_html_and_pdf_from_disk") as render_mock,
+        patch(
+            "scarecrow.summarizer.render_html_and_pdf_from_disk",
+            side_effect=lambda root, **kw: kw["summary_path"],
+        ) as render_mock,
         patch("builtins.input", return_value="y"),
     ):
         __main__._review_reprocessed_summary(
@@ -157,14 +172,17 @@ def test_reprocess_review_loop_renders_with_obsidian_on_manual_edit(
 
     with (
         patch(
-            "scarecrow.summary_review.prompt_for_summary_review",
-            return_value=(True, True),
+            "scarecrow.summary_review.prompt_for_summary_version_review",
+            side_effect=lambda path, **kw: SummaryReviewOutcome(path, True, True),
         ),
         patch(
             "scarecrow.task_review.prompt_for_task_review",
             return_value=(None, False),
         ),
-        patch("scarecrow.summarizer.render_html_and_pdf_from_disk") as render_mock,
+        patch(
+            "scarecrow.summarizer.render_html_and_pdf_from_disk",
+            side_effect=lambda root, **kw: kw["summary_path"],
+        ) as render_mock,
         patch("scarecrow.config.OBSIDIAN_VAULT_DIR", Path("/tmp/fake-vault")),
         patch("builtins.input", return_value="y"),
     ):
@@ -192,14 +210,17 @@ def test_reprocess_review_loop_renders_with_obsidian_on_tasks_rewritten(
 
     with (
         patch(
-            "scarecrow.summary_review.prompt_for_summary_review",
-            return_value=(True, False),
+            "scarecrow.summary_review.prompt_for_summary_version_review",
+            side_effect=lambda path, **kw: SummaryReviewOutcome(path, True, False),
         ),
         patch(
             "scarecrow.task_review.prompt_for_task_review",
             return_value=(["task A"], True),
         ),
-        patch("scarecrow.summarizer.render_html_and_pdf_from_disk") as render_mock,
+        patch(
+            "scarecrow.summarizer.render_html_and_pdf_from_disk",
+            side_effect=lambda root, **kw: kw["summary_path"],
+        ) as render_mock,
         patch("scarecrow.config.OBSIDIAN_VAULT_DIR", Path("/tmp/fake-vault")),
         patch("builtins.input", return_value="y"),
     ):
@@ -231,14 +252,19 @@ def test_reprocess_review_loop_accumulates_edit_flags_across_iterations(
 
     with (
         patch(
-            "scarecrow.summary_review.prompt_for_summary_review",
-            side_effect=lambda *a, **kw: next(summary_review_returns),
+            "scarecrow.summary_review.prompt_for_summary_version_review",
+            side_effect=lambda path, **kw: SummaryReviewOutcome(
+                path, *next(summary_review_returns)
+            ),
         ),
         patch(
             "scarecrow.task_review.prompt_for_task_review",
-            side_effect=lambda *a, **kw: next(task_review_returns),
+            side_effect=lambda *_a, **kw: next(task_review_returns),
         ),
-        patch("scarecrow.summarizer.render_html_and_pdf_from_disk") as render_mock,
+        patch(
+            "scarecrow.summarizer.render_html_and_pdf_from_disk",
+            side_effect=lambda root, **kw: kw["summary_path"],
+        ) as render_mock,
         patch("scarecrow.config.OBSIDIAN_VAULT_DIR", Path("/tmp/fake-vault")),
         patch("builtins.input", side_effect=lambda _: next(answers)),
     ):

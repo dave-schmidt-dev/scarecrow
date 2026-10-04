@@ -57,6 +57,16 @@ class CommandName(StrEnum):
     FLUSH = "flush"
     MUTE = "mute"
     GAIN = "gain"
+    COMPONENT_LIST = "component_list"
+    COMPONENT_STATUS = "component_status"
+    COMPONENT_SETTINGS = "component_settings"
+    COMPONENT_SELECT = "component_select"
+    COMPONENT_INSPECT = "component_inspect"
+    COMPONENT_CLEAR = "component_clear"
+    CAPTURE_SNAPSHOT = "capture_snapshot"
+    CAPTURE_PREFERENCES = "capture_preferences"
+    CAPTURE_PREFERENCES_UPDATE = "capture_preferences_update"
+    CAPTURE_INVENTORY = "capture_inventory"
     INPUT_DEVICES = "input_devices"
     SWITCH_INPUT = "switch_input"
     DECISION = "decision"
@@ -65,9 +75,27 @@ class CommandName(StrEnum):
     RECORDING_EDIT = "recording_edit"
     RECORDING_UNDO = "recording_undo"
     RECORDING_SEARCH = "recording_search"
+    RECORDING_VOICE_READ = "recording_voice_read"
+    RECORDING_VOICE_ASSIGN = "recording_voice_assign"
+    RECORDING_SNAPSHOT = "recording_snapshot"
+    RECORDING_SUMMARY_SELECT = "recording_summary_select"
+    RECORDING_SUMMARY_ADMIT = "recording_summary_admit"
+    RECORDING_SUMMARY_LIST = "recording_summary_list"
+    RECORDING_SUMMARY_READ = "recording_summary_read"
+    VOICE_CLIP_OPEN = "voice_clip_open"
+    VOICE_CLIP_PAGE = "voice_clip_page"
+    VOICE_CLIP_CANCEL = "voice_clip_cancel"
     HEARTBEAT = "heartbeat"
     RECOVER = "recover"
 
+
+VOICE_CLIP_COMMANDS = frozenset(
+    {
+        CommandName.VOICE_CLIP_OPEN,
+        CommandName.VOICE_CLIP_PAGE,
+        CommandName.VOICE_CLIP_CANCEL,
+    }
+)
 
 ARCHIVE_COMMANDS = frozenset(
     {
@@ -76,6 +104,13 @@ ARCHIVE_COMMANDS = frozenset(
         CommandName.RECORDING_EDIT,
         CommandName.RECORDING_UNDO,
         CommandName.RECORDING_SEARCH,
+        CommandName.RECORDING_VOICE_READ,
+        CommandName.RECORDING_VOICE_ASSIGN,
+        CommandName.RECORDING_SNAPSHOT,
+        CommandName.RECORDING_SUMMARY_SELECT,
+        CommandName.RECORDING_SUMMARY_ADMIT,
+        CommandName.RECORDING_SUMMARY_LIST,
+        CommandName.RECORDING_SUMMARY_READ,
     }
 )
 
@@ -93,6 +128,18 @@ class EventName(StrEnum):
     DECISION_RESULT = "decision_result"
     LIFECYCLE = "lifecycle"
     PIPELINE_FINISHED = "pipeline_finished"
+
+
+COMPONENT_COMMANDS = frozenset(
+    {
+        CommandName.COMPONENT_LIST,
+        CommandName.COMPONENT_STATUS,
+        CommandName.COMPONENT_SETTINGS,
+        CommandName.COMPONENT_SELECT,
+        CommandName.COMPONENT_INSPECT,
+        CommandName.COMPONENT_CLEAR,
+    }
+)
 
 
 class DecisionKind(StrEnum):
@@ -163,13 +210,23 @@ class RuntimeCommand:
             name = CommandName(str(raw_name))
         except (ValueError, TypeError) as exc:
             raise ValueError(f"unknown command: {raw_name!r}") from exc
+        if (
+            name in COMPONENT_COMMANDS | VOICE_CLIP_COMMANDS
+            and type(raw_version) is not int
+        ):
+            raise ValueError("component/clip version must be an integer")
         raw_payload = message.get("payload", message.get("data", {}))
         if raw_payload is None:
+            if name in COMPONENT_COMMANDS | VOICE_CLIP_COMMANDS:
+                raise ValueError("component/clip payload must be an object")
             raw_payload = {}
         if not isinstance(raw_payload, Mapping):
             raise ValueError("command payload must be an object")
         payload = dict(raw_payload)
         for key, value in message.items():
+            # A bridge envelope is transport metadata, not a probe argument.
+            if name in COMPONENT_COMMANDS | VOICE_CLIP_COMMANDS and key == "protocol":
+                continue
             if key not in {
                 "version",
                 "protocol_version",
@@ -342,6 +399,7 @@ def budget_document_response_payload(
         raise DocumentValidationError("invalid byte budget")
     budget = min(byte_budget, MAX_FRAME_BYTES)
     payload = {
+        **doc.to_summary_dict(),
         "session_id": doc.session_id,
         "source_sha256": doc.source_sha256,
         "revision": doc.revision,
@@ -350,6 +408,11 @@ def budget_document_response_payload(
         "is_read_only": doc.is_read_only,
         "entries": [],
         "history": [],
+        **(
+            {"history_version": 2, "history_metadata": doc.history_metadata()}
+            if doc.correction_state_available
+            else {"history_version": 1}
+        ),
         "receipts": [],
         "retained_corrections": [],
         "summary_chunks": [],

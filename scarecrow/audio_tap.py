@@ -111,6 +111,13 @@ class MicTapHandle:
     sample_rate: float = 48000.0
 
 
+def existing_tap_binding(handle: MicTapHandle):
+    """Borrow a validated handle identity without resource ownership or HAL I/O."""
+    from scarecrow.tap_routing_binding import ExistingTapBinding
+
+    return ExistingTapBinding.from_handle(handle)
+
+
 def _find_device_by_uid(uid: str) -> int | None:
     """Return the CoreAudio AudioObjectID whose device UID matches, or None.
 

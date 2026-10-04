@@ -133,6 +133,7 @@ def main() -> int:
             n_segments,
             obsidian_dir=OBSIDIAN_VAULT_DIR,
             backend=backend,
+            legacy=True,
             progress_callback=_print_progress,
         )
     else:
@@ -148,6 +149,7 @@ def main() -> int:
             model=model,
             output_name=output_name,
             backend=backend,
+            legacy=True,
             progress_callback=_print_progress,
         )
 
@@ -156,12 +158,16 @@ def main() -> int:
         # Re-render summary.html and generate summary.pdf from the final summary.md.
         from scarecrow.summarizer import render_html_and_pdf_from_disk
 
-        render_html_and_pdf_from_disk(
+        exported = render_html_and_pdf_from_disk(
             session_dir,
             obsidian_dir=OBSIDIAN_VAULT_DIR,
-            output_name=output_name,
+            output_name=result.name,
+            summary_path=result,
+            legacy=True,
             progress_callback=_print_progress,
         )
+        if exported:
+            print(f"Exports written alongside {exported}")
         return 0
     else:
         print("Summarization failed. Check summary.md for details.", file=sys.stderr)

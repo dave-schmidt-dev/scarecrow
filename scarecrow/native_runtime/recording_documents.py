@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -143,8 +144,82 @@ class RecordingDocumentsMixin:
                         "target_revision": int,
                         "expected_source_sha256": str,
                         "edits": list,
+                        "acknowledge_nonundoable": bool,
+                        "recording_id": str,
+                        "run_id": str,
+                        "segment_id": str,
+                        "source": str,
+                        "cluster_label": str,
+                        "name": str,
+                        "remember": bool,
+                        "entry_id": str,
+                        "confirm_whole_entry": bool,
+                        "library_person_id": str,
+                        "version_id": str,
                     },
                 )
+            if name in {
+                CommandName.RECORDING_VOICE_READ,
+                CommandName.RECORDING_VOICE_ASSIGN,
+                CommandName.RECORDING_SNAPSHOT,
+                CommandName.RECORDING_SUMMARY_SELECT,
+            }:
+                recording_id = payload.get(
+                    "recording_id",
+                    payload.get("session_id", payload.get("address", "")),
+                )
+                if name is CommandName.RECORDING_VOICE_READ:
+                    result = self.document_store.recording_voice_read(recording_id)
+                elif name is CommandName.RECORDING_SNAPSHOT:
+                    result = self.document_store.snapshot_for_job(
+                        recording_id, payload.get("expected_revision")
+                    ).to_dict()
+                elif name is CommandName.RECORDING_SUMMARY_SELECT:
+                    result = self.document_store.select_summary_version(
+                        recording_id,
+                        payload.get("version_id"),
+                        payload.get("expected_revision"),
+                        payload.get("mutation_id"),
+                    ).to_dict()
+                else:
+                    required = (
+                        "run_id",
+                        "segment_id",
+                        "source",
+                        "cluster_label",
+                        "name",
+                        "expected_revision",
+                        "expected_source_sha256",
+                        "mutation_id",
+                    )
+                    if any(key not in payload for key in required):
+                        raise DocumentValidationError(
+                            "missing voice assignment guards or scope"
+                        )
+                    kwargs = {k: payload[k] for k in required}
+                    for key in (
+                        "remember",
+                        "entry_id",
+                        "confirm_whole_entry",
+                        "library_person_id",
+                    ):
+                        if key in payload:
+                            kwargs[key] = payload[key]
+                    result = self.document_store.recording_voice_assign(
+                        recording_id, **kwargs
+                    ).to_dict()
+                if len(json.dumps(result).encode()) > DEFAULT_PAGE_BYTES:
+                    raise DocumentCapacityError(
+                        "canonical payload exceeds frame budget"
+                    )
+                return RuntimeResponse(
+                    request_id=command.request_id,
+                    ok=True,
+                    state=self.state,
+                    payload=result,
+                    command=name.value,
+                )
+
             if name in {CommandName.RECORDING_DOCUMENT, CommandName.RECORDING_READ}:
                 session_id = str(payload.get("session_id", payload.get("address", "")))
                 cursor = int(payload.get("cursor", 0))
@@ -204,6 +279,9 @@ class RecordingDocumentsMixin:
                     mutation_id=mutation_id,
                     expected_revision=exp_rev_int,
                     expected_source_sha256=exp_hash_str,
+                    acknowledge_nonundoable=payload.get(
+                        "acknowledge_nonundoable", False
+                    ),
                 )
                 return RuntimeResponse(
                     request_id=command.request_id,
@@ -226,6 +304,9 @@ class RecordingDocumentsMixin:
                     expected_revision=exp_rev_int,
                     target_revision=tgt_rev_int,
                     expected_source_sha256=payload["expected_source_sha256"],
+                    acknowledge_nonundoable=payload.get(
+                        "acknowledge_nonundoable", False
+                    ),
                 )
                 return RuntimeResponse(
                     request_id=command.request_id,

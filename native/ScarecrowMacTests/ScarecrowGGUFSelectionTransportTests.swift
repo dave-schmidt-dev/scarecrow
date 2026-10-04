@@ -1,0 +1,465 @@
+import AppKit
+import SwiftUI
+import XCTest
+@_spi(Testing) import ScarecrowShared
+@testable import ScarecrowMac
+
+@MainActor
+private final class ComponentWireBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServing {
+    var onEvent: ((ScarecrowBridgeEvent) -> Void)?
+    var onConnectionState: ((ScarecrowBridgeConnectionState) -> Void)?
+    struct Call {
+        let name: String
+        let payload: [String: Any]
+        let id: String
+        let continuation: CheckedContinuation<ScarecrowRecordingDocumentResponse, Error>
+    }
+    var calls: [Call] = []
+    var states: [UUID: @MainActor (ScarecrowBridgeConnectionState) -> Void] = [:]
+    func connect() async {}
+    func disconnect() {}
+    func reconfigure(recordingsDirectory: URL) async {}
+    func send(command: String, payload: [String: String]) async throws {}
+    func sendDecision(_ request: ScarecrowBridgeDecisionRequest, value: String, accepted: Bool, note: String?) async throws {}
+    func subscribeComponentConnectionStates(_ handler: @escaping @MainActor (ScarecrowBridgeConnectionState) -> Void) -> ScarecrowBridgeCancellable {
+        let id = UUID(); states[id] = handler
+        return ScarecrowBridgeAnyCancellable { [weak self] in
+            Task { @MainActor in self?.states.removeValue(forKey: id) }
+        }
+    }
+    func sendComponentCommand(name: String, payload: [String: Any], requestID: String,
+                              timeout: TimeInterval) async throws -> ScarecrowRecordingDocumentResponse {
+        try await withCheckedThrowingContinuation { calls.append(.init(name: name, payload: payload, id: requestID, continuation: $0)) }
+    }
+    func state(_ value: ScarecrowBridgeConnectionState) { for callback in states.values { callback(value) } }
+    static func asset(sha: String = String(repeating: "a", count: 64)) -> [String: Any] {
+        ["path": "/fixture.gguf", "sha256": sha, "size": 132,
+         "metadata": ["architecture": "gemma4", "tensor_count": 1,
+                      "name": NSNull(), "license": NSNull(), "quantization": 2]]
+    }
+    static func receipt(sha: String = String(repeating: "a", count: 64)) -> [String: Any] {
+        ["owner_id": "fixture-owner", "asset_sha256": sha, "runtime": "fixture", "synthetic": true]
+    }
+    func reply(_ index: Int, revision: Int = 0, wrongRequest: Bool = false, wrongGeneration: Bool = false,
+               asset: [String: Any]? = nil, receipt: [String: Any]? = nil,
+               invalidated: Bool = false, loadVerified: Bool = false,
+               wrongPayloadRequest: Bool = false, wrongCommand: Bool = false) {
+        let call = calls[index]
+        let body: [String: Any] = ["request_id": wrongPayloadRequest ? "wrong-payload" : call.id,
+            "generation": (call.payload["generation"] as! Int) + (wrongGeneration ? 1 : 0),
+            "selection": ["revision": revision, "asset": asset as Any? ?? NSNull(),
+                          "receipt": receipt as Any? ?? NSNull(), "invalidated": invalidated],
+            "load_verified": loadVerified, "applies_to": "next_summary_admission"]
+        call.continuation.resume(returning: .init(requestID: wrongRequest ? "wrong" : call.id,
+            command: wrongCommand ? "component_settings" : call.name, ok: true, state: "idle", payloadData: try! JSONSerialization.data(withJSONObject: body)))
+    }
+}
+
+final class ScarecrowGGUFSelectionTransportTests: XCTestCase {
+    @MainActor private func drain() async { for _ in 0..<20 { await Task.yield() } }
+
+    @MainActor
+    private final class MountPermission: ScarecrowMacMicrophonePermissionProviding {
+        var recordingPermission: ScarecrowMacMicrophonePermissionState = .allowed
+        func requestRecordingPermission() async -> Bool {
+            XCTFail("Hermetic mount requested OS permission")
+            return false
+        }
+    }
+
+    @MainActor
+    private struct MountFixture {
+        let view: ScarecrowMacContentView
+        let preferences: UserDefaults
+        let suiteName: String
+        let directory: URL
+        let nearby: ScarecrowMacNearbyViewModel
+
+        func cleanup() {
+            nearby.setForegroundEligible(false)
+            view.model.bridge.disconnect()
+            preferences.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: directory)
+        }
+    }
+
+    @MainActor
+    private func hermeticSettingsMount(bridge: ComponentWireBridge) throws -> MountFixture {
+        let suiteName = "ScarecrowGGUFMount.\(UUID().uuidString)"
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scarecrow-gguf-mount-\(UUID().uuidString)")
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        } catch {
+            preferences.removePersistentDomain(forName: suiteName)
+            throw error
+        }
+        let recorder = ScarecrowLocalRecorderViewModel(bridge: bridge, microphonePermission: MountPermission())
+        let keychain = ScarecrowNearbyKeychain(service: suiteName, defaults: preferences, useVolatileStore: true)
+        let nearby = ScarecrowMacNearbyViewModel(keychain: keychain, recordingsDirectory: directory)
+        XCTAssertEqual(nearby.state, .notPaired)
+        // Retain the production Models bridge client while isolating unrelated owners.
+        let view = ScarecrowMacContentView(model: recorder, recordingsDirectory: directory,
+            componentClient: ScarecrowComponentClient { role, completion in
+                completion(.success(.init(role: role, state: .unknown, observedAt: Date(),
+                                         source: "No runtime observation source injected")))
+                return {}
+            }, selectionClient: ScarecrowBridgeGGUFSelectionClient(bridge: recorder.bridge),
+            componentDraftStorage: preferences, nearbyModel: nearby, initialDestination: .settings)
+        return MountFixture(view: view, preferences: preferences, suiteName: suiteName,
+                            directory: directory, nearby: nearby)
+    }
+
+    @MainActor
+    func testWrongRequestAndGenerationCannotPublish() async {
+        for wrongRequest in [true, false] {
+            let bridge = ComponentWireBridge()
+            let client = ScarecrowBridgeGGUFSelectionClient(bridge: bridge)
+            var result: Result<ScarecrowGGUFSelection, Error>?
+            _ = client.snapshot { result = $0 }
+            await drain()
+            XCTAssertEqual(bridge.calls.count, 1)
+            bridge.reply(0, wrongRequest: wrongRequest, wrongGeneration: !wrongRequest)
+            await drain()
+            guard case .failure? = result else { return XCTFail("uncorrelated reply accepted") }
+        }
+    }
+
+    @MainActor
+    func testCancelFencesLateResponseAndReleasesSlot() async {
+        let bridge = ComponentWireBridge()
+        let client = ScarecrowBridgeGGUFSelectionClient(bridge: bridge)
+        var cancelled = 0
+        var latest: ScarecrowGGUFSelection?
+        let cancel = client.snapshot { if case .failure = $0 { cancelled += 1 } }
+        await drain(); cancel()
+        _ = client.snapshot { latest = try? $0.get() }
+        await drain()
+        XCTAssertEqual(bridge.calls.count, 2)
+        bridge.reply(1, revision: 2); await drain()
+        bridge.reply(0, revision: 1); await drain()
+        XCTAssertEqual(cancelled, 1)
+        XCTAssertEqual(latest?.revision, 2)
+    }
+
+    @MainActor
+    func testReconnectReloadsAndOldGenerationDoesNotOverwrite() async {
+        let bridge = ComponentWireBridge()
+        let client = ScarecrowBridgeGGUFSelectionClient(bridge: bridge)
+        let observation = ScarecrowComponentClient { _, _ in {} }
+        let model = ScarecrowModelsViewModel(client: observation, selectionClient: client)
+        model.reloadSelection(); await drain()
+        bridge.state(.connected); await drain()
+        XCTAssertEqual(bridge.calls.count, 2)
+        XCTAssertGreaterThan(bridge.calls[1].payload["generation"] as! Int, bridge.calls[0].payload["generation"] as! Int)
+        bridge.reply(1, revision: 3); await drain()
+        bridge.reply(0, revision: 1); await drain()
+        XCTAssertEqual(model.selectedGGUF?.revision, 3)
+        XCTAssertFalse(model.selectionBusy)
+    }
+
+    @MainActor
+    func testHermeticSettingsMountUsesRecorderBridgeWithoutReplacingOwners() async throws {
+        let bridge = ComponentWireBridge()
+        let fixture = try hermeticSettingsMount(bridge: bridge)
+        defer { fixture.cleanup() }
+        let view = fixture.view
+        XCTAssertNotNil(bridge.onEvent)
+        XCTAssertNotNil(bridge.onConnectionState)
+        let models = view.componentsModel
+        XCTAssertTrue(models.canSelectGGUF)
+        models.reloadSelection(); await drain()
+        XCTAssertEqual(bridge.calls.count, 1)
+        bridge.reply(0); await drain()
+        XCTAssertEqual(models.selectedGGUF?.revision, 0)
+        XCTAssertNil(models.selectedGGUF?.receipt)
+    }
+
+    @MainActor
+    func testNegotiatedComponentCapabilityIsIndependentOfDocumentsAndAwaiterCorrelates() async throws {
+        let state = ScarecrowBridgeComponentTransportState()
+        state.negotiated(["component_settings_v1"])
+        var request: [String: Any]?
+        let task = Task { try await state.send(name: "component_settings", payload: ["generation": 1],
+            requestID: "selection-1", timeout: 1) { request = try JSONSerialization.jsonObject(with: $0) as? [String: Any] } }
+        await drain()
+        XCTAssertEqual(request?["command"] as? String, "component_settings")
+        XCTAssertFalse(state.awaiter.resolve(.init(requestID: "wrong", command: "component_settings", ok: true, state: "idle")))
+        XCTAssertFalse(state.awaiter.resolve(.init(requestID: "selection-1", command: "component_select", ok: true, state: "idle")))
+        XCTAssertTrue(state.awaiter.resolve(.init(requestID: "selection-1", command: "component_settings", ok: true, state: "idle")))
+        let response = try await task.value
+        XCTAssertTrue(response.ok)
+        state.negotiated(["recording_documents"])
+        do {
+            _ = try await state.send(name: "component_settings", payload: [:], requestID: "unsupported", timeout: 1) { _ in XCTFail("unsupported wrote") }
+            XCTFail("document capability authorized components")
+        } catch {}
+    }
+
+    @MainActor
+    func testTimeoutDisconnectAndCancellationCleanActualAwaiter() async {
+        let state = ScarecrowBridgeComponentTransportState()
+        state.negotiated(["component_settings_v1"])
+        let timeout = Task { try await state.send(name: "component_inspect", payload: [:], requestID: "timeout", timeout: 0.01) { _ in } }
+        do { _ = try await timeout.value; XCTFail("timeout accepted") } catch {}
+        XCTAssertFalse(state.awaiter.resolve(.init(requestID: "timeout", command: "component_inspect", ok: true, state: "idle")))
+        let disconnect = Task { try await state.send(name: "component_settings", payload: [:], requestID: "disconnect", timeout: 1) { _ in } }
+        await drain(); state.reset()
+        do { _ = try await disconnect.value; XCTFail("disconnect accepted") } catch {}
+        state.negotiated(["component_settings_v1"])
+        let cancelled = Task { try await state.send(name: "component_settings", payload: [:], requestID: "cancel", timeout: 1) { _ in } }
+        await drain(); cancelled.cancel()
+        do { _ = try await cancelled.value; XCTFail("cancel accepted") } catch {}
+        XCTAssertFalse(state.awaiter.resolve(.init(requestID: "cancel", command: "component_settings", ok: true, state: "idle")))
+    }
+
+    @MainActor
+    func testProductionClientNegotiationAndSocketReplyDoNotStealRecorderEvents() async throws {
+        let wire = ComponentSocketFixture()
+        let child = BridgeTestChild()
+        let bridge = ScarecrowBridgeClient(socketPath: "/fixture.sock", bridgeCommand: ["/fixture-launcher"],
+            maximumRestarts: 0, ownerToken: "fixture-owner", dependencies: .init(
+                isExecutable: { _ in true }, endpointExists: { _ in true },
+                launch: { _, _, _ in child }, connect: { _ in wire },
+                sleep: { seconds in try? await Task.sleep(for: .seconds(seconds)) }))
+        var events: [String] = []
+        var connected = false
+        bridge.onEvent = { events.append($0.name) }
+        bridge.onConnectionState = { if case .connected = $0 { connected = true } }
+        let service = ScarecrowBridgeGGUFSelectionClient(bridge: bridge)
+        await bridge.connect()
+        for _ in 0..<100 where !connected { try await Task.sleep(for: .milliseconds(1)) }
+        XCTAssertTrue(connected)
+        var selection: ScarecrowGGUFSelection?
+        _ = service.snapshot { selection = try? $0.get() }
+        for _ in 0..<100 where selection == nil { try await Task.sleep(for: .milliseconds(1)) }
+        XCTAssertEqual(selection?.revision, 7)
+        XCTAssertEqual(wire.commandCount, 1)
+        XCTAssertEqual(events, ["capabilities"])
+        var cleared: ScarecrowGGUFSelection?
+        _ = service.clear(expectedRevision: 7) { cleared = try? $0.get() }
+        for _ in 0..<100 where cleared == nil { try await Task.sleep(for: .milliseconds(1)) }
+        XCTAssertEqual(cleared?.revision, 8)
+        XCTAssertNil(cleared?.asset)
+        XCTAssertEqual(wire.commandCount, 2)
+        bridge.disconnect()
+        await drain()
+        XCTAssertFalse(child.isRunning)
+    }
+
+    @MainActor
+    func testHermeticSettingsMountReloadAndReconnectUseSameBridge() async throws {
+        let bridge = ComponentWireBridge()
+        let fixture = try hermeticSettingsMount(bridge: bridge)
+        defer { fixture.cleanup() }
+        let view = fixture.view
+        let host = NSHostingView(rootView: view.defaultAppStorage(fixture.preferences))
+        host.frame = NSRect(x: 0, y: 0, width: 720, height: 620)
+        host.appearance = NSAppearance(named: .darkAqua)
+        host.layoutSubtreeIfNeeded()
+        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        await drain()
+        XCTAssertEqual(bridge.calls.count, 1)
+        XCTAssertEqual(bridge.calls[0].name, "component_settings")
+        bridge.reply(0, revision: 4); await drain()
+        bridge.state(.connected); await drain()
+        XCTAssertEqual(bridge.calls.count, 2)
+        XCTAssertEqual(bridge.calls[1].name, "component_settings")
+        bridge.reply(1, revision: 5); await drain()
+        host.layoutSubtreeIfNeeded()
+        func descendants(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(descendants) }
+        let reload = try XCTUnwrap(descendants(host).compactMap { $0 as? ScarecrowModelsAction.Button }
+            .first { $0.identifier?.rawValue == "models.gguf.reload" })
+        XCTAssertTrue(reload.accessibilityPerformPress())
+        await drain()
+        XCTAssertEqual(bridge.calls.count, 3)
+        bridge.reply(2, revision: 5); await drain()
+        XCTAssertNotNil(bridge.onEvent)
+        XCTAssertNotNil(bridge.onConnectionState)
+        if let directory = ProcessInfo.processInfo.environment["SCARECROW_MODELS_RENDER_DIR"] {
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(
+                to: URL(fileURLWithPath: directory).appendingPathComponent("models.task12.2.clear.default-settings.720.png"))
+        }
+    }
+
+    @MainActor
+    func testClearCorrelatesRevisionAndRejectsWrongReplies() async {
+        for wrong in [true, false] {
+            let bridge = ComponentWireBridge()
+            let client = ScarecrowBridgeGGUFSelectionClient(bridge: bridge)
+            var result: Result<ScarecrowGGUFSelection, Error>?
+            _ = client.clear(expectedRevision: 7) { result = $0 }
+            await drain()
+            XCTAssertEqual(bridge.calls[0].name, "component_clear")
+            XCTAssertEqual(bridge.calls[0].payload["expected_revision"] as? Int, 7)
+            bridge.reply(0, revision: 8, wrongRequest: wrong)
+            await drain()
+            if wrong { guard case .failure? = result else { return XCTFail("wrong clear accepted") } }
+            else {
+                XCTAssertEqual(try? result?.get().revision, 8)
+                XCTAssertNil(try? result?.get().asset)
+            }
+        }
+    }
+
+    @MainActor
+    func testIdempotentSaveAcceptsEqualRevisionAndPreservesReceiptTruth() async throws {
+        for verified in [false, true] {
+            let bridge = ComponentWireBridge()
+            let client = ScarecrowBridgeGGUFSelectionClient(bridge: bridge)
+            let asset = try ScarecrowGGUFSelectionWire.asset(ComponentWireBridge.asset())
+            var result: Result<ScarecrowGGUFSelection, Error>?
+            _ = client.save(asset: asset, expectedRevision: 1) { result = $0 }
+            await drain()
+            XCTAssertEqual(bridge.calls.count, 1)
+            XCTAssertEqual(bridge.calls[0].payload["expected_revision"] as? Int, 1)
+            XCTAssertEqual(bridge.calls[0].payload["verify"] as? Bool, false)
+            bridge.reply(0, revision: 1, asset: ComponentWireBridge.asset(),
+                         receipt: verified ? ComponentWireBridge.receipt() : nil, loadVerified: verified)
+            await drain()
+            let saved = try XCTUnwrap(result).get()
+            XCTAssertEqual(saved.revision, 1)
+            XCTAssertEqual(saved.asset, asset)
+            XCTAssertFalse(saved.invalidated)
+            XCTAssertEqual(saved.loadVerified, verified)
+            XCTAssertEqual(saved.receipt?.synthetic, verified ? true : nil)
+        }
+    }
+
+    @MainActor
+    func testIdempotentVerifyRetainsSameReceiptInViewModel() async throws {
+        let bridge = ComponentWireBridge()
+        let client = ScarecrowBridgeGGUFSelectionClient(bridge: bridge)
+        let model = ScarecrowModelsViewModel(client: ScarecrowComponentClient { _, _ in {} },
+                                             selectionClient: client, draftStorage: nil)
+        model.ggufPath = "/fixture/unsaved-draft.gguf"
+        model.reloadSelection(); await drain()
+        bridge.reply(0, revision: 1, asset: ComponentWireBridge.asset(),
+                     receipt: ComponentWireBridge.receipt(), loadVerified: true)
+        await drain()
+        let before = try XCTUnwrap(model.selectedGGUF)
+        XCTAssertTrue(before.loadVerified)
+        model.verifyGGUF(); await drain()
+        XCTAssertTrue(model.selectionBusy)
+        XCTAssertEqual(bridge.calls.count, 2)
+        XCTAssertEqual(bridge.calls[1].name, "component_select")
+        XCTAssertEqual(bridge.calls[1].payload["verify"] as? Bool, true)
+        bridge.reply(1, revision: 1, asset: ComponentWireBridge.asset(),
+                     receipt: ComponentWireBridge.receipt(), loadVerified: true)
+        await drain()
+        XCTAssertEqual(model.selectedGGUF, before)
+        XCTAssertTrue(model.selectedGGUF?.loadVerified == true)
+        XCTAssertFalse(model.selectedGGUF?.invalidated == true)
+        XCTAssertFalse(model.selectionBusy)
+        XCTAssertEqual(model.selectionProgress, "Synthetic owner receipt")
+        XCTAssertEqual(model.ggufPath, "/fixture/unsaved-draft.gguf")
+    }
+
+    @MainActor
+    func testEqualRevisionStillRejectsConflictingOrUncorrelatedReplies() async throws {
+        enum Fault: CaseIterable {
+            case lowerRevision, changedSHA, invalidated, missingReceipt, mismatchedReceipt
+            case wrongRequest, wrongGeneration, wrongPayloadRequest, wrongCommand, falseLoadVerified
+        }
+        let asset = try ScarecrowGGUFSelectionWire.asset(ComponentWireBridge.asset())
+        let receipt = ScarecrowGGUFLoadReceipt(ownerID: "fixture-owner", assetSHA256: asset.sha256,
+                                              runtime: "fixture", synthetic: true)
+        let selection = ScarecrowGGUFSelection(revision: 1, asset: asset, receipt: receipt, invalidated: false)
+        for verify in [false, true] {
+            for fault in Fault.allCases where verify || fault != .missingReceipt {
+                let bridge = ComponentWireBridge()
+                let client = ScarecrowBridgeGGUFSelectionClient(bridge: bridge)
+                var result: Result<ScarecrowGGUFSelection, Error>?
+                if verify { _ = client.verify(selection: selection, progress: { _ in }) { result = $0 } }
+                else { _ = client.save(asset: asset, expectedRevision: 1) { result = $0 } }
+                await drain()
+                let noReceipt = fault == .missingReceipt || fault == .invalidated
+                bridge.reply(0, revision: fault == .lowerRevision ? 0 : 1,
+                    wrongRequest: fault == .wrongRequest, wrongGeneration: fault == .wrongGeneration,
+                    asset: ComponentWireBridge.asset(sha: fault == .changedSHA ? String(repeating: "b", count: 64) : asset.sha256),
+                    receipt: noReceipt ? nil : ComponentWireBridge.receipt(sha: fault == .mismatchedReceipt || fault == .changedSHA ? String(repeating: "b", count: 64) : asset.sha256),
+                    invalidated: fault == .invalidated,
+                    loadVerified: !noReceipt && fault != .falseLoadVerified,
+                    wrongPayloadRequest: fault == .wrongPayloadRequest, wrongCommand: fault == .wrongCommand)
+                await drain()
+                guard case .failure? = result else { XCTFail("Accepted \(fault), verify=\(verify)"); continue }
+            }
+        }
+    }
+
+    @MainActor
+    func testRejectedVerifyPreservesReferenceAndDraftWithoutLoadEvidence() async throws {
+        for mismatched in [false, true] {
+            let bridge = ComponentWireBridge()
+            let client = ScarecrowBridgeGGUFSelectionClient(bridge: bridge)
+            let model = ScarecrowModelsViewModel(client: ScarecrowComponentClient { _, _ in {} },
+                                                 selectionClient: client, draftStorage: nil)
+            model.ggufPath = "/fixture/retained-draft.gguf"
+            model.reloadSelection(); await drain()
+            bridge.reply(0, revision: 1, asset: ComponentWireBridge.asset(),
+                         receipt: ComponentWireBridge.receipt(), loadVerified: true)
+            await drain()
+            model.verifyGGUF(); await drain()
+            bridge.reply(1, revision: 1, asset: ComponentWireBridge.asset(),
+                receipt: mismatched ? ComponentWireBridge.receipt(sha: String(repeating: "b", count: 64)) : nil,
+                loadVerified: mismatched)
+            await drain()
+            XCTAssertEqual(model.selectedGGUF?.revision, 1)
+            XCTAssertEqual(model.selectedGGUF?.asset?.path, "/fixture.gguf")
+            XCTAssertNil(model.selectedGGUF?.receipt)
+            XCTAssertTrue(model.selectedGGUF?.invalidated == true)
+            XCTAssertFalse(model.selectionBusy)
+            XCTAssertEqual(model.ggufPath, "/fixture/retained-draft.gguf")
+        }
+    }
+
+    func testPythonAssetSchemaAndSyntheticReceiptTruth() throws {
+        let asset: [String: Any] = ["path": "/fixture.gguf", "sha256": String(repeating: "a", count: 64), "size": 132,
+            "metadata": ["architecture": "gemma4", "tensor_count": 1, "name": NSNull(), "license": NSNull(), "quantization": 2]]
+        XCTAssertEqual(try ScarecrowGGUFSelectionWire.asset(asset).quantization, "2")
+        var bad = asset; bad["size"] = true
+        XCTAssertThrowsError(try ScarecrowGGUFSelectionWire.asset(bad))
+        let receipt: [String: Any] = ["owner_id": "fixture", "asset_sha256": String(repeating: "a", count: 64), "runtime": "fixture", "synthetic": true]
+        let payload: [String: Any] = ["selection": ["revision": 1, "asset": asset, "receipt": receipt, "invalidated": false],
+            "load_verified": true, "applies_to": "next_summary_admission"]
+        XCTAssertTrue(try ScarecrowGGUFSelectionWire.selection(payload).receipt?.synthetic == true)
+    }
+}
+
+
+@MainActor
+private final class ComponentSocketFixture: ScarecrowBridgeTransport {
+    private var frames: [Data] = []
+    private var closed = false
+    private(set) var commandCount = 0
+    func write(_ data: Data) throws {
+        let frame = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+        if frame["type"] as? String == "hello" {
+            frames.append(try JSONSerialization.data(withJSONObject: ["type": "hello_ack",
+                "protocol": "scarecrow.native.bridge", "version": 1, "owner_token": "fixture-owner",
+                "capabilities": ["component_settings_v1"]]))
+        } else if let command = frame["command"] as? String,
+                  ["component_settings", "component_clear"].contains(command) {
+            commandCount += 1
+            let payload = frame["payload"] as! [String: Any]
+            let id = frame["request_id"] as! String
+            var response: [String: Any] = ["type": "response", "protocol": "scarecrow.native.bridge", "version": 1,
+                "request_id": "wrong-request", "command": command, "ok": true, "state": "idle",
+                "payload": ["request_id": id, "generation": payload["generation"]!,
+                    "selection": ["revision": command == "component_clear" ? 8 : 7, "asset": NSNull(), "receipt": NSNull(), "invalidated": false],
+                    "load_verified": false, "applies_to": "next_summary_admission"]]
+            frames.append(try JSONSerialization.data(withJSONObject: response))
+            response["request_id"] = id
+            frames.append(try JSONSerialization.data(withJSONObject: response))
+        }
+    }
+    func readFrame(timeout: TimeInterval) async throws -> Data? {
+        try await Task.sleep(for: .milliseconds(1))
+        if closed { throw ScarecrowBridgeClientError.unavailable("fixture closed") }
+        return frames.isEmpty ? nil : frames.removeFirst()
+    }
+    func close() { closed = true }
+}

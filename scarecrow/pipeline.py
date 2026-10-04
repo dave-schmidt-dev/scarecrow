@@ -1,76 +1,19 @@
-"""Shared post-session processing pipeline.
+"""Shared ordered post-session runner and immutable summary review adapter.
 
-Two callers run the same post-session sequence after a recording session's
-raw audio/transcript exist on disk:
+The native producer supplies a frozen canonical document admission and qualified
+existing owner. Its worker publishes digest-bound versions, carries verified
+checkpoint references, and reviews summary/tasks through preserved child versions.
+Compression, diarization and speaker review retain the shared ordered hooks.
 
-- ``scarecrow.app.ScarecrowApp.post_exit_cleanup`` — the LIVE path, run once
-  after the TUI exits (compression always happens here; diarization and
-  summarization are skipped on a quick quit).
-- ``scarecrow.__main__._cmd_reprocess`` (and its review step,
-  ``_review_reprocessed_summary``) — the REPROCESS path, run from the
-  ``scarecrow reprocess`` CLI subcommand against an already-recorded session
-  (no compression step — the session's audio is already on disk from a
-  prior live run, compressed or not).
-
-Both callers perform the identical ORDERED sequence::
-
-    [compress] -> diarize -> [speaker review] -> summarize -> [review+render]
-
-``run_post_session_pipeline`` is that one sequence. Each step is injected as
-a hook so callers keep their own step implementations (including their own
-error-handling policy — see below) instead of duplicating the sequence
-itself. A hook of ``None`` means "this caller doesn't perform this step" —
-the step is skipped entirely, not run with a default.
-
-Fork resolution
-----------------
-Reading both callers' pre-refactor code turned up exactly two points where
-the two paths genuinely diverge in what they DO (not just how they're
-wired), both called out explicitly here per the task:
-
-(a) Reprocess's accept/re-review loop vs. live's single pass.
-    After summarizing, both callers run the same
-    (``prompt_for_summary_review``, ``prompt_for_task_review``) pair and
-    then render HTML/PDF once. The old reprocess code wrapped that pair in a
-    ``while True`` loop, re-running it until the user answered "Happy with
-    the reviewed summary/tasks? [Y/e/q]"; the old live code ran it exactly
-    once. ``run_summary_task_review`` below implements that pair ONE time,
-    plus the shared render-with-conditional-Obsidian-resync tail, and takes
-    a ``should_continue_review`` hook to decide whether to loop:
-
-    - Live passes ``should_continue_review=None`` => exactly one pass,
-      matching the old single-shot behavior.
-    - Reprocess passes a hook that asks the Y/e/q question and returns
-      ``True`` on invalid input or 'e' (matching the old loop's fallthrough
-      exactly: invalid input reruns the whole review pass, not just the
-      question).
-
-(b) Live's post-diarization ``prompt_for_speaker_review`` vs. reprocess's
-    total absence of it.
-    Live calls ``prompt_for_speaker_review`` immediately after a successful
-    diarization pass (``diar_ran`` True), before summarization ever starts.
-    Reprocess never called it at all. ``run_post_session_pipeline`` calls
-    the optional ``speaker_review_hook`` if (and only if) diarization ran —
-    live supplies the hook, reprocess passes ``None`` so the step is a
-    no-op, preserving the omission exactly (not "skip on error" — it simply
-    never happens for reprocess).
-
-Error-handling policy is intentionally NOT unified here: the old live code
-wraps diarization, summarization, and post-summary review each in their own
-non-fatal ``try/except`` (log + user-facing warning, keep going); the old
-reprocess code catches nothing at those points (an exception crashes the
-CLI command). Since that policy lives inside each caller's specific
-diarize/summarize/review call — not in the shared ordering — every hook
-below is a plain callable that owns its own error handling. This module
-does not add its own try/except around any hook call, so each caller's
-original error-handling behavior carries over unchanged.
+CLI/TUI and truly empty native defaults deliberately use the configured legacy
+producer. Legacy results carry unknown provenance and contained derivative paths;
+explicit qualified selections and checkpoints retain the admission guard.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -140,6 +83,7 @@ def run_finalized_artifact_pipeline(
     pipeline_t0 = time.monotonic()
 
     def compress() -> None:
+        from scarecrow.legacy_summary.pipeline import compress_legacy_audio
         from scarecrow.session import PHASE_COMPRESS
 
         session.stamp_active_phase(PHASE_COMPRESS)
@@ -150,7 +94,10 @@ def run_finalized_artifact_pipeline(
                 mic_flac = mic_wav.with_suffix(".flac")
                 if mic_flac.exists():
                     progress(f"Audio segment {segment} already compressed")
-                elif session.compress_audio_segment(segment) is None:
+                elif (
+                    compress_legacy_audio(session.session_dir, mic_wav, progress)
+                    is None
+                ):
                     partial = mic_wav.with_name(mic_wav.name + ".partial")
                     protected = partial if partial.exists() else mic_wav
                     progress(
@@ -168,7 +115,10 @@ def run_finalized_artifact_pipeline(
                     sys_flac = sys_wav.with_suffix(".flac")
                     if sys_flac.exists():
                         progress(f"System audio segment {segment} already compressed")
-                    elif session.compress_sys_audio_segment(segment) is None:
+                    elif (
+                        compress_legacy_audio(session.session_dir, sys_wav, progress)
+                        is None
+                    ):
                         partial = sys_wav.with_name(sys_wav.name + ".partial")
                         protected = partial if partial.exists() else sys_wav
                         progress(
@@ -179,7 +129,8 @@ def run_finalized_artifact_pipeline(
                     log.exception("Failed to compress sys audio segment %d", segment)
 
     def diarize() -> tuple[bool, list[dict], float]:
-        from scarecrow.diarizer import diarize_session, read_events
+        from scarecrow.diarizer import diarize_session
+        from scarecrow.legacy_summary.pipeline import _read_events as read_events
         from scarecrow.session import PHASE_DIARIZE
 
         session.stamp_active_phase(PHASE_DIARIZE)
@@ -219,6 +170,7 @@ def run_finalized_artifact_pipeline(
             return summarize_session_segments(
                 session_dir,
                 artifact.n_segments,
+                legacy=True,
                 obsidian_dir=artifact.obsidian_dir,
                 progress_callback=progress,
             )
@@ -250,6 +202,7 @@ def run_finalized_artifact_pipeline(
             updated, _manual_edit, _tasks_rewritten = run_summary_task_review(
                 session_dir,
                 result,
+                legacy=True,
                 regenerate_fn=regenerate,
                 obsidian_dir=artifact.obsidian_dir,
                 progress_callback=progress,
@@ -299,262 +252,199 @@ class NativePipelineControlRequestedError(RuntimeError):
         self.action = action
 
 
-def run_native_post_session_pipeline(
-    session: Any,
-    *,
-    n_segments: int,
-    sys_audio_enabled: bool,
-    cfg: Any,
-    request_decision: Callable[..., Any],
-    progress_callback: Callable[[str], None],
-    skip_summary: bool = False,
-    processing_control: Callable[[], str | None] | None = None,
-) -> PostSessionResult:
-    """Run the canonical pipeline without stdin, editors, or bridge blocking.
+def run_native_post_session_pipeline(session, **kwargs):
+    """Use the immutable native adapter over the shared ordered step runner."""
+    from scarecrow.legacy_summary.pipeline import deliberate_legacy_default
+    from scarecrow.native_runtime.summary_versions import run_native_pipeline
+    from scarecrow.recording_summary_selection import processing_summary_lease
 
-    This is the native presentation adapter over the same ordered step runner
-    used by the TUI. Human choices travel exclusively through
-    ``request_decision`` and a missing/expired answer leaves the active marker
-    in place by raising :class:`NativePipelineIncompleteError`.
-    """
-    session_dir = session.session_dir
-    checkpoint_path = session_dir / ".native-pipeline.json"
-    completed: set[str] = set()
-    if checkpoint_path.exists():
-        try:
-            checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-            if not isinstance(checkpoint, dict) or checkpoint.get("version") != 1:
-                raise ValueError("unsupported pipeline checkpoint")
-            completed = {str(item) for item in checkpoint.get("completed", [])}
-        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
-            raise NativePipelineIncompleteError(
-                "native pipeline checkpoint is malformed"
-            ) from exc
-
-    def write_checkpoint() -> None:
-        payload = {
-            "version": 1,
-            "completed": sorted(completed),
-            "n_segments": n_segments,
-            "sys_audio_enabled": sys_audio_enabled,
-            "skip_summary": skip_summary,
-        }
-        temp = checkpoint_path.with_name(f".{checkpoint_path.name}.{os.getpid()}.tmp")
-        with temp.open("w", encoding="utf-8") as handle:
-            json.dump(payload, handle, sort_keys=True, separators=(",", ":"))
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp, checkpoint_path)
-
-    def mark_completed(step: str) -> None:
-        completed.add(step)
-        write_checkpoint()
-
-    def check_processing_control() -> None:
-        action = processing_control() if processing_control is not None else None
-        if action in {"skip", "discard"}:
-            raise NativePipelineControlRequestedError(action)
-
-    def controlled_request_decision(*args, **kwargs):
-        check_processing_control()
-        result = request_decision(*args, **kwargs)
-        check_processing_control()
-        return result
-
-    if not checkpoint_path.exists():
-        write_checkpoint()
-
-    def compress() -> None:
-        from scarecrow.session import PHASE_COMPRESS
-
-        session.stamp_active_phase(PHASE_COMPRESS)
-        for segment in range(1, n_segments + 1):
-            progress_callback(f"Compressing audio segment {segment}/{n_segments}")
-            mic_wav = session.audio_path_for_segment(segment)
-            mic_flac = mic_wav.with_suffix(".flac")
-            if mic_flac.exists():
-                progress_callback(f"Audio segment {segment} already compressed")
-            elif session.compress_audio_segment(segment) is None:
-                partial = mic_wav.with_name(mic_wav.name + ".partial")
-                progress_callback(
-                    "Audio compression incomplete; raw recording protected as "
-                    f"{(partial if partial.exists() else mic_wav).name}"
-                )
-            if sys_audio_enabled:
-                progress_callback(
-                    f"Compressing system audio segment {segment}/{n_segments}"
-                )
-                sys_wav = session.audio_sys_path_for_segment(segment)
-                sys_flac = sys_wav.with_suffix(".flac")
-                if sys_flac.exists():
-                    progress_callback(
-                        f"System audio segment {segment} already compressed"
-                    )
-                elif session.compress_sys_audio_segment(segment) is None:
-                    partial = sys_wav.with_name(sys_wav.name + ".partial")
-                    protected = partial if partial.exists() else sys_wav
-                    progress_callback(
-                        "System audio compression incomplete; raw recording "
-                        f"protected as {protected.name}"
-                    )
-
-    def diarize() -> tuple[bool, list[dict], float]:
-        from scarecrow.diarizer import diarize_session, read_events
-        from scarecrow.session import PHASE_DIARIZE
-
-        session.stamp_active_phase(PHASE_DIARIZE)
-        started = time.monotonic()
-        events: list[dict] = []
-        try:
-            transcript = session_dir / "transcript.jsonl"
-            if transcript.exists():
-                events = read_events(transcript)
-                ran = diarize_session(
-                    session_dir,
-                    n_segments,
-                    events,
-                    sys_audio_enabled=sys_audio_enabled,
-                    progress_callback=progress_callback,
-                )
-                return ran, events, time.monotonic() - started
-        except Exception as exc:
-            progress_callback(
-                f"Diarization failed; continuing without speaker labels: {exc}"
+    requested = kwargs.pop("legacy_default", None)
+    empty_default = deliberate_legacy_default(
+        session,
+        **{
+            key: kwargs.get(key)
+            for key in (
+                "summary_job",
+                "summary_admission",
+                "admission_error",
+                "component_processing_owner",
             )
-        return False, events, time.monotonic() - started
-
-    def speaker_review(events: list[dict]) -> None:
-        from scarecrow.speaker_review import review_speakers_with_decisions
-
-        review_speakers_with_decisions(
-            session_dir,
-            n_segments,
-            events,
-            request_decision=controlled_request_decision,
-        )
-
-    def summarize() -> Path | None:
-        from scarecrow.session import PHASE_SUMMARIZE
-        from scarecrow.summarizer import summarize_session_segments
-
-        session.stamp_active_phase(PHASE_SUMMARIZE)
-        try:
-            return summarize_session_segments(
-                session_dir,
-                n_segments,
-                obsidian_dir=cfg.OBSIDIAN_VAULT_DIR,
-                progress_callback=progress_callback,
-            )
-        except Exception as exc:
-            progress_callback(
-                f"Summary generation failed; session remains protected: {exc}"
-            )
-            raise NativePipelineIncompleteError("summary generation failed") from exc
-
-    def review(result: Path) -> Path | None:
-        from scarecrow.session import PHASE_REVIEW
-        from scarecrow.summarizer import (
-            apply_targeted_edits,
-            render_html_and_pdf_from_disk,
-        )
-        from scarecrow.summary_review import review_summary_with_decision
-        from scarecrow.task_review import review_tasks_with_decision
-
-        session.stamp_active_phase(PHASE_REVIEW)
-
-        def regenerate(rounds: list[str]) -> Path | None:
-            return apply_targeted_edits(
-                session_dir,
-                rounds,
-                obsidian_dir=cfg.OBSIDIAN_VAULT_DIR,
-                progress_callback=progress_callback,
-            )
-
-        edited = review_summary_with_decision(
-            result,
-            request_decision=controlled_request_decision,
-            regenerate_fn=regenerate,
-        )
-        tasks_rewritten = review_tasks_with_decision(
-            session_dir, result, request_decision=controlled_request_decision
-        )
-        render_html_and_pdf_from_disk(
-            session_dir,
-            obsidian_dir=(
-                cfg.OBSIDIAN_VAULT_DIR if edited or tasks_rewritten else None
-            ),
-            output_name=result.name,
-            progress_callback=progress_callback,
-        )
-        return result
-
-    cached_events: list[dict] = []
-
-    def resumable_compress() -> None:
-        check_processing_control()
-        if "compress" not in completed:
-            compress()
-            check_processing_control()
-            mark_completed("compress")
-
-    def resumable_diarize() -> tuple[bool, list[dict], float]:
-        nonlocal cached_events
-        check_processing_control()
-        if "diarize" in completed:
-            from scarecrow.diarizer import read_events
-
-            transcript = session_dir / "transcript.jsonl"
-            cached_events = read_events(transcript) if transcript.exists() else []
-            return True, cached_events, 0.0
-        result = diarize()
-        check_processing_control()
-        cached_events = result[1]
-        mark_completed("diarize")
-        return result
-
-    def resumable_speaker_review(events: list[dict]) -> None:
-        check_processing_control()
-        if "speaker_review" not in completed:
-            speaker_review(events)
-            check_processing_control()
-            mark_completed("speaker_review")
-
-    def resumable_summarize() -> Path | None:
-        check_processing_control()
-        existing = session_dir / "summary.md"
-        if "summarize" in completed:
-            if not existing.exists():
-                raise NativePipelineIncompleteError(
-                    "summary checkpoint exists without summary.md"
-                )
-            return existing
-        result = summarize()
-        check_processing_control()
-        if result is not None:
-            mark_completed("summarize")
-        return result
-
-    def resumable_review(result: Path) -> Path | None:
-        check_processing_control()
-        if "review" not in completed:
-            result = review(result) or result
-            check_processing_control()
-            mark_completed("review")
-        return result
-
-    check_processing_control()
-    result = run_post_session_pipeline(
-        session_dir,
-        progress_callback=progress_callback,
-        summarize_fn=resumable_summarize,
-        compress_fn=resumable_compress,
-        skip_summary=skip_summary,
-        diarize_fn=resumable_diarize,
-        speaker_review_hook=resumable_speaker_review,
-        review_fn=resumable_review,
+        },
     )
-    check_processing_control()
-    return result
+    with processing_summary_lease(session):
+        if empty_default and requested is not False:
+            from scarecrow.legacy_summary.native_pipeline import (
+                run_native_post_session_pipeline as legacy_run,
+            )
+
+            return legacy_run(
+                session,
+                **{
+                    key: kwargs[key]
+                    for key in (
+                        "n_segments",
+                        "sys_audio_enabled",
+                        "cfg",
+                        "request_decision",
+                        "progress_callback",
+                        "skip_summary",
+                        "processing_control",
+                    )
+                    if key in kwargs
+                },
+            )
+        return run_native_pipeline(session, **kwargs)
+
+
+def review_version(
+    store,
+    admission,
+    owner,
+    path,
+    *,
+    request_decision=None,
+    progress=lambda _: None,
+    html_renderer=None,
+    pdf_adapter=None,
+):
+    """Carry structured review children and isolate the existing task mutator."""
+    import tempfile
+
+    from scarecrow.native_runtime.summary_versions import (
+        atomic_json,
+        persist_admission,
+        select_path,
+        version_reference,
+    )
+    from scarecrow.summarizer.backends import SummaryJob
+    from scarecrow.summarizer.generation import freeze_parent, generate_summary_version
+    from scarecrow.summarizer.requests import canonical, digest
+    from scarecrow.summarizer.targeted_edits import (
+        admit_targeted_edit,
+        publish_nonmodel_revision,
+    )
+    from scarecrow.summarizer.versions import (
+        _read_regular,
+        _write_exclusive,
+        read_summary_version,
+    )
+    from scarecrow.summary_review import (
+        prompt_for_summary_version_review,
+        review_summary_version_with_decision,
+    )
+    from scarecrow.task_review import prompt_for_task_review, review_tasks_with_decision
+
+    value = admission.to_dict()
+    recording_id = value["recording_id"]
+    session = store.validate_address(recording_id)
+    revision = store.load_document(recording_id).revision
+    current = path
+
+    def decision(*args, **kwargs):
+        kwargs["request_id"] = "review-" + digest(
+            (current.parent.name + "|" + kwargs.get("request_id", "")).encode()
+        )
+        return request_decision(*args, **kwargs)
+
+    def regenerate(rounds):
+        nonlocal current
+        child = admit_targeted_edit(
+            store,
+            recording_id,
+            revision,
+            SummaryJob.from_payload(value["job"]),
+            rounds,
+            parent_path=current,
+            admission_id=value["admission_id"] + "-round-" + str(len(rounds)),
+            context_budget=value["context_budget"],
+            context=value["context"],
+            task_guidance=value["task_guidance"],
+        )
+        persist_admission(store, child)
+        outcome = generate_summary_version(
+            store,
+            child,
+            owner=owner,
+            html_renderer=html_renderer,
+            pdf_adapter=pdf_adapter,
+            progress=progress,
+        )
+        if outcome.code != "ok" or outcome.version is None:
+            return None
+        current = (
+            session / "summary_versions" / outcome.version.version_id / "summary.md"
+        )
+        return current
+
+    kwargs = dict(
+        regenerate_fn=regenerate,
+        store=store,
+        recording_id=recording_id,
+        expected_revision=revision,
+        admission_id=value["admission_id"] + "-human",
+        html_renderer=html_renderer,
+        pdf_adapter=pdf_adapter,
+    )
+    outcome = (
+        review_summary_version_with_decision(path, request_decision=decision, **kwargs)
+        if request_decision
+        else prompt_for_summary_version_review(path, **kwargs)
+    )
+    if not outcome.reviewed:
+        raise NativePipelineIncompleteError("summary review incomplete")
+    current = select_path(store, recording_id, outcome.summary_path, revision)
+    snapshot = store.snapshot_for_job(
+        recording_id, store.load_document(recording_id).revision
+    )
+    parent_version = read_summary_version(session, current.parent.name)
+    if snapshot.input_digest != parent_version.manifest["input_digest"]:
+        raise NativePipelineIncompleteError("task review input is stale")
+    frozen_input = json.loads(_read_regular(current.parent / "input.json"))
+    _, parent = freeze_parent(session, current)
+    with tempfile.TemporaryDirectory(prefix="scarecrow-task-review-") as directory:
+        draft_root = Path(directory)
+        draft = draft_root / "summary.md"
+        _write_exclusive(draft, parent_version.summary_bytes)
+        _write_exclusive(
+            draft_root / "transcript.jsonl",
+            b"".join(canonical(e) + b"\n" for e in frozen_input["events"]),
+        )
+        changed = (
+            review_tasks_with_decision(draft_root, draft, request_decision=decision)
+            if request_decision
+            else prompt_for_task_review(draft_root, draft)[1]
+        )
+        if changed and _read_regular(draft) != parent_version.summary_bytes:
+            child = publish_nonmodel_revision(
+                store,
+                recording_id,
+                _read_regular(draft).decode(),
+                parent=parent,
+                expected_revision=snapshot["revision"],
+                admission_id=value["admission_id"] + "-tasks",
+                origin="human",
+                select=True,
+                html_renderer=html_renderer,
+                pdf_adapter=pdf_adapter,
+            )
+            if (
+                child.version is None
+                or child.code != "ok"
+                or child.selection != "selected"
+            ):
+                raise NativePipelineIncompleteError(
+                    "task revision publication incomplete"
+                )
+            current = (
+                session / "summary_versions" / child.version.version_id / "summary.md"
+            )
+        metadata = draft_root / "task_review.json"
+        if metadata.exists():
+            receipt = json.loads(_read_regular(metadata))
+            receipt.update(version_reference(session, current.parent.name))
+            receipt["input_digest"] = parent_version.manifest["input_digest"]
+            atomic_json(session / "task_review.json", receipt)
+    return current
 
 
 def run_summary_task_review(
@@ -565,55 +455,55 @@ def run_summary_task_review(
     obsidian_dir: Path | None,
     progress_callback: Callable[[str], None] | None = None,
     should_continue_review: Callable[[], bool] | None = None,
+    legacy: bool = False,
 ) -> tuple[Path, bool, bool]:
-    """Run the shared summary/task review pass(es) + render tail.
-
-    Runs (``prompt_for_summary_review``, ``prompt_for_task_review``) at
-    least once, then re-runs it while ``should_continue_review()`` (called
-    after each pass) returns True. ``should_continue_review=None`` means
-    "exactly one pass" — see fork (a) in the module docstring.
-
-    After the loop, renders HTML/PDF exactly once via
-    ``render_html_and_pdf_from_disk``, re-syncing Obsidian only if a manual
-    summary edit or a task rewrite happened during ANY pass. The render
-    reads/writes ``result.name`` (not a hardcoded ``summary.md``) so a
-    ``--model``-derived filename (e.g. ``summary_gemma4.md``) stays
-    consistent through this render step too.
-
-    Returns ``(result, any_manual_edit, any_tasks_rewritten)``. Imports are
-    local (not module-level) so tests can patch
-    ``scarecrow.summary_review.prompt_for_summary_review`` /
-    ``scarecrow.task_review.prompt_for_task_review`` /
-    ``scarecrow.summarizer.render_html_and_pdf_from_disk`` at their source
-    modules and have this function pick up the patched callable.
-    """
+    """Review new legacy derivatives and carry their actual address to callers."""
+    from scarecrow.legacy_summary.pipeline import (
+        contained_parent,
+        legacy_parent,
+        review_derivative,
+    )
     from scarecrow.summarizer import render_html_and_pdf_from_disk
-    from scarecrow.summary_review import prompt_for_summary_review
+    from scarecrow.summary_review import prompt_for_summary_version_review
     from scarecrow.task_review import prompt_for_task_review
 
-    any_manual_edit = False
-    any_tasks_rewritten = False
+    if not legacy:
+        return result, False, False
+
+    current = review_derivative(contained_parent(session_dir, result))
+    any_manual, any_tasks = False, False
+
+    def regenerate(rounds):
+        nonlocal current
+        with legacy_parent(current):
+            child = regenerate_fn(rounds)
+        if child is not None:
+            current = contained_parent(session_dir, child)
+        return child
 
     while True:
-        _, manually_edited = prompt_for_summary_review(
-            result, regenerate_fn=regenerate_fn
+        outcome = prompt_for_summary_version_review(
+            current, legacy=True, regenerate_fn=regenerate
         )
-        _tasks, tasks_rewritten = prompt_for_task_review(session_dir, result)
-        any_manual_edit = any_manual_edit or manually_edited
-        any_tasks_rewritten = any_tasks_rewritten or tasks_rewritten
-
+        current = contained_parent(session_dir, outcome.summary_path)
+        any_manual |= outcome.manually_edited
+        _, rewritten = prompt_for_task_review(session_dir, current)
+        any_tasks |= rewritten
         if should_continue_review is None or not should_continue_review():
             break
-
-    render_html_and_pdf_from_disk(
+    exported = render_html_and_pdf_from_disk(
         session_dir,
-        obsidian_dir=(
-            obsidian_dir if (any_manual_edit or any_tasks_rewritten) else None
-        ),
-        output_name=result.name,
+        summary_path=current,
+        output_name=current.name,
+        legacy=True,
         progress_callback=progress_callback,
+        obsidian_dir=obsidian_dir if any_manual or any_tasks else None,
     )
-    return result, any_manual_edit, any_tasks_rewritten
+    return (
+        (contained_parent(session_dir, exported) if exported else current),
+        any_manual,
+        any_tasks,
+    )
 
 
 def run_post_session_pipeline(

@@ -16,6 +16,7 @@ from scarecrow.summarizer import (
     _extract_segment_events,
     _model_name_from_gguf,
 )
+from tests.test_component_assets import gguf_bytes
 
 # ---------------------------------------------------------------------------
 # GGUF Discovery
@@ -28,7 +29,7 @@ def test_discover_gguf_finds_model(tmp_path: Path) -> None:
     snapshot_dir = model_dir / "snapshots" / "abc123"
     snapshot_dir.mkdir(parents=True)
     gguf_file = snapshot_dir / "model.gguf"
-    gguf_file.touch()
+    gguf_file.write_bytes(gguf_bytes())
 
     with (
         patch("scarecrow.summarizer.gguf_discovery.Path.home", return_value=tmp_path),
@@ -55,9 +56,11 @@ def test_discover_gguf_finds_google_lowercase_repo(tmp_path: Path) -> None:
     snapshot_dir = model_dir / "snapshots" / "dfc0040"
     snapshot_dir.mkdir(parents=True)
     # Projector sidecar has 'mmproj' in the middle, not the start — must skip.
-    (snapshot_dir / "gemma-4-26B-it-mmproj.gguf").touch()
+    (snapshot_dir / "gemma-4-26B-it-mmproj.gguf").write_bytes(
+        gguf_bytes(architecture="clip")
+    )
     main_gguf = snapshot_dir / "gemma-4-26B_q4_0-it.gguf"
-    main_gguf.touch()
+    main_gguf.write_bytes(gguf_bytes())
 
     with (
         patch("scarecrow.summarizer.gguf_discovery.Path.home", return_value=tmp_path),
@@ -80,7 +83,7 @@ def test_discover_gguf_skips_mmproj(tmp_path: Path) -> None:
     model_dir = hub_root / "models--unsloth--gemma-4-27b-it-GGUF"
     snapshot_dir = model_dir / "snapshots" / "abc123"
     snapshot_dir.mkdir(parents=True)
-    (snapshot_dir / "mmproj-vision.gguf").touch()
+    (snapshot_dir / "mmproj-vision.gguf").write_bytes(gguf_bytes(architecture="clip"))
 
     with (
         patch("scarecrow.summarizer.gguf_discovery.Path.home", return_value=tmp_path),
@@ -103,7 +106,7 @@ def test_discover_gguf_skips_download_in_progress(tmp_path: Path) -> None:
     model_dir = hub_root / "models--unsloth--gemma-4-27b-it-GGUF"
     snapshot_dir = model_dir / "snapshots" / "abc123"
     snapshot_dir.mkdir(parents=True)
-    (snapshot_dir / "file.gguf.downloadInProgress").touch()
+    (snapshot_dir / "file.gguf.downloadInProgress").write_bytes(gguf_bytes())
 
     with (
         patch("scarecrow.summarizer.gguf_discovery.Path.home", return_value=tmp_path),
@@ -152,7 +155,7 @@ def test_discover_gguf_deterministic_across_two_repos(
     ):
         snapshot_dir = hub_root / repo / "snapshots" / "abc123"
         snapshot_dir.mkdir(parents=True)
-        (snapshot_dir / filename).touch()
+        (snapshot_dir / filename).write_bytes(gguf_bytes())
 
     with (
         patch("scarecrow.summarizer.gguf_discovery.Path.home", return_value=tmp_path),
@@ -189,9 +192,16 @@ def test_discover_gguf_deprioritizes_full_precision(tmp_path: Path) -> None:
     # 'q'), so this only passes if full-precision deprioritization actually
     # overrides the alphabetical fallback.
     full_precision = snapshot_dir / "model-bf16.gguf"
-    full_precision.touch()
+    full_precision.write_bytes(gguf_bytes(extra={"general.file_type": 0}))
     quant = snapshot_dir / "model-q4_0.gguf"
-    quant.touch()
+    quant.write_bytes(
+        gguf_bytes(
+            kind=2,
+            shape=32,
+            payload=b"\0" * 18,
+            extra={"general.file_type": 2, "general.quantization_version": 2},
+        )
+    )
 
     with (
         patch("scarecrow.summarizer.gguf_discovery.Path.home", return_value=tmp_path),
@@ -221,9 +231,9 @@ def test_discover_gguf_prefers_configured_token(tmp_path: Path) -> None:
     # filename ('a' < 'g'), and neither is full-precision, so this only
     # passes if the configured-token preference actually wins the tie.
     other_quant = snapshot_dir / "aaa-other-quant.gguf"
-    other_quant.touch()
+    other_quant.write_bytes(gguf_bytes())
     configured = snapshot_dir / config.SUMMARIZER_GGUF_FILENAME
-    configured.touch()
+    configured.write_bytes(gguf_bytes())
 
     with (
         patch("scarecrow.summarizer.gguf_discovery.Path.home", return_value=tmp_path),
@@ -249,7 +259,7 @@ def test_discover_gguf_prefers_standard_dir(tmp_path: Path) -> None:
     std_dir = models_root / "gemma-4-repaired"
     std_dir.mkdir(parents=True)
     std_gguf = std_dir / config.SUMMARIZER_GGUF_STD_FILENAME
-    std_gguf.touch()
+    std_gguf.write_bytes(gguf_bytes())
 
     # An HF-cache candidate that would win if the standard dir weren't
     # checked first — proves ordering, not just presence.
@@ -258,7 +268,7 @@ def test_discover_gguf_prefers_standard_dir(tmp_path: Path) -> None:
         hub_root / "models--unsloth--gemma-4-27b-it-GGUF" / "snapshots" / "abc123"
     )
     snapshot_dir.mkdir(parents=True)
-    (snapshot_dir / "model.gguf").touch()
+    (snapshot_dir / "model.gguf").write_bytes(gguf_bytes())
 
     with (
         patch("scarecrow.summarizer.gguf_discovery.Path.home", return_value=tmp_path),
@@ -274,7 +284,7 @@ def test_discover_gguf_prefers_standard_dir(tmp_path: Path) -> None:
 
     # The explicit configured resolution still wins over the standard dir.
     configured_path = tmp_path / "configured.gguf"
-    configured_path.touch()
+    configured_path.write_bytes(gguf_bytes())
     with (
         patch("scarecrow.summarizer.gguf_discovery.Path.home", return_value=tmp_path),
         patch.dict(os.environ, {"LOCAL_MODELS_DIR": str(models_root)}),
@@ -292,7 +302,7 @@ def test_resolve_configured_gguf_uses_repo_and_filename(tmp_path: Path) -> None:
     """_resolve_configured_gguf resolves the configured repo+file via
     huggingface_hub with local_files_only, and never hardcodes a snapshot hash."""
     fake_path = tmp_path / "gemma-4-26B_q4_0-it.gguf"
-    fake_path.touch()
+    fake_path.write_bytes(gguf_bytes())
 
     mock_dl = MagicMock(return_value=str(fake_path))
     mock_hub = MagicMock()
@@ -416,3 +426,31 @@ def test_extract_segment_events_pads_missing() -> None:
     assert len(result[0]) == 1
     assert len(result[1]) == 0
     assert len(result[2]) == 0
+
+
+def test_explicit_discovery_never_scans_home(tmp_path):
+    from scarecrow.summarizer.gguf_discovery import discover_existing_assets
+
+    path = tmp_path / "explicit.gguf"
+    path.write_bytes(gguf_bytes())
+    with patch("pathlib.Path.home", side_effect=AssertionError("home scan")):
+        assets = discover_existing_assets([path])
+    assert assets[0].path == str(path)
+    assert not assets[0].load_verified
+
+
+def test_discovery_rejects_renamed_projector(tmp_path):
+    from scarecrow.summarizer.gguf_discovery import discover_existing_assets
+
+    path = tmp_path / "language-model.gguf"
+    path.write_bytes(gguf_bytes(architecture="clip"))
+    with pytest.raises(ValueError, match="Projector"):
+        discover_existing_assets([path])
+
+
+def test_explicit_discovery_does_not_guess_from_filename(tmp_path):
+    from scarecrow.summarizer.gguf_discovery import discover_existing_assets
+
+    path = tmp_path / "mmproj-00001-of-00003.gguf"
+    path.write_bytes(gguf_bytes())
+    assert discover_existing_assets([path])[0].metadata.architecture == "gemma4"

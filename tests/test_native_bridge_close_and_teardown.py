@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import socket
 import tempfile
 import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from queue import Queue
+from types import SimpleNamespace
 
 import pytest
 
@@ -469,3 +472,261 @@ def test_writer_thread_can_trigger_asynchronous_terminal_cleanup(
     finally:
         local.close()
         remote.close()
+
+
+class _FrameSink:
+    """In-memory socket peer for real bounded writer threads in sandbox tests."""
+
+    def __init__(self) -> None:
+        self.frames: Queue[bytes] = Queue()
+
+    def sendall(self, frame: bytes) -> None:
+        self.frames.put(frame)
+
+    def shutdown(self, how: int) -> None:
+        return None
+
+    def receive(self):
+        from scarecrow.native_bridge.framing import decode_frame
+
+        return decode_frame(self.frames.get(timeout=1.0))
+
+
+class _OutcomeRuntime:
+    """Hold admitted callbacks without starting capture or operation workers."""
+
+    state = SimpleNamespace(value="idle")
+
+    def __init__(self) -> None:
+        self.callbacks = []
+
+    def dispatch_operation(self, frame, *, on_complete) -> None:
+        self.callbacks.append(on_complete)
+
+
+def _operation_outcome(command: str, mode: str, request_id: str = "old-request"):
+    message = {
+        "type": "response",
+        "command": command,
+        "request_id": request_id,
+        "ok": mode == "success",
+        "payload": {},
+        "state": "idle",
+    }
+    if mode == "fallback":
+        return SimpleNamespace(
+            kind=SimpleNamespace(value=command),
+            operation_id=request_id,
+            error_code="busy",
+            error="refused",
+        )
+    return SimpleNamespace(
+        response=SimpleNamespace(
+            command=command,
+            ok=message["ok"],
+            to_message=lambda: message,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "command", ["recording_read", "recording_edit", "component_select"]
+)
+@pytest.mark.parametrize("mode", ["success", "failure", "fallback"])
+@pytest.mark.parametrize("origin_state", ["open", "missing", "closed"])
+def test_async_outcome_keeps_admitted_writer(command, mode, origin_state) -> None:
+    runtime = _OutcomeRuntime()
+    server = NativeBridgeServer("unused.sock", runtime=runtime)
+    old_peer, new_peer = _FrameSink(), _FrameSink()
+    old = _SocketWriter(old_peer, capacity=4)
+    new = _SocketWriter(new_peer, capacity=4)
+    try:
+        with server._shutdown_condition:
+            server._writer = None if origin_state == "missing" else old
+        assert server._handle_frame({"type": "command", "command": command})
+        if origin_state == "closed":
+            old.close()
+        with server._shutdown_condition:
+            server._writer = new
+        runtime.callbacks[0](_operation_outcome(command, mode))
+        assert new.queue.empty()
+        assert new.archive_queue.empty()
+        assert new.archive_control_queue.empty()
+        if origin_state == "open":
+            queue = old.archive_queue if command.startswith("recording_") else old.queue
+            assert not queue.empty()
+            old.start()
+            assert old_peer.receive()["request_id"] == "old-request"
+        else:
+            assert old.queue.empty() and old.archive_queue.empty()
+        # Commands admitted after replacement and global events keep flowing.
+        assert server._handle_frame({"type": "command", "command": command})
+        runtime.callbacks[1](_operation_outcome(command, "success", "new-request"))
+        server._on_runtime_event(
+            SimpleNamespace(
+                name=SimpleNamespace(value="status"),
+                to_message=lambda: {"type": "event", "name": "status"},
+            )
+        )
+        new.start()
+        received = [new_peer.receive(), new_peer.receive()]
+        assert any(frame.get("request_id") == "new-request" for frame in received)
+        assert any(frame["type"] == "event" for frame in received)
+    finally:
+        old.close()
+        new.close()
+    assert not old._thread.is_alive() and not new._thread.is_alive()
+
+
+@pytest.mark.parametrize("command", ["recording_read", "recording_edit"])
+@pytest.mark.parametrize("mode", ["success", "failure", "fallback"])
+@pytest.mark.parametrize("control_accepted", [True, False])
+def test_async_archive_overload_targets_origin(command, mode, control_accepted) -> None:
+    class ConnectionSpy:
+        def __init__(self) -> None:
+            self.shutdowns = []
+
+        def shutdown(self, how) -> None:
+            self.shutdowns.append(how)
+
+    class WriterSpy:
+        def __init__(self) -> None:
+            self.conn = ConnectionSpy()
+            self.messages = []
+
+        def send(self, message, **kwargs) -> bool:
+            self.messages.append((dict(message), kwargs))
+            return control_accepted and kwargs.get("is_archive_control", False)
+
+    runtime = _OutcomeRuntime()
+    server = NativeBridgeServer("unused.sock", runtime=runtime)
+    old, new = WriterSpy(), WriterSpy()
+    with server._shutdown_condition:
+        server._writer = old
+    server._handle_frame({"type": "command", "command": command})
+    with server._shutdown_condition:
+        server._writer = new
+    runtime.callbacks[0](_operation_outcome(command, mode))
+    assert not new.messages and not new.conn.shutdowns
+    assert len(old.messages) == 2
+    control, flags = old.messages[1]
+    assert flags == {"is_archive_control": True}
+    assert control["request_id"] == "old-request"
+    if command == "recording_read" and mode == "success":
+        assert control["error_code"] == "busy" and control["ok"] is False
+    else:
+        assert control == old.messages[0][0]
+    assert old.conn.shutdowns == ([] if control_accepted else [socket.SHUT_RDWR])
+
+
+def test_synchronous_operation_completion_uses_admission_writer() -> None:
+    class InlineRuntime(_OutcomeRuntime):
+        def dispatch_operation(self, frame, *, on_complete) -> None:
+            with server._shutdown_condition:
+                server._writer = new
+            on_complete(_operation_outcome("component_select", "success"))
+
+    runtime = InlineRuntime()
+    server = NativeBridgeServer("unused.sock", runtime=runtime)
+    old_peer, new_peer = _FrameSink(), _FrameSink()
+    old = _SocketWriter(old_peer, capacity=1)
+    new = _SocketWriter(new_peer, capacity=1)
+    try:
+        with server._shutdown_condition:
+            server._writer = old
+        server._handle_frame({"type": "command", "command": "component_select"})
+        assert new.queue.empty()
+        assert not old.queue.empty()
+    finally:
+        old.close()
+        new.close()
+    assert not old._thread.is_alive() and not new._thread.is_alive()
+
+
+def test_socketpair_reconnect_drops_disconnected_operation_outcome() -> None:
+    class ReconnectRuntime(_OutcomeRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.admitted = threading.Event()
+
+        def dispatch_operation(self, frame, *, on_complete) -> None:
+            super().dispatch_operation(frame, on_complete=on_complete)
+            self.admitted.set()
+
+        def drain_events(self):
+            return []
+
+        def replay_pending_decisions(self, **kwargs) -> None:
+            return None
+
+        def start_pending_postprocessing(self) -> None:
+            return None
+
+    runtime = ReconnectRuntime()
+    server = NativeBridgeServer("unused.sock", runtime=runtime, idle_timeout=1.0)
+    sockets = []
+    threads = []
+    writers = []
+
+    def connect():
+        local, peer = socket.socketpair()
+        sockets.extend((local, peer))
+        peer.settimeout(1.0)
+        serving = threading.Thread(target=server.serve_connection, args=(local,))
+        threads.append(serving)
+        serving.start()
+        peer.sendall(
+            encode_frame(
+                {
+                    "protocol": BRIDGE_PROTOCOL,
+                    "versions": [BRIDGE_VERSION],
+                    "type": "hello",
+                }
+            )
+        )
+        assert recv_frame(peer)["type"] == "hello_ack"
+        writers.append(server._writer)
+        return peer, serving
+
+    try:
+        old_peer, old_serving = connect()
+        old_peer.sendall(
+            encode_frame({"type": "command", "command": "component_select"})
+        )
+        assert runtime.admitted.wait(1.0)
+        old_peer.shutdown(socket.SHUT_RDWR)
+        old_serving.join(timeout=1.0)
+        assert not old_serving.is_alive()
+        assert server._writer is None
+        new_peer, _ = connect()
+        runtime.callbacks[0](_operation_outcome("component_select", "success"))
+        new_peer.sendall(encode_frame({"type": "ping", "request_id": "new-ping"}))
+        assert recv_frame(new_peer)["type"] == "pong"
+        server._on_runtime_event(
+            SimpleNamespace(
+                name=SimpleNamespace(value="status"),
+                to_message=lambda: {"type": "event", "name": "status"},
+            )
+        )
+        assert recv_frame(new_peer)["type"] == "event"
+        runtime.admitted.clear()
+        new_peer.sendall(
+            encode_frame({"type": "command", "command": "component_select"})
+        )
+        assert runtime.admitted.wait(1.0)
+        runtime.callbacks[1](
+            _operation_outcome("component_select", "success", "new-request")
+        )
+        assert recv_frame(new_peer)["request_id"] == "new-request"
+    finally:
+        for conn in sockets:
+            with contextlib.suppress(OSError):
+                conn.shutdown(socket.SHUT_RDWR)
+            conn.close()
+        for serving in threads:
+            serving.join(timeout=1.0)
+    assert all(not serving.is_alive() for serving in threads)
+    assert all(
+        writer is not None and not writer._thread.is_alive() for writer in writers
+    )
+    assert server._writer is None

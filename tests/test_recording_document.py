@@ -588,10 +588,11 @@ def test_snapshots_undo_notes_and_restart_receipts(tmp_path: Path) -> None:
     receipt = _apply_current(store, "snapshots", mutation_id="five", edits=[note])
     assert receipt.session_id == "snapshots"
     restarted = RecordingDocumentStore(tmp_path)
-    assert (
-        _apply_current(restarted, "snapshots", mutation_id="five", edits=[note])
-        == receipt
+    original = dict(expected_revision=4, expected_source_sha256=base.source_sha256)
+    retried = restarted.apply_edits(
+        "snapshots", mutation_id="five", edits=[note], **original
     )
+    assert retried == receipt
     assert restarted.load_document("snapshots").revision == 5
     _undo_current(restarted, "snapshots", mutation_id="six", target_revision=4)
     assert all(

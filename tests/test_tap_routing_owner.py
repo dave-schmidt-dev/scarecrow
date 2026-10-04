@@ -1,0 +1,587 @@
+"""Real owner admission and binding functions, with every framework symbol injected."""
+
+import copy
+import ctypes
+import importlib.util
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+
+import pytest
+
+from scarecrow.audio_app_inventory import AppObservation, AudioAppInventory
+from scarecrow.capture_executor import HeadlessCaptureExecutor
+from scarecrow.capture_preferences import CapturePreferencesStore
+from scarecrow.native_runtime import RuntimeCoordinator
+from scarecrow.tap_routing_binding import (
+    CATapRoutingBinding,
+    ExistingTapBinding,
+    LazyCoreAudioTapAPI,
+    RoutingBindingUnavailableError,
+    observed_inventory,
+    strict_process_observations,
+)
+from tests._native_runtime_support import command
+
+SELF = "com.zerodelta.scarecrow.mac"
+HELPER = "com.zerodelta.scarecrow.helper"
+APP = "com.example.app"
+STOPPED = "com.example.stopped"
+
+
+class Description:
+    def __init__(self):
+        self.fields = {
+            "UUID": "fixture-tap",
+            "bundles": (),
+            "exclusive": True,
+            "restore": True,
+            "mute": 0,
+            "private": True,
+            "mixdown": True,
+            "mono": False,
+            "device": "keep-device",
+            "stream": 7,
+            "unknown": {"future": [1, 2]},
+        }
+
+    def copy(self):
+        return copy.deepcopy(self)
+
+    def UUID(self):  # noqa: N802 - actual ObjC selector seam
+        return self.fields["UUID"]
+
+    def bundleIDs(self):  # noqa: N802 - actual ObjC selector seam
+        return self.fields["bundles"]
+
+    def isExclusive(self):  # noqa: N802 - actual ObjC selector seam
+        return self.fields["exclusive"]
+
+    def isProcessRestoreEnabled(self):  # noqa: N802 - actual ObjC selector seam
+        return self.fields["restore"]
+
+    def isMuted(self):  # noqa: N802 - actual ObjC selector seam
+        return self.fields["mute"]
+
+    def setBundleIDs_(self, values):  # noqa: N802 - actual ObjC selector seam
+        self.fields["bundles"] = tuple(values)
+
+    def setExclusive_(self, value):  # noqa: N802 - actual ObjC selector seam
+        self.fields["exclusive"] = value
+
+    def setProcessRestoreEnabled_(self, value):  # noqa: N802 - actual ObjC selector seam
+        self.fields["restore"] = value
+
+    def setMuteBehavior_(self, value):  # noqa: N802 - actual ObjC selector seam
+        self.fields["mute"] = value
+
+    def isPrivate(self):  # noqa: N802 - actual ObjC selector seam
+        return self.fields["private"]
+
+    def isMono(self):  # noqa: N802 - actual ObjC selector seam
+        return self.fields["mono"]
+
+    def isMixdown(self):  # noqa: N802 - actual ObjC selector seam
+        return self.fields["mixdown"]
+
+    def deviceUID(self):  # noqa: N802 - actual ObjC selector seam
+        return self.fields["device"]
+
+    def stream(self):
+        return self.fields["stream"]
+
+
+class API:
+    def __init__(self):
+        self.description = Description()
+        self.calls = []
+        self.on_read = lambda: None
+        self.on_set = lambda: None
+
+    def read_description(self, tap):
+        self.calls.append(("read", tap))
+        self.on_read()
+        return self.description
+
+    def set_description(self, tap, description):
+        self.calls.append(("set", tap))
+        self.description = description
+        self.on_set()
+
+
+@pytest.fixture
+def rig(tmp_path):
+    api = API()
+    inventory = AudioAppInventory(
+        lambda: [AppObservation(APP, 111)], self_bundle_ids={HELPER}
+    )
+    inventory.refresh()
+    owner = HeadlessCaptureExecutor(
+        preferences_store=CapturePreferencesStore(tmp_path / "prefs.json"),
+        app_inventory=inventory,
+        routing_binding=CATapRoutingBinding(api, fixture_only=True),
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    handle = SimpleNamespace(tap_id=31, tap_uuid="fixture-tap", aggregate_id=71)
+    owner._recording = True
+    owner._session = object()
+    owner._capture_generation = 12
+    owner._aec_capture = SimpleNamespace(_handle=handle)
+    owner._tap_routing.bind_existing(
+        handle, lambda: getattr(owner._aec_capture, "_handle", None) is handle
+    )
+    yield SimpleNamespace(
+        api=api, inventory=inventory, owner=owner, runtime=runtime, handle=handle
+    )
+    owner._recording = False
+    owner._session = None
+    owner._aec_capture = None
+    owner.close_capture_controls()
+    runtime.shutdown()
+
+
+def update(rig, mode="include", bundles=(APP, STOPPED), revision=0):
+    return rig.runtime.dispatch(
+        command(
+            "capture_preferences_update",
+            changes={
+                "routing_mode": mode,
+                "include_bundle_ids": list(bundles),
+                "exclude_bundle_ids": [APP],
+            },
+            expected_revision=revision,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "mode,bundles,exclusive",
+    [
+        ("include", (APP, STOPPED), False),
+        ("exclude", tuple(sorted((SELF, HELPER, APP))), True),
+        ("all", tuple(sorted((SELF, HELPER))), True),
+        ("include", (), False),
+    ],
+)
+def test_owner_command_uses_same_tap_copy_and_retains_unavailable(
+    rig, mode, bundles, exclusive
+):
+    original = rig.api.description
+    original_fields = copy.deepcopy(original.fields)
+    response = update(rig, mode, () if not bundles else (APP, STOPPED))
+    assert response.ok
+    routing = response.payload["routing"]
+    assert routing["state"] == "unsupported" and routing["applied"] is None
+    assert routing["timing"]["availability"] == "unavailable"
+    binding = routing["binding"]
+    assert binding["state"] == "verified"
+    assert binding["evidence_kind"] == "injected-hal-fixture"
+    assert binding["bundle_ids"] == list(bundles)
+    assert binding["exclusive"] is exclusive
+    assert rig.api.calls == [("read", 31), ("set", 31), ("read", 31)]
+    assert rig.api.description is not original
+    assert original.fields == original_fields
+    for field in ("UUID", "private", "mixdown", "mono", "device", "stream", "unknown"):
+        assert rig.api.description.fields[field] == original_fields[field]
+    assert rig.owner._aec_capture._handle is rig.handle
+    assert rig.owner.current_operation_token is None
+    assert rig.runtime.lifecycle.active is None
+
+
+def test_production_default_does_not_load_framework_or_promote_fixture(
+    tmp_path, monkeypatch
+):
+    def forbidden(*_args):
+        pytest.fail("host loader called")
+
+    monkeypatch.setattr(ctypes.cdll, "LoadLibrary", forbidden)
+    owner = HeadlessCaptureExecutor(
+        preferences_store=CapturePreferencesStore(tmp_path / "p.json")
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    try:
+        response = runtime.dispatch(
+            command(
+                "capture_preferences_update",
+                changes={"routing_mode": "include"},
+                expected_revision=0,
+            )
+        )
+        assert response.ok
+        assert response.payload["routing"]["applied"] is None
+        assert response.payload["routing"]["binding"]["state"] == "unavailable"
+    finally:
+        owner.close_capture_controls()
+        runtime.shutdown()
+
+
+@pytest.mark.parametrize(
+    "change", ["uuid", "restore", "mute", "bundles", "private", "exception"]
+)
+def test_failed_readback_preserves_desired_and_never_applied(rig, change):
+    reads = [0]
+
+    def changed_read():
+        reads[0] += 1
+        if reads[0] == 2:
+            if change == "exception":
+                raise RuntimeError("injected property failure")
+            field, value = {
+                "uuid": ("UUID", "other"),
+                "restore": ("restore", False),
+                "mute": ("mute", 1),
+                "bundles": ("bundles", ()),
+                "private": ("private", False),
+            }[change]
+            rig.api.description.fields[field] = value
+
+    rig.api.on_read = changed_read
+    response = update(rig)
+    assert response.ok  # Persistence succeeded; binding did not.
+    assert response.payload["preferences"]["include_bundle_ids"] == [APP, STOPPED]
+    assert response.payload["routing"]["binding"]["state"] == "unavailable"
+    assert response.payload["routing"]["applied"] is None
+    assert (
+        rig.runtime.dispatch(command("capture_snapshot")).payload["routing"]["applied"]
+        is None
+    )
+
+
+@pytest.mark.parametrize("stage", ["initial_read", "setter", "readback"])
+@pytest.mark.parametrize(
+    "fence",
+    ["expire", "deadline", "resource", "session", "generation", "inventory", "close"],
+)
+def test_owner_fences_every_binding_boundary(rig, stage, fence):
+    def invalidate():
+        if fence == "expire":
+            rig.runtime.lifecycle.expire(
+                rig.runtime.lifecycle.active.token.operation_id
+            )
+        elif fence == "deadline":
+            deadline = rig.runtime.lifecycle.active.token.deadline
+            rig.owner._monotonic = lambda: deadline + 1
+        elif fence == "resource":
+            rig.owner._aec_capture._handle = object()
+        elif fence == "session":
+            rig.owner._session = object()
+        elif fence == "generation":
+            rig.owner._capture_generation += 1
+        elif fence == "inventory":
+            rig.inventory.invalidate()
+        else:
+            rig.owner._tap_routing.close()
+
+    reads = [0]
+
+    def on_read():
+        reads[0] += 1
+        if (stage == "initial_read" and reads[0] == 1) or (
+            stage == "readback" and reads[0] == 2
+        ):
+            invalidate()
+
+    rig.api.on_read = on_read
+    rig.api.on_set = invalidate if stage == "setter" else lambda: None
+    response = update(rig)
+    assert (
+        response.payload is None
+        or response.payload.get("routing", {}).get("applied") is None
+    )
+    assert rig.owner._tap_routing.diagnostic()["state"] == "unavailable"
+    assert len(rig.api.calls) == {"initial_read": 1, "setter": 2, "readback": 3}[stage]
+
+
+def test_observers_invalidate_without_query_then_owner_admission_coalesces(rig):
+    callbacks, cleanup, providers = [], [], []
+
+    def subscribe(callback):
+        callbacks.append(callback)
+        return lambda: cleanup.append(True)
+
+    def provider():
+        providers.append(True)
+        return strict_process_observations(ProcessAPI())
+
+    rig.inventory.close()
+    inventory = observed_inventory(
+        provider=provider,
+        process_subscribe=subscribe,
+        workspace_subscribe=subscribe,
+        on_change=rig.owner._tap_routing.request_refresh,
+        self_bundle_ids={HELPER},
+    )
+    rig.owner._app_inventory = inventory
+    inventory.start(refresh=False)
+    for callback in callbacks:
+        callback()
+        callback()
+    assert providers == [] and rig.api.calls == []
+    rig.owner._tap_routing.flush_requested()
+    pending = rig.owner._tap_routing._pending
+    assert pending.wait(2).ok
+    assert len(providers) == 1
+    assert len(rig.api.calls) == 3
+    rig.owner._tap_routing.flush_requested()
+    assert len(providers) == 1
+    inventory.close()
+    snapshot = inventory.snapshot()
+    for callback in callbacks:
+        callback()
+    assert inventory.snapshot() == snapshot
+    assert cleanup == [True, True]
+    assert len(providers) == 1
+
+
+class ProcessAPI:
+    PROP_PROCESS_IS_RUNNING_OUTPUT = 17
+
+    def get_audio_process_list(self, *, require_complete):
+        assert require_complete
+        return [1, 2]
+
+    def get_audio_process_pid(self, process):
+        return 100 + process
+
+    def get_audio_process_bundle_id(self, process):
+        return f"com.app.{process}"
+
+    def get_uint32_property(self, process, selector):
+        assert selector == 17
+        return None if process == 1 else 0
+
+
+def test_strict_process_identity_distinguishes_empty_failure_and_unknown_output():
+    api = ProcessAPI()
+    rows = strict_process_observations(api)
+    assert rows[0].output_active is None
+    assert rows[1].output_active is False
+    api.get_audio_process_list = lambda **_kw: []
+    assert strict_process_observations(api) == []
+
+    def failed(**_kw):
+        raise RuntimeError("property unavailable")
+
+    api.get_audio_process_list = failed
+    with pytest.raises(RoutingBindingUnavailableError):
+        strict_process_observations(api)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("tap_id", 0), ("tap_id", True), ("aggregate_id", None), ("tap_uuid", "")],
+)
+def test_borrowed_identity_rejects_unknown_without_resource_calls(field, value):
+    handle = SimpleNamespace(tap_id=31, tap_uuid="fixture-tap", aggregate_id=71)
+    setattr(handle, field, value)
+    with pytest.raises(RoutingBindingUnavailableError):
+        ExistingTapBinding.from_handle(handle)
+
+
+def test_native_low_level_functions_use_only_tdsc_with_fake_library(monkeypatch):
+    # Replace library loader BEFORE evaluating the actual _coreaudio module.
+    class Function:
+        def __init__(self, callback=lambda *_args: 0):
+            self.callback = callback
+
+        def __call__(self, *args):
+            return self.callback(*args)
+
+    class Library:
+        def __init__(self):
+            self.functions = {}
+
+        def __getattr__(self, name):
+            return self.functions.setdefault(name, Function())
+
+    ca, cf = Library(), Library()
+    monkeypatch.setattr(ctypes.c_void_p, "in_dll", lambda *_args: ctypes.c_void_p())
+    monkeypatch.setattr(ctypes.util, "find_library", lambda name: name)
+    monkeypatch.setattr(
+        ctypes.cdll, "LoadLibrary", lambda name: ca if name == "CoreAudio" else cf
+    )
+    spec = importlib.util.spec_from_file_location(
+        "injected_coreaudio", Path(__file__).parents[1] / "scarecrow/_coreaudio.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    calls = []
+
+    def get_data(object_id, prop, _qual_size, _qual, size, data):
+        address = prop._obj
+        calls.append(("get", object_id, address.mSelector, size._obj.value))
+        data._obj.value = 12345
+        return 0
+
+    def set_data(object_id, prop, _qual_size, _qual, size, data):
+        calls.append(("set", object_id, prop._obj.mSelector, size, data._obj.value))
+        return 0
+
+    ca.functions["AudioObjectGetPropertyData"].callback = get_data
+    ca.functions["AudioObjectSetPropertyData"].callback = set_data
+    assert module.get_tap_description_pointer(31) == 12345
+    module.set_tap_description_pointer(31, 12345)
+    assert [item[:3] for item in calls] == [
+        ("get", 31, int.from_bytes(b"tdsc", "big")),
+        ("set", 31, int.from_bytes(b"tdsc", "big")),
+    ]
+    assert calls[0][3] == calls[1][3] == ctypes.sizeof(ctypes.c_void_p())
+    ca.functions["AudioObjectGetPropertyDataSize"].callback = lambda *_args: 1
+    assert module.get_audio_process_list() == []
+    with pytest.raises(RuntimeError):
+        module.get_audio_process_list(require_complete=True)
+    ca.functions["AudioObjectSetPropertyData"].callback = lambda *_args: 1
+    with pytest.raises(RuntimeError):
+        module.set_tap_description_pointer(31, 12345)
+
+    def size_value(value):
+        def callback(_id, _prop, _qual_size, _qual, out_size):
+            out_size._obj.value = value
+            return 0
+
+        return callback
+
+    for invalid_size in (1, 513 * ctypes.sizeof(ctypes.c_uint32)):
+        ca.functions["AudioObjectGetPropertyDataSize"].callback = size_value(
+            invalid_size
+        )
+        with pytest.raises(RuntimeError):
+            module.get_audio_process_list(require_complete=True)
+    ca.functions["AudioObjectGetPropertyDataSize"].callback = size_value(0)
+    ca.functions["AudioObjectGetPropertyData"].callback = lambda *_args: 0
+    assert module.get_audio_process_list(require_complete=True) == []
+    ca.functions["AudioObjectGetPropertyData"].callback = lambda *_args: 1
+    with pytest.raises(RuntimeError):
+        module.get_audio_process_list(require_complete=True)
+
+
+def test_lazy_native_api_uses_injected_objc_and_property_symbols(monkeypatch):
+    calls = []
+    description = Description()
+    fake = SimpleNamespace(
+        get_tap_description_pointer=lambda tap: calls.append(("get", tap)) or 12,
+        set_tap_description_pointer=lambda tap, ptr: calls.append(("set", tap, ptr)),
+    )
+    import scarecrow
+
+    monkeypatch.setattr(scarecrow, "_coreaudio", fake, raising=False)
+    monkeypatch.setitem(sys.modules, "scarecrow._coreaudio", fake)
+    monkeypatch.setitem(
+        sys.modules,
+        "objc",
+        SimpleNamespace(
+            objc_object=lambda **kw: description if kw == {"c_void_p": 12} else None,
+            pyobjc_id=lambda obj: 12 if obj is description else None,
+        ),
+    )
+    api = LazyCoreAudioTapAPI()
+    assert api.read_description(31) is description
+    api.set_description(31, description)
+    assert calls == [("get", 31), ("set", 31, 12)]
+
+
+@pytest.mark.parametrize("change", ["inventory", "recording", "session", "resource"])
+def test_previous_fixture_diagnostic_reconciles_after_source_change(rig, change):
+    assert update(rig).payload["routing"]["binding"]["state"] == "verified"
+    if change == "inventory":
+        rig.inventory.invalidate()
+    elif change == "recording":
+        rig.owner._recording = False
+    elif change == "session":
+        rig.owner._session = object()
+    else:
+        rig.owner._aec_capture._handle = object()
+    response = rig.runtime.dispatch(command("capture_snapshot"))
+    assert response.ok
+    assert response.payload["routing"]["binding"]["state"] == "unavailable"
+    assert response.payload["routing"]["applied"] is None
+
+
+def test_late_expired_setter_never_verifies_or_overlaps_new_configuration(rig):
+    entered, release = Event(), Event()
+
+    def held():
+        entered.set()
+        assert release.wait(2)
+
+    rig.api.on_set = held
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(update, rig)
+        try:
+            assert entered.wait(2)
+            operation = rig.runtime.lifecycle.active.token.operation_id
+            assert rig.runtime.lifecycle.expire(operation)
+            assert (
+                rig.owner._tap_routing.reconcile(
+                    None, rig.owner._preferences_store.snapshot()
+                )["state"]
+                == "unavailable"
+            )
+            assert len(rig.api.calls) == 2
+        finally:
+            release.set()
+        assert not pending.result(2).ok
+    assert len(rig.api.calls) == 2
+    assert rig.owner._tap_routing.diagnostic()["state"] == "unavailable"
+    rig.api.on_set = lambda: None
+    assert (
+        update(rig, mode="exclude", revision=1).payload["routing"]["binding"]["state"]
+        == "verified"
+    )
+
+
+def test_busy_admission_keeps_observation_pending_for_next_poll(rig, monkeypatch):
+    controller = rig.owner._tap_routing
+    controller.request_refresh()
+    real_dispatch = rig.runtime.dispatch_capture_operation
+
+    class BusyHandle:
+        done = True
+
+    def busy(*_args, **kwargs):
+        kwargs["on_complete"](SimpleNamespace(ok=False, error_code="busy"))
+        return BusyHandle()
+
+    monkeypatch.setattr(rig.runtime, "dispatch_capture_operation", busy)
+    controller.flush_requested()
+    assert controller._consumed < controller._requested
+    monkeypatch.setattr(rig.runtime, "dispatch_capture_operation", real_dispatch)
+    controller.flush_requested()
+    assert controller._pending.wait(2).ok
+    assert len(rig.api.calls) == 3
+    assert controller._consumed == controller._requested
+
+
+@pytest.mark.parametrize("problem", ["duplicate", "invalid_object", "missing_identity"])
+def test_strict_incomplete_process_observation_has_no_snapshot_fallback(problem):
+    api = ProcessAPI()
+    if problem == "duplicate":
+        api.get_audio_process_pid = lambda _process: 101
+    elif problem == "invalid_object":
+        api.get_audio_process_list = lambda **_kw: [True]
+    else:
+        api.get_audio_process_bundle_id = lambda _process: None
+    with pytest.raises(RoutingBindingUnavailableError):
+        strict_process_observations(api)
+
+
+def test_fixture_flag_cannot_enable_default_real_framework_bindings(rig, monkeypatch):
+    def forbidden(*_args):
+        pytest.fail("unqualified native loader or property call")
+
+    monkeypatch.setattr(ctypes.cdll, "LoadLibrary", forbidden)
+    for api in (None, LazyCoreAudioTapAPI()):
+        adapter = CATapRoutingBinding(api, fixture_only=True)
+        assert adapter.fixture_only is False
+        rig.owner._tap_routing.adapter = adapter
+        response = update(
+            rig, revision=rig.owner._preferences_store.snapshot().revision
+        )
+        assert response.ok
+        assert response.payload["routing"]["binding"]["state"] == "unavailable"
+        rig.owner._tap_routing.request_refresh()
+        rig.owner._tap_routing.flush_requested()
+        assert rig.owner._tap_routing._pending is None
+    assert rig.api.calls == []

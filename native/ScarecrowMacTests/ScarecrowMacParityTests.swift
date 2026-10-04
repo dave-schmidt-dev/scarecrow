@@ -27,21 +27,38 @@ final class ScarecrowMacParityTests: XCTestCase {
             micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
             inputDevices: [.init(id: 4, name: "Studio Mic")], activeInputID: 4))
 
+        let completed = expectation(description: "five legacy audio commands acknowledged")
+        completed.expectedFulfillmentCount = 5
+        bridge.onCommandCompleted = { name, _ in
+            if ["switch_input", "mute", "gain", "flush"].contains(name) { completed.fulfill() }
+        }
+        defer { bridge.onCommandCompleted = nil }
         model.switchInput(to: 4)
         model.setMuted(source: "mic", muted: true)
         model.setMuted(source: "sys", muted: true)
         model.setGain(source: "mic", preset: "high")
         model.flush()
-        try await Task.sleep(for: .milliseconds(40))
+        await fulfillment(of: [completed], timeout: 2)
 
         XCTAssertTrue(model.supportsAudioControls)
         XCTAssertEqual(model.inputDevices, [.init(id: 4, name: "Studio Mic")])
         XCTAssertEqual(model.selectedInputID, 4)
-        XCTAssertTrue(model.micMuted)
-        XCTAssertTrue(model.systemMuted)
-        XCTAssertEqual(model.micGain, "high")
-        XCTAssertTrue(bridge.commands.contains { $0.0 == "switch_input" && $0.1["device_id"] == "4" })
-        XCTAssertTrue(bridge.commands.contains { $0.0 == "flush" })
+        // Legacy acknowledgments confirm dispatch, not measured applied state.
+        XCTAssertFalse(model.micMuted)
+        XCTAssertFalse(model.systemMuted)
+        XCTAssertEqual(model.micGain, "normal")
+        XCTAssertEqual(model.pendingMicMute, true)
+        XCTAssertEqual(model.pendingSystemMute, true)
+        XCTAssertNil(model.captureSnapshot)
+        let audioCommands = bridge.commands.filter { ["switch_input", "mute", "gain", "flush"].contains($0.0) }
+        XCTAssertEqual(audioCommands.count, 5)
+        XCTAssertEqual(audioCommands.filter { $0.0 == "switch_input" }.map { $0.1 }, [["device_id": "4"]])
+        XCTAssertEqual(audioCommands.filter { $0.0 == "mute" && $0.1["source"] == "mic" }.map { $0.1 },
+                       [["source": "mic", "muted": "true"]])
+        XCTAssertEqual(audioCommands.filter { $0.0 == "mute" && $0.1["source"] == "sys" }.map { $0.1 },
+                       [["source": "sys", "muted": "true"]])
+        XCTAssertEqual(audioCommands.filter { $0.0 == "gain" }.map { $0.1 }, [["source": "mic", "preset": "high"]])
+        XCTAssertEqual(audioCommands.filter { $0.0 == "flush" }.map { $0.1 }, [[:]])
     }
 
     func testUnsupportedCapabilitiesAndProcessingProgressAreTruthful() {
@@ -481,6 +498,7 @@ private final class ParityBridge: ScarecrowBridgeServing {
     var commands: [(String, [String: String])] = []
     var decisions: [(ScarecrowBridgeDecisionRequest, String, Bool, String?)] = []
     var error: Error?
+    var onCommandCompleted: ((String, [String: String]) -> Void)?
     private(set) var disconnectCount = 0
 
     func connect() async {}
@@ -489,6 +507,7 @@ private final class ParityBridge: ScarecrowBridgeServing {
     func send(command: String, payload: [String: String]) async throws {
         commands.append((command, payload))
         if let error { throw error }
+        onCommandCompleted?(command, payload)
     }
     func sendDecision(_ request: ScarecrowBridgeDecisionRequest, value: String, accepted: Bool, note: String?) async throws {
         decisions.append((request, value, accepted, note))

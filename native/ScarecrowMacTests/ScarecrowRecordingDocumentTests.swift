@@ -189,13 +189,16 @@ final class ScarecrowRecordingDocumentTests: XCTestCase {
             let bridge = MockDocumentBridge()
             bridge.timeoutCommands = [command]
             let action = command == "recording_edit" ? "edit" : "undo"
+            let intent = command == "recording_edit"
+                ? try ScarecrowRecordingIntent.edit([], revision: 0, source: "sha")
+                : try ScarecrowRecordingIntent.undo(revision: 0, source: "sha")
             bridge.commandResponses["recording_document"] = .init(
                 requestID: "read", command: "recording_document", ok: true,
                 state: "idle", payload: [
                     "session_id": "session", "source_sha256": "sha", "revision": 1,
                     "receipts": [["session_id": "session", "source_sha256": "sha",
                                   "mutation_id": "same-mutation", "revision": 1,
-                                  "action": action, "ok": true, "timestamp": 1700001000.0]],
+                                  "action": action, "request_digest": intent, "ok": true, "timestamp": 1700001000.0]],
                 ])
             let client = ScarecrowRecordingDocumentClient(bridge: bridge,
                 recordingsDirectory: FileManager.default.temporaryDirectory)
@@ -313,6 +316,141 @@ final class ScarecrowRecordingDocumentTests: XCTestCase {
         XCTAssertEqual(doc.history.count, 1)
         XCTAssertEqual(doc.history[0].mutationID, "mut_1")
         XCTAssertEqual(doc.history[0].action, "edit")
+    }
+
+    @MainActor
+    func testCompatibilityMarkerSurvivesClientAggregationAndDisablesMutations() async throws {
+        let bridge = MockDocumentBridge()
+        let marker = "correction-state-unavailable: unsupported document schema 3; history incomplete; unverified imported recording"
+        bridge.commandResponses["recording_document"] = ScarecrowRecordingDocumentResponse(
+            requestID: "synthetic", command: "recording_document", ok: true, state: "idle",
+            payload: ["session_id": "synthetic", "source_sha256": "sha", "revision": 7,
+                "is_read_only": true, "conflict_reason": marker,
+                "entries": [["entry_id": "raw", "line_index": 0, "source_digest": "digest",
+                    "text": "Immutable original", "original_text": "Immutable original"]],
+                "summary_available": true, "summary_chunks": ["Original summary"]])
+        let client = ScarecrowRecordingDocumentClient(bridge: bridge,
+            recordingsDirectory: URL(fileURLWithPath: "/synthetic"))
+        let doc = try await client.loadDocument(sessionID: "synthetic")
+        XCTAssertFalse(doc.correctionStateAvailable)
+        XCTAssertFalse(doc.historyComplete)
+        XCTAssertTrue(doc.isReadOnly)
+        XCTAssertEqual(doc.entries.first?.text, "Immutable original")
+        XCTAssertEqual(doc.summaryText, "Original summary")
+        XCTAssertFalse(doc.hasConflict)
+        XCTAssertEqual(ScarecrowRecordingDetailView.protectionReason(doc), marker)
+        XCTAssertEqual(doc.correctedText, "")
+        var mutations = 0
+        let model = ScarecrowRecordingDetailViewModel(load: { _ in doc },
+            edit: { _, _, _, _, _ in mutations += 1; throw ScarecrowBridgeClientError.invalidFrame },
+            undo: { _, _, _ in mutations += 1; throw ScarecrowBridgeClientError.invalidFrame })
+        let row = ScarecrowMacRecordingRow(id: "synthetic", canonicalDirectoryName: "synthetic",
+            recordedAt: Date(timeIntervalSince1970: 0), source: .local, byteCount: 120,
+            location: .mac, transferBadge: nil, enabledActions: [],
+            audioURL: URL(fileURLWithPath: "/synthetic/audio.wav"), processingState: .complete)
+        await model.select(row)
+        XCTAssertFalse(model.canEdit)
+        XCTAssertFalse(model.canExport)
+        XCTAssertFalse(model.canRetrySave)
+        model.setText("Never apply", entry: try XCTUnwrap(doc.entries.first))
+        model.setNote("Never add")
+        await model.save()
+        await model.undo()
+        XCTAssertFalse(model.hasDraft)
+        XCTAssertEqual(mutations, 0)
+
+        // A pending save must also lose its retry action after compatibility reload.
+        let editable = ScarecrowRecordingDocument(sessionID: "synthetic", sourceSHA256: "sha",
+            revision: 7, entries: doc.entries)
+        var compatibilityReload = false
+        let pending = ScarecrowRecordingDetailViewModel(load: { _ in compatibilityReload ? doc : editable },
+            edit: { _, _, _, _, _ in mutations += 1; throw ScarecrowBridgeClientError.invalidFrame },
+            undo: { _, _, _ in mutations += 1; throw ScarecrowBridgeClientError.invalidFrame })
+        await pending.select(row)
+        pending.setText("Retained draft", entry: try XCTUnwrap(doc.entries.first))
+        await pending.save()
+        XCTAssertTrue(pending.canRetrySave)
+        compatibilityReload = true
+        await pending.select(row)
+        XCTAssertTrue(pending.hasDraft)
+        XCTAssertFalse(pending.canRetrySave)
+        await pending.retrySave()
+        XCTAssertEqual(mutations, 1)
+    }
+
+    @MainActor
+    func testUnknownHistoryWireVersionIsIncompleteReadOnly() async throws {
+        let rows: [[String: Any]] = [
+            ["entry_id": "edited", "line_index": 0, "source_digest": "a", "text": "Correction",
+             "original_text": "Original", "is_modified": true, "speaker": "Effective speaker"],
+            ["entry_id": "deleted", "line_index": 1, "source_digest": "b", "text": "Deleted correction",
+             "original_text": "Deleted original", "is_deleted": true, "tag": "TASK", "annotation_id": "effective"],
+            ["entry_id": "added", "line_index": -1, "source_digest": "", "text": "Addition",
+             "original_text": "", "is_sidecar_addition": true],
+            ["entry_id": "unproven", "line_index": 2, "source_digest": "c", "text": "Unproven correction"]]
+        XCTAssertEqual(ScarecrowRecordingEntry.fromDictionary(rows[3])?.originalText, "Unproven correction")
+        let protection = "correction-state-unavailable: prior marker; unverified imported recording"
+        var payload: [String: Any] = ["session_id": "synthetic", "source_sha256": "sha",
+            "revision": 7, "has_conflict": false, "is_read_only": false, "has_more": false,
+            "entries": rows, "history": [], "receipts": [], "retained_corrections": [],
+            "summary_chunks": ["Original summary"], "summary_available": true]
+        let supported = try XCTUnwrap(ScarecrowRecordingDocument.fromPayload(payload))
+        XCTAssertEqual(supported.entries.map(\.text), rows.map { $0["text"] as! String })
+        XCTAssertTrue(supported.entries[0].isModified)
+        XCTAssertTrue(supported.entries[1].isDeleted)
+        XCTAssertTrue(supported.entries[2].isSidecarAddition)
+        XCTAssertEqual(supported.entries[0].speaker, "Effective speaker")
+        XCTAssertTrue(supported.historyComplete)
+        payload["conflict_reason"] = protection
+        for entryVersion in [false, true] {
+            payload["history_version"] = entryVersion ? 1 : 3
+            payload["history"] = entryVersion ? [["version": 2, "opaque": "future"]] : []
+            let doc = try XCTUnwrap(ScarecrowRecordingDocument.fromPayload(payload))
+            XCTAssertTrue(doc.isReadOnly)
+            XCTAssertFalse(doc.historyComplete)
+            XCTAssertEqual(doc.history, [])
+            XCTAssertEqual(doc.entries.map(\.text), ["Original", "Deleted original"])
+            XCTAssertTrue(doc.entries.allSatisfy { !$0.isModified && !$0.isDeleted && !$0.isSidecarAddition })
+            XCTAssertTrue(doc.entries.allSatisfy { $0.speaker == nil && $0.annotationID == nil && $0.tag == nil })
+            XCTAssertEqual(doc.correctedText, "")
+            XCTAssertFalse(doc.hasConflict)
+            let banner = try XCTUnwrap(ScarecrowRecordingDetailView.protectionReason(doc))
+            XCTAssertTrue(banner.hasPrefix(protection))
+            XCTAssertTrue(banner.contains("original source unavailable"))
+        }
+        payload["conflict_reason"] = "unverified imported recording"
+        let protected = try XCTUnwrap(ScarecrowRecordingDocument.fromPayload(payload))
+        XCTAssertTrue(protected.conflictReason?.hasSuffix("unverified imported recording") == true)
+        payload["conflict_reason"] = protection
+        // Both pages carry the same history envelope; filtering must not alter cursors/reasons.
+        payload["history_version"] = 3; payload["history"] = []
+        payload["entries"] = Array(rows.prefix(2)); payload["has_more"] = true; payload["next_cursor"] = 2
+        let bridge = MockDocumentBridge()
+        let first = ScarecrowRecordingDocumentResponse(requestID: "first", command: "recording_document", ok: true, state: "idle", payload: payload)
+        payload["entries"] = Array(rows.suffix(2)); payload["has_more"] = false; payload["next_cursor"] = NSNull()
+        payload["summary_chunks"] = []
+        bridge.multiResponses["recording_document"] = [first, .init(requestID: "last", command: "recording_document", ok: true, state: "idle", payload: payload)]
+        let client = ScarecrowRecordingDocumentClient(bridge: bridge, recordingsDirectory: URL(fileURLWithPath: "/synthetic"))
+        let aggregated = try await client.loadDocument(sessionID: "synthetic")
+        XCTAssertEqual(aggregated.entries.map(\.text), ["Original", "Deleted original"])
+        XCTAssertEqual(aggregated.summaryText, "Original summary")
+        XCTAssertEqual(bridge.sentCommands.count, 2)
+        let model = ScarecrowRecordingDetailViewModel(load: { _ in aggregated },
+            edit: { _, _, _, _, _ in XCTFail("Unexpected edit"); throw ScarecrowBridgeClientError.invalidFrame },
+            undo: { _, _, _ in XCTFail("Unexpected undo"); throw ScarecrowBridgeClientError.invalidFrame })
+        let row = ScarecrowMacRecordingRow(id: "synthetic", canonicalDirectoryName: "synthetic",
+            recordedAt: Date(), source: .local, byteCount: 0, location: .mac, transferBadge: nil,
+            enabledActions: [], audioURL: URL(fileURLWithPath: "/synthetic/audio.wav"), processingState: .complete)
+        await model.select(row)
+        XCTAssertFalse(model.canEdit); XCTAssertFalse(model.canExport); XCTAssertFalse(model.canRetrySave)
+        model.setText("Never apply", entry: aggregated.entries[0]); model.setNote("Never add")
+        await model.save(); await model.undo(); await model.retrySave()
+        XCTAssertFalse(model.hasDraft)
+        XCTAssertThrowsError(try model.exportText(to: URL(fileURLWithPath: "/synthetic/forbidden.txt")))
+        payload["history_version"] = true
+        XCTAssertNil(ScarecrowRecordingDocument.fromPayload(payload))
+        payload["history_version"] = "2"
+        XCTAssertNil(ScarecrowRecordingDocument.fromPayload(payload))
     }
 
     func testMutationReceiptDecoding() throws {
@@ -558,6 +696,8 @@ final class ScarecrowRecordingDocumentTests: XCTestCase {
                 "revision": 1,
                 "source_sha256": "sha_expected",
                 "action": "edit",
+                "request_digest": try ScarecrowRecordingIntent.edit([
+                    .init(entryID: "e0", expectedDigest: "d0", text: "New text")], revision: 0, source: "sha_expected"),
             ]
         )
         bridge.commandResponses["recording_undo"] = ScarecrowRecordingDocumentResponse(
@@ -571,6 +711,7 @@ final class ScarecrowRecordingDocumentTests: XCTestCase {
                 "revision": 2,
                 "source_sha256": "sha_expected",
                 "action": "undo",
+                "request_digest": try ScarecrowRecordingIntent.undo(revision: 1, source: "sha_expected"),
             ]
         )
 

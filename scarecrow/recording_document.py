@@ -15,13 +15,14 @@ from .runtime_protocol import (
     budget_document_response_payload as budget_document_response_payload,
 )
 
-DOCUMENT_VERSION = 1
+DOCUMENT_VERSION = 2
 RECORDING_DOCUMENT_FILENAME = "recording_document.json"
 RECORDING_DOCUMENT_LOCK_FILENAME = ".recording_document.lock"
 
 MAX_DOCUMENT_BYTES = 10 * 1024 * 1024  # 10 MiB hard ceiling
 MAX_ENTRY_TEXT_BYTES = 64 * 1024  # 64 KiB single entry budget
-MAX_HISTORY_ENTRIES = 500  # bounded history retention
+MAX_HISTORY_ENTRIES = 100  # most recent human operations; byte budget wins
+MAX_HISTORY_BYTES = 2 * 1024 * 1024
 MAX_MUTATION_RECEIPTS = 256  # bounded client receipt reconciliation
 DEFAULT_PAGE_BYTES = 120_000  # conservative byte budget under 256 KiB frame cap
 MAX_FRAME_BYTES = 256 * 1024  # 256 KiB frame cap
@@ -34,6 +35,8 @@ class DocumentAction(StrEnum):
     UNDO = "undo"
     NOTE = "note"
     TASK = "task"
+    ASSIGN_VOICE = "assign_voice"
+    SELECT_SUMMARY = "select_summary"
 
 
 class RecordingDocumentError(Exception):
@@ -70,6 +73,15 @@ class DocumentValidationError(RecordingDocumentError):
 
 class DocumentReadOnlyError(RecordingDocumentError):
     """Mutation attempted on an uneditable or read-only recording."""
+
+
+class DocumentUnsupportedVersionError(RecordingDocumentError):
+    """Validated envelope whose correction/history semantics are unavailable."""
+
+    def __init__(self, revision: int, source_sha256: str, reason: str) -> None:
+        super().__init__(reason)
+        self.revision = revision
+        self.source_sha256 = source_sha256
 
 
 def compute_digest(content: str | bytes) -> str:
@@ -180,6 +192,13 @@ def validate_corrections(corrections: object) -> None:
     if not isinstance(corrections, dict):
         raise DocumentCorruptError("corrections must be an object")
     for entry_id, corr in corrections.items():
+        from .recording_document_projection import METADATA_KEYS
+
+        if entry_id in METADATA_KEYS:
+            from .recording_document_projection import validate_projection_metadata
+
+            validate_projection_metadata(entry_id, corr)
+            continue
         if not isinstance(entry_id, str) or not entry_id:
             raise DocumentCorruptError("invalid correction identity")
         try:
@@ -226,86 +245,9 @@ def parse_sidecar_data(
     Immutable source hashes and anchors establish identity across directory renames.
     """
     del expected_session_id
-    try:
-        data = json.loads(raw_sidecar.decode("utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise DocumentCorruptError("malformed recording document sidecar") from exc
+    from .recording_document_history import parse_history_document
 
-    if not isinstance(data, dict):
-        raise DocumentCorruptError("sidecar root must be a JSON object")
-    if type(data.get("version")) is not int or data.get("version") != DOCUMENT_VERSION:
-        raise DocumentCorruptError(
-            f"unsupported recording document version: {data.get('version')}"
-        )
-
-    if (
-        "revision" not in data
-        or type(data["revision"]) is not int
-        or data["revision"] < 0
-    ):
-        raise DocumentCorruptError("sidecar revision must be a non-negative integer")
-    if "source_sha256" not in data or not isinstance(data["source_sha256"], str):
-        raise DocumentCorruptError("sidecar source_sha256 must be a string")
-    if "corrections" in data and not isinstance(data["corrections"], dict):
-        raise DocumentCorruptError("sidecar corrections must be a dictionary")
-    if "history" in data and not isinstance(data["history"], list):
-        raise DocumentCorruptError("sidecar history must be a list")
-    if "receipts" in data and not isinstance(data["receipts"], list):
-        raise DocumentCorruptError("sidecar receipts must be a list")
-
-    # The directory is a current address, not durable identity. Anchors below
-    # bind portable sidecars to the immutable transcript across directory renames.
-    if not isinstance(data.get("session_id"), str):
-        raise DocumentCorruptError("sidecar session address must be a string")
-    revision = data["revision"]
-    source_sha256 = data["source_sha256"]
-    if len(source_sha256) != 64 or any(
-        c not in "0123456789abcdef" for c in source_sha256
-    ):
-        raise DocumentCorruptError("invalid source digest")
-    corrections = data.get("corrections", {})
-    validate_corrections(corrections)
-    if (
-        len(data.get("history", [])) > MAX_HISTORY_ENTRIES
-        or len(data.get("receipts", [])) > MAX_MUTATION_RECEIPTS
-    ):
-        raise DocumentCorruptError("sidecar exceeds history or receipt capacity")
-
-    history: list[HistoryEntry] = []
-    for h_idx, h_raw in enumerate(data.get("history", [])):
-        if (
-            not isinstance(h_raw, dict)
-            or "revision" not in h_raw
-            or "mutation_id" not in h_raw
-        ):
-            raise DocumentCorruptError(f"malformed history entry at index {h_idx}")
-        try:
-            history.append(HistoryEntry.from_dict(h_raw))
-        except Exception as exc:
-            raise DocumentCorruptError(
-                f"invalid history entry at index {h_idx}: {exc}"
-            ) from exc
-
-    receipts: list[MutationReceipt] = []
-    for r_idx, r_raw in enumerate(data.get("receipts", [])):
-        if not isinstance(r_raw, dict) or "mutation_id" not in r_raw:
-            raise DocumentCorruptError(f"malformed receipt entry at index {r_idx}")
-        try:
-            receipts.append(MutationReceipt.from_dict(r_raw))
-        except Exception as exc:
-            raise DocumentCorruptError(
-                f"invalid receipt entry at index {r_idx}: {exc}"
-            ) from exc
-
-    if [h.revision for h in history] != list(range(1, revision + 1)):
-        raise DocumentCorruptError("history revisions do not match document revision")
-    if len({h.mutation_id for h in history}) != len(history):
-        raise DocumentCorruptError("duplicate history mutation identity")
-    if len({r.mutation_id for r in receipts}) != len(receipts):
-        raise DocumentCorruptError("duplicate mutation receipt")
-    if any(r.revision > revision or r.source_sha256 != source_sha256 for r in receipts):
-        raise DocumentCorruptError("receipt identity conflicts with sidecar")
-    return revision, source_sha256, corrections, history, receipts
+    return parse_history_document(raw_sidecar)
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,6 +269,10 @@ class RecordingEntry:
     is_modified: bool = False
     is_deleted: bool = False
     is_sidecar_addition: bool = False
+    run_id: str | None = None
+    segment_id: str = "unknown"
+    cluster_label: str | None = None
+    membership_proven: bool = False
 
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -342,6 +288,12 @@ class RecordingEntry:
             "is_modified": self.is_modified,
             "is_deleted": self.is_deleted,
         }
+        payload.update(
+            run_id=self.run_id,
+            segment_id=self.segment_id,
+            cluster_label=self.cluster_label,
+            membership_proven=self.membership_proven,
+        )
         if self.speaker is not None:
             payload["speaker"] = self.speaker
         if self.annotation_id is not None:
@@ -374,6 +326,10 @@ class RecordingEntry:
                 "is_modified": bool,
                 "is_deleted": bool,
                 "is_sidecar_addition": bool,
+                "run_id": str,
+                "segment_id": str,
+                "cluster_label": str,
+                "membership_proven": bool,
             },
         )
         return cls(
@@ -492,7 +448,12 @@ class HistoryEntry:
         )
         if data["revision"] <= 0 or not data["mutation_id"]:
             raise DocumentValidationError("invalid history identity")
-        validate_corrections(data["details"].get("snapshot"))
+        if "snapshot" in data["details"]:
+            validate_corrections(data["details"]["snapshot"])
+        else:
+            from .recording_document_history import validate_delta
+
+            validate_delta(data["details"].get("delta"))
         return cls(
             **{
                 key: value
@@ -513,6 +474,7 @@ class MutationReceipt:
     ok: bool = True
     error: str | None = None
     session_id: str = ""
+    request_digest: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         res: dict[str, object] = {
@@ -523,6 +485,8 @@ class MutationReceipt:
             "timestamp": self.timestamp,
             "ok": self.ok,
         }
+        if self.request_digest is not None:
+            res["request_digest"] = self.request_digest
         if self.error:
             res["error"] = self.error
         return res
@@ -538,7 +502,7 @@ class MutationReceipt:
                 "timestamp": float,
                 "ok": bool,
             },
-            {"error": str, "session_id": str},
+            {"error": str, "session_id": str, "request_digest": str},
         )
         if data["revision"] <= 0 or not data["mutation_id"]:
             raise DocumentValidationError("invalid receipt identity")
@@ -636,9 +600,47 @@ class RecordingDocument:
     summary_text: str | None = None
     is_read_only: bool = False
     retained_corrections: dict[str, dict[str, object]] = field(default_factory=dict)
+    base_revision: int = 0
+    history_checkpoint: dict[str, dict[str, object]] = field(default_factory=dict)
+    horizon_shortened: bool = False
+    machine_revision: int = 0
+    machine_state: dict[str, object] = field(default_factory=dict)
+    voice_base: dict = field(default_factory=dict)
+    voice_evidence: dict = field(default_factory=dict)
+    voice_assignments: dict = field(default_factory=dict)
+    entry_voice_overrides: dict = field(default_factory=dict)
+    summary_selection: dict = field(default_factory=dict)
+
+    def history_metadata(self) -> dict[str, object]:
+        """Versioned bounded undo horizon; checkpoint/delta bytes stay local."""
+        from .recording_document_history import history_bytes
+
+        return {
+            "version": 2,
+            "base_revision": self.base_revision,
+            "earliest_undoable_revision": self.base_revision,
+            "retained_count": len(self.history),
+            "retained_bytes": history_bytes(self.history),
+            "horizon_shortened": self.horizon_shortened,
+            "older_history_compacted": self.base_revision > 0,
+        }
+
+    @property
+    def correction_state_available(self) -> bool:
+        """False when opaque overlay/history bytes cannot be interpreted."""
+        return not (self.conflict_reason or "").startswith(
+            "correction-state-unavailable:"
+        )
+
+    @property
+    def history_complete(self) -> bool:
+        """Unknown history is never presented as an empty complete audit."""
+        return self.correction_state_available
 
     def get_corrected_transcript_text(self) -> str:
         """Export non-deleted entries as clean corrected text."""
+        if not self.correction_state_available:
+            raise DocumentReadOnlyError("correction state unavailable; raw text only")
         if self.has_conflict:
             raise DocumentSourceConflictError(
                 f"cannot export transcript with source hash conflict: "
@@ -664,7 +666,24 @@ class RecordingDocument:
 
     def to_summary_dict(self) -> dict[str, object]:
         """Compact presentation summary of the document."""
+        from .recording_document_projection import project_recording_document
+
+        metadata = {}
+        if self.correction_state_available and not self.has_conflict:
+            projection = project_recording_document(self)
+            metadata = {
+                key: projection[key]
+                for key in (
+                    "projection_digest",
+                    "mapping_digest",
+                    "input_digest",
+                    "selected_summary_version_id",
+                    "selected_summary_input_digest",
+                    "selected_summary_stale",
+                )
+            }
         return {
+            **metadata,
             "session_id": self.session_id,
             "source_sha256": self.source_sha256,
             "revision": self.revision,
@@ -674,6 +693,13 @@ class RecordingDocument:
             "entry_count": len(self.entries),
             "history_count": len(self.history),
             "summary_available": self.summary_text is not None,
+            "correction_state_available": self.correction_state_available,
+            "history_complete": self.history_complete,
+            **(
+                {"history_version": 2, "history_metadata": self.history_metadata()}
+                if self.correction_state_available
+                else {"history_version": 1}
+            ),
         }
 
 

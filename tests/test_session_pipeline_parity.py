@@ -8,6 +8,17 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
+from scarecrow.summary_review import SummaryReviewOutcome
+
+
+def _summary(root):
+    path = root / "summary.md"
+    path.write_text("## Summary\nSynthetic original.\n")
+    return path
+
+
 # ---------------------------------------------------------------------------
 # Parity: live (post_exit_cleanup) and reprocess (_cmd_reprocess) must run
 # the SAME steps in the SAME relative order, modulo the two documented forks
@@ -41,42 +52,47 @@ def _live_step_order(tmp_path: Path) -> list[str]:
     app._sys_audio_enabled = False
 
     with (
-        patch.object(
-            real_session,
-            "compress_audio_segment",
-            side_effect=lambda seg: calls.append("compress") or None,
+        patch(
+            "scarecrow.legacy_summary.pipeline.compress_legacy_audio",
+            side_effect=lambda *_a: calls.append("compress") or None,
         ),
         patch(
             "scarecrow.diarizer.diarize_session",
-            side_effect=lambda *a, **kw: calls.append("diarize") or True,
+            side_effect=lambda *_a, **kw: calls.append("diarize") or True,
         ),
         patch(
             "scarecrow.speaker_review.prompt_for_speaker_review",
-            side_effect=lambda *a, **kw: calls.append("speaker_review") or True,
+            side_effect=lambda *_a, **kw: calls.append("speaker_review") or True,
         ),
         patch(
             "scarecrow.summarizer.summarize_session_segments",
-            side_effect=lambda *a, **kw: (
-                calls.append("summarize") or Path("/tmp/fake-session/summary.md")
+            side_effect=lambda root, *_a, **kw: (
+                calls.append("summarize") or _summary(root)
             ),
         ),
         patch(
-            "scarecrow.summary_review.prompt_for_summary_review",
-            side_effect=lambda *a, **kw: (
-                calls.append("review:summary") or (True, False)
+            "scarecrow.summary_review.prompt_for_summary_version_review",
+            side_effect=lambda path, **kw: (
+                calls.append("review:summary") or SummaryReviewOutcome(path, True)
             ),
         ),
         patch(
             "scarecrow.task_review.prompt_for_task_review",
-            side_effect=lambda *a, **kw: calls.append("review:tasks") or (None, False),
+            side_effect=lambda *_a, **kw: calls.append("review:tasks") or (None, False),
         ),
         patch(
             "scarecrow.summarizer.render_html_and_pdf_from_disk",
-            side_effect=lambda *a, **kw: calls.append("render") or True,
+            side_effect=lambda root, **kw: calls.append("render") or kw["summary_path"],
         ),
     ):
         app.post_exit_cleanup()
 
+    assert (
+        real_session.session_dir / "summary.md"
+    ).read_text() == "## Summary\nSynthetic original.\n"
+    assert app._summary_path.is_relative_to(
+        real_session.session_dir / "legacy_derivatives"
+    )
     return list(dict.fromkeys(calls))
 
 
@@ -101,41 +117,41 @@ def _reprocess_step_order(tmp_path: Path) -> list[str]:
         patch("builtins.input", return_value="y"),
         patch(
             "scarecrow.diarizer.diarize_session",
-            side_effect=lambda *a, **kw: calls.append("diarize") or True,
+            side_effect=lambda *_a, **kw: calls.append("diarize") or True,
         ),
         patch(
             "scarecrow.summarizer.summarize_session_segments",
-            side_effect=lambda *a, **kw: (
-                calls.append("summarize") or Path("/tmp/fake-session/summary.md")
+            side_effect=lambda root, *_a, **kw: (
+                calls.append("summarize") or _summary(root)
             ),
         ),
         patch(
-            "scarecrow.summary_review.prompt_for_summary_review",
-            side_effect=lambda *a, **kw: (
-                calls.append("review:summary") or (True, False)
+            "scarecrow.summary_review.prompt_for_summary_version_review",
+            side_effect=lambda path, **kw: (
+                calls.append("review:summary") or SummaryReviewOutcome(path, True)
             ),
         ),
         patch(
             "scarecrow.task_review.prompt_for_task_review",
-            side_effect=lambda *a, **kw: calls.append("review:tasks") or (None, False),
+            side_effect=lambda *_a, **kw: calls.append("review:tasks") or (None, False),
         ),
         patch(
             "scarecrow.summarizer.render_html_and_pdf_from_disk",
-            side_effect=lambda *a, **kw: calls.append("render") or True,
+            side_effect=lambda root, **kw: calls.append("render") or kw["summary_path"],
         ),
     ):
         __main__._cmd_reprocess([str(session_dir)])
 
+    assert (
+        session_dir / "summary.md"
+    ).read_text() == "## Summary\nSynthetic original.\n"
     return list(dict.fromkeys(calls))
 
 
-def test_live_and_reprocess_produce_identical_step_ordering(tmp_path: Path) -> None:
-    """The live and reprocess callers must run the shared pipeline steps in
-    identical relative order, except for the two documented forks:
-    compression and speaker review are live-only (reprocess never runs
-    them) — everything else (diarize, summarize, review:summary,
-    review:tasks, render) must line up exactly.
-    """
+def test_deliberate_legacy_live_and_reprocess_preserve_order_and_originals(
+    tmp_path: Path,
+) -> None:
+    """Deliberate legacy consumers retain order while reviewing only copies."""
     live_order = _live_step_order(tmp_path / "live")
     reprocess_order = _reprocess_step_order(tmp_path / "reprocess")
 
@@ -223,36 +239,35 @@ def test_post_exit_pipeline_stamps_marker_phase_at_each_step(tmp_path: Path) -> 
     app._sys_audio_enabled = False
 
     with (
-        patch.object(
-            real_session,
-            "compress_audio_segment",
-            side_effect=lambda seg: _record("compress"),
+        patch(
+            "scarecrow.legacy_summary.pipeline.compress_legacy_audio",
+            side_effect=lambda *_a: _record("compress"),
         ),
         patch(
             "scarecrow.diarizer.diarize_session",
-            side_effect=lambda *a, **kw: _record("diarize") or True,
+            side_effect=lambda *_a, **kw: _record("diarize") or True,
         ),
         patch(
             "scarecrow.speaker_review.prompt_for_speaker_review",
-            side_effect=lambda *a, **kw: _record("speaker_review") or True,
+            side_effect=lambda *_a, **kw: _record("speaker_review") or True,
         ),
         patch(
             "scarecrow.summarizer.summarize_session_segments",
-            side_effect=lambda *a, **kw: (
-                _record("summarize") or Path("/tmp/fake-session/summary.md")
+            side_effect=lambda root, *_a, **kw: _record("summarize") or _summary(root),
+        ),
+        patch(
+            "scarecrow.summary_review.prompt_for_summary_version_review",
+            side_effect=lambda path, **kw: (
+                _record("review:summary") or SummaryReviewOutcome(path, True)
             ),
         ),
         patch(
-            "scarecrow.summary_review.prompt_for_summary_review",
-            side_effect=lambda *a, **kw: _record("review:summary") or (True, False),
-        ),
-        patch(
             "scarecrow.task_review.prompt_for_task_review",
-            side_effect=lambda *a, **kw: _record("review:tasks") or (None, False),
+            side_effect=lambda *_a, **kw: _record("review:tasks") or (None, False),
         ),
         patch(
             "scarecrow.summarizer.render_html_and_pdf_from_disk",
-            side_effect=lambda *a, **kw: _record("render") or True,
+            side_effect=lambda root, **kw: _record("render") or kw["summary_path"],
         ),
     ):
         app.post_exit_cleanup()
@@ -271,3 +286,23 @@ def test_post_exit_pipeline_stamps_marker_phase_at_each_step(tmp_path: Path) -> 
     # the above) actually finishes — the nag must have an off switch.
     assert read_active_marker(real_session.session_dir) is None
     assert session_is_live(real_session.session_dir) is False
+
+
+def test_legacy_review_rejects_missing_or_foreign_result(tmp_path):
+    from scarecrow.pipeline import run_summary_task_review
+
+    outside = tmp_path / "outside.md"
+    outside.write_text("Protected foreign")
+    session = tmp_path / "session"
+    session.mkdir()
+    for invalid in (outside, session / "missing.md"):
+        with pytest.raises((ValueError, FileNotFoundError)):
+            run_summary_task_review(
+                session,
+                invalid,
+                legacy=True,
+                regenerate_fn=lambda _rounds: pytest.fail("invalid edited"),
+                obsidian_dir=None,
+            )
+    assert outside.read_text() == "Protected foreign"
+    assert not (session / "legacy_derivatives").exists()

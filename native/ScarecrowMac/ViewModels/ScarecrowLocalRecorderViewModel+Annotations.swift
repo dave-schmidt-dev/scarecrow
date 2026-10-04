@@ -172,13 +172,18 @@ extension ScarecrowLocalRecorderViewModel {
         onFailure: (@MainActor () -> Void)? = nil,
         onSuccess: (@MainActor () -> Void)? = nil
     ) {
+        let audioEpoch = captureEpoch
+        let isAudio = ["switch_input", "mute", "gain"].contains(name)
         Task {
+            guard !isAudio || audioEpoch == captureEpoch else { return }
             do {
                 try await bridge.send(command: name, payload: payload)
+                guard !isAudio || audioEpoch == captureEpoch else { return }
                 clearTransientRecorderTimeout()
                 onSuccess?()
             }
             catch {
+                guard !isAudio || audioEpoch == captureEpoch else { return }
                 if name == "pause",
                    error as? ScarecrowBridgeClientError == .commandFailed(
                        "Recorder response timed out.") {
@@ -213,6 +218,7 @@ extension ScarecrowLocalRecorderViewModel {
     }
 
     func apply(connection: ScarecrowBridgeConnectionState) {
+        resetCaptureControls()
         let losesConnectedRecorder: Bool
         switch connection {
         case .disconnected, .restarting, .degraded:
@@ -231,6 +237,7 @@ extension ScarecrowLocalRecorderViewModel {
                 "lifecycle=connected_session_interrupted state=\(runtimeState.rawValue)")
         }
         connectionState = connection
+        if connection == .connected { requestCaptureSnapshot() }
         // A device ID is meaningful only for the bridge connection that
         // supplied it. Do not keep old microphone options visible across a
         // loss or a newly established connection.

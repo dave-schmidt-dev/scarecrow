@@ -302,69 +302,11 @@ public final class ScarecrowBridgeResponseAwaiter {
     }
 }
 
-@MainActor
-public final class ScarecrowBridgeDocumentResponseAwaiter {
-    private struct Pending {
-        let command: String?
-        let continuation: CheckedContinuation<ScarecrowRecordingDocumentResponse, Error>
-        let timeoutTask: Task<Void, Never>
-    }
-    private var pending: [String: Pending] = [:]
-
-    public init() {}
-
-    public func wait(
-        requestID: String,
-        command: String? = nil,
-        timeout: TimeInterval,
-        send: () throws -> Void
-    ) async throws -> ScarecrowRecordingDocumentResponse {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<ScarecrowRecordingDocumentResponse, Error>) in
-            guard pending[requestID] == nil else {
-                continuation.resume(throwing: ScarecrowBridgeClientError.commandFailed(
-                    "A response for this request is already pending."))
-                return
-            }
-            let timeoutTask = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(max(0.01, timeout)))
-                guard !Task.isCancelled else { return }
-                self?.fail(requestID: requestID, error: ScarecrowBridgeClientError.unavailable("Recorder document response timed out; mutation outcome is unknown."))
-            }
-            pending[requestID] = .init(command: command, continuation: continuation, timeoutTask: timeoutTask)
-            do { try send() }
-            catch { fail(requestID: requestID, error: error) }
-        }
-    }
-
-    @discardableResult
-    public func resolve(_ response: ScarecrowRecordingDocumentResponse) -> Bool {
-        guard let item = pending[response.requestID], item.command == nil || item.command == response.command else { return false }
-        pending.removeValue(forKey: response.requestID)
-        item.timeoutTask.cancel()
-        item.continuation.resume(returning: response)
-        return true
-    }
-
-    public func failAll(_ error: Error) {
-        let items = pending.values
-        pending.removeAll()
-        for item in items {
-            item.timeoutTask.cancel()
-            item.continuation.resume(throwing: error)
-        }
-    }
-
-    private func fail(requestID: String, error: Error) {
-        guard let item = pending.removeValue(forKey: requestID) else { return }
-        item.timeoutTask.cancel()
-        item.continuation.resume(throwing: error)
-    }
-}
-
 /// Owns exactly one Python bridge child at a time and validates transport,
 /// acknowledgement, and heartbeat liveness before presenting readiness.
 @MainActor
-public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
+public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowComponentCommandServing {
+    private let componentTransport = ScarecrowBridgeComponentTransportState()
     /// Finite readiness budget for the launcher to reach its Unix socket.
     ///
     /// The app-parent launch path can pay macOS process and security startup
@@ -454,6 +396,7 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
     }
 
     public func disconnect() {
+        componentTransport.reset()
         documentCapability = nil
         generation += 1
         supervisionTask?.cancel()
@@ -468,6 +411,7 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
             pendingReap = Task { await Self.reap(child, sleep: sleep) }
         }
         onConnectionState?(.disconnected)
+        componentTransport.publish(.disconnected)
     }
 
     public func reconfigure(recordingsDirectory: URL) async {
@@ -556,11 +500,23 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
         }
     }
 
+    public func subscribeComponentConnectionStates(
+        _ handler: @escaping @MainActor (ScarecrowBridgeConnectionState) -> Void
+    ) -> ScarecrowBridgeCancellable { componentTransport.subscribe(handler) }
+
+    public func sendComponentCommand(name: String, payload: [String: Any], requestID: String,
+                                     timeout: TimeInterval) async throws -> ScarecrowRecordingDocumentResponse {
+        guard let transport else { throw ScarecrowBridgeClientError.unavailable("Local recorder is disconnected.") }
+        return try await componentTransport.send(name: name, payload: payload, requestID: requestID,
+                                                  timeout: timeout) { try transport.write($0) }
+    }
+
     private func supervise(generation expectedGeneration: Int) async {
         for attempt in 0...maximumRestarts {
             guard generation == expectedGeneration, !Task.isCancelled else { return }
             let startedAt = dependencies.now()
             onConnectionState?(attempt == 0 ? .connecting : .restarting(attempt: attempt))
+            componentTransport.publish(attempt == 0 ? .connecting : .restarting(attempt: attempt))
             do {
                 let child = try launchChild(startedAt: startedAt)
                 process = child
@@ -571,13 +527,16 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
                 }
                 guard generation == expectedGeneration, !Task.isCancelled else { return }
                 documentCapability = ScarecrowBridgeFrameParser.capabilities(fromHelloAcknowledgement: acknowledgement).contains("recording_documents")
+                componentTransport.negotiated(Set(ScarecrowBridgeFrameParser.capabilities(fromHelloAcknowledgement: acknowledgement)))
                 onConnectionState?(.connected)
+                componentTransport.publish(.connected)
                 onEvent?(.init(
                     name: "capabilities", state: nil, text: nil, source: nil,
                     micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
                     capabilities: ScarecrowBridgeFrameParser.capabilities(fromHelloAcknowledgement: acknowledgement)))
                 try await monitorConnection(connectedTransport, child: child, startedAt: startedAt)
             } catch {
+                componentTransport.reset()
                 responseAwaiter.failAll(ScarecrowBridgeClientError.unavailable(
                     "Local recorder disconnected before confirming the action."))
                 documentAwaiter.failAll(ScarecrowBridgeClientError.unavailable(
@@ -598,6 +557,7 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
                     let terminal = maximumRestarts == 0 ? diagnostic : lifecycleDiagnostic(
                         .restartExhausted, diagnostic.errorKind, exitStatus: diagnostic.exitStatus, startedAt: startedAt)
                     onConnectionState?(.degraded(terminal.presentation))
+                    componentTransport.publish(.degraded(terminal.presentation))
                     return
                 }
                 await dependencies.sleep(0.2 * Double(attempt + 1))
@@ -723,6 +683,12 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
 
     @discardableResult
     func consume(_ frame: Data, receivedAt: Date? = nil) throws -> Bool {
+        if let response = try? ScarecrowBridgeFrameParser.parseDocumentResponse(frame),
+           ScarecrowBridgeComponentTransportState.commands.contains(response.command) {
+            guard frame.count <= 65_536 else { throw ScarecrowBridgeClientError.invalidFrame }
+            _ = componentTransport.awaiter.resolve(response)
+            return true
+        }
         if let docResponse = try? ScarecrowBridgeFrameParser.parseDocumentResponse(frame),
            ScarecrowBridgeFrameParser.documentCommands.contains(docResponse.command) {
             _ = documentAwaiter.resolve(docResponse)
@@ -732,11 +698,18 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing {
             return true
         }
         var parsed = false
+        var matchedResponse = false
         if let response = try ScarecrowBridgeFrameParser.response(from: frame) {
-            _ = responseAwaiter.resolve(response)
+            matchedResponse = responseAwaiter.resolve(response)
             parsed = true
         }
         if let event = try ScarecrowBridgeFrameParser.parse(frame) {
+            // Capture state belongs only to the send that registered this reply.
+            // Late or duplicate frames must not enter another VM request's stage.
+            if !matchedResponse && (event.responseCommand == "capture_snapshot"
+                || event.responseCommand == "capture_preferences_update") {
+                return parsed
+            }
             if event.name == "transcript" {
                 let receipt = receivedAt ?? dependencies.now()
                 let ageMs: Int

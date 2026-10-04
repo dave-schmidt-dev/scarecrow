@@ -494,3 +494,287 @@ def test_the_client_outwaits_the_bounded_start_dispatch() -> None:
     assert client is not None, "the client no longer declares a Start timeout"
     assert float(client.group(1)) > float(dispatch.group(1))
     assert 'case "start":' in bridge
+
+
+def test_fixture_target_excludes_production_entry_only(tmp_path) -> None:
+    """The UI host compiles real views but cannot invoke the production app entry."""
+    project = PROJECT.read_text()
+    assert "PBXFileSystemSynchronizedBuildFileExceptionSet" in project
+    assert (
+        "membershipExceptions = (App/ScarecrowMacApp.swift,); "
+        "target = B0000000000000000000000A;" in project
+    )
+    fixture = re.search(
+        r"B0000000000000000000000A /\* ScarecrowMacUIFixture \*/ = (.*)", project
+    )[1]
+    assert "A00000000000000000000023, B00000000000000000000009" in fixture
+    assert 'productType = "com.apple.product-type.application"' in fixture
+    source = (
+        ROOT / "native/ScarecrowMacUIFixture/ScarecrowMacUIFixtureApp.swift"
+    ).read_text()
+    assert "ScarecrowMacContentView(model: recorder" in source
+    assert (
+        "selectionClient: ScarecrowBridgeGGUFSelectionClient(bridge: bridge)" in source
+    )
+    assert "useVolatileStore: true" in source
+    assert "nearby.state == .notPaired" in source
+    for forbidden in (
+        "ScarecrowBridgeClient(",
+        "ScarecrowMacLibraryLocation.resolve",
+        ".startPairing(",
+        ".requestRecordPermission(",
+    ):
+        assert forbidden not in source
+    assert 'fatalError("Forbidden runtime command' in source
+    assert 'fatalError("Fixture requires explicit isolated launch inputs")' in source
+    from tests._native_mac_ui_fixture import assert_fixture_scratch_ownership
+
+    runner = (
+        ROOT / "native/ScarecrowMacUITests/ScarecrowMacRootFlowUITests.swift"
+    ).read_text()
+    assert_fixture_scratch_ownership(source, runner, tmp_path)
+
+
+def test_ui_scheme_targets_owned_fixture_and_registers_three_cases() -> None:
+    import xml.etree.ElementTree as ET
+
+    scheme = MAC_TEST_SCHEME.with_name("ScarecrowMacUITests.xcscheme")
+    tree = ET.fromstring(scheme.read_text())
+    references = tree.findall(".//BuildableReference")
+    assert {ref.attrib["BlueprintName"] for ref in references} == {
+        "ScarecrowMacUIFixture",
+        "ScarecrowMacUITests",
+    }
+    testable = tree.find(".//TestableReference")
+    assert (
+        testable.attrib["skipped"] == "NO" and testable.attrib["parallelizable"] == "NO"
+    )
+    project = PROJECT.read_text()
+    assert 'productType = "com.apple.product-type.bundle.ui-testing"' in project
+    assert "TEST_TARGET_NAME = ScarecrowMacUIFixture;" in project
+    source = (
+        ROOT / "native/ScarecrowMacUITests/ScarecrowMacRootFlowUITests.swift"
+    ).read_text()
+    from scripts.native_mac_ui_gate import CASES
+
+    assert set(re.findall(r"func (test\w+)\(", source)) == set(CASES)
+    assert len(CASES) == 3
+    assert "XCTSkip" not in source
+    assert "XCUIApplication(url: url)" in source
+    assert 'app!.typeText("-focus-probe")' in source
+    assert "assertPathKeyboardFocus()" in source
+    assert '"Architecture: " + String(repeating: "A", count: 512)' in source
+    assert '"scarecrow.nav.\\(destination)"' in source
+
+
+def test_fixture_product_rejects_wrong_identity(tmp_path) -> None:
+    import plistlib
+
+    import pytest
+
+    from scripts.native_mac_ui_gate import fixture_product
+
+    cache = tmp_path / ".build/ui"
+    product = cache / "Build/Products/Debug/ScarecrowMacUIFixture.app"
+    (product / "Contents").mkdir(parents=True)
+    info = product / "Contents/Info.plist"
+    info.write_bytes(
+        plistlib.dumps({"CFBundleIdentifier": "com.zerodelta.scarecrow.mac"})
+    )
+    with pytest.raises(SystemExit, match="identity mismatch"):
+        fixture_product(tmp_path, cache)
+    info.write_bytes(
+        plistlib.dumps(
+            {"CFBundleIdentifier": "com.zerodelta.scarecrow.mac.root-ui-fixture"}
+        )
+    )
+    assert fixture_product(tmp_path, cache) == product
+    with pytest.raises(SystemExit, match="belong to this worktree"):
+        fixture_product(tmp_path / "other", cache)
+
+
+def test_mac_ui_gate_propagates_failure(tmp_path, monkeypatch) -> None:
+    import pytest
+
+    from scripts import native_mac_ui_gate as ui
+    from tests._native_mac_ui_fixture import (
+        assert_attachment_transport,
+        assert_preference_cleanup,
+    )
+    from tests._native_mac_ui_permissions import observe_staged_launch, seed_products
+
+    assert_preference_cleanup(ui)
+    assert_attachment_transport(ui, tmp_path, monkeypatch)
+    monkeypatch.setattr(ui, "runner_temp_root", lambda _: tmp_path / "protected-runner")
+    seed_products(tmp_path, ui)
+    staged_paths = []
+    commands = []
+
+    def run(command, *, timeout):
+        assert timeout == 17
+        commands.append(command)
+        if "test-without-building" in command:
+            staged_paths.append(
+                observe_staged_launch(
+                    command, ui, tmp_path / ".build/native-ui-derived-data"
+                )
+            )
+            raise SystemExit("causal UI unavailable")
+
+    with pytest.raises(SystemExit, match="causal UI unavailable"):
+        ui.run_mac_ui_tests(
+            tmp_path, run=run, progress=lambda _: None, xcode_timeout=17
+        )
+    assert len(commands) == 8 and commands[0][1] == "build-for-testing"
+    assert staged_paths and all(not path.exists() for path in staged_paths)
+    from tests._native_mac_ui_fixture import assert_project_test_signing
+
+    assert_project_test_signing(PROJECT.read_text(), commands[0])
+    assert len([x for x in commands[7] if x.startswith("-only-testing:")]) == 3
+    for command in commands[1:7]:
+        assert command[:3] == ["codesign", "--verify", "--strict"]
+    assert list((tmp_path / ".logs/native-root-ui").glob("*/cleanup.json"))
+    from tests._native_mac_ui_fixture import assert_gate_preference_failure
+
+    def gate(execute):
+        ui.run_mac_ui_tests(
+            tmp_path, run=execute, progress=lambda _: None, xcode_timeout=17
+        )
+
+    assert_gate_preference_failure(ui, gate, run, tmp_path)
+    commands.clear()
+
+    def fail_signature(command, **kwargs):
+        commands.append(command)
+        if command[0] == "codesign":
+            raise SystemExit("causal invalid signature")
+
+    with pytest.raises(SystemExit, match="causal invalid signature"):
+        gate(fail_signature)
+    assert len(commands) == 2 and not any(
+        "test-without-building" in x for x in commands
+    )
+
+
+def test_ui_cleanup_is_nonce_pid_and_url_bounded(tmp_path, monkeypatch) -> None:
+    import pytest
+
+    from scripts import native_mac_ui_gate as ui
+
+    nonce = "8C7B6D98-9950-4E74-A4EC-655EDBE7F6F0"
+    monkeypatch.setattr(ui.tempfile, "gettempdir", lambda: str(tmp_path))
+    directory = tmp_path / ("scarecrow-mac-" + nonce)
+    directory.mkdir()
+    record = {"nonce": nonce, "directory": str(directory), "pid": 987654}
+    calls = []
+    monkeypatch.setattr(ui.os, "kill", lambda *args: calls.append(args))
+    monkeypatch.setattr(ui, "_process_executable", lambda _: "/foreign/app")
+    with pytest.raises(SystemExit, match="owned executable"):
+        ui.cleanup_owned_fixture(record, tmp_path / "fixture.app")
+    assert not calls and directory.exists()
+    record["directory"] = str(tmp_path / "foreign")
+    with pytest.raises(SystemExit, match="ownership mismatch"):
+        ui.cleanup_owned_fixture(record, tmp_path / "fixture.app")
+    assert not calls
+    record["directory"] = str(directory)
+    monkeypatch.setattr(ui, "_process_executable", lambda _: None)
+    ui.cleanup_owned_fixture(record, tmp_path / "fixture.app")
+    assert not directory.exists() and not calls
+
+
+def test_publication_and_normal_mac_modes_exclude_root_ui_journeys(monkeypatch) -> None:
+    from scripts import native_mvp_gate as gate
+
+    calls = []
+    monkeypatch.setattr(
+        gate, "_exec_under_ui_lock", lambda mode: calls.append(("lock", mode))
+    )
+    monkeypatch.setattr(gate, "_install_signal_handlers", lambda: None)
+    monkeypatch.setattr(gate, "require_tools", lambda *_: None)
+    monkeypatch.setattr(gate, "run", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(gate, "run_companion_gate", lambda **_: None)
+    monkeypatch.setattr(
+        gate, "run_ios_tests", lambda **_: calls.append(("ios", "tests"))
+    )
+    monkeypatch.setattr(
+        gate, "run_tests", lambda scheme, *_args, **_: calls.append(("tests", scheme))
+    )
+    monkeypatch.setattr(gate, "has_swift_sources", lambda *_: True)
+    monkeypatch.setattr(gate, "run_with_native_temp_hygiene", lambda action: action())
+    for mode in ("mac", "all"):
+        calls.clear()
+        monkeypatch.setattr(gate.sys, "argv", ["native_mvp_gate.py", mode])
+        assert gate.main() == 0
+        assert ("tests", "ScarecrowMacTests") in calls
+        assert ("lock", "mac") not in calls
+    source = " ".join(GATE.read_text().split())
+    assert 'if args.mode == "mac-ui":' in source
+    assert 'if args.mode in {"mac-ui", "mac", "all"}:' not in source
+    publication = (ROOT / "scripts/run_native_publication_gate.sh").read_text()
+    assert '"$ROOT/scripts/native_mvp_gate.py" mac' in publication
+    assert '"$ROOT/scripts/native_mvp_gate.py" mac-ui' not in publication
+
+
+def test_mac_ui_does_not_require_enabled_developer_mode(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import pytest
+
+    from scripts import native_mac_ui_gate as ui
+    from scripts import native_mvp_gate as gate
+    from tests._native_mac_ui_permissions import observe_staged_launch, seed_products
+
+    policy_queries = []
+
+    def disabled_policy(command, **_):
+        assert command == ["/usr/sbin/DevToolsSecurity", "-status"]
+        policy_queries.append(command)
+        return SimpleNamespace(
+            returncode=0, stdout="Developer mode is currently disabled."
+        )
+
+    monkeypatch.setattr(ui.subprocess, "run", disabled_policy)
+    monkeypatch.setattr(gate.sys, "argv", ["native_mvp_gate.py", "mac-ui"])
+
+    def reached_lock(mode):
+        assert mode == "mac-ui"
+        raise SystemExit("explicit UI lock reached")
+
+    monkeypatch.setattr(gate, "_exec_under_ui_lock", reached_lock)
+    with pytest.raises(SystemExit, match="explicit UI lock reached"):
+        gate.main()
+    cache, _ = seed_products(tmp_path, ui)
+    monkeypatch.setattr(ui, "runner_temp_root", lambda _: tmp_path / "protected-runner")
+    monkeypatch.setattr(ui, "collect_run_evidence", lambda *_args, **_kwargs: [])
+    launches = []
+
+    def run(command, *, timeout):
+        assert timeout == 17
+        if "test-without-building" in command:
+            launches.append(observe_staged_launch(command, ui, cache))
+            raise SystemExit("synthetic UI outcome remains observable")
+
+    with pytest.raises(SystemExit, match="synthetic UI outcome remains observable"):
+        ui.run_mac_ui_tests(
+            tmp_path, run=run, progress=lambda _: None, xcode_timeout=17
+        )
+    assert not policy_queries
+    assert launches and all(not path.exists() for path in launches)
+
+
+def test_ui_runner_temp_root_allows_only_owned_prospective_domain(
+    tmp_path, monkeypatch
+):
+    from scripts import native_mac_ui_gate as ui
+    from tests._native_mac_ui_fixture import assert_prospective_runner_temp
+
+    assert_prospective_runner_temp(ui, tmp_path, monkeypatch)
+
+
+def test_ui_products_are_relocatable_and_refuse_foreign_dependencies(
+    tmp_path, monkeypatch
+) -> None:
+    from scripts import native_mac_ui_gate as ui
+    from tests._native_mac_ui_permissions import assert_relocatable_products
+
+    assert_relocatable_products(ui, tmp_path, monkeypatch)

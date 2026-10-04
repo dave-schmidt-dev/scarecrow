@@ -1,211 +1,378 @@
-"""
-Apply a user's targeted edits to an existing summary: rebuild the edit prompt, run the
-backend, and rewrite the summary, footer, HTML report and Obsidian copy.
-"""
+"""Targeted feedback is frozen at admission and publishes an immutable child."""
 
 from __future__ import annotations
 
-import re
-import time
-from collections.abc import Callable
+import json
 from pathlib import Path
 
-from scarecrow import summarizer as _summarizer_facade
-from scarecrow.annotations import project_annotations
+from scarecrow.recording_document_projection import project_events
 
-from . import postprocess
-from .backends import _REASONING_ONLY_PLACEHOLDER, _strip_reasoning
-from .events import (
-    _apply_speaker_labels,
-    _compute_ctx_size,
-    _estimate_tokens,
-    _read_events,
-)
-from .footer import (
-    _FOOTER_STATS_RE,
-    FOOTER_MARKER,
-    _parse_footer_stats,
-    _split_summary_footer,
-    log,
+from .footer import _split_summary_footer, log
+from .generation import (
+    GenerationAdmission,
+    GenerationOutcome,
+    _journal,
+    _select,
+    admit_generation,
+    generate_summary_version,
+    publish_admitted_summary,
 )
 from .prompts import _targeted_edit_prompt
+from .requests import canonical, digest, safe_id
+from .versions import read_summary_version
+
+
+def admit_targeted_edit(
+    store,
+    recording_id,
+    expected_revision,
+    job,
+    rounds,
+    *,
+    parent_path,
+    admission_id,
+    context_budget,
+    context="",
+    task_guidance="",
+) -> GenerationAdmission:
+    """Freeze parent identity, every feedback round, context and guarded input."""
+    if (
+        not isinstance(rounds, list)
+        or not rounds
+        or any(not isinstance(r, str) or not r.strip() for r in rounds)
+    ):
+        raise ValueError("invalid_feedback_rounds")
+    base = admit_generation(
+        store,
+        recording_id,
+        expected_revision,
+        job,
+        admission_id=admission_id,
+        context_budget=context_budget,
+        context=context,
+        task_guidance=task_guidance,
+    ).to_dict()
+    text, parent = freeze_parent(store.validate_address(recording_id), parent_path)
+    body, footer = _split_summary_footer(text)
+    system, user = _targeted_edit_prompt(body, list(rounds))
+    system += "\n\nPermanent context:\n" + context if context else ""
+    system += "\n\nTask guidance:\n" + task_guidance if task_guidance else ""
+    base.update(
+        {
+            "origin": "targeted",
+            "parent": parent,
+            "rounds": list(rounds),
+            "parent_text": text,
+            "footer_suffix": footer,
+            "prompts": [{"system": system, "user": user}],
+        }
+    )
+    return GenerationAdmission(canonical(base))
 
 
 def apply_targeted_edits(
     session_dir: Path,
     rounds: list[str],
     *,
-    obsidian_dir: Path | None = None,
-    output_name: str = "summary.md",
-    backend: str | None = None,
-    progress_callback: Callable[[str], None] | None = None,
+    obsidian_dir=None,
+    output_name="summary.md",
+    backend=None,
+    progress_callback=None,
+    store=None,
+    admission: GenerationAdmission | None = None,
+    owner=None,
+    select=False,
+    legacy=False,
+    parent_path=None,
+    html_renderer=None,
+    pdf_adapter=None,
 ) -> Path | None:
-    """Apply user feedback rounds to the existing *output_name* via the LLM.
-
-    Reads *output_name* (default ``summary.md``), sends the body + numbered
-    rounds to the local LLM with a preserve-everything-else prompt, writes
-    the corrected body back with a refreshed footer (preserving
-    transcript_words + session duration + participants), then re-syncs
-    Obsidian and re-renders summary.html.
-
-    Callers must pass the same ``output_name`` that was used to write the
-    session's summary (e.g. ``summary_gemma4.md``) — otherwise this reads
-    from and writes back to the wrong file.
-
-    Returns the path to *output_name* on success, None on failure (leaves
-    the existing file untouched on any error).
-    """
-
-    def _progress(msg: str) -> None:
-        log.info(msg)
-        if progress_callback:
-            progress_callback(msg)
-
-    try:
-        summary_path = session_dir / output_name
-
-        # --- Step 1: read summary ---
-        if not summary_path.exists():
-            log.warning("apply_targeted_edits: no %s in %s", output_name, session_dir)
-            return None
-
-        old_summary_text = summary_path.read_text(encoding="utf-8")
-
-        # --- Step 2: split body and footer ---
-        body, _old_footer = _split_summary_footer(old_summary_text)
-
-        # --- Step 3: build the prompt ---
-        system_prompt, user_content = _targeted_edit_prompt(body, rounds)
-
-        # --- Step 4: estimate tokens + ctx size ---
-        input_tokens = _estimate_tokens(system_prompt + user_content)
-        ctx_size = _compute_ctx_size(input_tokens)
-
-        # --- Step 5: create backend ---
-        try:
-            be = _summarizer_facade._create_backend(backend, ctx_size=ctx_size)
-        except (ValueError, FileNotFoundError):
-            log.warning("apply_targeted_edits: could not create backend", exc_info=True)
-            return None
-
-        model_name = be.name
-
-        # --- Step 6: load → generate → close ---
-        _progress(f"Loading targeted-edit model ({model_name})…")
-        be.load()
-        try:
-            _progress("Applying targeted edits…")
-            t0 = time.monotonic()
-            raw_text, total_tokens = be.generate(system_prompt, user_content)
-            summarize_seconds = time.monotonic() - t0
-        finally:
-            be.close()
-
-        # --- Step 7: strip reasoning; bail on empty or placeholder output ---
-        revised_body = _strip_reasoning(raw_text)
-        if (
-            not revised_body
-            or revised_body.strip() == _REASONING_ONLY_PLACEHOLDER.strip()
-        ):
-            log.warning(
-                "apply_targeted_edits: LLM returned empty/reasoning-only output"
-            )
-            return None
-
-        # --- Step 8: recover preserved fields from old footer ---
-        old_stats = _parse_footer_stats(old_summary_text)
-        transcript_words = old_stats.get("transcript_words", 0)
-
-        # Participants: capture everything between "participants: " and
-        # " · session:" or " · " or end-of-footer-body.
-        participants_str: str | None = None
-        footer_body_m = _FOOTER_STATS_RE.search(old_summary_text)
-        if footer_body_m:
-            footer_body = footer_body_m.group("body")
-            part_m = re.search(
-                r"participants:\s*([^·*]+?)(?:\s*·\s*session:|\s*·\s*$|\s*$)",
-                footer_body,
-            )
-            if part_m:
-                participants_str = part_m.group(1).strip()
-
-        # Session duration: the human-readable string after "session: ".
-        session_duration: str | None = None
-        if footer_body_m:
-            footer_body = footer_body_m.group("body")
-            sess_m = re.search(
-                r"session:\s*([^·*\n]+?)(?:\s*·|\s*\*?\s*$)",
-                footer_body,
-            )
-            if sess_m:
-                session_duration = sess_m.group(1).strip()
-
-        # --- Step 9: build new footer ---
-        summary_words = len(revised_body.split())
-        participants_segment = (
-            f"participants: {participants_str} · " if participants_str else ""
-        )
-        session_segment = f"session: {session_duration}" if session_duration else ""
-        # Join participants + session cleanly; neither, one, or both may be present.
-        trailing: str
-        if participants_segment and session_segment:
-            trailing = f" · {participants_segment}{session_segment}"
-        elif session_segment:
-            trailing = f" · {session_segment}"
-        elif participants_segment:
-            # Drop the trailing " · " separator when session is absent.
-            trailing = f" · {participants_segment.removesuffix(' · ')}"
-        else:
-            trailing = ""
-
-        footer = (
-            f"\n\n---\n"
-            f"*{FOOTER_MARKER} · "
-            f"model: {model_name} · "
-            f"{transcript_words} words transcribed, "
-            f"summarized in {summary_words} words · "
-            f"{total_tokens} tokens used · "
-            f"{be.footer_info} · "
-            f"{summarize_seconds:.1f}s"
-            f"{trailing}*\n"
+    """Consume an admitted targeted request; never rewrite parent or raw output."""
+    if store is None and admission is None and owner is None and not select:
+        from scarecrow.legacy_summary.pipeline import run_legacy_edit
+        from scarecrow.legacy_summary.targeted_edits import (
+            apply_targeted_edits as legacy_edit,
         )
 
-        # --- Step 10: write summary.md ---
-        new_summary_text = revised_body + footer
-        summary_path.write_text(new_summary_text, encoding="utf-8")
-
-        # --- Step 11: re-sync Obsidian + re-render HTML ---
-        transcript_path = session_dir / "transcript.jsonl"
-        events: list[dict] = []
-        if transcript_path.exists():
-            events = project_annotations(_read_events(transcript_path))
-            events = _apply_speaker_labels(events, session_dir, segment=1)
-
-        postprocess._sync_to_obsidian(summary_path, session_dir.name, obsidian_dir)
-        postprocess._render_html_report(
+        return run_legacy_edit(
+            legacy_edit,
             session_dir,
-            new_summary_text,
-            events,
-            stats={
-                "model": model_name,
-                "backend_info": be.footer_info,
-                "transcript_words": transcript_words,
-                "summary_words": summary_words,
-                "total_tokens": total_tokens,
-                "summarize_seconds": summarize_seconds,
-                "n_segments": 1,
-            },
+            rounds,
+            obsidian_dir=obsidian_dir,
+            output_name=output_name,
+            backend=backend,
+            progress_callback=progress_callback,
+            parent_path=parent_path,
         )
-
-        # --- Step 12: completion progress ---
-        _progress(
-            f"Targeted edit complete — {summary_words} words, "
-            f"{summarize_seconds:.1f}s ({model_name})"
-        )
-
-        # --- Step 14: return path ---
-        return summary_path
-
-    except Exception:
-        log.exception("apply_targeted_edits failed")
+    if store is None or admission is None:
+        log.warning("Targeted edit unavailable: admission_required")
+        if progress_callback:
+            progress_callback("Targeted edit unavailable: qualified admission required")
         return None
+    value = admission.to_dict()
+    if (
+        value.get("origin") != "targeted"
+        or value["rounds"] != rounds
+        or store.validate_address(value["recording_id"]) != session_dir.resolve()
+    ):
+        raise ValueError("targeted_admission_mismatch")
+    if owner is None:
+        from .backends import current_summary_binding
+
+        binding = current_summary_binding()
+        if binding is not None:
+            job, _, owner = binding
+            if job.to_payload() != value["job"]:
+                raise ValueError("bound_job_mismatch")
+    if owner is None:
+        return None
+    outcome = generate_summary_version(
+        store,
+        admission,
+        owner=owner,
+        select=select,
+        html_renderer=html_renderer,
+        pdf_adapter=pdf_adapter,
+        progress=progress_callback or (lambda _: None),
+    )
+    if outcome.version is None or outcome.code != "ok":
+        return None
+    return session_dir / "summary_versions" / outcome.version.version_id / "summary.md"
+
+
+def freeze_parent(session: Path, summary_path: Path) -> tuple[str, dict]:
+    """Read a verified version or label a contained legacy source as unknown."""
+    from .versions import _read_regular
+
+    summary_path = Path(summary_path)
+    if summary_path.is_symlink():
+        raise ValueError("parent_symlink")
+    resolved = summary_path.resolve(strict=True)
+    session = session.resolve(strict=True)
+    if resolved.parent.parent == session / "summary_versions":
+        version = read_summary_version(session, resolved.parent.name)
+        if resolved.name != "summary.md":
+            raise ValueError("invalid_parent_summary")
+        return version.summary, {
+            "origin": "version",
+            "version_id": version.version_id,
+            "manifest_digest": digest(version.manifest_json),
+            "summary_digest": digest(version.summary_bytes),
+        }
+    if resolved.parent != session:
+        raise ValueError("parent_outside_recording")
+    raw = _read_regular(resolved)
+    return raw.decode(), {"origin": "unknown-legacy", "summary_digest": digest(raw)}
+
+
+def publish_human_revision(
+    store,
+    recording_id,
+    summary_path,
+    edited_body,
+    *,
+    expected_revision,
+    admission_id,
+    select=False,
+    html_renderer=None,
+    pdf_adapter=None,
+    parent_identity=None,
+    admitted_input_digest=None,
+):
+    """Publish a truthful human child with no model ownership or calls."""
+    from .footer import _split_summary_footer
+
+    session = store.validate_address(recording_id)
+    parent_text, parent = freeze_parent(session, summary_path)
+    if parent_identity is not None and parent != parent_identity:
+        raise ValueError("parent_drift")
+    if (
+        admitted_input_digest is not None
+        and store.snapshot_for_job(recording_id, expected_revision).input_digest
+        != admitted_input_digest
+    ):
+        raise ValueError("input_drift")
+    body, footer = _split_summary_footer(parent_text)
+    hidden = ""
+    marker = "\n## Action Items\n"
+    if marker in body:
+        hidden = marker + body.split(marker, 1)[1]
+    replacement = edited_body.strip()
+    if not replacement:
+        raise ValueError("empty_human_revision")
+    return publish_nonmodel_revision(
+        store,
+        recording_id,
+        replacement + hidden + footer,
+        parent=parent,
+        expected_revision=expected_revision,
+        admission_id=admission_id,
+        origin="human",
+        select=select,
+        html_renderer=html_renderer,
+        pdf_adapter=pdf_adapter,
+    )
+
+
+def publish_nonmodel_revision(
+    store,
+    recording_id,
+    summary,
+    *,
+    parent,
+    expected_revision,
+    admission_id,
+    origin,
+    select=False,
+    frozen_input=None,
+    source_provenance=None,
+    html_renderer=None,
+    pdf_adapter=None,
+):
+    """Journal human/export identity, publish exclusively, then guard selection."""
+    safe_id(admission_id)
+    session = store.validate_address(recording_id)
+    journal = _journal(session, admission_id)
+    if journal.path.exists() and journal.read():
+        prior = journal.read()[0]
+        value = prior["admission"]
+        if (
+            value.get("origin") != origin
+            or value.get("parent") != parent
+            or value.get("summary_digest") != digest(summary.encode())
+            or value.get("expected_revision") != expected_revision
+        ):
+            raise ValueError("admission_collision")
+        target = session / "summary_versions" / admission_id
+        if target.exists() or target.is_symlink():
+            version = read_summary_version(session, admission_id)
+            if version.manifest["binding_digest"] != digest(canonical(value)):
+                raise ValueError("admission_collision")
+            return (
+                _select(store, value, version, journal)
+                if select
+                else GenerationOutcome(version, "unselected", "ok")
+            )
+        return GenerationOutcome(None, "unknown", "incomplete_admission")
+    snapshot = store.snapshot_for_job(recording_id, expected_revision).to_dict()
+    from .versions import _read_regular
+
+    raw = _read_regular(session / "transcript.jsonl")
+    if digest(raw) != snapshot["source_digest"]:
+        raise ValueError("source_drift")
+    value = {
+        "admission_id": admission_id,
+        "recording_id": recording_id,
+        "expected_revision": expected_revision,
+        "snapshot": snapshot,
+        "events": project_events(
+            [json.loads(line) for line in raw.splitlines() if line], snapshot
+        ),
+        "job": None,
+        "origin": origin,
+        "parent": parent,
+        "summary_digest": digest(summary.encode()),
+    }
+    if frozen_input is not None:
+        # Export preserves the parent's exact input identity rather than attaching
+        # an old body to today's corrected snapshot.
+        value.update({k: frozen_input[k] for k in ("snapshot", "events", "job")})
+        value["export_input_digest"] = digest(canonical(frozen_input))
+        value["source_provenance"] = source_provenance
+    journal = _journal(session, admission_id)
+    binding = digest(canonical(value))
+    target = session / "summary_versions" / admission_id
+    if target.exists() or target.is_symlink():
+        version = read_summary_version(session, admission_id)
+        if version.manifest["binding_digest"] != binding:
+            raise ValueError("admission_collision")
+        return (
+            _select(store, value, version, journal)
+            if select
+            else GenerationOutcome(version, "unselected", "ok")
+        )
+    if journal.path.exists() and journal.read():
+        return GenerationOutcome(None, "unknown", "incomplete_admission")
+    journal.append(
+        {"kind": "admitted", "binding_digest": binding, "admission": value},
+        require_empty=True,
+    )
+    version = None
+    try:
+        journal.append(
+            {
+                "kind": origin + "_revision",
+                "summary_digest": value["summary_digest"],
+                "parent": parent,
+            }
+        )
+        records = journal.read()
+        version = publish_admitted_summary(
+            session,
+            value,
+            summary,
+            records,
+            source_provenance["request_digest"]
+            if source_provenance
+            else digest(canonical([])),
+            html_renderer=html_renderer,
+            pdf_adapter=pdf_adapter,
+        )
+        journal.append(
+            {
+                "kind": "published",
+                "version_id": admission_id,
+                "manifest_digest": digest(version.manifest_json),
+            }
+        )
+    except Exception as exc:
+        journal.append(
+            {
+                "kind": "failed",
+                "code": "revision_failed",
+                "exception_digest": digest(str(exc).encode()),
+            }
+        )
+        log.warning("Revision failed: revision_failed")
+        return GenerationOutcome(version, "unknown", "revision_failed")
+    return (
+        _select(store, value, version, journal)
+        if select
+        else GenerationOutcome(version, "unselected", "ok")
+    )
+
+
+def reexport_summary_version(
+    store,
+    recording_id,
+    version_id,
+    *,
+    expected_revision,
+    admission_id,
+    select=False,
+    html_renderer=None,
+    pdf_adapter=None,
+):
+    """Publish a new export child from verified frozen parent inputs."""
+    from .versions import _read_regular
+
+    session = store.validate_address(recording_id)
+    path = session / "summary_versions" / safe_id(version_id) / "summary.md"
+    summary, parent = freeze_parent(session, path)
+    frozen_input = json.loads(_read_regular(path.parent / "input.json"))
+    return publish_nonmodel_revision(
+        store,
+        recording_id,
+        summary,
+        parent=parent,
+        origin="export",
+        expected_revision=expected_revision,
+        admission_id=admission_id,
+        select=select,
+        frozen_input=frozen_input,
+        source_provenance=read_summary_version(session, version_id).manifest[
+            "provenance"
+        ],
+        html_renderer=html_renderer,
+        pdf_adapter=pdf_adapter,
+    )

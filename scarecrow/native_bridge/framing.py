@@ -11,6 +11,7 @@ from typing import TypeVar
 from scarecrow.runtime_protocol import (
     RUNTIME_PROTOCOL,
     RUNTIME_VERSION,
+    VOICE_CLIP_COMMANDS,
 )
 
 BRIDGE_PROTOCOL = "scarecrow.native.bridge"
@@ -54,6 +55,8 @@ def encode_frame(
         )
     except (TypeError, ValueError) as exc:
         raise BridgeProtocolError(f"frame is not JSON serializable: {exc}") from exc
+    if message.get("command") in VOICE_CLIP_COMMANDS:
+        max_bytes = min(max_bytes, MAX_FRAME_BYTES - 1)
     if len(encoded) > max_bytes:
         raise BridgeProtocolError(f"frame exceeds {max_bytes} bytes")
     return encoded
@@ -72,6 +75,8 @@ def decode_frame(
         raise BridgeProtocolError(f"invalid JSON frame: {exc}") from exc
     if not isinstance(value, dict):
         raise BridgeProtocolError("frame must be a JSON object")
+    if value.get("command") in VOICE_CLIP_COMMANDS and len(raw) >= MAX_FRAME_BYTES:
+        raise BridgeProtocolError("voice clip frame must be strictly below limit")
     return value
 
 

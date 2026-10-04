@@ -1,5 +1,6 @@
 import Foundation
 import CoreFoundation
+import CryptoKit
 
 func recordingWireInteger(_ value: Any?) -> Int? {
     guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
@@ -205,6 +206,37 @@ public struct ScarecrowRecordingHistoryEntry: Equatable, Sendable {
     }
 }
 
+/// Small history horizon; correction checkpoints and deltas never cross the bridge.
+public struct ScarecrowRecordingHistoryMetadata: Equatable, Sendable {
+    public let baseRevision: Int
+    public let earliestUndoableRevision: Int
+    public let retainedCount: Int
+    public let retainedBytes: Int
+    public let horizonShortened: Bool
+    public let olderHistoryCompacted: Bool
+
+    public var statusText: String {
+        let status = olderHistoryCompacted ? "Older history compacted. " : ""
+        let horizon = horizonShortened ? "Undo horizon shortened by the byte budget. " : ""
+        return status + horizon + "\(retainedCount) retained changes. Undo available from revision \(earliestUndoableRevision)."
+    }
+
+    static func fromDictionary(_ raw: [String: Any], revision: Int) -> Self? {
+        guard recordingWireInteger(raw["version"]) == 2,
+              let base = recordingWireInteger(raw["base_revision"]), base >= 0, base <= revision,
+              let earliest = recordingWireInteger(raw["earliest_undoable_revision"]), earliest == base,
+              let count = recordingWireInteger(raw["retained_count"]), (0...100).contains(count),
+              count == revision - base,
+              let bytes = recordingWireInteger(raw["retained_bytes"]), (2...(2 * 1024 * 1024)).contains(bytes),
+              let shortened = recordingWireBoolean(raw["horizon_shortened"]),
+              let compacted = recordingWireBoolean(raw["older_history_compacted"]), compacted == (base > 0)
+        else { return nil }
+        return .init(baseRevision: base, earliestUndoableRevision: earliest,
+            retainedCount: count, retainedBytes: bytes, horizonShortened: shortened,
+            olderHistoryCompacted: compacted)
+    }
+}
+
 public struct ScarecrowRecordingDocument: Equatable, Sendable {
     public let sessionID: String
     public let sourceSHA256: String
@@ -219,9 +251,21 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
     public let isReadOnly: Bool
     public let nextCursor: Int?
     public let hasMore: Bool
+    public let historyMetadata: ScarecrowRecordingHistoryMetadata?
+    public let projectionDigest: String?
+    public let mappingDigest: String?
+    public let inputDigest: String?
+    public let selectedSummaryVersionID: String?
+    public let selectedSummaryInputDigest: String?
+    public let selectedSummaryStale: Bool
+
+    public var correctionStateAvailable: Bool {
+        !(conflictReason ?? "").hasPrefix("correction-state-unavailable:")
+    }
+    public var historyComplete: Bool { correctionStateAvailable }
 
     public var correctedText: String {
-        guard !hasConflict else { return "" }
+        guard correctionStateAvailable, historyComplete, !hasConflict else { return "" }
         return entries
             .filter { !$0.isDeleted && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .map(\.text)
@@ -241,7 +285,11 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
         summaryText: String? = nil,
         isReadOnly: Bool = false,
         nextCursor: Int? = nil,
-        hasMore: Bool = false
+        hasMore: Bool = false,
+        historyMetadata: ScarecrowRecordingHistoryMetadata? = nil,
+        projectionDigest: String? = nil, mappingDigest: String? = nil, inputDigest: String? = nil,
+        selectedSummaryVersionID: String? = nil, selectedSummaryInputDigest: String? = nil,
+        selectedSummaryStale: Bool = false
     ) {
         self.sessionID = sessionID
         self.sourceSHA256 = sourceSHA256
@@ -253,9 +301,16 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
         self.hasConflict = hasConflict
         self.conflictReason = conflictReason
         self.summaryText = summaryText
-        self.isReadOnly = isReadOnly
+        self.isReadOnly = isReadOnly || (conflictReason ?? "").hasPrefix("correction-state-unavailable:")
         self.nextCursor = nextCursor
         self.hasMore = hasMore
+        self.historyMetadata = historyMetadata
+        self.projectionDigest = projectionDigest
+        self.mappingDigest = mappingDigest
+        self.inputDigest = inputDigest
+        self.selectedSummaryVersionID = selectedSummaryVersionID
+        self.selectedSummaryInputDigest = selectedSummaryInputDigest
+        self.selectedSummaryStale = selectedSummaryStale
     }
 
     public static func fromPayload(_ payload: [String: Any]) -> ScarecrowRecordingDocument? {
@@ -271,13 +326,51 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
               let rawRetained = payload["retained_corrections"] as? [[String: Any]],
               payload["summary_chunks"] is [String],
               recordingWireBoolean(payload["summary_available"]) != nil else { return nil }
+        if payload["selected_summary_stale"] != nil && recordingWireBoolean(payload["selected_summary_stale"]) == nil { return nil }
+        for field in ["projection_digest", "mapping_digest", "input_digest", "selected_summary_input_digest"] {
+            if let value = payload[field], !(value is NSNull) {
+                guard let digest = value as? String, digest.count == 64,
+                      digest.allSatisfy({ "0123456789abcdef".contains($0) }) else { return nil }
+            }
+        }
         if hasMore && recordingWireInteger(payload["next_cursor"]) == nil { return nil }
         if !hasMore, let next = payload["next_cursor"], !(next is NSNull) { return nil }
-        let entries = rawEntries.compactMap(ScarecrowRecordingEntry.fromDictionary)
-        let history = rawHistory.compactMap(ScarecrowRecordingHistoryEntry.fromDictionary)
+        let decodedEntries = rawEntries.compactMap(ScarecrowRecordingEntry.fromDictionary)
+        let historyVersions = [payload["history_version"] ?? 1] + rawHistory.map { $0["version"] ?? 1 }
+        guard historyVersions.allSatisfy({ (recordingWireInteger($0) ?? 0) > 0 }) else { return nil }
+        let metadata: ScarecrowRecordingHistoryMetadata?
+        if let raw = payload["history_metadata"] as? [String: Any], recordingWireInteger(payload["history_version"]) == 2 {
+            guard let decoded = ScarecrowRecordingHistoryMetadata.fromDictionary(raw, revision: revision) else { return nil }
+            metadata = decoded
+        } else { metadata = nil }
+        let supportedVersion = metadata == nil ? 1 : 2
+        let unknownHistory = historyVersions.contains { recordingWireInteger($0) != supportedVersion && recordingWireInteger($0) != 1 }
+        let history = unknownHistory ? [] : rawHistory.compactMap(ScarecrowRecordingHistoryEntry.fromDictionary)
         let receipts = rawReceipts.compactMap(ScarecrowRecordingMutationReceipt.fromPayload)
-        guard entries.count == rawEntries.count, history.count == rawHistory.count,
+        guard decodedEntries.count == rawEntries.count, (unknownHistory || history.count == rawHistory.count),
               receipts.count == rawReceipts.count else { return nil }
+        // A decoder default is not immutable-source provenance. Unknown history
+        // may describe effective rows, so restore only explicitly anchored originals.
+        let entries = unknownHistory ? zip(rawEntries, decodedEntries).compactMap { raw, entry -> ScarecrowRecordingEntry? in
+            guard !entry.isSidecarAddition, entry.source != "sidecar",
+                  entry.lineIndex >= 0, !entry.sourceDigest.isEmpty,
+                  let original = raw["original_text"] as? String else { return nil }
+            return ScarecrowRecordingEntry(id: entry.id, lineIndex: entry.lineIndex,
+                sourceDigest: entry.sourceDigest, entryType: entry.entryType,
+                source: entry.source, elapsed: entry.elapsed, timestamp: entry.timestamp,
+                text: original, originalText: original)
+        } : decodedEntries
+        var reason = payload["conflict_reason"] as? String
+        if unknownHistory {
+            // Keep this reason independent of page contents: the frozen client
+            // requires identical protection state throughout aggregation.
+            let unavailable = "unsupported history wire version; history incomplete; original source unavailable where original_text provenance is absent; original speaker and annotation metadata unavailable"
+            if let existing = reason, existing.hasPrefix("correction-state-unavailable:") {
+                reason = existing + "; " + unavailable
+            } else {
+                reason = "correction-state-unavailable: " + unavailable + (reason.map { "; " + $0 } ?? "")
+            }
+        }
         let retained = (try? JSONSerialization.data(withJSONObject: rawRetained)) ?? Data()
         let nextCursor = recordingWireInteger(payload["next_cursor"])
         return ScarecrowRecordingDocument(
@@ -289,11 +382,18 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
             receipts: receipts,
             retainedCorrectionsData: retained,
             hasConflict: hasConflict,
-            conflictReason: payload["conflict_reason"] as? String,
+            conflictReason: reason,
             summaryText: payload["summary_text"] as? String ?? (payload["summary_available"] as? Bool == true ? "" : nil),
             isReadOnly: isReadOnly,
             nextCursor: nextCursor,
-            hasMore: hasMore
+            hasMore: hasMore,
+            historyMetadata: unknownHistory ? nil : metadata,
+            projectionDigest: unknownHistory ? nil : payload["projection_digest"] as? String,
+            mappingDigest: unknownHistory ? nil : payload["mapping_digest"] as? String,
+            inputDigest: unknownHistory ? nil : payload["input_digest"] as? String,
+            selectedSummaryVersionID: unknownHistory ? nil : payload["selected_summary_version_id"] as? String,
+            selectedSummaryInputDigest: unknownHistory ? nil : payload["selected_summary_input_digest"] as? String,
+            selectedSummaryStale: recordingWireBoolean(payload["selected_summary_stale"]) ?? false
         )
     }
 }
@@ -358,6 +458,7 @@ public struct ScarecrowRecordingMutationReceipt: Equatable, Sendable {
     public let sourceSHA256: String
     public let timestamp: Date
     public let action: String
+    public let requestDigest: String?
     public let ok: Bool
     public let error: String?
 
@@ -367,6 +468,7 @@ public struct ScarecrowRecordingMutationReceipt: Equatable, Sendable {
         sourceSHA256: String,
         timestamp: Date,
         action: String = "edit",
+        requestDigest: String? = nil,
         sessionID: String? = nil,
         ok: Bool = true,
         error: String? = nil
@@ -377,6 +479,7 @@ public struct ScarecrowRecordingMutationReceipt: Equatable, Sendable {
         self.sourceSHA256 = sourceSHA256
         self.timestamp = timestamp
         self.action = action
+        self.requestDigest = requestDigest
         self.ok = ok
         self.error = error
     }
@@ -389,6 +492,11 @@ public struct ScarecrowRecordingMutationReceipt: Equatable, Sendable {
               let timestamp = payload["timestamp"] as? NSNumber, timestamp.doubleValue.isFinite, CFGetTypeID(timestamp) != CFBooleanGetTypeID() else {
             return nil
         }
+        let requestDigest = payload["request_digest"] as? String
+        if let raw = payload["request_digest"], !(raw is NSNull) {
+            guard let value = requestDigest, value.utf8.count == 64,
+                  value.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
+        }
         let sourceSHA256 = payload["source_sha256"] as? String ?? ""
         let ts = (payload["timestamp"] as? NSNumber)?.doubleValue ?? 0.0
         return ScarecrowRecordingMutationReceipt(
@@ -397,6 +505,7 @@ public struct ScarecrowRecordingMutationReceipt: Equatable, Sendable {
             sourceSHA256: sourceSHA256,
             timestamp: Date(timeIntervalSince1970: ts),
             action: payload["action"] as? String ?? "edit",
+            requestDigest: requestDigest,
             sessionID: payload["session_id"] as? String,
             ok: payload["ok"] as? Bool ?? true,
             error: payload["error"] as? String
@@ -481,5 +590,57 @@ public struct ScarecrowRecordingSearchPage: Equatable, Sendable {
             hasMore: hasMore,
             isIncomplete: incomplete
         )
+    }
+}
+
+/// Typed decode boundary for the canonical recording_voices_v1 response.
+public struct ScarecrowRecordingVoices: Equatable, Sendable {
+    public let recordingID: String
+    public let revision: Int
+    public let sourceSHA256: String
+    public let mappingDigest: String
+    public let projectionDigest: String
+    public let mappingData: Data
+
+    public static func fromPayload(_ payload: [String: Any]) -> Self? {
+        guard payload["schema"] as? String == "recording_voices_v1",
+              let id = payload["recording_id"] as? String, !id.isEmpty,
+              let revision = recordingWireInteger(payload["revision"]), revision >= 0,
+              let source = payload["source_sha256"] as? String,
+              let mapping = payload["mapping_digest"] as? String,
+              let projection = payload["projection_digest"] as? String,
+              [source, mapping, projection].allSatisfy({ $0.count == 64 && $0.allSatisfy { "0123456789abcdef".contains($0) } }),
+              let values = payload["effective_mapping"] as? [String: Any],
+              let data = try? JSONSerialization.data(withJSONObject: values, options: [.sortedKeys]) else { return nil }
+        return Self(recordingID: id, revision: revision, sourceSHA256: source,
+                    mappingDigest: mapping, projectionDigest: projection, mappingData: data)
+    }
+}
+
+/// Matches Python compute_entry_digest: sorted compact JSON with ASCII string escapes.
+enum ScarecrowRecordingIntent {
+    static func digest(_ value: [String: Any]) throws -> String {
+        let raw = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes])
+        guard let text = String(data: raw, encoding: .utf8) else { throw ScarecrowBridgeClientError.invalidFrame }
+        var ascii = ""
+        for unit in text.utf16 {
+            if unit > 127 { ascii += String(format: "\\u%04x", unit) }
+            else if let scalar = UnicodeScalar(unit) { ascii.unicodeScalars.append(scalar) }
+        }
+        return SHA256.hash(data: Data(ascii.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+    static func edit(_ edits: [ScarecrowRecordingEntryEdit], revision: Int, source: String,
+                     acknowledge: Bool = false) throws -> String {
+        let normalized = edits.map { edit -> [String: Any] in
+            var value = edit.toDictionary
+            if let elapsed = edit.elapsed { value["elapsed"] = String(format: "%.17g", elapsed) }
+            return value
+        }
+        return try digest(["action": "edit", "edits": normalized, "expected_revision": revision,
+            "source_sha256": source, "acknowledge_nonundoable": acknowledge])
+    }
+    static func undo(revision: Int, source: String, target: Int? = nil) throws -> String {
+        try digest(["action": "undo", "expected_revision": revision, "source_sha256": source,
+                    "target_revision": target ?? revision - 1, "acknowledge_nonundoable": false])
     }
 }

@@ -154,6 +154,20 @@ class AecRecoveryMixin:
                 outcome = handle.wait(timeout=32.0)
                 return bool(outcome.ok and outcome.result)
             return False
+        boundary = getattr(self, "_system_boundary", None)
+        if boundary is not None:
+            boundary.quiesce("aec_tier2")
+            holder = getattr(self, "_far_sink_holder", None)
+            if holder is not None:
+                holder.target = None
+            batch = getattr(self, "_batch", None)
+            drain = getattr(batch, "boundary_drain", None)
+            try:
+                if callable(drain):
+                    drain(self._stt_source(), self._sys_capture, self.elapsed)
+            finally:
+                boundary.close_system()
+                self._sys_capture = None
         with self._lock:
             old_aec = self._aec_capture
             mic_muted = self._mic_muted
@@ -187,6 +201,10 @@ class AecRecoveryMixin:
                     self._aec_capture = fresh
                     self._aec_liveness_started_at = self._monotonic()
                     self._sync_resource_projection(state=ResourceState.LIVE)
+        if boundary is not None:
+            if fresh is not None:
+                self._resume_system_boundary()
+            boundary.flush_events()
         if fresh is None:
             if not retryable:
                 # The aggregate is gone; no later attempt can rebuild on it.

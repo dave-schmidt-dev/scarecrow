@@ -145,6 +145,7 @@ extension ScarecrowMacContentView {
             .padding(24)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier(destination.pageIdentifier)
     }
 
@@ -233,39 +234,8 @@ extension ScarecrowMacContentView {
     }
 
     var audioControlStrip: some View {
-        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-            if let message = model.unsupportedCapabilityMessage {
-                Text(message)
-                    .font(.caption)
-                    .foregroundStyle(Color.scarecrowTextSecondary)
-                    .accessibilityIdentifier("scarecrow.audio-controls.unsupported")
-            }
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: ScarecrowDesign.Spacing.s) {
-                    inputControl
-                }
-                .fixedSize(horizontal: true, vertical: false)
-
-                VStack(spacing: ScarecrowDesign.Spacing.s) {
-                    inputControl
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .center)
-            .disabled(!model.supportsAudioControls || !model.canStop)
-            .buttonStyle(ScarecrowMacActionButtonStyle())
-            .controlSize(.small)
-        }
-        .accessibilityIdentifier("scarecrow.audio-controls")
-    }
-
-    private var inputControl: some View {
-        Menu(model.activeInputLabel) {
-            ForEach(model.inputDevices) { device in
-                Button(device.name) { model.switchInput(to: device.id) }
-            }
-        }
-        .disabled(!model.canSwitchInput)
-        .accessibilityLabel(model.activeInputLabel)
+        audioControlsEntry
+            .accessibilityIdentifier("scarecrow.audio-controls")
     }
 
     /// Leading clearance for the standard close/minimize/zoom buttons. The shell

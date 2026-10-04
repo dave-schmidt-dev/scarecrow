@@ -61,9 +61,13 @@ extension ScarecrowMacContentView {
                     }
                 } else if nearby.state == .paired {
                     HStack(spacing: ScarecrowDesign.Spacing.s) {
-                        Button("Re-pair") { nearby.forget(); nearby.startPairing() }
+                        Button("Re-pair") {
+                            pendingPairingRemoval = .rePair
+                        }
                             .buttonStyle(ScarecrowMacActionButtonStyle())
-                        Button("Forget iPhone", role: .destructive) { nearby.forget() }
+                        Button("Forget iPhone", role: .destructive) {
+                            pendingPairingRemoval = .forget
+                        }
                             .buttonStyle(
                                 ScarecrowMacActionButtonStyle(emphasis: .destructive))
                     }
@@ -75,7 +79,32 @@ extension ScarecrowMacContentView {
                 }
             }
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("scarecrow.settings.deviceAndTransfer")
+        .confirmationDialog(
+            "Remove the saved iPhone pairing?",
+            isPresented: Binding(
+                get: { pendingPairingRemoval != nil },
+                set: { if !$0 { pendingPairingRemoval = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingPairingRemoval
+        ) { action in
+            Button(action == .rePair ? "Remove and Re-pair" : "Forget iPhone", role: .destructive) {
+                resolvePairingRemoval(confirmed: true)
+            }
+            Button("Cancel", role: .cancel) { resolvePairingRemoval(confirmed: false) }
+        } message: { action in
+            Text(action == .rePair
+                 ? "The saved pairing will be removed. You’ll need to confirm a new code on both devices."
+                 : "The saved pairing will be removed. Direct transfers will require pairing again.")
+        }
+    }
+
+    private func resolvePairingRemoval(confirmed: Bool) {
+        ScarecrowPairingRemoval.resolve(
+            &pendingPairingRemoval, confirmed: confirmed,
+            rePair: { nearby.forget(); nearby.startPairing() },
+            forget: { nearby.forget() })
     }
 
     private var deviceDetails: some View {
@@ -115,6 +144,7 @@ extension ScarecrowMacContentView {
                 spacing: ScarecrowDesign.Spacing.l
             ) {
                 appearanceSettingsCard
+                modelsSettingsCard
                 ForEach(Self.settingsCards) { card in
                     settingsCard(for: card)
                 }
@@ -123,12 +153,26 @@ extension ScarecrowMacContentView {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(24)
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier(ScarecrowDesign.Destination.settings.pageIdentifier)
         .onAppear {
             nearby.refresh()
             recordings.refresh()
             model.refreshMicrophonePermission()
         }
+    }
+
+    private var modelsSettingsCard: some View {
+        Self.modelsSettingsCard(model: componentsModel)
+    }
+
+    /// The production Settings composition is shared by mounted render fixtures.
+    static func modelsSettingsCard(model: ScarecrowModelsViewModel) -> some View {
+        ScarecrowSessionCard {
+            ScarecrowModelsView(model: model).frame(height: 560)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("scarecrow.settings.models")
     }
 
     private var appearanceSettingsCard: some View {
@@ -161,9 +205,11 @@ extension ScarecrowMacContentView {
                                     ? [.isSelected] : [])
                     }
                 }
+                .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("scarecrow.settings.textSize")
             }
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("scarecrow.settings.appearance")
     }
 
@@ -222,6 +268,7 @@ extension ScarecrowMacContentView {
             .labeledContentStyle(ScarecrowSettingsRowStyle())
             .accessibilityIdentifier("scarecrow.settings.library-summary")
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("scarecrow.settings.recordings")
     }
 
@@ -274,6 +321,7 @@ extension ScarecrowMacContentView {
                 }
             }
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("scarecrow.settings.access")
     }
 
@@ -296,4 +344,20 @@ extension ScarecrowMacContentView {
         }
     }
 
+}
+
+/// Consume the requested action before invoking its owner, including repeated submissions.
+enum ScarecrowPairingRemoval {
+    case rePair, forget
+
+    static func resolve(_ pending: inout Self?, confirmed: Bool,
+                        rePair: () -> Void, forget: () -> Void) {
+        let action = pending
+        pending = nil
+        guard confirmed, let action else { return }
+        switch action {
+        case .rePair: rePair()
+        case .forget: forget()
+        }
+    }
 }

@@ -50,6 +50,50 @@ class PostprocessingMixin:
             runtime = self._runtime
             if session is None or runtime is None:
                 return False
+            from types import SimpleNamespace
+
+            from scarecrow.native_runtime.summary_versions import capture_summary_job
+
+            source_cfg = self._default_cfg()
+            cfg = SimpleNamespace(OBSIDIAN_VAULT_DIR=source_cfg.OBSIDIAN_VAULT_DIR)
+            session_key = str(session.session_dir)
+            prior = getattr(self, "_component_job_binding", None)
+            if prior is None or prior[0] != session_key:
+                job = capture_summary_job(runtime, source_cfg, session)
+                self._component_job_binding = (session_key, job, cfg)
+            else:
+                _, job, cfg = prior
+            n_segments = self._segment
+            sys_audio = self._sys_audio
+            skip_summary = self.skip_summary
+            processing_owner = runtime.component_processing_owner
+            from scarecrow.legacy_summary.pipeline import deliberate_legacy_default
+            from scarecrow.native_runtime.summary_versions import (
+                prepare_pipeline_admission,
+            )
+
+            legacy_default = deliberate_legacy_default(
+                session,
+                summary_job=job,
+                component_processing_owner=processing_owner,
+                selection=runtime.component_selection_snapshot(),
+            )
+            admission = None
+            admission_error = None
+            if not legacy_default:
+                try:
+                    admission = prepare_pipeline_admission(
+                        runtime.document_store,
+                        session,
+                        job,
+                        skip_summary=skip_summary,
+                        n_segments=n_segments,
+                        sys_audio_enabled=sys_audio,
+                    )
+                except Exception:
+                    admission_error = (
+                        "Pinned selection is unavailable: immutable admission required"
+                    )
             adapter = runtime.decision_adapter
             bind_session = getattr(adapter, "bind_session", None)
             if callable(bind_session):
@@ -69,12 +113,19 @@ class PostprocessingMixin:
 
                     result = run_native_post_session_pipeline(
                         session,
-                        n_segments=self._segment,
-                        sys_audio_enabled=self._sys_audio,
-                        cfg=self._default_cfg(),
+                        n_segments=n_segments,
+                        sys_audio_enabled=sys_audio,
+                        cfg=cfg,
+                        legacy_default=legacy_default,
+                        summary_job=job,
+                        component_processing_owner=processing_owner,
+                        summary_admission=admission,
+                        document_store=runtime.document_store,
+                        admission_error=admission_error,
+                        pdf_adapter=getattr(self, "_summary_pdf_adapter", None),
                         request_decision=runtime.request_decision,
                         progress_callback=lambda message: runtime.emit_status(message),
-                        skip_summary=self.skip_summary,
+                        skip_summary=skip_summary,
                         processing_control=self.processing_control,
                     )
                     summary_skipped = bool(getattr(result, "skipped", False))
@@ -330,7 +381,10 @@ class PostprocessingMixin:
                     },
                 )
             checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-            if not isinstance(checkpoint, dict) or checkpoint.get("version") != 1:
+            if not isinstance(checkpoint, dict) or checkpoint.get("version") not in {
+                1,
+                2,
+            }:
                 raise ValueError("unsupported checkpoint")
             segments = int(checkpoint["n_segments"])
             sys_audio = bool(checkpoint["sys_audio_enabled"])

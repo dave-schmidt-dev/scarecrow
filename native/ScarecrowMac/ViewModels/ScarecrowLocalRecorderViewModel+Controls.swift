@@ -28,11 +28,12 @@ extension ScarecrowLocalRecorderViewModel {
         default: return false
         }
     }
-    public var supportsAudioControls: Bool { capabilities.contains("audio_controls") }
+    public var supportsAudioControls: Bool { capabilities.contains("audio_controls") || canSendMute || canSendLegacyGain || supportsCapturePreferences }
     public var supportsInputSelection: Bool { capabilities.contains("input_devices") }
     public var canSwitchInput: Bool {
         connectionState == .connected
             && supportsInputSelection
+            && (capabilities.contains("switch_input") || capabilities.contains("audio_controls"))
             && hasLoadedInputDevices
             && canStop
     }
@@ -206,6 +207,7 @@ extension ScarecrowLocalRecorderViewModel {
 
     private func drainAutomaticMetadataRefreshes() async {
         while connectionState == .connected, !startLifecycleLeaseActive {
+            if await drainCaptureCommand() { continue }
             if let epoch = pendingAutomaticAnnotationEpoch {
                 pendingAutomaticAnnotationEpoch = nil
                 guard epoch == annotationEpoch,
@@ -231,7 +233,7 @@ extension ScarecrowLocalRecorderViewModel {
         }
         automaticMetadataRefreshTask = nil
         if connectionState == .connected, !startLifecycleLeaseActive,
-           pendingAutomaticAnnotationEpoch != nil || pendingAutomaticInputEpoch != nil {
+           pendingAutomaticAnnotationEpoch != nil || pendingAutomaticInputEpoch != nil || pendingCaptureRead || (queuedCaptureEdit != nil && canEditCapturePreferences && !captureRefreshRequired) {
             automaticMetadataRefreshTask = Task { @MainActor [weak self] in
                 await self?.drainAutomaticMetadataRefreshes()
             }
@@ -252,6 +254,7 @@ extension ScarecrowLocalRecorderViewModel {
 
     private func finishStartLifecycleLease() {
         startLifecycleLeaseActive = false
+        requestCaptureSnapshot()
         refreshAutomaticMetadata(
             annotations: Self.activeRuntimeStates.contains(runtimeState),
             inputDevices: supportsInputSelection)
@@ -284,24 +287,21 @@ extension ScarecrowLocalRecorderViewModel {
     }
     public func switchInput(to id: Int) {
         guard canSwitchInput, inputDevices.contains(where: { $0.id == id }) else { return }
-        let previous = selectedInputID
-        selectedInputID = id
-        command("switch_input", payload: ["device_id": String(id)]) { [weak self] in
-            self?.selectedInputID = previous
-        }
+        pendingInputID = id
+        sendAudioCommand("switch_input", payload: ["device_id": String(id)])
     }
     public func setMuted(source: String, muted: Bool) {
-        let previous = source == "mic" ? micMuted : systemMuted
-        if source == "mic" { micMuted = muted } else { systemMuted = muted }
-        command("mute", payload: ["source": source, "muted": String(muted)]) { [weak self] in
-            if source == "mic" { self?.micMuted = previous } else { self?.systemMuted = previous }
-        }
+        guard canSendMute, ["mic", "sys"].contains(source) else { return }
+        if source == "mic" { pendingMicMute = muted } else { pendingSystemMute = muted }
+        sendAudioCommand("mute", payload: ["source": source, "muted": String(muted)])
     }
     public func setGain(source: String, preset: String) {
-        let previous = source == "mic" ? micGain : systemGain
-        if source == "mic" { micGain = preset } else { systemGain = preset }
-        command("gain", payload: ["source": source, "preset": preset]) { [weak self] in
-            if source == "mic" { self?.micGain = previous } else { self?.systemGain = previous }
+        guard let gain = ScarecrowCaptureGainPreset(rawValue: preset),
+              ["mic", "sys"].contains(source) else { return }
+        if supportsCapturePreferences {
+            editCapturePreferences(source == "mic" ? .init(micGain: gain) : .init(sysGain: gain))
+        } else if canSendLegacyGain {
+            sendAudioCommand("gain", payload: ["source": source, "preset": preset])
         }
     }
     public func recoverProcessing(sessionID: String) {

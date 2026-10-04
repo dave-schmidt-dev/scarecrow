@@ -46,7 +46,8 @@ final class ScarecrowRecordingDetailTests: XCTestCase {
         var stored = Self.document()
         let model = ScarecrowRecordingDetailViewModel(load: { _ in stored }, edit: { address, mutation, revision, sha, edits in
             let receipt = ScarecrowRecordingMutationReceipt(mutationID: mutation, revision: revision + 1,
-                sourceSHA256: sha, timestamp: Date(), sessionID: address)
+                sourceSHA256: sha, timestamp: Date(),
+                requestDigest: try ScarecrowRecordingIntent.edit(edits, revision: revision, source: sha), sessionID: address)
             stored = Self.document(row, revision: revision + 1, entries: [Self.entry(edits[0].text)], receipts: [receipt])
             return receipt
         }, undo: { _, _, _ in throw ScarecrowBridgeClientError.invalidFrame })
@@ -80,7 +81,8 @@ final class ScarecrowRecordingDetailTests: XCTestCase {
         }, edit: { address, mutation, revision, sha, edits in
             acceptedMutationID = mutation
             let receipt = ScarecrowRecordingMutationReceipt(mutationID: mutation, revision: revision + 1,
-                sourceSHA256: sha, timestamp: Date(), sessionID: address)
+                sourceSHA256: sha, timestamp: Date(),
+                requestDigest: try ScarecrowRecordingIntent.edit(edits, revision: revision, source: sha), sessionID: address)
             stored = Self.document(row, revision: revision + 1,
                 entries: [Self.entry(edits[0].text)], receipts: [receipt])
             return receipt
@@ -196,14 +198,16 @@ final class ScarecrowRecordingDetailTests: XCTestCase {
         let model = ScarecrowRecordingDetailViewModel(load: { _ in stored }, edit: { address, mutation, revision, sha, edits in
             received = edits
             let receipt = ScarecrowRecordingMutationReceipt(mutationID: mutation, revision: revision + 1,
-                sourceSHA256: sha, timestamp: Date(), sessionID: address)
+                sourceSHA256: sha, timestamp: Date(),
+                requestDigest: try ScarecrowRecordingIntent.edit(edits, revision: revision, source: sha), sessionID: address)
             stored = Self.document(row, revision: revision + 1,
                 entries: [Self.entry(), Self.entry(edits[0].text, id: edits[0].entryID, type: "note", tag: edits[0].tag)],
                 receipts: [receipt])
             return receipt
         }, undo: { address, revision, sha in
             let receipt = ScarecrowRecordingMutationReceipt(mutationID: "undo-task", revision: revision + 1,
-                sourceSHA256: sha, timestamp: Date(), action: "undo", sessionID: address)
+                sourceSHA256: sha, timestamp: Date(), action: "undo",
+                requestDigest: try ScarecrowRecordingIntent.undo(revision: revision, source: sha), sessionID: address)
             stored = Self.document(row, revision: revision + 1, receipts: [receipt])
             return receipt
         })
@@ -261,7 +265,8 @@ final class ScarecrowRecordingDetailTests: XCTestCase {
             calls.append((mutation, revision, sha, edits))
             if calls.count == 1 { throw ScarecrowBridgeClientError.unavailable("unknown outcome") }
             let receipt = ScarecrowRecordingMutationReceipt(mutationID: mutation, revision: revision + 1,
-                sourceSHA256: sha, timestamp: Date(), sessionID: address)
+                sourceSHA256: sha, timestamp: Date(),
+                requestDigest: try ScarecrowRecordingIntent.edit(edits, revision: revision, source: sha), sessionID: address)
             stored = Self.document(row, revision: revision + 1, entries: [Self.entry(edits[0].text)], receipts: [receipt])
             return receipt
         }, undo: { _, _, _ in throw ScarecrowBridgeClientError.invalidFrame })
@@ -290,7 +295,8 @@ final class ScarecrowRecordingDetailTests: XCTestCase {
         let model = ScarecrowRecordingDetailViewModel(load: { _ in stored }, edit: { address, mutation, revision, sha, edits in
             savedRevision = revision
             let receipt = ScarecrowRecordingMutationReceipt(mutationID: mutation, revision: revision + 1,
-                sourceSHA256: sha, timestamp: Date(), sessionID: address)
+                sourceSHA256: sha, timestamp: Date(),
+                requestDigest: try ScarecrowRecordingIntent.edit(edits, revision: revision, source: sha), sessionID: address)
             stored = Self.document(row, revision: revision + 1, entries: [Self.entry(edits[0].text)], receipts: [receipt])
             return receipt
         }, undo: { _, _, _ in throw ScarecrowBridgeClientError.invalidFrame })
@@ -357,7 +363,8 @@ final class ScarecrowRecordingDetailTests: XCTestCase {
             XCTAssertEqual(model.canRetrySave, !definitive)
             XCTAssertFalse(model.isLoading || model.isSaving)
             let receipt = ScarecrowRecordingMutationReceipt(mutationID: calls[0].0, revision: 1,
-                sourceSHA256: calls[0].2, timestamp: Date(), sessionID: row.canonicalDirectoryName)
+                sourceSHA256: calls[0].2, timestamp: Date(),
+                requestDigest: try? ScarecrowRecordingIntent.edit(calls[0].3, revision: calls[0].1, source: calls[0].2), sessionID: row.canonicalDirectoryName)
             stored = Self.document(row, revision: 1, receipts: [receipt])
             await model.select(row)
             XCTAssertFalse(model.hasDraft)

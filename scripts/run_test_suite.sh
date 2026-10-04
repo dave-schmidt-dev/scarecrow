@@ -115,12 +115,31 @@ run_pytest() {
   # dedicated process group so a timeout cannot leave workers behind.
   exec env -i \
     "${runtime_env[@]}" \
-    "$PYTHON" -c 'import os, sys, runpy; os.setsid(); sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")' \
+    "$PYTHON" -c 'import os, sys, runpy; sys.path.insert(0, os.environ["PYTHONPATH"]); os.setsid(); sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")' \
     "$PYTEST_WRAPPER" "$@"
 }
 
 # --- Run all test files in parallel ---
 TEST_FILES=(
+  tests/test_summary_requests.py
+  tests/test_summary_versions.py
+  tests/test_summary_version_exports.py
+    tests/test_component_job_snapshots.py
+  tests/test_component_assets.py
+  tests/test_component_settings.py
+  tests/test_pipeline_qualification_metrics.py
+  tests/test_pipeline_qualification_identity_echo.py
+  tests/test_pipeline_qualification_replay.py
+  tests/test_pipeline_qualification_overlap.py
+  tests/test_pipeline_qualification_wire_smoke.py
+  tests/test_pipeline_qualification_schedule.py
+  tests/test_speaker_library_legacy_writer.py
+  tests/test_speaker_identity_migration.py
+  tests/test_capture_controls.py
+  tests/test_capture_compatibility.py
+  tests/test_capture_preferences.py
+  tests/test_component_readiness.py
+  tests/test_native_runtime_components.py
   tests/test_mac_installer.py
   tests/test_build_install_mac_app.py
   tests/test_native_mvp_contract_cloudkit_gate.py
@@ -166,6 +185,8 @@ TEST_FILES=(
   tests/test_native_runtime_terminal_latch.py
   tests/test_native_bridge_close_and_teardown.py
   tests/test_native_bridge_protocol_framing.py
+  tests/test_voice_clip_transport.py
+  tests/test_voice_excerpt_audio.py
   tests/test_native_bridge_stop_ordering_heartbeat.py
   tests/test_native_bridge_meter_backlog_postprocessing.py
   tests/test_native_bridge_relaunch_handshake.py
@@ -174,7 +195,14 @@ TEST_FILES=(
   tests/test_mac_tui_parity_receipt.py
   tests/test_native_import.py
   tests/test_recording_document.py
+  tests/test_recording_voice_assignments.py
+  tests/test_speaker_assignment_consumers.py
+  tests/test_legacy_speaker_membership.py
+  tests/test_recording_projection_parity.py
+  tests/test_recording_snapshot_api.py
+  tests/test_recording_document_rollback.py
   tests/test_recording_document_regressions.py
+  tests/test_recording_revision_capacity.py
   tests/test_native_runtime_recording_documents.py
   tests/test_app.py
   tests/test_jsonl_schema.py
@@ -208,8 +236,11 @@ TEST_FILES=(
   tests/test_summarizer_targeted_edit.py
   tests/test_summarizer_segments.py
   tests/test_summary_review.py
+  tests/test_legacy_summary_compatibility.py
+  tests/test_legacy_summary_producers.py
   tests/test_task_review.py
   tests/test_sys_audio.py
+  tests/test_system_routing_boundary.py
   tests/test_audio_tap.py
   tests/test_pipeline.py
   tests/test_session_pipeline_sequencing.py
@@ -265,9 +296,13 @@ TEST_FILES=(
   tests/test_replay_test_segment.py
   tests/test_report.py
   tests/test_config.py
+  tests/test_tap_routing.py
+  tests/test_tap_routing_owner.py
   tests/test_inv9_single_tap.py
   tests/test_audio_util.py
   tests/test_chunk_buffer.py
+  tests/test_source_span_buffer.py
+  tests/test_turn_sample_clock.py
   tests/test_aec_capture_lifecycle.py
   tests/test_aec_capture_stream.py
   tests/test_aec_capture_corpus_hook.py
@@ -327,6 +362,10 @@ TEST_FILES=(
   tests/test_efficacy_boundary_drain_driver.py
   tests/test_efficacy_baseline_fixture.py
   tests/test_a26_activation_candidate_smoke.py
+  tests/test_summary_pipeline_consumers.py
+  tests/test_summary_projection.py
+  tests/test_native_summary_versions.py
+  tests/test_release_blockers.py
 )
 
 if [ -n "${SCARECROW_TEST_FILES+x}" ]; then

@@ -52,6 +52,11 @@ class TeardownMixin:
                 self._pause_drain_thread = None
 
     def _teardown_sources(self) -> None:
+        boundary = getattr(self, "_system_boundary", None)
+        if boundary is not None:
+            boundary.quiesce("terminal")
+        if self._far_sink_holder is not None:
+            self._far_sink_holder.target = None
         for resource in (self._aec_capture, self._sys_capture, self._audio_recorder):
             stop = getattr(resource, "stop", None)
             if callable(stop):

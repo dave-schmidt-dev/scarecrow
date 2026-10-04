@@ -98,6 +98,7 @@ extension ScarecrowLocalRecorderViewModel {
 
     /// Clears what the live capture screen displays about the current session.
     func resetSessionTelemetry() {
+        resetCaptureControls()
         transcriptLines = []
         savedAnnotations = []
         transcriptRows = []
@@ -139,9 +140,14 @@ extension ScarecrowLocalRecorderViewModel {
     }
 
     func apply(event: ScarecrowBridgeEvent) {
+        if consumeCaptureReply(event) { return }
         recordRefusedCommandReply(event)
         if event.name == "capabilities" {
-            if capabilities != event.capabilities { capabilities = event.capabilities }
+            if capabilities != event.capabilities {
+                resetCaptureControls()
+                capabilities = event.capabilities
+                requestCaptureSnapshot()
+            }
             if capabilities.contains("input_devices"), !startLifecycleLeaseActive {
                 let sessionIsActive = Self.activeRuntimeStates.contains(runtimeState)
                 refreshAutomaticMetadata(
@@ -157,7 +163,9 @@ extension ScarecrowLocalRecorderViewModel {
             }
         }
         let previousState = runtimeState
+        let previousCaptureEpoch = captureEpoch
         if let state = event.state { applyRuntimeState(state) }
+        if captureEpoch != previousCaptureEpoch { requestCaptureSnapshot() }
         // After the state, so a snapshot is judged against the session that is
         // live now rather than the one that was live a line ago.
         if event.name == "annotation_snapshot" {

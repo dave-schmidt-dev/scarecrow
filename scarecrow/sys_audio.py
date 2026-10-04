@@ -74,6 +74,10 @@ class SystemAudioCapture:
         self._lock = threading.Lock()
         self._recording = False
         self._paused = False
+        # Legacy capture remains unqualified until an owner explicitly binds
+        # a strict provenance fence; no source clock is inferred here.
+        self._routing_boundary = None
+        self._placeholder_events = []
         # In-flight ingestion fence (AJ-1). _ingest_inflight counts ingestions
         # that passed the _recording gate and have not finished; _ingest_idle
         # wraps self._lock (NOT a second lock -- nesting the two would
@@ -337,26 +341,27 @@ class SystemAudioCapture:
             if not self._aec_gap_active or self._aec_gap_started_at is None:
                 return None
             duration = max(0.0, time.monotonic() - self._aec_gap_started_at)
-            expected_frames = round(duration * self._sample_rate)
+            expected_frames = None
             self._aec_gap_active = False
             self._aec_gap_started_at = None
-            self._aec_gap_expected_frames += expected_frames
-            self._aec_gap_missed_frames += expected_frames
+            # No callback-count/source-clock proof exists during this gap.
             self._aec_gap_duration_seconds += duration
             event = {
                 "type": "aec_gap",
                 "phase": "end",
                 "gap_id": self._aec_gap_id,
                 "sample_rate": self._sample_rate,
-                "expected_frames": expected_frames,
-                "missed_frames": expected_frames,
+                "expected_frames": None,
+                "missed_frames": None,
+                "start_sample": None,
+                "end_sample": None,
                 "gap_duration_seconds": duration,
                 "outcome": outcome,
             }
             self._aec_gap_events.append(event)
         log.info(
             "aec_gap phase=end gap_id=%d outcome=%s duration=%.6fs "
-            "sample_rate=%d expected_frames=%d missed_frames=%d",
+            "sample_rate=%d expected_frames=%s missed_frames=%s",
             event["gap_id"],
             outcome,
             duration,
@@ -441,6 +446,53 @@ class SystemAudioCapture:
         """Current buffer duration in seconds."""
         return self._transcription_buffer.buffer_seconds
 
+    def bind_routing_boundary(self, boundary) -> None:
+        """Bind the existing owner's admission fence, without a new PCM owner."""
+        self._routing_boundary = boundary
+
+    @property
+    def placeholder_events(self):
+        """Snapshot truthful queued/written/durably archived placeholder outcomes."""
+        with self._lock:
+            return tuple(dict(event) for event in self._placeholder_events)
+
+    def ingest_placeholder(self, span) -> bool:
+        """Queue proven-count archive-only silence; never enter STT or meters."""
+        from dataclasses import asdict
+
+        event = {"type": "routing_placeholder", **asdict(span), "state": "queued"}
+        if span.sample_rate != self._sample_rate or not 0 < span.sample_count <= 262144:
+            return False
+        with self._lock:
+            if not self._recording or len(self._placeholder_events) >= 600:
+                return False
+            self._placeholder_events.append(event)
+            try:
+                self._write_queue.put_nowait(
+                    (
+                        "routing_placeholder",
+                        np.zeros(span.sample_count, dtype=np.int16),
+                        event,
+                    )
+                )
+            except queue.Full:
+                event["state"] = "queue_failed"
+                self._frames_dropped += 1
+                return False
+        return True
+
+    def _write_item(self, item):
+        event = item[2] if len(item) == 3 else None
+        failed_before = self._disk_write_failed
+        self._write_chunk(item[1])
+        if event is not None:
+            with self._lock:
+                event["state"] = (
+                    "write_failed"
+                    if self._disk_write_failed or failed_before
+                    else "written"
+                )
+
     def ingest_frames(self, mono_f32: np.ndarray) -> None:
         """Ingest mono aggregate frames without performing blocking I/O.
 
@@ -449,6 +501,19 @@ class SystemAudioCapture:
         to the meters and transcription buffer.  The bounded writer handoff
         is deliberately ``put_nowait`` so an AEC callback never waits on disk.
         """
+        boundary = self._routing_boundary
+        if boundary is not None:
+            with boundary.raw_admission() as allowed:
+                if allowed:
+                    self._ingest_authorized_frames(mono_f32)
+                    return
+            boundary.callback(
+                np.asarray(mono_f32).reshape(-1), self._ingest_authorized_frames
+            )
+            return
+        self._ingest_authorized_frames(mono_f32)
+
+    def _ingest_authorized_frames(self, mono_f32):
         frames = np.asarray(mono_f32, dtype=np.float32).reshape(-1)
         if frames.size == 0:
             return
@@ -598,10 +663,9 @@ class SystemAudioCapture:
                         except queue.Empty:
                             break
                         if remaining is not None:
-                            self._write_chunk(remaining[1])
+                            self._write_item(remaining)
                     break
-                _tag, data = item
-                self._write_chunk(data)
+                self._write_item(item)
         except Exception:
             self._writer_crashed = True
             self._disk_write_failed = True
@@ -620,6 +684,16 @@ class SystemAudioCapture:
                     self._disk_write_failed = True
                     log.exception("Failed to close sound file")
                 self._sound_file = None
+            with self._lock:
+                for event in self._placeholder_events:
+                    if event["state"] == "written":
+                        event["state"] = (
+                            "durably_archived"
+                            if closed_ok
+                            and not self._writer_crashed
+                            and not self._disk_write_failed
+                            else "close_failed"
+                        )
             if closed_ok and not self._writer_crashed:
                 self._durable_close = True
                 if self._incomplete_marker_path is not None:

@@ -21,6 +21,8 @@ from scarecrow.decision_runtime import (
 )
 from scarecrow.runtime_protocol import (
     ARCHIVE_COMMANDS,
+    COMPONENT_COMMANDS,
+    VOICE_CLIP_COMMANDS,
     CommandName,
     EventName,
     RuntimeCommand,
@@ -119,7 +121,24 @@ class CommandRouterMixin:
     def _dispatch_validated(self, command: RuntimeCommand) -> dict[str, object]:
         name = command.name
         payload = command.payload
+        if name in VOICE_CLIP_COMMANDS:
+            outcome = self.dispatch_voice_clip_operation(command).future.result()
+            if not outcome.response.ok:
+                raise RuntimeCommandError(
+                    outcome.response.error_code, outcome.response.error
+                )
+            return outcome.response.payload
+        if name in COMPONENT_COMMANDS:
+            return self._dispatch_components(command)
+        if name in {
+            CommandName.CAPTURE_SNAPSHOT,
+            CommandName.CAPTURE_PREFERENCES,
+            CommandName.CAPTURE_PREFERENCES_UPDATE,
+            CommandName.CAPTURE_INVENTORY,
+        }:
+            return self._dispatch_capture_controls(command)
         if name is CommandName.START:
+            capture_selection = self.component_selection_snapshot()
             with self._lock:
                 if not self._accepting:
                     raise RuntimeCommandError(
@@ -135,6 +154,7 @@ class CommandRouterMixin:
                     )
                 self.writer_lease.acquire(self.owner_id)
                 self._active_payload = dict(payload)
+                self._capture_component_selection = capture_selection
             # Reset after both lifecycle and coordinator admission succeed,
             # before the capture owner opens the new resource graph.
             self._reset_terminal_latches_for_new_session()

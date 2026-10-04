@@ -15,6 +15,7 @@ from scarecrow.speaker_library import (
     SpeakerLibrary,
     _library_lock,
 )
+from scarecrow.speaker_library.persistence import LibraryUnavailableError
 
 from . import calibration_collect
 from .sidecars import _load_diar_sidecar, _load_emb_sidecar
@@ -73,6 +74,21 @@ def _cmd_rebuild(argv: list[str]) -> int:
     lock_cm = contextlib.nullcontext() if dry_run else _library_lock(library_path)
 
     with lock_cm:
+        existing = SpeakerLibrary.load(library_path, current_model=EMBEDDING_MODEL_ID)
+        if not existing.available:
+            print(
+                f"  Library unavailable/read-only: {existing.unavailable_reason}",
+                file=sys.stderr,
+            )
+            return 1
+
+        if existing.schema_version == 2:
+            print(
+                "  Schema-2 rebuild requires Stage B integration; read-only.",
+                file=sys.stderr,
+            )
+            return 1
+
         # Collect all labeled embeddings from on-disk sidecars.
         labeled, _n_scanned = calibration_collect.collect_labeled_embeddings(
             recordings_dir
@@ -83,7 +99,6 @@ def _cmd_rebuild(argv: list[str]) -> int:
             return 0
 
         # Preserve existing thresholds when the old library can be read.
-        existing = SpeakerLibrary.load(library_path, current_model=EMBEDDING_MODEL_ID)
         t_high, t_low = existing.thresholds
 
         # Build a brand-new empty library with the current model ID.
@@ -126,7 +141,15 @@ def _cmd_rebuild(argv: list[str]) -> int:
         n_speakers = new_library.stats()["total_speakers"]
 
         if not dry_run:
-            new_library.save()
+            try:
+                new_library._save_lock_held = True
+                try:
+                    new_library.save()
+                finally:
+                    new_library._save_lock_held = False
+            except LibraryUnavailableError as exc:
+                print(f"  Library unavailable/read-only: {exc}", file=sys.stderr)
+                return 1
 
     dry_tag = " (dry-run)" if dry_run else ""
     n_samp_word = "sample" if n_admitted == 1 else "samples"

@@ -251,6 +251,20 @@ def test_rotation_result_is_discarded_when_the_generation_advances(
     from scarecrow import capture as capture_module
 
     fixture = _rotating_owner(tmp_path)
+    rollback_done = threading.Event()
+    original_factory = fixture.owner._sys_capture_factory
+
+    def observed_system_factory(**kwargs):
+        resource = original_factory(**kwargs)
+        original_stop = resource.stop
+
+        def stop():
+            original_stop()
+            rollback_done.set()
+
+        resource.stop = stop
+        return resource
+
     original_worker = capture_module.finalize_rotation_worker
 
     def advancing_worker(old_mic, old_sys, build_recorders, next_seg, mic_device_id):
@@ -262,7 +276,10 @@ def test_rotation_result_is_discarded_when_the_generation_advances(
     monkeypatch.setattr(capture_module, "finalize_rotation_worker", advancing_worker)
     assert fixture.runtime.dispatch(command("start")).ok
 
+    fixture.owner._sys_capture_factory = observed_system_factory
     fixture.owner.poll(elapsed=30)
+    # Lease expiration completes the public handle before rollback finishes.
+    assert rollback_done.wait(1), "expired worker did not close its sys resource"
 
     assert len(fixture.mic_factory.made) == 2
     assert len(fixture.sys_factory.made) == 2

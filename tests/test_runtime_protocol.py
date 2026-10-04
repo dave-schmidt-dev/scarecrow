@@ -56,3 +56,93 @@ def test_command_and_event_wire_shapes_remain_stable() -> None:
     )
     assert event.to_message()["event"] == "status"
     assert event.to_message()["state"] == "idle"
+
+
+def test_history_wire_metadata_and_stale_cursor_are_bounded(tmp_path):
+    from scarecrow.native_runtime.recording_documents import RecordingDocumentsMixin
+    from scarecrow.recording_document import RecordingEntryEdit
+    from scarecrow.runtime_protocol import RuntimeState
+
+    class SyntheticArchive(RecordingDocumentsMixin):
+        state = RuntimeState.IDLE
+
+    directory = tmp_path / "synthetic"
+    directory.mkdir()
+    (directory / "transcript.jsonl").write_text(
+        '{"type":"transcript","text":"original","elapsed":0}\n'
+    )
+    runtime = SyntheticArchive()
+    runtime._init_recording_documents(tmp_path)
+    try:
+        doc = runtime.document_store.load_document(directory.name)
+        entry = doc.entries[0]
+        runtime.document_store.apply_edits(
+            directory.name,
+            mutation_id="edit",
+            expected_revision=0,
+            expected_source_sha256=doc.source_sha256,
+            edits=[
+                RecordingEntryEdit(
+                    entry.entry_id,
+                    expected_digest=entry.source_digest,
+                    text="correction",
+                )
+            ],
+        )
+        read = runtime.dispatch_archive_command(
+            RuntimeCommand.from_message(
+                {
+                    "command": "recording_document",
+                    "payload": {"session_id": directory.name},
+                }
+            )
+        )
+        assert read.ok and read.payload["history_version"] == 2
+        assert read.payload["history_metadata"]["retained_count"] == 1
+        assert "details" not in read.payload["history"][0]
+        stale = runtime.dispatch_archive_command(
+            RuntimeCommand.from_message(
+                {
+                    "command": "recording_document",
+                    "payload": {
+                        "session_id": directory.name,
+                        "cursor": 1,
+                        "expected_revision": 0,
+                        "expected_source_sha256": doc.source_sha256,
+                    },
+                }
+            )
+        )
+        assert not stale.ok and stale.error_code.value == "stale"
+        invalid = runtime.dispatch_archive_command(
+            RuntimeCommand.from_message(
+                {
+                    "command": "recording_edit",
+                    "payload": {
+                        "session_id": directory.name,
+                        "expected_revision": 1,
+                        "expected_source_sha256": doc.source_sha256,
+                        "acknowledge_nonundoable": "yes",
+                        "mutation_id": "bad",
+                        "edits": [],
+                    },
+                }
+            )
+        )
+        assert not invalid.ok and invalid.error_code.value == "document_validation"
+    finally:
+        runtime.shutdown_recording_documents()
+
+
+def test_canonical_voice_and_snapshot_commands_are_archive_operations():
+    from scarecrow.runtime_protocol import ARCHIVE_COMMANDS
+
+    for name in (
+        "recording_voice_read",
+        "recording_voice_assign",
+        "recording_snapshot",
+        "recording_summary_select",
+    ):
+        command = RuntimeCommand.from_message({"command": name, "payload": {}})
+        assert command.name in ARCHIVE_COMMANDS
+        assert command.to_message()["command"] == name

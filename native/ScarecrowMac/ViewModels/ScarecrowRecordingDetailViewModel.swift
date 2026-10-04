@@ -12,11 +12,15 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
         var note = ""
         var tag = "NOTE"
         var mutationID: String?
+        var requestDigest: String?
         var baseRevision: Int?
         var baseSHA: String?
         var retryRejected = false
         var pendingEdits: [ScarecrowRecordingEntryEdit] = []
     }
+    @Published private(set) var nonundoableExplanation: String?
+    private var acknowledgedEdit: ((String, String, Int, String, [ScarecrowRecordingEntryEdit]) async throws -> ScarecrowRecordingMutationReceipt)?
+    private var acknowledgesNonundoable = false
     @Published var selectedTab = "Transcript"
     @Published private(set) var row: ScarecrowMacRecordingRow?
     @Published private(set) var document: ScarecrowRecordingDocument?
@@ -44,6 +48,8 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
             return (try await loader.load(artifact)).text
         }
         load = { try await client.loadDocument(sessionID: $0) }
+        acknowledgedEdit = { try await client.applyEdits(sessionID: $0, mutationID: $1,
+            expectedRevision: $2, expectedSourceSHA256: $3, edits: $4, acknowledgeNonundoable: true) }
         edit = { try await client.applyEdits(sessionID: $0, mutationID: $1,
             expectedRevision: $2, expectedSourceSHA256: $3, edits: $4) }
         undoOperation = { try await client.undo(sessionID: $0, expectedRevision: $1,
@@ -57,15 +63,18 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
     var canEdit: Bool {
         guard let row, let document else { return false }
         return row.processingState == .complete && !document.isReadOnly && !document.hasConflict
+            && document.correctionStateAvailable && document.historyComplete
             && !document.sourceSHA256.isEmpty && !isLoading && !isSaving
             && draft.mutationID == nil
     }
     var hasDraft: Bool { !draft.texts.isEmpty || !draft.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draft.mutationID != nil }
     var canExport: Bool {
-        document != nil && document?.hasConflict == false && !isLoading && !isSaving && draft.mutationID == nil
+        document != nil && document?.hasConflict == false && document?.correctionStateAvailable == true
+            && document?.historyComplete == true && !isLoading && !isSaving && draft.mutationID == nil
     }
     var canRetrySave: Bool {
         row?.processingState == .complete && draft.mutationID != nil && !draft.pendingEdits.isEmpty
+            && (document.map { !$0.isReadOnly && $0.correctionStateAvailable && $0.historyComplete } ?? true)
             && draft.baseRevision != nil && draft.baseSHA != nil && !draft.retryRejected && !isLoading && !isSaving
     }
     var entries: [ScarecrowRecordingEntry] {
@@ -90,6 +99,7 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
     func reconfigure(client: ScarecrowRecordingDocumentClient) {
         if let row { drafts[draftKey(row.canonicalDirectoryName)] = draft }
         generation += 1
+        nonundoableExplanation = nil; acknowledgesNonundoable = false
         row = nil; document = nil; sourceSummary = nil; draft = Draft(); errorMessage = nil; isLoading = false; isSaving = false
         namespace = client.recordingsDirectory.standardizedFileURL.path
         let loader = ScarecrowMacArtifactLoader(recordingsDirectory: client.recordingsDirectory)
@@ -98,6 +108,8 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
             return (try await loader.load(artifact)).text
         }
         load = { try await client.loadDocument(sessionID: $0) }
+        acknowledgedEdit = { try await client.applyEdits(sessionID: $0, mutationID: $1,
+            expectedRevision: $2, expectedSourceSHA256: $3, edits: $4, acknowledgeNonundoable: true) }
         edit = { try await client.applyEdits(sessionID: $0, mutationID: $1,
             expectedRevision: $2, expectedSourceSHA256: $3, edits: $4) }
         undoOperation = { try await client.undo(sessionID: $0, expectedRevision: $1, expectedSourceSHA256: $2) }
@@ -111,6 +123,7 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
     func select(_ row: ScarecrowMacRecordingRow?) async {
         if let old = self.row { drafts[draftKey(old.canonicalDirectoryName)] = draft }
         generation += 1
+        nonundoableExplanation = nil; acknowledgesNonundoable = false
         let token = generation
         self.row = row; document = nil; sourceSummary = nil; errorMessage = nil; isSaving = false
         draft = row.flatMap { drafts[draftKey($0.canonicalDirectoryName)] } ?? Draft()
@@ -125,7 +138,8 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
         } catch {
             guard generation == token else { return }
             errorMessage = error.localizedDescription
-            if let summaryLoader {
+            if let summaryLoader, let bridgeError = error as? ScarecrowBridgeClientError,
+               case .unsupportedDocuments = bridgeError {
                 do {
                     let summary = try await summaryLoader(row)
                     guard generation == token else { return }
@@ -174,7 +188,9 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
     private func reconcileDraft(_ loaded: ScarecrowRecordingDocument) {
         clearEmptyAnchor()
         if let mutationID = draft.mutationID,
-           loaded.receipts.contains(where: { $0.mutationID == mutationID && $0.ok && $0.sourceSHA256 == loaded.sourceSHA256 }) {
+           loaded.receipts.contains(where: { $0.mutationID == mutationID && $0.ok
+               && $0.requestDigest != nil && $0.requestDigest == draft.requestDigest
+               && $0.sourceSHA256 == draft.baseSHA && $0.revision == (draft.baseRevision ?? -1) + 1 }) {
             draft = Draft()
             if let row { drafts.removeValue(forKey: draftKey(row.canonicalDirectoryName)) }
         } else if hasDraft, let revision = draft.baseRevision,
@@ -199,8 +215,10 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
                 tag: draft.tag, entryType: "note", elapsed: doc.entries.last?.elapsed ?? 0, source: "sidecar"))
         }
         guard !edits.isEmpty else { return }
+        nonundoableExplanation = nil; acknowledgesNonundoable = false
         let mutationID = UUID().uuidString
         draft.mutationID = mutationID; draft.pendingEdits = edits
+        draft.requestDigest = try? ScarecrowRecordingIntent.edit(edits, revision: doc.revision, source: doc.sourceSHA256)
         drafts[draftKey(row.canonicalDirectoryName)] = draft
         await submitPendingSave(isRetry: false)
     }
@@ -214,23 +232,38 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
         guard let row, let mutationID = draft.mutationID, let revision = draft.baseRevision,
               let sourceSHA = draft.baseSHA else { return }
         let edits = draft.pendingEdits
+        let intent = try? ScarecrowRecordingIntent.edit(edits, revision: revision, source: sourceSHA,
+            acknowledge: acknowledgesNonundoable)
+        guard let intent else { return }
+        draft.requestDigest = intent
+        drafts[draftKey(row.canonicalDirectoryName)] = draft
         let token = generation
         isSaving = true; errorMessage = nil
         var receivedAcceptedReceipt = false
         do {
-            let receipt = try await edit(row.canonicalDirectoryName, mutationID, revision, sourceSHA, edits)
+            let operation = acknowledgesNonundoable ? (acknowledgedEdit ?? edit) : edit
+            let receipt = try await operation(row.canonicalDirectoryName, mutationID, revision, sourceSHA, edits)
+            nonundoableExplanation = nil; acknowledgesNonundoable = false
             receivedAcceptedReceipt = true
+            guard receipt.requestDigest == intent else { throw ScarecrowBridgeClientError.invalidFrame }
             let loaded = try await load(row.canonicalDirectoryName)
             guard generation == token else { return }
             guard loaded.sessionID == row.canonicalDirectoryName, loaded.revision >= receipt.revision,
                   loaded.sourceSHA256 == receipt.sourceSHA256,
-                  loaded.receipts.contains(where: { $0.mutationID == mutationID && $0.ok }) else {
+                  loaded.receipts.contains(where: { $0.mutationID == mutationID && $0.ok && $0.requestDigest == intent }) else {
                 throw ScarecrowBridgeClientError.invalidFrame
             }
             document = loaded; reconcileDraft(loaded)
         } catch {
             guard generation == token else { return }
-            if !receivedAcceptedReceipt, !isRetry,
+            if !receivedAcceptedReceipt,
+               let bridgeError = error as? ScarecrowBridgeClientError,
+               case .commandFailed(let message, let code) = bridgeError,
+               code == "document_capacity", message.contains("Acknowledge this explanation") {
+                nonundoableExplanation = message
+                acknowledgesNonundoable = false
+                errorMessage = nil
+            } else if !receivedAcceptedReceipt, !isRetry,
                let bridgeError = error as? ScarecrowBridgeClientError,
                case .commandFailed(_, let code) = bridgeError,
                let code, Self.definiteRejectionCodes.contains(code) {
@@ -253,17 +286,35 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
         if generation == token { isSaving = false }
     }
 
+    func acknowledgeNonundoableSave() async {
+        guard nonundoableExplanation != nil, acknowledgedEdit != nil, canRetrySave else { return }
+        acknowledgesNonundoable = true
+        await submitPendingSave(isRetry: true)
+    }
+
+    func cancelNonundoableSave() {
+        nonundoableExplanation = nil; acknowledgesNonundoable = false
+        draft.mutationID = nil; draft.pendingEdits = []
+        if let row { drafts[draftKey(row.canonicalDirectoryName)] = draft }
+    }
+
+    var canUndo: Bool {
+        canEdit && !hasDraft && (document.map { $0.revision > ($0.historyMetadata?.earliestUndoableRevision ?? 0) } ?? false)
+    }
+
     func undo() async {
-        guard canEdit, !hasDraft, let row, let doc = document, doc.revision > 0 else { return }
+        guard canUndo, let row, let doc = document else { return }
         let token = generation
         isSaving = true; errorMessage = nil
         do {
+            let intent = try ScarecrowRecordingIntent.undo(revision: doc.revision, source: doc.sourceSHA256)
             let receipt = try await undoOperation(row.canonicalDirectoryName, doc.revision, doc.sourceSHA256)
+            guard receipt.requestDigest == intent else { throw ScarecrowBridgeClientError.invalidFrame }
             let loaded = try await load(row.canonicalDirectoryName)
             guard token == generation else { return }
             guard loaded.sessionID == row.canonicalDirectoryName, loaded.revision >= receipt.revision,
                   loaded.sourceSHA256 == receipt.sourceSHA256,
-                  loaded.receipts.contains(where: { $0.mutationID == receipt.mutationID && $0.ok })
+                  loaded.receipts.contains(where: { $0.mutationID == receipt.mutationID && $0.ok && $0.requestDigest == intent })
             else { throw ScarecrowBridgeClientError.invalidFrame }
             document = loaded
         } catch {

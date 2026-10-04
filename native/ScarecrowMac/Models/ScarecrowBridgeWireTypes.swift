@@ -1,3 +1,4 @@
+import CoreFoundation
 import Darwin
 import Foundation
 import ScarecrowShared
@@ -176,6 +177,7 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
     public let sessionStartedAt: Date?
     public let telemetry: [String: Double]?
     public let recallTimedOut: Bool?
+    public let captureSnapshot: ScarecrowCaptureSnapshot?
 
     public init(
         name: String,
@@ -205,7 +207,8 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
         timestamp: Date? = nil,
         sessionStartedAt: Date? = nil,
         telemetry: [String: Double]? = nil,
-        recallTimedOut: Bool? = nil
+        recallTimedOut: Bool? = nil,
+        captureSnapshot: ScarecrowCaptureSnapshot? = nil
     ) {
         self.name = name
         self.state = state
@@ -232,6 +235,7 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
         self.sessionStartedAt = sessionStartedAt
         self.telemetry = telemetry
         self.recallTimedOut = recallTimedOut
+        self.captureSnapshot = captureSnapshot
         self.annotations = annotations
         self.annotationRevision = annotationRevision
         self.annotationSessionID = annotationSessionID
@@ -357,6 +361,8 @@ public enum ScarecrowBridgeFrameParser {
         "recording_edit",
         "recording_undo",
         "recording_search",
+     "recording_voice_read", "recording_voice_assign",
+        "recording_snapshot", "recording_summary_select"
     ]
 
     public static func hello(ownerToken: String? = nil) throws -> Data {
@@ -397,6 +403,9 @@ public enum ScarecrowBridgeFrameParser {
         var typedPayload = Dictionary(uniqueKeysWithValues: payload.map { ($0.key, $0.value as Any) })
         if let muted = payload["muted"] { typedPayload["muted"] = muted == "true" }
         if let deviceID = payload["device_id"], let value = Int(deviceID) { typedPayload["device_id"] = value }
+        if name == "capture_preferences_update" {
+            typedPayload = try ScarecrowCaptureWire.updatePayload(payload)
+        }
         return try encode([
             "protocol": protocolName,
             "version": version,
@@ -471,6 +480,7 @@ public enum ScarecrowBridgeFrameParser {
     }
 
     public static func parse(_ data: Data) throws -> ScarecrowBridgeEvent? {
+        guard data.count <= 256 * 1024 else { throw ScarecrowBridgeClientError.invalidFrame }
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw ScarecrowBridgeClientError.invalidFrame
         }
@@ -483,6 +493,7 @@ public enum ScarecrowBridgeFrameParser {
             if let responseCommand, documentCommands.contains(responseCommand) {
                 return nil
             }
+            let captureSnapshot = try ScarecrowCaptureWire.snapshot(from: object)
             let payload = object["payload"] as? [String: Any] ?? [:]
             let devicePayload = payload["devices"] as? [[String: Any]]
             let devices = (devicePayload ?? []).compactMap { item -> ScarecrowBridgeInputDevice? in
@@ -490,7 +501,9 @@ public enum ScarecrowBridgeFrameParser {
                       let name = item["name"] as? String else { return nil }
                 return .init(id: id, name: name)
             }
-            let activeInputID = (payload["active_device_id"] as? NSNumber)?.intValue
+            let activeInputID = ScarecrowCaptureWire.snapshotCommands.contains(responseCommand ?? "")
+                ? captureSnapshot?.activeDeviceID
+                : (payload["active_device_id"] as? NSNumber)?.intValue
             let isRecall = payload.keys.contains("hint") || payload.keys.contains("prior_session")
             let annotationPayload = payload["annotations"] as? [[String: Any]]
             let annotations = annotationPayload.map { items in
@@ -539,7 +552,8 @@ public enum ScarecrowBridgeFrameParser {
                 timestamp: date(object["timestamp"]),
                 sessionStartedAt: date(payload["started_at"]),
                 telemetry: telemetry(payload["telemetry"]),
-                recallTimedOut: payload["timed_out"] as? Bool)
+                recallTimedOut: payload["timed_out"] as? Bool,
+                captureSnapshot: captureSnapshot)
         }
         guard object["type"] as? String == "event", let name = object["event"] as? String else { return nil }
         let payload = object["payload"] as? [String: Any] ?? [:]
@@ -645,5 +659,127 @@ public enum ScarecrowBridgeFrameParser {
         }
         data.append(0x0A)
         return data
+    }
+}
+
+/// Decode the original Task 11.1 row/evidence values at an injected transport seam.
+/// This does not add a bridge handler or discover a runtime observation source.
+enum ScarecrowComponentWire {
+    static func rows(from data: Data, requestID: String, generation: Int,
+                     now: Date = Date(), maxAge: TimeInterval = 30) throws -> [ScarecrowComponentRow] {
+        guard data.count <= 64 * 1024,
+              !requestID.isEmpty, requestID.count <= 128,
+              generation >= 0, generation < 9_007_199_254_740_992,
+              let frame = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              frame["type"] as? String == "response",
+              frame["version"] as? Int == ScarecrowBridgeFrameParser.version,
+              frame["request_id"] as? String == requestID,
+              frame["ok"] as? Bool == true,
+              ["component_list", "component_status"].contains(frame["command"] as? String ?? ""),
+              let payload = frame["payload"] as? [String: Any],
+              payload["request_id"] as? String == requestID,
+              integer(payload["generation"]) == generation,
+              let values = payload["rows"] as? [[String: Any]], values.count == 4 else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        var seen = Set<ScarecrowComponentRole>()
+        return try values.map { value in
+            guard let role = role(value["role"]), seen.insert(role).inserted,
+                  let rawState = value["state"] as? String,
+                  let state = state(rawState) else { throw ScarecrowBridgeClientError.invalidFrame }
+            let configured = try optionalObject(value["configured"], decode: identity)
+            let observed = try optionalObject(value["observation"], decode: observation)
+            let row = ScarecrowComponentRow(role: role, configured: configured,
+                                            observation: observed, now: now, maxAge: maxAge)
+            // Expiry is independently recomputed. A wire label never creates evidence.
+            guard observed == nil ? state == .unknown : observed?.role == role else {
+                throw ScarecrowBridgeClientError.invalidFrame
+            }
+            return row
+        }
+    }
+
+    private static func integer(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              number.doubleValue.isFinite,
+              number.doubleValue.rounded() == number.doubleValue,
+              number.doubleValue >= 0, number.doubleValue < 9_007_199_254_740_992 else { return nil }
+        return number.intValue
+    }
+
+    private static func role(_ value: Any?) -> ScarecrowComponentRole? {
+        guard let text = value as? String else { return nil }
+        if text == "voice_identification" { return .voiceIdentification }
+        return ScarecrowComponentRole(rawValue: text)
+    }
+
+    private static func state(_ text: String) -> ScarecrowComponentState? {
+        switch text {
+        case "absent_daemon": return .absentDaemon
+        case "missing_dependency": return .missingDependency
+        default: return ScarecrowComponentState(rawValue: text)
+        }
+    }
+
+    private static func optionalObject<T>(_ value: Any?, decode: ([String: Any]) throws -> T) throws -> T? {
+        guard let value, !(value is NSNull) else { return nil }
+        guard let object = value as? [String: Any] else { throw ScarecrowBridgeClientError.invalidFrame }
+        return try decode(object)
+    }
+
+    private static func text(_ value: Any?) throws -> String? {
+        guard let value, !(value is NSNull) else { return nil }
+        guard let text = value as? String, text.count <= 512 else { throw ScarecrowBridgeClientError.invalidFrame }
+        return text
+    }
+
+    private static func timestamp(_ value: Any?) throws -> Date {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue.isFinite else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        return Date(timeIntervalSince1970: number.doubleValue)
+    }
+
+    private static func identity(_ value: [String: Any]) throws -> ScarecrowComponentIdentity {
+        guard let modelID = try text(value["model_id"]) else { throw ScarecrowBridgeClientError.invalidFrame }
+        var size: Int64?
+        if let raw = value["verified_size_bytes"], !(raw is NSNull) {
+            guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  number.doubleValue.isFinite, number.doubleValue >= 0,
+                  number.doubleValue < 9_223_372_036_854_775_808,
+                  number.doubleValue.rounded() == number.doubleValue else { throw ScarecrowBridgeClientError.invalidFrame }
+            size = number.int64Value
+        }
+        let result = ScarecrowComponentIdentity(
+            modelID: modelID, revision: try text(value["revision"]), runtime: try text(value["runtime"]),
+            location: try text(value["location"]), format: try text(value["format"]),
+            quantization: try text(value["quantization"]), verifiedSizeBytes: size,
+            verifiedLicense: try text(value["verified_license"]))
+        guard result.isValid else { throw ScarecrowBridgeClientError.invalidFrame }
+        return result
+    }
+
+    private static func evidence(_ value: [String: Any]) throws -> ScarecrowComponentEvidence {
+        guard let object = value["identity"] as? [String: Any],
+              let source = try text(value["source"]) else { throw ScarecrowBridgeClientError.invalidFrame }
+        let result = ScarecrowComponentEvidence(identity: try identity(object), source: source,
+                                                observedAt: try timestamp(value["observed_at"]))
+        guard result.isValid else { throw ScarecrowBridgeClientError.invalidFrame }
+        return result
+    }
+
+    private static func observation(_ value: [String: Any]) throws -> ScarecrowComponentObservation {
+        guard let role = role(value["role"]), let rawState = value["state"] as? String,
+              let state = state(rawState), let source = try text(value["source"]) else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        let result = ScarecrowComponentObservation(
+            role: role, state: state, observedAt: try timestamp(value["observed_at"]), source: source,
+            asset: try optionalObject(value["asset"], decode: evidence),
+            runtime: try optionalObject(value["runtime"], decode: evidence), dependency: try text(value["dependency"]))
+        guard result.isValid else { throw ScarecrowBridgeClientError.invalidFrame }
+        return result
     }
 }

@@ -89,7 +89,11 @@ public final class ScarecrowRecordingDocumentClient {
             }
             if let first = initialDoc {
                 guard doc.hasConflict == first.hasConflict, doc.isReadOnly == first.isReadOnly,
-                      doc.conflictReason == first.conflictReason else { throw ScarecrowBridgeClientError.invalidFrame }
+                      doc.conflictReason == first.conflictReason, doc.historyMetadata == first.historyMetadata,
+                      doc.projectionDigest == first.projectionDigest, doc.mappingDigest == first.mappingDigest,
+                      doc.inputDigest == first.inputDigest, doc.selectedSummaryVersionID == first.selectedSummaryVersionID,
+                      doc.selectedSummaryInputDigest == first.selectedSummaryInputDigest,
+                      doc.selectedSummaryStale == first.selectedSummaryStale else { throw ScarecrowBridgeClientError.invalidFrame }
             }
             allEntries.append(contentsOf: doc.entries)
             allHistory.append(contentsOf: doc.history)
@@ -117,6 +121,11 @@ public final class ScarecrowRecordingDocumentClient {
         guard let base = initialDoc else {
             throw ScarecrowBridgeClientError.invalidFrame
         }
+        if let metadata = base.historyMetadata {
+            guard allHistory.count == metadata.retainedCount,
+                  allHistory.map(\.revision) == Array((metadata.baseRevision + 1)..<(base.revision + 1))
+            else { throw ScarecrowBridgeClientError.invalidFrame }
+        }
         return ScarecrowRecordingDocument(
             sessionID: base.sessionID,
             sourceSHA256: base.sourceSHA256,
@@ -130,8 +139,58 @@ public final class ScarecrowRecordingDocumentClient {
             summaryText: summaryChunks.isEmpty ? base.summaryText : summaryChunks.joined(),
             isReadOnly: base.isReadOnly,
             nextCursor: nil,
-            hasMore: false
+            hasMore: false,
+            historyMetadata: base.historyMetadata,
+            projectionDigest: base.projectionDigest, mappingDigest: base.mappingDigest,
+            inputDigest: base.inputDigest, selectedSummaryVersionID: base.selectedSummaryVersionID,
+            selectedSummaryInputDigest: base.selectedSummaryInputDigest,
+            selectedSummaryStale: base.selectedSummaryStale
         )
+    }
+
+    /// Read scoped voice labels from the Python canonical projection.
+    public func readVoices(sessionID: String) async throws -> ScarecrowRecordingVoices {
+        let response = try await bridge.sendDocumentCommand(name: "recording_voice_read",
+            payload: ["recording_id": sessionID], requestID: UUID().uuidString)
+        guard response.ok, let voices = ScarecrowRecordingVoices.fromPayload(response.payloadDictionary),
+              voices.recordingID == sessionID else { throw ScarecrowBridgeClientError.invalidFrame }
+        return voices
+    }
+
+    /// Human assignment only: Python validates exact run, segment and source membership.
+    public func assignVoice(sessionID: String, runID: String, segmentID: String,
+                            source: String, cluster: String, name: String, remember: Bool = true,
+                            expectedRevision: Int, sourceSHA256: String, mutationID: String,
+                            entryID: String? = nil, confirmWholeEntry: Bool = false,
+                            libraryPersonID: String? = nil) async throws -> ScarecrowRecordingMutationReceipt {
+        var payload: [String: Any] = ["recording_id": sessionID, "run_id": runID,
+            "segment_id": segmentID, "source": source, "cluster_label": cluster,
+            "name": name, "remember": remember, "expected_revision": expectedRevision,
+            "expected_source_sha256": sourceSHA256, "mutation_id": mutationID,
+            "confirm_whole_entry": confirmWholeEntry]
+        if let entryID { payload["entry_id"] = entryID }
+        if let libraryPersonID { payload["library_person_id"] = libraryPersonID }
+        let response = try await bridge.sendDocumentCommand(name: "recording_voice_assign",
+            payload: payload, requestID: UUID().uuidString)
+        guard response.ok, let receipt = ScarecrowRecordingMutationReceipt.fromPayload(response.payloadDictionary),
+              receipt.mutationID == mutationID, receipt.sessionID == sessionID else {
+            throw ScarecrowBridgeClientError.commandFailed(response.error ?? "Voice assignment failed", code: response.errorCode)
+        }
+        return receipt
+    }
+
+    /// Select a verified immutable bundle; originals remain untouched.
+    public func selectSummaryVersion(sessionID: String, versionID: String,
+                                     expectedRevision: Int, mutationID: String) async throws -> ScarecrowRecordingMutationReceipt {
+        let response = try await bridge.sendDocumentCommand(name: "recording_summary_select",
+            payload: ["recording_id": sessionID, "version_id": versionID,
+                      "expected_revision": expectedRevision, "mutation_id": mutationID],
+            requestID: UUID().uuidString)
+        guard response.ok, let receipt = ScarecrowRecordingMutationReceipt.fromPayload(response.payloadDictionary),
+              receipt.mutationID == mutationID, receipt.sessionID == sessionID else {
+            throw ScarecrowBridgeClientError.commandFailed(response.error ?? "Summary selection failed", code: response.errorCode)
+        }
+        return receipt
     }
 
     /// Apply human corrections additively to the document sidecar.
@@ -141,7 +200,8 @@ public final class ScarecrowRecordingDocumentClient {
         mutationID: String = UUID().uuidString,
         expectedRevision: Int,
         expectedSourceSHA256: String,
-        edits: [ScarecrowRecordingEntryEdit]
+        edits: [ScarecrowRecordingEntryEdit],
+        acknowledgeNonundoable: Bool = false
     ) async throws -> ScarecrowRecordingMutationReceipt {
         let requestID = UUID().uuidString
         let payload: [String: Any] = [
@@ -150,8 +210,11 @@ public final class ScarecrowRecordingDocumentClient {
             "expected_revision": expectedRevision,
             "expected_source_sha256": expectedSourceSHA256,
             "edits": edits.map(\.toDictionary),
+            "acknowledge_nonundoable": acknowledgeNonundoable,
         ]
 
+        let expectedIntent = try ScarecrowRecordingIntent.edit(edits, revision: expectedRevision,
+            source: expectedSourceSHA256, acknowledge: acknowledgeNonundoable)
         let response: ScarecrowRecordingDocumentResponse
         do {
             response = try await bridge.sendDocumentCommand(
@@ -164,7 +227,8 @@ public final class ScarecrowRecordingDocumentClient {
             // Reconcile unknown outcome using the exact same mutationID
             if let reconciled = await reconcileMutation(sessionID: sessionID, mutationID: mutationID),
                reconciled.revision == expectedRevision + 1,
-               reconciled.sourceSHA256 == expectedSourceSHA256 {
+               reconciled.sourceSHA256 == expectedSourceSHA256,
+               reconciled.requestDigest == expectedIntent {
                 return reconciled
             }
             throw error
@@ -182,7 +246,7 @@ public final class ScarecrowRecordingDocumentClient {
         }
         guard receipt.mutationID == mutationID, receipt.sessionID == sessionID,
               receipt.ok, receipt.revision == expectedRevision + 1,
-              receipt.sourceSHA256 == expectedSourceSHA256 else {
+              receipt.sourceSHA256 == expectedSourceSHA256, receipt.requestDigest == expectedIntent else {
             throw ScarecrowBridgeClientError.invalidFrame
         }
         return receipt
@@ -208,6 +272,8 @@ public final class ScarecrowRecordingDocumentClient {
             payload["target_revision"] = targetRevision
         }
 
+        let expectedIntent = try ScarecrowRecordingIntent.undo(revision: expectedRevision,
+            source: expectedSourceSHA256, target: targetRevision)
         let response: ScarecrowRecordingDocumentResponse
         do {
             response = try await bridge.sendDocumentCommand(
@@ -220,7 +286,8 @@ public final class ScarecrowRecordingDocumentClient {
             // Reconcile unknown outcome using the exact same mutationID
             if let reconciled = await reconcileMutation(sessionID: sessionID, mutationID: mutationID),
                reconciled.revision == expectedRevision + 1,
-               reconciled.sourceSHA256 == expectedSourceSHA256 {
+               reconciled.sourceSHA256 == expectedSourceSHA256,
+               reconciled.requestDigest == expectedIntent {
                 return reconciled
             }
             throw error
@@ -239,7 +306,7 @@ public final class ScarecrowRecordingDocumentClient {
         guard receipt.mutationID == mutationID, receipt.sessionID == sessionID,
               receipt.ok, receipt.revision == expectedRevision + 1,
               !receipt.sourceSHA256.isEmpty,
-              receipt.sourceSHA256 == expectedSourceSHA256 else {
+              receipt.sourceSHA256 == expectedSourceSHA256, receipt.requestDigest == expectedIntent else {
             throw ScarecrowBridgeClientError.invalidFrame
         }
         return receipt

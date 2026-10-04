@@ -35,6 +35,12 @@ import numpy as np  # noqa: F401
 from scarecrow.config import config  # noqa: F401
 
 from .core import SpeakerLibrary as SpeakerLibrary
+from .identities import AmbiguousNameError as AmbiguousNameError
+from .identities import CompatibilityTuple as CompatibilityTuple
+from .identities import IdentityMatch as IdentityMatch
+from .migration import MigrationReceipt as MigrationReceipt
+from .migration import migrate_library as migrate_library
+from .migration import rollback_library as rollback_library
 from .primitives import DEFAULT_T_HIGH as DEFAULT_T_HIGH
 from .primitives import DEFAULT_T_LOW as DEFAULT_T_LOW
 from .primitives import EMBEDDING_DIM as EMBEDDING_DIM
@@ -61,7 +67,11 @@ __all__ = [
     "MIN_DURATION_S",
     "SCHEMA_VERSION",
     "AdmitResult",
+    "AmbiguousNameError",
+    "CompatibilityTuple",
+    "IdentityMatch",
     "Match",
+    "MigrationReceipt",
     "SampleMeta",
     "SpeakerLibrary",
     "T",
@@ -70,4 +80,6 @@ __all__ = [
     "_make_sample_id",
     "_normalize",
     "log",
+    "migrate_library",
+    "rollback_library",
 ]

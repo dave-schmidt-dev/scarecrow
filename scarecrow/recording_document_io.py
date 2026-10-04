@@ -13,9 +13,12 @@ from collections import OrderedDict
 from pathlib import Path
 
 from .recording_document import (
+    DOCUMENT_VERSION,
     MAX_DOCUMENT_BYTES,
     RECORDING_DOCUMENT_FILENAME,
     DocumentCapacityError,
+    DocumentCorruptError,
+    DocumentUnsupportedVersionError,
     DocumentValidationError,
 )
 
@@ -241,3 +244,202 @@ def verify_import_provenance(
                 os.close(fd)
             if directory is not None:
                 os.close(directory)
+
+
+def parse_sidecar_envelope(raw: bytes) -> dict:
+    """Validate shared bounded envelope without interpreting unknown corrections."""
+    if len(raw) > MAX_DOCUMENT_BYTES:
+        raise DocumentCapacityError("sidecar exceeds maximum byte budget")
+
+    def reject_constant(value: str) -> None:
+        raise ValueError(f"invalid JSON constant: {value}")
+
+    try:
+        data = json.loads(raw.decode("utf-8"), parse_constant=reject_constant)
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+        raise DocumentCorruptError("malformed recording document sidecar") from exc
+    if not isinstance(data, dict):
+        raise DocumentCorruptError("sidecar root must be a JSON object")
+    for key in ("version", "revision", "history_version"):
+        if key == "history_version" and key not in data:
+            continue
+        if type(data.get(key)) is not int or data[key] < (
+            0 if key == "revision" else 1
+        ):
+            raise DocumentCorruptError(f"invalid sidecar {key}")
+    digest = data.get("source_sha256")
+    if (
+        not isinstance(digest, str)
+        or len(digest) != 64
+        or any(c not in "0123456789abcdef" for c in digest)
+    ):
+        raise DocumentCorruptError("invalid source digest")
+    if not isinstance(data.get("session_id"), str):
+        raise DocumentCorruptError("sidecar session address must be a string")
+    for key, kind in (("corrections", dict), ("history", list), ("receipts", list)):
+        if key in data and not isinstance(data[key], kind):
+            raise DocumentCorruptError(f"invalid sidecar {key} type")
+    for entry in data.get("history", []):
+        if (
+            isinstance(entry, dict)
+            and "version" in entry
+            and (type(entry["version"]) is not int or entry["version"] < 1)
+        ):
+            raise DocumentCorruptError("invalid history wire version type")
+    if data["version"] not in (1, DOCUMENT_VERSION):
+        raise DocumentUnsupportedVersionError(
+            data["revision"], digest, f"unsupported document schema {data['version']}"
+        )
+    return data
+
+
+def load_source_entries(session_dir: Path):
+    """Load immutable source anchors and explicit producer membership fields."""
+    from .annotations import project_annotations
+    from .recording_document import (
+        MAX_DOCUMENT_BYTES,
+        DocumentCorruptError,
+        DocumentNotFoundError,
+        RecordingEntry,
+        compute_digest,
+        compute_entry_digest,
+        validate_fields,
+    )
+
+    transcript_path = session_dir / "transcript.jsonl"
+    if not transcript_path.exists():
+        raise DocumentNotFoundError(f"transcript.jsonl missing in {session_dir.name}")
+
+    try:
+        transcript_bytes = _read_file_safe(
+            transcript_path, max_bytes=MAX_DOCUMENT_BYTES
+        )
+    except FileNotFoundError as exc:
+        raise DocumentNotFoundError(
+            f"transcript.jsonl missing in {session_dir.name}"
+        ) from exc
+    except OSError as exc:
+        raise DocumentCorruptError(f"could not read transcript.jsonl: {exc}") from exc
+
+    source_sha256 = compute_digest(transcript_bytes)
+    try:
+        raw_lines = transcript_bytes.decode("utf-8").splitlines()
+    except UnicodeDecodeError as exc:
+        raise DocumentCorruptError("transcript is not valid UTF-8") from exc
+
+    parsed_events: list[tuple[int, str, dict[str, object]]] = []
+    for idx, line in enumerate(raw_lines):
+        line_str = line.strip()
+        if not line_str:
+            continue
+        try:
+            event = json.loads(line_str)
+        except json.JSONDecodeError as exc:
+            raise DocumentCorruptError(
+                f"malformed jsonl record in transcript.jsonl at line {idx}"
+            ) from exc
+        if not isinstance(event, dict):
+            raise DocumentCorruptError(
+                f"invalid jsonl record type (expected object) at line {idx}"
+            )
+        parsed_events.append((idx, line_str, event))
+
+    raw_event_dicts: list[dict[str, object]] = []
+    for idx, _line_str, ev in parsed_events:
+        ev_copy = dict(ev)
+        ev_copy["_raw_line_index"] = idx
+        ev_copy["_raw_digest"] = compute_entry_digest(ev)
+        raw_event_dicts.append(ev_copy)
+
+    projected = project_annotations(raw_event_dicts)
+
+    entries: list[RecordingEntry] = []
+    for ev in projected:
+        event_type = str(ev.get("type", ""))
+        if event_type not in {"transcript", "note"}:
+            continue
+        idx = int(ev.get("_raw_line_index", 0))
+        digest = str(ev.get("_raw_digest", compute_entry_digest(ev)))
+        validate_fields(
+            ev,
+            {"text": str},
+            {
+                "source": str,
+                "elapsed": float,
+                "timestamp": str,
+                "speaker": str,
+                "annotation_id": str,
+                "tag": str,
+            },
+        )
+        text = ev["text"]
+        ann_id = (
+            str(ev["annotation_id"]) if ev.get("annotation_id") is not None else None
+        )
+        entry_id = f"note_{ann_id}" if ann_id else f"line_{idx}"
+        default_src = "mic" if event_type == "transcript" else "note"
+        entries.append(
+            RecordingEntry(
+                entry_id=entry_id,
+                line_index=idx,
+                source_digest=digest,
+                entry_type=event_type,
+                source=str(ev.get("source", default_src)),
+                elapsed=float(ev.get("elapsed", 0.0)),
+                timestamp=str(ev.get("timestamp", "")),
+                text=text,
+                original_text=text,
+                speaker=(str(ev["speaker"]) if ev.get("speaker") is not None else None),
+                annotation_id=ann_id,
+                tag=str(ev["tag"]) if ev.get("tag") is not None else None,
+                run_id=ev.get("run_id") if isinstance(ev.get("run_id"), str) else None,
+                segment_id=str(ev.get("segment_id", "unknown")),
+                cluster_label=ev.get("cluster_label")
+                if isinstance(ev.get("cluster_label"), str)
+                else None,
+                membership_proven=ev.get("membership_proven") is True,
+            )
+        )
+
+    return source_sha256, entries
+
+
+def load_display_evidence(session_dir: Path) -> dict:
+    """Load legacy display inputs without promoting them to membership evidence."""
+    source = _read_file_safe(session_dir / "transcript.jsonl").decode("utf-8")
+    from .recording_document import compute_entry_digest
+
+    display_segments = {}
+    segment = 1
+    for line in source.splitlines():
+        if not line.strip():
+            continue
+        event = json.loads(line)
+        if event.get("type") == "segment_boundary":
+            segment += 1
+        display_segments[compute_entry_digest(event)] = segment
+    sidecars = {}
+    paths = sorted(session_dir.glob("diarization_*.json"))
+    if len(paths) > 256:
+        raise DocumentCapacityError("too many diarization display sidecars")
+    for path in paths:
+        stem = path.stem
+        parts = stem.split("_seg")
+        channel = parts[0].removeprefix("diarization_")
+        if channel not in {"mic", "sys"}:
+            continue
+        try:
+            seg = int(parts[1]) if len(parts) == 2 else 1
+            data = json.loads(_read_file_safe(path))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        key = str(seg)
+        if key not in sidecars or channel == "sys":
+            sidecars[key] = data
+    return {
+        "display_segments": display_segments,
+        "sidecars": sidecars,
+        "segment_map_present": (session_dir / "speakers_segments.json").exists(),
+    }

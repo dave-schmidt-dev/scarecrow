@@ -33,6 +33,11 @@ class _StreamResampler:
         self._total_in = 0  # absolute count of samples fed so far (excl. carry)
         self._next_out_idx = 0  # next dst-rate sample index to emit
 
+    def reset(self) -> None:
+        """Discard resampler carry at an admitted source/policy boundary."""
+        self._carry_sample = None
+        self._total_in = self._next_out_idx = 0
+
     def push(self, block: np.ndarray) -> np.ndarray:
         """Feed one new block of src-rate float32 samples; return dst-rate audio."""
         if len(block) == 0:
@@ -82,11 +87,14 @@ class FarFrameSinkHolder:
     holds ``_lock`` across the sink call rather than copying the target out.
     """
 
-    def __init__(self, *, required: bool = False) -> None:
+    def __init__(self, *, required: bool = False, boundary=None) -> None:
         # Created first: the `target` property setter below needs it.
         self._lock = threading.Lock()
         self._target: Callable[[np.ndarray], None] | None = None
         self.required = required
+        # None preserves ordinary aggregate PCM without source-clock claims.
+        # Strict enforcement requires an explicitly supplied owner boundary.
+        self.boundary = boundary
 
     @property
     def target(self) -> Callable[[np.ndarray], None] | None:
@@ -113,5 +121,8 @@ class FarFrameSinkHolder:
             target = self._target
             if target is None:
                 return False
+            if self.boundary is not None:
+                _epoch, allowed = self.boundary.callback(far_block, target)
+                return allowed
             target(far_block)
             return True

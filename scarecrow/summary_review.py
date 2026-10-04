@@ -7,12 +7,14 @@ import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable
+import tempfile
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from scarecrow.pipeline import NativePipelineIncompleteError
+from scarecrow.recording_document import RecordingDocumentError
 
 SUMMARY_REVIEW_FILENAME = "summary_review.json"
 GENERATED_SUMMARY_FILENAME = "summary.generated.md"
@@ -58,34 +60,8 @@ def _display_summary_body(body: str) -> str:
 
 
 def _persist_edited_summary_body(summary_path: Path, edited_body: str) -> bool:
-    """Replace only the reviewable body, preserving hidden tasks and footer."""
-    original = summary_path.read_text(encoding="utf-8")
-    body, footer = _split_footer(original)
-    action_marker = "\n## Action Items\n"
-    if action_marker in body:
-        _visible, action_items = body.split(action_marker, 1)
-        hidden = action_marker + action_items
-    else:
-        hidden = ""
-    replacement = edited_body.strip()
-    if not replacement:
-        raise NativePipelineIncompleteError("accepted summary body is empty")
-    updated = replacement + hidden + footer
-    if updated == original:
-        return False
-    temp = summary_path.with_name(f".{summary_path.name}.{os.getpid()}.tmp")
-    try:
-        with temp.open("w", encoding="utf-8") as handle:
-            handle.write(updated)
-            if not updated.endswith("\n"):
-                handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp, summary_path)
-    finally:
-        if temp.exists():
-            temp.unlink()
-    return True
+    """Unbound replacement is forbidden; use a qualified human revision."""
+    raise NativePipelineIncompleteError("human revision admission required")
 
 
 def _save_summary_review(
@@ -101,20 +77,27 @@ def _save_summary_review(
     if feedback_rounds:
         payload["feedback_rounds"] = feedback_rounds
     path = summary_review_path(session_dir)
-    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    with temp.open("w", encoding="utf-8") as handle:
-        handle.write(json.dumps(payload, indent=2) + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temp, path)
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=session_dir,
+        prefix=".summary-review-",
+        delete=False,
+    ) as handle:
+        temp = Path(handle.name)
+        try:
+            handle.write(json.dumps(payload, indent=2) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
     return path
 
 
 def _copy_generated_summary(summary_path: Path) -> Path:
-    session_dir = summary_path.parent
-    generated_path = generated_summary_path(session_dir)
-    shutil.copy2(summary_path, generated_path)
-    return generated_path
+    """Keep legacy generated originals immutable; the version is the snapshot."""
+    return summary_path
 
 
 def _resolve_editor() -> str | None:
@@ -158,196 +141,356 @@ def _read_single_key(prompt: str) -> str:
     return ch
 
 
-def prompt_for_summary_review(
+@dataclass(frozen=True, slots=True)
+class SummaryReviewOutcome:
+    """Carry the resulting version path and guarded selection to consumers."""
+
+    summary_path: Path
+    reviewed: bool
+    manually_edited: bool = False
+    selection: str = "unselected"
+
+
+def _review_root(summary_path, store, recording_id):
+    if store is not None:
+        if recording_id is None:
+            raise ValueError("recording_identity_required")
+        root = store.validate_address(recording_id)
+        from scarecrow.summarizer.generation import freeze_parent
+
+        freeze_parent(root, summary_path)
+        return root
+    if summary_path.parent.parent.name == "summary_versions":
+        from scarecrow.summarizer.versions import read_summary_version
+
+        root = summary_path.parent.parent.parent
+        read_summary_version(root, summary_path.parent.name)
+        return root
+    return summary_path.parent
+
+
+def _human_child(
+    summary_path,
+    body,
+    *,
+    store,
+    recording_id,
+    expected_revision,
+    admission_id,
+    parent_identity,
+    input_digest,
+    select,
+    html_renderer,
+    pdf_adapter,
+):
+    from scarecrow.summarizer.generation import publish_human_revision
+
+    if store is None or admission_id is None or expected_revision is None:
+        raise NativePipelineIncompleteError("human revision admission required")
+    outcome = publish_human_revision(
+        store,
+        recording_id,
+        summary_path,
+        body,
+        expected_revision=expected_revision,
+        admission_id=admission_id,
+        select=select,
+        parent_identity=parent_identity,
+        admitted_input_digest=input_digest,
+        html_renderer=html_renderer,
+        pdf_adapter=pdf_adapter,
+    )
+    if (
+        outcome.version is None
+        or outcome.code != "ok"
+        or (select and outcome.selection != "selected")
+    ):
+        raise NativePipelineIncompleteError("human revision publication incomplete")
+    root = store.validate_address(recording_id)
+    return (
+        root / "summary_versions" / outcome.version.version_id / "summary.md",
+        outcome.selection,
+    )
+
+
+def _freeze_review(summary_path, store, recording_id, expected_revision):
+    if store is None:
+        return None, None
+    from scarecrow.summarizer.generation import freeze_parent
+
+    _, identity = freeze_parent(store.validate_address(recording_id), summary_path)
+    snapshot = store.snapshot_for_job(recording_id, expected_revision)
+    return identity, snapshot.input_digest
+
+
+def prompt_for_summary_version_review(
     summary_path: Path,
     *,
-    input_fn: Callable[[str], str] | None = None,
-    print_fn: Callable[..., None] = print,
-    regenerate_fn: Callable[[list[str]], Path | None] | None = None,
-) -> tuple[bool, bool]:
-    """Prompt the user to validate or edit the generated summary.
-
-    Returns ``(reviewed, manually_edited)`` where ``reviewed`` is True when the
-    summary was explicitly accepted or edited, and ``manually_edited`` is True
-    when the user invoked the ``[m]anually edit`` escape hatch. The raw model
-    output is copied to ``summary.generated.md`` exactly once, before any edits.
-    """
-    if not sys.stdin.isatty():
-        return (False, False)
-    if not summary_path.exists():
-        return (False, False)
-
-    # When input_fn is provided (tests), use it for everything.
-    # Otherwise use single-keypress for choices, regular input for feedback.
-    choice_fn: Callable[[str], str] = input_fn or _read_single_key
-    line_fn: Callable[[str], str] = input_fn or input
-
-    body, _footer = _load_summary_parts(summary_path)
-    _copy_generated_summary(summary_path)
-
-    print_fn()
-    print_fn("  Summary review")
-    print_fn("  --------------")
-    print_fn(_display_summary_body(body))
-    print_fn()
-    print_fn("  Options: [a]ccept, [e]dit via feedback, [m]anually edit")
-
-    feedback_rounds: list[str] = []
-    manual_edit = False
-
-    while True:
-        try:
-            choice = choice_fn("  Choice: ").strip().lower() or "a"
-        except KeyboardInterrupt:
-            print_fn()
-            print_fn("  Summary review canceled.")
-            _save_summary_review(summary_path.parent, status="canceled")
-            return (False, manual_edit)
-        if choice in {"a", "accept"}:
-            if manual_edit:
-                _save_summary_review(summary_path.parent, status="edited")
-            else:
-                _save_summary_review(
-                    summary_path.parent,
-                    status="accepted",
-                    feedback_rounds=feedback_rounds or None,
-                )
-            return (True, manual_edit)
-        if choice in {"e", "edit"}:
-            if regenerate_fn is None:
-                print_fn("  Feedback-driven edit is unavailable for this run.")
-                continue
-            print_fn("  Describe factual errors, missing details, or changes to make.")
-            print_fn("  Press Enter on a blank line when finished.")
-            lines: list[str] = []
-            while True:
-                try:
-                    line = line_fn("    > ")
-                except KeyboardInterrupt:
-                    print_fn()
-                    print_fn("  Summary feedback canceled.")
-                    _save_summary_review(summary_path.parent, status="canceled")
-                    return (False, manual_edit)
-                if not line.strip():
-                    break
-                lines.append(line)
-            feedback = "\n".join(line for line in lines if line.strip())
-            if not feedback:
-                print_fn("  Empty feedback ignored.")
-                continue
-            feedback_rounds.append(feedback)
-            regenerated = regenerate_fn(feedback_rounds)
-            if regenerated is None or not regenerated.exists():
-                print_fn("  Regenerate failed; keeping current draft.")
-                feedback_rounds.pop()
-                continue
-            summary_path = regenerated
-            body, _footer = _load_summary_parts(summary_path)
-            _save_summary_review(
-                summary_path.parent,
-                status="edited",
-                feedback_rounds=feedback_rounds,
+    input_fn=None,
+    print_fn=print,
+    regenerate_fn=None,
+    store=None,
+    recording_id=None,
+    expected_revision=None,
+    admission_id=None,
+    select=False,
+    legacy=False,
+    html_renderer=None,
+    pdf_adapter=None,
+) -> SummaryReviewOutcome:
+    """Review with a disposable editor draft; publication never replaces input."""
+    if (
+        all(v is None for v in (store, recording_id, expected_revision, admission_id))
+        and not select
+        and "summary_versions" not in summary_path.resolve().parts
+        and (
+            legacy
+            or not any(
+                (summary_path.parent / name).exists()
+                for name in ("recording_document.json", "summary.generated.md")
             )
-            print_fn()
-            print_fn("  Updated summary")
-            print_fn("  ---------------")
-            print_fn(_display_summary_body(body))
-            print_fn()
-            print_fn("  Options: [a]ccept, [e]dit via feedback, [m]anually edit")
-            continue
-        if choice in {"m", "manually edit", "manual"}:
-            editor = _resolve_editor()
-            if editor is None:
-                print_fn("  Manual edit unavailable: install micro or set $EDITOR.")
+        )
+    ):
+        if not sys.stdin.isatty() or not summary_path.exists():
+            return SummaryReviewOutcome(summary_path, False)
+        from scarecrow.legacy_summary.pipeline import review_derivative
+        from scarecrow.legacy_summary.review import (
+            prompt_for_summary_review as legacy_review,
+        )
+
+        path, reviewed, manual = legacy_review(
+            review_derivative(summary_path),
+            input_fn=input_fn,
+            print_fn=print_fn,
+            regenerate_fn=regenerate_fn,
+        )
+        return SummaryReviewOutcome(path, reviewed, manual, "unknown-legacy")
+    if not sys.stdin.isatty() or not summary_path.exists():
+        return SummaryReviewOutcome(summary_path, False)
+    root = _review_root(summary_path, store, recording_id)
+    choice_fn, line_fn = input_fn or _read_single_key, input_fn or input
+    rounds, manual, selection, edits = [], False, "unselected", 0
+    while True:
+        body, _ = _load_summary_parts(summary_path)
+        print_fn(_display_summary_body(body))
+        try:
+            choice = (
+                choice_fn("  [a]ccept, [e]dit feedback, [m]anual: ").strip().lower()
+                or "a"
+            )
+            if choice in {"a", "accept"}:
+                _save_summary_review(
+                    root,
+                    status="edited" if manual or rounds else "accepted",
+                    feedback_rounds=rounds or None,
+                )
+                return SummaryReviewOutcome(summary_path, True, manual, selection)
+            if choice in {"e", "edit"}:
+                if regenerate_fn is None or store is None or admission_id is None:
+                    print_fn("Feedback-driven edit is unavailable for this run.")
+                    continue
+                lines = []
+                while (line := line_fn("    > ")).strip():
+                    lines.append(line)
+                if not lines:
+                    continue
+                proposed = [*rounds, "\n".join(lines)]
+                regenerated = regenerate_fn(proposed)
+                if regenerated is None or not regenerated.exists():
+                    print_fn("Regenerate failed; keeping current version.")
+                    continue
+                _review_root(regenerated, store, recording_id)
+                summary_path, rounds = regenerated, proposed
+                _save_summary_review(root, status="editing", feedback_rounds=rounds)
                 continue
-            try:
-                result = subprocess.run([editor, str(summary_path)], check=False)
-            except (FileNotFoundError, PermissionError, OSError):
-                # shutil.which resolved but the binary disappeared / lost +x
-                # between resolution and exec — treat as a soft edit abort.
-                print_fn("  Edit aborted; keeping current draft.")
+            if choice in {"m", "manual", "manually edit"}:
+                if store is None or admission_id is None:
+                    print_fn("Manual edit unavailable: qualified revision required.")
+                    continue
+                editor = _resolve_editor()
+                if editor is None:
+                    print_fn("Manual edit unavailable: install micro or set $EDITOR.")
+                    continue
+                parent, input_digest = _freeze_review(
+                    summary_path, store, recording_id, expected_revision
+                )
+                # The editor receives visible text only. Hidden tasks/footer are
+                # inherited by publication, regardless of editor changes.
+                with tempfile.TemporaryDirectory(
+                    prefix="scarecrow-review-"
+                ) as directory:
+                    draft = Path(directory) / "summary.md"
+                    draft.write_text(_display_summary_body(body), encoding="utf-8")
+                    os.chmod(draft, 0o600)
+                    result = subprocess.run([editor, str(draft)], check=False)
+                    if result.returncode != 0 or draft.is_symlink():
+                        print_fn("Edit aborted; keeping current version.")
+                        continue
+                    from scarecrow.summarizer.versions import _read_regular
+
+                    edited = _read_regular(draft).decode()
+                    summary_path, selection = _human_child(
+                        summary_path,
+                        edited,
+                        store=store,
+                        recording_id=recording_id,
+                        expected_revision=expected_revision,
+                        admission_id=f"{admission_id}-human-{edits}",
+                        parent_identity=parent,
+                        input_digest=input_digest,
+                        select=select,
+                        html_renderer=html_renderer,
+                        pdf_adapter=pdf_adapter,
+                    )
+                edits += 1
+                if select:
+                    expected_revision = store.load_document(recording_id).revision
+                manual, rounds = True, []
+                _save_summary_review(root, status="edited")
                 continue
-            if result.returncode != 0:
-                print_fn("  Edit aborted; keeping current draft.")
-                continue
-            body, _footer = _load_summary_parts(summary_path)
-            _save_summary_review(summary_path.parent, status="edited")
-            manual_edit = True
-            feedback_rounds = []
-            print_fn()
-            print_fn("  Updated summary")
-            print_fn("  ---------------")
-            print_fn(_display_summary_body(body))
-            print_fn()
-            print_fn("  Options: [a]ccept, [e]dit via feedback, [m]anually edit")
-            continue
-        print_fn("  Invalid choice. Use a, e, or m.")
+            print_fn("Invalid choice. Use a, e, or m.")
+        except KeyboardInterrupt:
+            _save_summary_review(root, status="canceled")
+            return SummaryReviewOutcome(summary_path, False, manual, selection)
+        except (
+            OSError,
+            ValueError,
+            RecordingDocumentError,
+            NativePipelineIncompleteError,
+        ):
+            print_fn("Edit aborted; keeping current version.")
 
 
-def review_summary_with_decision(
+def prompt_for_summary_review(summary_path: Path, **kwargs) -> tuple[bool, bool]:
+    """Compatibility result; production transport uses the structured API."""
+    outcome = prompt_for_summary_version_review(summary_path, **kwargs)
+    return outcome.reviewed, outcome.manually_edited
+
+
+def review_summary_version_with_decision(
     summary_path: Path,
     *,
     request_decision,
-    regenerate_fn: Callable[[list[str]], Path | None],
-) -> bool:
-    """Review a summary through the typed bridge decision surface."""
-    if not summary_path.exists():
-        return False
-    persisted = load_summary_review(summary_path.parent)
-    persisted_rounds = persisted.get("feedback_rounds") if persisted else None
+    regenerate_fn,
+    store=None,
+    recording_id=None,
+    expected_revision=None,
+    admission_id=None,
+    select=False,
+    legacy=False,
+    html_renderer=None,
+    pdf_adapter=None,
+) -> SummaryReviewOutcome:
+    """Typed decisions publish accepted body edits as truthful human children."""
     if (
-        persisted is not None
-        and persisted.get("status") == "editing"
-        and isinstance(persisted_rounds, list)
-        and all(isinstance(value, str) for value in persisted_rounds)
+        all(v is None for v in (store, recording_id, expected_revision, admission_id))
+        and not select
+        and "summary_versions" not in summary_path.resolve().parts
+        and (
+            legacy
+            or not any(
+                (summary_path.parent / name).exists()
+                for name in ("recording_document.json", "summary.generated.md")
+            )
+        )
     ):
-        rounds = list(persisted_rounds)
-    else:
-        _copy_generated_summary(summary_path)
+        if not summary_path.exists():
+            return SummaryReviewOutcome(summary_path, False)
+        from scarecrow.legacy_summary.pipeline import review_derivative
+        from scarecrow.legacy_summary.review import (
+            review_summary_with_decision as legacy_review,
+        )
+
+        path, reviewed, manual = legacy_review(
+            review_derivative(summary_path),
+            request_decision=request_decision,
+            regenerate_fn=regenerate_fn,
+        )
+        return SummaryReviewOutcome(path, reviewed, manual, "unknown-legacy")
+    if not summary_path.exists():
+        return SummaryReviewOutcome(summary_path, False)
+    root = _review_root(summary_path, store, recording_id)
+    persisted = load_summary_review(root)
+    rounds = (
+        persisted.get("feedback_rounds", [])
+        if persisted and persisted.get("status") == "editing"
+        else []
+    )
+    if not isinstance(rounds, list) or any(not isinstance(r, str) for r in rounds):
         rounds = []
     while True:
-        body, _footer = _load_summary_parts(summary_path)
-        round_index = len(rounds)
+        body, _ = _load_summary_parts(summary_path)
+        parent, input_digest = _freeze_review(
+            summary_path, store, recording_id, expected_revision
+        )
         result = request_decision(
             "summary",
             "Review generated summary",
-            request_id=f"summary-review-{round_index}",
+            request_id=f"summary-review-{len(rounds)}",
             options=("accept", "edit"),
-            context={
-                "summary": _display_summary_body(body),
-                "round": round_index,
-            },
+            context={"summary": _display_summary_body(body), "round": len(rounds)},
         )
-        if result is None:
-            raise NativePipelineIncompleteError("summary decision timed out")
-        value = result.value
-        if isinstance(value, dict):
-            action = str(value.get("action", "accept")).casefold()
-            feedback = str(value.get("feedback", "")).strip()
-        else:
-            action = str(value or "accept").casefold()
-            feedback = result.note or ""
-        if not result.accepted:
+        if result is None or not result.accepted:
             raise NativePipelineIncompleteError("summary review was not accepted")
+        value = result.value
+        action = str(
+            value.get("action", "accept")
+            if isinstance(value, dict)
+            else value or "accept"
+        ).casefold()
+        feedback = str(
+            value.get("feedback", "") if isinstance(value, dict) else result.note or ""
+        ).strip()
         if action == "accept":
-            manually_edited = False
-            if feedback.strip():
-                manually_edited = _persist_edited_summary_body(summary_path, feedback)
+            manual, selection = False, "unselected"
+            if feedback:
+                summary_path, selection = _human_child(
+                    summary_path,
+                    feedback,
+                    store=store,
+                    recording_id=recording_id,
+                    expected_revision=expected_revision,
+                    admission_id=admission_id,
+                    parent_identity=parent,
+                    input_digest=input_digest,
+                    select=select,
+                    html_renderer=html_renderer,
+                    pdf_adapter=pdf_adapter,
+                )
+                manual = True
             _save_summary_review(
-                summary_path.parent,
-                status="edited" if rounds or manually_edited else "accepted",
+                root,
+                status="edited" if rounds or manual else "accepted",
                 feedback_rounds=rounds or None,
             )
-            return bool(rounds) or manually_edited
-        if action != "edit" or not feedback.strip():
+            return SummaryReviewOutcome(summary_path, True, manual, selection)
+        if action != "edit" or not feedback or regenerate_fn is None:
             raise NativePipelineIncompleteError("summary edit requires feedback")
-        rounds.append(feedback.strip())
-        regenerated = regenerate_fn(rounds)
+        if store is None or admission_id is None or expected_revision is None:
+            raise NativePipelineIncompleteError("targeted revision admission required")
+        rounds.append(feedback)
+        regenerated = regenerate_fn(list(rounds))
         if regenerated is None or not regenerated.exists():
             raise NativePipelineIncompleteError("summary edit failed")
+        _review_root(regenerated, store, recording_id)
         summary_path = regenerated
-        _save_summary_review(
-            summary_path.parent,
-            status="editing",
-            feedback_rounds=rounds,
-        )
+        _save_summary_review(root, status="editing", feedback_rounds=rounds)
+
+
+def review_summary_with_decision(summary_path: Path, **kwargs) -> bool:
+    """Compatibility changed flag; production transport uses structured outcome."""
+    outcome = review_summary_version_with_decision(summary_path, **kwargs)
+    return (
+        outcome.manually_edited
+        or (
+            load_summary_review(
+                _review_root(
+                    outcome.summary_path,
+                    kwargs.get("store"),
+                    kwargs.get("recording_id"),
+                )
+            )
+            or {}
+        ).get("status")
+        == "edited"
+    )

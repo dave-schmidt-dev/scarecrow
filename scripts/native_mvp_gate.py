@@ -23,7 +23,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT = ROOT / "native" / "ScarecrowMVP.xcodeproj"
-MODES = {"shared", "ios", "mac", "companion", "all", "cleanup"}
+MODES = {"shared", "ios", "mac", "companion", "all", "cleanup", "mac-ui"}
 DEFAULT_XCODE_TIMEOUT_SECONDS = 600.0
 SIMULATOR_DISCOVERY_TIMEOUT_SECONDS = 30.0
 SIMULATOR_COMMAND_TIMEOUT_SECONDS = 30.0
@@ -679,7 +679,7 @@ def _exec_under_ui_lock(mode: str) -> None:
     command = [
         str(lock),
         "--label",
-        "Scarecrow native iOS simulator gate",
+        "Scarecrow exclusive native UI gate",
         "--",
         sys.executable,
         str(Path(__file__).resolve()),
@@ -695,9 +695,9 @@ def main() -> int:
     parser.add_argument("mode", choices=sorted(MODES))
     parser.add_argument("--inside-ui-lock", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.inside_ui_lock and args.mode not in {"ios", "all", "cleanup"}:
-        raise SystemExit("--inside-ui-lock is only valid for simulator gate modes")
-    if args.mode in {"ios", "all", "cleanup"} and not args.inside_ui_lock:
+    if args.inside_ui_lock and args.mode not in {"ios", "all", "cleanup", "mac-ui"}:
+        raise SystemExit("--inside-ui-lock is only valid for UI gate modes")
+    if args.mode in {"ios", "all", "cleanup", "mac-ui"} and not args.inside_ui_lock:
         _exec_under_ui_lock(args.mode)
     _install_signal_handlers()
     xcode_timeout = positive_timeout(
@@ -719,6 +719,13 @@ def main() -> int:
         progress("pass")
         return 0
     require_tools("xcodebuild")
+    if args.mode == "mac-ui":
+        from native_mac_ui_gate import run_mac_ui_tests
+
+        run_mac_ui_tests(ROOT, run=run, progress=progress, xcode_timeout=xcode_timeout)
+        if args.mode == "mac-ui":
+            progress("pass")
+            return 0
     with tempfile.TemporaryDirectory(prefix="scarecrow-native-mvp-") as derived_data:
         # Inside the temporary directory, and after it exists, so the preflight
         # cannot mint a shared DerivedData entry.  xcodebuild keys that shared

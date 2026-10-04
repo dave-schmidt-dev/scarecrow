@@ -341,11 +341,6 @@ async def test_mute_mic_discards_pending_low_floor_streak_when_executor_busy(
     post-unmute audio later) rather than silently surviving the mute gap."""
     recorder = _mock_recorder()
     pending_audio = np.full(4, 0.1, dtype=np.float32)
-    recorder.drain_to_silence.return_value = (
-        pending_audio,
-        [0.001] * 4 + [0.0001] * 6,
-    )
-    recorder.drain_buffer.return_value = np.full(6, 0.2, dtype=np.float32)
     mock_rec.return_value = recorder
     mock_session.return_value = MagicMock()
 
@@ -366,6 +361,14 @@ async def test_mute_mic_discards_pending_low_floor_streak_when_executor_busy(
             app._batch_timer.pause()
         await pilot.pause(delay=0.3)
 
+        # Keep the fixture silent until startup has settled and its timer is
+        # paused; otherwise startup may consume the pending low-floor drain.
+        recorder.drain_to_silence.return_value = (
+            pending_audio,
+            [0.001] * 4 + [0.0001] * 6,
+        )
+        recorder.drain_buffer.return_value = np.full(6, 0.2, dtype=np.float32)
+        app._batch.reset_windows(3)
         app._batch.poll_drain(app._runtime_capture.resource_view.mic, None, elapsed=3)
         await pilot.pause()
         assert app._batch.snapshot.low_floor_streak == 1

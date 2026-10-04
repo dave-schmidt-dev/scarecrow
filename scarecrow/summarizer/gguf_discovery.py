@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from scarecrow import config
+from scarecrow.components.assets import inspect_asset
 
 from .footer import log
 
@@ -53,7 +54,7 @@ def _resolve_configured_gguf() -> Path | None:
             exc_info=True,
         )
         return None
-    if resolved.is_file():
+    if _eligible(resolved):
         log.debug("Resolved configured GGUF: %s", resolved)
         return resolved
     return None
@@ -75,7 +76,7 @@ def _resolve_standard_gguf() -> Path | None:
         )
     )
     candidate = models_root / "gemma-4-repaired" / config.SUMMARIZER_GGUF_STD_FILENAME
-    if candidate.is_file():
+    if _eligible(candidate):
         log.debug("Resolved standard-dir GGUF: %s", candidate)
         return candidate
     return None
@@ -87,19 +88,19 @@ def _pick_gguf_candidate(candidates: list[Path]) -> Path:
     This is NOT a quant-ranking engine — it just prevents the reproducible
     multi-GB OOM pick that an unordered glob can produce:
 
-      1. Full-precision weights (``bf16``/``f16``/``f32`` in the filename)
-         are always deprioritized. A full-precision file never wins over a
-         quantized one when both match.
+      1. Full-precision weights (GGUF general.file_type F32/F16/BF16)
+         are deprioritized when explicitly declared in GGUF metadata.
+         Unknown precision stays unknown.
       2. Among the rest, prefer a filename containing the configured
          ``config.SUMMARIZER_GGUF_FILENAME`` token.
       3. Otherwise, fall back to deterministic alphabetical order.
     """
     configured_token = config.SUMMARIZER_GGUF_FILENAME.lower()
-    full_precision_tokens = ("bf16", "f16", "f32")
 
     def sort_key(p: Path) -> tuple[bool, bool, str]:
         name = p.name.lower()
-        is_full_precision = any(tok in name for tok in full_precision_tokens)
+        metadata = inspect_asset(p.absolute()).metadata
+        is_full_precision = metadata.quantization in (0, 1, 32)
         lacks_configured_token = configured_token not in name
         return (is_full_precision, lacks_configured_token, name)
 
@@ -129,17 +130,16 @@ def _discover_gguf(model_pattern: str | None = None) -> Path | None:
 
     The glob is deliberately case-insensitive: the default pattern's uppercase
     ``-GGUF`` must still match Google's lowercase ``…-gguf`` repo directory.
-    The ``mmproj`` (vision projector) sidecar is skipped wherever it appears in
-    the filename — Google ships it as ``gemma-4-26B-it-mmproj.gguf``, with
-    ``mmproj`` in the middle rather than at the start.
+    Projectors, shards and incomplete assets are rejected using GGUF metadata
+    and tensor ranges. Filenames never establish structural eligibility.
     """
     if model_pattern is None:
         configured = _resolve_configured_gguf()
-        if configured is not None:
+        if configured is not None and _eligible(configured):
             return configured
 
         standard = _resolve_standard_gguf()
-        if standard is not None:
+        if standard is not None and _eligible(standard):
             return standard
 
     hub_root = Path.home() / ".cache" / "huggingface" / "hub"
@@ -150,11 +150,10 @@ def _discover_gguf(model_pattern: str | None = None) -> Path | None:
         if not fnmatch.fnmatchcase(model_dir.name.lower(), pattern):
             continue
         for gguf in sorted(model_dir.glob("snapshots/*/*.gguf")):
-            if "mmproj" in gguf.name.lower():
-                continue
             if gguf.name.endswith(".downloadInProgress"):
                 continue
-            candidates.append(gguf)
+            if _eligible(gguf):
+                candidates.append(gguf)
 
     if not candidates:
         return None
@@ -189,3 +188,19 @@ def _model_name_from_gguf(gguf_path: Path) -> str:
                     repo = repo[: -len("-GGUF")]
                 return repo
     return gguf_path.stem
+
+
+def _eligible(path: Path) -> bool:
+    """A structurally valid asset is still never a load compatibility receipt."""
+    try:
+        inspect_asset(path.absolute())
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def discover_existing_assets(paths: list[Path]):
+    """Inspect only explicitly supplied paths; never scan home or activate a model."""
+    if len(paths) > 128:
+        raise ValueError("Explicit asset list exceeds capacity")
+    return tuple(inspect_asset(path) for path in paths)

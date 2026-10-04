@@ -1,0 +1,412 @@
+"""Opt-in immutable generation using the canonical snapshot and existing owner.
+
+Legacy adapters and revisions share this publication and selection service.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+from scarecrow.recording_document import RecordingDocumentError
+from scarecrow.recording_document_projection import project_events
+from scarecrow.recording_document_snapshot import RecordingJobSnapshot
+
+from .backends import (
+    _REASONING_ONLY_PLACEHOLDER,
+    SummaryJob,
+    _create_backend,
+    _strip_reasoning,
+    bind_summary_job,
+)
+from .footer import log
+from .postprocess import render_version_exports
+from .prompts import _SYNTHESIS_PROMPT, _build_prompt
+from .requests import (
+    RequestJournal,
+    bind_request_journal,
+    canonical,
+    digest,
+    safe_id,
+    sync_directory,
+    validate_call_evidence,
+)
+from .segments import _extract_segment_events
+from .versions import SummaryVersion, publish_summary_version, read_summary_version
+
+
+@dataclass(frozen=True, slots=True)
+class GenerationAdmission:
+    """All inputs and prompts copied at admission; no live config/context reads."""
+
+    canonical_json: bytes
+
+    def __post_init__(self):
+        if type(self.canonical_json) is not bytes:
+            raise ValueError("immutable_bytes_required")
+        value = self.to_dict()
+        if canonical(value) != self.canonical_json:
+            raise ValueError("noncanonical_admission")
+        safe_id(value["admission_id"])
+        SummaryJob.from_payload(value["job"])
+
+    def to_dict(self) -> dict:
+        """Return a detached wire value."""
+        return json.loads(self.canonical_json)
+
+    @property
+    def sha256(self) -> str:
+        return digest(self.canonical_json)
+
+
+@dataclass(frozen=True, slots=True)
+class GenerationOutcome:
+    """A bundle may be complete while selection is rejected or unknown."""
+
+    version: SummaryVersion | None
+    selection: str
+    code: str
+
+
+def admit_generation(
+    store,
+    recording_id: str,
+    expected_revision: int,
+    job: SummaryJob,
+    *,
+    admission_id: str,
+    context_budget: int,
+    context: str = "",
+    task_guidance: str = "",
+) -> GenerationAdmission:
+    """Freeze the actual guarded projection, raw source and explicit guidance."""
+    safe_id(admission_id)
+    if type(context_budget) is not int or not 0 < context_budget <= 524288:
+        raise ValueError("invalid_context_budget")
+    snapshot = store.snapshot_for_job(recording_id, expected_revision)
+    projection = snapshot.to_dict()
+    session = store.validate_address(recording_id)
+    transcript = session / "transcript.jsonl"
+    if transcript.is_symlink():
+        raise ValueError("source_symlink")
+    raw = transcript.read_bytes()
+    if digest(raw) != projection["source_digest"]:
+        raise ValueError("source_drift")
+    events = project_events(
+        [json.loads(line) for line in raw.splitlines() if line], projection
+    )
+    n_segments = 1 + sum(e.get("type") == "segment_boundary" for e in events)
+    parts = _extract_segment_events(events, n_segments)
+    prompts = []
+    for part in parts:
+        system, user, _ = _build_prompt(
+            part, frozen_context=context, task_guidance=task_guidance
+        )
+        if user.strip():
+            prompts.append({"system": system, "user": user})
+    if not prompts:
+        raise ValueError("empty_input")
+    frozen_job = SummaryJob.from_payload(job.to_payload())
+    if not frozen_job.selection.load_verified:
+        raise ValueError("qualified_selection_required")
+    return GenerationAdmission(
+        canonical(
+            {
+                "admission_id": admission_id,
+                "recording_id": recording_id,
+                "expected_revision": expected_revision,
+                "snapshot": projection,
+                "events": events,
+                "job": frozen_job.to_payload(),
+                "context_budget": context_budget,
+                "context": context,
+                "task_guidance": task_guidance,
+                "prompts": prompts,
+                "synthesis_prompt": _SYNTHESIS_PROMPT
+                + ("\n\nPermanent context:\n" + context if context else "")
+                + ("\n\nTask guidance:\n" + task_guidance if task_guidance else ""),
+            }
+        )
+    )
+
+
+def _journal(session: Path, admission_id: str) -> RequestJournal:
+    root = session / "summary_requests"
+    if root.is_symlink():
+        raise ValueError("journal_root_symlink")
+    root.mkdir(mode=0o700, exist_ok=True)
+    sync_directory(session)
+    return RequestJournal(root / (safe_id(admission_id) + ".jsonl"))
+
+
+def _select(
+    store, value: dict, version: SummaryVersion, journal: RequestJournal
+) -> GenerationOutcome:
+    try:
+        journal.append(
+            {"kind": "selection_requested", "version_id": version.version_id}
+        )
+        store.select_summary_version(
+            value["recording_id"],
+            version.version_id,
+            value["expected_revision"],
+            "select-" + digest(value["admission_id"].encode()),
+        )
+        journal.append({"kind": "selected", "version_id": version.version_id})
+    except Exception as exc:
+        # Retain the good unselected bundle, without logging human/source payload.
+        log.warning(
+            "Version selection rejected: selection_rejected digest=%s",
+            digest(str(exc).encode()),
+        )
+        return GenerationOutcome(
+            version,
+            "unselected" if isinstance(exc, RecordingDocumentError) else "unknown",
+            "selection_rejected",
+        )
+    return GenerationOutcome(version, "selected", "ok")
+
+
+def generate_summary_version(
+    store,
+    admission: GenerationAdmission,
+    *,
+    owner,
+    select: bool = False,
+    html_renderer=None,
+    pdf_adapter=None,
+    progress=lambda _: None,
+) -> GenerationOutcome:
+    """Generate on the calling worker using the explicit existing owner only.
+
+    Duplicate/incomplete admissions never start another model call. A published
+    bundle reconciles independently of selection, including after a crash.
+    """
+    if not callable(getattr(owner, "create_backend", None)):
+        progress("Generation unavailable: existing owner required")
+        raise ValueError("existing_owner_required")
+    value = admission.to_dict()
+    job = SummaryJob.from_payload(value["job"])
+    if (
+        not job.selection.load_verified
+        or getattr(owner, "owner_id", None) != job.selection.receipt.owner_id
+    ):
+        progress("Generation unavailable: qualified existing owner required")
+        raise ValueError("qualified_existing_owner_required")
+    session = store.validate_address(value["recording_id"])
+    journal = _journal(session, value["admission_id"])
+    version_id = value["admission_id"]
+    target = session / "summary_versions" / version_id
+    if target.exists() or target.is_symlink():
+        version = read_summary_version(session, version_id)
+        if version.manifest["binding_digest"] != admission.sha256:
+            raise ValueError("admission_collision")
+        return (
+            _select(store, value, version, journal)
+            if select
+            else GenerationOutcome(version, "unselected", "ok")
+        )
+    if journal.path.exists():
+        records = journal.read()
+        if records:
+            if records[0].get("binding_digest") != admission.sha256:
+                raise ValueError("admission_collision")
+            return GenerationOutcome(None, "unknown", "incomplete_admission")
+    journal.append(
+        {"kind": "admitted", "binding_digest": admission.sha256, "admission": value},
+        require_empty=True,
+    )
+    backend = None
+    version = None
+    try:
+        snapshot = RecordingJobSnapshot(canonical(value["snapshot"]))
+        raw_path = session / "transcript.jsonl"
+        if (
+            raw_path.is_symlink()
+            or digest(raw_path.read_bytes()) != snapshot["source_digest"]
+        ):
+            raise ValueError("source_drift")
+        job = SummaryJob.from_payload(value["job"])
+        identity = {
+            "admission_digest": admission.sha256,
+            "job": value["job"],
+            "input_digest": snapshot.input_digest,
+        }
+        progress("Generating immutable summary version")
+        with bind_summary_job(job, owner=owner, progress=progress):
+            backend = _create_backend(ctx_size=value["context_budget"])
+            backend.load()
+            outputs = []
+            for index, prompt in enumerate(value["prompts"]):
+                phase = "initial" if len(value["prompts"]) == 1 else f"segment-{index}"
+                with bind_request_journal(journal, identity, phase):
+                    output, _ = invoke_admitted_backend(
+                        backend,
+                        journal,
+                        identity,
+                        phase,
+                        prompt["system"],
+                        prompt["user"],
+                        value["context_budget"],
+                    )
+                output = _strip_reasoning(output)
+                if not output or output == _REASONING_ONLY_PLACEHOLDER.strip():
+                    raise ValueError("empty_generation")
+                outputs.append(output)
+            summary = outputs[0]
+            if len(outputs) > 1:
+                with bind_request_journal(journal, identity, "synthesis"):
+                    summary, _ = invoke_admitted_backend(
+                        backend,
+                        journal,
+                        identity,
+                        "synthesis",
+                        value["synthesis_prompt"],
+                        "\n\n".join(outputs),
+                        value["context_budget"],
+                    )
+                summary = _strip_reasoning(summary)
+                if not summary or summary == _REASONING_ONLY_PLACEHOLDER.strip():
+                    raise ValueError("empty_generation")
+        records = journal.read()
+        requests_digest = validate_call_evidence(
+            records, job=value["job"], context_budget=value["context_budget"]
+        )
+        summary += value.get("footer_suffix", "")
+        version = publish_admitted_summary(
+            session,
+            value,
+            summary,
+            records,
+            requests_digest,
+            html_renderer=html_renderer,
+            pdf_adapter=pdf_adapter,
+        )
+        journal.append(
+            {
+                "kind": "published",
+                "version_id": version_id,
+                "manifest_digest": digest(version.manifest_json),
+            }
+        )
+    except Exception as exc:
+        try:
+            journal.append(
+                {
+                    "kind": "failed",
+                    "code": "generation_failed",
+                    "exception_digest": digest(str(exc).encode()),
+                }
+            )
+        except Exception:
+            log.warning("Generation terminal journal unavailable: journal_failed")
+        log.warning(
+            "Immutable generation failed: generation_failed digest=%s",
+            digest(str(exc).encode()),
+        )
+        # Publication might have succeeded before fsync/journal failure. Report
+        # unknown until a subsequent read reconciles it; never claim selection.
+        return GenerationOutcome(version, "unknown", "generation_failed")
+    finally:
+        if backend is not None:
+            try:
+                backend.close()
+            except Exception as exc:
+                log.warning(
+                    "Backend close failed: close_failed digest=%s",
+                    digest(str(exc).encode()),
+                )
+    return (
+        _select(store, value, version, journal)
+        if select
+        else GenerationOutcome(version, "unselected", "ok")
+    )
+
+
+def invoke_admitted_backend(backend, journal, identity, phase, system, user, budget):
+    """Record actual owner invocation; GGUF adds its exact completion records."""
+    request = {
+        "identity": identity,
+        "phase": phase,
+        "system": system,
+        "user": user,
+        "context_budget": budget,
+    }
+    journal.append(
+        {
+            "kind": "owner_request",
+            "request": request,
+            "digest": digest(canonical(request)),
+        }
+    )
+    return backend.generate(system, user)
+
+
+def publish_admitted_summary(
+    session,
+    value,
+    summary,
+    records,
+    request_digest,
+    *,
+    html_renderer=None,
+    pdf_adapter=None,
+):
+    """Publish matching derivatives from one frozen input without legacy IO."""
+    provenance = {
+        "version_id": value["admission_id"],
+        "input_digest": value["snapshot"]["input_digest"],
+        "request_digest": request_digest,
+        "summary_digest": digest(summary.encode()),
+        "events_digest": digest(canonical(value["events"])),
+        "settings_digest": digest(canonical(value["job"])),
+    }
+    staging = Path(tempfile.mkdtemp(prefix=".generation-", dir=session))
+    try:
+        artifacts, receipts = render_version_exports(
+            staging,
+            summary_text=summary,
+            events=value["events"],
+            stats={},
+            provenance=provenance,
+            html_renderer=html_renderer,
+            pdf_adapter=pdf_adapter,
+        )
+        artifacts["input.json"] = canonical(value)
+        artifacts["requests.json"] = canonical(records)
+        return publish_summary_version(
+            session,
+            version_id=value["admission_id"],
+            recording_id=value["recording_id"],
+            input_digest=value["snapshot"]["input_digest"],
+            binding_digest=digest(canonical(value)),
+            artifacts=artifacts,
+            provenance=provenance,
+            derivatives=receipts,
+        )
+    finally:
+        shutil.rmtree(staging)
+
+
+def freeze_parent(*args, **kwargs):
+    """Compatibility export for the shared revision domain."""
+    from .targeted_edits import freeze_parent as implementation
+
+    return implementation(*args, **kwargs)
+
+
+def publish_human_revision(*args, **kwargs):
+    """Compatibility export for truthful human-child publication."""
+    from .targeted_edits import publish_human_revision as implementation
+
+    return implementation(*args, **kwargs)
+
+
+def reexport_summary_version(*args, **kwargs):
+    """Compatibility export for explicit immutable re-export."""
+    from .targeted_edits import reexport_summary_version as implementation
+
+    return implementation(*args, **kwargs)

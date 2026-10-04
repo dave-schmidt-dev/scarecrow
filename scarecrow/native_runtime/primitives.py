@@ -14,6 +14,7 @@ from scarecrow.capture_executor import (
     _null_speaker_recall,
     _PreparedInputSwitch,  # noqa: F401 - compatibility import path
 )
+from scarecrow.capture_executor.controls import CaptureControlsMixin
 from scarecrow.decision_runtime import (
     DurableDecisionAdapter,  # noqa: F401 - compatibility import path
     TUIDecisionAdapter,  # noqa: F401 - legacy import path for TUI callers
@@ -48,11 +49,14 @@ def _attempted_command(command: object) -> str:
 _SOURCE_LABELS: dict[str, str] = {"mic": "Mic", "sys": "System audio"}
 
 
-class NullCaptureOwner:
+class NullCaptureOwner(CaptureControlsMixin):
     """Safe default used by protocol tests and status-only clients."""
 
     skip_summary: bool = False
     word_count: int = 0
+
+    def __init__(self, *, preferences_store=None, app_inventory=None) -> None:
+        self._init_capture_controls(preferences_store, app_inventory)
 
     def start(self, payload: Mapping[str, object]) -> object:
         return None

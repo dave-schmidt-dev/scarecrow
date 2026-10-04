@@ -72,9 +72,10 @@ def test_synthetic_provenance_covers_every_checked_in_wav() -> None:
     assert wav_paths == set(entries)
     for relative_path, entry in entries.items():
         assert entry["kind"] == "synthetic"
-        assert entry["sha256"] == hashlib.sha256(
-            (PROJECT_ROOT / relative_path).read_bytes()
-        ).hexdigest()
+        assert (
+            entry["sha256"]
+            == hashlib.sha256((PROJECT_ROOT / relative_path).read_bytes()).hexdigest()
+        )
 
 
 def test_fixture_provenance_rejects_private_origin_claims() -> None:

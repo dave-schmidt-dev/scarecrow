@@ -1,0 +1,406 @@
+"""Actual default producer paths with synthetic backends; no capture or models."""
+
+import hashlib
+import json
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from scarecrow import summarizer
+from scarecrow.legacy_summary import native_pipeline, postprocess
+from scarecrow.legacy_summary.pipeline import (
+    compress_legacy_audio as preserving_compress,
+)
+from scarecrow.legacy_summary.pipeline import (
+    deliberate_legacy_default,
+)
+from scarecrow.pipeline import (
+    FinalizedArtifact,
+    NativePipelineControlRequestedError,
+    NativePipelineIncompleteError,
+    run_finalized_artifact_pipeline,
+    run_native_post_session_pipeline,
+)
+from scarecrow.summarizer import (
+    summarize_session as real_summary,
+)
+from scarecrow.summarizer import (
+    summarize_session_segments as real_segments,
+)
+
+
+class FakeBackend:
+    name = "fake-configured"
+    footer_info = "synthetic"
+
+    def __init__(self):
+        self.calls = []
+
+    def load(self):
+        pass
+
+    def close(self):
+        pass
+
+    def generate(self, system, user):
+        self.calls.append(user)
+        return "## Summary\nSynthetic producer body.\n", 5
+
+
+class FakeSession:
+    def __init__(self, path):
+        self.session_dir = path
+        self.phases = []
+        self.released = 0
+
+    def stamp_active_phase(self, phase):
+        self.phases.append(phase)
+
+    def release_active_marker(self):
+        self.released += 1
+
+    def finalize_rename(self):
+        pass
+
+    def audio_path_for_segment(self, _segment):
+        return self.session_dir / "audio.wav"
+
+    def audio_sys_path_for_segment(self, _segment):
+        return self.session_dir / "audio_sys.wav"
+
+    def compress_audio_segment(self, _segment):
+        pytest.fail("destructive compression called")
+
+    compress_sys_audio_segment = compress_audio_segment
+
+
+@pytest.fixture
+def producer(tmp_path, monkeypatch):
+    monkeypatch.setattr(summarizer, "summarize_session", real_summary)
+    monkeypatch.setattr(summarizer, "summarize_session_segments", real_segments)
+    directory = tmp_path / "recording"
+    directory.mkdir()
+    event = dict(type="transcript", source="mic", text="Original source", elapsed=1)
+    (directory / "transcript.jsonl").write_text(json.dumps(event) + "\n")
+    (directory / "audio.wav").write_bytes(b"synthetic original, never decoded")
+    backend = FakeBackend()
+    monkeypatch.setattr(summarizer, "_create_backend", lambda *_a, **k: backend)
+    monkeypatch.setattr("scarecrow.diarizer.diarize_session", lambda *_a, **k: False)
+    monkeypatch.setattr(
+        "scarecrow.speaker_review.review_speakers_with_decisions", lambda *_a, **k: None
+    )
+    monkeypatch.setattr(
+        "scarecrow.legacy_summary.pipeline.compress_legacy_audio", lambda *_a: None
+    )
+    monkeypatch.setattr(native_pipeline, "compress_legacy_audio", lambda *_a: None)
+    monkeypatch.setattr(postprocess, "_render_html_report", lambda *_a, **k: None)
+    monkeypatch.setattr(postprocess, "_generate_pdf", lambda *_a, **k: True)
+    monkeypatch.setattr(
+        "scarecrow.html_report.render_session_report",
+        lambda root, **kw: (root / "summary.html").write_text("synthetic HTML"),
+    )
+    monkeypatch.setattr("scarecrow.config.OBSIDIAN_VAULT_DIR", None)
+    monkeypatch.setattr(
+        "scarecrow.recording_voice_assignments.consumer_projection",
+        lambda *_a: pytest.fail("canonical corrections mixed into legacy"),
+    )
+    return FakeSession(directory), backend
+
+
+def original_hashes(session):
+    return {
+        p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in session.session_dir.iterdir()
+        if p.is_file() and p.name.startswith(("audio", "transcript", "summary"))
+    }
+
+
+def decision(kind, *args, **kwargs):
+    return SimpleNamespace(
+        accepted=True, note=None, value={"tasks": []} if kind == "task" else "accept"
+    )
+
+
+def native(session, **kwargs):
+    return run_native_post_session_pipeline(
+        session,
+        n_segments=1,
+        sys_audio_enabled=False,
+        cfg=SimpleNamespace(OBSIDIAN_VAULT_DIR=None),
+        request_decision=decision,
+        progress_callback=kwargs.pop("progress_callback", lambda msg: None),
+        **kwargs,
+    )
+
+
+def test_native_default_checkpoint_actual_derivative_recovery_and_repeat(producer):
+    session, backend = producer
+    statuses = []
+    before = original_hashes(session)
+    result = native(session, progress_callback=statuses.append)
+    assert result.summary_path.is_file()
+    assert result.summary_path.parent != session.session_dir
+    checkpoint = session.session_dir / ".native-pipeline.json"
+    value = json.loads(checkpoint.read_text())
+    assert value["provenance"] == "unknown-legacy"
+    assert session.session_dir / value["summary_path"] == result.summary_path
+    assert (
+        value["summary_sha256"]
+        == hashlib.sha256(result.summary_path.read_bytes()).hexdigest()
+    )
+    assert str(result.summary_path) in statuses[-1]
+    assert all(original_hashes(session)[k] == v for k, v in before.items())
+    original = original_hashes(session)
+    count = len(backend.calls)
+    recovered = native(session)
+    assert recovered.summary_path == result.summary_path
+    assert len(backend.calls) == count
+    checkpoint.unlink()
+    repeated = native(session)
+    assert repeated.summary_path != result.summary_path
+    assert original_hashes(session) == original
+    assert not (session.session_dir / "summary_versions").exists()
+
+
+def test_explicit_binding_and_qualified_recovery_never_configured_fallback(producer):
+    session, backend = producer
+    for fields in (
+        {"summary_job": object()},
+        {"summary_admission": object()},
+        {"admission_error": "invalid selection"},
+    ):
+        assert not deliberate_legacy_default(session, **fields)
+        with pytest.raises(
+            (NativePipelineIncompleteError, ValueError, AttributeError, TypeError)
+        ):
+            native(session, **fields)
+    checkpoint = session.session_dir / ".native-pipeline.json"
+    checkpoint.write_text(json.dumps({"version": 2, "admission": {"id": "qualified"}}))
+    raw = checkpoint.read_bytes()
+    assert not deliberate_legacy_default(session)
+    with pytest.raises((NativePipelineIncompleteError, ValueError)):
+        native(session)
+    assert checkpoint.read_bytes() == raw
+    assert backend.calls == []
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        SimpleNamespace(asset=object()),
+        SimpleNamespace(asset=None, invalidated=True),
+        SimpleNamespace(asset=None, receipt=object()),
+    ],
+)
+def test_invalidated_or_explicit_selection_is_not_default(producer, selection):
+    session, backend = producer
+    assert not deliberate_legacy_default(session, selection=selection)
+    assert backend.calls == []
+
+
+def test_native_control_preserves_checkpoint_and_never_generates(producer):
+    session, backend = producer
+    before = original_hashes(session)
+    with pytest.raises(NativePipelineControlRequestedError) as raised:
+        native(session, processing_control=lambda: "skip")
+    assert raised.value.action == "skip"
+    assert backend.calls == [] and original_hashes(session) == before
+
+
+def test_actual_cli_and_finalized_consumer_preserve_originals(producer):
+    from scarecrow.__main__ import _summarize_existing_session
+
+    session, backend = producer
+    first = _summarize_existing_session(
+        session.session_dir, n_segments=1, backend=None, model=None
+    )
+    before = original_hashes(session)
+    result = run_finalized_artifact_pipeline(
+        FinalizedArtifact(session, 1, False, False)
+    )
+    assert result.summary_path.is_file() and result.summary_path != first
+    assert original_hashes(session) == before and session.released == 1
+    assert len(backend.calls) == 2
+
+
+def test_actual_tui_post_exit_consumer_preserves_originals(producer):
+    from scarecrow.app.exit_flow import ExitFlowMixin
+
+    session, backend = producer
+    summarizer.summarize_session(session.session_dir)
+    before = original_hashes(session)
+    app = ExitFlowMixin()
+    app._completed_session = session
+    app._current_segment = 1
+    app._sys_audio_enabled = False
+    app._skip_summary = False
+    app._cfg = SimpleNamespace(OBSIDIAN_VAULT_DIR=None)
+    app.post_exit_cleanup()
+    assert (
+        app._summary_path.is_file() and app._summary_path.parent != session.session_dir
+    )
+    assert original_hashes(session) == before and session.released == 1
+    assert len(backend.calls) == 2
+
+
+@pytest.mark.parametrize("selected", ["empty", "invalidated", "unqualified"])
+def test_actual_capture_worker_default_stop_status_and_marker(producer, selected):
+    from scarecrow.capture_executor.postprocessing import PostprocessingMixin
+
+    session, backend = producer
+    statuses, completed = [], []
+    event = threading.Event()
+    from scarecrow.components.settings_store import Selection
+
+    empty = Selection(
+        asset=object() if selected == "unqualified" else None,
+        invalidated=selected == "invalidated",
+    )
+    runtime = SimpleNamespace(
+        component_processing_owner=None,
+        component_selection_snapshot=lambda: empty,
+        document_store=None,
+        decision_adapter=SimpleNamespace(),
+        request_decision=decision,
+        emit_status=lambda msg, **kw: statuses.append(msg),
+    )
+
+    class Executor(PostprocessingMixin):
+        @property
+        def post_processing_pending(self):
+            return self._post_processing_pending
+
+        def processing_control(self):
+            return None
+
+    owner = Executor()
+    owner._session, owner._runtime = session, runtime
+    owner._lock = threading.RLock()
+    owner._post_processing_pending = owner._postprocessing_resumable = True
+    owner._pipeline_thread = None
+    owner._pipeline_retry_requested = False
+    owner._segment, owner._sys_audio, owner.skip_summary = 1, False, False
+    owner._default_cfg = lambda: SimpleNamespace(
+        OBSIDIAN_VAULT_DIR=None,
+        SUMMARIZER_OUTPUT_BUDGET=128,
+        SUMMARIZER_CHARS_PER_TOKEN=4,
+    )
+
+    def finished(*args, **kwargs):
+        completed.append((args, kwargs))
+        event.set()
+
+    assert owner.begin_postprocessing(finished)
+    assert event.wait(5)
+    if selected != "empty":
+        assert completed[0][0][0] is False
+        assert "immutable admission" in completed[0][0][1]
+        assert not backend.calls and session.released == 0
+        assert owner.post_processing_pending
+        return
+    assert completed[0][0] == (True, None)
+    assert session.released == 1 and not owner.post_processing_pending
+    checkpoint = json.loads((session.session_dir / ".native-pipeline.json").read_text())
+    assert str(session.session_dir / checkpoint["summary_path"]) in statuses[-1]
+    assert backend.calls
+
+
+@pytest.mark.parametrize("subtype", ["PCM_16", "PCM_24", "FLOAT"])
+def test_preserving_compression_subtype_chunks_and_qualified_hook(
+    producer, monkeypatch, subtype
+):
+    import numpy as np
+    import soundfile
+
+    from scarecrow.native_runtime.summary_versions import run_native_pipeline
+
+    session, backend = producer
+    source = session.audio_path_for_segment(1)
+    raw = source.read_bytes()
+    writes, options, messages = [], [], []
+
+    class SoundFile:
+        samplerate = 16000
+        channels = 1
+
+        def __init__(self, path, mode=None, **kwargs):
+            self.path = Path(path)
+            self.mode = mode
+            self.subtype = subtype
+            self.index = 0
+            options.append(kwargs)
+            if mode == "w":
+                self.path.write_bytes(b"synthetic flac")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def __len__(self):
+            return 70000
+
+        def read(self, frames, **kwargs):
+            assert frames == 65536 and kwargs["dtype"] == "int32"
+            self.index += 1
+            return np.zeros(
+                (65536 if self.index == 1 else 4464 if self.index == 2 else 0, 1),
+                dtype="int32",
+            )
+
+        def write(self, chunk):
+            writes.append(len(chunk))
+
+    monkeypatch.setattr(soundfile, "SoundFile", SoundFile)
+    monkeypatch.setattr(
+        "scarecrow.legacy_summary.pipeline.compress_legacy_audio", preserving_compress
+    )
+    path = preserving_compress(session.session_dir, source, messages.append)
+    assert source.read_bytes() == raw
+    if subtype == "FLOAT":
+        assert path is None and not writes
+        assert "unavailable" in messages[-1]
+    else:
+        assert path.is_file() and path.parent != session.session_dir
+        assert writes == [65536, 4464]
+        assert options[-1]["subtype"] == subtype
+        assert any("65536/70000" in msg for msg in messages)
+    # The qualified adapter's quick-stop branch reaches the exact amended hook,
+    # without an admission/backend or any real audio operation.
+    result = run_native_pipeline(
+        session,
+        n_segments=1,
+        sys_audio_enabled=False,
+        cfg=SimpleNamespace(OBSIDIAN_VAULT_DIR=None),
+        request_decision=decision,
+        progress_callback=messages.append,
+        skip_summary=True,
+    )
+    assert result.skipped and source.read_bytes() == raw and not backend.calls
+
+
+def test_real_qualified_admission_without_owner_never_discovers_legacy(
+    tmp_path, monkeypatch
+):
+    from scarecrow.native_runtime.summary_versions import prepare_pipeline_admission
+    from tests.test_summary_requests import synthetic
+
+    store, directory, job = synthetic(tmp_path)
+    session = FakeSession(directory)
+    admission = prepare_pipeline_admission(store, session, job, context_budget=4096)
+    before = original_hashes(session)
+    monkeypatch.setattr(
+        summarizer,
+        "_create_backend",
+        lambda *_a, **k: pytest.fail(
+            "qualified owner missing silently discovered legacy"
+        ),
+    )
+    with pytest.raises(NativePipelineIncompleteError, match="qualified existing owner"):
+        native(
+            session, summary_job=job, summary_admission=admission, document_store=store
+        )
+    assert original_hashes(session) == before

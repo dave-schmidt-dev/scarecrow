@@ -60,8 +60,13 @@ class ProcessingMixin:
         far_block = np.ascontiguousarray(
             indata[:, mic_channels:].mean(axis=1), dtype=np.float32
         )
+        holder = self._far_sink_holder
+        boundary = getattr(holder, "boundary", None)
+        epoch = boundary.epoch if boundary is not None else None
         if not far_paused:
             self._tee_far_frames(far_block)
+        if boundary is not None and not boundary.known:
+            far_block = np.zeros_like(far_block)
         if far_paused:
             far_block = np.zeros_like(far_block)
         if not mic_paused:
@@ -79,7 +84,7 @@ class ProcessingMixin:
                 # Carry the pause bit through the queue: the processing thread
                 # may observe a later resume before this callback's block is
                 # processed, but muted output must never enter the STT buffer.
-                self._queue.put_nowait((mic_block, far_block, mic_paused))
+                self._queue.put_nowait((mic_block, far_block, mic_paused, epoch))
 
     def _tee_far_frames(self, far_block: np.ndarray) -> None:
         """Hand raw far frames to the holder's current sink without waiting.
@@ -122,7 +127,23 @@ class ProcessingMixin:
         mic_block: np.ndarray,
         far_block: np.ndarray,
         mic_paused: bool = False,
+        policy_epoch: int | None = None,
     ) -> None:
+        boundary = getattr(self._far_sink_holder, "boundary", None)
+        if boundary is not None:
+            with boundary.processing(policy_epoch) as allowed:
+                if getattr(self, "_processed_policy_epoch", None) != boundary.epoch:
+                    self._near_resampler.reset()
+                    self._far_resampler.reset()
+                    self._near_carry = self._far_carry = np.zeros(0, dtype=np.float32)
+                    self._processed_policy_epoch = boundary.epoch
+                if not allowed:
+                    far_block = np.zeros_like(far_block)
+                self._process_pair_current(mic_block, far_block, mic_paused)
+            return
+        self._process_pair_current(mic_block, far_block, mic_paused)
+
+    def _process_pair_current(self, mic_block, far_block, mic_paused):
         near_16k = self._near_resampler.push(mic_block)
         far_16k = self._far_resampler.push(far_block)
         self._near_carry = np.concatenate([self._near_carry, near_16k])

@@ -7,8 +7,10 @@ from pathlib import Path
 
 from scarecrow import config as _cfg
 from scarecrow.speaker_library import (
+    AmbiguousNameError,
     SpeakerLibrary,
 )
+from scarecrow.speaker_library.persistence import LibraryUnavailableError
 
 from .usage import _USAGE
 
@@ -55,6 +57,12 @@ def _cmd_list(argv: list[str]) -> int:
 
     library_path = SpeakerLibrary.default_path(recordings_dir)
     library = SpeakerLibrary.load(library_path)
+    if not library.available:
+        print(
+            f"  Library unavailable/read-only: {library.unavailable_reason}",
+            file=sys.stderr,
+        )
+        return 1
     stats = library.stats()
 
     if as_json:
@@ -83,6 +91,10 @@ def _cmd_list(argv: list[str]) -> int:
     for name, count in sorted(
         stats["samples_per_speaker"].items(), key=lambda kv: -kv[1]
     ):
+        if library.schema_version == 2:
+            display = stats["identities"][name]["name"]
+            print(f"    {name}  {display}: {count} samples")
+            continue
         print(f"    {name:<16}{count} sample{'s' if count != 1 else ''}")
     print()
     return 0
@@ -140,20 +152,21 @@ def _cmd_show(argv: list[str]) -> int:
 
     library_path = SpeakerLibrary.default_path(recordings_dir)
 
-    # Read library JSON directly to access sample-level data without modifying
-    # speaker_library.py (which is frozen for this phase).
-    if not library_path.exists():
-        print(f"  No samples for {name!r} in the library.")
+    library = SpeakerLibrary.load(library_path)
+    if not library.available:
+        print(
+            f"  Library unavailable/read-only: {library.unavailable_reason}",
+            file=sys.stderr,
+        )
         return 1
-
     try:
-        data = json.loads(library_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        print(f"  Error reading library: {exc}", file=sys.stderr)
+        key = library.resolve_identity(name) if library.schema_version == 2 else name
+    except AmbiguousNameError:
+        print(f"  Ambiguous name {name!r}; use an identity ID.", file=sys.stderr)
         return 1
-
-    speakers: dict[str, list[dict]] = data.get("speakers", {})
-    samples = speakers.get(name)
+    except KeyError:
+        key = name
+    samples = library._speakers.get(key)
 
     if not samples:
         print(f"  No samples for {name!r} in the library.")
@@ -248,20 +261,23 @@ def _cmd_prune(argv: list[str]) -> int:
 
     library_path = SpeakerLibrary.default_path(recordings_dir)
     library = SpeakerLibrary.load(library_path)
-
-    # Check speaker / sample existence using raw JSON (library is frozen).
-    if not library_path.exists():
-        print(f"  No samples for {name!r} in the library.")
+    if not library.available:
+        print(
+            f"  Library unavailable/read-only: {library.unavailable_reason}",
+            file=sys.stderr,
+        )
         return 1
 
     try:
-        data = json.loads(library_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        print(f"  Error reading library: {exc}", file=sys.stderr)
+        key = library.resolve_identity(name) if library.schema_version == 2 else name
+    except AmbiguousNameError:
+        print(f"  Ambiguous name {name!r}; use an identity ID.", file=sys.stderr)
         return 1
-
-    speakers_data: dict[str, list[dict]] = data.get("speakers", {})
-    existing_samples = speakers_data.get(name, [])
+    except KeyError:
+        key = name
+    existing_samples = library._speakers.get(key, [])
+    # Resolve once before any prompt; commit uses the stable ID after a rename.
+    name = key
 
     if not existing_samples:
         print(f"  No samples for {name!r} in the library.")
@@ -295,7 +311,11 @@ def _cmd_prune(argv: list[str]) -> int:
                 print("  Cancelled.")
                 return 0
 
-        evicted = library.commit(lambda fresh: fresh.evict(name, sample_id))
+        try:
+            evicted = library.commit(lambda fresh: fresh.evict(name, sample_id))
+        except LibraryUnavailableError as exc:
+            print(f"  Library unavailable/read-only: {exc}", file=sys.stderr)
+            return 1
         if not evicted:
             print(f"  Sample {sample_id} not found for {name!r}.")
             return 1
@@ -328,7 +348,11 @@ def _cmd_prune(argv: list[str]) -> int:
                 print("  Cancelled.")
                 return 0
 
-        removed = library.commit(lambda fresh: fresh.prune(name))
+        try:
+            removed = library.commit(lambda fresh: fresh.prune(name))
+        except LibraryUnavailableError as exc:
+            print(f"  Library unavailable/read-only: {exc}", file=sys.stderr)
+            return 1
         print(f"  Removed {removed} sample{'s' if removed != 1 else ''} for {name!r}.")
 
     return 0

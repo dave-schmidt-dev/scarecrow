@@ -45,10 +45,12 @@ public struct ScarecrowMacContentView: View {
 
     @ObservedObject var model: ScarecrowLocalRecorderViewModel
     @StateObject var nearby: ScarecrowMacNearbyViewModel
+    @StateObject var componentsModel: ScarecrowModelsViewModel
     @StateObject var recordings: ScarecrowMacRecordingsViewModel
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) var reduceMotion
     @State var confirmsDiscard = false
+    @State var pendingPairingRemoval: ScarecrowPairingRemoval?
     @State var isEditingSummary = false
     @State var selection: ScarecrowDesign.Destination? = .capture
     @State var renameTarget: ScarecrowMacRecordingRow?
@@ -133,13 +135,34 @@ public struct ScarecrowMacContentView: View {
     }
 
     public init(model: ScarecrowLocalRecorderViewModel, recordingsDirectory: URL? = nil) {
+        self.init(model: model, recordingsDirectory: recordingsDirectory,
+                  componentClient: ScarecrowComponentClient { role, completion in
+                      completion(.success(ScarecrowComponentObservation(
+                          role: role, state: .unknown, observedAt: Date(),
+                          source: "No runtime observation source injected")))
+                      return {}
+                  }, selectionClient: ScarecrowBridgeGGUFSelectionClient(bridge: model.bridge))
+    }
+
+    /// The standalone observation client is independent of capture and device routing.
+    init(model: ScarecrowLocalRecorderViewModel, recordingsDirectory: URL? = nil,
+         componentClient: any ScarecrowComponentServing,
+         configuredComponents: [ScarecrowComponentRole: ScarecrowComponentIdentity] = [:],
+         selectionClient: (any ScarecrowGGUFSelectionServing)? = nil,
+         componentDraftStorage: UserDefaults? = .standard,
+         nearbyModel: ScarecrowMacNearbyViewModel? = nil,
+         initialDestination: ScarecrowDesign.Destination = .capture) {
         self.model = model
+        _selection = State(initialValue: initialDestination)
+        _componentsModel = StateObject(wrappedValue: ScarecrowModelsViewModel(
+            client: componentClient, configured: configuredComponents, selectionClient: selectionClient,
+            selectionDeadline: 30, draftStorage: componentDraftStorage))
         let directory = (recordingsDirectory ?? ScarecrowMacLibraryLocation.resolve()).standardizedFileURL
         _recordingsDirectory = State(initialValue: directory)
         _shareExporter = State(initialValue: ScarecrowMacShareExporter(recordingsDirectory: directory))
         let recordingsModel = ScarecrowMacRecordingsViewModel(recordingsDirectory: directory)
         _recordings = StateObject(wrappedValue: recordingsModel)
-        _nearby = StateObject(wrappedValue: ScarecrowMacNearbyViewModel(
+        _nearby = StateObject(wrappedValue: nearbyModel ?? ScarecrowMacNearbyViewModel(
             recordingsDirectory: directory,
             onRecordingCommitted: { [weak recordingsModel] in recordingsModel?.refresh() }
         ))

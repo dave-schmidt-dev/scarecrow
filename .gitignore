@@ -57,6 +57,7 @@ scarecrow_debug.log
 keys.log
 
 # Rotating file logs + local repro artifacts (RotatingFileHandler, per project convention)
+.state/
 .logs/
 
 # Permanent summarizer context (personal name/role hints; per-user)
@@ -85,3 +86,7 @@ spikes/*/build/
 # TASKS.md and comms/. This repo has a public remote; the record names usage and
 # tallies agent failures. Never force-add.
 hydra/
+
+# Local capture intent and atomic store lock/temp files
+.state/
+.build/

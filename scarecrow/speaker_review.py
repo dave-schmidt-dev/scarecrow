@@ -39,7 +39,7 @@ from scarecrow.speaker_bootstrap import (
     _extract_segment_cluster_samples,
     _get_centroid_embedding,
 )
-from scarecrow.speaker_library import SampleMeta, SpeakerLibrary
+from scarecrow.speaker_library import SpeakerLibrary
 
 log = logging.getLogger(__name__)
 
@@ -53,6 +53,7 @@ def review_speakers_with_decisions(
     *,
     request_decision,
     library: SpeakerLibrary | None = None,
+    remember: bool = True,
 ) -> bool:
     """Review per-segment clusters through a typed, non-terminal decision API.
 
@@ -73,6 +74,7 @@ def review_speakers_with_decisions(
     mappings: dict[tuple[int, str], str] = {}
     sim_map: dict[tuple[int, str], float | None] = {}
     provenance: dict[str, dict[str, str]] = {}
+    confirmation_remember = {}
     for pair in ctx.pairs:
         segment, label = pair
         info = ctx.seg_cluster_info[segment][label]
@@ -83,6 +85,10 @@ def review_speakers_with_decisions(
             request_id=f"speaker-{segment}-{label}",
             options=("skip",),
             context={
+                "recording_id": session_dir.name,
+                "projection_digest": (ctx.projection or {}).get("projection_digest"),
+                "mapping_digest": (ctx.projection or {}).get("mapping_digest"),
+                "source": info.get("channel", "unknown"),
                 "segment": segment,
                 "cluster": label,
                 "duration_s": info.get("duration_s", 0),
@@ -95,8 +101,14 @@ def review_speakers_with_decisions(
             from scarecrow.pipeline import NativePipelineIncompleteError
 
             raise NativePipelineIncompleteError("speaker decision timed out")
-        if result.accepted and isinstance(result.value, str):
-            name = result.value.strip()
+        value = result.value
+        if isinstance(value, dict):
+            confirmation_remember[pair] = (
+                value.get("remember") is not False and value.get("guessed") is not True
+            )
+            value = value.get("name")
+        if result.accepted and isinstance(value, str):
+            name = value.strip()
             if name and name.casefold() != "skip":
                 mappings[pair] = name
                 # A returned name equal to the suggested one is this API's
@@ -111,7 +123,13 @@ def review_speakers_with_decisions(
                 provenance.setdefault(str(segment), {})[label] = name
     if not provenance:
         return False
-    _admit_all(ctx, mappings, sim_map)
+    _admit_all(
+        ctx,
+        mappings,
+        sim_map,
+        remember=remember,
+        confirmation_remember=confirmation_remember,
+    )
     save_segment_overrides(session_dir, provenance)
     _persist_flat(session_dir, provenance, ctx.seg_cluster_info, lambda *_args: None)
     return True
@@ -125,6 +143,7 @@ def prompt_for_speaker_review(
     input_fn=input,
     output_fn=print,
     library: SpeakerLibrary | None = None,
+    remember: bool = True,
 ) -> bool:
     """Walk the user through naming each detected (segment, cluster) pair.
 
@@ -214,7 +233,7 @@ def prompt_for_speaker_review(
             output_fn("  Review aborted; using default cluster labels.")
             if not mappings:
                 return False
-            _admit_all(ctx, mappings, sim_map)
+            _admit_all(ctx, mappings, sim_map, remember=remember)
             # PM-2: an aborted review MUST NOT write speakers_segments.json --
             # pending-discovery (Task 2.3) relies on its absence to find this
             # session again. The flat map may still be written for whatever
@@ -240,7 +259,7 @@ def prompt_for_speaker_review(
     if not mappings:
         return False
 
-    _admit_all(ctx, mappings, sim_map)
+    _admit_all(ctx, mappings, sim_map, remember=remember)
 
     save_segment_overrides(session_dir, segments_provenance)
     _persist_flat(session_dir, segments_provenance, seg_cluster_info, output_fn)
@@ -270,6 +289,7 @@ class _ReviewContext:
     library_usable: bool
     suggestions: dict[tuple[int, str], tuple[str, float] | None]
     prefill: dict[tuple[int, str], str]
+    projection: dict | None = None
 
 
 def _build_review_context(
@@ -279,6 +299,12 @@ def _build_review_context(
     library: SpeakerLibrary | None,
 ) -> _ReviewContext:
     """Resolve clusters, library, suggestions, and prefill for one review pass."""
+    from .recording_document_projection import project_events
+    from .recording_voice_assignments import consumer_projection, corrected_origins
+
+    projection = consumer_projection(session_dir)
+    if projection is not None:
+        events = project_events(events, projection)
     seg_cluster_info = _extract_segment_cluster_samples(session_dir, n_segments, events)
     pairs: list[tuple[int, str]] = [
         (seg, label)
@@ -307,7 +333,8 @@ def _build_review_context(
 
     suggestions: dict[tuple[int, str], tuple[str, float] | None] = {}
     if library_usable and effective_library is not None:
-        suggestions = _match_library(effective_library, pairs, pair_embeddings)
+        origins = corrected_origins(projection) if projection else []
+        suggestions = _match_library(effective_library, pairs, pair_embeddings, origins)
 
     return _ReviewContext(
         session_dir=session_dir,
@@ -318,6 +345,7 @@ def _build_review_context(
         library_usable=library_usable,
         suggestions=suggestions,
         prefill=_position_order_prefill(events, seg_cluster_info),
+        projection=projection,
     )
 
 
@@ -325,6 +353,7 @@ def _match_library(
     library: SpeakerLibrary,
     pairs: list[tuple[int, str]],
     pair_embeddings: dict[tuple[int, str], np.ndarray | None],
+    origins: list[dict] | None = None,
 ) -> dict[tuple[int, str], tuple[str, float] | None]:
     """Best ``(name, score)`` library match per pair, keeping high/low tiers."""
     matched: dict[tuple[int, str], tuple[str, float] | None] = {}
@@ -333,7 +362,11 @@ def _match_library(
         if emb is None:
             matched[pair] = None
             continue
-        matches = library.match(emb)
+        matches = (
+            library.match(emb, corrected_origins=origins)
+            if origins
+            else library.match(emb)
+        )
         if matches and matches[0].tier in ("high", "low"):
             matched[pair] = (matches[0].name, matches[0].score)
             log.debug(
@@ -397,11 +430,23 @@ def _resolve_library(library: SpeakerLibrary | None) -> SpeakerLibrary | None:
 
     Returns ``None`` on any loading error (caller treats as no-library).
     """
-    if library is not None:
-        return library
     try:
-        path = SpeakerLibrary.default_path()
-        return SpeakerLibrary.load(path)
+        resolved = (
+            library
+            if library is not None
+            else SpeakerLibrary.load(SpeakerLibrary.default_path())
+        )
+        if not resolved.available:
+            log.warning(
+                "Voice fingerprint library unavailable/read-only: %s",
+                resolved.unavailable_reason,
+            )
+            print(
+                "  Voice fingerprint library unavailable/read-only; "
+                "continuing without suggestions or admission."
+            )
+            return None
+        return resolved
     except Exception:
         log.warning(
             "speaker_review: could not load speaker library from default path; "
@@ -416,102 +461,7 @@ def _resolve_library(library: SpeakerLibrary | None) -> SpeakerLibrary | None:
 # ---------------------------------------------------------------------------
 
 
-def _admit_pair(
-    session_dir: Path,
-    seg: int,
-    label: str,
-    name: str,
-    channel: str,
-    duration_s: float,
-    library: SpeakerLibrary,
-    sim_at_admission: float | None,
-) -> None:
-    """Admit ONE (segment, cluster) embedding to the library.
-
-    Mirrors ``speaker_bootstrap.label_session``'s admission step: the
-    embedding admitted is the one recorded for THIS specific (segment,
-    label) pair -- never a cross-segment centroid or "longest occurrence"
-    search across segments.
-    """
-    embedding = _get_centroid_embedding(session_dir, channel, seg, label)
-    if embedding is None:
-        log.warning(
-            "admit: no embedding for (seg %d, %s) in %s; skipping admit",
-            seg,
-            label,
-            session_dir.name,
-        )
-        return
-
-    session_name = session_dir.name
-    date_str = session_name[:10] if len(session_name) >= 10 else session_name
-
-    meta = SampleMeta(
-        session=session_name,
-        date=date_str,
-        duration_s=duration_s,
-        similarity_at_admission=sim_at_admission,
-        embedding_model=library.embedding_model,
-    )
-
-    result = library.admit(name, embedding, meta)
-    if result.ok:
-        log.debug(
-            "admit: admitted sample for %r from %s seg %d %s (dur=%.1fs)",
-            name,
-            session_dir.name,
-            seg,
-            label,
-            duration_s,
-        )
-    else:
-        log.info(
-            "admit: admission gated for %r from %s seg %d %s: %s",
-            name,
-            session_dir.name,
-            seg,
-            label,
-            result.reason,
-        )
-
-
-def _admit_all(
-    ctx: _ReviewContext,
-    mappings: dict[tuple[int, str], str],
-    sim_map: dict[tuple[int, str], float | None],
-) -> None:
-    """Admit every confirmed (segment, cluster) mapping to the library.
-
-    Shared by both entry points, so a name accepted through the typed decision
-    API reaches the library on exactly the terminal prompt's path -- including
-    ``SpeakerLibrary.admit``'s non-finite embedding rejection (INV-8).
-    """
-    library = ctx.library
-    if not ctx.library_usable or library is None or not mappings:
-        return
-
-    def _do_admit(fresh: SpeakerLibrary) -> None:
-        for (seg, label), name in mappings.items():
-            info = ctx.seg_cluster_info[seg][label]
-            _admit_pair(
-                session_dir=ctx.session_dir,
-                seg=seg,
-                label=label,
-                name=name,
-                channel=info.get("channel", "sys"),
-                duration_s=info["duration_s"],
-                library=fresh,
-                sim_at_admission=sim_map.get((seg, label)),
-            )
-
-    try:
-        library.commit(_do_admit)
-        log.debug("Library saved after review pass for %s", ctx.session_dir.name)
-    except OSError:
-        log.warning(
-            "Failed to save speaker library after review for %s", ctx.session_dir.name
-        )
-
+from .speaker_review_admission import _admit_all, _admit_pair  # noqa: E402, F401
 
 # ---------------------------------------------------------------------------
 # Persistence

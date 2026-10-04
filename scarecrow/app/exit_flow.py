@@ -181,21 +181,18 @@ class ExitFlowMixin:
             print(f"  {msg}", flush=True)
 
         def _compress() -> None:
+            from scarecrow.legacy_summary.pipeline import compress_legacy_audio
+
             session.stamp_active_phase(PHASE_COMPRESS)
             for seg in range(1, n_segments + 1):
                 label = f" (seg {seg})" if n_segments > 1 else ""
                 print(f"  Compressing audio{label}…", flush=True)
                 try:
                     mic_wav = session.audio_path_for_segment(seg)
-                    result = session.compress_audio_segment(seg)
+                    result = compress_legacy_audio(
+                        session_dir, mic_wav, _print_progress
+                    )
                     if result is None:
-                        # compress_audio_segment() renames an incomplete WAV
-                        # to .partial before returning None, so the original
-                        # mic_wav path no longer exists in that case — check
-                        # for .partial too, or the warning silently vanishes
-                        # (the Bug 1 failure mode: a cleanly-renamed session
-                        # loses its raw-audio warning because the wav named
-                        # here got moved out from under the .exists() check).
                         mic_partial = mic_wav.with_name(mic_wav.name + ".partial")
                         raw_name = (
                             mic_partial.name if mic_partial.exists() else mic_wav.name
@@ -212,7 +209,9 @@ class ExitFlowMixin:
                     print(f"  Compressing system audio{label}…", flush=True)
                     try:
                         sys_wav = session.audio_sys_path_for_segment(seg)
-                        sys_result = session.compress_sys_audio_segment(seg)
+                        sys_result = compress_legacy_audio(
+                            session_dir, sys_wav, _print_progress
+                        )
                         if sys_result is None:
                             sys_partial = sys_wav.with_name(sys_wav.name + ".partial")
                             raw_name = (
@@ -239,8 +238,8 @@ class ExitFlowMixin:
                 from scarecrow.diarizer import (
                     diarize_session,
                 )
-                from scarecrow.diarizer import (
-                    read_events as _diar_read_events,
+                from scarecrow.legacy_summary.pipeline import (
+                    _read_events as _diar_read_events,
                 )
 
                 transcript_path = session_dir / "transcript.jsonl"
@@ -280,6 +279,7 @@ class ExitFlowMixin:
                 return summarize_session_segments(
                     session_dir,
                     n_segments,
+                    legacy=True,
                     obsidian_dir=self._cfg.OBSIDIAN_VAULT_DIR,
                     progress_callback=_print_progress,
                 )
@@ -299,6 +299,7 @@ class ExitFlowMixin:
             regenerated = apply_targeted_edits(
                 session_dir,
                 rounds or [],
+                legacy=True,
                 obsidian_dir=self._cfg.OBSIDIAN_VAULT_DIR,
                 progress_callback=_print_progress,
             )
@@ -317,6 +318,7 @@ class ExitFlowMixin:
                 updated, _manual_edit, _tasks_rewritten = run_summary_task_review(
                     session_dir,
                     result,
+                    legacy=True,
                     regenerate_fn=_regenerate_summary,
                     obsidian_dir=self._cfg.OBSIDIAN_VAULT_DIR,
                     progress_callback=_print_progress,

@@ -1,0 +1,237 @@
+{
+  "schema_version": 1,
+  "status": "provisional_metadata_incomplete",
+  "selected_artifact": null,
+  "acquisition_ready": false,
+  "access_date": "2026-10-02",
+  "repositories": [
+    {
+      "id": "nvidia/parakeet-tdt-0.6b-v2",
+      "revision": "ae9ad07059c7c739ffaf932226a8fe64ae2620b0",
+      "license": "cc-by-4.0",
+      "format": "nemo",
+      "private": false,
+      "gated": false,
+      "disabled": false,
+      "source": "https://huggingface.co/api/models/nvidia/parakeet-tdt-0.6b-v2/revision/ae9ad07059c7c739ffaf932226a8fe64ae2620b0?blobs=true",
+      "files": [
+        {
+          "path": ".eval_results/open_asr_leaderboard.yaml",
+          "size_bytes": 2131,
+          "git_blob_id": "14ab11e537308c2c3e29fba7c289e776f04078c4",
+          "publisher_lfs_sha256": null
+        },
+        {
+          "path": ".gitattributes",
+          "size_bytes": 1621,
+          "git_blob_id": "a665bfed3193fb916f1461242994320d76e7fbfe",
+          "publisher_lfs_sha256": null
+        },
+        {
+          "path": "README.md",
+          "size_bytes": 23599,
+          "git_blob_id": "54d12afb625c9b7ed9538336dafc682001268462",
+          "publisher_lfs_sha256": null
+        },
+        {
+          "path": "parakeet-tdt-0.6b-v2.nemo",
+          "size_bytes": 2472222720,
+          "git_blob_id": "75eb358e52804fae8d1ab9a1ce0abb5fbe80f0e5",
+          "publisher_lfs_sha256": "d99e39955c9d3d0350d8fb7c75e40c64a2b2eaeb003883d7c941fd2e8747b28c"
+        }
+      ],
+      "acquisition_ready": false,
+      "required_file_subset": null,
+      "runtime_compatibility": "unknown",
+      "license_accepted": false,
+      "delivery_access": "unknown"
+    },
+    {
+      "id": "mlx-community/parakeet-tdt-0.6b-v2",
+      "revision": "8ae155301e23d820d82aa60d24817c900e69e487",
+      "license": "cc-by-4.0",
+      "format": "mlx_safetensors_F32",
+      "private": false,
+      "gated": false,
+      "disabled": false,
+      "source": "https://huggingface.co/api/models/mlx-community/parakeet-tdt-0.6b-v2/revision/8ae155301e23d820d82aa60d24817c900e69e487?blobs=true",
+      "files": [
+        {
+          "path": ".gitattributes",
+          "size_bytes": 1519,
+          "git_blob_id": "a6344aac8c09253b3b630fb776ae94478aa0275b",
+          "publisher_lfs_sha256": null
+        },
+        {
+          "path": "README.md",
+          "size_bytes": 945,
+          "git_blob_id": "4c40c9c8d725bd2f1c904199561239f388d02e85",
+          "publisher_lfs_sha256": null
+        },
+        {
+          "path": "config.json",
+          "size_bytes": 36176,
+          "git_blob_id": "8955c588b5549ef70811f2121c6c8bda33508992",
+          "publisher_lfs_sha256": null
+        },
+        {
+          "path": "model.safetensors",
+          "size_bytes": 2471559904,
+          "git_blob_id": "a8d2c61bee8493b38b213a4855c3732d7e046370",
+          "publisher_lfs_sha256": "b958c37a6baa6874a279108755c8f2818e27bf647d72d54800a234a421341dfe"
+        },
+        {
+          "path": "tokenizer.model",
+          "size_bytes": 251396,
+          "git_blob_id": "906e92f1a66a4f7a2638d9a8d63f37b3a01b3efe",
+          "publisher_lfs_sha256": "5a3a82c48998709f9bc9f5db2924d99a899d20bf82550ca52272da7c7557b0a0"
+        },
+        {
+          "path": "tokenizer.vocab",
+          "size_bytes": 10393,
+          "git_blob_id": "d3ce5dea5479a740d2bd5009cf4c86be2d0a6eae",
+          "publisher_lfs_sha256": null
+        },
+        {
+          "path": "vocab.txt",
+          "size_bytes": 5066,
+          "git_blob_id": "18f79afd579e1b06fecae25f4e0d7c2b404a2aaf",
+          "publisher_lfs_sha256": null
+        }
+      ],
+      "acquisition_ready": false,
+      "required_file_subset": null,
+      "runtime_compatibility": "unknown",
+      "license_accepted": false,
+      "delivery_access": "unknown",
+      "conversion_source_revision": null
+    },
+    {
+      "id": "mlx-community/parakeet-tdt-1.1b",
+      "revision": "a48da3b2e1aa436c4077acb978bb3a2b65fd1b45",
+      "license": "cc-by-4.0",
+      "format": "mlx_safetensors_F32",
+      "private": false,
+      "gated": false,
+      "disabled": false,
+      "source": "https://huggingface.co/api/models/mlx-community/parakeet-tdt-1.1b/revision/a48da3b2e1aa436c4077acb978bb3a2b65fd1b45?blobs=true",
+      "files": [
+        {
+          "path": ".gitattributes",
+          "size_bytes": 1519,
+          "git_blob_id": "a6344aac8c09253b3b630fb776ae94478aa0275b",
+          "publisher_lfs_sha256": null
+        },
+        {
+          "path": "README.md",
+          "size_bytes": 924,
+          "git_blob_id": "44235b1490b49e695146d2045e27cc52f621d13a",
+          "publisher_lfs_sha256": null
+        },
+        {
+          "path": "config.json",
+          "size_bytes": 37693,
+          "git_blob_id": "ebdf24e03f743d0a7f20f146324e158d2b058e62",
+          "publisher_lfs_sha256": null
+        },
+        {
+          "path": "model.safetensors",
+          "size_bytes": 4282259416,
+          "git_blob_id": "f40d11991da7aa64c052b8007498f593e49c5199",
+          "publisher_lfs_sha256": "fa45c7d7c32e649a348cd4281781c9a833bd068638ce7bec599fab85e7d0bdb9"
+        },
+        {
+          "path": "tokenizer.model",
+          "size_bytes": 259162,
+          "git_blob_id": "54061330b11171beefdee1aa053095cdf00ce385",
+          "publisher_lfs_sha256": "8f279c3951a1c280a99a108d07b429bd98c03c94ecd0270748bd7affca9c0817"
+        },
+        {
+          "path": "tokenizer.vocab",
+          "size_bytes": 11383,
+          "git_blob_id": "f4dde21a6c85c4164b4aaffba18c39d05e25f50d",
+          "publisher_lfs_sha256": null
+        },
+        {
+          "path": "vocab.txt",
+          "size_bytes": 5301,
+          "git_blob_id": "b614f84e56154195c869416c348145343fd8d3de",
+          "publisher_lfs_sha256": null
+        }
+      ],
+      "acquisition_ready": false,
+      "required_file_subset": null,
+      "runtime_compatibility": "unknown",
+      "license_accepted": false,
+      "delivery_access": "unknown",
+      "conversion_source_revision": null
+    },
+    {
+      "id": "google/gemma-4-26B-A4B-it-qat-q4_0-gguf",
+      "revision": "d1c082be9cf3c8a514acf63b8761f4b41935842e",
+      "license": "apache-2.0",
+      "format": "GGUF_Q4_0",
+      "private": false,
+      "gated": false,
+      "disabled": false,
+      "source": "https://huggingface.co/api/models/google/gemma-4-26B-A4B-it-qat-q4_0-gguf/revision/d1c082be9cf3c8a514acf63b8761f4b41935842e?blobs=true",
+      "files": [
+        {
+          "path": ".gitattributes",
+          "size_bytes": 1767,
+          "git_blob_id": "2dd764862154469d2c8e74a9e6ebcd17c7475395",
+          "publisher_lfs_sha256": null
+        },
+        {
+          "path": "README.md",
+          "size_bytes": 29288,
+          "git_blob_id": "860c89347b9aa34a0461bc9542febb5f6ae23fa4",
+          "publisher_lfs_sha256": null
+        },
+        {
+          "path": "gemma-4-26B-it-mmproj.gguf",
+          "size_bytes": 1194828160,
+          "git_blob_id": "29193ce4193b6a24c5f0fa7555905464a6cb46cc",
+          "publisher_lfs_sha256": "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b"
+        },
+        {
+          "path": "gemma-4-26B_q4_0-it.gguf",
+          "size_bytes": 14439363584,
+          "git_blob_id": "dd8728aa225128f4cfc9c21c0d41550ee5171bea",
+          "publisher_lfs_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d"
+        }
+      ],
+      "acquisition_ready": false,
+      "required_file_subset": null,
+      "runtime_compatibility": "unknown",
+      "license_accepted": false,
+      "delivery_access": "unknown"
+    }
+  ],
+  "local_derivative": {
+    "origin": "LOCAL",
+    "format": "GGUF",
+    "identity": null,
+    "public_revision": null,
+    "size_bytes": null,
+    "sha256": null,
+    "publisher_lfs_sha256": null,
+    "provenance": null,
+    "equivalence": "unverified",
+    "acquisition_ready": false,
+    "runtime_compatibility": "unknown",
+    "license_accepted": false,
+    "delivery_access": "unknown"
+  },
+  "mandatory_unknowns": [
+    "Main-selected artifact and accepted revision pins",
+    "Minimal runtime-required MLX file subset qualification",
+    "SHA256 for Git-backed small files",
+    "NVIDIA source revision used for conversion",
+    "Installed runtime compatibility",
+    "Local repaired GGUF identity and provenance",
+    "Delivery access and license acceptance checks",
+    "Task 12.2 acceptance"
+  ],
+  "content_sha256": "521f3977efb890137e55dfff02fd6aa7812e0aed85f6f3861efb2c874b90fc95"
+}

@@ -43,10 +43,11 @@ struct ScarecrowRecordingDetailView: View {
             if let error = detail.errorMessage { notice(error) }
             if let error = exportError { notice(error) }
             if let document = detail.document {
-                if document.isReadOnly { notice("The document service is unavailable or this recording is read-only. Editing is disabled.") }
-                if document.hasConflict {
-                    notice(document.conflictReason ?? "The original transcript changed. Corrections are retained for review; corrected export is unavailable.")
+                if !document.correctionStateAvailable {
+                    notice("Available original text only · correction state unavailable. Original source is unavailable where provenance is absent. Editing and corrected export are disabled.")
                 }
+                if document.isReadOnly { notice("The document service is unavailable or this recording is read-only. Editing is disabled.") }
+                if let reason = Self.protectionReason(document) { notice(reason) }
                 if let retained = detail.retainedCorrections {
                     DisclosureGroup("Retained corrections") { Text(retained).font(.caption.monospaced()).textSelection(.enabled) }
                 }
@@ -62,8 +63,10 @@ struct ScarecrowRecordingDetailView: View {
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel("Recording view")
                 if detail.selectedTab == "Summary" {
-                    Text(document.revision > 0 ? "Original-source snapshot · out of date after corrections" : "Original-source snapshot")
-                        .font(.caption).foregroundStyle(Color.scarecrowTextMuted)
+                    if document.selectedSummaryVersionID != nil || !(document.summaryText ?? "").isEmpty {
+                        Text(document.selectedSummaryVersionID != nil ? (document.selectedSummaryStale ? "Selected verified summary · out of date after transcript changes" : "Selected verified summary · current input") : "Legacy original-source snapshot · unknown provenance")
+                            .font(.caption).foregroundStyle(Color.scarecrowTextMuted)
+                    }
                     if let summary = document.summaryText, !summary.isEmpty {
                         ScarecrowSummaryMarkdownView(markdown: summary)
                     } else { Text("No summary is available. The transcript remains available.") }
@@ -73,12 +76,15 @@ struct ScarecrowRecordingDetailView: View {
                 if showsHistory {
                     VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
                         Text("Change history").font(.headline)
-                        if document.history.isEmpty { Text("No saved changes.") }
+                        if !document.historyComplete { Text("History is incomplete and read-only for this reader.") }
+                        else if let metadata = document.historyMetadata {
+                            ScarecrowRecordingHistoryHorizonView(metadata: metadata)
+                        } else if document.history.isEmpty { Text("No saved changes.") }
                         ForEach(document.history, id: \.revision) { entry in
                             Text("Revision \(entry.revision) · \(entry.action) · \(entry.timestamp.formatted())").font(.caption)
                         }
                         Button("Undo last change") { Task { await detail.undo() } }
-                            .disabled(!detail.canEdit || detail.hasDraft || document.revision == 0)
+                            .disabled(!detail.canUndo)
                     }
                 }
             } else if !detail.isLoading {
@@ -88,7 +94,14 @@ struct ScarecrowRecordingDetailView: View {
                     ScarecrowSummaryMarkdownView(markdown: summary)
                 } else { Text("No summary is available.").font(.caption) }
             }
-            if detail.draft.mutationID != nil {
+            if let explanation = detail.nonundoableExplanation {
+                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                    Text(explanation).fixedSize(horizontal: false, vertical: true)
+                    Button("Save without undo history") { Task { await detail.acknowledgeNonundoableSave() } }
+                    Button("Keep draft without saving") { detail.cancelNonundoableSave() }
+                }
+                .accessibilityIdentifier("scarecrow.recording.history.nonundoable")
+            } else if detail.draft.mutationID != nil {
                 HStack(spacing: ScarecrowDesign.Spacing.s) {
                     Button("Retry save") { Task { await detail.retrySave() } }.disabled(!detail.canRetrySave)
                     Button("Discard draft") { detail.discardDraft(); editing = false }.disabled(detail.isSaving || detail.isLoading)
@@ -149,7 +162,7 @@ struct ScarecrowRecordingDetailView: View {
                 Text("Notes & Tasks").font(.headline)
                 ForEach(detail.notes) { note in
                     HStack(alignment: .top) {
-                        Text(note.tag == "TASK" ? "Task" : "Note").font(.caption.monospaced()).foregroundStyle(Color.scarecrowAccent)
+                        Text(detail.document?.correctionStateAvailable == false ? "Annotation" : note.tag == "TASK" ? "Task" : "Note").font(.caption.monospaced()).foregroundStyle(Color.scarecrowAccent)
                         if editing && detail.canEdit {
                             TextEditor(text: Binding(get: { detail.draft.texts[note.id] ?? note.text },
                                 set: { detail.setText($0, entry: note) })).frame(minHeight: 60)
@@ -184,7 +197,7 @@ struct ScarecrowRecordingDetailView: View {
                 Button("Edit wording & notes") { editing = true }.disabled(!detail.canEdit)
                     .buttonStyle(ScarecrowMacActionButtonStyle())
             }
-            Text("Summary, HTML, PDF and reports remain original-source snapshots\((detail.document?.revision ?? 0) > 0 ? " · out of date after corrections" : "").")
+            Text("Legacy HTML, PDF and reports remain original-source snapshots. Selected summary freshness follows its verified input digest.")
                 .font(.caption).foregroundStyle(Color.scarecrowTextMuted)
         }
     }
@@ -197,6 +210,13 @@ struct ScarecrowRecordingDetailView: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do { try detail.exportText(to: url); exportError = nil }
         catch { exportError = error.localizedDescription }
+    }
+    /// Used by the banner even when protection is read-only without a conflict.
+    static func protectionReason(_ document: ScarecrowRecordingDocument) -> String? {
+        guard document.hasConflict || document.isReadOnly || !document.correctionStateAvailable else { return nil }
+        return document.conflictReason ?? (document.hasConflict
+            ? "The original transcript changed. Corrections are retained for review; corrected export is unavailable."
+            : nil)
     }
     static func recoveryLabel(_ state: ScarecrowMacRecordingRow.ProcessingState) -> String {
         switch state {
@@ -243,5 +263,15 @@ extension ScarecrowMacRecordingRow.ProcessingState {
         case .interruptedRecordingManual: "Interrupted during recording — manual recovery required"
         case .awaitingDecision: "Awaiting a decision"
         }
+    }
+}
+
+/// Shared label whose wrapping can be measured without seizing the screen.
+struct ScarecrowRecordingHistoryHorizonView: View {
+    let metadata: ScarecrowRecordingHistoryMetadata
+    var body: some View {
+        Text(metadata.statusText).font(.caption)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("scarecrow.recording.history.horizon")
     }
 }

@@ -1,0 +1,279 @@
+import Foundation
+
+extension ScarecrowLocalRecorderViewModel {
+    struct CaptureRequest {
+        let epoch: Int
+        let command: String
+        let revision: Int?
+        var failed = false
+        var stagedEvent: ScarecrowBridgeEvent?
+        var responseID: String?
+        var ambiguous = false
+    }
+
+    public var supportsCapturePreferences: Bool {
+        connectionState == .connected && capabilities.isSuperset(of: ["capture_snapshot", "capture_preferences_update"])
+    }
+    public var canEditCapturePreferences: Bool {
+        supportsCapturePreferences && captureSnapshot?.preferences?.schemaVersion == 1
+            && captureSnapshot?.preferences?.revision != nil
+    }
+    public var canSendMute: Bool {
+        connectionState == .connected && (capabilities.contains("mute") || capabilities.contains("audio_controls"))
+    }
+    public var canSendLegacyGain: Bool {
+        connectionState == .connected && (capabilities.contains("gain") || capabilities.contains("audio_controls"))
+    }
+    public var canSetGain: Bool { supportsCapturePreferences ? canEditCapturePreferences : canSendLegacyGain }
+    public var appliedMicGain: Double? { captureSnapshot?.gain?.mic?.applied }
+    public var appliedSystemGain: Double? { captureSnapshot?.gain?.sys?.applied }
+    public var desiredRoutingMode: ScarecrowCaptureRoutingMode {
+        captureIntent.routingMode ?? captureSnapshot?.preferences?.routingMode ?? .all
+    }
+    public var captureApps: [ScarecrowCaptureApp] {
+        var apps = captureSnapshot?.selectionApps ?? []
+        var seen = Set(apps.map(\.bundleID))
+        let remembered = selectedCaptureApps(mode: .include) + selectedCaptureApps(mode: .exclude)
+        for id in remembered where seen.insert(id).inserted {
+            apps.append(.init(bundleID: id, pids: nil, running: false, outputActive: nil, selectable: nil))
+        }
+        return apps
+    }
+    public var captureInventoryLabel: String {
+        guard supportsCapturePreferences else { return "App routing preferences unavailable on this recorder" }
+        guard let inventory = captureSnapshot?.inventory else { return "App inventory unavailable" }
+        guard inventory.availability == "available" else {
+            return "App inventory \(inventory.availability ?? "unknown"): \(inventory.error ?? "freshness unknown")"
+        }
+        if (inventory.apps ?? []).contains(where: { $0.isSelectable && $0.outputActive == true }) {
+            return "App inventory available; runtime filtering unsupported"
+        }
+        if (inventory.apps ?? []).contains(where: { $0.isSelectable && $0.outputActive == nil }) {
+            return "Output eligibility unknown"
+        }
+        return "No eligible output active; microphone permission and silence are separate"
+    }
+    public func desiredGain(source: String) -> ScarecrowCaptureGainPreset? {
+        source == "mic" ? captureIntent.micGain ?? captureSnapshot?.preferences?.micGain
+            : captureIntent.sysGain ?? captureSnapshot?.preferences?.sysGain
+    }
+    public func selectedCaptureApps(mode: ScarecrowCaptureRoutingMode) -> [String] {
+        mode == .include ? captureIntent.includeBundleIDs ?? captureSnapshot?.preferences?.includeBundleIDs ?? []
+            : captureIntent.excludeBundleIDs ?? captureSnapshot?.preferences?.excludeBundleIDs ?? []
+    }
+    public func selectRoutingMode(_ mode: ScarecrowCaptureRoutingMode) {
+        guard mode != .all else { return }
+        editCapturePreferences(.init(routingMode: mode))
+    }
+    public func selectCaptureApp(_ app: ScarecrowCaptureApp, selected: Bool) {
+        let mode = desiredRoutingMode == .all ? ScarecrowCaptureRoutingMode.exclude : desiredRoutingMode
+        let old = selectedCaptureApps(mode: mode)
+        // Remembered missing rows can be removed, but cannot manufacture eligibility.
+        guard app.isSelectable || (!selected && old.contains(app.bundleID)),
+              app.bundleID != "com.zerodelta.scarecrow.mac" else { return }
+        let ids = selected ? Array(Set(old + [app.bundleID])).sorted() : old.filter { $0 != app.bundleID }
+        editCapturePreferences(mode == .include ? .init(includeBundleIDs: ids) : .init(excludeBundleIDs: ids))
+    }
+
+    func resetCaptureControls() {
+        captureEpoch += 1
+        audioIntentTokens.removeAll()
+        captureRequest = nil
+        pendingCaptureRead = false
+        queuedCaptureEdit = nil
+        captureIntent = .init()
+        captureSnapshot = nil
+        captureGenerationFloor = nil
+        capturePreferenceRevisionFloor = nil
+        captureInventoryRevisionFloor = nil
+        captureRefreshRequired = false
+        pendingInputID = nil
+        pendingMicMute = nil
+        pendingSystemMute = nil
+        captureNotice = nil
+        // IDs are connection-local fences, bounded to avoid unbounded retention.
+        if captureSeenRequestIDs.count > 256 { captureSeenRequestIDs.removeAll() }
+    }
+
+    public func requestCaptureSnapshot() {
+        guard connectionState == .connected, capabilities.contains("capture_snapshot") else { return }
+        guard captureRequest?.command != "capture_snapshot", !pendingCaptureRead else { return }
+        pendingCaptureRead = true
+        refreshAutomaticMetadata(annotations: false, inputDevices: false)
+    }
+
+    public func editCapturePreferences(_ edit: ScarecrowCapturePreferenceEdit) {
+        guard canEditCapturePreferences else { return }
+        captureIntent = merge(captureIntent, edit)
+        queuedCaptureEdit = merge(queuedCaptureEdit ?? .init(), edit)
+        refreshAutomaticMetadata(annotations: false, inputDevices: false)
+    }
+
+    private func merge(_ old: ScarecrowCapturePreferenceEdit, _ new: ScarecrowCapturePreferenceEdit) -> ScarecrowCapturePreferenceEdit {
+        .init(routingMode: new.routingMode ?? old.routingMode,
+              includeBundleIDs: new.includeBundleIDs ?? old.includeBundleIDs,
+              excludeBundleIDs: new.excludeBundleIDs ?? old.excludeBundleIDs,
+              micGain: new.micGain ?? old.micGain, sysGain: new.sysGain ?? old.sysGain)
+    }
+
+    /// Called only by the existing ordered metadata owner, under its start lease.
+    func drainCaptureCommand() async -> Bool {
+        guard captureRequest == nil, !startLifecycleLeaseActive else { return false }
+        let command: String
+        let payload: [String: String]
+        let revision: Int?
+        if pendingCaptureRead {
+            pendingCaptureRead = false
+            command = "capture_snapshot"
+            payload = [:]
+            revision = nil
+        } else if let edit = queuedCaptureEdit, canEditCapturePreferences, !captureRefreshRequired,
+                  let current = captureSnapshot?.preferences?.revision,
+                  let encoded = try? edit.payload(expectedRevision: current) {
+            queuedCaptureEdit = nil
+            command = "capture_preferences_update"
+            payload = encoded
+            revision = current
+        } else {
+            return false
+        }
+        let epoch = captureEpoch
+        captureRequest = .init(epoch: epoch, command: command, revision: revision)
+        automaticMetadataCommandInFlight = true
+        defer { automaticMetadataCommandInFlight = false }
+        do {
+            try await bridge.send(command: command, payload: payload)
+            guard epoch == captureEpoch else { return true }
+            if let event = captureRequest?.stagedEvent, captureRequest?.failed != true {
+                adoptCaptureReply(event)
+            } else {
+                captureRefreshRequired = true
+                captureNotice = "Applied audio state unknown; refresh required"
+                if command != "capture_snapshot" { pendingCaptureRead = true }
+            }
+        } catch {
+            guard epoch == captureEpoch else { return true }
+            captureRefreshRequired = true
+            captureNotice = "Audio request failed; applied state requires fresh readback"
+            if command != "capture_snapshot" { pendingCaptureRead = true }
+        }
+        if epoch == captureEpoch { captureRequest = nil }
+        return true
+    }
+
+    /// Capture replies must never enter generic runtime/input projection, even if rejected.
+    func consumeCaptureReply(_ event: ScarecrowBridgeEvent) -> Bool {
+        guard let command = event.responseCommand else { return false }
+        if ["switch_input", "mute", "gain"].contains(command) {
+            // Audio write acknowledgments do not establish applied state or a
+            // runtime transition. Their scoped send callbacks request readback.
+            return true
+        }
+        guard ["capture_snapshot", "capture_preferences_update"].contains(command) else { return false }
+        guard connectionState == .connected, let request = captureRequest,
+              request.epoch == captureEpoch, request.command == command,
+              let id = event.requestID,
+              !captureSeenRequestIDs.contains(id) else { return true }
+        captureSeenRequestIDs.append(id)
+        if captureSeenRequestIDs.count > 256 { captureSeenRequestIDs.removeFirst() }
+        if request.ambiguous || (request.responseID != nil && request.responseID != id) {
+            captureRequest?.ambiguous = true
+            captureRequest?.failed = true
+            captureRequest?.stagedEvent = nil
+            return true
+        }
+        captureRequest?.responseID = id
+        guard event.success == true, let snapshot = event.captureSnapshot else {
+            captureRequest?.failed = true
+            return true
+        }
+        let floors = [(snapshot.captureGeneration, captureGenerationFloor),
+                      (snapshot.preferences?.revision, capturePreferenceRevisionFloor),
+                      (snapshot.inventory?.revision, captureInventoryRevisionFloor)]
+        if floors.contains(where: { value, floor in
+            if let value, let floor { return value < floor }
+            return false
+        }) {
+            captureRequest?.failed = true
+            return true
+        }
+        if let old = captureRequest?.stagedEvent?.captureSnapshot ?? captureSnapshot {
+            if let generation = snapshot.captureGeneration, let previous = old.captureGeneration,
+               generation < previous { captureRequest?.failed = true; return true }
+            if let revision = snapshot.preferences?.revision, let previous = old.preferences?.revision,
+               revision < previous { captureRequest?.failed = true; return true }
+            if let revision = snapshot.inventory?.revision, let previous = old.inventory?.revision,
+               revision < previous { captureRequest?.failed = true; return true }
+        }
+        if let revision = request.revision,
+           (snapshot.preferences?.revision ?? -1) <= revision {
+            captureRequest?.failed = true
+            return true
+        }
+        // Stage early events until the transport waiter succeeds. Its UUID is
+        // private to the frozen bridge; multiple event IDs in one admission are
+        // ambiguous and require readback rather than selecting a payload.
+        captureRequest?.stagedEvent = event
+        captureRequest?.failed = false
+        return true
+    }
+
+    private func adoptCaptureReply(_ event: ScarecrowBridgeEvent) {
+        guard let snapshot = event.captureSnapshot else { return }
+        // A new generation abandons all queued intent from the preceding capture.
+        if let old = captureGenerationFloor, let new = snapshot.captureGeneration, new > old {
+            captureEpoch += 1
+            audioIntentTokens.removeAll()
+            pendingInputID = nil
+            pendingMicMute = nil
+            pendingSystemMute = nil
+            queuedCaptureEdit = nil
+            captureIntent = .init()
+            captureRequest = nil
+        }
+        if let state = event.state { applyRuntimeState(state) }
+        captureSnapshot = snapshot
+        if let generation = snapshot.captureGeneration { captureGenerationFloor = generation }
+        if let revision = snapshot.preferences?.revision { capturePreferenceRevisionFloor = revision }
+        if let revision = snapshot.inventory?.revision { captureInventoryRevisionFloor = revision }
+        selectedInputID = snapshot.activeDeviceID
+        if pendingInputID == snapshot.activeDeviceID { pendingInputID = nil }
+        if pendingMicMute == snapshot.mute?.mic?.applied { pendingMicMute = nil }
+        if pendingSystemMute == snapshot.mute?.sys?.applied { pendingSystemMute = nil }
+        if let mute = snapshot.mute?.mic?.applied { micMuted = mute }
+        if let mute = snapshot.mute?.sys?.applied { systemMuted = mute }
+        if let gain = snapshot.gain?.mic?.applied { micGain = preset(for: gain) }
+        if let gain = snapshot.gain?.sys?.applied { systemGain = preset(for: gain) }
+        captureIntent = queuedCaptureEdit ?? .init()
+        captureRefreshRequired = false
+        captureNotice = nil
+    }
+
+    private func preset(for value: Double) -> String {
+        value == 0.5 ? "low" : value == 2 ? "high" : "normal"
+    }
+
+    func sendAudioCommand(_ name: String, payload: [String: String]) {
+        let epoch = captureEpoch
+        audioIntentRevision += 1
+        let revision = audioIntentRevision
+        let key = name + (payload["source"] ?? "")
+        audioIntentTokens[key] = revision
+        command(name, payload: payload, reportFailure: false, onFailure: { [weak self] in
+            guard let self, self.captureEpoch == epoch, self.audioIntentTokens[key] == revision else { return }
+            if name == "switch_input" { self.pendingInputID = nil }
+            if name == "mute", payload["source"] == "mic" { self.pendingMicMute = nil }
+            if name == "mute", payload["source"] == "sys" { self.pendingSystemMute = nil }
+            self.captureNotice = "Applied audio state unknown; refresh required"
+            self.requestCaptureSnapshot()
+        }, onSuccess: { [weak self] in
+            guard let self, self.captureEpoch == epoch, self.audioIntentTokens[key] == revision else { return }
+            if self.capabilities.contains("capture_snapshot") {
+                self.requestCaptureSnapshot()
+            } else if name == "switch_input" {
+                self.requestedAutomaticInputEpoch = nil
+                self.refreshAutomaticMetadata(annotations: false, inputDevices: true)
+            }
+        })
+    }
+}

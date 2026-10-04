@@ -174,6 +174,7 @@ extension ScarecrowMacContentView {
         .padding(.vertical, 12)
         .frame(width: resolvedSidebarWidth, alignment: .topLeading)
         .background(Color.scarecrowSurface)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("scarecrow.sidebar")
     }
 
@@ -183,6 +184,7 @@ extension ScarecrowMacContentView {
         captureWorkspace
             .background(Color.scarecrowBackground.ignoresSafeArea())
             .safeAreaInset(edge: .bottom, spacing: 0) { Color.clear.frame(height: 0) }
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier(ScarecrowDesign.Destination.capture.pageIdentifier)
     }
 

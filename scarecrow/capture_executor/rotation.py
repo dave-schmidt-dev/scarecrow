@@ -180,10 +180,16 @@ class RotationMixin:
             def build_recorders(next_seg: int, *, mic_device_id: int | None):
                 # Preserve the legacy keyword seams while routing every
                 # native rotation through the shared segment builder.
+                def guarded_system_factory(*, output_path, **kwargs):
+                    # A sys-only resume can be ahead of the mic segment.
+                    if output_path.exists():
+                        raise ValueError("system segment already exists")
+                    return self._sys_capture_factory(output_path=output_path, **kwargs)
+
                 factories = replace(
                     self._factories,
                     recorder_factory=self._recorder_factory,
-                    system_capture_factory=self._sys_capture_factory,
+                    system_capture_factory=guarded_system_factory,
                 )
                 result = _capture.build_recorders_for_segment(
                     session,
@@ -273,7 +279,21 @@ class RotationMixin:
                     self._reset_liveness("mic", "sys")
 
                     # Re-target far sink holder.
+                    if far_sink_holder is not None and new_sys_capture is None:
+                        far_sink_holder.target = None
+                        boundary = getattr(far_sink_holder, "boundary", None)
+                        if boundary is not None:
+                            boundary.close_system()
                     if far_sink_holder is not None and new_sys_capture is not None:
+                        boundary = getattr(far_sink_holder, "boundary", None)
+                        if boundary is not None:
+                            boundary.quiesce("segment_rotation")
+                            boundary.bind(
+                                new_sys_capture,
+                                generation=self._capture_generation,
+                                segment=next_segment,
+                                revision=boundary.revision,
+                            )
                         far_sink_holder.target = new_sys_capture.ingest_frames
 
                     # Stop the old sys capture after the swap (the worker

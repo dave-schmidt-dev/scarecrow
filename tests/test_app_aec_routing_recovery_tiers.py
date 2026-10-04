@@ -6,6 +6,7 @@ replacement backoff, and give-up thresholds.
 
 from __future__ import annotations
 
+import math
 import time
 from unittest.mock import MagicMock, patch
 
@@ -214,7 +215,7 @@ async def test_recover_aec_if_dead_tier2_used_when_aec_is_none(mock_aec_cls) -> 
 async def test_recover_aec_if_dead_tier2_accounts_for_tee_gap(
     mock_aec_cls, tmp_path
 ) -> None:
-    """Tier 2 emits an auditable, sample-rate-based tee archive gap."""
+    """Tier 2 preserves unknown sample bounds without estimating lost frames."""
     fresh_aec = _mock_aec(is_alive=True)
     mock_aec_cls.return_value = fresh_aec
     sys_capture = SystemAudioCapture(tmp_path / "audio_sys.wav", sample_rate=48_000)
@@ -240,9 +241,12 @@ async def test_recover_aec_if_dead_tier2_accounts_for_tee_gap(
         end = events[-1]
         assert end["outcome"] == "completed"
         assert end["sample_rate"] == 48_000
-        assert end["expected_frames"] == end["missed_frames"]
-        assert sys_capture.aec_gap_expected_frames == end["expected_frames"]
-        assert sys_capture.aec_gap_missed_frames == end["missed_frames"]
+        for field in ("expected_frames", "missed_frames", "start_sample", "end_sample"):
+            assert end[field] is None
+        assert sys_capture.aec_gap_expected_frames == 0
+        assert sys_capture.aec_gap_missed_frames == 0
+        assert math.isfinite(end["gap_duration_seconds"])
+        assert end["gap_duration_seconds"] >= 0
         assert sys_capture.aec_gap_active is False
         assert app._runtime_capture.resource_view.aggregate.target is not None
 

@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import copy
 import math
 from collections.abc import Callable
 from pathlib import Path
 
+import numpy as np
+
+from .identities import IdentityMixin, legacy_reference
 from .matching import MatchMixin
-from .persistence import PersistenceMixin
+from .persistence import LibraryUnavailableError, PersistenceMixin
 from .primitives import (
     EMBEDDING_MODEL_ID,
+    AdmitResult,
+    Match,
+    SampleMeta,
     T,
     _library_lock,
     log,
@@ -20,7 +27,7 @@ from .primitives import (
 # ---------------------------------------------------------------------------
 
 
-class SpeakerLibrary(PersistenceMixin, MatchMixin):
+class SpeakerLibrary(PersistenceMixin, IdentityMixin, MatchMixin):
     """Persistent best-of-N voice fingerprint library.
 
     Backed by a single versioned JSON file at *path*.  All mutating operations
@@ -52,6 +59,12 @@ class SpeakerLibrary(PersistenceMixin, MatchMixin):
             speakers: Raw speaker dict (name → list of sample dicts).
             model_matches: Whether *embedding_model* matches the current model.
         """
+        self._schema_version = 1
+        self._identities: dict[str, dict] = {}
+        self._references: dict[str, dict] = {}
+        self._migration: dict = {}
+        self._loaded_data: dict | None = None
+        self._unavailable_reason: str | None = None
         self._path = path
         self._embedding_model = embedding_model
         self._t_high = t_high
@@ -93,12 +106,31 @@ class SpeakerLibrary(PersistenceMixin, MatchMixin):
             OSError: Propagated from :meth:`save` if the parent directory is
                 not writable. Left uncaught -- callers already handle it.
         """
-        with _library_lock(self._path):
-            fresh = SpeakerLibrary.load(self._path, current_model=EMBEDDING_MODEL_ID)
-            result = operation(fresh)
-            fresh.save()
+        self.require_available()
+        try:
+            with _library_lock(self._path):
+                fresh = SpeakerLibrary.load(
+                    self._path, current_model=EMBEDDING_MODEL_ID
+                )
+                fresh.require_available()
+                result = operation(fresh)
+                fresh._save_lock_held = True
+                try:
+                    fresh.save()
+                finally:
+                    fresh._save_lock_held = False
+        except LibraryUnavailableError as exc:
+            self._unavailable_reason = str(exc)
+            self._model_matches_flag = False
+            log.warning("SpeakerLibrary.commit unavailable/read-only: %s", exc)
+            raise
 
         # Adopt the fresh (now-persisted) state so `self` isn't stale.
+        self._schema_version = fresh._schema_version
+        self._identities = fresh._identities
+        self._references = fresh._references
+        self._migration = fresh._migration
+        self._loaded_data = fresh._loaded_data
         self._speakers = fresh._speakers
         self._t_high = fresh._t_high
         self._t_low = fresh._t_low
@@ -110,6 +142,64 @@ class SpeakerLibrary(PersistenceMixin, MatchMixin):
     # ------------------------------------------------------------------
     # Properties
     # ------------------------------------------------------------------
+
+    @property
+    def available(self) -> bool:
+        """Whether this instance was loaded from supported data or a new path."""
+        return self._unavailable_reason is None
+
+    @property
+    def unavailable_reason(self) -> str | None:
+        """Visible reason for the unavailable/read-only state."""
+        return self._unavailable_reason
+
+    def require_available(self) -> None:
+        """Refuse mutations of an instance loaded from invalid existing data."""
+        if not self.available:
+            raise LibraryUnavailableError(self._unavailable_reason)
+
+    def match(
+        self, embedding: np.ndarray, *, corrected_origins: list[dict] | None = None
+    ) -> list[Match]:
+        """Suppress identity suggestions for unavailable data, with a warning."""
+        if not self.available:
+            log.warning("SpeakerLibrary.match unavailable: %s", self.unavailable_reason)
+            return []
+        if self._schema_version == 2:
+            return []  # Legacy callers lack the tuple/config qualification contract.
+        return super().match(embedding, corrected_origins=corrected_origins)
+
+    def admit(self, name: str, embedding: np.ndarray, meta: SampleMeta) -> AdmitResult:
+        """Refuse admission when the existing library is unavailable."""
+        if not self.available:
+            log.warning("SpeakerLibrary.admit unavailable: %s", self.unavailable_reason)
+            return AdmitResult(False, "library_unavailable", None, None)
+        if self._schema_version == 1:
+            return super().admit(name, embedding, meta)
+        from .matching import validate_admission
+
+        reason = validate_admission(embedding, meta, self._embedding_model)
+        if reason is not None:
+            return AdmitResult(False, reason, None, None)
+        try:
+            key = self.resolve_identity(name)
+        except KeyError:
+            key = self.create_identity(name)
+        for sample in self._speakers[key]:
+            if (
+                sample["meta"]["session"] == meta.session
+                and sample["embedding"] == embedding.tolist()
+            ):
+                return AdmitResult(False, "duplicate", sample["sample_id"], None)
+        result = super().admit(key, embedding, meta)
+        if result.ok:
+            sample = next(
+                s for s in self._speakers[key] if s["sample_id"] == result.sample_id
+            )
+            ref = legacy_reference(key, sample)
+            self._references[ref["reference_id"]] = ref
+            self._drop_orphan_references()
+        return result
 
     @property
     def embedding_model(self) -> str:
@@ -146,6 +236,7 @@ class SpeakerLibrary(PersistenceMixin, MatchMixin):
             ValueError: If either threshold is not finite (NaN/Infinity) --
                 INV-8: the library never persists non-finite numeric values.
         """
+        self.require_available()
         if not (math.isfinite(t_high) and math.isfinite(t_low)):
             raise ValueError(
                 "SpeakerLibrary.set_thresholds: non-finite threshold(s) "
@@ -171,13 +262,21 @@ class SpeakerLibrary(PersistenceMixin, MatchMixin):
         Returns:
             ``True`` if the sample was found and removed, ``False`` otherwise.
         """
+        self.require_available()
+        if self._schema_version == 2:
+            try:
+                name = self.resolve_identity(name)
+            except KeyError:
+                return False
         samples = self._speakers.get(name)
         if not samples:
             return False
         before = len(samples)
         self._speakers[name] = [s for s in samples if s["sample_id"] != sample_id]
-        if not self._speakers[name]:
+        if not self._speakers[name] and self._schema_version == 1:
             del self._speakers[name]
+        if self._schema_version == 2:
+            self._drop_orphan_references()
         return len(self._speakers.get(name, [])) < before
 
     def prune(self, name: str) -> int:
@@ -189,7 +288,17 @@ class SpeakerLibrary(PersistenceMixin, MatchMixin):
         Returns:
             Number of samples that were removed.
         """
-        samples = self._speakers.pop(name, [])
+        self.require_available()
+        if self._schema_version == 2:
+            try:
+                name = self.resolve_identity(name)
+            except KeyError:
+                return 0
+            samples = self._speakers[name]
+            self._speakers[name] = []
+            self._drop_orphan_references()
+        else:
+            samples = self._speakers.pop(name, [])
         count = len(samples)
         log.debug("SpeakerLibrary.prune: removed %d sample(s) for %r", count, name)
         return count
@@ -212,10 +321,16 @@ class SpeakerLibrary(PersistenceMixin, MatchMixin):
         samples_per_speaker = {
             name: len(samples) for name, samples in self._speakers.items()
         }
-        return {
+        result = {
+            "available": self.available,
+            "unavailable_reason": self.unavailable_reason,
             "total_speakers": len(self._speakers),
             "total_samples": sum(samples_per_speaker.values()),
             "samples_per_speaker": samples_per_speaker,
             "embedding_model": self._embedding_model,
             "thresholds": {"T_high": self._t_high, "T_low": self._t_low},
         }
+        if self._schema_version == 2:
+            result["schema_version"] = 2
+            result["identities"] = copy.deepcopy(self._identities)
+        return result

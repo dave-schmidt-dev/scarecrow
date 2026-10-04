@@ -20,6 +20,23 @@ from .primitives import (
 )
 
 
+def validate_admission(
+    embedding: np.ndarray, meta: SampleMeta, model: str
+) -> str | None:
+    """Reuse legacy admission gates for explicit schema-2 reference ingestion."""
+    if not np.isfinite(embedding).all():
+        return "non_finite"
+    if meta.duration_s < MIN_DURATION_S:
+        return "duration_below_5s"
+    if float(np.linalg.norm(embedding)) <= 0.0:
+        return "zero_norm"
+    if embedding.shape != (EMBEDDING_DIM,):
+        return "wrong_dim"
+    if meta.embedding_model != model:
+        return "model_mismatch"
+    return None
+
+
 class MatchMixin:
     """SpeakerLibrary embedding match/admit/evict."""
 
@@ -27,7 +44,9 @@ class MatchMixin:
     # Matching
     # ------------------------------------------------------------------
 
-    def match(self, embedding: np.ndarray) -> list[Match]:
+    def match(
+        self, embedding: np.ndarray, *, corrected_origins: list[dict] | None = None
+    ) -> list[Match]:
         """Find best-matching speakers for *embedding*.
 
         Performs explicit L2 normalization (V4: pyannote embeddings are not
@@ -64,6 +83,12 @@ class MatchMixin:
         for name, samples in self._speakers.items():
             best_score: float | None = None
             for sample in samples:
+                from scarecrow.recording_document_projection import (
+                    reference_quarantined,
+                )
+
+                if reference_quarantined(sample, corrected_origins or []):
+                    continue
                 raw = np.array(sample["embedding"], dtype=np.float64)
                 sv = _normalize(raw)
                 if sv is None:

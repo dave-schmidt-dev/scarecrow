@@ -699,3 +699,41 @@ def test_annotation_editor_is_docked_outside_transcript_scroll_rows() -> None:
         )
         is None
     )
+
+
+def test_native_audio_popover_uses_one_entry_and_authoritative_owner() -> None:
+    """The real native popover binds the dock VM, with discrete desired controls."""
+    source = mac_source()
+    layout = source[
+        source.index("    var audioControlStrip") : source.index(
+            "    /// Leading clearance"
+        )
+    ]
+    assert "audioControlsEntry" in layout
+    assert "inputControl" not in layout
+    assert source.count('Label("Audio", systemImage: "slider.horizontal.3")') == 1
+    assert ".popover(isPresented: $model.showsAudioControls)" in source
+    assert "ScarecrowCaptureAudioPopover(model: model)" in source
+    assert "struct ScarecrowCaptureAudioPopover: View" in source
+    assert "[ScarecrowCaptureGainPreset.low, .normal, .high]" in source
+    assert "scarecrow.audio.physical-mic-warning" in source
+    assert "scarecrow.audio.self-exclusion" in source
+    assert "scarecrow.audio.routing.unsupported" in source
+    assert "scarecrow.audio.input" in source
+    assert (
+        "ScrollView {" in source[source.index("struct ScarecrowCaptureAudioPopover") :]
+    )
+    assert ".onExitCommand { model.showsAudioControls = false }" in source
+    assert "model.switchInput(to: $0)" in source
+    assert "model.setMuted(source: source" in source
+    assert "model.setGain(source: source" in source
+    assert "model.selectCaptureApp(app" in source
+    event = source[source.index("    func apply(event:") :]
+    assert event.index("consumeCaptureReply(event)") < event.index(
+        "applyRuntimeState(state)"
+    )
+    assert "captureRequest?.failed = true" in source
+    assert "captureIntent = queuedCaptureEdit" in source
+    assert "func drainCaptureCommand() async" in source
+    assert "await drainCaptureCommand()" in source
+    assert "runtime filtering unsupported" in source

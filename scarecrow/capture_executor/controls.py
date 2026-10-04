@@ -1,0 +1,299 @@
+"""Capture intent and authoritative control views without resource construction."""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Mapping
+from contextlib import nullcontext
+from functools import wraps
+
+from scarecrow.audio_app_inventory import AudioAppInventory
+from scarecrow.capture_preferences import (
+    GAIN_PRESETS,
+    CapturePreferencesStore,
+)
+
+
+class CaptureControlsMixin:
+    """Expose desired/applied/unsupported state on the existing capture owner."""
+
+    def _init_capture_controls(
+        self, preferences_store=None, app_inventory=None
+    ) -> None:
+        self._preferences_store = preferences_store or CapturePreferencesStore()
+        self._app_inventory = app_inventory or AudioAppInventory()
+        self._controls_lock = threading.RLock()
+        self._capture_controls_runtime = None
+        self._control_errors: dict[str, str] = {}
+        self._desired_mutes: dict[str, bool] = {}
+        self._applied_gains: dict[str, float] = {}
+        from scarecrow.tap_routing import OwnerTapRouting
+
+        self._tap_routing = OwnerTapRouting(self)
+
+    def bind_runtime(self, runtime: object) -> None:
+        """Bind once to the sole lifecycle coordinator, including adapters."""
+        with self._controls_lock:
+            if self._capture_controls_runtime not in (None, runtime):
+                raise RuntimeError("capture executor already has a runtime authority")
+            self._capture_controls_runtime = runtime
+            # Attaching injected observers does not query hardware or the provider.
+            self._app_inventory.start(refresh=False)
+
+    def capture_preferences(self) -> dict[str, object]:
+        """Return persisted intent, surfacing corrupt/read-denied stores."""
+        self._preferences_store.self_bundle_ids |= self._app_inventory.self_bundle_ids
+        return self._preferences_store.snapshot().to_dict()
+
+    def capture_inventory(self, expected_revision=None) -> dict[str, object]:
+        """Read the observation cache without loading audio hardware."""
+        if expected_revision is not None and (
+            type(expected_revision) is not int or expected_revision < 0
+        ):
+            raise ValueError("inventory expected_revision must be nonnegative integer")
+        return self._app_inventory.snapshot(expected_revision=expected_revision)
+
+    def update_capture_preferences(
+        self, changes: Mapping[str, object], expected_revision: int
+    ) -> dict[str, object]:
+        """Persist intent even when application lacks routing capability receipts."""
+        if not isinstance(changes, Mapping):
+            raise ValueError("changes must be an object")
+        with self._controls_lock:
+            identities = self._app_inventory.self_bundle_ids
+            for field in ("include_bundle_ids", "exclude_bundle_ids"):
+                raw = changes.get(field, ())
+                if isinstance(raw, (list, tuple)) and any(x in identities for x in raw):
+                    raise ValueError("self identity cannot be selected")
+            desired = self._preferences_store.update(changes, expected_revision)
+            # Gain remains the existing executor effect: no archive/VAD rewrite.
+            if getattr(self, "_recording", False):
+                for source in ("mic", "sys"):
+                    field = f"{source}_gain"
+                    if field in changes:
+                        self.set_gain(source, getattr(desired, field))
+            elif hasattr(self, "_default_cfg"):
+                CaptureControlsMixin._reconcile_startup_gains(self)
+            if set(changes) & {
+                "routing_mode",
+                "include_bundle_ids",
+                "exclude_bundle_ids",
+            }:
+                self._tap_routing.reconcile(
+                    getattr(self, "current_operation_token", None), desired
+                )
+            return self.capture_controls_snapshot()
+
+    def _init_system_boundary(self, system_provenance, strict_system_routing) -> None:
+        """Keep ordinary PCM unqualified; enforce policy only on explicit opt-in."""
+        if type(strict_system_routing) is not bool:
+            raise ValueError("strict_system_routing must be a boolean")
+        strict = strict_system_routing or system_provenance is not None
+        self._system_capture_mode = "strict" if strict else "legacy_unqualified"
+        self._system_boundary = None
+        if strict:
+            from scarecrow.system_routing_boundary import (
+                SystemRoutingBoundary,
+                attach_boundary,
+            )
+
+            self._system_boundary = SystemRoutingBoundary(
+                provenance=system_provenance,
+                publish=lambda event: (
+                    self._session.append_event(event)
+                    if self._session is not None
+                    else None
+                ),
+            )
+            attach_boundary(self)
+
+    def _close_system_boundary(self) -> None:
+        """Close the admitted sys resource without disturbing mic/session state."""
+        boundary = self._system_boundary
+        if boundary is None:
+            return
+        if self._far_sink_holder is not None:
+            self._far_sink_holder.target = None
+        boundary.close_system()
+        with self._lock:
+            self._sys_capture = None
+            self._sync_resource_projection()
+
+    def _resume_system_boundary(self) -> bool:
+        """Resume only a fresh sys resource at an injected producer-proven offset."""
+        boundary = self._system_boundary
+        if boundary is None:
+            return False
+        proof = boundary.fresh_proof()
+        if proof is None or self._session is None:
+            return False
+        if boundary.capture is not None:
+            boundary.close_system()
+            self._sys_capture = None
+            proof = boundary.fresh_proof()
+            if proof is None:
+                return False
+        path = self._session.audio_sys_path_for_segment(proof.segment)
+        # Never overwrite any previous segment, including an incomplete file.
+        if path.exists():
+            return False
+        capture = self._sys_capture_factory(
+            output_path=path, sample_rate=proof.sample_rate
+        )
+        capture._gain = self._default_cfg().SYS_GAIN
+        try:
+            boundary.bind(
+                capture,
+                generation=self._capture_generation,
+                segment=proof.segment,
+                revision=proof.routing_revision,
+            )
+            if not boundary.resume(proof):
+                raise ValueError("fresh system source proof is stale")
+            self._start_controlled_source(capture, "sys")
+            self._sys_capture = capture
+            self._far_sink_holder.target = capture.ingest_frames
+            self._sync_resource_projection()
+            boundary.flush_events()
+            return True
+        except Exception:
+            boundary.close_system()
+            self._sys_capture = None
+            self._sync_resource_projection()
+            return False
+
+    def _reconcile_startup_gains(self) -> None:
+        """Apply saved presets to construction cfg under the sole owner's locks.
+
+        Callers hold controls before the resource lock, matching active controls.
+        No recording, session event, or runtime set_gain admission is required.
+        """
+        with self._lock:
+            desired = self._preferences_store.snapshot()
+            cfg = self._default_cfg()
+            for source in ("mic", "sys"):
+                gain = GAIN_PRESETS[getattr(desired, f"{source}_gain")]
+                setattr(cfg, "MIC_GAIN" if source == "mic" else "SYS_GAIN", gain)
+                self._applied_gains[source] = gain
+                self._control_errors.pop(f"{source}_gain", None)
+
+    def _start_controlled_source(self, resource, source: str) -> None:
+        """Fence retained source policy before start can synchronously deliver PCM."""
+        if source == "aec":
+            if self._mic_muted or self._sys_muted:
+                resource.pause(mic=self._mic_muted, far=self._sys_muted)
+            resource.start()
+            return
+        muted = self._desired_mutes.get(source, getattr(self, f"_{source}_muted"))
+        setattr(self, f"_{source}_muted", muted)
+        try:
+            # Raw/system start resets its pause bit. Retain policy at callback
+            # entry so the existing paused path archives silence and counts
+            # progress, without stopping a PortAudio stream from its callback.
+            name = "_callback" if source == "mic" else "ingest_frames"
+            callback = getattr(resource, name, None)
+            if callable(callback):
+                pause_bit = "_paused" if hasattr(resource, "_paused") else "paused"
+
+                # Production sources serialize resume with this same lock.
+                # Lockless injected adapters retain their existing synchronous
+                # callback seam; they do not gain another control authority.
+                @wraps(callback)
+                def guarded(*args, **kwargs):
+                    resource_lock = getattr(resource, "_lock", None)
+                    with resource_lock if resource_lock is not None else nullcontext():
+                        if getattr(self, f"_{source}_muted"):
+                            setattr(resource, pause_bit, True)
+                    # Original PCM callbacks acquire the nonreentrant source
+                    # lock themselves. Never hold it across callback delivery.
+                    return callback(*args, **kwargs)
+
+                setattr(resource, name, guarded)
+            if muted:
+                resource.pause()
+            resource.start()
+            if muted:
+                resource.pause()
+        except Exception:
+            self._control_errors[f"{source}_mute"] = "mute application failed"
+            raise
+        self._control_errors.pop(f"{source}_mute", None)
+
+    def capture_controls_snapshot(self) -> dict[str, object]:
+        """Reconcile from the resource owner, never presentation-side guesses."""
+        with self._controls_lock, getattr(self, "_lock", self._controls_lock):
+            desired = self.capture_preferences()
+            cfg = getattr(self, "_cfg", None)
+            gains = {}
+            mutes = {}
+            for source in ("mic", "sys"):
+                gain = self._applied_gains.get(source)
+                if cfg is not None:
+                    gain = getattr(
+                        cfg, "MIC_GAIN" if source == "mic" else "SYS_GAIN", None
+                    )
+                if source == "sys" and getattr(self, "_sys_capture", None) is not None:
+                    gain = getattr(self._sys_capture, "_gain", gain)
+                supports_controls = hasattr(self, "_recording")
+                control_state = "pending" if supports_controls else "unsupported"
+                mutes[source] = {
+                    "state": "failed"
+                    if f"{source}_mute" in self._control_errors
+                    else "applied"
+                    if supports_controls and getattr(self, "_recording", False)
+                    else control_state,
+                    "desired": self._desired_mutes.get(
+                        source, bool(getattr(self, f"_{source}_muted", False))
+                    ),
+                    "applied": (
+                        None
+                        if f"{source}_mute" in self._control_errors
+                        else getattr(self, f"_{source}_muted", None)
+                    ),
+                    "error": self._control_errors.get(f"{source}_mute"),
+                }
+                gains[source] = {
+                    "state": "failed"
+                    if f"{source}_gain" in self._control_errors
+                    else "applied"
+                    if gain == GAIN_PRESETS[desired[f"{source}_gain"]]
+                    else control_state,
+                    "desired": GAIN_PRESETS[desired[f"{source}_gain"]],
+                    "applied": None
+                    if f"{source}_gain" in self._control_errors
+                    else gain,
+                    "error": self._control_errors.get(f"{source}_gain"),
+                }
+            return {
+                "preferences": desired,
+                "inventory": self.capture_inventory(),
+                "recording": bool(getattr(self, "_recording", False)),
+                "paused": bool(getattr(self, "_paused", False)),
+                "capture_generation": getattr(self, "_capture_generation", None),
+                "active_device_id": getattr(self, "_mic_device_id", None),
+                "mute": mutes,
+                "gain": gains,
+                "routing": {
+                    "desired": {
+                        key: desired[key]
+                        for key in (
+                            "routing_mode",
+                            "include_bundle_ids",
+                            "exclude_bundle_ids",
+                        )
+                    },
+                    "applied": None,
+                    "state": "unsupported",
+                    "error": "routing capability receipts unavailable",
+                    "binding": self._tap_routing.diagnostic(),
+                    "timing": {
+                        "availability": "unavailable",
+                        "unknown_reason": "source clock receipts unavailable",
+                    },
+                },
+            }
+
+    def close_capture_controls(self) -> None:
+        """Release only injected inventory observers, never capture resources."""
+        self._tap_routing.close()
+        self._app_inventory.close()

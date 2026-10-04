@@ -24,6 +24,13 @@ from collections import deque
 
 import numpy as np
 
+from scarecrow.source_span_buffer import (
+    SourceDrain,
+    SourceSpan,
+    source_drain,
+    unknown_span,
+)
+
 
 def finalize_audio(
     chunks: list[np.ndarray],
@@ -188,56 +195,102 @@ class ChunkBuffer:
         self._input_format = input_format
         self._chunks: list[np.ndarray] = []
         self._energies: list[float] = []
+        self._spans: list[SourceSpan] = []
         self._lock = threading.Lock()
 
     def append(self, chunk: np.ndarray, energy: float) -> None:
-        """Append one audio chunk and its RMS energy. Thread-safe."""
+        """Append legacy PCM with explicit unknown source metadata. Thread-safe."""
+        self.append_with_spans(chunk, energy)
+
+    def append_with_spans(
+        self, chunk: np.ndarray, energy: float, spans: SourceSpan | None = None
+    ) -> None:
+        """Atomically append detached PCM, energy and supplied source extents."""
+        chunk = np.array(chunk, copy=True)
+        if chunk.ndim not in (1, 2) or len(chunk) == 0:
+            raise ValueError("chunk must contain positive frame-axis extent")
+        channels = 1 if chunk.ndim == 1 else chunk.shape[1]
+        if spans is None:
+            spans = unknown_span(len(chunk), self._src_sr, channels)
+        if not isinstance(spans, SourceSpan) or spans.frame_count != len(chunk):
+            raise ValueError("source span/chunk frame mismatch")
+        if any(
+            e.context.sample_rate != self._src_sr
+            or len(e.context.channel_layout) != channels
+            for e in spans.envelopes
+        ):
+            raise ValueError("source span/chunk format mismatch")
         with self._lock:
+            # Validate prospective order before mutating any of the parallel lists.
+            from scarecrow.source_span_buffer import FrozenSpanMap, normalize_legacy
+
+            envelopes = tuple(
+                e for span in (*self._spans, spans) for e in span.envelopes
+            )
+            FrozenSpanMap(normalize_legacy(envelopes))
             self._chunks.append(chunk)
             self._energies.append(energy)
+            self._spans.append(spans)
 
     def clear(self) -> None:
         """Discard all buffered audio. Thread-safe."""
         with self._lock:
             self._chunks.clear()
             self._energies.clear()
+            self._spans.clear()
 
     def _finalize(self, chunks: list[np.ndarray]) -> np.ndarray:
         return finalize_audio(
             chunks, self._src_sr, self._dst_sr, input_format=self._input_format
         )
 
-    def drain_buffer(self) -> np.ndarray | None:
-        """Return accumulated audio since the last drain, or None if empty."""
-        with self._lock:
-            if not self._chunks:
-                return None
-            chunks = self._chunks.copy()
-            self._chunks.clear()
-            self._energies.clear()
-
-        return self._finalize(chunks)
-
-    def drain_buffer_with_energies(self) -> tuple[np.ndarray, list[float]] | None:
-        """Flush-all drain, same as ``drain_buffer``, but also returns the
-        per-chunk RMS energies that ``drain_buffer`` discards.
-
-        Returns ``(audio, chunk_energies)`` — one energy value per input
-        chunk, in order — or ``None`` if the buffer is empty. Audio matches
-        ``drain_buffer``'s format/rate contract (mirrors
-        ``SystemAudioCapture.drain_buffer_with_energies`` — same sibling
-        convention: a new method, not a return-shape change to
-        ``drain_buffer``, so no existing caller needs to change).
-        """
+    def _drain_all(
+        self, metadata: bool
+    ) -> tuple[np.ndarray, list[float]] | SourceDrain | None:
         with self._lock:
             if not self._chunks:
                 return None
             chunks = self._chunks.copy()
             energies = list(self._energies)
+            spans = list(self._spans)
             self._chunks.clear()
             self._energies.clear()
+            self._spans.clear()
+        audio = self._finalize(chunks)
+        return (
+            source_drain(audio, energies, spans, self._src_sr, self._dst_sr)
+            if metadata
+            else (audio, energies)
+        )
 
-        return self._finalize(chunks), energies
+    def drain_buffer(self) -> np.ndarray | None:
+        """Return accumulated PCM, preserving the legacy return shape."""
+        result = self._drain_all(False)
+        return None if result is None else result[0]
+
+    def drain_buffer_with_energies(self) -> tuple[np.ndarray, list[float]] | None:
+        """Flush PCM and input chunk energies, preserving the legacy shape."""
+        return self._drain_all(False)
+
+    def drain_buffer_with_spans(self) -> SourceDrain | None:
+        """Flush one immutable PCM/energy/source mapping snapshot."""
+        return self._drain_all(True)
+
+    def drain_to_silence_with_spans(
+        self,
+        silence_threshold: float,
+        min_silence_ms: int,
+        max_buffer_seconds: float,
+        min_buffer_seconds: float | None = None,
+    ) -> SourceDrain | None:
+        """Use the existing VAD selection with source metadata paired atomically."""
+        return self._drain_to_silence(
+            silence_threshold,
+            min_silence_ms,
+            max_buffer_seconds,
+            min_buffer_seconds,
+            metadata=True,
+        )
 
     def drain_to_silence(
         self,
@@ -267,6 +320,23 @@ class ChunkBuffer:
             per-chunk RMS values for the drained audio, or ``None`` if the
             buffer is empty, too short, or has no drain point yet.
         """
+        return self._drain_to_silence(
+            silence_threshold,
+            min_silence_ms,
+            max_buffer_seconds,
+            min_buffer_seconds,
+            metadata=False,
+        )
+
+    def _drain_to_silence(
+        self,
+        silence_threshold: float,
+        min_silence_ms: int,
+        max_buffer_seconds: float,
+        min_buffer_seconds: float | None,
+        *,
+        metadata: bool,
+    ) -> tuple[np.ndarray, list[float]] | SourceDrain | None:
         if min_buffer_seconds is None:
             min_buffer_seconds = _DEFAULT_MIN_BUFFER_SECONDS
 
@@ -311,25 +381,35 @@ class ChunkBuffer:
                     drain_end = min(consecutive_silent, n_chunks)
                     self._chunks = self._chunks[drain_end:]
                     self._energies = self._energies[drain_end:]
+                    self._spans = self._spans[drain_end:]
                     return None
                 # Drain through the silence (include silent chunks so
                 # we don't clip words that fade into the silence gap)
                 drain_end = min(silence_end + consecutive_silent, n_chunks)
                 chunks = self._chunks[:drain_end]
                 energies = list(self._energies[:drain_end])
+                spans = list(self._spans[:drain_end])
                 self._chunks = self._chunks[drain_end:]
                 self._energies = self._energies[drain_end:]
+                self._spans = self._spans[drain_end:]
             elif total_seconds >= max_buffer_seconds:
                 # Hard drain — continuous speech exceeded max
                 chunks = self._chunks.copy()
                 energies = list(self._energies)
+                spans = list(self._spans)
                 self._chunks.clear()
                 self._energies.clear()
+                self._spans.clear()
             else:
                 # Not enough silence yet, keep accumulating
                 return None
 
-        return self._finalize(chunks), energies
+        audio = self._finalize(chunks)
+        return (
+            source_drain(audio, energies, spans, self._src_sr, self._dst_sr)
+            if metadata
+            else (audio, energies)
+        )
 
     @property
     def buffer_seconds(self) -> float:

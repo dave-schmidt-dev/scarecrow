@@ -173,6 +173,10 @@ async def test_mn_finalize_rename_moves_dir_only_after_durable_close() -> None:
                 "dir must still be unrenamed immediately after phase-1 teardown"
             )
 
+            original_wavs = {
+                name: (original_dir / name).read_bytes()
+                for name in ("audio.wav", "audio_sys.wav")
+            }
             # Phase 2: finalize_rename() + compression.
             app.post_exit_cleanup()
 
@@ -181,12 +185,14 @@ async def test_mn_finalize_rename_moves_dir_only_after_durable_close() -> None:
     assert renamed_dir.exists()
     assert not original_dir.exists()
 
-    # (2) Both channels present as FLAC — no incomplete/partial artifacts.
-    assert (renamed_dir / "audio.flac").exists()
-    assert (renamed_dir / "audio_sys.flac").exists()
+    # (2) Both channels have separate FLAC derivatives; original WAVs stay exact.
+    derivatives = list((renamed_dir / "legacy_derivatives").glob("*/audio*.flac"))
+    assert {p.name for p in derivatives} == {"audio.flac", "audio_sys.flac"}
+    assert len(derivatives) == 2 and derivatives[0].parent != derivatives[1].parent
+    assert all(
+        (renamed_dir / name).read_bytes() == raw for name, raw in original_wavs.items()
+    )
     for stray in (
-        "audio.wav",
-        "audio_sys.wav",
         "audio.wav.partial",
         "audio_sys.wav.partial",
         "audio.wav.incomplete",

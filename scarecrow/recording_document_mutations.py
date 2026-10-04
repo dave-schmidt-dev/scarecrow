@@ -13,6 +13,7 @@ from .recording_document import (
     RecordingDocument,
     RecordingEntry,
     RecordingEntryEdit,
+    compute_entry_digest,
 )
 
 
@@ -26,6 +27,41 @@ def require_guards(
         raise DocumentRevisionConflictError("stale expected revision")
     if source != doc.source_sha256:
         raise DocumentSourceConflictError("stale source sha")
+
+
+def undo_request_intent(
+    expected_revision: int | None,
+    expected_source_sha256: str | None,
+    target_revision: int | None,
+    acknowledge_nonundoable: bool,
+) -> tuple[int, str]:
+    """Validate and bind an Undo to the original guarded, normalized intent.
+
+    The archive address is deliberately excluded: portable recordings retain
+    their immutable transcript identity when their directory is renamed.
+    """
+    if type(expected_revision) is not int or expected_revision < 0:
+        raise DocumentValidationError("expected revision is required")
+    if (
+        not isinstance(expected_source_sha256, str)
+        or len(expected_source_sha256) != 64
+        or any(c not in "0123456789abcdef" for c in expected_source_sha256)
+    ):
+        raise DocumentValidationError("expected source SHA256 is required")
+    if type(acknowledge_nonundoable) is not bool:
+        raise DocumentValidationError("nonundoable acknowledgement must be boolean")
+    target = expected_revision - 1 if target_revision is None else target_revision
+    if type(target) is not int or target < 0 or target >= expected_revision:
+        raise DocumentValidationError(f"invalid target undo revision: {target}")
+    return target, compute_entry_digest(
+        {
+            "action": "undo",
+            "source_sha256": expected_source_sha256,
+            "expected_revision": expected_revision,
+            "target_revision": target,
+            "acknowledge_nonundoable": acknowledge_nonundoable,
+        }
+    )
 
 
 def build_corrections(

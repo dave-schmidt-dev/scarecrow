@@ -149,3 +149,42 @@ def test_mute_while_paused_changes_policy_without_resuming_hardware(tmp_path) ->
 
     assert runtime.dispatch(command("resume", "resume")).ok
     assert not mic.paused and not aec.paused
+
+
+def test_paused_muted_source_stays_paused_on_resume_and_snapshot(tmp_path):
+    from scarecrow.capture_preferences import CapturePreferencesStore
+
+    session = _HeadlessSession(tmp_path)
+    mic = _HeadlessResource()
+    system = _HeadlessResource()
+    resumes = []
+    aec = _HeadlessResource()
+    aec.resume = lambda **kwargs: resumes.append(kwargs)
+    owner = ScarecrowHeadlessCaptureOwner(
+        preferences_store=CapturePreferencesStore(tmp_path / "prefs.json"),
+        transcriber=_HeadlessTranscriber(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: mic,
+        sys_capture_factory=lambda **_kwargs: system,
+        aec_factory=lambda **_kwargs: aec,
+        batch_factory=lambda **_kwargs: _HeadlessBatch(),
+        mic_tap_handle=type("Tap", (), {"sample_rate": 48_000})(),
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    try:
+        assert runtime.dispatch(command("start")).ok
+        assert runtime.dispatch(command("pause", "pause")).ok
+        assert runtime.dispatch(command("mute", "mic", source="mic", muted=True)).ok
+        assert runtime.dispatch(command("mute", "sys", source="sys", muted=True)).ok
+        assert mic.paused and system.paused and resumes == []
+        before = runtime.dispatch(command("capture_snapshot", "reconnect-paused"))
+        assert before.payload["paused"] is True
+        assert before.payload["mute"]["mic"]["applied"] is True
+        assert runtime.dispatch(command("resume", "resume")).ok
+        assert mic.paused and system.paused
+        assert resumes == [{"mic": False, "far": False}]
+        after = runtime.dispatch(command("capture_snapshot", "reconnect-recording"))
+        assert after.payload["paused"] is False
+        assert after.payload["mute"]["sys"]["applied"] is True
+    finally:
+        runtime.shutdown()

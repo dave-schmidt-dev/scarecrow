@@ -1,0 +1,218 @@
+import AppKit
+import Combine
+import SwiftUI
+import ScarecrowShared
+
+/// Models controls remain visible while readiness evidence scrolls independently.
+struct ScarecrowModelsView: View {
+    @ObservedObject var model: ScarecrowModelsViewModel
+    @State private var showsHelp = false
+    private let freshnessTick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
+            HStack {
+                Text("Models").font(ScarecrowDesign.Typography.display)
+                Spacer()
+                Button { showsHelp.toggle() } label: { Image(systemName: "questionmark.circle") }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Models help")
+                    .popover(isPresented: $showsHelp) {
+                        Text("Refresh checks readiness without loading or downloading models. Saved GGUF references do not activate models or change work already in progress.")
+                            .padding().frame(width: 280)
+                    }
+                action(model.isRefreshing ? "Refreshing…" : "Refresh", "refresh",
+                       enabled: !model.isRefreshing, perform: model.refresh)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            ggufSelection
+            ScrollView {
+                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
+                    ForEach(model.rows) { row in
+                        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                            Text(roleTitle(row.role)).font(ScarecrowDesign.Typography.section)
+                            ScarecrowCaptureNoticeText(text: "Status: \(row.state.title)",
+                                identifier: "component-status-\(row.role.rawValue)")
+                            identity("Configured", row.configured)
+                            evidence("Asset observed", row.observation?.asset)
+                            evidence("Runtime observed", row.observation?.runtime)
+                            if let dependency = row.observation?.dependency { Text("Dependency: \(dependency)") }
+                            Text(row.state.action).foregroundStyle(Color.scarecrowTextSecondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(ScarecrowDesign.Metrics.standardPadding)
+                        .background(Color.scarecrowSurface, in: RoundedRectangle(
+                            cornerRadius: ScarecrowDesign.Metrics.controlCornerRadius))
+                        .id(row.role)
+                    }
+                }.scrollTargetLayout()
+            }
+            .scrollPosition(id: $model.visibleRole)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("models.readiness.scroll")
+        }
+        .font(ScarecrowDesign.Typography.body)
+        .foregroundStyle(Color.scarecrowTextPrimary)
+        .padding(ScarecrowDesign.Spacing.m)
+        .preferredColorScheme(.dark)
+        .onReceive(freshnessTick) { _ in model.expireEvidence() }
+        .onAppear { model.reloadSelection() }
+        .onDisappear { model.cancelRefresh(); model.cancelSelection() }
+    }
+
+    private func roleTitle(_ role: ScarecrowComponentRole) -> String {
+        switch role {
+        case .diarization: return "Speaker detection · pyannote"
+        case .voiceIdentification: return "Voice matching · WeSpeaker"
+        default: return role.title
+        }
+    }
+
+    private func action(_ title: String, _ id: String, enabled: Bool = true,
+                        perform: @escaping @MainActor () -> Void) -> some View {
+        ScarecrowModelsAction(title: title, identifier: "models.gguf.\(id)", key: "",
+                              enabled: enabled, perform: perform)
+            .frame(minWidth: 72, minHeight: 32)
+            .disabled(!enabled)
+    }
+
+    private var ggufSelection: some View {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+            Text("Summarizer reference").font(ScarecrowDesign.Typography.section)
+            ScarecrowModelsPathInput(path: $model.ggufPath).frame(height: 24)
+            HStack(spacing: ScarecrowDesign.Spacing.s) {
+                action("Inspect", "inspect", enabled: model.canSelectGGUF && model.ggufPath.hasPrefix("/")) {
+                    model.inspectGGUF(path: model.ggufPath)
+                }
+                action("Save reference", "save", enabled: model.canSelectGGUF && model.inspectedGGUF != nil
+                       && model.inspectedGGUF?.path == model.ggufPath && model.selectedGGUF != nil,
+                       perform: model.saveGGUF)
+            }
+            Text(model.selectionProgress)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("models.gguf.progress")
+            HStack(spacing: ScarecrowDesign.Spacing.s) {
+                action("Verify", "verify", enabled: model.canSelectGGUF && model.selectedGGUF?.asset != nil
+                       && model.selectedGGUF?.invalidated != true, perform: model.verifyGGUF)
+                action("Reload", "reload", enabled: model.canSelectGGUF, perform: model.reloadSelection)
+                if model.hasUndoGGUF {
+                    action("Undo", "undo", enabled: model.canUndoGGUF, perform: model.undoGGUF)
+                }
+            }
+            if let asset = model.inspectedGGUF ?? model.selectedGGUF?.asset {
+                DisclosureGroup("Reference details") {
+                    Text(asset.name ?? "Name: Unknown")
+                    Text("Architecture: \(asset.architecture)")
+                    Text("Quantization: \(asset.quantization ?? "Unknown")")
+                    Text("License metadata: \(asset.license ?? "Unknown")")
+                    Text("Verified size: \(asset.sizeBytes) bytes")
+                    Text(asset.path).textSelection(.enabled)
+                }
+            }
+        }
+    }
+
+    private func identity(_ label: String, _ value: ScarecrowComponentIdentity?) -> some View {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+            Text("\(label): \(value?.modelID ?? "Unknown")")
+                .textSelection(.enabled)
+            if let value, !value.details.isEmpty {
+                Text(value.details)
+                    .font(ScarecrowDesign.Typography.caption).foregroundStyle(Color.scarecrowTextSecondary)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+
+    private func evidence(_ label: String, _ value: ScarecrowComponentEvidence?) -> some View {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+            identity(label, value?.identity)
+            if let value {
+                Text("\(value.source) · \(value.observedAt.formatted())")
+                    .font(ScarecrowDesign.Typography.caption).foregroundStyle(Color.scarecrowTextSecondary)
+            }
+        }
+    }
+}
+
+/// Native editable input keeps keyboard and automation changes on the same binding.
+struct ScarecrowModelsPathInput: NSViewRepresentable {
+    @Binding var path: String
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var update: (String) -> Void
+        init(update: @escaping (String) -> Void) { self.update = update }
+        func controlTextDidChange(_ notification: Notification) {
+            if let field = notification.object as? NSTextField { update(field.stringValue) }
+        }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator { path = $0 } }
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField(string: path)
+        field.placeholderString = "Path to existing GGUF"
+        field.delegate = context.coordinator
+        field.setAccessibilityIdentifier("models.gguf.path")
+        field.setAccessibilityLabel("Path to existing GGUF")
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return field
+    }
+    func updateNSView(_ field: NSTextField, context: Context) {
+        if field.stringValue != path { field.stringValue = path }
+        context.coordinator.update = { path = $0 }
+    }
+}
+
+/// A native keyboard/AX action rendered with the shared action tokens.
+struct ScarecrowModelsAction: NSViewRepresentable {
+    let title: String
+    let identifier: String
+    let key: String
+    let enabled: Bool
+    let perform: @MainActor () -> Void
+    final class Button: NSButton {
+        var perform: (@MainActor () -> Void)?
+        override var acceptsFirstResponder: Bool { isEnabled }
+        @objc func invoke() { if isEnabled { perform?() } }
+        override func accessibilityPerformPress() -> Bool {
+            guard isEnabled else { return false }
+            performClick(nil); return true
+        }
+        override func keyDown(with event: NSEvent) {
+            if event.characters == " " || event.characters == "\r" { performClick(nil) }
+            else { super.keyDown(with: event) }
+        }
+        override func draw(_ dirtyRect: NSRect) {
+            let rgb = ScarecrowDesign.Colors.surfaceRGB
+            NSColor(srgbRed: rgb.r, green: rgb.g, blue: rgb.b, alpha: 1).setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 8, yRadius: 8).fill()
+            let color = ScarecrowDesign.Colors.primaryTextRGB
+            let foreground = NSColor(srgbRed: color.r, green: color.g, blue: color.b, alpha: isEnabled ? 1 : 0.45)
+            let paragraph = NSMutableParagraphStyle(); paragraph.alignment = .center
+            let textFont = font ?? NSFont.systemFont(ofSize: 12)
+            let height = ceil((title as NSString).size(withAttributes: [.font: textFont]).height)
+            let textRect = NSRect(x: 6, y: (bounds.height - height) / 2, width: bounds.width - 12, height: height)
+            (title as NSString).draw(in: textRect, withAttributes: [
+                .font: font ?? NSFont.systemFont(ofSize: 12), .foregroundColor: foreground, .paragraphStyle: paragraph])
+            if window?.firstResponder === self {
+                NSColor.keyboardFocusIndicatorColor.setStroke()
+                let focus = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 8, yRadius: 8)
+                focus.lineWidth = 2; focus.stroke()
+            }
+        }
+    }
+    func makeNSView(context: Context) -> Button {
+        let button = Button(title: title, target: nil, action: #selector(Button.invoke))
+        button.target = button; button.font = .systemFont(ofSize: 12, weight: .medium)
+        button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return button
+    }
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: Button, context: Context) -> CGSize? {
+        let width = (title as NSString).size(withAttributes: [.font: nsView.font!]).width + 24
+        return CGSize(width: proposal.width ?? width, height: 32)
+    }
+    func updateNSView(_ button: Button, context: Context) {
+        button.title = title; button.identifier = .init(identifier)
+        button.setAccessibilityIdentifier(identifier); button.setAccessibilityLabel(title)
+        button.keyEquivalent = key; button.keyEquivalentModifierMask = []
+        button.isEnabled = enabled; button.perform = perform; button.needsDisplay = true
+    }
+}

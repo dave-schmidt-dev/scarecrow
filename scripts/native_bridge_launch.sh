@@ -16,6 +16,8 @@ mkdir -p "$(dirname "$SOCKET_PATH")"
 chmod 700 "$(dirname "$SOCKET_PATH")" 2>/dev/null || true
 export SCARECROW_BRIDGE_SOCKET="$SOCKET_PATH"
 export SCARECROW_RUNTIME_DIR="$(dirname "$SOCKET_PATH")"
+export SCARECROW_COMPONENT_PROJECT_ROOT="$ROOT"
+export SCARECROW_COMPONENT_STATE_ROOT="$ROOT/.state/components"
 export PYTHONUNBUFFERED=1
 umask 077
 

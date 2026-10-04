@@ -5,11 +5,38 @@ Transcript event loading, participant/speaker-label extraction, token/context si
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from scarecrow import config
 
 from .footer import log
+
+# Owned here so backends can bind heuristics without an events -> backends cycle.
+_token_heuristics: ContextVar[tuple[int, int] | None] = ContextVar(
+    "scarecrow_token_heuristics", default=None
+)
+
+
+@contextmanager
+def bind_token_heuristics(values: tuple[int, int] | None):
+    """Scope admitted (chars-per-token, output-budget) values to one worker."""
+    if values is not None:
+        chars, budget = values
+        if (
+            type(chars) is not int
+            or not 0 < chars <= 1024
+            or type(budget) is not int
+            or not 0 < budget <= 524288
+        ):
+            raise ValueError("Invalid token heuristics")
+    token = _token_heuristics.set(values)
+    try:
+        yield
+    finally:
+        _token_heuristics.reset(token)
+
 
 # ---------------------------------------------------------------------------
 # Token / context helpers
@@ -17,11 +44,15 @@ from .footer import log
 
 
 def _estimate_tokens(text: str) -> int:
-    return max(1, len(text) // config.SUMMARIZER_CHARS_PER_TOKEN)
+    admitted = _token_heuristics.get()
+    chars = admitted[0] if admitted is not None else config.SUMMARIZER_CHARS_PER_TOKEN
+    return max(1, len(text) // chars)
 
 
 def _compute_ctx_size(input_tokens: int) -> int:
-    needed = input_tokens + 500 + config.SUMMARIZER_OUTPUT_BUDGET
+    admitted = _token_heuristics.get()
+    budget = admitted[1] if admitted is not None else config.SUMMARIZER_OUTPUT_BUDGET
+    needed = input_tokens + 500 + budget
     result = needed
     result = ((result + 1023) // 1024) * 1024
     result = min(result, 524288)  # 512K hard cap
@@ -46,7 +77,11 @@ def _read_events(transcript_path: Path) -> list[dict]:
                 log.warning(
                     "Skipping malformed JSON at %s line %d", transcript_path, lineno
                 )
-    return events
+    from scarecrow.recording_document_projection import project_events
+    from scarecrow.recording_voice_assignments import consumer_projection
+
+    projection = consumer_projection(transcript_path.parent)
+    return project_events(events, projection) if projection else events
 
 
 _IGNORED_EVENT_TYPES = frozenset(
@@ -64,6 +99,11 @@ def _extract_participants(events: list[dict]) -> list[str]:
     """Extract speaker names from SPEAKERS notes."""
     names: list[str] = []
     seen: set[str] = set()
+    for ev in events:
+        name = ev.get("speaker")
+        if isinstance(name, str) and name.strip() and name.casefold() not in seen:
+            names.append(name)
+            seen.add(name.casefold())
     for ev in events:
         if ev.get("type") != "note" or ev.get("tag", "").upper() != "SPEAKERS":
             continue
@@ -84,10 +124,14 @@ def _apply_speaker_labels(
     events: list[dict], session_dir: Path, segment: int, segment_elapsed_offset: int = 0
 ) -> list[dict]:
     """Apply speaker labels from diarization sidecars if available."""
+    from scarecrow.recording_document import RecordingDocumentError
+
     try:
         from scarecrow.diarizer import label_events
 
         return label_events(events, session_dir, segment, segment_elapsed_offset)
+    except RecordingDocumentError:
+        raise
     except Exception:
         log.debug("No diarization labels applied", exc_info=True)
         return events

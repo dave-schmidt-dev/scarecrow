@@ -4,13 +4,8 @@ Post-summary side effects: Obsidian sync, in-process HTML render call, PDF gener
 
 from __future__ import annotations
 
-import contextlib
-import os
-import shutil
-from collections.abc import Callable
+import json
 from pathlib import Path
-
-from scarecrow import config
 
 from .footer import log
 
@@ -22,43 +17,23 @@ from .footer import log
 def _sync_to_obsidian(
     summary_path: Path, session_name: str, vault: Path | None
 ) -> None:
-    """Copy summary to Obsidian vault if configured."""
-    if vault is None or not vault.is_dir():
-        return
-    dest = vault / f"{session_name}.md"
-    try:
-        shutil.copy2(summary_path, dest)
-    except OSError:
-        log.warning("Failed to sync summary to Obsidian", exc_info=True)
-        return
-    try:
-        os.chmod(dest, 0o600)
-    except OSError:
-        log.warning(
-            "Could not restrict permissions on synced summary %s", dest, exc_info=True
-        )
-    log.info("Summary synced to Obsidian: %s", dest)
+    """Unbound legacy sync is closed; explicit selected-version sync is required."""
+    from scarecrow.legacy_summary.postprocess import _sync_to_obsidian as legacy_sync
+
+    return legacy_sync(summary_path, session_name, vault)
 
 
 def _render_html_report(
-    session_dir: Path,
-    summary_text: str,
-    events: list[dict],
-    *,
-    stats: dict,
+    session_dir: Path, summary_text: str, events: list[dict], *, stats: dict
 ) -> None:
-    """Render summary.html alongside summary.md. Failures are non-fatal."""
-    try:
-        from scarecrow.html_report import render_session_report
+    """Legacy rendering cannot replace raw originals or completed bundles."""
+    from scarecrow.legacy_summary.pipeline import legacy_outputs
+    from scarecrow.legacy_summary.postprocess import (
+        _render_html_report as legacy_render,
+    )
 
-        render_session_report(
-            session_dir,
-            summary_md_text=summary_text,
-            events=events,
-            stats=stats,
-        )
-    except Exception:
-        log.warning("Failed to render HTML report", exc_info=True)
+    with legacy_outputs(session_dir, "summary.md"):
+        return legacy_render(session_dir, summary_text, events, stats=stats)
 
 
 def _generate_pdf(
@@ -67,60 +42,144 @@ def _generate_pdf(
     summary_text: str,
     *,
     stats: dict | None = None,
-    progress_callback: Callable[[str], None] | None = None,
+    progress_callback=None,
 ) -> bool:
-    """Generate summary.pdf in *session_dir* using a transient print-mode HTML.
+    """Legacy rendering cannot replace raw originals or completed bundles."""
+    from scarecrow.legacy_summary.pipeline import legacy_outputs
+    from scarecrow.legacy_summary.postprocess import _generate_pdf as legacy_pdf
 
-    Writes ``summary.print.html`` temporarily, renders it with WeasyPrint, then
-    deletes the intermediate file to keep the session directory clean.
+    with legacy_outputs(session_dir, "summary.md"):
+        return legacy_pdf(
+            session_dir,
+            events,
+            summary_text,
+            stats=stats,
+            progress_callback=progress_callback,
+        )
 
-    Returns True if the PDF was written, False otherwise (WeasyPrint missing,
-    PDF disabled, or render error).  Never raises.
-    """
 
-    def _progress(msg: str) -> None:
-        log.info(msg)
-        if progress_callback:
-            progress_callback(msg)
+def sync_selected_version(store, recording_id, outcome, *, sink, enabled=False) -> bool:
+    """Explicit sink receives only a currently selected verified version identity."""
+    from .requests import digest
+    from .versions import read_summary_version
 
-    try:
-        if not config.PDF_REPORT_ENABLED:
-            log.debug("PDF generation disabled (PDF_REPORT_ENABLED=False)")
-            return False
-
-        from scarecrow.html_report import render_session_report
-        from scarecrow.pdf_report import render_pdf
-
-        _progress("Generating PDF report…")
-
-        # Write the transient print-mode HTML.
-        print_html_path = session_dir / "summary.print.html"
-        try:
-            render_session_report(
-                session_dir,
-                summary_md_text=summary_text,
-                events=events,
-                stats=stats or {},
-                output_name="summary.print.html",
-                print_mode=True,
-            )
-        except Exception:
-            log.warning("Failed to render print-mode HTML for PDF", exc_info=True)
-            return False
-
-        pdf_path = session_dir / "summary.pdf"
-        ok = render_pdf(print_html_path, pdf_path)
-
-        # Always delete the transient file, success or not.
-        with contextlib.suppress(OSError):
-            print_html_path.unlink(missing_ok=True)
-
-        if ok:
-            size_kb = pdf_path.stat().st_size // 1024
-            _progress(f"PDF report written ({size_kb} KB) — {pdf_path.name}")
-
-        return ok
-
-    except Exception:
-        log.exception("PDF generation failed")
+    if (
+        not enabled
+        or outcome.version is None
+        or outcome.selection != "selected"
+        or outcome.code != "ok"
+    ):
         return False
+    snapshot = store.snapshot_for_job(
+        recording_id, store.load_document(recording_id).revision
+    ).to_dict()
+    version = read_summary_version(
+        store.validate_address(recording_id), outcome.version.version_id
+    )
+    if (
+        snapshot.get("selected_summary_version_id") != version.version_id
+        or snapshot["input_digest"] != version.manifest["input_digest"]
+    ):
+        return False
+    sink(
+        {
+            "recording_id": recording_id,
+            "version_id": version.version_id,
+            "input_digest": version.manifest["input_digest"],
+            "summary_digest": digest(version.summary_bytes),
+            "manifest_digest": digest(version.manifest_json),
+        },
+        version.summary_bytes,
+    )
+    return True
+
+
+def render_version_exports(
+    directory: Path,
+    *,
+    summary_text: str,
+    events: list[dict],
+    stats: dict,
+    provenance: dict,
+    html_renderer=None,
+    pdf_adapter=None,
+) -> tuple[dict[str, bytes], dict]:
+    """Render explicit version inputs in fresh staging; no legacy or vault IO.
+
+    Receipts bind provenance externally; this does not claim embedded PDF data.
+    Failure leaves an unavailable receipt and excludes partial artifact bytes.
+    """
+    from scarecrow.html_report import render_session_report
+    from scarecrow.pdf_report import render_pdf
+
+    from .requests import canonical, digest
+    from .versions import _read_regular
+
+    if (
+        directory.is_symlink()
+        or not directory.is_dir()
+        or not directory.name.startswith(".generation-")
+        or any(directory.iterdir())
+    ):
+        raise ValueError("fresh_export_staging_required")
+    html_renderer = html_renderer or render_session_report
+    pdf_adapter = pdf_adapter or render_pdf
+    artifacts = {"summary.md": summary_text.encode("utf-8")}
+    receipts = {
+        "summary.md": {
+            "available": True,
+            "sha256": digest(artifacts["summary.md"]),
+            **provenance,
+        }
+    }
+    for name, print_mode in (("summary.html", False), ("summary.print.html", True)):
+        try:
+            html_renderer(
+                directory,
+                summary_md_text=summary_text,
+                events=json.loads(canonical(events)),
+                stats=json.loads(canonical(stats)),
+                output_name=name,
+                print_mode=print_mode,
+            )
+            path = directory / name
+            if path.is_symlink() or not path.is_file():
+                raise ValueError("invalid_derivative")
+            artifacts[name] = _read_regular(path)
+            receipts[name] = {
+                "available": True,
+                "sha256": digest(artifacts[name]),
+                **provenance,
+            }
+        except Exception as exc:
+            receipts[name] = {
+                "available": False,
+                "code": "render_failed",
+                "exception_digest": digest(str(exc).encode()),
+            }
+            (directory / name).unlink(missing_ok=True)
+            log.warning("Version derivative failed: render_failed")
+    name = "summary.pdf"
+    try:
+        if "summary.print.html" not in artifacts:
+            raise ValueError("print_unavailable")
+        if not pdf_adapter(directory / "summary.print.html", directory / name):
+            raise ValueError("pdf_unavailable")
+        path = directory / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("invalid_derivative")
+        artifacts[name] = _read_regular(path)
+        receipts[name] = {
+            "available": True,
+            "sha256": digest(artifacts[name]),
+            **provenance,
+        }
+    except Exception as exc:
+        receipts[name] = {
+            "available": False,
+            "code": "pdf_failed",
+            "exception_digest": digest(str(exc).encode()),
+        }
+        (directory / name).unlink(missing_ok=True)
+        log.warning("Version derivative failed: pdf_failed")
+    return artifacts, receipts

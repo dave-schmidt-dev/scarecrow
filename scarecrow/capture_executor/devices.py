@@ -42,6 +42,21 @@ class DeviceControlMixin:
         return source
 
     def set_muted(self, source: str, muted: bool) -> object:
+        """Record command failure without claiming successful application."""
+        source = self._validate_source(source)
+        if type(muted) is not bool:
+            raise ValueError("muted must be a boolean")
+        with self._controls_lock:
+            self._desired_mutes[source] = muted
+            try:
+                result = self._set_muted_impl(source, muted)
+            except Exception:
+                self._control_errors[f"{source}_mute"] = "mute application failed"
+                raise
+            self._control_errors.pop(f"{source}_mute", None)
+            return result
+
+    def _set_muted_impl(self, source: str, muted: bool) -> object:
         source = self._validate_source(source)
         with self._lock:
             if not self._recording or self._session is None:
@@ -88,6 +103,21 @@ class DeviceControlMixin:
         return {"source": source, "muted": bool(muted)}
 
     def set_gain(self, source: str, preset: str) -> object:
+        """Use the existing gain path and report its authoritative outcome."""
+        source = self._validate_source(source)
+        if preset not in ("low", "normal", "high"):
+            raise ValueError("gain preset must be low, normal, or high")
+        with self._controls_lock:
+            try:
+                result = self._set_gain_impl(source, preset)
+            except Exception:
+                self._control_errors[f"{source}_gain"] = "gain application failed"
+                raise
+            self._applied_gains[source] = result["gain"]
+            self._control_errors.pop(f"{source}_gain", None)
+            return result
+
+    def _set_gain_impl(self, source: str, preset: str) -> object:
         source = self._validate_source(source)
         presets = {"low": 0.5, "normal": 1.0, "high": 2.0}
         if preset not in presets:

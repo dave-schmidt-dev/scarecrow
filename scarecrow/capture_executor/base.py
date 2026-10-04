@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping
 
 from scarecrow.capture_resources import ResourceGraph, ResourceSnapshot
 
+from .controls import CaptureControlsMixin
 from .primitives import _UNSET, CaptureResourceView, _null_speaker_recall
 
 
@@ -20,6 +21,16 @@ class CaptureExecutor:
     this base provides only resource projection and operation-local storage.
     It deliberately has no admission, generation, or lease authority.
     """
+
+    # Keep the established base contract for adapters and source consumers.
+    # All control behavior lives in the dedicated mixin, without another owner.
+    _init_capture_controls = CaptureControlsMixin._init_capture_controls
+    bind_runtime = CaptureControlsMixin.bind_runtime
+    capture_preferences = CaptureControlsMixin.capture_preferences
+    capture_inventory = CaptureControlsMixin.capture_inventory
+    update_capture_preferences = CaptureControlsMixin.update_capture_preferences
+    capture_controls_snapshot = CaptureControlsMixin.capture_controls_snapshot
+    close_capture_controls = CaptureControlsMixin.close_capture_controls
 
     def __init__(
         self,
@@ -36,9 +47,12 @@ class CaptureExecutor:
         input_devices: Callable[..., object] | None = None,
         switch_input: Callable[..., object] | None = None,
         operation_dispatcher: Callable[[Callable[[], object]], object] | None = None,
+        preferences_store=None,
+        app_inventory=None,
         aggregate: object | None = None,
         mic_tap: object | None = None,
     ) -> None:
+        self._init_capture_controls(preferences_store, app_inventory)
         self._resource_view = CaptureResourceView(
             aggregate=aggregate,
             mic_tap=mic_tap,

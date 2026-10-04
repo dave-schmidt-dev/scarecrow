@@ -34,6 +34,7 @@ PROP_TRANSPORT_TYPE: int = int.from_bytes(b"tran", "big")
 PROP_NOMINAL_SAMPLE_RATE: int = int.from_bytes(b"nsrt", "big")
 PROP_BUFFER_FRAME_SIZE: int = int.from_bytes(b"fsiz", "big")
 PROP_TAP_FORMAT: int = int.from_bytes(b"tfmt", "big")
+PROP_TAP_DESCRIPTION: int = int.from_bytes(b"tdsc", "big")
 
 # Audio process properties
 PROP_PROCESS_OBJECT_LIST: int = int.from_bytes(
@@ -426,7 +427,7 @@ def destroy_aggregate_device(device_id: int) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def get_audio_process_list() -> list[int]:
+def get_audio_process_list(*, require_complete: bool = False) -> list[int]:
     """Return AudioObjectIDs for all audio-capable processes on the system."""
     prop = AudioObjectPropertyAddress(
         PROP_PROCESS_OBJECT_LIST, SCOPE_GLOBAL, ELEMENT_MAIN
@@ -438,8 +439,14 @@ def get_audio_process_list() -> list[int]:
         )
         != 0
     ):
+        if require_complete:
+            raise RuntimeError("process-list size unavailable")
         return []
+    if require_complete and size.value % ctypes.sizeof(ctypes.c_uint32):
+        raise RuntimeError("invalid process-list byte count")
     n = size.value // 4
+    if require_complete and n > 512:
+        raise RuntimeError("process inventory exceeds capacity")
     objs = (ctypes.c_uint32 * n)()
     if (
         _ca.AudioObjectGetPropertyData(
@@ -447,7 +454,11 @@ def get_audio_process_list() -> list[int]:
         )
         != 0
     ):
+        if require_complete:
+            raise RuntimeError("process-list data unavailable")
         return []
+    if require_complete and size.value != ctypes.sizeof(objs):
+        raise RuntimeError("process-list changed during observation")
     return list(objs)
 
 
@@ -485,3 +496,19 @@ def translate_pid_to_audio_object(pid: int) -> int | None:
     if status != 0 or result.value == 0:
         return None
     return result.value
+
+
+def get_tap_description_pointer(tap_id: int) -> int:
+    """Read tdsc using the shared property-only binding seam."""
+    from scarecrow.tap_routing_binding import read_existing_description_pointer
+
+    return read_existing_description_pointer(_ca, AudioObjectPropertyAddress, tap_id)
+
+
+def set_tap_description_pointer(tap_id: int, pointer_value: int) -> None:
+    """Set tdsc without creating or destroying a tap."""
+    from scarecrow.tap_routing_binding import set_existing_description_pointer
+
+    set_existing_description_pointer(
+        _ca, AudioObjectPropertyAddress, tap_id, pointer_value
+    )

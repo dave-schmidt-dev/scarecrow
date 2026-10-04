@@ -1,0 +1,338 @@
+"""Legacy configured callers retain functionality and immutable originals."""
+
+import hashlib
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from scarecrow import summarizer
+from scarecrow.legacy_summary import postprocess
+from scarecrow.legacy_summary.pipeline import _apply_speaker_labels, _read_events
+from scarecrow.pipeline import NativePipelineIncompleteError
+from scarecrow.summarizer import (
+    summarize_session as real_summary,
+)
+from scarecrow.summarizer import (
+    summarize_session_segments as real_segments,
+)
+from scarecrow.summarizer.segments import _summarize_events
+from scarecrow.summary_review import (
+    _persist_edited_summary_body,
+    prompt_for_summary_version_review,
+    review_summary_version_with_decision,
+)
+
+
+class FakeBackend:
+    name = "fake-configured"
+    footer_info = "synthetic backend"
+
+    def __init__(self):
+        self.calls = []
+        self.loaded = self.closed = 0
+
+    def load(self):
+        self.loaded += 1
+
+    def generate(self, system, user):
+        self.calls.append((system, user))
+        return "## Summary\nSynthetic response.\n", 10
+
+    def close(self):
+        self.closed += 1
+
+
+@pytest.fixture
+def legacy(tmp_path, monkeypatch):
+    monkeypatch.setattr(summarizer, "summarize_session", real_summary)
+    monkeypatch.setattr(summarizer, "summarize_session_segments", real_segments)
+    session = tmp_path / "recording"
+    session.mkdir()
+    events = [
+        dict(type="transcript", source="mic", text="Original raw words.", elapsed=1)
+    ]
+    (session / "transcript.jsonl").write_text("\n".join(map(json.dumps, events)) + "\n")
+    backend = FakeBackend()
+    monkeypatch.setattr(summarizer, "_create_backend", lambda *_a, **k: backend)
+    monkeypatch.setattr(postprocess, "_render_html_report", lambda *_a, **k: None)
+    monkeypatch.setattr(
+        "scarecrow.recording_voice_assignments.consumer_projection",
+        lambda *_a: pytest.fail("legacy read canonical corrections"),
+    )
+    return session, backend
+
+
+def hashes(session):
+    return {
+        p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in session.iterdir()
+        if p.is_file()
+        and (p.name.startswith("summary") or p.name == "transcript.jsonl")
+    }
+
+
+def test_default_caller_generates_once_then_returns_derivative(legacy):
+    session, backend = legacy
+    path = summarizer.summarize_session(session)
+    assert path == session / "summary.md" and path.is_file()
+    assert "provenance: unknown legacy" in path.read_text()
+    originals = hashes(session)
+    next_path = summarizer.summarize_session(session)
+    assert (
+        next_path != path and next_path.parent.parent == session / "legacy_derivatives"
+    )
+    assert hashes(session) == originals
+    assert backend.loaded == backend.closed == 2
+    assert all("Original raw words." in user for _, user in backend.calls)
+    provenance = json.loads((next_path.parent / "legacy-provenance.json").read_text())
+    assert provenance["original_sha256"] == originals
+    assert (
+        not provenance["qualified"] and not provenance["canonical_corrections_applied"]
+    )
+    assert not (session / "summary_versions").exists()
+
+
+def test_multisegment_configured_caller_generates_each_and_synthesis(legacy):
+    session, backend = legacy
+    events = [
+        dict(type="transcript", source="mic", text="First segment", elapsed=1),
+        dict(type="segment_boundary", elapsed=10),
+        dict(type="transcript", source="mic", text="Second segment", elapsed=11),
+    ]
+    (session / "transcript.jsonl").write_text("\n".join(map(json.dumps, events)) + "\n")
+    path = summarizer.summarize_session_segments(session, 2)
+    assert path == session / "summary.md"
+    assert (session / "summary_seg1.md").is_file()
+    assert (session / "summary_seg2.md").is_file()
+    assert backend.loaded == backend.closed == 1 and len(backend.calls) == 3
+    assert "First segment" in backend.calls[0][1]
+    assert "Second segment" in backend.calls[1][1]
+    assert "### Segment 2" in backend.calls[2][1]
+    originals = hashes(session)
+    repeated = summarizer.summarize_session_segments(session, 2)
+    assert repeated != path
+    assert (repeated.parent / "summary_seg2.md").is_file()
+    assert hashes(session) == originals
+
+
+def test_direct_segment_seam_preserves_existing_segment(legacy):
+    session, backend = legacy
+    events = _read_events(session / "transcript.jsonl")
+    first, _ = _summarize_events(session, events, "summary_seg1.md", backend)
+    originals = hashes(session)
+    child, _ = _summarize_events(session, events, "summary_seg1.md", backend)
+    assert first != child and child.is_file()
+    assert hashes(session) == originals
+
+
+def test_targeted_edit_returns_derivative_preserves_original_and_footer(legacy):
+    session, backend = legacy
+    original = session / "summary.md"
+    original.write_text(
+        "## Summary\nOriginal body.\n\n---\n*Generated by Scarecrow · "
+        "100 words transcribed, summarized in 2 words · session: 5 min*\n"
+    )
+    before = hashes(session)
+    edited = summarizer.apply_targeted_edits(session, ["Correct synthetic name"])
+    assert edited != original and edited.is_file()
+    assert hashes(session) == before
+    assert "100 words transcribed" in edited.read_text()
+    assert "provenance: unknown legacy" in edited.read_text()
+    assert "Correct synthetic name" in backend.calls[0][1]
+    assert backend.loaded == backend.closed == 1
+
+
+def test_review_decision_edits_copy_with_hidden_tasks_and_actual_path(legacy):
+    session, _ = legacy
+    original = session / "summary.md"
+    original.write_text(
+        "## Summary\nOld\n## Action Items\n- [ ] Keep\n\n---\n"
+        "*Generated by Scarecrow · original*\n"
+    )
+    before = hashes(session)
+    outcome = review_summary_version_with_decision(
+        original,
+        request_decision=lambda *_a, **k: SimpleNamespace(
+            accepted=True,
+            value={"action": "accept", "feedback": "## Summary\nHuman"},
+            note="",
+        ),
+        regenerate_fn=None,
+    )
+    assert outcome.reviewed and outcome.manually_edited
+    assert outcome.summary_path != original and outcome.selection == "unknown-legacy"
+    assert "Human" in outcome.summary_path.read_text()
+    assert "- [ ] Keep" in outcome.summary_path.read_text()
+    assert hashes(session) == before
+    assert (
+        outcome.summary_path.parent / "summary.generated.md"
+    ).read_bytes() == original.read_bytes()
+    with pytest.raises(NativePipelineIncompleteError):
+        _persist_edited_summary_body(original, "Direct replacement forbidden")
+
+
+def test_interactive_accept_returns_actual_copy_and_manual_edit_uses_copy(
+    legacy, monkeypatch
+):
+    session, _ = legacy
+    original = session / "summary.md"
+    original.write_text("## Summary\nOriginal\n")
+    before = hashes(session)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr(
+        "scarecrow.legacy_summary.review._resolve_editor", lambda: "fake"
+    )
+
+    def editor(argv, **kwargs):
+        path = Path(argv[1])
+        assert path != original
+        path.write_text("## Summary\nEdited derivative\n")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("scarecrow.legacy_summary.review.subprocess.run", editor)
+    answers = iter(["m", "a"])
+    outcome = prompt_for_summary_version_review(
+        original, input_fn=lambda _: next(answers), print_fn=lambda *_a: None
+    )
+    assert (
+        outcome.reviewed
+        and outcome.manually_edited
+        and outcome.summary_path != original
+    )
+    assert hashes(session) == before
+
+
+def test_export_html_pdf_vault_preserves_all_originals(legacy, monkeypatch, tmp_path):
+    session, _ = legacy
+    original = session / "summary.md"
+    original.write_text("## Summary\nOriginal\n")
+    (session / "summary.html").write_text("Original HTML")
+    (session / "summary.pdf").write_bytes(b"Original PDF")
+    before = hashes(session)
+    calls = []
+
+    def html(directory, **kwargs):
+        calls.append(directory)
+        (directory / kwargs.get("output_name", "summary.html")).write_text(
+            kwargs["summary_md_text"]
+        )
+
+    def pdf(source, output):
+        assert source.parent != session
+        output.write_bytes(b"Synthetic PDF")
+        return True
+
+    monkeypatch.setattr("scarecrow.html_report.render_session_report", html)
+    monkeypatch.setattr("scarecrow.pdf_report.render_pdf", pdf)
+    monkeypatch.setattr("scarecrow.config.PDF_REPORT_ENABLED", True)
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    existing = vault / "recording.md"
+    existing.write_text("Original vault")
+    exported = summarizer.render_html_and_pdf_from_disk(session, obsidian_dir=vault)
+    assert isinstance(exported, Path) and exported != original
+    assert (exported.parent / "summary.html").is_file()
+    assert (exported.parent / "summary.pdf").is_file()
+    assert not (exported.parent / "summary.print.html").exists()
+    assert all(directory != session for directory in calls)
+    assert hashes(session) == before
+    assert existing.read_text() == "Original vault"
+    assert len(list(vault.glob("*.md"))) == 2
+
+
+def test_original_source_reader_ignores_canonical_projection(legacy):
+    session, _ = legacy
+    assert (
+        _read_events(session / "transcript.jsonl")[0]["text"] == "Original raw words."
+    )
+    assert (
+        _apply_speaker_labels(_read_events(session / "transcript.jsonl"), session)[0][
+            "text"
+        ]
+        == "Original raw words."
+    )
+
+
+def test_partial_qualified_intent_and_version_address_never_fall_back(legacy):
+    session, backend = legacy
+    assert summarizer.summarize_session(session, owner=object()) is None
+    assert summarizer.summarize_session(session, select=True) is None
+    assert (
+        summarizer.render_html_and_pdf_from_disk(session, version_id="missing") is False
+    )
+    assert not backend.calls
+    protected = session / "summary_versions" / "version"
+    protected.mkdir(parents=True)
+    original = protected / "summary.md"
+    original.write_text("Immutable version")
+    with pytest.raises(ValueError):
+        summarizer.summarize_session(protected)
+    assert original.read_text() == "Immutable version"
+
+
+def test_explicit_legacy_review_with_protected_generated_original_is_derivative(legacy):
+    session, _ = legacy
+    original = session / "summary.md"
+    original.write_text("## Summary\nOriginal\n")
+    (session / "summary.generated.md").write_text("Protected generated original")
+    (session / "recording_document.json").write_text("{}")
+    before = hashes(session)
+    outcome = review_summary_version_with_decision(
+        original,
+        legacy=True,
+        request_decision=lambda *_a, **k: SimpleNamespace(
+            accepted=True, value="accept", note=""
+        ),
+        regenerate_fn=None,
+    )
+    assert outcome.reviewed and outcome.summary_path != original
+    assert hashes(session) == before
+
+
+def test_explicit_legacy_does_not_modify_qualified_namespace(legacy):
+    session, _ = legacy
+    (session / "summary_versions").mkdir()
+    marker = session / "summary_versions" / "qualified-original"
+    marker.write_bytes(b"immutable qualified original")
+    assert summarizer.summarize_session(session) is None
+    generated = summarizer.summarize_session(session, legacy=True)
+    assert generated and generated.is_file()
+    assert marker.read_bytes() == b"immutable qualified original"
+
+
+def test_round_two_edit_and_export_use_actual_derivative_parent(legacy, monkeypatch):
+    session, backend = legacy
+    original = session / "summary.md"
+    original.write_text("## Summary\nOriginal parent.\n")
+    before = hashes(session)
+    responses = iter(
+        ["## Summary\nRound one parent.\n", "## Summary\nRound two child.\n"]
+    )
+
+    def generate(system, user):
+        backend.calls.append((system, user))
+        return next(responses), 5
+
+    monkeypatch.setattr(backend, "generate", generate)
+    first = summarizer.apply_targeted_edits(
+        session, ["First correction"], legacy=True, parent_path=original
+    )
+    second = summarizer.apply_targeted_edits(
+        session, ["Second correction"], legacy=True, parent_path=first
+    )
+    assert "Round one parent." in backend.calls[-1][1]
+    seen = []
+    monkeypatch.setattr(
+        "scarecrow.html_report.render_session_report",
+        lambda root, **kw: seen.append((kw["summary_md_text"], kw["events"])),
+    )
+    monkeypatch.setattr(postprocess, "_generate_pdf", lambda *_a, **k: True)
+    exported = summarizer.render_html_and_pdf_from_disk(
+        session, legacy=True, summary_path=second
+    )
+    assert exported.is_file() and exported != original
+    assert "Round two child." in seen[-1][0]
+    assert seen[-1][1][0]["text"] == "Original raw words."
+    assert hashes(session) == before

@@ -168,3 +168,25 @@ def test_legacy_stereo_and_aggregate_mono_archives_remain_consumable(
     assert sf.info(downmixed).channels == 1
     assert _prepare_mono_audio(current_flac, mono_dir) == current_flac
     session.finalize()
+
+
+def test_routing_bindings_have_no_audio_resource_construction_or_destruction():
+    """The new property adapter can only borrow an existing owner handle."""
+    forbidden = {
+        "AudioHardwareCreateProcessTap",
+        "AudioHardwareDestroyProcessTap",
+        "create_mic_tap_aggregate",
+        "destroy_mic_tap_aggregate",
+        "create_aggregate_device",
+        "destroy_aggregate_device",
+        "InputStream",
+        "ThreadPoolExecutor",
+        "CaptureLifecycle",
+        "RuntimeCoordinator",
+    }
+    for relative in ("tap_routing.py", "tap_routing_binding.py"):
+        tree = _tree(PRODUCTION_ROOT / relative)
+        calls = {
+            _name(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)
+        }
+        assert calls.isdisjoint(forbidden), calls & forbidden

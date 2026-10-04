@@ -198,6 +198,21 @@ class AudioPlane:
         if not b.sys_audio_enabled:
             return
         target = None if sys_capture is None else sys_capture.ingest_frames
+        # Default aggregate capture is legacy/unqualified. Only an explicitly
+        # supplied holder boundary may enforce the new strict routing policy.
+        boundary = getattr(b.far_sink_holder, "boundary", None)
+        if (
+            boundary is not None
+            and sys_capture is not None
+            and boundary.capture is not sys_capture
+        ):
+            boundary.quiesce("system_resource_retarget")
+            boundary.bind(
+                sys_capture,
+                generation=boundary.generation,
+                segment=boundary.segment + 1,
+                revision=boundary.revision,
+            )
         b.far_sink_holder.target = target
         if target is None:
             b.on_error("System audio unavailable (aggregate sink missing; INV-6)")
@@ -352,6 +367,10 @@ class AudioPlane:
         sys_capture = b.sys_capture()
         if not b.sys_audio_enabled or sys_capture is None:
             return None
+        boundary = getattr(b.far_sink_holder, "boundary", None)
+        if boundary is not None:
+            boundary.quiesce("aec_tier2")
+            boundary.close_system()
         event = sys_capture.begin_aec_gap()
         if event is None:
             return None

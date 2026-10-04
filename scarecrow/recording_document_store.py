@@ -13,20 +13,18 @@ from collections.abc import Generator
 from dataclasses import replace
 from pathlib import Path
 
-from .annotations import project_annotations
 from .recording_document import (
-    DOCUMENT_VERSION,
     MAX_DOCUMENT_BYTES,
-    MAX_HISTORY_ENTRIES,
-    MAX_MUTATION_RECEIPTS,
+    MAX_HISTORY_BYTES,
     RECORDING_DOCUMENT_FILENAME,
     RECORDING_DOCUMENT_LOCK_FILENAME,
     DocumentAction,
     DocumentCapacityError,
-    DocumentCorruptError,
+    DocumentConflictError,
     DocumentNotFoundError,
     DocumentReadOnlyError,
     DocumentSourceConflictError,
+    DocumentUnsupportedVersionError,
     DocumentValidationError,
     HistoryEntry,
     MutationReceipt,
@@ -39,15 +37,32 @@ from .recording_document import (
     _read_file_safe,
     _write_sidecar_atomic,
     compute_digest,
-    compute_entry_digest,
     decode_search_cursor,
     encode_search_cursor,
     parse_sidecar_data,
-    validate_fields,
     validate_session_address,
 )
+from .recording_document_history import (
+    build_history_payload,
+    history_envelope,
+    state_at,
+    validate_machine,
+)
 from .recording_document_io import ImportVerificationCache
-from .recording_document_mutations import build_corrections, require_guards
+from .recording_document_mutations import (
+    build_corrections,
+    require_guards,
+    undo_request_intent,
+)
+from .recording_document_projection import (
+    METADATA_KEYS,
+    SUMMARY_KEY,
+    VOICE_KEY,
+    apply_projection,
+)
+from .recording_document_snapshot import snapshot_for_document
+from .recording_summary_selection import select_summary_version
+from .recording_voice_assignments import assign_voice, load_base_evidence, read_voices
 from .session.active_marker import session_awaits_decision, session_is_live
 
 __all__ = [
@@ -63,6 +78,8 @@ class RecordingDocumentStore:
         self,
         recordings_root: Path | str | None = None,
         recordings_dir: Path | str | None = None,
+        *,
+        history_byte_budget: int = MAX_HISTORY_BYTES,
     ) -> None:
         target = recordings_root if recordings_root is not None else recordings_dir
         if target is None:
@@ -74,6 +91,12 @@ class RecordingDocumentStore:
         self._closed = threading.Event()
         self._publication_lock = threading.Lock()
         self._import_cache = ImportVerificationCache()
+        if (
+            type(history_byte_budget) is not int
+            or not 2 <= history_byte_budget <= MAX_HISTORY_BYTES
+        ):
+            raise DocumentValidationError("invalid history byte budget")
+        self.history_byte_budget = history_byte_budget
 
     def close(self) -> bool:
         """Fence publication; False means an already publishing outcome is unknown."""
@@ -107,26 +130,41 @@ class RecordingDocumentStore:
         history: HistoryEntry,
         receipt: MutationReceipt,
         corrections: dict[str, dict[str, object]],
+        *,
+        acknowledge_nonundoable: bool = False,
     ) -> None:
         """Persist edit and undo revisions through the same atomic commit seam."""
-        self._commit(
-            session_dir,
-            {
-                "version": DOCUMENT_VERSION,
-                "session_id": session_dir.name,
-                "source_sha256": doc.source_sha256,
-                "revision": receipt.revision,
-                "corrections": corrections,
-                "history": [
-                    *[h.to_storage_dict() for h in doc.history],
-                    history.to_storage_dict(),
-                ],
-                "receipts": [
-                    *[r.to_dict() for r in doc.receipts][-MAX_MUTATION_RECEIPTS + 1 :],
-                    receipt.to_dict(),
-                ],
-            },
+        payload = build_history_payload(
+            doc,
+            history,
+            receipt,
+            corrections,
+            max_bytes=self.history_byte_budget,
+            acknowledge_nonundoable=acknowledge_nonundoable,
         )
+        payload["session_id"] = session_dir.name
+        self._commit(session_dir, payload)
+
+    def update_machine_state(self, address: str, state: dict[str, object]) -> int:
+        """Update bounded producer state without a human operation or undo slot."""
+        session_dir = self.validate_address(address)
+        with self._lock_session(session_dir):
+            doc = self.load_document(address)
+            if doc.is_read_only or doc.has_conflict:
+                raise DocumentReadOnlyError(
+                    "machine state requires an editable document"
+                )
+            machine = {"revision": doc.machine_revision + 1, "state": state}
+            validate_machine(machine)
+            current = state_at(
+                doc.history_checkpoint, doc.base_revision, doc.history, doc.revision
+            )
+            payload = build_history_payload(
+                doc, None, None, current, max_bytes=self.history_byte_budget
+            )
+            payload["machine"] = machine
+            self._commit(session_dir, payload)
+            return machine["revision"]
 
     def validate_address(self, address: str) -> Path:
         """Validate and resolve a recording catalog address."""
@@ -167,116 +205,16 @@ class RecordingDocumentStore:
             with contextlib.suppress(OSError):
                 os.close(fd)
 
-    def load_document(self, address: str) -> RecordingDocument:
+    def load_document(
+        self, address: str, *, _resolve_summary: bool = True
+    ) -> RecordingDocument:
         """Load the revisioned document and apply anchored corrections."""
         session_dir = self.validate_address(address)
-        transcript_path = session_dir / "transcript.jsonl"
-        if not transcript_path.exists():
-            raise DocumentNotFoundError(
-                f"transcript.jsonl missing in {session_dir.name}"
-            )
+        from .recording_document_io import load_source_entries
 
-        try:
-            transcript_bytes = _read_file_safe(
-                transcript_path, max_bytes=MAX_DOCUMENT_BYTES
-            )
-        except FileNotFoundError as exc:
-            raise DocumentNotFoundError(
-                f"transcript.jsonl missing in {session_dir.name}"
-            ) from exc
-        except OSError as exc:
-            raise DocumentCorruptError(
-                f"could not read transcript.jsonl: {exc}"
-            ) from exc
+        source_sha256, entries = load_source_entries(session_dir)
 
-        source_sha256 = compute_digest(transcript_bytes)
-        try:
-            raw_lines = transcript_bytes.decode("utf-8").splitlines()
-        except UnicodeDecodeError as exc:
-            raise DocumentCorruptError("transcript is not valid UTF-8") from exc
-
-        parsed_events: list[tuple[int, str, dict[str, object]]] = []
-        for idx, line in enumerate(raw_lines):
-            line_str = line.strip()
-            if not line_str:
-                continue
-            try:
-                event = json.loads(line_str)
-            except json.JSONDecodeError as exc:
-                raise DocumentCorruptError(
-                    f"malformed jsonl record in transcript.jsonl at line {idx}"
-                ) from exc
-            if not isinstance(event, dict):
-                raise DocumentCorruptError(
-                    f"invalid jsonl record type (expected object) at line {idx}"
-                )
-            parsed_events.append((idx, line_str, event))
-
-        raw_event_dicts: list[dict[str, object]] = []
-        for idx, _line_str, ev in parsed_events:
-            ev_copy = dict(ev)
-            ev_copy["_raw_line_index"] = idx
-            ev_copy["_raw_digest"] = compute_entry_digest(ev)
-            raw_event_dicts.append(ev_copy)
-
-        projected = project_annotations(raw_event_dicts)
-
-        entries: list[RecordingEntry] = []
-        for ev in projected:
-            event_type = str(ev.get("type", ""))
-            if event_type not in {"transcript", "note"}:
-                continue
-            idx = int(ev.get("_raw_line_index", 0))
-            digest = str(ev.get("_raw_digest", compute_entry_digest(ev)))
-            validate_fields(
-                ev,
-                {"text": str},
-                {
-                    "source": str,
-                    "elapsed": float,
-                    "timestamp": str,
-                    "speaker": str,
-                    "annotation_id": str,
-                    "tag": str,
-                },
-            )
-            text = ev["text"]
-            ann_id = (
-                str(ev["annotation_id"])
-                if ev.get("annotation_id") is not None
-                else None
-            )
-            entry_id = f"note_{ann_id}" if ann_id else f"line_{idx}"
-            default_src = "mic" if event_type == "transcript" else "note"
-            entries.append(
-                RecordingEntry(
-                    entry_id=entry_id,
-                    line_index=idx,
-                    source_digest=digest,
-                    entry_type=event_type,
-                    source=str(ev.get("source", default_src)),
-                    elapsed=float(ev.get("elapsed", 0.0)),
-                    timestamp=str(ev.get("timestamp", "")),
-                    text=text,
-                    original_text=text,
-                    speaker=(
-                        str(ev["speaker"]) if ev.get("speaker") is not None else None
-                    ),
-                    annotation_id=ann_id,
-                    tag=str(ev["tag"]) if ev.get("tag") is not None else None,
-                )
-            )
-
-        summary_text: str | None = None
-        summary_path = session_dir / "summary.md"
-        if summary_path.exists():
-            try:
-                summary_bytes = _read_file_safe(
-                    summary_path, max_bytes=MAX_DOCUMENT_BYTES
-                )
-                summary_text = summary_bytes.decode("utf-8")
-            except Exception as exc:
-                raise DocumentCorruptError(f"could not read summary.md: {exc}") from exc
+        summary_text = None
 
         is_read_only = False
         conflict_reason: str | None = None
@@ -313,26 +251,42 @@ class RecordingDocumentStore:
         history: list[HistoryEntry] = []
         receipts: list[MutationReceipt] = []
         retained_corrections: dict[str, dict[str, object]] = {}
+        history_metadata = {}
+        corrections = {}
 
         if sidecar_path.exists() or sidecar_path.is_symlink():
             raw_sidecar = _read_file_safe(sidecar_path, max_bytes=MAX_DOCUMENT_BYTES)
-            (
-                revision,
-                sidecar_source_sha256,
-                corrections,
-                history,
-                receipts,
-            ) = parse_sidecar_data(raw_sidecar, session_dir.name)
+            try:
+                (
+                    revision,
+                    sidecar_source_sha256,
+                    corrections,
+                    history,
+                    receipts,
+                ) = parse_sidecar_data(raw_sidecar, session_dir.name)
+                history_metadata = history_envelope(raw_sidecar)
+            except DocumentUnsupportedVersionError as exc:
+                revision, sidecar_source_sha256 = exc.revision, exc.source_sha256
+                corrections = {}
+                is_read_only = True
+                conflict_reason = (
+                    f"correction-state-unavailable: {exc}; history incomplete"
+                    + (f"; {conflict_reason}" if conflict_reason else "")
+                )
 
             if sidecar_source_sha256 != source_sha256:
                 has_conflict = True
-                conflict_reason = "reprocessed transcript source hash mismatch"
+                conflict_reason = (
+                    f"{conflict_reason}; source hash mismatch"
+                    if conflict_reason
+                    else "reprocessed transcript source hash mismatch"
+                )
                 is_read_only = True
 
             receipts = [replace(r, session_id=address) for r in receipts]
             entries_by_id = {e.entry_id: i for i, e in enumerate(entries)}
             for key, corr in corrections.items():
-                if corr.get("is_sidecar_addition"):
+                if key in METADATA_KEYS or corr.get("is_sidecar_addition"):
                     continue
                 entry = next((e for e in entries if e.entry_id == key), None)
                 if (
@@ -345,6 +299,8 @@ class RecordingDocumentStore:
             retained_corrections = corrections if has_conflict else {}
 
             for corr_id, corr in ({} if has_conflict else corrections).items():
+                if corr_id in METADATA_KEYS:
+                    continue
                 is_addition = bool(corr.get("is_sidecar_addition", False))
                 if is_addition:
                     new_entry = RecordingEntry(
@@ -389,6 +345,10 @@ class RecordingDocumentStore:
                     text=str(corr.get("text", existing.original_text)),
                     original_text=existing.original_text,
                     speaker=existing.speaker,
+                    run_id=existing.run_id,
+                    segment_id=existing.segment_id,
+                    cluster_label=existing.cluster_label,
+                    membership_proven=existing.membership_proven,
                     annotation_id=existing.annotation_id,
                     tag=existing.tag,
                     is_modified=True,
@@ -396,7 +356,7 @@ class RecordingDocumentStore:
                     is_sidecar_addition=existing.is_sidecar_addition,
                 )
 
-        return RecordingDocument(
+        doc = RecordingDocument(
             session_id=session_dir.name,
             source_sha256=source_sha256,
             revision=revision,
@@ -408,6 +368,63 @@ class RecordingDocumentStore:
             summary_text=summary_text,
             is_read_only=is_read_only,
             retained_corrections=retained_corrections,
+            base_revision=history_metadata.get("base_revision", 0),
+            history_checkpoint=history_metadata.get("history_checkpoint", {}),
+            horizon_shortened=history_metadata.get("horizon_shortened", False),
+            machine_revision=history_metadata.get("machine", {}).get("revision", 0),
+            machine_state=history_metadata.get("machine", {}).get("state", {}),
+        )
+        if doc.correction_state_available and not doc.has_conflict:
+            from .recording_document_io import load_display_evidence
+
+            doc.voice_base = load_base_evidence(session_dir)
+            doc.voice_evidence = load_display_evidence(session_dir)
+            voice = corrections.get(VOICE_KEY, {}).get("value", {})
+            doc.voice_assignments = voice.get("assignments", {})
+            doc.entry_voice_overrides = voice.get("entries", {})
+            for decision in [
+                *doc.voice_assignments.values(),
+                *doc.entry_voice_overrides.values(),
+            ]:
+                if (
+                    decision.get("recording_id") != doc.session_id
+                    or decision.get("source_sha256") != doc.source_sha256
+                ):
+                    raise DocumentSourceConflictError("foreign voice assignment origin")
+            doc.summary_selection = corrections.get(SUMMARY_KEY, {}).get("value", {})
+            apply_projection(doc)
+        from .recording_selected_summary import resolve_selected_summary
+
+        if _resolve_summary:
+            resolve_selected_summary(session_dir, doc)
+        return doc
+
+    def recording_voice_read(self, recording_id: str) -> dict:
+        """Read the canonical versioned voice mapping."""
+        return read_voices(self, recording_id)
+
+    def recording_voice_assign(self, recording_id: str, **kwargs) -> MutationReceipt:
+        """Persist a guarded human decision in bounded history."""
+        return assign_voice(self, recording_id, **kwargs)
+
+    def snapshot_for_job(self, recording_id: str, expected_revision: int):
+        """Freeze a canonical guarded job input under the recording lock."""
+        session = self.validate_address(recording_id)
+        with self._lock_session(session):
+            return snapshot_for_document(
+                self.load_document(recording_id), expected_revision
+            )
+
+    def select_summary_version(
+        self,
+        recording_id: str,
+        version_id: str,
+        expected_revision: int,
+        mutation_id: str,
+    ) -> MutationReceipt:
+        """Select contained verified immutable metadata without inference."""
+        return select_summary_version(
+            self, recording_id, version_id, expected_revision, mutation_id
         )
 
     def apply_edits(
@@ -418,9 +435,16 @@ class RecordingDocumentStore:
         mutation_id: str,
         expected_revision: int | None = None,
         expected_source_sha256: str | None = None,
+        acknowledge_nonundoable: bool = False,
     ) -> MutationReceipt:
         """Apply human corrections additively to the document sidecar."""
-        if not mutation_id or not isinstance(mutation_id, str):
+        if type(acknowledge_nonundoable) is not bool:
+            raise DocumentValidationError("nonundoable acknowledgement must be boolean")
+        if (
+            not isinstance(mutation_id, str)
+            or not mutation_id
+            or len(mutation_id.encode()) > 128
+        ):
             raise DocumentValidationError("mutation_id must be a non-empty string")
         if expected_revision is not None and (
             type(expected_revision) is not int or expected_revision < 0
@@ -430,8 +454,20 @@ class RecordingDocumentStore:
 
         with self._lock_session(session_dir):
             doc = self.load_document(address)
+            from .recording_document_receipts import edit_request_intent
+
             for receipt in doc.receipts:
                 if receipt.mutation_id == mutation_id:
+                    request_digest = edit_request_intent(
+                        edits,
+                        expected_revision,
+                        expected_source_sha256,
+                        acknowledge_nonundoable,
+                    )
+                    if receipt.request_digest != request_digest:
+                        raise DocumentConflictError(
+                            "mutation intent collision or unprovable legacy receipt"
+                        )
                     return receipt
 
             if any(h.mutation_id == mutation_id for h in doc.history):
@@ -448,8 +484,12 @@ class RecordingDocumentStore:
                     f"cannot edit read-only recording: {reason}"
                 )
             require_guards(doc, expected_revision, expected_source_sha256)
-            if len(doc.history) >= MAX_HISTORY_ENTRIES:
-                raise DocumentCapacityError("maximum history capacity reached")
+            request_digest = edit_request_intent(
+                edits,
+                expected_revision,
+                expected_source_sha256,
+                acknowledge_nonundoable,
+            )
 
             if not isinstance(edits, list) or not edits or len(edits) > 256:
                 raise DocumentValidationError("edits must be a nonempty bounded list")
@@ -484,10 +524,16 @@ class RecordingDocumentStore:
                 session_id=address,
                 timestamp=now,
                 ok=True,
+                request_digest=request_digest,
             )
 
             self._persist_revision(
-                session_dir, doc, new_history_entry, new_receipt, new_corrections
+                session_dir,
+                doc,
+                new_history_entry,
+                new_receipt,
+                new_corrections,
+                acknowledge_nonundoable=acknowledge_nonundoable,
             )
             return new_receipt
 
@@ -499,9 +545,14 @@ class RecordingDocumentStore:
         expected_revision: int | None = None,
         target_revision: int | None = None,
         expected_source_sha256: str | None = None,
+        acknowledge_nonundoable: bool = False,
     ) -> MutationReceipt:
         """Undo to a prior revision by recording an additive reversal."""
-        if not mutation_id or not isinstance(mutation_id, str):
+        if (
+            not isinstance(mutation_id, str)
+            or not mutation_id
+            or len(mutation_id.encode()) > 128
+        ):
             raise DocumentValidationError("mutation_id must be a non-empty string")
         if expected_revision is not None and (
             type(expected_revision) is not int or expected_revision < 0
@@ -513,6 +564,18 @@ class RecordingDocumentStore:
             doc = self.load_document(address)
             for receipt in doc.receipts:
                 if receipt.mutation_id == mutation_id:
+                    _, request_digest = undo_request_intent(
+                        expected_revision,
+                        expected_source_sha256,
+                        target_revision,
+                        acknowledge_nonundoable,
+                    )
+                    if receipt.request_digest is None:
+                        raise DocumentConflictError(
+                            "legacy receipt cannot prove undo intent; reload/resync"
+                        )
+                    if receipt.request_digest != request_digest:
+                        raise DocumentConflictError("mutation id collision")
                     return receipt
 
             if any(h.mutation_id == mutation_id for h in doc.history):
@@ -528,33 +591,23 @@ class RecordingDocumentStore:
                 raise DocumentReadOnlyError(
                     f"cannot undo read-only recording: {reason}"
                 )
+            target_rev, request_digest = undo_request_intent(
+                expected_revision,
+                expected_source_sha256,
+                target_revision,
+                acknowledge_nonundoable,
+            )
             require_guards(doc, expected_revision, expected_source_sha256)
-            if len(doc.history) >= MAX_HISTORY_ENTRIES:
-                raise DocumentCapacityError("maximum history capacity reached")
-            if doc.revision == 0 or not doc.history:
+            if doc.revision == 0:
                 raise DocumentValidationError("no revisions available to undo")
-
-            if target_revision is None:
-                target_rev = doc.revision - 1
-            else:
-                target_rev = target_revision
-
-            if (
-                type(target_rev) is not int
-                or target_rev < 0
-                or target_rev >= doc.revision
-            ):
-                raise DocumentValidationError(
-                    f"invalid target undo revision: {target_rev}"
+            if not doc.history:
+                raise DocumentNotFoundError(
+                    "undo history expired; reload/resync the document"
                 )
 
-            # Reconstruct exact snapshot at target_rev
-            target_snapshot: dict[str, dict[str, object]] = {}
-            if target_rev > 0:
-                for hist in doc.history:
-                    if hist.revision == target_rev:
-                        target_snapshot = dict(hist.details.get("snapshot", {}))
-                        break
+            target_snapshot = state_at(
+                doc.history_checkpoint, doc.base_revision, doc.history, target_rev
+            )
 
             new_revision = doc.revision + 1
             now = time.time()
@@ -576,10 +629,16 @@ class RecordingDocumentStore:
                 session_id=address,
                 timestamp=now,
                 ok=True,
+                request_digest=request_digest,
             )
 
             self._persist_revision(
-                session_dir, doc, new_history_entry, new_receipt, target_snapshot
+                session_dir,
+                doc,
+                new_history_entry,
+                new_receipt,
+                target_snapshot,
+                acknowledge_nonundoable=acknowledge_nonundoable,
             )
             return new_receipt
 
@@ -660,7 +719,7 @@ class RecordingDocumentStore:
                 is_incomplete = True
                 continue
 
-            if doc.has_conflict:
+            if doc.has_conflict or not doc.correction_state_available:
                 is_incomplete = True
                 continue
             if doc.is_read_only:

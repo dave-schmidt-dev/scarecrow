@@ -12,6 +12,7 @@ from scarecrow.pipeline import (
     run_post_session_pipeline,
     run_summary_task_review,
 )
+from scarecrow.summary_review import SummaryReviewOutcome
 
 # ---------------------------------------------------------------------------
 # run_post_session_pipeline: sequencing + gating
@@ -141,27 +142,33 @@ def test_pipeline_skips_review_when_summarize_returns_none() -> None:
 def test_run_summary_task_review_single_pass_by_default(tmp_path: Path) -> None:
     """should_continue_review=None (live's old behavior) => exactly one pass."""
     summary_path = tmp_path / "summary.md"
+    summary_path.write_text("Original body.")
 
     with (
         patch(
-            "scarecrow.summary_review.prompt_for_summary_review",
-            return_value=(True, False),
+            "scarecrow.summary_review.prompt_for_summary_version_review",
+            side_effect=lambda path, **kw: SummaryReviewOutcome(path, True, False),
         ) as review_mock,
         patch(
             "scarecrow.task_review.prompt_for_task_review",
             return_value=(None, False),
         ) as task_mock,
-        patch("scarecrow.summarizer.render_html_and_pdf_from_disk") as render_mock,
+        patch(
+            "scarecrow.summarizer.render_html_and_pdf_from_disk",
+            side_effect=lambda root, **kw: kw["summary_path"],
+        ) as render_mock,
     ):
         run_summary_task_review(
             tmp_path,
             summary_path,
-            regenerate_fn=lambda rounds=None: None,
+            legacy=True,
+            regenerate_fn=lambda _rounds=None: None,
             obsidian_dir=None,
             progress_callback=None,
             should_continue_review=None,
         )
 
+    assert summary_path.read_text() == "Original body."
     assert review_mock.call_count == 1
     assert task_mock.call_count == 1
     assert render_mock.call_count == 1
@@ -173,28 +180,34 @@ def test_run_summary_task_review_loops_while_hook_returns_true(
     """should_continue_review's return value (reprocess's Y/e/q prompt) drives
     looping — exactly as many passes as the hook demands, then render once."""
     summary_path = tmp_path / "summary.md"
+    summary_path.write_text("Original body.")
     continue_flags = iter([True, False])
 
     with (
         patch(
-            "scarecrow.summary_review.prompt_for_summary_review",
-            return_value=(True, False),
+            "scarecrow.summary_review.prompt_for_summary_version_review",
+            side_effect=lambda path, **kw: SummaryReviewOutcome(path, True, False),
         ) as review_mock,
         patch(
             "scarecrow.task_review.prompt_for_task_review",
             return_value=(None, False),
         ),
-        patch("scarecrow.summarizer.render_html_and_pdf_from_disk") as render_mock,
+        patch(
+            "scarecrow.summarizer.render_html_and_pdf_from_disk",
+            side_effect=lambda root, **kw: kw["summary_path"],
+        ) as render_mock,
     ):
         run_summary_task_review(
             tmp_path,
             summary_path,
-            regenerate_fn=lambda rounds=None: None,
+            legacy=True,
+            regenerate_fn=lambda _rounds=None: None,
             obsidian_dir=None,
             progress_callback=None,
             should_continue_review=lambda: next(continue_flags),
         )
 
+    assert summary_path.read_text() == "Original body."
     assert review_mock.call_count == 2
     assert render_mock.call_count == 1
 
@@ -205,27 +218,35 @@ def test_run_summary_task_review_obsidian_resync_only_on_edit(
     """render_html_and_pdf_from_disk gets obsidian_dir only when an edit/rewrite
     happened during any pass — matches both callers' pre-refactor gating."""
     summary_path = tmp_path / "summary.md"
+    summary_path.write_text("Original body.")
     vault = Path("/tmp/fake-vault")
 
     with (
         patch(
-            "scarecrow.summary_review.prompt_for_summary_review",
-            return_value=(True, True),  # manually edited
+            "scarecrow.summary_review.prompt_for_summary_version_review",
+            side_effect=lambda path, **kw: SummaryReviewOutcome(
+                path, True, True
+            ),  # manually edited
         ),
         patch(
             "scarecrow.task_review.prompt_for_task_review",
             return_value=(None, False),
         ),
-        patch("scarecrow.summarizer.render_html_and_pdf_from_disk") as render_mock,
+        patch(
+            "scarecrow.summarizer.render_html_and_pdf_from_disk",
+            side_effect=lambda root, **kw: kw["summary_path"],
+        ) as render_mock,
     ):
         run_summary_task_review(
             tmp_path,
             summary_path,
-            regenerate_fn=lambda rounds=None: None,
+            legacy=True,
+            regenerate_fn=lambda _rounds=None: None,
             obsidian_dir=vault,
             progress_callback=None,
             should_continue_review=None,
         )
 
+    assert summary_path.read_text() == "Original body."
     _, kwargs = render_mock.call_args
     assert kwargs["obsidian_dir"] == vault

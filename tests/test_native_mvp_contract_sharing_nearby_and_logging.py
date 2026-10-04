@@ -286,3 +286,35 @@ def test_shared_logging_is_retrievable_from_a_device() -> None:
             assert key in block, (
                 f"{config} has no {key}, so the launch banner reports '?'."
             )
+
+
+def test_models_mount_is_mac_only_and_uses_standalone_injected_client() -> None:
+    mac = mac_source()
+    ios = IOS_APP.read_text()
+    design = DESIGN.read_text()
+    settings = mac[
+        mac.index("var settingsScreen") : mac.index(
+            "private var appearanceSettingsCard"
+        )
+    ]
+    assert settings.index("appearanceSettingsCard") < settings.index(
+        "modelsSettingsCard"
+    )
+    assert settings.index("modelsSettingsCard") < settings.index(
+        "ForEach(Self.settingsCards)"
+    )
+    forwarding = settings[
+        settings.index("private var modelsSettingsCard") : settings.index(
+            "static func modelsSettingsCard("
+        )
+    ]
+    assert "Self.modelsSettingsCard(model: componentsModel)" in forwarding
+    mounted = settings[settings.index("static func modelsSettingsCard(") :]
+    assert "model: ScarecrowModelsViewModel" in mounted
+    assert "ScarecrowModelsView(model: model)" in mounted
+    assert 'accessibilityIdentifier("scarecrow.settings.models")' in mounted
+    assert "componentClient: any ScarecrowComponentServing" in mac
+    assert "client: componentClient, configured: configuredComponents" in mac
+    assert "ScarecrowModelsView" not in ios
+    assert "case models" not in design
+    assert "ScarecrowMacActionButtonStyle" in mac

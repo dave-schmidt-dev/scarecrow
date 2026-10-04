@@ -64,7 +64,7 @@ def test_post_exit_cleanup_calls_diarize_session(tmp_path: Path) -> None:
     with (
         patch(
             "scarecrow.diarizer.diarize_session",
-            side_effect=lambda *a, **kw: diarize_calls.append(True) or False,
+            side_effect=lambda *_a, **kw: diarize_calls.append(True) or False,
         ),
         patch("scarecrow.summarizer.summarize_session_segments", return_value=None),
     ):
@@ -149,7 +149,7 @@ def test_post_exit_cleanup_keeps_marker_live_during_phase2(tmp_path: Path) -> No
 
     marker_seen_during_pipeline = []
 
-    def _fake_compress(seg):
+    def _fake_compress(root, _wav, progress):
         marker_seen_during_pipeline.append(real_session.active_marker_path.exists())
         return None
 
@@ -160,8 +160,9 @@ def test_post_exit_cleanup_keeps_marker_live_during_phase2(tmp_path: Path) -> No
     app._skip_summary = True
     app._sys_audio_enabled = False
 
-    with patch.object(
-        real_session, "compress_audio_segment", side_effect=_fake_compress
+    with patch(
+        "scarecrow.legacy_summary.pipeline.compress_legacy_audio",
+        side_effect=_fake_compress,
     ):
         app.post_exit_cleanup()
 

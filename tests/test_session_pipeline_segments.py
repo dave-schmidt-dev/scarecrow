@@ -14,9 +14,11 @@ from scarecrow.pipeline import (
     FinalizedArtifact,
     run_finalized_artifact_pipeline,
 )
+from scarecrow.summarizer import render_html_and_pdf_from_disk as real_export
 from scarecrow.summarizer import (
     summarize_session_segments as _real_summarize_session_segments,
 )
+from scarecrow.summary_review import SummaryReviewOutcome
 
 # ---------------------------------------------------------------------------
 # _count_segments (Task 13 regression): a mid-session sys-source switch or
@@ -169,6 +171,7 @@ def test_reprocess_diarizes_all_segments_after_sys_source_switch(
     )
     (session_dir / "audio_seg2.wav").write_bytes(b"RIFF....")
 
+    (session_dir / "summary.md").write_text("Synthetic summary.")
     captured: dict[str, int] = {}
 
     def _fake_diarize(session_dir, n_segments, events, **kwargs):
@@ -181,17 +184,20 @@ def test_reprocess_diarizes_all_segments_after_sys_source_switch(
         patch("scarecrow.diarizer.diarize_session", side_effect=_fake_diarize),
         patch(
             "scarecrow.summarizer.summarize_session_segments",
-            return_value=Path("/tmp/fake-session/summary.md"),
+            return_value=session_dir / "summary.md",
         ),
         patch(
-            "scarecrow.summary_review.prompt_for_summary_review",
-            return_value=(True, False),
+            "scarecrow.summary_review.prompt_for_summary_version_review",
+            side_effect=lambda path, **kw: SummaryReviewOutcome(path, True),
         ),
         patch(
             "scarecrow.task_review.prompt_for_task_review",
             return_value=(None, False),
         ),
-        patch("scarecrow.summarizer.render_html_and_pdf_from_disk", return_value=True),
+        patch(
+            "scarecrow.summarizer.render_html_and_pdf_from_disk",
+            side_effect=lambda root, **kw: kw["summary_path"],
+        ),
     ):
         __main__._cmd_reprocess([str(session_dir)])
 
@@ -249,7 +255,7 @@ def test_reprocess_model_override_multisegment_consistent_output_name(
 
     call_count = 0
 
-    def mock_generate(gguf, sp, uc, ctx, *, llm=None):
+    def mock_generate(gguf, _sp, _uc, _ctx, *, llm=None):
         nonlocal call_count
         call_count += 1
         if call_count <= 2:
@@ -262,21 +268,33 @@ def test_reprocess_model_override_multisegment_consistent_output_name(
     # Drive the real interactive review loop: choose [e]dit, give one round
     # of feedback, then [a]ccept; then answer "y" to the reprocess loop's
     # "Happy with the reviewed summary/tasks?" prompt to stop looping.
+    exports = []
+    transcript_before = (session_dir / "transcript.jsonl").read_bytes()
+
+    def export_current(root, **kwargs):
+        actual = real_export(root, **kwargs)
+        exports.append(actual)
+        return actual
+
     choice_calls = iter(["e", "a"])
     input_calls = iter(["Fix a typo", "", "y"])
 
     with (
         patch("sys.stdin.isatty", return_value=True),
-        patch("builtins.input", side_effect=lambda *a, **k: next(input_calls)),
+        patch("builtins.input", side_effect=lambda *_a, **k: next(input_calls)),
         patch(
-            "scarecrow.summary_review._read_single_key",
-            side_effect=lambda *a, **k: next(choice_calls),
+            "scarecrow.legacy_summary.review._read_single_key",
+            side_effect=lambda *_a, **k: next(choice_calls),
         ),
         patch(
             "scarecrow.task_review.prompt_for_task_review",
             return_value=(None, False),
         ),
         patch("scarecrow.config.PDF_REPORT_ENABLED", False),
+        patch(
+            "scarecrow.summarizer.render_html_and_pdf_from_disk",
+            side_effect=export_current,
+        ),
         patch(
             "scarecrow.summarizer.gguf_discovery._discover_gguf", return_value=fake_gguf
         ),
@@ -293,23 +311,21 @@ def test_reprocess_model_override_multisegment_consistent_output_name(
             [str(session_dir), "--no-diarize", "--model", "gemma-test"]
         )
 
-    # Stage 1 (summarize) + stage 2 (feedback-edit) must both land in the
-    # SAME model-derived file.
-    summary_path = session_dir / "summary_gemma-test.md"
-    assert summary_path.exists(), "summarize/edit did not write summary_gemma-test.md"
-    content = summary_path.read_text(encoding="utf-8")
-    assert "EDITED synthesized summary" in content
-
-    # No split-brain: the unnamespaced default must never be created.
+    original = session_dir / "summary_gemma-test.md"
+    assert original.exists()
+    assert "Original synthesized summary" in original.read_text()
+    assert "EDITED synthesized summary" not in original.read_text()
+    assert (session_dir / "transcript.jsonl").read_bytes() == transcript_before
     assert not (session_dir / "summary.md").exists()
-
-    # Stage 3 (re-render) must have read the SAME file, not a stale/wrong
-    # summary.md — proven by the edited feedback text showing up in the
-    # re-rendered HTML.
-    html_path = session_dir / "summary.html"
-    assert html_path.exists()
-    html_content = html_path.read_text(encoding="utf-8")
-    assert "EDITED synthesized summary" in html_content
+    assert exports and exports[-1].name == "summary_gemma-test.md"
+    assert exports[-1].is_relative_to(session_dir / "legacy_derivatives")
+    assert "EDITED synthesized summary" in exports[-1].read_text()
+    html = exports[-1].parent / "summary.html"
+    assert html.exists() and "EDITED synthesized summary" in html.read_text()
+    original_html = session_dir / "summary.html"
+    assert "Original synthesized summary" in original_html.read_text()
+    assert "EDITED synthesized summary" not in original_html.read_text()
+    assert call_count == 4
 
 
 # ---------------------------------------------------------------------------

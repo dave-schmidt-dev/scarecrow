@@ -100,6 +100,23 @@ class MonitoringMixin:
 
     def _monitor_capture_liveness(self) -> None:
         """Monitor raw/AEC ingress and archive writers while capture is expected."""
+        self._tap_routing.flush_requested()
+        boundary = getattr(self, "_system_boundary", None)
+        if boundary is not None:
+            runtime = self._runtime
+            pending = getattr(self, "_system_close_pending", None)
+            if (
+                boundary.close_requested
+                and runtime is not None
+                and runtime.lifecycle.active is None
+                and (pending is None or pending.done)
+            ):
+                self._system_close_pending = runtime.dispatch_capture_operation(
+                    OperationKind.COMMAND,
+                    lambda _token: self._close_system_boundary(),
+                    metadata={"system_routing_unavailable": True},
+                )
+            boundary.flush_events()
         with self._lock:
             active = self._runtime.lifecycle.active if self._runtime else None
             if (
@@ -282,6 +299,10 @@ class MonitoringMixin:
         return capture
 
     def _make_aec(self, handle):
+        if handle is not None:
+            self._tap_routing.bind_existing(
+                handle, lambda: getattr(self._aec_capture, "_handle", None) is handle
+            )
         return self._aec_factory(
             cfg=self._default_cfg(),
             mic_tap_handle=handle,

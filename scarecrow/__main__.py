@@ -174,6 +174,7 @@ def _summarize_existing_session(
             model=model,
             output_name=output_name,
             backend=backend,
+            legacy=True,
             progress_callback=_print_progress,
         )
     return summarize_session(
@@ -182,6 +183,7 @@ def _summarize_existing_session(
         model=model,
         output_name=output_name,
         backend=backend,
+        legacy=True,
         progress_callback=_print_progress,
     )
 
@@ -221,6 +223,7 @@ def _review_reprocessed_summary(
             obsidian_dir=OBSIDIAN_VAULT_DIR,
             output_name=_output_name_for_model(model),
             backend=backend,
+            legacy=True,
             progress_callback=_print_progress,
         )
 
@@ -252,6 +255,7 @@ def _review_reprocessed_summary(
     result, _any_manual_edit, _any_tasks_rewritten = run_summary_task_review(
         session_dir,
         result,
+        legacy=True,
         regenerate_fn=_regenerate,
         obsidian_dir=OBSIDIAN_VAULT_DIR,
         progress_callback=_print_progress,

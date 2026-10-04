@@ -151,7 +151,9 @@ def _fmt_duration(seconds: int) -> str:
     return f"{h}h {m}m" if h else f"{m} min"
 
 
-def _build_prompt(events: list[dict]) -> tuple[str, str, int]:
+def _build_prompt(
+    events: list[dict], *, frozen_context: str | None = None, task_guidance: str = ""
+) -> tuple[str, str, int]:
     """Build a summary prompt from active transcript semantics only."""
     events = project_annotations(events)
     context_items: list[str] = []
@@ -243,7 +245,15 @@ def _build_prompt(events: list[dict]) -> tuple[str, str, int]:
             '"[Speaker A] proposed X".'
         )
 
-    system_prompt += _permanent_context_block()
+    system_prompt += (
+        _permanent_context_block()
+        if frozen_context is None
+        else "\n\nPermanent context:\n" + frozen_context
+        if frozen_context
+        else ""
+    )
+    if task_guidance:
+        system_prompt += "\n\nTask guidance:\n" + task_guidance
 
     if context_items:
         context_block = "\n\nBackground context provided by the user:\n" + "\n".join(

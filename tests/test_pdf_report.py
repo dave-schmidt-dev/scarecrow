@@ -281,10 +281,7 @@ def test_task_review_rewrite_updates_html(tmp_path: Path) -> None:
 
 
 def test_render_html_and_pdf_from_disk_rerenders_html(tmp_path: Path) -> None:
-    """render_html_and_pdf_from_disk must re-render summary.html from the
-    on-disk summary.md (the shared re-render helper used by app.py phase-2
-    shutdown and scripts/resummarize.py). PDF generation is disabled here so
-    this test focuses only on the HTML refresh contract."""
+    """Export refreshed HTML/PDF beside the actual derivative, preserving originals."""
     import json
 
     from scarecrow.summarizer import render_html_and_pdf_from_disk
@@ -307,26 +304,50 @@ def test_render_html_and_pdf_from_disk_rerenders_html(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    with patch("scarecrow.config.PDF_REPORT_ENABLED", False):
-        ok = render_html_and_pdf_from_disk(tmp_path, obsidian_dir=None)
+    (tmp_path / "summary.html").write_text("Original HTML", encoding="utf-8")
+    (tmp_path / "summary.pdf").write_bytes(b"Original PDF")
+    originals = {
+        name: (tmp_path / name).read_bytes()
+        for name in ("summary.md", "transcript.jsonl", "summary.html", "summary.pdf")
+    }
+    with patch("scarecrow.config.PDF_REPORT_ENABLED", True):
+        exported = render_html_and_pdf_from_disk(tmp_path, obsidian_dir=None)
 
-    assert ok is True
-    html_path = tmp_path / "summary.html"
-    assert html_path.exists(), "summary.html was not re-rendered from disk"
+    assert isinstance(exported, Path) and exported.is_file()
+    assert exported.name == "summary.md"
+    assert exported.parent.parent == tmp_path / "legacy_derivatives"
+    assert exported.resolve().is_relative_to(
+        (tmp_path / "legacy_derivatives").resolve()
+    )
+    html_path = exported.with_suffix(".html")
+    assert html_path.exists(), "summary.html was not re-rendered beside the derivative"
     text = html_path.read_text(encoding="utf-8")
     assert "Reviewed task from disk" in text
-    # The transient print HTML must not linger.
-    assert not (tmp_path / "summary.print.html").exists()
+    pdf_path = exported.with_suffix(".pdf")
+    assert pdf_path.is_file() and pdf_path.read_bytes().startswith(b"%PDF")
+    assert not (exported.parent / "summary.print.html").exists()
+    assert {name: (tmp_path / name).read_bytes() for name in originals} == originals
 
 
 def test_render_html_and_pdf_from_disk_returns_false_without_summary(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """render_html_and_pdf_from_disk must return False when summary.md is missing."""
     from scarecrow.summarizer import render_html_and_pdf_from_disk
 
+    def unexpected(*args, **kwargs):
+        raise AssertionError("missing input must refuse before allocation or rendering")
+
+    monkeypatch.setattr(
+        "scarecrow.legacy_summary.pipeline.derivative_directory", unexpected
+    )
+    monkeypatch.setattr(
+        "scarecrow.legacy_summary.render_html_and_pdf_from_disk", unexpected
+    )
     ok = render_html_and_pdf_from_disk(tmp_path, obsidian_dir=None)
     assert ok is False
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_parse_footer_stats_recovers_render_stats() -> None:

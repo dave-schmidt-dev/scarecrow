@@ -22,6 +22,7 @@ from scarecrow.runtime_protocol import (
 
 from .aec_recovery import AecRecoveryMixin
 from .base import CaptureExecutor
+from .controls import CaptureControlsMixin
 from .devices import DeviceControlMixin
 from .monitoring import MonitoringMixin
 from .postprocessing import PostprocessingMixin
@@ -58,6 +59,13 @@ class HeadlessCaptureExecutor(
     attended recorder.
     """
 
+    # These resource effects belong to the concrete headless owner; the base
+    # adapter deliberately exposes only the presentation control contract.
+    _init_system_boundary = CaptureControlsMixin._init_system_boundary
+    _close_system_boundary = CaptureControlsMixin._close_system_boundary
+    _resume_system_boundary = CaptureControlsMixin._resume_system_boundary
+    _start_controlled_source = CaptureControlsMixin._start_controlled_source
+
     _WARMUP_SECONDS = 10.0
     _CAPTURE_STALE_SECONDS = 2.0
     # Writers get twice the callback deadline so normal queue scheduling and
@@ -70,6 +78,11 @@ class HeadlessCaptureExecutor(
         self,
         *,
         cfg=None,
+        preferences_store=None,
+        app_inventory=None,
+        routing_binding=None,
+        system_provenance=None,
+        strict_system_routing: bool = False,
         transcriber=None,
         sys_audio: bool = True,
         mic_muted: bool = False,
@@ -85,7 +98,12 @@ class HeadlessCaptureExecutor(
         factories: CaptureFactories | None = None,
         monotonic_clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        CaptureExecutor.__init__(self)
+        CaptureExecutor.__init__(
+            self, preferences_store=preferences_store, app_inventory=app_inventory
+        )
+        if routing_binding is not None:
+            self._tap_routing.adapter = routing_binding
+        self._init_system_boundary(system_provenance, strict_system_routing)
         self._cfg = cfg
         self._transcriber = transcriber
         self._sys_audio = bool(sys_audio)
@@ -191,6 +209,7 @@ class HeadlessCaptureExecutor(
 
     def bind_runtime(self, runtime: object) -> None:
         """Attach the typed event owner used for live native/TUI events."""
+        super().bind_runtime(runtime)
         self._runtime = runtime
 
     @property
@@ -243,9 +262,10 @@ class HeadlessCaptureExecutor(
 
     def start(self, payload: Mapping[str, object]) -> object:
         """Open one raw archive plus optional aggregate/AEC sources."""
-        with self._lock:
+        with self._controls_lock, self._lock:
             if self._recording:
                 raise RuntimeError("capture is already active")
+            CaptureControlsMixin._reconcile_startup_gains(self)
             self._mic_device_id = None
             self._discarded = False
             self._post_processing_pending = False
@@ -264,20 +284,33 @@ class HeadlessCaptureExecutor(
                 from scarecrow.aec_capture import FarFrameSinkHolder
 
                 self._far_sink_holder = FarFrameSinkHolder(required=self._sys_audio)
+                self._far_sink_holder.boundary = self._system_boundary
             try:
-                self._audio_recorder.start()
+                CaptureControlsMixin._start_controlled_source(
+                    self, self._audio_recorder, "mic"
+                )
                 self._sys_capture = self._make_system_capture(self._session, handle)
                 if self._sys_capture is not None:
-                    self._sys_capture.start()
+                    if self._system_boundary is not None:
+                        self._system_boundary.bind(
+                            self._sys_capture,
+                            generation=self._capture_generation + 1,
+                            segment=1,
+                            revision=self._preferences_store.snapshot().revision,
+                        )
+                        proof = self._system_boundary.fresh_proof()
+                        if proof is not None:
+                            self._system_boundary.resume(proof)
+                    CaptureControlsMixin._start_controlled_source(
+                        self, self._sys_capture, "sys"
+                    )
                     self._far_sink_holder.target = self._sys_capture.ingest_frames
                 self._mic_tap_handle = None
                 self._aec_capture = self._make_aec(handle)
-                self._aec_capture.start()
+                CaptureControlsMixin._start_controlled_source(
+                    self, self._aec_capture, "aec"
+                )
                 self._batch = self._build_batch()
-                if self._mic_muted:
-                    self._audio_recorder.pause()
-                if self._sys_muted and self._sys_capture is not None:
-                    self._sys_capture.pause()
             except Exception:
                 self._teardown_sources()
                 if self._session is not None:
@@ -430,7 +463,10 @@ class HeadlessCaptureExecutor(
                 continue
             if resource is self._aec_capture:
                 resume(mic=not self._mic_muted, far=not self._sys_muted)
-            else:
+            elif not (
+                (resource is self._audio_recorder and self._mic_muted)
+                or (resource is self._sys_capture and self._sys_muted)
+            ):
                 resume()
         self._runtime_status("Recording")
         return None

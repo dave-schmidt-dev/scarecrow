@@ -1182,6 +1182,11 @@ final class ScarecrowMacTests: XCTestCase {
             inputDevices: [.init(id: 7, name: "USB Mic")], activeInputID: 7))
 
         XCTAssertEqual(model.activeInputLabel, "Active mic: USB Mic")
+        XCTAssertFalse(model.canSwitchInput, "Inventory discovery does not advertise an input mutation")
+        bridge.emit(.init(
+            name: "capabilities", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            capabilities: ["input_devices", "switch_input"]))
         XCTAssertTrue(model.canSwitchInput)
 
         bridge.emitConnection(.disconnected)
@@ -1194,6 +1199,11 @@ final class ScarecrowMacTests: XCTestCase {
         bridge.emitConnection(.connected)
         XCTAssertEqual(model.activeInputLabel, "Active mic: Loading…")
         XCTAssertFalse(model.canSwitchInput)
+        bridge.emit(.init(
+            name: "capabilities", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            capabilities: ["input_devices", "switch_input"]))
+        XCTAssertFalse(model.canSwitchInput, "Negotiation cannot reuse the previous connection's inventory")
 
         bridge.emit(.init(
             name: "input_devices", state: .recording, text: nil, source: nil,

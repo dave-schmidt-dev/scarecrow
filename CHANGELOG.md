@@ -5,7 +5,37 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-10-04
+
 ### Added
+- Native post-session immutable summary admissions, digest-verified recovery and
+  selected generation versions. Summary/task review publishes preserved children;
+  bounded archive version pages expose guarded identities and stale input state.
+  Synthetic validation does not establish real-model or native UI qualification.
+- Canonical scoped voice projection and guarded human assignments at the source checkpoint;
+  shared archive/summary/calibration/rebuild labels, Remember ON by default with
+  admission prevented when global or per-confirmation Remember is OFF
+  and conservative corrected-origin suggestion quarantine.
+- Immutable digest-bound job snapshots and contained synthetic summary-version
+  metadata selection with collision-safe retries and selected-input stale state.
+  Original artifacts remain read-only. Source checkpoint behavior is covered by
+  its accepted automated receipts; final shipment validation, real-model
+  qualification and unverified native/UI workflows remain distinct.
+- Bounded schema 2 human history with changed-field deltas, checkpoint compaction,
+  actual undo bounds and visible byte-budget horizon state. Oversized changes
+  require explicit acknowledgement before saving without undo; machine state
+  revisions retain human history and receipts independently.
+- Native component selection commands with guarded project state and pinned summary job identities across retries and recovery.
+- Mac Models readiness mount with an injected observation client and
+  bounded component list/status transport on the existing runtime coordinator.
+  Configured, asset and loaded runtime evidence stay distinct; capture admission
+  remains independent of probe deadlines and stale responses.
+- Compatibility reader checkpoint for unsupported document and history versions:
+  preserve sidecar bytes, show raw original text and available original summary
+  read-only, disable mutations/corrected export and report corrected search incomplete.
+  Schema 1 reads remain compatible. Schema 2 source checkpoint acceptance and
+  shipment validation are recorded against their exact candidate receipts;
+  installed and live owner behavior remains separate.
 - Searchable recording library with lifecycle filters, transcript and
   summary detail, revisioned wording/notes edits, history/undo and corrected text
   export. Uncertain saves retain drafts until durable receipt reconciliation.
@@ -17,10 +47,41 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
   retries and timeout reconciliation. Capability-confirmed fallback and distinct
   validation/capacity/busy errors preserve truthful read-only and failure states.
 
+### Fixed
+- Keep normal `mac`/`all` checks and commit/publication hooks headless; screen-seizing
+  Mac root XCUI journeys run only through the explicit prerelease milestone gate.
+- Confirm removal before Settings Re-pair or Forget iPhone; Cancel leaves the
+  saved pairing unchanged, and confirmation consumes the requested action once.
+- Describe acknowledged saved app preferences and microphone permission in Audio
+  controls without internal implementation terms or claims of applied filtering.
+- Use exact-label-or-value UI predicates for 512-character reference metadata and validate
+  cleanup of only the fixture's exact nonce preferences suite, accepting an absent
+  domain or a structurally empty plist. Build artifact signatures are verified;
+  trusted-signing runtime execution remains **UNVERIFIED**.
+- Allow the current processing owner to select its completed immutable summary
+  without opening archive editing or releasing the active recording marker early.
+- Bind edit retries and uncertain-save reconciliation to the original request
+  intent; reject conflicting or unprovable mutation reuse.
+- Include archived notes and tasks in frozen summary input and prevent older
+  annotation updates from replacing accepted correction wording.
+- Display the selected digest-verified summary with its stale state; use labeled
+  legacy text only when no version is selected.
+
 ### Changed
+- Dedicated UI qualification stages signed products outside Documents without
+  requiring developer mode to be enabled. Actual Xcode/macOS authorization
+  outcomes remain observable; UI runtime qualification remains pending.
+- Original recording artifacts stay immutable. Repeated legacy summary, review
+  and export operations create contained derived output instead of overwriting
+  original paths. Initial legacy workflows remain available on their supported
+  branch; missing qualification is reported without a false successful result.
+  Export callers must use the returned output location where the accepted API
+  returns a truthy path rather than a boolean.
 - Summary and report artifacts remain labeled original-source snapshots after
   corrections. Active and processing recordings remain read-only.
 - Cleanup protects archived Tasks at proposal and immediately before move, and
   conservatively preserves unreadable correction evidence.
 
-Source candidate passed automated gates; installed/live acceptance remains pending.
+Final shipment validation is pending for the resulting candidate. Accepted
+source checkpoints retain their own exact automated receipts. Installation,
+real-model qualification and live owner acceptance remain separate.

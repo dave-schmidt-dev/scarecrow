@@ -27,6 +27,41 @@ Future fixes in a maintainer checkout must follow these rules:
 - Do not rely on heavily mocked alternate paths to declare a bug fixed.
 - Record temporary mitigations as workarounds until the root cause is actually fixed.
 
+## Recording reader compatibility
+
+Accepted mutations write document schema 2; schema 1 reads remain compatible and
+reads never migrate or rewrite sidecar bytes. Unsupported bounded overlay/history
+versions preserve sidecar bytes and expose original text and available original
+summary read-only, with correction state unavailable. Editing, undo and corrected
+export are disabled; corrected search reports incomplete. Rollback requires the
+compatibility reader baseline or a capable successor. See
+[the compatibility contract](docs/voice-correction-contract.md).
+
+## Component observation interface
+
+Mac Settings mounts the standalone Models view beside Appearance through an
+injected `ScarecrowComponentServing` client. Shared Settings cards, iOS, Voices,
+device navigation and capture controls retain their existing contracts. Without
+an injected runtime observation source, readiness and loaded identity are unknown.
+
+`RuntimeCoordinator(readiness_service=...)` uses the same Task 11.1
+`ReadinessService`. `component_list` reads its four-role rows without probing;
+`component_status` refreshes them on an independent bounded observation lane.
+Payloads accept only `generation` (integer below 2^53) and `deadline` (finite
+positive seconds, at most 30; default 1). Status generations strictly increase;
+list generation must match the current generation, initially zero. Request IDs
+and generations bind responses; expired or superseded requests cannot report
+success. At most four requests and four role probes are outstanding.
+
+Responses serialize the original `ComponentRow` values under `rows`, together
+with `request_id` and `generation`; the Mac decoder validates bounds and identity
+receipts and recomputes freshness using the existing evidence types. Configured,
+asset-observed and runtime-observed identities remain independent. Only a fresh
+explicit loaded runtime receipt establishes loaded identity. These commands do
+not load models, install/download assets, perform inference, change defaults or
+modify daemon protocols. The injected probe must yield; capture never waits for
+its observation or cancellation. Existing bridge handlers remain unchanged.
+
 ## Requirements
 
 - Python 3.12+
@@ -118,7 +153,7 @@ Defaults live in `scarecrow/config.py`. Each of the following can also be overri
 | `SCARECROW_SUMMARIZER_BACKEND` | Summarizer backend — `gguf` (supported) or `mlx` (deprecated/unsupported) | `gguf` |
 | `SCARECROW_PDF_REPORT_ENABLED` | Generate `summary.pdf` on full quit — boolean (`true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`) | `true` |
 | `SCARECROW_AEC_CAPTURE_CORPUS` | Diagnostic opt-in: when AEC is active, additionally write each post-AEC 16 kHz mono frame to a per-session `.logs/aec-corpus/aec-corpus-<timestamp>.wav` for offline echo-cancellation efficacy analysis — boolean (`true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`). Off by default with zero added overhead; the sink writer runs on its own dedicated thread and never blocks or degrades the live AEC/transcription path (a slow or failed write disables only the capture, never the recording). Files are finalized atomically (a `.wav.tmp` is renamed to `.wav` only on clean close) so a crashed session never leaves a partial recording under the final name | `false` |
-| `SCARECROW_PDF_RENDER_TIMEOUT_SECONDS` | Hard timeout (positive float, seconds) for the isolated WeasyPrint render subprocess; on expiry the render is killed, any stale/partial `summary.pdf` removed, and the failure surfaced | `60.0` |
+| `SCARECROW_PDF_RENDER_TIMEOUT_SECONDS` | Hard timeout (positive float, seconds) for the isolated WeasyPrint render subprocess; on expiry the render is killed, incomplete output for that attempt is removed, originals are preserved and failure is surfaced | `60.0` |
 | `SCARECROW_SEGMENT_DURATION_SECONDS` | Auto-segmentation rotation interval, in seconds | `3600` (60 min) |
 | `SCARECROW_SUMMARIZER_GGUF_REPO_ID` | HuggingFace repo ID for the GGUF summarizer model (legacy HF-cache fallback) | `google/gemma-4-26B-A4B-it-qat-q4_0-gguf` |
 | `SCARECROW_SUMMARIZER_GGUF_FILENAME` | GGUF filename resolved from that repo (legacy HF-cache fallback) | `gemma-4-26B_q4_0-it.gguf` |
@@ -147,7 +182,7 @@ sc --sys-only        # system audio only (no mic)
 - `Ctrl+M` or click mic label — mute / unmute mic
 - `Ctrl+Shift+S` or click sys label — mute / unmute system audio
 - `Ctrl+Shift+Q` — quick quit (skip summary, still saves transcript + audio)
-- `Ctrl+Q` — quit (full cleanup + summary)
+- `Ctrl+Q` — quit (full cleanup and supported summary attempt; unavailable output is reported)
 - `Ctrl+Shift+D` — discard session & quit (moves session to `.discarded/`)
 - `Enter` — submit note (or, at startup, start recording)
 
@@ -185,7 +220,7 @@ Scarecrow has three quit modes:
 
 | Shortcut | What happens |
 |---|---|
-| `Ctrl+Q` | Full quit — saves everything, compresses audio, generates summary |
+| `Ctrl+Q` | Full quit — preserves transcript/audio, compresses audio and attempts the supported initial summary path; unavailable qualification is reported |
 | `Ctrl+Shift+Q` | Quick quit — saves transcript + audio, skips summary |
 | `Ctrl+Shift+D` | Discard — moves session to `.discarded/` (confirmation required) |
 
@@ -193,15 +228,44 @@ On quit, Scarecrow prints session metrics (duration, word count, file sizes) to 
 
 Shutdown runs in two phases for a responsive TUI:
 - **Phase 1** (in-TUI, fast): stop microphone, flush final audio batch, close session files
-- **Phase 2** (post-TUI, terminal output): compress WAV→FLAC, speaker diarization (if `/speakers` was used), generate summary, summary/task review, then render `summary.pdf` last from the final reviewed content — a digest PDF (summary, key points, tasks, outcomes, flagged moments — not the full transcript). PDF rendering runs WeasyPrint in an isolated subprocess with a hard timeout (`SCARECROW_PDF_RENDER_TIMEOUT_SECONDS`, default 60s) so a pathological/slow render can't block shutdown or corrupt in-process GLib state; on timeout or a non-zero exit the stale/partial PDF is removed, a warning is logged, and a user-facing line is printed — never fatal. (On Linux the worker also caps address space via `RLIMIT_AS`; on macOS that is a no-op and the timeout+kill is the guard.)
+- **Phase 2** (post-TUI, terminal output): attempt lossless compression, speaker diarization (if `/speakers` was used), supported summary generation and summary/task review, then render the final digest PDF. The legacy compatibility path preserves original WAV and established summary artifacts; repeated processing writes contained derived output and reports its actual location. `PCM_16` and `PCM_24` retain their subtype in FLAC; FLOAT or unsupported audio reports unavailable rather than silently converting or deleting the source. PDF rendering uses an isolated WeasyPrint subprocess with `SCARECROW_PDF_RENDER_TIMEOUT_SECONDS` (default 60s). Timeout or failure removes only incomplete output for that attempt, preserves existing originals and reports the failure. No unavailable summary or export is reported as successful.
 
 If phase 2 is interrupted before it finishes (crash, force-kill, power loss), the session's `.active` marker records which stage it reached; Scarecrow reports this at the next launch so the incomplete work isn't silently lost — run `scarecrow reprocess` against that session directory to finish it (see **Session files** below).
 
 Ctrl+C uses the same cleanup path as Ctrl+Q.
 
+### 2.0 output compatibility
+
+Package **2.0.0** and Mac **0.2.0** identify this source checkpoint; iOS remains
+**0.1.0** and native build numbers remain **1**. Final shipment validation is
+pending for the resulting candidate.
+
+Schema 1 reads preserve their bytes; accepted mutations write schema 2. Edit
+receipt retries must match the exact original request intent. Original recording
+artifacts and completed immutable summary bundles remain unchanged.
+
+Supported initial legacy workflows use original transcript semantics. Repeated
+summary, review and export create contained `legacy_derivatives/legacy-*` output;
+`legacy-provenance.json` records original hashes with `unknown-legacy` provenance,
+`canonical_corrections_applied: false` and `qualified: false`. The accepted
+`run_legacy_export` contract returns the destination/output-name **Path** on success
+and **False** on failure, despite its historical boolean annotation. Callers must
+use that returned address instead of assuming the root filename was updated.
+Qualified re-export uses a preserved child version and is a separate API.
+
+Future native version-list/selection controls, templates/tokenizer inspection,
+optional local services, model acquisition and full Voices workflows remain
+pending. Synthetic receipts do not establish installation, a real model load or
+live owner acceptance.
+
 ### Auto-summarization
 
-When a session ends, Scarecrow generates `summary.md` in the session directory using a local LLM. The summary includes:
+The supported initial configured legacy workflow attempts local summary generation
+from the original transcript. It creates absent original output once; if summary
+artifacts already exist, later generation writes a contained
+`legacy_derivatives/legacy-*` output instead of replacing them. Canonical document
+corrections are not applied by this transitional legacy producer. Its provenance
+remains unknown and unqualified. A successful summary includes:
 - Prose summary of the transcript with `/note` entries woven in naturally
 - `/task` entries listed as a Markdown checklist at the bottom
 - Footer with model name, word counts, token usage, and summarization time
@@ -210,9 +274,14 @@ When a session ends, Scarecrow generates `summary.md` in the session directory u
 
 For names, roles, and spellings that recur across every session, drop them into `prompts/permanent-context.md` (gitignored, opt-in — create it if missing). The file is free-form Markdown and is appended to the summarizer and task-review system prompts, so it carries across sessions without re-typing `/context` each time. Treated like `/context`: never surfaced as standalone content.
 
-A self-contained `summary.html` is also written alongside `summary.md` (rendered by `scarecrow/html_report/`, no extra LLM calls). It presents the same data with a sticky header, click-to-filter participant chips, a timeline-rail minute-by-minute view (collapsible per-minute `<details>`, fallback preview for non-transcript events), standalone `[TASK]` callouts between minute rows, a "Outcomes from this call" closing block for unanchored action items, and a sticky Tasks sidebar with bidirectional cross-links. Open in any browser; nothing external is fetched. `summary.md` remains the source of truth for downstream tooling (task review, summary review, weekly reports, Obsidian sync).
+A self-contained `summary.html` is also written alongside `summary.md` (rendered by `scarecrow/html_report/`, no extra LLM calls). It presents the same data with a sticky header, click-to-filter participant chips, a timeline-rail minute-by-minute view (collapsible per-minute `<details>`, fallback preview for non-transcript events), standalone `[TASK]` callouts between minute rows, a "Outcomes from this call" closing block for unanchored action items, and a sticky Tasks sidebar with bidirectional cross-links. Open in any browser; nothing external is fetched. The returned summary path identifies the output for subsequent review/export; a derived legacy path does not replace the original root `summary.md` or become a qualified selected version.
 
-On full quit, a 2-4 page digest `summary.pdf` is also generated in the session directory (summary, key points, tasks, outcomes, flagged moments — not the full transcript; same dark theme), rendered via WeasyPrint after task review so it reflects the final reviewed Action Items. Config: `PDF_REPORT_ENABLED` (default `True`) in `scarecrow/config.py`, overridable via `SCARECROW_PDF_REPORT_ENABLED` (see Configuration). If PDF rendering fails, Scarecrow logs a warning and continues. Reprocess also regenerates the PDF.
+When supported generation and review succeed, the configured PDF export renders a
+digest from the final returned summary path, alongside its current output rather
+than overwriting an established original PDF. `PDF_REPORT_ENABLED` defaults to
+`True` and can be overridden by `SCARECROW_PDF_REPORT_ENABLED`. Reprocess uses the
+same contained output rules. Rendering failure is reported and preserves originals;
+it does not establish a completed export.
 
 Two summarizer backends are available:
 - **GGUF** (default): llama-cpp-python with Google's Gemma 4 26B-A4B MoE QAT build. Resolved in order: (1) an explicit `SCARECROW_SUMMARIZER_GGUF_REPO_ID`/`_FILENAME` config, resolved from the HuggingFace cache by repo + filename (no snapshot-hash paths); (2) the **standard local-models directory** — `LOCAL_MODELS_DIR/gemma-4-repaired/<SCARECROW_SUMMARIZER_GGUF_STD_FILENAME>`, default `~/models/gemma-4-repaired/gemma-4-26B_q4_0-it-2026-07-15-repaired.gguf` — the primary on-disk source for the repaired build; (3) a case-insensitive glob over the HF cache (`SUMMARIZER_MODEL_PATTERN`), a legacy fallback for other builds. When that legacy fallback glob matches more than one candidate, selection is deterministic: full-precision weights (`bf16`/`f16`/`f32`) are deprioritized so a multi-GB file never wins over a quant, a filename containing `SUMMARIZER_GGUF_FILENAME` is preferred, then ties break alphabetically — and the ambiguity is surfaced to the user on stderr, not just logged. Part of the system-wide standardization on llama.cpp; same model as before, migrated MLX → GGUF.
@@ -220,9 +289,15 @@ Two summarizer backends are available:
 
 Both backends load the model in-process — no server needed. KV-cache sizing is driven by `n_ctx` (auto-computed from transcript length plus `SUMMARIZER_OUTPUT_BUDGET`); the GGUF backend uses llama.cpp's default f16 KV cache, the faithful map of the MLX default (no TurboQuant KV quantization).
 
-If `OBSIDIAN_VAULT_DIR` is set in `scarecrow/config.py` (defaults to `~/Library/Mobile Documents/iCloud~md~obsidian/Documents/Transcriptions Summaries`), summaries are automatically copied into that directory. Set it to `None` (or `SCARECROW_OBSIDIAN_VAULT_DIR` to an empty string / `none`, see Configuration) to disable. **Note:** the default path is inside iCloud Drive, so summaries will sync to the cloud if that vault exists on your machine.
+If `OBSIDIAN_VAULT_DIR` is configured, supported legacy export copies the current
+returned summary output to that destination. An unavailable generation/export does
+not imply a fresh vault copy; the original root filename may still name an older
+snapshot. Set it to `None` (or `SCARECROW_OBSIDIAN_VAULT_DIR` to empty / `none`) to
+disable. The default path is inside iCloud Drive; any configured vault copy may
+sync through the owner's iCloud account. This documentation update does not perform
+or validate a vault transfer.
 
-If the model produces only reasoning with no structured output, the summarizer automatically retries with a forced prefix. If both attempts fail, `summary.md` contains error details and a retry command:
+If the configured legacy model produces only reasoning with no structured output, it retries with a forced prefix. Failed attempts report error details without claiming a completed summary; use the actual returned/error output location. Retry commands preserve established originals and create derived output when necessary:
 ```bash
 scarecrow reprocess --latest              # re-diarize + re-summarize most recent session
 scarecrow reprocess ~/recordings/<dir>    # explicit session directory
@@ -283,8 +358,8 @@ Weekly reports group sessions by day, collapse brief recordings, consolidate act
 items, generate a 1-2 paragraph top-level weekly overview with the local LLM,
 and then list each session with a short 1-2 sentence brief.
 
-On full quit, Scarecrow now opens two terminal review steps after summary
-generation:
+After successful supported CLI/TUI legacy generation, Scarecrow offers two
+terminal review steps on a copied derived summary, preserving the original:
 - summary review: `[a]ccept` the draft, `[e]dit via feedback` (each round
   applies your corrections to the existing summary rather than re-summarizing
   from the transcript — preserves character names, structure, and wording
@@ -297,7 +372,8 @@ generation:
   additions, and removals; task edits are refined by the local model before
   you accept the final list
 
-Review artifacts are persisted in the session directory:
+Review artifacts are persisted in the current contained output directory; an
+established original remains unchanged:
 - `summary.generated.md` — pristine pre-review LLM draft (snapshot once;
   survives all feedback rounds and manual edits)
 - `summary_review.json` — summary review metadata (`status` ∈
@@ -346,9 +422,9 @@ recordings/
     transcript.jsonl     # JSON Lines transcript — one event per line
     diarization_sys.json # speaker diarization sidecar (if /speakers was used)
     embeddings_sys.json  # voice embeddings sidecar written alongside the diarization sidecar (256-float vectors per cluster, ordered by label)
-    summary.md           # LLM-generated session summary (auto-created on shutdown)
+    summary.md           # initial original-source summary, created only when absent
     summary.html         # self-contained HTML report rendered from summary.md
-    summary.pdf          # digest PDF — summary/key points/tasks/outcomes/flagged moments (WeasyPrint; non-fatal on render failure)
+    summary.pdf          # initial digest PDF; established original remains unchanged
     summary.generated.md # raw LLM draft preserved if summary review is used
     summary_review.json  # summary review metadata (if reviewed/canceled)
     task_review.json     # reviewed task list metadata (if reviewed)
@@ -385,7 +461,7 @@ Event types: `session_start`, `session_end`, `recording_start`, `transcript`, `d
 
 ### Long sessions (auto-segmentation)
 
-For sessions longer than 60 minutes, Scarecrow automatically rotates audio files at the boundary without interrupting recording or transcription. Each segment gets its own summary (`summary_seg1.md`, `summary_seg2.md`, …), and a combined `summary.md` is written at shutdown.
+For sessions longer than 60 minutes, Scarecrow automatically rotates audio files at the boundary without interrupting recording or transcription. Supported legacy summarization can produce per-segment summaries (`summary_seg1.md`, `summary_seg2.md`, …) and a combined `summary.md`. Initial absent outputs are created once; repeated processing returns contained derived paths and preserves established originals.
 
 ```
 recordings/
@@ -463,6 +539,41 @@ Use the bounded native gate for the shared foundation:
 python3 scripts/native_mvp_gate.py shared
 python3 tests/test_native_mvp_contract_cloudkit_gate.py
 ```
+
+#### Native Mac checks and milestone UI gate
+
+Routine `mac` and `all` checks run the native unit/render suites without the
+synthetic root XCUI journeys. Commit and publication hooks never run those
+screen-seizing journeys. Run the explicit major-milestone UI gate only when the
+host is available for exclusive UI testing:
+
+```bash
+.venv/bin/python scripts/native_mvp_gate.py mac
+.venv/bin/python scripts/native_mvp_gate.py mac-ui
+```
+
+`mac-ui` requires the exclusive `apple-ui-test-lock` and the project's existing
+Apple Development signing configuration. It does not require developer mode to
+be enabled or change host security settings. Xcode or macOS may still request
+runtime authorization; the finite gate timeout and cleanup preserve the actual
+outcome without treating disabled developer mode as a test failure in advance.
+
+The gate builds in the reusable project cache, verifies the signed fixture,
+runner and shared framework, then copies only those owned products into `$TMPDIR`.
+The generated `.xctestrun` uses Xcode's supported relative `__TESTROOT__` paths,
+so the runner loads its fixture and frameworks from temporary staging instead of
+Documents. Signatures are verified again after copying; no security metadata is
+removed. The staging root must resolve outside the account's Documents directory;
+a redirected `$TMPDIR` is rejected before launch. Staging is deleted on exit.
+No undocumented debugger launch override is used. These checks need host runtime qualification before claiming prompt-free UI.
+
+The fixture uses a synthetic fake bridge, fake permissions, isolated defaults and
+a volatile Keychain store; it performs no live capture or real-model inference.
+Each run requires its exact three case receipts and nonce ownership evidence.
+Cleanup targets only the exact `ScarecrowRootUI.<UUID>` preferences suite and
+accepts an absent domain or a structurally empty plist. Owned process and scratch
+cleanup evidence, `root.xcresult`, `scratch-evidence`, `preferences-ledger.json` and
+`cleanup.json` are retained under `.logs/native-root-ui/<run-id>/`.
 
 ### iOS foreground capture and transcription
 
@@ -594,7 +705,10 @@ open as accent chips rather than system-blue links, and the list uses a tighter
 card inset than the capture surface so a long catalog stays scannable. Mac
 Settings shares one label column across its detail rows, and every control on
 it -- including the text-size choice -- uses the app's own button treatment
-rather than the macOS accent.
+rather than the macOS accent. Re-pair and Forget iPhone ask before removing the
+saved pairing; Cancel leaves it unchanged. Audio controls distinguish saved app
+preferences from unsupported capture filtering and show microphone permission
+alongside level-meter guidance.
 
 The Mac Recordings catalog opens saved Transcript and Summary artifacts inside
 the app with bounded loading and visible failure state. Saved summaries are
@@ -864,7 +978,8 @@ Transcript/Summary detail. Archived wording and Note/Task additions save through
 the revisioned Python document service; failed or uncertain saves retain drafts
 and require reload reconciliation. Change history supports additive undo. Export
 text uses the accepted document corrections. Summary Markdown, HTML, PDF and
-reports remain original-source snapshots and are marked out of date after edits.
+reports from legacy producers remain original-source snapshots. A selected
+immutable summary instead exposes its verified input identity and stale state.
 Active, processing and recovery rows remain read-only. A confirmed hello that
 lacks the `recording_documents` capability permits read-only legacy text only
 when no correction sidecar exists. Disconnected peers, unconfirmed capabilities,
@@ -877,8 +992,11 @@ The bridge commands `recording_edit` and `recording_undo` require
 `expected_revision` and `expected_source_sha256` from the loaded document; an
 existing-entry edit also includes its `expected_digest`. Retry an operation with
 the same `mutation_id` and original preconditions. The store checks persisted
-receipts before revision guards, returning the accepted receipt for an already
-committed mutation rather than applying it again. A timeout is an unknown outcome:
+receipts before revision guards. An edit receipt binds the action, exact edits,
+original guards and explicit history acknowledgement in a request digest. A retry
+returns the accepted receipt only for the same verified intent; conflicting or
+unprovable legacy intent fails closed. Native reconciliation compares that digest
+with the original frozen request before treating an uncertain save as accepted. A timeout is an unknown outcome:
 reread the document and reconcile its receipts before another write. An accepted
 receipt followed by a failed reread still requires reconciliation and retains the
 draft and mutation identity. Retry save reuses the frozen mutation identity,
@@ -893,8 +1011,88 @@ which indicates transient archive admission/backpressure. Show these failures
 explicitly and retain the draft; do not treat them as unsupported capabilities or
 silently export raw text.
 
-The source candidate passed the canonical 206-file Python gate and 254 native
-tests, including synthetic normal/narrow renders. Installed behavior and owner
-acceptance remain separate barriers. Native
+Automated gate receipts must identify the exact accepted source candidate.
+Synthetic normal/narrow renders establish fixture presentation only; installation,
+real model qualification and live owner acceptance remain separate. Native
 synthetic offscreen tests can preserve PNG evidence by setting
 `SCARECROW_RECORDINGS_RENDER_DIR`; otherwise test temporary images are removed.
+
+The integrated human-history source checkpoint writes document schema **2** on accepted
+mutations, keeping one effective correction state, a compacted checkpoint and
+changed-field before/after deltas. At most 100 recent human operations fit inside
+2 MiB of encoded history; the entire sidecar remains capped at 10 MiB. Reads of
+schema 1 remain compatible and never rewrite sidecar bytes. Bounded producer
+state has a separate machine revision and never consumes human undo slots.
+The detail history shows actual retained count, earliest undoable revision and
+older-history/byte-horizon compaction. An oversized individual delta is rejected
+without publication until its nonundoable explanation is explicitly acknowledged;
+acknowledgement saves the current correction as a checkpoint with no undo claim.
+Expired undo targets return unavailable/resync; stale cursors require rereading.
+`tests/test_recording_revision_capacity.py` is runner-registered. Native history
+metadata, pagination and normal/narrow label fixtures require candidate-bound
+semantic/render receipts; final shipment gates must cover the resulting source.
+Installed and live behavior remain separate. Reads do not migrate recordings.
+
+### Canonical voice and job snapshot source checkpoint
+
+The source checkpoint provides one pure recording projection, scoped guarded
+human voice assignments, immutable job snapshots and contained digest-verified
+summary-version metadata selection. See [the callable/wire contract](docs/voice-correction-contract.md#provisional-task-12-callable-contract)
+for exact APIs, producer provenance requirements and representative synthetic
+digests. Selection never regenerates or rewrites original summaries. Unknown
+legacy runs and elapsed-only membership remain unknown. Remember defaults ON in
+the assignment/review APIs; global or explicit per-confirmation OFF prevents
+enrollment. Full Voices native playback, inference and calibration remain pending;
+these source APIs do not establish their UI or real-model qualification.
+### Pinned native summary jobs
+
+The launcher injects `SCARECROW_COMPONENT_PROJECT_ROOT` and project-contained
+`SCARECROW_COMPONENT_STATE_ROOT` (`.state/components`). Component settings never
+scan or download models. `component_settings` refreshes the cached reference;
+`component_select` requires an absolute named GGUF path and `expected_revision`.
+Both use increasing `generation`, a unique request ID and a 0–30 second deadline.
+Optional `verify: true` requires the explicitly injected processing owner; synthetic
+receipts retain `synthetic: true` and do not prove a real model load.
+
+Capture admission records the cached selection without file I/O. Summary admission
+freezes the then-current asset/revision and generation budget before starting the
+existing post-session worker. Its admitted semantic transcript contains all visible
+canonical sidecar notes/tasks as well as corrected source events. Annotation
+update/delete history is resolved before canonical corrections, so older controls
+cannot replay over accepted wording. Later selections affect future jobs. The pipeline
+checkpoint retains the admitted identity for retry/recovery; content validation
+runs on the existing worker before a pinned backend loads. Native summary generation requires a qualified existing owner and a version-2
+checkpoint with a digest-bound immutable admission. The configured native legacy
+default is permitted only when job, admission, admission error and processing owner
+are absent, selection has no asset/receipt/invalidation, and a recovery checkpoint
+is absent or is version 1 without admission. A selected, invalidated or unqualified
+pinned job never silently falls back. Qualified production ownership and actual
+model generation remain separate qualification work. `summary_requests/<id>.admission.json` captures projected
+transcript, context, guidance and settings before worker launch; `<id>.jsonl` records
+actual calls. Completed checkpoint steps carry verified version/manifest/summary
+references, never a raw `summary.md` path. Recovery reuses those bytes and identity.
+
+Summary and task review publish children, with the task mutator receiving only a
+disposable draft and frozen projected transcript. Markdown/HTML/PDF share the same
+input digest. Selection by the current processing owner is authorized by its
+existing processing lease and retains source/input/revision guards; it does not
+permit archive editing of active recordings or clear the active marker early.
+Guard failure preserves a good unselected bundle and the active marker.
+Archive `recording_summary_admit/list/read` use the existing executor: bounded pages,
+revision/input guards and version digests; listing and reading do not run inference.
+Synthetic receipts remain synthetic. Selection uses `recording_summary_select`.
+Native Summary presentation resolves the selected immutable bundle and verifies
+its manifest, summary and input identity, including stale state. It shows an
+explicitly labeled legacy original summary only when no version is selected; an
+unreadable or invalid selected bundle is unavailable rather than silently falling
+back to older root summary text.
+Initial CLI/TUI/reprocess summary workflows remain available on their supported
+legacy branch. Repeated summary, review and export operations preserve established
+originals and create contained derived output; callers use the accepted returned
+location rather than assuming the original root filename was replaced. Original
+legacy output, derived legacy output, and a qualified selected immutable version
+are distinct. A legacy result without qualification remains explicitly unqualified;
+an unsupported branch reports unavailable without claiming success. Exact export
+return type and output containment are defined by the accepted compatibility
+implementation. Swift version selection transport, real-model qualification and
+future features remain separate acceptance work.

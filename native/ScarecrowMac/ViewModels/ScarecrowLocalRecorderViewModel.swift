@@ -123,6 +123,25 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public var decisionText = ""
     @Published public var summaryRevisionInstructions = ""
 
+    @Published public var showsAudioControls = false
+    @Published public internal(set) var captureSnapshot: ScarecrowCaptureSnapshot?
+    @Published public internal(set) var captureIntent = ScarecrowCapturePreferenceEdit()
+    @Published public internal(set) var pendingInputID: Int?
+    @Published public internal(set) var pendingMicMute: Bool?
+    @Published public internal(set) var pendingSystemMute: Bool?
+    @Published public internal(set) var captureNotice: String?
+    var captureEpoch = 0
+    var audioIntentRevision = 0
+    var audioIntentTokens: [String: Int] = [:]
+    var captureRequest: CaptureRequest?
+    var pendingCaptureRead = false
+    var queuedCaptureEdit: ScarecrowCapturePreferenceEdit?
+    var captureRefreshRequired = false
+    var captureSeenRequestIDs: [String] = []
+    var captureGenerationFloor: Int?
+    var capturePreferenceRevisionFloor: Int?
+    var captureInventoryRevisionFloor: Int?
+
     let bridge: any ScarecrowBridgeServing
     let microphonePermission: any ScarecrowMacMicrophonePermissionProviding
 

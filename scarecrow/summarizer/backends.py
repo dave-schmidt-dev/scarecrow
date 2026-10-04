@@ -4,14 +4,154 @@ from __future__ import annotations
 
 import hashlib
 import os
+from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from scarecrow import config
+from scarecrow.components.assets import Asset, LoadReceipt, inspect_asset
+from scarecrow.components.gguf_metadata import GGUFMetadata
+from scarecrow.components.settings_store import Selection
 
 from . import gguf_discovery
-from .events import _estimate_tokens
+from .events import _estimate_tokens, bind_token_heuristics
 from .footer import log
 from .gguf_discovery import _MODEL_PATTERNS, _model_name_from_gguf
+from .requests import journaled_completion
+
+
+@dataclass(frozen=True)
+class GenerationSettings:
+    """Generation values copied at job admission, including retry sampling."""
+
+    output_budget: int
+    temperature: float = 0.3
+    retry_temperature: float = 0.1
+    repeat_penalty: float = 1.1
+    top_k: int = 40
+    top_p: float = 0.95
+    chars_per_token: int = 4
+
+    def __post_init__(self):
+        if type(self.output_budget) is not int or not 0 < self.output_budget <= 524288:
+            raise ValueError("Invalid output budget")
+        if (
+            type(self.chars_per_token) is not int
+            or not 0 < self.chars_per_token <= 1024
+        ):
+            raise ValueError("Invalid chars-per-token")
+        import math
+
+        for value in (
+            self.temperature,
+            self.retry_temperature,
+            self.repeat_penalty,
+            self.top_p,
+        ):
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise ValueError("Invalid sampling value")
+        if (
+            not 0 <= self.temperature <= 2
+            or not 0 <= self.retry_temperature <= 2
+            or not 0 < self.repeat_penalty <= 2
+            or not 0 < self.top_p <= 1
+            or type(self.top_k) is not int
+            or not 0 <= self.top_k <= 1000
+        ):
+            raise ValueError("Invalid sampling bounds")
+
+
+@dataclass(frozen=True)
+class SummaryJob:
+    """Immutable selection and generation identity for one processing job."""
+
+    selection: Selection
+    generation: GenerationSettings
+
+    def to_payload(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_payload(cls, payload: dict) -> SummaryJob:
+        """Restore only bounded persisted identities; validate content on worker."""
+        import json
+
+        if len(json.dumps(payload, allow_nan=False).encode()) > 65536:
+            raise ValueError("Job snapshot exceeds capacity")
+        if set(payload) != {"selection", "generation"}:
+            raise ValueError("Invalid job snapshot")
+        fields = dict(payload["selection"])
+        asset = fields.get("asset")
+        if asset is not None:
+            asset = dict(asset)
+            asset["metadata"] = GGUFMetadata(**asset["metadata"])
+            fields["asset"] = Asset(**asset)
+        if fields.get("receipt") is not None:
+            fields["receipt"] = LoadReceipt(**fields["receipt"])
+        selection = Selection(**fields)
+        if (
+            type(selection.revision) is not int
+            or not 0 <= selection.revision < 2**53
+            or type(selection.invalidated) is not bool
+            or selection.invalidated
+            or selection.asset is None
+        ):
+            raise ValueError("Invalid job selection")
+        asset = selection.asset
+        if (
+            not Path(asset.path).is_absolute()
+            or len(asset.path.encode()) > 4096
+            or type(asset.size) is not int
+            or not 0 < asset.size <= 64 * 1024**3
+            or len(asset.sha256) != 64
+            or any(c not in "0123456789abcdef" for c in asset.sha256)
+        ):
+            raise ValueError("Invalid job asset")
+        receipt = selection.receipt
+        if receipt and (
+            receipt.asset_sha256 != asset.sha256
+            or not receipt.owner_id
+            or not receipt.runtime
+            or type(receipt.synthetic) is not bool
+        ):
+            raise ValueError("Invalid job receipt")
+        return cls(selection, GenerationSettings(**payload["generation"]))
+
+
+def validate_summary_job(job: SummaryJob, progress: Callable = lambda _: None) -> None:
+    """Validate pinned content on the existing processing worker, before output."""
+    asset = job.selection.asset
+    if asset is None or job.selection.invalidated:
+        raise ValueError("Pinned selection is unavailable")
+    progress("Validating admitted asset identity")
+    if inspect_asset(asset.path, progress=progress) != asset:
+        raise ValueError("Admitted asset changed")
+
+
+_summary_job: ContextVar[tuple | None] = ContextVar(
+    "scarecrow_summary_job", default=None
+)
+
+
+@contextmanager
+def bind_summary_job(
+    job: SummaryJob | None, *, progress: Callable = lambda _: None, owner=None
+):
+    """Bind an existing owner on this worker without changing shared config."""
+    token = _summary_job.set((job, progress, owner) if job is not None else None)
+    try:
+        values = (
+            (job.generation.chars_per_token, job.generation.output_budget)
+            if job is not None
+            else None
+        )
+        with bind_token_heuristics(values):
+            yield
+    finally:
+        _summary_job.reset(token)
+
 
 # ---------------------------------------------------------------------------
 # Output cleanup
@@ -84,26 +224,31 @@ def _generate(
     ctx_size: int,
     *,
     llm=None,
+    generation: GenerationSettings | None = None,
 ) -> tuple[str, int]:
     """Generate a chat completion. Loads model if *llm* is not provided.
 
     Returns (generated_text, total_tokens).
     """
+    generation = generation or GenerationSettings(config.SUMMARIZER_OUTPUT_BUDGET)
     owns_llm = llm is None
     if owns_llm:
         llm = _load_model(gguf_path, ctx_size)
     try:
         # Chat completion — works for all models via embedded chat template.
-        response = llm.create_chat_completion(
+        response = journaled_completion(
+            llm,
+            asset_path=gguf_path,
+            ctx_size=ctx_size,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
             ],
-            max_tokens=config.SUMMARIZER_OUTPUT_BUDGET,
-            temperature=0.3,
-            repeat_penalty=1.1,
-            top_k=40,
-            top_p=0.95,
+            max_tokens=generation.output_budget,
+            temperature=generation.temperature,
+            repeat_penalty=generation.repeat_penalty,
+            top_k=generation.top_k,
+            top_p=generation.top_p,
         )
         raw_text = response["choices"][0]["message"]["content"]
         log.debug("Raw model output: %s", _redacted_digest(raw_text))
@@ -120,17 +265,20 @@ def _generate(
         # chat template handles token wrapping).
         log.warning("Chat completion produced no summary; retrying with forced prefix")
         prefix = "## Summary\n\n"
-        response2 = llm.create_chat_completion(
+        response2 = journaled_completion(
+            llm,
+            asset_path=gguf_path,
+            ctx_size=ctx_size,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
                 {"role": "assistant", "content": prefix},
             ],
-            max_tokens=config.SUMMARIZER_OUTPUT_BUDGET,
-            temperature=0.1,
-            repeat_penalty=1.1,
-            top_k=40,
-            top_p=0.95,
+            max_tokens=generation.output_budget,
+            temperature=generation.retry_temperature,
+            repeat_penalty=generation.repeat_penalty,
+            top_k=generation.top_k,
+            top_p=generation.top_p,
         )
         raw_text2 = response2["choices"][0]["message"]["content"]
         log.debug("Retry raw output: %s", _redacted_digest(raw_text2))
@@ -150,7 +298,13 @@ def _generate(
 class _GgufBackend:
     """GGUF-based summarizer backend using llama-cpp-python."""
 
-    def __init__(self, gguf_path: Path, ctx_size: int) -> None:
+    def __init__(
+        self,
+        gguf_path: Path,
+        ctx_size: int,
+        generation: GenerationSettings | None = None,
+    ) -> None:
+        self._generation = generation
         self._gguf_path = gguf_path
         self._ctx_size = ctx_size
         self._llm = None
@@ -167,12 +321,11 @@ class _GgufBackend:
         self._llm = _load_model(self._gguf_path, self._ctx_size)
 
     def generate(self, system_prompt: str, user_content: str) -> tuple[str, int]:
+        kwargs = {"llm": self._llm}
+        if self._generation is not None:
+            kwargs["generation"] = self._generation
         return _generate(
-            self._gguf_path,
-            system_prompt,
-            user_content,
-            self._ctx_size,
-            llm=self._llm,
+            self._gguf_path, system_prompt, user_content, self._ctx_size, **kwargs
         )
 
     def close(self) -> None:
@@ -333,18 +486,17 @@ _REASONING_ONLY_PLACEHOLDER = (
 
 def _write_error_summary(
     session_dir: Path, error_msg: str, output_name: str = "summary.md"
-) -> Path:
-    summary_path = session_dir / output_name
-    content = (
-        f"# Summary (failed)\n\n"
-        f"Auto-summarization failed: {error_msg}\n\n"
-        f"To retry:\n\n"
-        f"```\n"
-        f"python3 scripts/resummarize.py {session_dir}\n"
-        f"```\n"
+) -> None:
+    """Report a closed failure without creating or replacing protected output."""
+    log.warning(
+        "Summary failed: generation_failed digest=%s", _redacted_digest(error_msg)
     )
-    summary_path.write_text(content, encoding="utf-8")
-    return summary_path
+    return None
+
+
+def current_summary_binding():
+    """Return the calling worker's explicit frozen job and existing owner."""
+    return _summary_job.get()
 
 
 # ---------------------------------------------------------------------------
@@ -357,6 +509,9 @@ def _create_backend(
     *,
     model: str | None = None,
     ctx_size: int | None = None,
+    job: SummaryJob | None = None,
+    progress: Callable = lambda _: None,
+    owner=None,
 ) -> _GgufBackend | _MlxBackend:
     """Create a summarizer backend.
 
@@ -369,6 +524,24 @@ def _create_backend(
         ValueError: If backend/model combination is invalid.
         FileNotFoundError: If GGUF model not found in HuggingFace cache.
     """
+    bound = _summary_job.get()
+    if job is None and bound is not None:
+        job, progress, owner = bound
+    if job is not None:
+        if backend_name not in (None, "gguf") or model is not None:
+            raise ValueError("Pinned jobs cannot override backend/model")
+        asset = job.selection.asset
+        if asset is None or job.selection.invalidated:
+            raise ValueError("Pinned selection is unavailable")
+        if type(ctx_size) is not int or not 0 < ctx_size <= 524288:
+            raise ValueError("Invalid context size")
+        validate_summary_job(job, progress)
+        # A synthetic owner is injected only by qualification fixtures. The
+        # canonical pipeline still owns load/generate/close and their lifetime.
+        factory = getattr(owner, "create_backend", None)
+        if callable(factory):
+            return factory(job, ctx_size)
+        return _GgufBackend(Path(asset.path), ctx_size, job.generation)
     backend_name = backend_name or config.SUMMARIZER_BACKEND
 
     if backend_name == "mlx":

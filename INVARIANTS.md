@@ -83,3 +83,52 @@ threshold: 3
 rationale: Original recording captures, timestamps, and model transcripts must never be overwritten, destructively edited, or lost during human correction. Edit history and reversals are append-only and conflict-checked against source revisions. Added 2026-10-01 (connected native library and durable corrections).
 
 Archive shutdown fences prepared sidecar publications under the same lock as atomic rename. `RecordingDocumentStore.close()` returns `false` when a publication syscall already owns that lock and cannot be drained within 0.1 seconds; this is an explicit unknown outcome, never a cancellation receipt. The runtime reports that condition and the finite worker-drain deadline. Clients reconcile the original mutation ID through persisted receipts after reconnecting. Gate regressions: `tests/test_recording_document.py::test_shutdown_fences_prepared_write_before_atomic_publish` and `tests/test_recording_document.py::test_shutdown_reports_already_publishing_outcome_as_unknown`.
+
+### Component observation interface (provisional Task 11.2)
+
+The coordinator uses the injected Task 11.1 ReadinessService and original four-role
+ComponentRow/Observation/Evidence/Identity values. Configuration and asset evidence
+cannot establish loaded identity; missing runtime receipts remain unknown. List
+commands never probe; status requests bind request ID, increasing generation and
+finite deadline (maximum 30 seconds). Late, stale, malformed or timed-out requests
+cannot acquire capture admission or publish a successful observation response.
+The observation lane bounds pending commands to four and the service bounds probes
+to one per role. Mac Models mounts beside Appearance using an injected client;
+shared Settings cards, iOS and daemon protocols remain unchanged. This interface
+adds no inference, discovery, download or default selection. INV-11 and all original
+artifact immutability obligations remain in force.
+
+Gate: tests/test_native_runtime_components.py (synthetic service and Swift decoder).
+
+## Component job admission
+
+- Named asset selection is persisted only beneath the injected project state root.
+- Capture/event-loop admission reads cached immutable references and never hashes a model.
+- A selected summary job pins its asset hash, settings revision, output budget and sampling before worker launch; retry/recovery retains that identity.
+- The existing capture coordinator and post-session worker remain the sole lifecycle and processing owners. Settings command I/O does not acquire the capture lane.
+- Synthetic receipts remain synthetic; selection and metadata do not claim actual load.
+
+## Immutable summary pipeline admission (Task 13.2 Python)
+
+Native worker admission freezes the canonical projected transcript, explicit context,
+guidance, qualified existing owner job and settings before worker launch. Version-2
+checkpoints bind immutable admission and verified bundle identities across recovery.
+Original summary/audio/transcript and parent bundles remain byte-identical. Review
+and task changes publish human child versions; the existing task mutator receives a
+disposable draft and frozen projection. Guard rejection leaves the recording protected
+and any complete bundle unselected. Archive reads are bounded, digest-bound and do
+not infer. No synthetic receipt qualifies a real model or operational activation.
+Processing-owner selection requires the current lease plus unchanged source,
+input and revision identity. Archive editing stays disabled during processing;
+selection never clears recording ownership early. Edit receipts and native
+reconciliation bind exact request intent, including action, guards, edits and
+explicit acknowledgement; conflicting or unprovable retries fail closed. Admitted
+semantic events contain all visible canonical additions and resolved annotation
+state, so raw historical controls cannot overwrite effective corrections. Native
+summary presentation verifies the selected immutable bundle and its stale state;
+legacy root text is available only when no version is selected.
+
+Gate: tests/test_summary_pipeline_consumers.py, tests/test_summary_projection.py,
+tests/test_native_summary_versions.py, tests/test_recording_projection_parity.py,
+plus the runner-registered tests/test_release_blockers.py and executed native
+ScarecrowShipmentBlockerTests class after the exact remediation is integrated.

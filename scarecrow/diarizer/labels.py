@@ -103,6 +103,13 @@ def label_events(
     override the position-order fallback derived from the /sp note.
     """
     events = project_annotations(events)
+    from scarecrow.recording_voice_assignments import consumer_projection
+
+    projection = consumer_projection(session_dir)
+    if projection is not None:
+        from scarecrow.recording_document_projection import project_events
+
+        return project_events(events, projection)
     diar = _load_diarization(session_dir, segment)
     if diar is None:
         return events
@@ -143,6 +150,10 @@ def label_events(
         event = dict(event)  # shallow copy
 
         if event.get("type") != "transcript":
+            labeled.append(event)
+            continue
+
+        if event.get("_human_voice_override"):
             labeled.append(event)
             continue
 
@@ -188,6 +199,18 @@ def extract_speaker_samples(
 
     Returns an empty dict if no diarization sidecars exist.
     """
+    from scarecrow.recording_voice_assignments import consumer_projection
+
+    projection = consumer_projection(session_dir)
+    if projection is not None:
+        from scarecrow.recording_document_projection import project_events
+
+        events = [
+            e
+            for e in project_events(events, projection)
+            if e.get("membership_proven") is True
+        ]
+
     cluster_total_duration: dict[str, float] = {}
     cluster_segments: dict[str, list[tuple[float, float, int]]] = {}
     diar_channel: str | None = None

@@ -97,6 +97,23 @@ def collect_labeled_embeddings(
                     emb_sidecar = _load_emb_sidecar(child, channel, seg)
                     if emb_sidecar is None:
                         continue
+                    from scarecrow.recording_document_projection import scope_key
+                    from scarecrow.recording_voice_assignments import (
+                        consumer_projection,
+                        segment_mapping,
+                    )
+
+                    canonical = segment_mapping(
+                        child, seg, channel, emb_sidecar.get("run_id")
+                    )
+                    projection = consumer_projection(child)
+                    key = scope_key(emb_sidecar.get("run_id"), seg, channel, label)
+                    decision = (
+                        (projection or {}).get("effective_mapping", {}).get(key, {})
+                    )
+                    if decision.get("remember") is False:
+                        continue
+                    effective_name = canonical.get(label, name)
                     labels_list = emb_sidecar.get("labels", [])
                     embeddings_list = emb_sidecar.get("embeddings", [])
                     try:
@@ -115,7 +132,7 @@ def collect_labeled_embeddings(
                             label,
                         )
                         continue
-                    labeled.append((session_name, channel, seg, name, emb))
+                    labeled.append((session_name, channel, seg, effective_name, emb))
                     break  # Found valid embedding on this channel — move on.
 
     return labeled, n_scanned

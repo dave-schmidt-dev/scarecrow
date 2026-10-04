@@ -8,6 +8,8 @@ import threading
 from collections.abc import Mapping
 
 from scarecrow.runtime_protocol import (
+    ARCHIVE_COMMANDS,
+    VOICE_CLIP_COMMANDS,
     CommandName,
     EventName,
     RuntimeEvent,
@@ -22,6 +24,8 @@ from .framing import (
 )
 from .logging_setup import log
 from .writer import _SocketWriter
+
+_UNBOUND_WRITER = object()
 
 
 class ConnectionMixin:
@@ -73,6 +77,8 @@ class ConnectionMixin:
         conn.settimeout(self.handshake_timeout)
         reader = conn.makefile("rb")
         writer = _SocketWriter(conn, capacity=self.outbound_capacity)
+        create_clip_owner = getattr(self.runtime, "create_voice_clip_owner", None)
+        clip_owner = create_clip_owner() if callable(create_clip_owner) else None
         try:
             with self._shutdown_condition:
                 if self._stop.is_set():
@@ -95,9 +101,13 @@ class ConnectionMixin:
                 "type": "hello_ack",
                 "capabilities": [
                     "commands",
+                    "component_settings_v1",
                     "events",
                     "decisions",
                     "audio_controls",
+                    "capture_snapshot",
+                    "capture_preferences",
+                    "capture_inventory",
                     "input_devices",
                     "processing_recovery",
                     "meters",
@@ -105,6 +115,9 @@ class ConnectionMixin:
                     "quick_stop",
                     "speaker_recall",
                     "recording_documents",
+                    "recording_voices_v1",
+                    "recording_snapshot_v1",
+                    "voice_clip_transport_v1",
                     "recording_search",
                 ],
             }
@@ -125,7 +138,7 @@ class ConnectionMixin:
                     break
                 if frame is None:
                     break
-                if not self._handle_frame(frame):
+                if not self._handle_frame(frame, voice_clip_owner=clip_owner):
                     break
         except (BridgeProtocolError, OSError) as exc:
             self._safe_send(
@@ -137,6 +150,8 @@ class ConnectionMixin:
                 }
             )
         finally:
+            if clip_owner is not None:
+                self.runtime.release_voice_clip_owner(clip_owner)
             with contextlib.suppress(OSError):
                 reader.close()
             writer.close()
@@ -156,7 +171,9 @@ class ConnectionMixin:
             raise BridgeProtocolError("unterminated frame")
         return decode_frame(line, max_bytes=self.max_frame_bytes)
 
-    def _handle_frame(self, frame: Mapping[str, object]) -> bool:
+    def _handle_frame(
+        self, frame: Mapping[str, object], *, voice_clip_owner=None
+    ) -> bool:
         frame_type = frame.get("type", frame.get("kind"))
         if frame_type in {"ping", "heartbeat"}:
             request_id = frame.get("request_id", frame.get("id"))
@@ -172,14 +189,12 @@ class ConnectionMixin:
             return True
         if frame_type in {"command", "request"}:
             command = frame.get("command", frame.get("name"))
-            archive_command_names = {
-                CommandName.RECORDING_DOCUMENT.value,
-                CommandName.RECORDING_READ.value,
-                CommandName.RECORDING_EDIT.value,
-                CommandName.RECORDING_UNDO.value,
-                CommandName.RECORDING_SEARCH.value,
-            }
-            if self._stop_finalizing.is_set() and command not in archive_command_names:
+            archive_command_names = {name.value for name in ARCHIVE_COMMANDS}
+            if (
+                self._stop_finalizing.is_set()
+                and command not in archive_command_names
+                and command not in VOICE_CLIP_COMMANDS
+            ):
                 self._send_stop_busy(frame)
                 return True
             if command in {
@@ -196,14 +211,31 @@ class ConnectionMixin:
                         daemon=True,
                     ).start()
                 return True
+            if command in VOICE_CLIP_COMMANDS:
+                with self._shutdown_condition:
+                    writer = self._writer
+                self.runtime.dispatch_operation(
+                    frame,
+                    voice_clip_owner=voice_clip_owner,
+                    on_complete=lambda outcome: self._send_operation_outcome(
+                        outcome, writer
+                    ),
+                )
+                return True
             dispatch_operation = getattr(self.runtime, "dispatch_operation", None)
             if callable(dispatch_operation) and command not in {
                 CommandName.STATUS.value,
                 CommandName.HEARTBEAT.value,
             }:
+                # Bind before dispatch: completion can be inline or arrive
+                # after this connection has been replaced.
+                with self._shutdown_condition:
+                    writer = self._writer
                 dispatch_operation(
                     frame,
-                    on_complete=lambda outcome: self._send_operation_outcome(outcome),
+                    on_complete=lambda outcome: self._send_operation_outcome(
+                        outcome, writer
+                    ),
                 )
             else:
                 response = self.runtime.dispatch(frame)
@@ -269,19 +301,24 @@ class ConnectionMixin:
             }
         )
 
-    def _send_operation_outcome(self, outcome) -> None:
-        """Queue one asynchronous lifecycle response without blocking reader I/O."""
-        archive_names = {
-            CommandName.RECORDING_DOCUMENT.value,
-            CommandName.RECORDING_READ.value,
-            CommandName.RECORDING_EDIT.value,
-            CommandName.RECORDING_UNDO.value,
-            CommandName.RECORDING_SEARCH.value,
-        }
+    def _send_operation_outcome(self, outcome, writer=_UNBOUND_WRITER) -> None:
+        """Publish to the captured writer; retain legacy direct-callback support.
+
+        Explicit None stays unbound and cannot route a late result to a newly
+        connected writer. Bridge admissions always pass their captured writer.
+        """
+        if writer is _UNBOUND_WRITER:
+            with self._shutdown_condition:
+                writer = self._writer
+        archive_names = {name.value for name in ARCHIVE_COMMANDS}
         response = getattr(outcome, "response", None)
         if response is not None and hasattr(response, "to_message"):
-            is_archive = getattr(response, "command", "") in archive_names
-            self._safe_send(
+            is_archive = (
+                getattr(response, "command", "") in archive_names
+                or getattr(response, "command", "") in VOICE_CLIP_COMMANDS
+            )
+            self._send_to_writer(
+                writer,
                 {"protocol": BRIDGE_PROTOCOL, **response.to_message()},
                 is_archive=is_archive,
             )
@@ -292,7 +329,8 @@ class ConnectionMixin:
                 self._stop.set()
             return
         cmd = getattr(getattr(outcome, "kind", None), "value", "")
-        self._safe_send(
+        self._send_to_writer(
+            writer,
             {
                 "protocol": BRIDGE_PROTOCOL,
                 "version": self._version or BRIDGE_VERSION,
@@ -354,6 +392,16 @@ class ConnectionMixin:
     ) -> bool:
         with self._shutdown_condition:
             writer = self._writer
+        return self._send_to_writer(writer, message, is_archive=is_archive)
+
+    def _send_to_writer(
+        self,
+        writer: _SocketWriter | None,
+        message: Mapping[str, object],
+        *,
+        is_archive: bool = False,
+    ) -> bool:
+        """Keep response, overload fallback and failure shutdown on one writer."""
         if writer is None:
             return False
         sent = writer.send(message, is_archive=is_archive)
@@ -364,6 +412,9 @@ class ConnectionMixin:
             if not is_ok or cmd in {
                 CommandName.RECORDING_EDIT.value,
                 CommandName.RECORDING_UNDO.value,
+                CommandName.RECORDING_VOICE_ASSIGN.value,
+                CommandName.RECORDING_SUMMARY_SELECT.value,
+                CommandName.RECORDING_SUMMARY_ADMIT.value,
             }:
                 sent = writer.send(message, is_archive_control=True)
             else:

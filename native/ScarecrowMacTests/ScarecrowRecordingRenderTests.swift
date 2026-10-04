@@ -75,12 +75,139 @@ final class ScarecrowRecordingRenderTests: XCTestCase {
                    width: 380, to: directory.appendingPathComponent("retained-draft-editing-380.png"))
     }
 
-    private func render<V: View>(_ view: V, width: Int, to url: URL) throws {
+    func testSummaryProvenanceAndBodyIdentityAtNormalAndNarrowWidths() async throws {
+        let supplied = ProcessInfo.processInfo.environment["SCARECROW_RECORDINGS_RENDER_DIR"]
+        let directory = supplied.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.temporaryDirectory.appendingPathComponent("scarecrow-summary-render-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { if supplied == nil { try? FileManager.default.removeItem(at: directory) } }
+        let row = ScarecrowRecordingDetailTests.row()
+        let current = "Selected verified summary · current input"
+        let stale = "Selected verified summary · out of date after transcript changes"
+        let legacy = "Legacy original-source snapshot · unknown provenance"
+        let markers = ["Current fixture body", "Stale fixture body", "Legacy fixture body"]
+        let fixtures: [(name: String, body: String?, version: String?, stale: Bool, disclosure: String)] = [
+            ("selected-current", markers[0], "synthetic-current-version", false, current),
+            ("selected-stale", markers[1], "synthetic-stale-version", true, stale),
+            ("legacy", markers[2], nil, false, legacy),
+            ("missing", nil, nil, false, "No summary is available. The transcript remains available.")
+        ]
+        for fixture in fixtures {
+            let markdown = fixture.body.map { "# Synthetic summary\n\n\($0)" }
+            let document = ScarecrowRecordingDocument(sessionID: row.canonicalDirectoryName,
+                sourceSHA256: String(repeating: "a", count: 64), revision: 1,
+                entries: [ScarecrowRecordingDetailTests.entry("Synthetic transcript remains available")],
+                summaryText: markdown, inputDigest: String(repeating: "b", count: 64),
+                selectedSummaryVersionID: fixture.version,
+                selectedSummaryInputDigest: fixture.version.map { _ in String(repeating: fixture.stale ? "c" : "b", count: 64) },
+                selectedSummaryStale: fixture.stale)
+            // The injected factory never creates the production bridge or reads a recording directory.
+            let detail = ScarecrowRecordingDetailTests.model(document)
+            await detail.select(row)
+            detail.selectedTab = "Summary"
+            XCTAssertFalse(detail.isLoading)
+            XCTAssertNil(detail.errorMessage)
+            XCTAssertEqual(detail.document?.summaryText, markdown)
+            XCTAssertEqual(detail.document?.selectedSummaryVersionID, fixture.version)
+            XCTAssertEqual(detail.document?.selectedSummaryStale, fixture.stale)
+            XCTAssertEqual(detail.document?.entries.first?.text, "Synthetic transcript remains available")
+            XCTAssertTrue(detail.canEdit)
+            XCTAssertTrue(detail.canExport)
+            XCTAssertNil(detail.sourceSummary)
+            let expected = [fixture.disclosure] + (fixture.body.map { [$0] } ?? [])
+            let absent = markers.filter { $0 != fixture.body } +
+                (fixture.version == nil ? [current, stale] : [legacy, fixture.stale ? current : stale]) +
+                (fixture.body == nil ? [legacy] : [])
+            for width in [380, 900] {
+                try render(ScarecrowRecordingDetailView(detail: detail, back: {}, recover: { _ in }),
+                    width: width, to: directory.appendingPathComponent("summary-\(fixture.name)-\(width).png"),
+                    expectedText: expected, absentText: absent)
+            }
+        }
+        let failure = "Synthetic corrupt summary metadata"
+        let errorDetail = ScarecrowRecordingDetailViewModel(
+            load: { _ in throw ScarecrowBridgeClientError.commandFailed(failure, code: "document_validation") },
+            edit: { _, _, _, _, _ in throw ScarecrowBridgeClientError.unavailable("Synthetic edit must remain guarded") },
+            undo: { _, _, _ in throw ScarecrowBridgeClientError.unavailable("Synthetic undo must remain guarded") })
+        await errorDetail.select(row)
+        errorDetail.selectedTab = "Summary"
+        XCTAssertFalse(errorDetail.isLoading)
+        XCTAssertEqual(errorDetail.errorMessage, failure)
+        XCTAssertNil(errorDetail.document)
+        XCTAssertNil(errorDetail.sourceSummary)
+        XCTAssertFalse(errorDetail.canEdit)
+        XCTAssertFalse(errorDetail.canExport)
+        XCTAssertFalse(errorDetail.canUndo)
+        for width in [380, 900] {
+            try render(ScarecrowRecordingDetailView(detail: errorDetail, back: {}, recover: { _ in }),
+                width: width, to: directory.appendingPathComponent("summary-error-\(width).png"),
+                expectedText: [failure, "Verified recording text is unavailable.", "No summary is available."],
+                absentText: markers + [current, stale, legacy, "Original-source snapshot · correction state unavailable"])
+        }
+    }
+
+    private struct ObserverTextLeaf: NSViewRepresentable {
+        func makeNSView(context: Context) -> NSTextField {
+            NSTextField(labelWithString: "Synthetic mounted AX sentinel")
+        }
+        func updateNSView(_ field: NSTextField, context: Context) {}
+    }
+
+    func testMountedAccessibilityObserverReadsActualText() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("scarecrow-ax-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try render(ObserverTextLeaf(), width: 380,
+            to: directory.appendingPathComponent("observer.png"),
+            expectedText: ["Synthetic mounted AX sentinel"], absentText: ["Unrelated absent AX sentinel"])
+    }
+
+    /// Reads only mounted AppKit/SwiftUI accessibility objects; no document or expected-text input.
+    private func displayedText(in root: NSView) -> (text: String, elements: Int) {
+        var seen = Set<ObjectIdentifier>()
+        var text: [String] = []
+        func value(_ object: NSObject, _ name: String) -> AnyObject? {
+            let selector = NSSelectorFromString(name)
+            guard object.responds(to: selector) else { return nil }
+            return object.perform(selector)?.takeUnretainedValue()
+        }
+        func walk(_ object: NSObject, depth: Int) {
+            guard depth < 32, seen.count < 2_000, seen.insert(ObjectIdentifier(object)).inserted else { return }
+            for key in ["accessibilityLabel", "accessibilityValue"] {
+                let actual = value(object, key)
+                if let string = actual as? String { text.append(string) }
+                else if let string = actual as? NSAttributedString { text.append(string.string) }
+            }
+            // Ignored containers can have no AX children while their mounted views own AX nodes.
+            // Traverse both trees, deduplicating objects, without reading model/source text.
+            if let view = object as? NSView {
+                for child in view.subviews { walk(child, depth: depth + 1) }
+                for child in NSAccessibility.unignoredChildren(from: view.subviews) as? [NSObject] ?? [] {
+                    walk(child, depth: depth + 1)
+                }
+            }
+            for key in ["accessibilityChildren", "accessibilityVisibleChildren", "accessibilityChildrenInNavigationOrder"] {
+                for child in value(object, key) as? [NSObject] ?? [] { walk(child, depth: depth + 1) }
+            }
+        }
+        walk(root, depth: 0)
+        return (text.joined(separator: "\n"), seen.count)
+    }
+
+    private func render<V: View>(_ view: V, width: Int, to url: URL,
+                                 expectedText: [String] = [], absentText: [String] = []) throws {
         let host = NSHostingView(rootView: ScrollView { view.padding(20) }
             .foregroundStyle(Color.scarecrowTextPrimary)
             .background(Color.scarecrowBackground).environment(\.colorScheme, .dark))
         host.frame = NSRect(x: 0, y: 0, width: CGFloat(width), height: 900)
+        host.appearance = NSAppearance(named: .darkAqua)
+        let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.contentView = nil; window.close() }
         host.layoutSubtreeIfNeeded()
+        window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertTrue(host.window === window)
         let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: bitmap)
         XCTAssertGreaterThanOrEqual(bitmap.pixelsWide, width)
@@ -96,5 +223,17 @@ final class ScarecrowRecordingRenderTests: XCTestCase {
         }
         XCTAssertGreaterThan(colors.count, 4)
         try data.write(to: url, options: .atomic)
+        if !expectedText.isEmpty || !absentText.isEmpty {
+            let observed = displayedText(in: host)
+            let text = observed.text
+            XCTAssertGreaterThan(observed.elements, 1, "Mounted AX observer must traverse actual objects")
+            XCTAssertFalse(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "Mounted AX text must not be empty")
+            let evidence: [String: Any] = ["evidence_kind": "actual-mounted-accessibility",
+                "elements": observed.elements, "text": text, "width": width, "image": url.lastPathComponent]
+            try JSONSerialization.data(withJSONObject: evidence, options: [.prettyPrinted, .sortedKeys]).write(
+                to: url.deletingPathExtension().appendingPathExtension("ax.json"), options: .atomic)
+            for expected in expectedText { XCTAssertTrue(text.contains(expected), "Missing displayed text in \(url.lastPathComponent): \(expected)") }
+            for absent in absentText { XCTAssertFalse(text.contains(absent), "Unexpected displayed text in \(url.lastPathComponent): \(absent)") }
+        }
     }
 }

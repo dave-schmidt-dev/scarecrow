@@ -82,7 +82,7 @@ else
         shared=1; ios=1; mac=1 ;;
       native/ScarecrowiOS/*|native/ScarecrowiOSTests/*)
         ios=1 ;;
-      native/ScarecrowMac/*|native/ScarecrowMacTests/*)
+      native/ScarecrowMac/*|native/ScarecrowMacTests/*|scripts/native_mac_ui_gate.py)
         mac=1 ;;
       native/ScarecrowMac-Info.plist)
         mac=1 ;;
@@ -111,6 +111,7 @@ if [[ "$ios" -eq 1 ]]; then
   "$PYTHON" "$ROOT/scripts/native_mvp_gate.py" ios
 fi
 if [[ "$mac" -eq 1 ]]; then
+  progress "running Mac unit/render suite; milestone XCUI journeys are separate"
   "$PYTHON" "$ROOT/scripts/native_mvp_gate.py" mac
 fi
 if [[ "$companion" -eq 1 ]]; then

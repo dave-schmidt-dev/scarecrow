@@ -5,12 +5,9 @@ summarization, built on prompts and backends.
 
 from __future__ import annotations
 
-import time
 from pathlib import Path
 
 from .backends import _GgufBackend, _MlxBackend
-from .footer import FOOTER_MARKER, log
-from .prompts import _build_prompt
 
 
 def _extract_segment_events(events: list[dict], n_segments: int) -> list[list[dict]]:
@@ -24,7 +21,7 @@ def _extract_segment_events(events: list[dict], n_segments: int) -> list[list[di
     # Pad if fewer boundaries than expected
     while len(segments) < n_segments:
         segments.append([])
-    return segments[:n_segments]
+    return segments
 
 
 def _summarize_events(
@@ -33,33 +30,9 @@ def _summarize_events(
     output_name: str,
     be: _GgufBackend | _MlxBackend,
 ) -> tuple[Path | None, str]:
-    """Summarize a list of events and write to *output_name*.
+    """Legacy write seam is closed; admitted generation owns segment calls."""
+    from scarecrow.legacy_summary.pipeline import legacy_outputs
+    from scarecrow.legacy_summary.segments import _summarize_events as legacy_summarize
 
-    Returns (path, summary_text).  The backend must already be loaded.
-    """
-    system_prompt, user_content, _ = _build_prompt(events)
-    if not user_content.strip():
-        return None, ""
-
-    t0 = time.monotonic()
-    summary_text, total_tokens = be.generate(system_prompt, user_content)
-    elapsed = time.monotonic() - t0
-
-    transcript_words = len(user_content.split())
-    summary_words = len(summary_text.split())
-    footer = (
-        f"\n\n---\n"
-        f"*{FOOTER_MARKER} · "
-        f"model: {be.name} · "
-        f"{transcript_words} words transcribed, "
-        f"summarized in {summary_words} words · "
-        f"{total_tokens} tokens used · "
-        f"{be.footer_info} · "
-        f"{elapsed:.1f}s*\n"
-    )
-    summary_text += footer
-
-    out_path = session_dir / output_name
-    out_path.write_text(summary_text, encoding="utf-8")
-    log.info("Segment summary written to %s", out_path)
-    return out_path, summary_text
+    with legacy_outputs(session_dir, output_name):
+        return legacy_summarize(session_dir, events, output_name, be)

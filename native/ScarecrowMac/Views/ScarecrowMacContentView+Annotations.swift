@@ -121,6 +121,7 @@ extension ScarecrowMacContentView {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(!model.canSendMute)
                 .help(muted ? "Unmute \(label)" : "Mute \(label)")
                 .accessibilityLabel(muted ? "Unmute \(label)" : "Mute \(label)")
                 .accessibilityIdentifier("\(identifier)-toggle")
@@ -155,6 +156,7 @@ extension ScarecrowMacContentView {
                             .frame(width: 184, height: ScarecrowDesign.Metrics.minimumHitTarget)
                             .contentShape(Rectangle())
                     }
+                    .disabled(!model.canSetGain)
                     .menuStyle(.borderlessButton)
                     .accessibilityLabel("\(label) gain")
                     .accessibilityValue("\(gain.capitalized), \(muted ? "muted" : "active")")
