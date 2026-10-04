@@ -48,6 +48,10 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
   validation/capacity/busy errors preserve truthful read-only and failure states.
 
 ### Fixed
+- Preserve user-sized fixture windows and use measured, bounded UI scrolling;
+  keep byte-limit validation headless and retain actual extreme-metadata journeys.
+- Validate exact Xcode-exported receipt names while retaining all run, case, nonce
+  and duplicate-evidence guards.
 - Compare the UI fixture’s exact canonical executable path so macOS `/var` aliases
   preserve ownership checks without accepting another binary in the bundle.
 - Keep normal `mac`/`all` checks and commit/publication hooks headless; screen-seizing

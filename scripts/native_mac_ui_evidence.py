@@ -290,15 +290,19 @@ def collect_run_evidence(
                         nonce = _canonical_uuid(body["nonce"])
                         case, kind = body["case"], body["kind"]
                         prefix = f"scarecrow.transport.{run_id}.{case}.{nonce}.{kind}"
+                        exported_name = re.fullmatch(
+                            re.escape(prefix) + r"_0_([A-F0-9-]{36})\.json", name
+                        )
                         if (
                             body.get("v") != 1
                             or body.get("run_id") != run_id
                             or _case_identifier(case) != identifier
                             or kind not in {"manifest", "cleanup"}
-                            or not name.startswith(prefix + ".")
+                            or exported_name is None
                             or kind in envelopes
                         ):
                             raise ValueError("Foreign or duplicate transport envelope")
+                        _canonical_uuid(exported_name[1])
                         envelopes[kind] = body
                     else:
                         raise ValueError("Non-synthetic exported attachment")

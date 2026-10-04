@@ -1,6 +1,7 @@
 """Executable headless probes of the fixture ownership declarations."""
 
 import subprocess
+from pathlib import Path
 
 
 def assert_fixture_scratch_ownership(source, runner, tmp_path):
@@ -9,6 +10,24 @@ def assert_fixture_scratch_ownership(source, runner, tmp_path):
     begin, end = "// BEGIN ROOT FIXTURE SCRATCH", "// END ROOT FIXTURE SCRATCH"
     helper = source.split(begin)[1].split(end)[0]
     assert runner.split(begin)[1].split(end)[0] == helper
+    boundary = (
+        Path(__file__).resolve().parents[1]
+        / "native/ScarecrowMacTests/ScarecrowModelsRootRenderTests.swift"
+    ).read_text()
+    checks = boundary.split("func testMetadataExtremesExpandedRemainReachable", 1)[
+        1
+    ].split("guard orderedMode", 1)[0]
+    for assertion in [
+        "utf8.count, 4096",
+        "invalid.utf8.count, 4097",
+        "f.bridge.calls.count, requests",
+        "stringValue, invalid",
+    ]:
+        assert assertion in checks
+    initialization = source.split(".onAppear {", 1)[1].split("\n            }", 1)[0]
+    initialization = initialization.replace("NSApp.windows", "windows").replace(
+        "self.", ""
+    )
     program = tmp_path / "ownership.swift"
     program.write_text(
         "import Foundation\n"
@@ -103,6 +122,36 @@ try fm.removeItem(at: value)
 try Data().write(to: value)
 rejected { try valid() }
 print("OWNERSHIP_GUARDS_AND_SAME_RUN_REUSE_PASS")
+"""
+    )
+    program.write_text(
+        program.read_text()
+        + """
+do {
+    final class Window {
+        let title: String
+        var identifier: String?
+        var width: CGFloat = 0
+        var initializations = 0
+        init(_ title: String) { self.title = title }
+        func accessibilityIdentifier() -> String? { identifier }
+        func setAccessibilityIdentifier(_ value: String) { identifier = value }
+        func setContentSize(_ value: NSSize) {
+            width = value.width; initializations += 1
+        }
+    }
+    let title = "Owned fixture", nonce = UUID().uuidString, width: CGFloat = 720
+    let windows = [Window(title), Window("Foreign window")]
+"""
+        + initialization
+        + """
+    windows[0].width = 1040
+"""
+        + initialization
+        + """
+    precondition(windows[0].width == 1040 && windows[0].initializations == 1)
+    precondition(windows[1].width == 0 && windows[1].identifier == nil)
+}
 """
     )
     result = subprocess.run(
@@ -453,7 +502,7 @@ def transport_export(ui, output, run_id, temporary, product):
             ),
         ]:
             attach(
-                f"scarecrow.transport.{run_id}.{case}.{nonce}.{kind}.json",
+                f"scarecrow.transport.{run_id}.{case}.{nonce}.{kind}_0_{str(uuid.uuid4()).upper()}.json",
                 json.dumps(dict(binding, kind=kind, **body)).encode(),
             )
         identifier = f"ScarecrowMacRootFlowUITests/{case}()"
@@ -551,6 +600,25 @@ def assert_attachment_transport(ui, tmp_path, monkeypatch):
                     a[0]["exportedFileName"] = "../foreign"
                 elif kind == "test-identity":
                     groups[0]["testIdentifier"] = "Foreign/test()"
+                elif kind == "export-suffix":
+                    a[-2]["suggestedHumanReadableName"] += ".foreign"
+                elif kind == "export-uuid":
+                    name = a[-2]["suggestedHumanReadableName"]
+                    a[-2]["suggestedHumanReadableName"] = (
+                        name.split("_0_")[0] + "_0_" + "-" * 36 + ".json"
+                    )
+                elif kind == "duplicate-envelope":
+                    duplicate = dict(
+                        a[-2], exportedFileName=str(uuid.uuid4()) + ".json"
+                    )
+                    (exported / duplicate["exportedFileName"]).write_bytes(
+                        manifest_path.read_bytes()
+                    )
+                    a.append(duplicate)
+                elif kind == "envelope-case":
+                    body["case"] = ui.CASES[1]
+                elif kind == "envelope-nonce":
+                    body["nonce"] = str(uuid.uuid4()).upper()
                 manifest_path.write_text(json.dumps(body))
                 (exported / "manifest.json").write_text(json.dumps(groups))
                 execute.results = results
@@ -583,6 +651,11 @@ def assert_attachment_transport(ui, tmp_path, monkeypatch):
         "oversized",
         "export-path",
         "test-identity",
+        "export-suffix",
+        "export-uuid",
+        "duplicate-envelope",
+        "envelope-case",
+        "envelope-nonce",
     ]:
         errors, _ = scenario(kind)
         assert errors, kind

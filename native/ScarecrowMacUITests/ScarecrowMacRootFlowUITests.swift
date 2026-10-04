@@ -287,6 +287,11 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
         let frame = window.frame
         let edge = window.coordinate(withNormalizedOffset: CGVector(dx: 1, dy: 1)).withOffset(CGVector(dx: -2, dy: -2))
         edge.press(forDuration: 0.2, thenDragTo: edge.withOffset(CGVector(dx: width - frame.width, dy: 0)))
+        let settled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            abs(self.window.frame.width - width) <= 4
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [settled], timeout: 5), .completed,
+                       "Actual window resize did not settle")
         XCTAssertEqual(window.frame.width, width, accuracy: 4, "Actual window resize did not settle")
     }
     private func waitEnabled(_ id: String) {
@@ -348,31 +353,22 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
     }
     func testRootExpandedMetadataReachability() throws {
         try launch(extremes: true); require(path, "Models path")
-        // Qualify the real SwiftUI disclosure before the expensive boundary input.
+        // Qualify the actual path, Help and disclosure before expanding metadata.
         enter("/synthetic/bootstrap.gguf"); press("models.gguf.inspect"); waitEnabled("models.gguf.save")
         let details = window.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Reference details")).firstMatch
         require(details, "Reference details")
         require(window.buttons["Models help"], "Models help")
         print("SCARECROW_XCUI_SWIFTUI_REACHABILITY_QUALIFIED", nonce)
-        let valid = "/" + String(repeating: "p", count: 4095)
-        enter(valid); press("models.gguf.inspect"); waitEnabled("models.gguf.save")
-        XCTAssertEqual((path.value as? String)?.utf8.count, 4096); attach("metadata.collapsed")
-        // One real Unicode edit crosses the UTF-8 byte limit without bulk accented input.
-        let invalid = String(valid.dropLast()) + "é"
-        path.click(); path.typeKey(.rightArrow, modifierFlags: .command)
-        path.typeKey(.delete, modifierFlags: []); path.typeText("é")
-        XCTAssertEqual(path.value as? String, invalid)
-        XCTAssertEqual((path.value as? String)?.utf8.count, 4097)
-        let requests = (try audit()["calls"] as? [String])?.count
-        press("models.gguf.inspect")
-        XCTAssertEqual(path.value as? String, invalid)
-        XCTAssertEqual((try audit()["calls"] as? [String])?.count, requests)
-        attach("metadata.invalid-preserved")
-        path.click(); path.typeKey(.rightArrow, modifierFlags: .command)
-        path.typeKey(.delete, modifierFlags: []); path.typeText("p")
-        XCTAssertEqual(path.value as? String, valid)
-        XCTAssertEqual((path.value as? String)?.utf8.count, 4096)
+        // Byte-limit/no-command checks already run headlessly before the ordered-render guard.
+        // Keep the actual UI journey focused on editable Unicode and extreme metadata.
+        let valid = "/synthetic/metadata.gguf"
+        enter(valid)
+        path.typeKey(.rightArrow, modifierFlags: .command)
+        for _ in ".gguf" { path.typeKey(.leftArrow, modifierFlags: []) }
+        path.typeText("é")
+        XCTAssertEqual(path.value as? String, "/synthetic/metadataé.gguf")
         press("models.gguf.inspect"); waitEnabled("models.gguf.save")
+        attach("metadata.collapsed")
         require(details, "Reference details")
         // AX disclosure bounds overhang the column; the rendered chevron aligns with the path.
         let chevronOffset = path.frame.minX - details.frame.minX + 6
@@ -390,10 +386,24 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
         for size in ["Standard", "Large", "Extra Large"] {
             let option = window.buttons[size]
             let scroll = window.scrollViews.firstMatch
-            for _ in 0..<12 where !option.isHittable { scroll.scroll(byDeltaX: 0, deltaY: -120) }
+            for _ in 0..<24 where !option.isHittable {
+                let before = option.frame.minY
+                let delta = max(-scroll.frame.height / 2,
+                                min(scroll.frame.height / 2, option.frame.midY - scroll.frame.midY))
+                scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+                    .scroll(byDeltaX: 0, deltaY: delta)
+                XCTAssertNotEqual(option.frame.minY, before, "Actual scroll did not move the text-size target")
+            }
             require(option, "Text size " + size); option.click()
             let inspect = element("models.gguf.inspect")
-            for _ in 0..<12 where !inspect.isHittable { scroll.scroll(byDeltaX: 0, deltaY: 120) }
+            for _ in 0..<24 where !inspect.isHittable {
+                let before = inspect.frame.minY
+                let delta = max(-scroll.frame.height / 2,
+                                min(scroll.frame.height / 2, inspect.frame.midY - scroll.frame.midY))
+                scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+                    .scroll(byDeltaX: 0, deltaY: delta)
+                XCTAssertNotEqual(inspect.frame.minY, before, "Actual scroll did not move the Models target")
+            }
             require(inspect, "Returned Models controls")
             for width: CGFloat in [720, 1040] {
                 resize(width)

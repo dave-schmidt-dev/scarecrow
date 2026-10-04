@@ -152,6 +152,7 @@ private final class FixtureOwner: ObservableObject {
             .onAppear {
                 // Only this test application's exact titled window is touched.
                 for window in NSApp.windows where window.title == self.title {
+                    guard window.accessibilityIdentifier() != "scarecrow.root.fixture.\(self.nonce)" else { continue }
                     window.setContentSize(NSSize(width: self.width, height: 800))
                     window.setAccessibilityIdentifier("scarecrow.root.fixture.\(self.nonce)")
                 }
