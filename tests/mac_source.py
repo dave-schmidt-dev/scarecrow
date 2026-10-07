@@ -21,6 +21,7 @@ ORDER = (
     "Services/ScarecrowMacCoordinator.swift",
     "Services/ScarecrowSpeechStack.swift",
     "ViewModels/ScarecrowMacViewModel.swift",
+    "Services/ScarecrowMicrophonePermission.swift",
     "Models/ScarecrowTranscriptTypes.swift",
     "ViewModels/ScarecrowLocalRecorderViewModel.swift",
     "ViewModels/ScarecrowLocalRecorderViewModel+Controls.swift",

@@ -540,7 +540,10 @@ so app lanes do not edit the project file. The shared contract performs no Apple
 writes without entitlements.
 The Mac app code is split by role under `native/ScarecrowMac/` (`App/`, `Models/`,
 `Services/`, `ViewModels/`, `Views/`). Contract tests scan it through `mac_source()` in
-`tests/mac_source.py`, which joins those files in their original order.
+`tests/mac_source.py`, which joins those files in their original order. The microphone
+permission protocol/state/provider live in `Services/ScarecrowMicrophonePermission.swift`,
+and the legacy CloudKit coordinator/speech-daemon XCTest cases and their fixtures live in
+`native/ScarecrowMacTests/ScarecrowMacLegacySTTTests.swift`.
 
 Use the bounded native gate for the shared foundation:
 

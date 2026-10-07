@@ -24,6 +24,12 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
   720/1040-point layout stays covered by headless mounted render tests.
 - Mac Models readiness uses recorder status observations, keeps configured, asset, and runtime
   evidence distinct, and orders status commands with GGUF selection commands.
+- The Mac microphone permission protocol, state and live provider move unchanged to
+  `native/ScarecrowMac/Services/ScarecrowMicrophonePermission.swift`; the legacy
+  CloudKit coordinator and speech-daemon XCTest cases (with their fixtures) move to
+  `native/ScarecrowMacTests/ScarecrowMacLegacySTTTests.swift`. This is
+  behavior-preserving decomposition: the legacy path stays available and no owner,
+  bytes or permissions change.
 
 ### Fixed
 - A failed or stale input-device switch restarts the previous echo-cancellation capture (or shows a visible raw-mic warning) instead of leaving AEC stopped; two AEC aggregates are never live at once.
