@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
+
+import pytest
 
 from scarecrow.diarizer import (
     _diarization_path,
+    extract_speaker_samples,
     label_events,
     load_speaker_overrides,
     save_speaker_overrides,
+)
+from scarecrow.recording_document import (
+    DocumentReadOnlyError,
+    DocumentSourceConflictError,
 )
 
 # ---------------------------------------------------------------------------
@@ -268,3 +276,88 @@ class TestSpeakerOverrides:
             json.dumps({"version": 1, "mappings": {}}), encoding="utf-8"
         )
         assert load_speaker_overrides(tmp_path) is None
+
+
+# ---------------------------------------------------------------------------
+# Canonical projection unavailable -> legacy labeling fallback
+# ---------------------------------------------------------------------------
+
+_PROJECTION_TARGET = "scarecrow.recording_voice_assignments.consumer_projection"
+
+
+def _write_legacy_session(session_dir: Path) -> list[dict]:
+    """Write a segment-1 sidecar plus legacy speakers.json; return events."""
+    _diarization_path(session_dir, "sys", 1).write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "channel": "sys",
+                "segment": 1,
+                "speaker_names": [],
+                "mic_speaker": "Dave",
+                "segment_elapsed_offset": 0,
+                "segments": [
+                    {"start": 0.0, "end": 10.0, "speaker": "SPEAKER_00"},
+                    {"start": 10.5, "end": 20.0, "speaker": "SPEAKER_01"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    save_speaker_overrides(session_dir, {"SPEAKER_00": "Mike", "SPEAKER_01": "Justin"})
+    return [
+        {"type": "transcript", "elapsed": 5, "text": "Hello there", "source": "sys"},
+        {"type": "transcript", "elapsed": 15, "text": "Hi back", "source": "sys"},
+        {"type": "transcript", "elapsed": 8, "text": "My mic text", "source": "mic"},
+    ]
+
+
+def _raiser(exc: Exception):
+    def _raise(_session: Path) -> dict | None:
+        raise exc
+
+    return _raise
+
+
+_UNAVAILABLE_ERRORS = [
+    pytest.param(DocumentReadOnlyError("correction state unavailable"), id="ro"),
+    pytest.param(DocumentSourceConflictError("transcript reprocessed"), id="conf"),
+]
+
+
+class TestProjectionUnavailableFallback:
+    @pytest.mark.parametrize("exc", _UNAVAILABLE_ERRORS)
+    def test_label_events_keeps_legacy_labels(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        exc: Exception,
+    ) -> None:
+        events = _write_legacy_session(tmp_path)
+        monkeypatch.setattr(_PROJECTION_TARGET, lambda _s: None)
+        baseline = label_events(events, tmp_path, segment=1, segment_elapsed_offset=0)
+        assert [e.get("speaker") for e in baseline] == ["Mike", "Justin", "Dave"]
+
+        monkeypatch.setattr(_PROJECTION_TARGET, _raiser(exc))
+        with caplog.at_level(logging.WARNING, logger="scarecrow.diarizer"):
+            labeled = label_events(
+                events, tmp_path, segment=1, segment_elapsed_offset=0
+            )
+
+        assert labeled == baseline
+        messages = [r.getMessage() for r in caplog.records]
+        assert any("canonical_projection_unavailable" in m for m in messages)
+        assert not any("Hello there" in m for m in messages)
+
+    @pytest.mark.parametrize("exc", _UNAVAILABLE_ERRORS)
+    def test_extract_speaker_samples_keeps_legacy_samples(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exc: Exception
+    ) -> None:
+        events = _write_legacy_session(tmp_path)
+        monkeypatch.setattr(_PROJECTION_TARGET, lambda _s: None)
+        baseline = extract_speaker_samples(tmp_path, 1, events)
+        assert baseline["SPEAKER_00"]["samples"] == ["Hello there"]
+
+        monkeypatch.setattr(_PROJECTION_TARGET, _raiser(exc))
+        assert extract_speaker_samples(tmp_path, 1, events) == baseline

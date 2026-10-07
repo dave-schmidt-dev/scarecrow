@@ -347,6 +347,8 @@ Scarecrow can build a persistent library of voice samples so a confirmed speaker
 
 **Workflow on first use:** `precompute --all` (overnight) → `label --all-pending` → calibration runs automatically at the end of `label`. Subsequent sessions surface library suggestions in the post-diarization review prompt with confidence scores ("looks like X (0.NN)" / "possibly X (0.NN)"). Accepting a suggestion admits a fresh sample to the library.
 
+**Schema 2 (identities and references):** `migrate_library` explicitly upgrades a v1 library to schema 2 and keeps the exact v1 bytes as hash-checked rollback evidence plus an on-disk backup; `rollback_library` restores only the pristine migration by default, and restoring later confirmations needs the expected current hash. Migrated v1 centroids and samples without exact embedding provenance are kept as `legacy_ineligible` references. A schema-2 library makes no automatic suggestions until per-kind thresholds are calibrated (Task 32.1); `stats()` shows each reference status. No production path runs the migration yet.
+
 **Multi-segment naming:** each audio segment is diarized independently, so pyannote's `SPEAKER_xx` numbering is per-segment. Correct per-segment names come from `speakers label` (offline), which writes a `speakers_segments.json` provenance file that the summary renderer consumes. For a multi-segment session that has only had the live post-session review (flat `speakers.json`), names are applied to the first segment and later segments show generic "Speaker N" labels rather than confidently-wrong (swapped) names — run `speakers label` to get correct names throughout.
 
 ### Daily and weekly reports

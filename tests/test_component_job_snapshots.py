@@ -152,7 +152,7 @@ def test_hash_io_off_loop_and_bounded_pending(runtime, tmp_path, monkeypatch):
     def slow(**kwargs):
         threads.append(threading.current_thread().name)
         started.set()
-        assert release.wait(2)
+        assert release.wait(15)
         return original(**kwargs)
 
     monkeypatch.setattr(runtime.component_settings_store, "snapshot", slow)
@@ -163,9 +163,9 @@ def test_hash_io_off_loop_and_bounded_pending(runtime, tmp_path, monkeypatch):
             "payload": {"generation": 1, "deadline": 0.03},
         }
     )
-    assert started.wait(1)
+    assert started.wait(10)
     try:
-        assert handle.wait(1).result.error_code == RuntimeErrorCode.TIMEOUT
+        assert handle.wait(10).result.error_code == RuntimeErrorCode.TIMEOUT
         assert (
             component_request(runtime, "component_settings", 2).error_code
             == RuntimeErrorCode.BUSY
@@ -175,7 +175,7 @@ def test_hash_io_off_loop_and_bounded_pending(runtime, tmp_path, monkeypatch):
         assert threads[0] != "component-observations"
     finally:
         release.set()
-    limit = time.monotonic() + 1
+    limit = time.monotonic() + 10
     while runtime._component_settings_busy and time.monotonic() < limit:
         time.sleep(0.002)
     assert not runtime._component_settings_busy

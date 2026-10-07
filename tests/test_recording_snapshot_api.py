@@ -9,6 +9,7 @@ from scarecrow.recording_document import (
     DocumentConflictError,
     DocumentRevisionConflictError,
     DocumentValidationError,
+    MutationReceipt,
 )
 from scarecrow.recording_document_store import RecordingDocumentStore
 
@@ -90,6 +91,54 @@ def test_snapshot_is_immutable_and_selection_retry_precedes_stale_guard(tmp_path
         expected_source_sha256=current["source_digest"],
     )
     assert store.snapshot_for_job("synthetic", 3).selected_summary_version_id is None
+
+
+def test_selection_receipts_carry_action_and_edits_keep_their_bytes(tmp_path):
+    store, session = setup(tmp_path)
+    bundle(store, session)
+    receipt = store.select_summary_version("synthetic", "v1", 0, "select")
+    assert receipt.action == "select_summary"
+    assert receipt.to_dict()["action"] == "select_summary"
+    retried = store.select_summary_version("synthetic", "v1", 0, "select")
+    assert retried == receipt
+    assert retried.to_dict()["action"] == "select_summary"
+    persisted = store.load_document("synthetic").receipts[-1]
+    assert persisted.action == "select_summary"
+    assert persisted.to_dict()["action"] == "select_summary"
+    current = store.snapshot_for_job("synthetic", 1)
+    entry = store.load_document("synthetic").entries[0]
+    edit = store.apply_edits(
+        "synthetic",
+        edits=[
+            {
+                "entry_id": entry.entry_id,
+                "expected_digest": entry.source_digest,
+                "text": "corrected",
+            }
+        ],
+        mutation_id="edit",
+        expected_revision=1,
+        expected_source_sha256=current["source_digest"],
+    )
+    assert "action" not in edit.to_dict()
+
+
+def test_mutation_receipt_action_round_trips_with_and_without_action():
+    base = {
+        "mutation_id": "m1",
+        "revision": 1,
+        "source_sha256": "0" * 64,
+        "timestamp": 1.0,
+        "ok": True,
+    }
+    legacy = MutationReceipt.from_dict(dict(base))
+    assert legacy.action is None
+    assert "action" not in legacy.to_dict()
+    tagged = MutationReceipt.from_dict({**base, "action": "select_summary"})
+    assert tagged.action == "select_summary"
+    assert tagged.to_dict()["action"] == "select_summary"
+    with pytest.raises(DocumentValidationError):
+        MutationReceipt.from_dict({**base, "action": 5})
 
 
 @pytest.mark.parametrize(

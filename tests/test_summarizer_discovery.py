@@ -47,6 +47,35 @@ def test_discover_gguf_finds_model(tmp_path: Path) -> None:
     assert result == gguf_file
 
 
+def test_discover_gguf_does_not_hash_candidates(tmp_path: Path) -> None:
+    hub_root = tmp_path / ".cache" / "huggingface" / "hub"
+    snapshot_dir = (
+        hub_root / "models--unsloth--gemma-4-27b-it-GGUF" / "snapshots" / "abc123"
+    )
+    snapshot_dir.mkdir(parents=True)
+    gguf_file = snapshot_dir / "model.gguf"
+    gguf_file.write_bytes(gguf_bytes())
+
+    with (
+        patch("scarecrow.summarizer.gguf_discovery.Path.home", return_value=tmp_path),
+        patch(
+            "scarecrow.summarizer.gguf_discovery._resolve_configured_gguf",
+            return_value=None,
+        ),
+        patch(
+            "scarecrow.summarizer.gguf_discovery._resolve_standard_gguf",
+            return_value=None,
+        ),
+        patch(
+            "scarecrow.summarizer.gguf_discovery.inspect_asset",
+            side_effect=AssertionError("discovery must not hash candidates"),
+        ),
+    ):
+        result = _discover_gguf()
+
+    assert result == gguf_file
+
+
 def test_discover_gguf_finds_google_lowercase_repo(tmp_path: Path) -> None:
     """The fallback glob is case-insensitive: the default uppercase '-GGUF'
     pattern must match Google's lowercase '…-gguf' repo directory, and the
@@ -193,6 +222,40 @@ def test_discover_gguf_deprioritizes_full_precision(tmp_path: Path) -> None:
     # overrides the alphabetical fallback.
     full_precision = snapshot_dir / "model-bf16.gguf"
     full_precision.write_bytes(gguf_bytes(extra={"general.file_type": 0}))
+    quant = snapshot_dir / "model-q4_0.gguf"
+    quant.write_bytes(
+        gguf_bytes(
+            kind=2,
+            shape=32,
+            payload=b"\0" * 18,
+            extra={"general.file_type": 2, "general.quantization_version": 2},
+        )
+    )
+
+    with (
+        patch("scarecrow.summarizer.gguf_discovery.Path.home", return_value=tmp_path),
+        patch(
+            "scarecrow.summarizer.gguf_discovery._resolve_configured_gguf",
+            return_value=None,
+        ),
+        patch(
+            "scarecrow.summarizer.gguf_discovery._resolve_standard_gguf",
+            return_value=None,
+        ),
+    ):
+        result = _discover_gguf()
+
+    assert result == quant
+
+
+def test_discover_gguf_deprioritizes_bf16(tmp_path: Path) -> None:
+    hub_root = tmp_path / ".cache" / "huggingface" / "hub"
+    snapshot_dir = (
+        hub_root / "models--unsloth--gemma-4-27b-it-GGUF" / "snapshots" / "abc123"
+    )
+    snapshot_dir.mkdir(parents=True)
+    bf16 = snapshot_dir / "model-bf16.gguf"
+    bf16.write_bytes(gguf_bytes(extra={"general.file_type": 32}))
     quant = snapshot_dir / "model-q4_0.gguf"
     quant.write_bytes(
         gguf_bytes(

@@ -8,6 +8,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ### Added
 - Native Mac detail browses and previews immutable summary versions, selects current-input versions, and retries uncertain selections with the same receipt-bound mutation ID; stale-input versions remain preview-only.
 - The default native bridge composes passive dependency readiness with an explicit selected-GGUF owner; package availability does not imply a loaded runtime, and pinned summaries retain their admitted asset and generation.
+- Speaker library schema 2 with explicit `migrate_library`/`rollback_library`; migrated and unprovenanced references are `legacy_ineligible`, and schema-2 libraries suggest nothing until calibrated thresholds exist.
 
 ### Changed
 - Prerelease Mac UI journeys locate the fixture window as Window or Dialog,
@@ -15,6 +16,11 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
   720/1040-point layout stays covered by headless mounted render tests.
 - Mac Models readiness uses recorder status observations, keeps configured, asset, and runtime
   evidence distinct, and orders status commands with GGUF selection commands.
+
+### Fixed
+- Native summary selection is confirmed again: selection receipts now carry their `select_summary` action instead of defaulting to "edit".
+- Summarizer GGUF discovery checks candidates by metadata only instead of hashing every multi-GB file (twice) silently; pinned jobs still verify content.
+- Summaries keep legacy speaker names when the edited recording projection is read-only or in source conflict, instead of silently dropping all labels.
 
 ## [2.0.0] - 2026-10-04
 

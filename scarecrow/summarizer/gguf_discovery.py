@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import stat
 import sys
 from pathlib import Path
 
 from scarecrow import config
 from scarecrow.components.assets import inspect_asset
+from scarecrow.components.gguf_metadata import GGUFMetadata, inspect_metadata
 
 from .footer import log
 
@@ -19,6 +21,23 @@ from .footer import log
 _MODEL_PATTERNS: dict[str, str] = {
     "gemma4": "*gemma-4-*-GGUF",
 }
+
+
+def _inspect_metadata_only(path: Path) -> GGUFMetadata | None:
+    """Structural GGUF check without hashing; pinned jobs verify content later."""
+    if not path.is_absolute():
+        return None
+    try:
+        with path.open("rb") as stream:
+            file_stat = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(file_stat.st_mode)
+                or not 0 < file_stat.st_size <= 64 * 1024**3
+            ):
+                return None
+            return inspect_metadata(stream, file_stat.st_size)
+    except (OSError, ValueError):
+        return None
 
 
 def _resolve_configured_gguf() -> Path | None:
@@ -99,8 +118,8 @@ def _pick_gguf_candidate(candidates: list[Path]) -> Path:
 
     def sort_key(p: Path) -> tuple[bool, bool, str]:
         name = p.name.lower()
-        metadata = inspect_asset(p.absolute()).metadata
-        is_full_precision = metadata.quantization in (0, 1, 32)
+        metadata = _inspect_metadata_only(p.absolute())
+        is_full_precision = metadata is not None and metadata.quantization in (0, 1, 32)
         lacks_configured_token = configured_token not in name
         return (is_full_precision, lacks_configured_token, name)
 
@@ -192,11 +211,7 @@ def _model_name_from_gguf(gguf_path: Path) -> str:
 
 def _eligible(path: Path) -> bool:
     """A structurally valid asset is still never a load compatibility receipt."""
-    try:
-        inspect_asset(path.absolute())
-    except (OSError, ValueError):
-        return False
-    return True
+    return _inspect_metadata_only(path.absolute()) is not None
 
 
 def discover_existing_assets(paths: list[Path]):

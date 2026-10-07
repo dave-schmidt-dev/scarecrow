@@ -6,6 +6,10 @@ import json
 from pathlib import Path
 
 from scarecrow.annotations import project_annotations
+from scarecrow.recording_document import (
+    DocumentReadOnlyError,
+    DocumentSourceConflictError,
+)
 
 from .diar_pipeline import log
 from .overrides import (
@@ -86,6 +90,25 @@ def _map_speaker_label(
     return raw_label
 
 
+def _canonical_projection(session_dir: Path) -> dict | None:
+    """Return the canonical recording projection, or None when unavailable.
+
+    Correction state that is read-only or conflicts with a reprocessed
+    transcript degrades to the legacy labeling path instead of dropping
+    every speaker label.
+    """
+    from scarecrow.recording_voice_assignments import consumer_projection
+
+    try:
+        return consumer_projection(session_dir)
+    except (DocumentReadOnlyError, DocumentSourceConflictError) as exc:
+        log.warning(
+            "diarizer.labels: canonical_projection_unavailable error=%s",
+            type(exc).__name__,
+        )
+        return None
+
+
 def label_events(
     events: list[dict],
     session_dir: Path,
@@ -103,9 +126,7 @@ def label_events(
     override the position-order fallback derived from the /sp note.
     """
     events = project_annotations(events)
-    from scarecrow.recording_voice_assignments import consumer_projection
-
-    projection = consumer_projection(session_dir)
+    projection = _canonical_projection(session_dir)
     if projection is not None:
         from scarecrow.recording_document_projection import project_events
 
@@ -199,9 +220,7 @@ def extract_speaker_samples(
 
     Returns an empty dict if no diarization sidecars exist.
     """
-    from scarecrow.recording_voice_assignments import consumer_projection
-
-    projection = consumer_projection(session_dir)
+    projection = _canonical_projection(session_dir)
     if projection is not None:
         from scarecrow.recording_document_projection import project_events
 

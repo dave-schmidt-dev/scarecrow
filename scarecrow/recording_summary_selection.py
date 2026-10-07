@@ -162,6 +162,7 @@ def publish_metadata(
         now,
         session_id=doc.session_id,
         request_digest=request_digest,
+        action=action,
     )
     history = HistoryEntry(
         doc.revision + 1, now, mutation_id, action, {"snapshot": corrections}

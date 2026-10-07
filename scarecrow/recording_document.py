@@ -475,6 +475,7 @@ class MutationReceipt:
     error: str | None = None
     session_id: str = ""
     request_digest: str | None = None
+    action: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         res: dict[str, object] = {
@@ -489,6 +490,8 @@ class MutationReceipt:
             res["request_digest"] = self.request_digest
         if self.error:
             res["error"] = self.error
+        if self.action is not None:
+            res["action"] = self.action
         return res
 
     @classmethod
@@ -502,7 +505,12 @@ class MutationReceipt:
                 "timestamp": float,
                 "ok": bool,
             },
-            {"error": str, "session_id": str, "request_digest": str},
+            {
+                "error": str,
+                "session_id": str,
+                "request_digest": str,
+                "action": str,
+            },
         )
         if data["revision"] <= 0 or not data["mutation_id"]:
             raise DocumentValidationError("invalid receipt identity")
