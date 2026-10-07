@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import threading
 import time
+from pathlib import Path
 
 from .primitives import log
 
@@ -91,6 +92,35 @@ class TeardownMixin:
         self._join_pause_drain_locked()
         return self._stop_locked(session, batch, mic, system, elapsed)
 
+    def _register_session_address(self, session) -> None:
+        """Bind the session's stable recording id to its directory address."""
+        book = getattr(self, "_address_book", None)
+        directory = getattr(session, "session_dir", None)
+        if (
+            book is None
+            or directory is None
+            or Path(directory).resolve().parent != book.root.resolve()
+        ):
+            return
+        book.register(Path(directory).name, Path(directory).name)
+
+    def _finalize_session_rename(self, session) -> None:
+        """Run the fenced rename handoff when one is injected, else rename inline."""
+        book = getattr(self, "_address_book", None)
+        target = session.pending_rename_target()
+        rid = book.resolve(session.session_dir.name).recording_id if book else None
+        if rid is None or target is None:
+            session.finalize_rename()
+            return
+        receipt = book.handoff(
+            rid,
+            target,
+            session_lock=session._mutation_lock,
+            mover=lambda _old, _new: session.finalize_rename(),
+        )
+        if receipt.status not in ("renamed", "unchanged"):
+            log.warning("Rename handoff %s: %s", receipt.status, receipt.detail)
+
     def _stop_locked(self, session, batch, mic, system, elapsed: int) -> object:
         """Finish stop() with the capture operation lock held."""
         flush_error: Exception | None = None
@@ -125,7 +155,7 @@ class TeardownMixin:
             with contextlib.suppress(Exception):
                 session.finalize()
             with contextlib.suppress(Exception):
-                session.finalize_rename()
+                self._finalize_session_rename(session)
             # Keep the liveness marker until the owner of post-processing
             # explicitly closes it.  This prevents cleanup/report tools from
             # touching a session between phase 1 and summary/diarization.

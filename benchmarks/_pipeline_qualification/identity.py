@@ -238,10 +238,18 @@ def score_identity(spec: dict) -> dict:
                 ),
                 "cross-partition leakage",
             )
-        for field, container in (("source_id", None), ("artifact_id", "excerpt")):
+        for field, container in (
+            ("source_id", None),
+            ("original_id", None),
+            (("run_id", "turn_id"), None),
+            ("artifact_id", "excerpt"),
+        ):
 
             def token(row, field=field, container=container):
-                return (row[container] if container else row)[field]
+                source = row[container] if container else row
+                if isinstance(field, tuple):
+                    return tuple(source[name] for name in field)
+                return source[field]
 
             require(
                 not (

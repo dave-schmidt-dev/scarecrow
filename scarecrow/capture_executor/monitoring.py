@@ -232,6 +232,8 @@ class MonitoringMixin:
                 sys_muted=lambda: self._sys_muted,
                 rotation_guard=lambda: False,
                 on_status=lambda message, **_kw: self._runtime_status(str(message)),
+                # Injected only when a LivePublisher is attached; None otherwise.
+                on_turn=getattr(self, "live_turn_sink", None),
             )
         )
         from scarecrow.transcriber import TranscriberBindings

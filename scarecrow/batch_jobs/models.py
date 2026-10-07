@@ -11,6 +11,8 @@ if TYPE_CHECKING:
     from scarecrow.config import Config
     from scarecrow.transcriber import Transcriber
 
+    from .turn_clock import BatchTurn
+
 
 @dataclass(slots=True)
 class BatchCoordinatorBindings:
@@ -68,6 +70,10 @@ class BatchCoordinatorBindings:
     # after admission, before the worker is queued, and never replaces job
     # execution.
     on_submit: Callable[[str, object, int], None] | None = None
+    # Receives each completed turn with its job's frozen source span map. Fires
+    # on the worker thread after the transcript is delivered; None keeps the
+    # TUI path unchanged.
+    on_turn: Callable[[BatchTurn], None] | None = None
 
 
 @dataclass

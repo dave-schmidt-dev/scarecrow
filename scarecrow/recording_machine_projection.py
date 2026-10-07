@@ -1,0 +1,194 @@
+"""Bounded machine checkpoint/delta stream, separate from human undo history.
+
+Machine updates (ASR revisions, diarization labels, clock spans) never create a
+``HistoryEntry``. They are retained as the latest field per turn (checkpoint)
+plus a byte-bounded tail of deltas; compaction folds the oldest deltas into the
+checkpoint. The serialized form fits ``validate_machine`` in the history module.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+
+from .recording_document import (
+    DocumentCapacityError,
+    DocumentCorruptError,
+    DocumentValidationError,
+)
+from .source_sample_clock import ClockEnvelope, canonical_digest
+
+SCHEMA = "machine_projection_v1"
+MACHINE_FIELDS = frozenset(
+    {"text", "speaker", "visible", "clock", "span_map", "status"}
+)
+DEFAULT_DELTA_BYTES = 64 * 1024
+DEFAULT_MAX_BYTES = 512 * 1024
+
+
+def _size(value: object) -> int:
+    return len(json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
+
+
+def _validate_span_map(value: object, recording_id: str | None) -> None:
+    """A turn's frozen ordered span map: every span a valid clock envelope v1."""
+    if (
+        not isinstance(value, dict)
+        or value.keys() != {"frozen", "spans", "digest"}
+        or value["frozen"] is not True
+        or not isinstance(value["spans"], list)
+        or not value["spans"]
+    ):
+        raise DocumentValidationError("invalid span map")
+    for span in value["spans"]:
+        try:
+            ClockEnvelope.from_dict(span, resource_incarnation="machine-stream")
+        except (ValueError, TypeError) as exc:
+            raise DocumentValidationError(f"invalid span map entry: {exc}") from exc
+        if recording_id is not None and span["recording_id"] != recording_id:
+            raise DocumentValidationError("span map recording mismatch")
+    if value["digest"] != canonical_digest(value["spans"]):
+        raise DocumentValidationError("span map digest mismatch")
+
+
+def validate_machine_fields(fields: object, recording_id: str | None = None) -> dict:
+    """Return a detached validated field map; clocks are taken exactly as supplied."""
+    if not isinstance(fields, dict) or not fields:
+        raise DocumentValidationError("machine update requires fields")
+    if fields.keys() - MACHINE_FIELDS:
+        raise DocumentValidationError("unknown machine field")
+    checks = {
+        "text": lambda v: isinstance(v, str),
+        "speaker": lambda v: isinstance(v, str) and bool(v),
+        "visible": lambda v: type(v) is bool,
+        "status": lambda v: isinstance(v, str) and len(v) <= 64,
+    }
+    for key, value in fields.items():
+        if key == "clock":
+            try:
+                ClockEnvelope.from_dict(value, resource_incarnation="machine-stream")
+            except (ValueError, TypeError) as exc:
+                raise DocumentValidationError(f"invalid clock span: {exc}") from exc
+            if recording_id is not None and value["recording_id"] != recording_id:
+                raise DocumentValidationError("clock recording mismatch")
+        elif key == "span_map":
+            _validate_span_map(value, recording_id)
+        elif not checks[key](value):
+            raise DocumentValidationError(f"invalid machine field {key}")
+    return copy.deepcopy(fields)
+
+
+class MachineStream:
+    """Latest-wins machine fields with byte-driven checkpoint compaction."""
+
+    def __init__(
+        self,
+        *,
+        delta_bytes: int = DEFAULT_DELTA_BYTES,
+        max_bytes: int = DEFAULT_MAX_BYTES,
+        recording_id: str | None = None,
+    ) -> None:
+        self.delta_budget, self.max_bytes = delta_bytes, max_bytes
+        self.recording_id = recording_id
+        self.checkpoint: dict[str, dict] = {}
+        self.deltas: list[dict] = []
+        self.revision = 0
+        self.compacted_revision = 0
+        self._delta_size = 0
+        self._effective: dict[str, dict] = {}
+
+    def update(self, turn_id: str, fields: dict) -> int:
+        """Append one delta; no-op updates keep the revision unchanged."""
+        if not isinstance(turn_id, str) or not turn_id:
+            raise DocumentValidationError("machine update requires a turn id")
+        fields = validate_machine_fields(fields, self.recording_id)
+        current = self._effective.get(turn_id, {})
+        fields = {k: v for k, v in fields.items() if current.get(k) != v}
+        if not fields:
+            return self.revision
+        delta = {"revision": self.revision + 1, "turn_id": turn_id, "fields": fields}
+        self.revision += 1
+        self.deltas.append(delta)
+        self._delta_size += _size(delta)
+        self._effective.setdefault(turn_id, {}).update(copy.deepcopy(fields))
+        self._compact()
+        return self.revision
+
+    def _compact(self) -> None:
+        while self.deltas and self._delta_size > self.delta_budget:
+            oldest = self.deltas.pop(0)
+            self.checkpoint.setdefault(oldest["turn_id"], {}).update(oldest["fields"])
+            self.compacted_revision = oldest["revision"]
+            self._delta_size -= _size(oldest)
+        if _size(self.checkpoint) + self._delta_size > self.max_bytes:
+            raise DocumentCapacityError("machine projection exceeds byte budget")
+
+    def effective(self) -> dict[str, dict]:
+        """Detached latest machine fields by turn id."""
+        return copy.deepcopy(self._effective)
+
+    def retain(self, turn_ids: set[str]) -> None:
+        """Drop machine state for turns removed by explicit tail recovery."""
+        merged = {k: v for k, v in self._effective.items() if k in turn_ids}
+        self.checkpoint, self.deltas, self._delta_size = merged, [], 0
+        self.revision += 1
+        self.compacted_revision = self.revision
+        self._effective = copy.deepcopy(merged)
+
+    def to_state(self) -> dict:
+        """Serialized state for the bounded ``machine`` sidecar slot."""
+        return {
+            "schema": SCHEMA,
+            "compacted_revision": self.compacted_revision,
+            "checkpoint": copy.deepcopy(self.checkpoint),
+            "deltas": copy.deepcopy(self.deltas),
+        }
+
+    @classmethod
+    def replay(cls, state: object, **kwargs) -> MachineStream:
+        """Rebuild from checkpoint plus deltas, validating contiguity and fields."""
+        stream = cls(**kwargs)
+        if (
+            not isinstance(state, dict)
+            or state.get("schema") != SCHEMA
+            or type(state.get("compacted_revision")) is not int
+            or not isinstance(state.get("checkpoint"), dict)
+            or not isinstance(state.get("deltas"), list)
+        ):
+            raise DocumentCorruptError("invalid machine projection state")
+        try:
+            for turn_id, fields in state["checkpoint"].items():
+                if not isinstance(turn_id, str):
+                    raise DocumentValidationError("bad checkpoint turn")
+                stream.checkpoint[turn_id] = validate_machine_fields(
+                    fields, stream.recording_id
+                )
+            expected = state["compacted_revision"]
+            stream._effective = copy.deepcopy(stream.checkpoint)
+            for delta in state["deltas"]:
+                expected += 1
+                if (
+                    not isinstance(delta, dict)
+                    or delta.get("revision") != expected
+                    or not isinstance(delta.get("turn_id"), str)
+                ):
+                    raise DocumentValidationError("machine delta out of sequence")
+                fields = validate_machine_fields(
+                    delta.get("fields"), stream.recording_id
+                )
+                stream.deltas.append(
+                    {
+                        "revision": expected,
+                        "turn_id": delta["turn_id"],
+                        "fields": fields,
+                    }
+                )
+                stream._delta_size += _size(stream.deltas[-1])
+                stream._effective.setdefault(delta["turn_id"], {}).update(fields)
+        except DocumentValidationError as exc:
+            raise DocumentCorruptError(f"invalid machine projection: {exc}") from exc
+        stream.compacted_revision = state["compacted_revision"]
+        stream.revision = expected
+        if _size(stream.checkpoint) + stream._delta_size > stream.max_bytes:
+            raise DocumentCapacityError("machine projection exceeds byte budget")
+        return stream

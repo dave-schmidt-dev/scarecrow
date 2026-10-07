@@ -127,6 +127,7 @@ class HeadlessCaptureExecutor(
         self._monotonic = monotonic_clock
 
         self._runtime: RuntimeCoordinator | None = None
+        self._address_book = None  # injected by bind_runtime (native path only)
         self._session = None
         self._audio_recorder = None
         self._sys_capture = None
@@ -211,6 +212,9 @@ class HeadlessCaptureExecutor(
         """Attach the typed event owner used for live native/TUI events."""
         super().bind_runtime(runtime)
         self._runtime = runtime
+        build = getattr(runtime, "build_address_book", None)
+        if callable(build):
+            self._address_book = build()
 
     @property
     def session(self):
@@ -277,6 +281,7 @@ class HeadlessCaptureExecutor(
             self._word_count = 0
             self._stop_event.clear()
             self._session = self._make_session(payload)
+            self._register_session_address(self._session)
             self._audio_recorder = self._make_recorder(self._session)
             self._far_sink_holder = None
             handle = self._prepare_tap()

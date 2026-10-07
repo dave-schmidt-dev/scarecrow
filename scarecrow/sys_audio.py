@@ -686,6 +686,9 @@ class SystemAudioCapture:
                 self._sound_file = None
             with self._lock:
                 for event in self._placeholder_events:
+                    # A writer crash leaves unwritten placeholders queued.
+                    if event["state"] == "queued":
+                        event["state"] = "write_failed"
                     if event["state"] == "written":
                         event["state"] = (
                             "durably_archived"

@@ -170,6 +170,10 @@ class RecordingDocumentStore:
         """Validate and resolve a recording catalog address."""
         return validate_session_address(self.recordings_root, address)
 
+    def session_lock(self, address: str):
+        """Cross-process lock for the recording at ``address`` (handoff rebind)."""
+        return self._lock_session(self.validate_address(address))
+
     @contextlib.contextmanager
     def _lock_session(
         self, session_dir: Path, timeout: float = 10.0

@@ -102,8 +102,21 @@ class RenameMixin:
         with self._mutation_lock:
             self._finalize_rename_locked()
 
+    def pending_rename_target(self) -> str | None:
+        """Directory name ``finalize_rename()`` will move to, or None."""
+        with self._mutation_lock:
+            if self._pending_slug is None:
+                return None
+            return f"{self._session_dir.name[:19]}_{self._pending_slug}"
+
     def _finalize_rename_locked(self) -> None:
         if self._pending_slug is None:
+            return
+        if not self._session_dir.is_dir():
+            # A stale address must never recreate or move a missing directory.
+            log.warning("Session directory missing; rename skipped")
+            self._pending_slug = None
+            self._pending_name = None
             return
         slug = self._pending_slug
         name = self._pending_name

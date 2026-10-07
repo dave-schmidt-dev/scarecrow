@@ -33,6 +33,7 @@ from .state import (
     BatchJobLedger,
     log,
 )
+from .turn_clock import freeze_job_spans
 
 
 class _BatchCoordinatorCore(
@@ -173,8 +174,12 @@ class _BatchCoordinatorCore(
         except Exception:
             log.exception("Batch submission observer failed for %s", source)
 
-    def _submit(self, source: str, audio, elapsed: int) -> bool:
+    def _submit(self, source: str, audio, elapsed: int, span_map=None) -> bool:
         """app.py origin: ``_submit_batch_transcription`` (1358-1394), verbatim.
+
+        *span_map* (a ``FrozenSpanMap`` from the recorder drain) is frozen
+        with the job before it is queued; absent, the job carries an explicit
+        unknown map, never positions derived from *elapsed*.
 
         Includes the circuit breaker (``_circuit_breaker_shown`` /
         ``_MAX_CONSECUTIVE_FAILURES``, finding #1) and the per-source busy
@@ -242,11 +247,17 @@ class _BatchCoordinatorCore(
             # reference; leave a still-running job tracked in the shared set.
             self._reap_source_future(source)
 
+        frozen_spans = freeze_job_spans(span_map, len(audio), self._sample_rate())
         self._observe_submission(source, audio, elapsed)
 
         queued_at = self._monotonic()
         fn = functools.partial(
-            self._run_batch, self._generation_value, source, is_probe, queued_at
+            self._run_batch,
+            self._generation_value,
+            source,
+            is_probe,
+            queued_at,
+            frozen_spans,
         )
         future = self._ensure_executor().submit(fn, audio, elapsed)
         if source == "mic":
@@ -297,6 +308,7 @@ class _BatchCoordinatorCore(
         source: str,
         is_probe: bool,
         queued_at: float,
+        spans,
         audio,
         elapsed: int,
     ):
@@ -309,6 +321,7 @@ class _BatchCoordinatorCore(
         grows past one worker.
         """
         self._result_token.value = token
+        self._result_token.spans = spans
         try:
             queue_wait = max(0.0, self._monotonic() - queued_at)
             if queue_wait >= _SLOW_STT_QUEUE:
@@ -322,6 +335,7 @@ class _BatchCoordinatorCore(
             )
         finally:
             self._result_token.value = None
+            self._result_token.spans = None
             if is_probe:
                 self._settle_breaker_probe()
 

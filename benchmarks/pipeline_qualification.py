@@ -4,6 +4,10 @@ Run: python benchmarks/pipeline_qualification.py validate corpus.json
      python benchmarks/pipeline_qualification.py score corpus.json
      python benchmarks/pipeline_qualification.py mock-replay fake.json
      python benchmarks/pipeline_qualification.py local
+     python benchmarks/pipeline_qualification.py merge-shards fake.json --shards a.json b.json
+     python benchmarks/pipeline_qualification.py identity identity.json
+     python benchmarks/pipeline_qualification.py echo echo.json
+     python benchmarks/pipeline_qualification.py stage-b binding.json
 """
 
 from __future__ import annotations

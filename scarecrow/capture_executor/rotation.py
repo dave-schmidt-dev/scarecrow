@@ -295,6 +295,13 @@ class RotationMixin:
                                 revision=boundary.revision,
                             )
                         far_sink_holder.target = new_sys_capture.ingest_frames
+                        # Resume only on a fresh producer proof for the new
+                        # segment; absent proof leaves the boundary fenced.
+                        if boundary is not None:
+                            proof = boundary.fresh_proof()
+                            if proof is not None and proof.segment == next_segment:
+                                boundary.resume(proof)
+                            boundary.flush_events()
 
                     # Stop the old sys capture after the swap (the worker
                     # already stopped the old mic).

@@ -140,6 +140,10 @@ extension ScarecrowLocalRecorderViewModel {
     }
 
     func apply(event: ScarecrowBridgeEvent) {
+        if let live = event.liveUpdate {
+            applyLive(live)
+            return
+        }
         if consumeCaptureReply(event) { return }
         recordRefusedCommandReply(event)
         if event.name == "capabilities" {

@@ -295,15 +295,10 @@ def parse_sidecar_envelope(raw: bytes) -> dict:
 
 def load_source_entries(session_dir: Path):
     """Load immutable source anchors and explicit producer membership fields."""
-    from .annotations import project_annotations
     from .recording_document import (
         MAX_DOCUMENT_BYTES,
         DocumentCorruptError,
         DocumentNotFoundError,
-        RecordingEntry,
-        compute_digest,
-        compute_entry_digest,
-        validate_fields,
     )
 
     transcript_path = session_dir / "transcript.jsonl"
@@ -320,6 +315,20 @@ def load_source_entries(session_dir: Path):
         ) from exc
     except OSError as exc:
         raise DocumentCorruptError(f"could not read transcript.jsonl: {exc}") from exc
+
+    return parse_source_entries(transcript_bytes)
+
+
+def parse_source_entries(transcript_bytes: bytes):
+    """Pure anchor parse shared by archive loads and live-prefix materialization."""
+    from .annotations import project_annotations
+    from .recording_document import (
+        DocumentCorruptError,
+        RecordingEntry,
+        compute_digest,
+        compute_entry_digest,
+        validate_fields,
+    )
 
     source_sha256 = compute_digest(transcript_bytes)
     try:
@@ -404,20 +413,25 @@ def load_source_entries(session_dir: Path):
     return source_sha256, entries
 
 
-def load_display_evidence(session_dir: Path) -> dict:
-    """Load legacy display inputs without promoting them to membership evidence."""
-    source = _read_file_safe(session_dir / "transcript.jsonl").decode("utf-8")
+def display_segments_of(source: str) -> dict:
+    """Map each event digest to its 1-based display segment (pure)."""
     from .recording_document import compute_entry_digest
 
-    display_segments = {}
-    segment = 1
+    result, segment = {}, 1
     for line in source.splitlines():
         if not line.strip():
             continue
         event = json.loads(line)
         if event.get("type") == "segment_boundary":
             segment += 1
-        display_segments[compute_entry_digest(event)] = segment
+        result[compute_entry_digest(event)] = segment
+    return result
+
+
+def load_display_evidence(session_dir: Path) -> dict:
+    """Load legacy display inputs without promoting them to membership evidence."""
+    source = _read_file_safe(session_dir / "transcript.jsonl").decode("utf-8")
+    display_segments = display_segments_of(source)
     sidecars = {}
     paths = sorted(session_dir.glob("diarization_*.json"))
     if len(paths) > 256:

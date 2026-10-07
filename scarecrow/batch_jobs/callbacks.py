@@ -8,6 +8,7 @@ from __future__ import annotations
 import functools
 
 from .state import _SLOW_RESULT_DELIVERY, log
+from .turn_clock import BatchTurn
 
 
 class _CallbacksMixin:
@@ -129,6 +130,7 @@ class _CallbacksMixin:
                     "Slow STT result delivery: source=mic duration=%.3fs",
                     delivery,
                 )
+        self._publish_turn("mic", text, elapsed)
 
     def _on_sys_batch_result(self, text: str, elapsed: int) -> None:
         """app.py origin: ``_on_sys_batch_result`` (1268-1280)."""
@@ -150,6 +152,18 @@ class _CallbacksMixin:
                     "Slow STT result delivery: source=sys duration=%.3fs",
                     delivery,
                 )
+        self._publish_turn("sys", text, elapsed)
+
+    def _publish_turn(self, source: str, text: str, elapsed: int) -> None:
+        """Hand the completed turn and its frozen span map to the live sink."""
+        sink = self._bindings.on_turn
+        if sink is None or not text:
+            return
+        spans = getattr(self._result_token, "spans", None)
+        try:
+            sink(BatchTurn(source, text, elapsed, spans))
+        except Exception:
+            log.exception("Live turn sink failed for %s", source)
 
     def _warn_rotation_guard(self, site: str) -> None:
         """CV-2 tripwire fired: a teardown worker owns the recorders right

@@ -128,6 +128,7 @@ class EventName(StrEnum):
     DECISION_RESULT = "decision_result"
     LIFECYCLE = "lifecycle"
     PIPELINE_FINISHED = "pipeline_finished"
+    RECORDING_LIVE = "recording_live"
 
 
 COMPONENT_COMMANDS = frozenset(

@@ -186,6 +186,7 @@ TEST_FILES=(
   tests/test_native_runtime_terminal_latch.py
   tests/test_native_bridge_close_and_teardown.py
   tests/test_native_bridge_protocol_framing.py
+  tests/test_native_bridge_capability_contract.py
   tests/test_voice_clip_transport.py
   tests/test_voice_excerpt_audio.py
   tests/test_native_bridge_stop_ordering_heartbeat.py
@@ -204,7 +205,11 @@ TEST_FILES=(
   tests/test_recording_document_rollback.py
   tests/test_recording_document_regressions.py
   tests/test_recording_revision_capacity.py
+  tests/test_recording_document_live.py
+  tests/test_transcript_projection.py
+  tests/test_live_correction_rename.py
   tests/test_native_runtime_recording_documents.py
+  tests/test_native_runtime_live_publication.py
   tests/test_app.py
   tests/test_jsonl_schema.py
   tests/test_recorder_lifecycle.py
@@ -304,6 +309,7 @@ TEST_FILES=(
   tests/test_chunk_buffer.py
   tests/test_source_span_buffer.py
   tests/test_turn_sample_clock.py
+  tests/test_batch_turn_clock.py
   tests/test_aec_capture_lifecycle.py
   tests/test_aec_capture_stream.py
   tests/test_aec_capture_corpus_hook.py

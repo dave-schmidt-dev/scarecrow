@@ -344,3 +344,27 @@ def test_strict_native_fresh_proof_resume_and_collision_are_fenced(tmp_path):
         assert owner._audio_recorder is not None
     finally:
         close(fixture)
+
+
+def test_strict_segment_rotation_resumes_far_reference_in_new_segment(tmp_path):
+    from tests.test_system_routing_boundary import FixtureProvenance
+
+    proof = FixtureProvenance()
+    proof.rate = 48000
+    fixture = owner_fixture(tmp_path, system_provenance=proof)
+    try:
+        assert fixture.runtime.dispatch(command("start")).ok
+        owner = fixture.owner
+        aec, old_system = owner._aec_capture, owner._sys_capture
+        boundary = owner._system_boundary
+        assert boundary.known
+        emit(aec)
+        proof.segment, proof.position = 2, 0
+        owner.poll(elapsed=30)
+        fresh = owner._sys_capture
+        assert owner._segment == 2 and fresh is not None and fresh is not old_system
+        assert boundary.segment == 2 and boundary.known
+        emit(aec, 0.25)
+        assert np.allclose(fresh.drain_buffer(), 0.25)
+    finally:
+        close(fixture)

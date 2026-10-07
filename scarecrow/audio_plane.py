@@ -214,6 +214,12 @@ class AudioPlane:
                 revision=boundary.revision,
             )
         b.far_sink_holder.target = target
+        if boundary is not None and sys_capture is not None and not boundary.known:
+            # Resume only on fresh producer proof; resume() validates segment.
+            proof = boundary.fresh_proof()
+            if proof is not None:
+                boundary.resume(proof)
+            boundary.flush_events()
         if target is None:
             b.on_error("System audio unavailable (aggregate sink missing; INV-6)")
 

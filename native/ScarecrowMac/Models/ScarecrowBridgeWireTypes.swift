@@ -178,6 +178,7 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
     public let telemetry: [String: Double]?
     public let recallTimedOut: Bool?
     public let captureSnapshot: ScarecrowCaptureSnapshot?
+    public let liveUpdate: ScarecrowLiveUpdate?
 
     public init(
         name: String,
@@ -208,8 +209,10 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
         sessionStartedAt: Date? = nil,
         telemetry: [String: Double]? = nil,
         recallTimedOut: Bool? = nil,
-        captureSnapshot: ScarecrowCaptureSnapshot? = nil
+        captureSnapshot: ScarecrowCaptureSnapshot? = nil,
+        liveUpdate: ScarecrowLiveUpdate? = nil
     ) {
+        self.liveUpdate = liveUpdate
         self.name = name
         self.state = state
         self.text = text
@@ -363,7 +366,8 @@ public enum ScarecrowBridgeFrameParser {
         "recording_search",
      "recording_voice_read", "recording_voice_assign",
         "recording_snapshot", "recording_summary_select",
-        "recording_summary_list", "recording_summary_read"
+        "recording_summary_list", "recording_summary_read",
+        "voice_clip_open", "voice_clip_page", "voice_clip_cancel"
     ]
 
     public static func hello(ownerToken: String? = nil) throws -> Data {
@@ -588,6 +592,7 @@ public enum ScarecrowBridgeFrameParser {
         let summarySkipped = payload["summary_skipped"] as? Bool
         let processingSkipped = payload["processing_skipped"] as? Bool
         let discarded = payload["discarded"] as? Bool
+        let liveUpdate = name == "recording_live" ? try ScarecrowLiveUpdate.decode(payload) : nil
         return .init(
             name: name,
             state: state,
@@ -605,7 +610,8 @@ public enum ScarecrowBridgeFrameParser {
             discarded: discarded,
             annotationSessionID: payload["session_id"] as? String,
             timestamp: date(object["timestamp"]),
-            sessionStartedAt: date(payload["started_at"]))
+            sessionStartedAt: date(payload["started_at"]),
+            liveUpdate: liveUpdate)
     }
 
     private static func responseEventName(for command: String, ok: Bool?) -> String? {

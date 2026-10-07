@@ -107,6 +107,7 @@ class ConnectionMixin:
                     "audio_controls",
                     "capture_snapshot",
                     "capture_preferences",
+                    "capture_preferences_update",
                     "capture_inventory",
                     "input_devices",
                     "processing_recovery",

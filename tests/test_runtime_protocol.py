@@ -146,3 +146,16 @@ def test_canonical_voice_and_snapshot_commands_are_archive_operations():
         command = RuntimeCommand.from_message({"command": name, "payload": {}})
         assert command.name in ARCHIVE_COMMANDS
         assert command.to_message()["command"] == name
+
+
+def test_recording_live_event_wire_shape() -> None:
+    assert EventName.RECORDING_LIVE.value == "recording_live"
+    event = RuntimeEvent(
+        sequence=3,
+        name=EventName.RECORDING_LIVE,
+        state=RuntimeState.IDLE,
+        timestamp=1.0,
+        payload={"kind": "delta", "recording_id": "r", "seq": 1},
+    )
+    assert event.to_message()["event"] == "recording_live"
+    assert event.to_message()["payload"]["seq"] == 1

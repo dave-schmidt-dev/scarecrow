@@ -17,6 +17,7 @@ from scarecrow.batch_jobs import (
     BatchSnapshot,
     _BatchCoordinatorCore,
 )
+from scarecrow.batch_jobs.turn_clock import BatchTurn
 from scarecrow.batch_policy import (
     BatchCircuitBreakerPolicy,
     BatchGatePolicy,
@@ -46,8 +47,10 @@ class BatchCoordinator:
     def pause_drain(self, mic: Any, sys_cap: Any, elapsed: int) -> None:
         self._impl._pause_drain(mic, sys_cap, elapsed)
 
-    def submit(self, source: str, audio: Any, elapsed: int) -> bool:
-        return self._impl._submit(source, audio, elapsed)
+    def submit(
+        self, source: str, audio: Any, elapsed: int, span_map: Any = None
+    ) -> bool:
+        return self._impl._submit(source, audio, elapsed, span_map)
 
     def reap(self) -> None:
         self._impl._reap()
@@ -96,5 +99,6 @@ __all__ = [
     "BatchJobLedger",
     "BatchLossLedger",
     "BatchSnapshot",
+    "BatchTurn",
     "BatchWindowPolicy",
 ]

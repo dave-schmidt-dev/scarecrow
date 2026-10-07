@@ -137,6 +137,22 @@ def project_recording_document(doc: RecordingDocument) -> dict:
     return json.loads(json.dumps(result, sort_keys=True))
 
 
+def projection_delta(previous: dict | None, current: dict, limit: int = 64) -> dict:
+    """Bounded changed-entry delta between two projections of one recording."""
+    before = {v["entry_id"]: v for v in (previous or {}).get("entries", [])}
+    after = {v["entry_id"]: v for v in current["entries"]}
+    changed = [v for k, v in after.items() if before.get(k) != v]
+    return {
+        "recording_id": current["recording_id"],
+        "base_projection_digest": (previous or {}).get("projection_digest"),
+        "projection_digest": current["projection_digest"],
+        "revision": current["revision"],
+        "changed": changed[:limit],
+        "removed": sorted(before.keys() - after.keys())[:limit],
+        "truncated": len(changed) > limit or len(before.keys() - after.keys()) > limit,
+    }
+
+
 def apply_projection(doc: RecordingDocument) -> None:
     """Publish the same effective labels into the legacy document entry API."""
     from .recording_document import RecordingEntry

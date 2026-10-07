@@ -301,3 +301,89 @@ def test_ledger_context_cannot_rebind_and_duplicate_receipt_names_reject():
     assert dropped.archive_sample_start is None
     with pytest.raises(ValueError):
         ledger.acknowledge(ArchiveWriteAck(ctx, "reserve", 0, 480))
+
+
+# --- Task 5.1 producer: frozen per-job span maps -------------------------------
+import numpy as np  # noqa: E402
+
+from benchmarks._pipeline_qualification import CLOCK_FIELDS  # noqa: E402
+from scarecrow.batch_jobs.turn_clock import (  # noqa: E402
+    ELAPSED_ONLY_EVIDENCE,
+    TRANSITION_EVIDENCE,
+    freeze_job_spans,
+    gap_envelope,
+)
+from scarecrow.source_span_buffer import SourceSpan, source_drain  # noqa: E402
+
+
+def env(ctx, start, count=480):
+    ns = start * 1_000_000_000 // ctx.sample_rate
+    end = (start + count) * 1_000_000_000 // ctx.sample_rate
+    return ClockEnvelope(
+        ctx, count, start, 100_000_000 + ns, 100_000_000 + end, "available"
+    )
+
+
+def test_drained_and_resampled_batch_keeps_exact_spans():
+    ctx = context(sample_rate=48000)
+    spans = [SourceSpan((env(ctx, 0),)), SourceSpan((env(ctx, 480),))]
+    audio = np.zeros(320, dtype=np.float32)  # 960 frames at 48k -> 320 at 16k
+    drain = source_drain(audio, [0.1, 0.1], spans, 48000, 16000)
+    frozen = freeze_job_spans(drain.span_map, len(audio), 16000)
+    assert [(s.archive_sample_start, s.sample_count) for s in frozen.spans] == [
+        (0, 480),
+        (480, 480),
+    ]
+    assert drain.transform.expected_output_frames == 320
+    validate_span_map(frozen.to_dict())
+
+
+def test_explicit_gap_stays_explicit_and_missing_gap_is_rejected():
+    ctx = context()
+    first = env(ctx, 0)
+    gap = gap_envelope(ctx, 480, "capture drop", "supplied_gap")
+    last = env(ctx, 960)
+    frozen = freeze_job_spans(FrozenSpanMap((first, gap, last)), 1440, 48000)
+    assert frozen.spans[1].archive_sample_start is None
+    assert frozen.spans[1].unknown_reason == "capture drop"
+    validate_span_map(frozen.to_dict())
+    with pytest.raises(ValueError):
+        FrozenSpanMap((first, last))
+
+
+def test_rotation_downgrades_positions_instead_of_stitching():
+    old, new = context(), context(segment_id="segment-2", audio_asset_id="asset-2")
+    first = source_drain(np.zeros(1), [0.1], [SourceSpan((env(old, 0),))], 48000, 48000)
+    second = source_drain(
+        np.zeros(1), [0.1], [SourceSpan((env(new, 0),))], 48000, 48000
+    )
+    with pytest.raises(ValueError):  # a raw stitch is refused by the passive map
+        FrozenSpanMap(first.span_map.spans + second.span_map.spans)
+    sealed = freeze_job_spans([first.span_map, second.span_map], 2, 48000)
+    assert sealed.spans[0].archive_sample_start == 0
+    after = sealed.spans[1]
+    assert after.archive_sample_start is None and after.availability == "unavailable"
+    assert after.sample_count == 480 and after.evidence_kind == TRANSITION_EVIDENCE
+    validate_span_map(sealed.to_dict())
+
+
+def test_elapsed_only_submission_yields_unknown_never_positions():
+    frozen = freeze_job_spans(None, 16000, 16000)
+    (span,) = frozen.spans
+    assert span.sample_count == 16000
+    assert span.archive_sample_start is None
+    assert span.monotonic_start_ns is None and span.monotonic_end_ns is None
+    assert span.availability == "unavailable"
+    assert span.evidence_kind == ELAPSED_ONLY_EVIDENCE
+    validate_span_map(frozen.to_dict())
+    with pytest.raises(TypeError):
+        freeze_job_spans("elapsed=12", 1, 16000)
+
+
+def test_producer_schema_equals_accepted_clock_fields():
+    wire = env(context(), 0).to_dict()
+    assert tuple(sorted(wire.keys() - {"unknown_reason", "evidence_kind"})) == tuple(
+        sorted(CLOCK_FIELDS)
+    )
+    for span in freeze_job_spans(None, 10, 16000).to_dict()["spans"]:
+        validate_clock(span)

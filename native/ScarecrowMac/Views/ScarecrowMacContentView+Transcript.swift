@@ -8,11 +8,23 @@ import SwiftUI
 import ScarecrowShared
 
 extension ScarecrowMacContentView {
+    /// Status line shown while the live transcript resynchronizes.
+    @ViewBuilder var liveSyncNoticeView: some View {
+        if let notice = model.liveSyncNotice {
+            Text(notice)
+                .font(ScarecrowDesign.Typography.label)
+                .foregroundStyle(Color.scarecrowTextMuted)
+                .accessibilityLabel(notice)
+                .accessibilityIdentifier("scarecrow.mac.liveTranscript.syncNotice")
+        }
+    }
+
     var transcript: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
             Text("LIVE TRANSCRIPT")
                 .font(ScarecrowDesign.Typography.label)
                 .foregroundStyle(Color.scarecrowTextPrimary)
+            liveSyncNoticeView
             if !model.transcriptLines.isEmpty || !model.savedAnnotations.isEmpty {
                 transcriptColumnHeader
             }

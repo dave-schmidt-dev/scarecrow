@@ -142,6 +142,13 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     var capturePreferenceRevisionFloor: Int?
     var captureInventoryRevisionFloor: Int?
 
+    /// Ordered live projection mirrors by stable recording id (`recording_live` stream).
+    @Published public internal(set) var liveMirrors: [String: ScarecrowLiveMirror] = [:]
+    @Published public internal(set) var liveNotice: String?
+    var liveResyncInFlight: Set<String> = []
+    /// Recording ids for which a document re-read was requested (observable by tests).
+    var liveResyncRequestLog: [String] = []
+
     let bridge: any ScarecrowBridgeServing
     let microphonePermission: any ScarecrowMacMicrophonePermissionProviding
 

@@ -1,0 +1,218 @@
+import Foundation
+
+/// One canonical projection entry carried by a `recording_live` delta. The
+/// native client never recomputes projection fields; it stores exactly what the
+/// runtime published (human-protected text/speaker/visibility included).
+public struct ScarecrowLiveEntry: Equatable, Sendable {
+    public let entryID: String
+    public let entryType: String?
+    public let text: String?
+    public let speaker: String?
+    public let isDeleted: Bool
+    /// Canonical JSON of the whole entry, so unmodelled fields still compare exactly.
+    public let canonicalJSON: Data
+}
+
+public struct ScarecrowLiveDelta: Equatable, Sendable {
+    public let baseProjectionDigest: String?
+    public let projectionDigest: String
+    public let changed: [ScarecrowLiveEntry]
+    public let removed: [String]
+    public let truncated: Bool
+}
+
+/// Decoded `recording_live` event payload (see scarecrow/native_runtime/live_publication.py).
+public struct ScarecrowLiveUpdate: Equatable, Sendable {
+    public enum Kind: String, Sendable { case delta, resync, rebind, rejected }
+    public let kind: Kind
+    public let recordingID: String
+    public let address: String?
+    public let seq: Int?
+    public let generation: Int?
+    public let count: Int?
+    public let prefixDigest: String?
+    public let baseCount: Int?
+    public let basePrefixDigest: String?
+    public let status: String?
+    public let suppressedCount: Int
+    public let delta: ScarecrowLiveDelta?
+    public let reason: String?
+    public let projectionDigest: String?
+
+    /// Strict decode: any missing or mistyped field for the kind is an invalid frame.
+    static func decode(_ payload: [String: Any]) throws -> ScarecrowLiveUpdate {
+        let invalid = ScarecrowBridgeClientError.invalidFrame
+        guard let rawKind = payload["kind"] as? String, let kind = Kind(rawValue: rawKind),
+              let recordingID = payload["recording_id"] as? String, !recordingID.isEmpty else { throw invalid }
+        func int(_ key: String) -> Int? { recordingWireInteger(payload[key]) }
+        func string(_ key: String) -> String? { payload[key] as? String }
+        if kind == .rejected {
+            guard let reason = string("reason") else { throw invalid }
+            return .init(kind: kind, recordingID: recordingID, address: nil, seq: nil, generation: nil,
+                         count: nil, prefixDigest: nil, baseCount: nil, basePrefixDigest: nil, status: nil,
+                         suppressedCount: 0, delta: nil, reason: reason, projectionDigest: nil)
+        }
+        guard let address = string("address"), let seq = int("seq"), seq >= 1,
+              let generation = int("generation"), generation >= 0 else { throw invalid }
+        var count: Int?, prefix: String?, baseCount: Int?, basePrefix: String?
+        var delta: ScarecrowLiveDelta?
+        var projectionDigest: String?
+        switch kind {
+        case .delta:
+            guard let c = int("count"), let p = string("prefix_digest"), let bc = int("base_count"),
+                  let bp = string("base_prefix_digest"), c >= 0, bc >= 0,
+                  let raw = payload["delta"] as? [String: Any] else { throw invalid }
+            count = c; prefix = p; baseCount = bc; basePrefix = bp
+            delta = try decodeDelta(raw)
+        case .resync:
+            guard let c = int("count"), let p = string("prefix_digest"), c >= 0,
+                  let d = string("projection_digest"), string("reason") != nil else { throw invalid }
+            count = c; prefix = p; projectionDigest = d
+        default: break
+        }
+        let suppressed = (payload["suppressed"] as? [Any])?.count ?? 0
+        return .init(kind: kind, recordingID: recordingID, address: address, seq: seq, generation: generation,
+                     count: count, prefixDigest: prefix, baseCount: baseCount, basePrefixDigest: basePrefix,
+                     status: string("status"), suppressedCount: suppressed, delta: delta,
+                     reason: string("reason"), projectionDigest: projectionDigest)
+    }
+
+    private static func decodeDelta(_ raw: [String: Any]) throws -> ScarecrowLiveDelta {
+        let invalid = ScarecrowBridgeClientError.invalidFrame
+        guard let digest = raw["projection_digest"] as? String,
+              let changed = raw["changed"] as? [[String: Any]],
+              let removed = raw["removed"] as? [String],
+              let truncated = recordingWireBoolean(raw["truncated"]) else { throw invalid }
+        let entries = try changed.map { item -> ScarecrowLiveEntry in
+            guard let id = item["entry_id"] as? String,
+                  let json = try? JSONSerialization.data(withJSONObject: item, options: [.sortedKeys]) else { throw invalid }
+            return .init(entryID: id, entryType: item["entry_type"] as? String, text: item["text"] as? String,
+                         speaker: item["speaker"] as? String,
+                         isDeleted: recordingWireBoolean(item["is_deleted"]) ?? false, canonicalJSON: json)
+        }
+        return .init(baseProjectionDigest: raw["base_projection_digest"] as? String, projectionDigest: digest,
+                     changed: entries, removed: removed, truncated: truncated)
+    }
+}
+
+/// Explicit consumer state: never a silent merge.
+public enum ScarecrowLiveSyncState: Equatable, Sendable {
+    case live
+    /// Gap, mismatch, newer generation or reconnect: deltas are held back until a resync baseline arrives.
+    case resyncRequired(reason: String)
+}
+
+public enum ScarecrowLiveOutcome: Equatable, Sendable {
+    case applied
+    case duplicate
+    case stale
+    case needsResync(reason: String)
+    case rejected(reason: String)
+    case addressRebound
+}
+
+/// Per-recording ordered mirror of the runtime's live projection stream.
+public struct ScarecrowLiveMirror: Equatable, Sendable {
+    public let recordingID: String
+    public private(set) var address: String
+    public private(set) var staleAddresses: [String] = []
+    public private(set) var lastSeq = 0
+    public private(set) var generation = 0
+    public private(set) var count = 0
+    public private(set) var prefixDigest: String?
+    public private(set) var projectionDigest: String?
+    public private(set) var state: ScarecrowLiveSyncState = .live
+    public private(set) var entries: [String: ScarecrowLiveEntry] = [:]
+    public private(set) var order: [String] = []
+    public private(set) var lastRejection: String?
+
+    public init(recordingID: String, address: String) {
+        self.recordingID = recordingID
+        self.address = address
+    }
+
+    public var orderedEntries: [ScarecrowLiveEntry] { order.compactMap { entries[$0] } }
+    public func isStale(address candidate: String) -> Bool { staleAddresses.contains(candidate) }
+
+    /// A reconnect replays or drops events; the baseline can no longer be trusted.
+    public mutating func markReconnected() {
+        if state == .live { state = .resyncRequired(reason: "reconnect") }
+    }
+
+    public mutating func apply(_ update: ScarecrowLiveUpdate) -> ScarecrowLiveOutcome {
+        if update.kind == .rejected {
+            lastRejection = update.reason
+            return .rejected(reason: update.reason ?? "rejected")
+        }
+        guard let seq = update.seq, let generation = update.generation, let address = update.address else {
+            return .rejected(reason: "malformed")
+        }
+        if generation < self.generation { return .stale }
+        if seq <= lastSeq, generation == self.generation { return .duplicate }
+        let newerGeneration = generation > self.generation
+        switch update.kind {
+        case .resync:
+            adoptBaseline(update, seq: seq, generation: generation, address: address)
+            return .applied
+        case .rebind:
+            rebind(to: address)
+            if newerGeneration { return requireResync("generation") }
+            if seq != lastSeq + 1 { return requireResync("gap") }
+            lastSeq = seq
+            return .addressRebound
+        default:
+            if newerGeneration { return requireResync("generation") }
+            if seq != lastSeq + 1 { return requireResync("gap") }
+            return applyDelta(update, seq: seq)
+        }
+    }
+
+    private mutating func requireResync(_ reason: String) -> ScarecrowLiveOutcome {
+        state = .resyncRequired(reason: reason)
+        return .needsResync(reason: reason)
+    }
+
+    private mutating func rebind(to newAddress: String) {
+        if newAddress != address {
+            if !staleAddresses.contains(address) { staleAddresses.append(address) }
+            staleAddresses.removeAll { $0 == newAddress }
+            address = newAddress
+        }
+    }
+
+    private mutating func adoptBaseline(_ update: ScarecrowLiveUpdate, seq: Int, generation: Int, address: String) {
+        rebind(to: address)
+        lastSeq = seq
+        self.generation = generation
+        count = update.count ?? 0
+        prefixDigest = update.prefixDigest
+        projectionDigest = update.projectionDigest
+        // The document is re-read by the caller; the old entries are no longer trusted.
+        entries = [:]
+        order = []
+        state = .live
+    }
+
+    private mutating func applyDelta(_ update: ScarecrowLiveUpdate, seq: Int) -> ScarecrowLiveOutcome {
+        guard state == .live else { return requireResync("awaiting_resync") }
+        guard let delta = update.delta, let newCount = update.count, let baseCount = update.baseCount else {
+            return requireResync("malformed")
+        }
+        // A prefix we never saw (first event of a fresh mirror) is only valid at count 0.
+        let prefixMatches = baseCount == count && (prefixDigest == nil ? count == 0 : update.basePrefixDigest == prefixDigest)
+        if !prefixMatches { return requireResync("prefix_mismatch") }
+        if delta.truncated { return requireResync("truncated") }
+        if delta.baseProjectionDigest != projectionDigest { return requireResync("projection_mismatch") }
+        for entry in delta.changed {
+            if entries[entry.entryID] == nil { order.append(entry.entryID) }
+            entries[entry.entryID] = entry
+        }
+        for id in delta.removed { entries[id] = nil }
+        order.removeAll { entries[$0] == nil }
+        lastSeq = seq
+        count = newCount
+        prefixDigest = update.prefixDigest
+        projectionDigest = delta.projectionDigest
+        return .applied
+    }
+}

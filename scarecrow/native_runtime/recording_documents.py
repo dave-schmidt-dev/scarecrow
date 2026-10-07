@@ -29,6 +29,9 @@ from scarecrow.runtime_protocol import (
     RuntimeErrorCode,
     RuntimeResponse,
 )
+from scarecrow.session.rename_handoff import AddressBook
+
+from .live_publication import LivePublisher
 
 log = logging.getLogger("scarecrow.native_runtime.recording_documents")
 
@@ -98,6 +101,26 @@ class RecordingDocumentsMixin:
         self._archive_pending = 0
         self._archive_pending_lock = threading.Lock()
         self._archive_max_pending = 16
+        self.live_publisher = LivePublisher(
+            lambda **event: self.emit_recording_live(**event)
+        )
+
+    def build_address_book(self) -> AddressBook:
+        """Fenced rename handoff bound to this runtime's store and live stream."""
+        store = self.document_store
+
+        def publish(address: str) -> None:
+            rid = book.resolve(address).recording_id
+            if rid is not None:
+                self.live_publisher.rebind(rid, address)
+
+        book = AddressBook(
+            store.recordings_root,
+            drain=self.live_publisher.drain,
+            publish=publish,
+            store_lock=store.session_lock,
+        )
+        return book
 
     def fence_recording_documents(self) -> None:
         """Stop admission and publication before capture durable close."""

@@ -224,6 +224,10 @@ class EventsStateMixin:
                 log.debug("speakers confirmation unavailable", exc_info=True)
         return lines
 
+    def emit_recording_live(self, **payload: object) -> RuntimeEvent:
+        """Publish one bounded live projection event (wire shape: live_publication)."""
+        return self._emit(EventName.RECORDING_LIVE, **payload)
+
     def emit_status(
         self,
         message: str,

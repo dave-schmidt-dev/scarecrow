@@ -237,7 +237,10 @@ extension ScarecrowLocalRecorderViewModel {
                 "lifecycle=connected_session_interrupted state=\(runtimeState.rawValue)")
         }
         connectionState = connection
-        if connection == .connected { requestCaptureSnapshot() }
+        if connection == .connected {
+            requestCaptureSnapshot()
+            liveRecordingsReconnected()
+        }
         // A device ID is meaningful only for the bridge connection that
         // supplied it. Do not keep old microphone options visible across a
         // loss or a newly established connection.

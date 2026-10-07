@@ -561,3 +561,34 @@ def test_nonobject_stage_b_cli_fails_closed(tmp_path):
     )
     assert run.returncode == 2
     assert json.loads(run.stdout)["status"] == "UNQUALIFIED"
+
+
+@pytest.mark.parametrize("keys", [("original_id",), ("run_id", "turn_id")])
+def test_calibration_held_out_query_identity_overlap_is_rejected(keys):
+    spec = identity_spec()
+    calibration = next(q for q in spec["queries"] if q["partition"] == "calibration")
+    held_out = next(q for q in spec["queries"] if q["partition"] == "held_out")
+    for key in keys:
+        held_out[key] = calibration[key]
+    assert score_identity(spec)["harness_stage_a_status"] == "REJECTED"
+
+
+def test_usage_docstring_lists_every_cli_command(monkeypatch, capsys):
+    import argparse
+
+    from benchmarks import pipeline_qualification as cli
+
+    captured = {}
+    original = argparse.ArgumentParser.add_argument
+
+    def spy(self, *args, **kwargs):
+        if args == ("command",):
+            captured["choices"] = kwargs["choices"]
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(argparse.ArgumentParser, "add_argument", spy)
+    cli.main(["--help"])
+    capsys.readouterr()
+    assert captured["choices"]
+    for command in captured["choices"]:
+        assert f"pipeline_qualification.py {command}" in cli.__doc__

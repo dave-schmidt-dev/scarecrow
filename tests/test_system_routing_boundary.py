@@ -329,3 +329,18 @@ def test_direct_unqualified_raw_ingress_is_quarantined(capture):
     assert boundary.close_requested
     assert capture.drain_buffer() is None
     assert sf.info(capture._output_path).frames == 0
+
+
+def test_placeholder_unexpected_writer_error_is_never_left_queued(capture, monkeypatch):
+    failed = threading.Event()
+
+    def write(_data):
+        failed.set()
+        raise RuntimeError("synthetic non-soundfile writer failure")
+
+    monkeypatch.setattr(capture._sound_file, "write", write)
+    assert capture.ingest_placeholder(FixtureProvenance().span(160, 0))
+    assert failed.wait(1)
+    capture.stop()
+    assert capture.disk_write_failed
+    assert capture.placeholder_events[0]["state"] == "write_failed"
