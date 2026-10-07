@@ -140,6 +140,7 @@ TEST_FILES=(
   tests/test_capture_preferences.py
   tests/test_component_readiness.py
   tests/test_native_runtime_components.py
+  tests/test_native_production_components.py
   tests/test_mac_installer.py
   tests/test_build_install_mac_app.py
   tests/test_native_mvp_contract_cloudkit_gate.py

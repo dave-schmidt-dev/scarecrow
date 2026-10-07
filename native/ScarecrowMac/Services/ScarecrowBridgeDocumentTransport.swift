@@ -70,7 +70,7 @@ public final class ScarecrowBridgeDocumentResponseAwaiter {
 /// Shares the bridge's existing response awaiter and negotiated socket, with additive listeners.
 @MainActor
 final class ScarecrowBridgeComponentTransportState {
-    static let commands: Set<String> = ["component_settings", "component_inspect", "component_select", "component_clear"]
+    static let commands: Set<String> = ["component_status", "component_settings", "component_inspect", "component_select", "component_clear"]
     let awaiter = ScarecrowBridgeDocumentResponseAwaiter()
     private var capability: Bool?
     private var listeners: [UUID: @MainActor (ScarecrowBridgeConnectionState) -> Void] = [:]

@@ -13,6 +13,9 @@ from types import TracebackType
 
 from scarecrow.decision_runtime import DurableDecisionAdapter
 from scarecrow.native_runtime import RuntimeCoordinator, ScarecrowHeadlessCaptureOwner
+from scarecrow.native_runtime.component_configuration import (
+    production_component_configuration,
+)
 from scarecrow.runtime_protocol import (
     RuntimeEvent,
 )
@@ -73,11 +76,15 @@ class NativeBridgeServer(ConnectionMixin):
             # The production bridge owns real capture.  A NullCaptureOwner is
             # reserved for protocol tests/status-only clients; using it here
             # would make a successful START response lie about recording.
+            readiness, settings, processing_owner = production_component_configuration()
             self.runtime = RuntimeCoordinator(
                 capture=ScarecrowHeadlessCaptureOwner(),
                 decision_adapter=DurableDecisionAdapter(),
                 event_sink=self._on_runtime_event,
                 owner_id="native-bridge",
+                readiness_service=readiness,
+                component_settings_store=settings,
+                component_processing_owner=processing_owner,
             )
             self.runtime.recover_postprocessing()
         self._stop = threading.Event()

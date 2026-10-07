@@ -362,7 +362,8 @@ public enum ScarecrowBridgeFrameParser {
         "recording_undo",
         "recording_search",
      "recording_voice_read", "recording_voice_assign",
-        "recording_snapshot", "recording_summary_select"
+        "recording_snapshot", "recording_summary_select",
+        "recording_summary_list", "recording_summary_read"
     ]
 
     public static func hello(ownerToken: String? = nil) throws -> Data {

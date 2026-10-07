@@ -62,6 +62,13 @@ not load models, install/download assets, perform inference, change defaults or
 modify daemon protocols. The injected probe must yield; capture never waits for
 its observation or cancellation. Existing bridge handlers remain unchanged.
 
+The default `NativeBridgeServer` composes this service with installed-package
+metadata checks and the selected-GGUF processing owner. Missing dependencies
+are reported by package name; installed packages remain `unknown` until runtime
+identity can be observed. A saved selection and its verification receipt remain
+separate from loaded runtime evidence. Explicit verification loads and closes
+only the selected GGUF, while summary jobs keep the admitted asset and generation.
+
 ## Requirements
 
 - Python 3.12+

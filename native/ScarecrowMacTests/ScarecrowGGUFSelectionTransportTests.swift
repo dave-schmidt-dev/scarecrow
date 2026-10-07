@@ -15,6 +15,7 @@ private final class ComponentWireBridge: ScarecrowBridgeServing, ScarecrowCompon
         let continuation: CheckedContinuation<ScarecrowRecordingDocumentResponse, Error>
     }
     var calls: [Call] = []
+    private var callObservers: [(minimumCount: Int, action: @MainActor () -> Void)] = []
     var states: [UUID: @MainActor (ScarecrowBridgeConnectionState) -> Void] = [:]
     func connect() async {}
     func disconnect() {}
@@ -29,7 +30,16 @@ private final class ComponentWireBridge: ScarecrowBridgeServing, ScarecrowCompon
     }
     func sendComponentCommand(name: String, payload: [String: Any], requestID: String,
                               timeout: TimeInterval) async throws -> ScarecrowRecordingDocumentResponse {
-        try await withCheckedThrowingContinuation { calls.append(.init(name: name, payload: payload, id: requestID, continuation: $0)) }
+        try await withCheckedThrowingContinuation { continuation in
+            calls.append(.init(name: name, payload: payload, id: requestID, continuation: continuation))
+            let ready = callObservers.filter { $0.minimumCount <= calls.count }
+            callObservers.removeAll { $0.minimumCount <= calls.count }
+            ready.forEach { $0.action() }
+        }
+    }
+    func whenCallCount(_ minimumCount: Int, action: @escaping @MainActor () -> Void) {
+        if calls.count >= minimumCount { action() }
+        else { callObservers.append((minimumCount, action)) }
     }
     func state(_ value: ScarecrowBridgeConnectionState) { for callback in states.values { callback(value) } }
     static func asset(sha: String = String(repeating: "a", count: 64)) -> [String: Any] {
@@ -57,6 +67,40 @@ private final class ComponentWireBridge: ScarecrowBridgeServing, ScarecrowCompon
 
 final class ScarecrowGGUFSelectionTransportTests: XCTestCase {
     @MainActor private func drain() async { for _ in 0..<20 { await Task.yield() } }
+
+    @MainActor
+    private func waitForCalls(_ bridge: ComponentWireBridge, count: Int) async -> Bool {
+        guard bridge.calls.count < count else { return true }
+        let sent = expectation(description: "component command count reaches \(count)")
+        bridge.whenCallCount(count) { sent.fulfill() }
+        await fulfillment(of: [sent], timeout: 1)
+        let reached = bridge.calls.count >= count
+        if !reached { XCTFail("Component command count did not reach \(count)") }
+        return reached
+    }
+
+    @MainActor
+    private func waitForPending(_ bridge: ComponentWireBridge, count: Int) async -> Bool {
+        let deadline = Date().addingTimeInterval(1)
+        while ScarecrowComponentCommandGate.pendingCount(through: bridge) != count,
+              Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        let reached = ScarecrowComponentCommandGate.pendingCount(through: bridge) == count
+        if !reached { XCTFail("Gate pending count did not reach \(count)") }
+        return reached
+    }
+
+    @MainActor
+    private func waitForSelection(_ model: ScarecrowModelsViewModel, revision: Int) async -> Bool {
+        let deadline = Date().addingTimeInterval(1)
+        while model.selectedGGUF?.revision != revision, Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        let reached = model.selectedGGUF?.revision == revision
+        if !reached { XCTFail("Selection revision did not become \(revision)") }
+        return reached
+    }
 
     @MainActor
     private final class MountPermission: ScarecrowMacMicrophonePermissionProviding {
@@ -131,14 +175,37 @@ final class ScarecrowGGUFSelectionTransportTests: XCTestCase {
         let bridge = ComponentWireBridge()
         let client = ScarecrowBridgeGGUFSelectionClient(bridge: bridge)
         var cancelled = 0
+        var oldCallbacks = 0
         var latest: ScarecrowGGUFSelection?
-        let cancel = client.snapshot { if case .failure = $0 { cancelled += 1 } }
-        await drain(); cancel()
-        _ = client.snapshot { latest = try? $0.get() }
-        await drain()
-        XCTAssertEqual(bridge.calls.count, 2)
-        bridge.reply(1, revision: 2); await drain()
-        bridge.reply(0, revision: 1); await drain()
+        let lateOldReply = expectation(description: "canceled request ignores its late response")
+        lateOldReply.isInverted = true
+        let cancel = client.snapshot { result in
+            oldCallbacks += 1
+            if case .failure = result { cancelled += 1 }
+            if case .success = result { lateOldReply.fulfill() }
+        }
+        guard await waitForCalls(bridge, count: 1) else { return }
+        let firstGeneration = bridge.calls[0].payload["generation"] as! Int
+        cancel()
+        XCTAssertEqual(cancelled, 1)
+        XCTAssertEqual(oldCallbacks, 1)
+
+        let latestReply = expectation(description: "replacement request publishes")
+        _ = client.snapshot {
+            latest = try? $0.get()
+            latestReply.fulfill()
+        }
+        guard await waitForPending(bridge, count: 2) else { return }
+        XCTAssertEqual(bridge.calls.count, 1, "Replacement stays queued until the active response arrives")
+
+        bridge.reply(0, revision: 1)
+        guard await waitForCalls(bridge, count: 2) else { return }
+        XCTAssertGreaterThan(bridge.calls[1].payload["generation"] as! Int, firstGeneration)
+        await fulfillment(of: [lateOldReply], timeout: 0.05)
+        XCTAssertEqual(oldCallbacks, 1, "The old reply cannot publish after cancellation")
+
+        bridge.reply(1, revision: 2)
+        await fulfillment(of: [latestReply], timeout: 1)
         XCTAssertEqual(cancelled, 1)
         XCTAssertEqual(latest?.revision, 2)
     }
@@ -149,12 +216,19 @@ final class ScarecrowGGUFSelectionTransportTests: XCTestCase {
         let client = ScarecrowBridgeGGUFSelectionClient(bridge: bridge)
         let observation = ScarecrowComponentClient { _, _ in {} }
         let model = ScarecrowModelsViewModel(client: observation, selectionClient: client)
-        model.reloadSelection(); await drain()
-        bridge.state(.connected); await drain()
-        XCTAssertEqual(bridge.calls.count, 2)
-        XCTAssertGreaterThan(bridge.calls[1].payload["generation"] as! Int, bridge.calls[0].payload["generation"] as! Int)
-        bridge.reply(1, revision: 3); await drain()
-        bridge.reply(0, revision: 1); await drain()
+        model.reloadSelection()
+        guard await waitForCalls(bridge, count: 1) else { return }
+        let firstGeneration = bridge.calls[0].payload["generation"] as! Int
+
+        bridge.state(.connected)
+        guard await waitForPending(bridge, count: 2) else { return }
+        XCTAssertEqual(bridge.calls.count, 1, "Reconnect reload waits for the active backend response")
+        bridge.reply(0, revision: 1)
+        guard await waitForCalls(bridge, count: 2) else { return }
+        XCTAssertGreaterThan(bridge.calls[1].payload["generation"] as! Int, firstGeneration)
+
+        bridge.reply(1, revision: 3)
+        guard await waitForSelection(model, revision: 3) else { return }
         XCTAssertEqual(model.selectedGGUF?.revision, 3)
         XCTAssertFalse(model.selectionBusy)
     }

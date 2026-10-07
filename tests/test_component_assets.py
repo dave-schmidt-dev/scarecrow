@@ -170,12 +170,19 @@ def test_native_selection_regressions_execute(tmp_path):
     root = Path(__file__).resolve().parents[1]
     paths = [
         "native/ScarecrowMac/Models/ScarecrowComponentTypes.swift",
+        "native/ScarecrowMac/Models/ScarecrowRecordingDocumentTypes.swift",
+        "native/ScarecrowMac/Models/ScarecrowBridgeAudioControls.swift",
+        "native/ScarecrowMac/Models/ScarecrowBridgeWireTypes.swift",
+        "native/ScarecrowMac/Services/ScarecrowBridgeDocumentTransport.swift",
+        "native/ScarecrowMac/Services/ScarecrowBridgeGGUFSelectionClient.swift",
         "native/ScarecrowMac/Services/ScarecrowComponentClient.swift",
         "native/ScarecrowMac/ViewModels/ScarecrowModelsViewModel.swift",
         "native/ScarecrowMacTests/ScarecrowComponentSelectionTests.swift",
     ]
     source = "\n".join((root / path).read_text() for path in paths)
     source = source.replace("@testable import ScarecrowMac", "")
+    # This Foundation-only source closure does not reference shared-module symbols.
+    source = source.replace("import ScarecrowShared", "")
     source += """
 let suite = XCTestSuite(forTestCaseClass: ScarecrowComponentSelectionTests.self)
 suite.run()

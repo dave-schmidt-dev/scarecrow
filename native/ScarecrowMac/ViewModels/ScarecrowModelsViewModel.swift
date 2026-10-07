@@ -32,7 +32,7 @@ final class ScarecrowModelsViewModel: ObservableObject {
     private let selectionDeadline: TimeInterval
     var canSelectGGUF: Bool { selectionClient != nil && !selectionBusy && selectionTicket == nil }
     private let client: any ScarecrowComponentServing
-    private let configured: [ScarecrowComponentRole: ScarecrowComponentIdentity]
+    private var configured: [ScarecrowComponentRole: ScarecrowComponentIdentity]
     private let clock: () -> Date
     private let schedule: Schedule
     private let deadline: TimeInterval
@@ -69,8 +69,10 @@ final class ScarecrowModelsViewModel: ObservableObject {
         if let selectionClient {
             selectionProgress = "Choose an existing GGUF reference"
             reconnectCancel = selectionClient.observeReconnect { [weak self] in
-                self?.cancelSelection()
-                self?.reloadSelection()
+                guard let self else { return }
+                self.cancelSelection()
+                self.reloadSelection()
+                self.refresh()
             }
         }
     }
@@ -86,6 +88,10 @@ final class ScarecrowModelsViewModel: ObservableObject {
     }
 
     private func rebuild() {
+        if let source = client as? any ScarecrowComponentConfigurationProviding,
+           let observed = source.observedConfiguredComponents {
+            configured = observed
+        }
         rows = ScarecrowComponentRole.allCases.map {
             ScarecrowComponentRow(role: $0, configured: configured[$0],
                                   observation: observations[$0], now: clock(), maxAge: maxAge)
@@ -121,15 +127,19 @@ final class ScarecrowModelsViewModel: ObservableObject {
             let ticket = UUID()
             inFlight[role] = ticket
             waiting.insert(role)
-            timers[role] = schedule(deadline) { [weak self] in
-                guard let self, self.generation == token, self.waiting.remove(role) != nil else { return }
-                self.observations[role] = self.terminal(role, .timeout)
-                self.timers.removeValue(forKey: role)?()
-                self.cancellations.removeValue(forKey: role)?()
-                self.rebuild()
-                self.isRefreshing = !self.waiting.isEmpty
+            let beginDeadline: @MainActor () -> Void = { [weak self] in
+                guard let self, self.generation == token, self.waiting.contains(role),
+                      self.timers[role] == nil else { return }
+                self.timers[role] = self.schedule(self.deadline) { [weak self] in
+                    guard let self, self.generation == token, self.waiting.remove(role) != nil else { return }
+                    self.observations[role] = self.terminal(role, .timeout)
+                    self.timers.removeValue(forKey: role)?()
+                    self.cancellations.removeValue(forKey: role)?()
+                    self.rebuild()
+                    self.isRefreshing = !self.waiting.isEmpty
+                }
             }
-            let cancel = client.observe(role) { [weak self] result in
+            let completion: ScarecrowComponentServing.Completion = { [weak self] result in
                 guard let self, self.inFlight[role] == ticket else { return }
                 self.inFlight.removeValue(forKey: role)
                 guard self.generation == token, self.waiting.remove(role) != nil else { return }
@@ -142,6 +152,13 @@ final class ScarecrowModelsViewModel: ObservableObject {
                 }
                 self.rebuild()
                 self.isRefreshing = !self.waiting.isEmpty
+            }
+            let cancel: Cancel
+            if let dispatchAware = client as? any ScarecrowComponentDispatchNotifying {
+                cancel = dispatchAware.observe(role, onDispatch: beginDeadline, completion: completion)
+            } else {
+                beginDeadline()
+                cancel = client.observe(role, completion: completion)
             }
             if waiting.contains(role) { cancellations[role] = cancel }
         }

@@ -136,12 +136,8 @@ public struct ScarecrowMacContentView: View {
 
     public init(model: ScarecrowLocalRecorderViewModel, recordingsDirectory: URL? = nil) {
         self.init(model: model, recordingsDirectory: recordingsDirectory,
-                  componentClient: ScarecrowComponentClient { role, completion in
-                      completion(.success(ScarecrowComponentObservation(
-                          role: role, state: .unknown, observedAt: Date(),
-                          source: "No runtime observation source injected")))
-                      return {}
-                  }, selectionClient: ScarecrowBridgeGGUFSelectionClient(bridge: model.bridge))
+                  componentClient: ScarecrowBridgeComponentObservationClient(bridge: model.bridge),
+                  selectionClient: ScarecrowBridgeGGUFSelectionClient(bridge: model.bridge))
     }
 
     /// The standalone observation client is independent of capture and device routing.

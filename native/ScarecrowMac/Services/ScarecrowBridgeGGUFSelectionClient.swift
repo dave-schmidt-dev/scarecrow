@@ -11,13 +11,80 @@ public protocol ScarecrowComponentCommandServing: AnyObject {
     ) -> ScarecrowBridgeCancellable
 }
 
+/// One process-wide sequence binds all component commands to the backend generation.
+@MainActor
+enum ScarecrowComponentCommandGeneration {
+    private static var value = Int(Date().timeIntervalSince1970 * 1000)
+    private static let limit = 9_007_199_254_740_992
+
+    static func next() throws -> Int {
+        guard value >= 0, value < limit - 1 else { throw ScarecrowBridgeClientError.invalidFrame }
+        value += 1
+        return value
+    }
+}
+
+/// Serializes backend component operations because each accepted command advances one shared authority token.
+@MainActor
+enum ScarecrowComponentCommandGate {
+    static let maximumPendingPerTransport = 4
+    private static var tails: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private static var tailIDs: [ObjectIdentifier: UUID] = [:]
+    private static var pendingCounts: [ObjectIdentifier: Int] = [:]
+
+    static func pendingCount(through transport: any ScarecrowComponentCommandServing) -> Int {
+        pendingCounts[ObjectIdentifier(transport), default: 0]
+    }
+
+    static func send(through transport: any ScarecrowComponentCommandServing,
+                     name: String, payload: [String: Any], requestID: String, timeout: TimeInterval,
+                     while shouldSend: @escaping @MainActor () -> Bool,
+                     onAdmitted: @escaping @MainActor () -> Void = {})
+        async throws -> (response: ScarecrowRecordingDocumentResponse, generation: Int) {
+        let key = ObjectIdentifier(transport)
+        guard pendingCounts[key, default: 0] < maximumPendingPerTransport else {
+            throw ScarecrowBridgeClientError.commandFailed(
+                "The component command queue is full. Retry after a pending request finishes.",
+                code: "component_busy")
+        }
+        pendingCounts[key, default: 0] += 1
+        let previous = tails[key]
+        let operation = Task { @MainActor in
+            await previous?.value
+            defer { Self.release(key) }
+            guard shouldSend() else { throw CancellationError() }
+            var commandPayload = payload
+            let generation = try ScarecrowComponentCommandGeneration.next()
+            commandPayload["generation"] = generation
+            onAdmitted()
+            let response = try await transport.sendComponentCommand(
+                name: name, payload: commandPayload, requestID: requestID, timeout: timeout)
+            return (response, generation)
+        }
+        let tailID = UUID()
+        tailIDs[key] = tailID
+        tails[key] = Task { @MainActor in
+            _ = try? await operation.value
+            guard tailIDs[key] == tailID else { return }
+            tailIDs.removeValue(forKey: key)
+            tails.removeValue(forKey: key)
+        }
+        return try await operation.value
+    }
+
+    private static func release(_ key: ObjectIdentifier) {
+        let remaining = max(0, pendingCounts[key, default: 1] - 1)
+        if remaining == 0 { pendingCounts.removeValue(forKey: key) }
+        else { pendingCounts[key] = remaining }
+    }
+}
+
 
 /// Production reference settings over the recorder's existing command socket.
 @MainActor
 final class ScarecrowBridgeGGUFSelectionClient: ScarecrowGGUFSelectionServing {
     private let transport: (any ScarecrowComponentCommandServing)?
     private let deadline: TimeInterval
-    private static var generation = Int(Date().timeIntervalSince1970 * 1000)
     private var active: UUID?
 
     init(bridge: any ScarecrowBridgeServing, deadline: TimeInterval = 29) {
@@ -105,18 +172,16 @@ final class ScarecrowBridgeGGUFSelectionClient: ScarecrowGGUFSelectionServing {
         }
         let ticket = UUID()
         active = ticket
-        Self.generation += 1
-        let generation = Self.generation
         let requestID = UUID().uuidString
         var request = payload
-        request["generation"] = generation
         request["deadline"] = deadline
         let timeout = deadline
-        let task = Task { @MainActor [weak self] in
+        Task { @MainActor [weak self] in
             let result: Result<T, Error>
             do {
-                let response = try await transport.sendComponentCommand(
-                    name: command, payload: request, requestID: requestID, timeout: timeout)
+                let (response, generation) = try await ScarecrowComponentCommandGate.send(
+                    through: transport, name: command, payload: request, requestID: requestID,
+                    timeout: timeout, while: { [weak self] in self?.active == ticket })
                 try Task.checkCancellation()
                 let body = response.payloadDictionary
                 guard response.requestID == requestID, response.command == command,
@@ -138,7 +203,6 @@ final class ScarecrowBridgeGGUFSelectionClient: ScarecrowGGUFSelectionServing {
             completion(result)
         }
         return { [weak self] in
-            task.cancel()
             if self?.active == ticket {
                 self?.active = nil
                 completion(.failure(CancellationError()))

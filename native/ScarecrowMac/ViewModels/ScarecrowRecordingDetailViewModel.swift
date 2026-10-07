@@ -7,6 +7,9 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
     typealias Load = (String) async throws -> ScarecrowRecordingDocument
     typealias Edit = (String, String, Int, String, [ScarecrowRecordingEntryEdit]) async throws -> ScarecrowRecordingMutationReceipt
     typealias Undo = (String, Int, String) async throws -> ScarecrowRecordingMutationReceipt
+    typealias SummaryList = (String, Int, String) async throws -> ScarecrowSummaryVersionList
+    typealias SummaryRead = (ScarecrowSummaryVersionList, String) async throws -> ScarecrowSummaryVersionPreview
+    typealias SummarySelect = (String, String, Int, String) async throws -> ScarecrowRecordingMutationReceipt
     struct Draft {
         var texts: [String: String] = [:]
         var note = ""
@@ -17,6 +20,13 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
         var baseSHA: String?
         var retryRejected = false
         var pendingEdits: [ScarecrowRecordingEntryEdit] = []
+    }
+    private struct PendingSummarySelection {
+        let mutationID: String
+        let versionID: String
+        let baseRevision: Int
+        let sourceSHA256: String
+        let requestDigest: String
     }
     @Published private(set) var nonundoableExplanation: String?
     private var acknowledgedEdit: ((String, String, Int, String, [ScarecrowRecordingEntryEdit]) async throws -> ScarecrowRecordingMutationReceipt)?
@@ -29,16 +39,29 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
     @Published private(set) var isSaving = false
     @Published private(set) var errorMessage: String?
     @Published private(set) var draft = Draft()
+    @Published private(set) var summaryVersionList: ScarecrowSummaryVersionList?
+    @Published private(set) var summaryPreview: ScarecrowSummaryVersionPreview?
+    @Published private(set) var isLoadingSummaryVersions = false
+    @Published private(set) var isLoadingSummaryPreview = false
+    @Published private(set) var isSelectingSummaryVersion = false
+    @Published private(set) var summaryVersionError: String?
     private var drafts: [String: Draft] = [:]
+    private var pendingSummarySelections: [String: PendingSummarySelection] = [:]
     private static let definiteRejectionCodes: Set<String> = [
         "stale", "invalid_state", "document_validation", "document_capacity", "invalid_command"
     ]
     private var generation = 0
+    private var summaryActionGeneration = 0
+    private var summaryActionTask: Task<Void, Never>?
+    private var summarySelectionNeedsReload = false
     private var summaryLoader: ((ScarecrowMacRecordingRow) async throws -> String?)?
     private var namespace = "synthetic"
     private var load: Load
     private var edit: Edit
     private var undoOperation: Undo
+    private var summaryListOperation: SummaryList?
+    private var summaryReadOperation: SummaryRead?
+    private var summarySelectOperation: SummarySelect?
 
     init(client: ScarecrowRecordingDocumentClient) {
         namespace = client.recordingsDirectory.standardizedFileURL.path
@@ -54,10 +77,19 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
             expectedRevision: $2, expectedSourceSHA256: $3, edits: $4) }
         undoOperation = { try await client.undo(sessionID: $0, expectedRevision: $1,
             expectedSourceSHA256: $2) }
+        summaryListOperation = { try await client.listSummaryVersions(sessionID: $0,
+            expectedRevision: $1, expectedInputDigest: $2) }
+        summaryReadOperation = { try await client.readSummaryVersion(from: $0, versionID: $1) }
+        summarySelectOperation = { try await client.selectSummaryVersion(sessionID: $0,
+            versionID: $1, expectedRevision: $2, mutationID: $3) }
     }
 
-    init(load: @escaping Load, edit: @escaping Edit, undo: @escaping Undo) {
+    init(load: @escaping Load, edit: @escaping Edit, undo: @escaping Undo,
+         summaryList: SummaryList? = nil, summaryRead: SummaryRead? = nil,
+         summarySelect: SummarySelect? = nil) {
         self.load = load; self.edit = edit; undoOperation = undo
+        summaryListOperation = summaryList; summaryReadOperation = summaryRead
+        summarySelectOperation = summarySelect
     }
 
     var canEdit: Bool {
@@ -65,17 +97,20 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
         return row.processingState == .complete && !document.isReadOnly && !document.hasConflict
             && document.correctionStateAvailable && document.historyComplete
             && !document.sourceSHA256.isEmpty && !isLoading && !isSaving
-            && draft.mutationID == nil
+            && draft.mutationID == nil && !isSelectingSummaryVersion && !hasPendingSummarySelection
+            && !summarySelectionNeedsReload
     }
     var hasDraft: Bool { !draft.texts.isEmpty || !draft.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draft.mutationID != nil }
     var canExport: Bool {
         document != nil && document?.hasConflict == false && document?.correctionStateAvailable == true
             && document?.historyComplete == true && !isLoading && !isSaving && draft.mutationID == nil
+            && !isSelectingSummaryVersion && !hasPendingSummarySelection && !summarySelectionNeedsReload
     }
     var canRetrySave: Bool {
         row?.processingState == .complete && draft.mutationID != nil && !draft.pendingEdits.isEmpty
             && (document.map { !$0.isReadOnly && $0.correctionStateAvailable && $0.historyComplete } ?? true)
             && draft.baseRevision != nil && draft.baseSHA != nil && !draft.retryRejected && !isLoading && !isSaving
+            && !isSelectingSummaryVersion && !hasPendingSummarySelection && !summarySelectionNeedsReload
     }
     var entries: [ScarecrowRecordingEntry] {
         document?.entries.filter { !$0.isDeleted && $0.entryType == "transcript" } ?? []
@@ -95,12 +130,16 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
     }
 
     private func draftKey(_ address: String) -> String { namespace + "/" + address }
+    private func summaryIntentKey(_ address: String) -> String { namespace + "/" + address }
 
     func reconfigure(client: ScarecrowRecordingDocumentClient) {
         if let row { drafts[draftKey(row.canonicalDirectoryName)] = draft }
+        cancelSummaryRequests()
         generation += 1
         nonundoableExplanation = nil; acknowledgesNonundoable = false
         row = nil; document = nil; sourceSummary = nil; draft = Draft(); errorMessage = nil; isLoading = false; isSaving = false
+        summaryVersionList = nil; summaryPreview = nil; summaryVersionError = nil
+        summarySelectionNeedsReload = false
         namespace = client.recordingsDirectory.standardizedFileURL.path
         let loader = ScarecrowMacArtifactLoader(recordingsDirectory: client.recordingsDirectory)
         summaryLoader = { row in
@@ -113,6 +152,11 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
         edit = { try await client.applyEdits(sessionID: $0, mutationID: $1,
             expectedRevision: $2, expectedSourceSHA256: $3, edits: $4) }
         undoOperation = { try await client.undo(sessionID: $0, expectedRevision: $1, expectedSourceSHA256: $2) }
+        summaryListOperation = { try await client.listSummaryVersions(sessionID: $0,
+            expectedRevision: $1, expectedInputDigest: $2) }
+        summaryReadOperation = { try await client.readSummaryVersion(from: $0, versionID: $1) }
+        summarySelectOperation = { try await client.selectSummaryVersion(sessionID: $0,
+            versionID: $1, expectedRevision: $2, mutationID: $3) }
     }
 
     func updateRow(_ row: ScarecrowMacRecordingRow) {
@@ -122,10 +166,13 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
 
     func select(_ row: ScarecrowMacRecordingRow?) async {
         if let old = self.row { drafts[draftKey(old.canonicalDirectoryName)] = draft }
+        cancelSummaryRequests()
         generation += 1
         nonundoableExplanation = nil; acknowledgesNonundoable = false
         let token = generation
         self.row = row; document = nil; sourceSummary = nil; errorMessage = nil; isSaving = false
+        summaryVersionList = nil; summaryPreview = nil; summaryVersionError = nil
+        summarySelectionNeedsReload = false
         draft = row.flatMap { drafts[draftKey($0.canonicalDirectoryName)] } ?? Draft()
         guard let row else { isLoading = false; return }
         isLoading = true
@@ -135,6 +182,10 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
             guard loaded.sessionID == row.canonicalDirectoryName else { throw ScarecrowBridgeClientError.invalidFrame }
             document = loaded
             reconcileDraft(loaded)
+            reconcilePendingSummarySelection(address: row.canonicalDirectoryName, document: loaded)
+            if summaryListOperation != nil, loaded.inputDigest != nil {
+                await reloadSummaryVersions()
+            }
         } catch {
             guard generation == token else { return }
             errorMessage = error.localizedDescription
@@ -151,6 +202,302 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
             }
         }
         if generation == token { isLoading = false }
+    }
+
+    var summaryVersions: [ScarecrowSummaryVersion] { summaryVersionList?.versions ?? [] }
+    var needsSummarySelectionReload: Bool { summarySelectionNeedsReload }
+    var hasPendingSummarySelection: Bool {
+        row.map { pendingSummarySelections[summaryIntentKey($0.canonicalDirectoryName)] != nil } ?? false
+    }
+
+    func canSelectSummaryVersion(_ versionID: String) -> Bool {
+        guard let row, let document, let list = summaryVersionList,
+              let version = list.versions.first(where: { $0.versionID == versionID }) else { return false }
+        return row.processingState == .complete && list.recordingID == row.canonicalDirectoryName
+            && list.revision == document.revision && list.inputDigest == document.inputDigest
+            && list.selectedVersionID == document.selectedSummaryVersionID
+            && !version.selected && !version.stale && version.inputDigest == document.inputDigest
+            && !document.isReadOnly && !document.hasConflict
+            && document.correctionStateAvailable && document.historyComplete
+            && !isLoading && !isSaving && !isLoadingSummaryVersions && !isLoadingSummaryPreview
+            && !isSelectingSummaryVersion && !summarySelectionNeedsReload && !hasDraft
+            && draft.mutationID == nil && summarySelectOperation != nil && !hasPendingSummarySelection
+    }
+
+    func canRetrySummarySelection(_ versionID: String) -> Bool {
+        guard let row, let document, let list = summaryVersionList,
+              let pending = pendingSummarySelections[summaryIntentKey(row.canonicalDirectoryName)],
+              pending.versionID == versionID,
+              let version = list.versions.first(where: { $0.versionID == versionID }),
+              list.recordingID == row.canonicalDirectoryName,
+              list.revision == document.revision, list.inputDigest == document.inputDigest,
+              list.selectedVersionID == document.selectedSummaryVersionID else { return false }
+        return row.processingState == .complete && pending.baseRevision == document.revision
+            && pending.sourceSHA256 == document.sourceSHA256
+            && !version.stale && version.inputDigest == document.inputDigest
+            && document.selectedSummaryVersionID != versionID
+            && !document.isReadOnly && !document.hasConflict && document.correctionStateAvailable
+            && document.historyComplete && !isLoading && !isSaving && !isLoadingSummaryVersions
+            && !isLoadingSummaryPreview && !isSelectingSummaryVersion && !summarySelectionNeedsReload
+            && !hasDraft && draft.mutationID == nil && summarySelectOperation != nil
+    }
+
+    func reloadSummaryVersions() async {
+        guard let row, let document, let inputDigest = document.inputDigest,
+              let operation = summaryListOperation else { return }
+        summaryActionTask?.cancel()
+        summaryActionGeneration += 1
+        let actionToken = summaryActionGeneration, selectionToken = generation
+        let address = row.canonicalDirectoryName, revision = document.revision
+        summaryVersionList = nil
+        if summaryPreview?.inputDigest != inputDigest { summaryPreview = nil }
+        isLoadingSummaryPreview = false
+        isLoadingSummaryVersions = true
+        if !summarySelectionNeedsReload { summaryVersionError = nil }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.loadSummaryVersions(address: address, revision: revision,
+                inputDigest: inputDigest, selectionToken: selectionToken, actionToken: actionToken,
+                operation: operation)
+        }
+        summaryActionTask = task
+        await task.value
+        if summaryActionGeneration == actionToken { summaryActionTask = nil }
+    }
+
+    func previewSummaryVersion(_ versionID: String) async {
+        guard let list = summaryVersionList, !isLoadingSummaryVersions,
+              !isSelectingSummaryVersion, !isLoadingSummaryPreview, !summarySelectionNeedsReload,
+              let version = list.versions.first(where: { $0.versionID == versionID }),
+              let operation = summaryReadOperation else { return }
+        summaryActionTask?.cancel()
+        summaryActionGeneration += 1
+        let actionToken = summaryActionGeneration, selectionToken = generation
+        isLoadingSummaryPreview = true; summaryVersionError = nil
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.loadSummaryPreview(list: list, version: version,
+                selectionToken: selectionToken, actionToken: actionToken, operation: operation)
+        }
+        summaryActionTask = task
+        await task.value
+        if summaryActionGeneration == actionToken { summaryActionTask = nil }
+    }
+
+    func selectSummaryVersion(_ versionID: String) async {
+        guard let row, let document,
+              let list = summaryVersionList,
+              let version = list.versions.first(where: { $0.versionID == versionID }) else { return }
+        let intentKey = summaryIntentKey(row.canonicalDirectoryName)
+        let pending: PendingSummarySelection
+        if let existing = pendingSummarySelections[intentKey] {
+            guard canRetrySummarySelection(versionID) else { return }
+            pending = existing
+        } else {
+            guard canSelectSummaryVersion(versionID) else { return }
+            let mutationID = UUID().uuidString
+            let requestDigest: String
+            do {
+                requestDigest = try ScarecrowRecordingIntent.digest([
+                    "action": "select_summary", "version_id": versionID,
+                    "recording_id": row.canonicalDirectoryName,
+                ])
+            } catch {
+                summaryVersionError = "Summary selection intent could not be prepared. No change was sent."
+                return
+            }
+            pending = .init(mutationID: mutationID, versionID: versionID,
+                            baseRevision: document.revision, sourceSHA256: document.sourceSHA256,
+                            requestDigest: requestDigest)
+            pendingSummarySelections[intentKey] = pending
+        }
+        summaryActionTask?.cancel()
+        summaryActionGeneration += 1
+        let actionToken = summaryActionGeneration, selectionToken = generation
+        let address = row.canonicalDirectoryName, before = document
+        isSelectingSummaryVersion = true; summaryVersionError = nil
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.selectSummaryVersion(version, from: list, address: address,
+                before: before, pending: pending,
+                selectionToken: selectionToken, actionToken: actionToken)
+        }
+        summaryActionTask = task
+        await task.value
+        if summaryActionGeneration == actionToken { summaryActionTask = nil }
+    }
+
+    private func loadSummaryVersions(address: String, revision: Int, inputDigest: String,
+                                    selectionToken: Int, actionToken: Int,
+                                    operation: SummaryList) async {
+        do {
+            let list = try await operation(address, revision, inputDigest)
+            try Task.checkCancellation()
+            guard generation == selectionToken, row?.canonicalDirectoryName == address,
+                  summaryActionGeneration == actionToken else { return }
+            guard document?.revision == revision, document?.inputDigest == inputDigest,
+                  list.recordingID == address, list.revision == revision,
+                  list.inputDigest == inputDigest,
+                  list.selectedVersionID == document?.selectedSummaryVersionID else {
+                isLoadingSummaryVersions = false
+                if !summarySelectionNeedsReload {
+                    summaryVersionError = "Summary versions no longer match this recording. Reload the recording and retry."
+                }
+                return
+            }
+            summaryVersionList = list
+            if !summarySelectionNeedsReload { summaryVersionError = nil }
+        } catch {
+            guard !Task.isCancelled, generation == selectionToken else { return }
+            if !summarySelectionNeedsReload {
+                summaryVersionError = "Summary versions could not be loaded. Retry to try again. \(error.localizedDescription)"
+            }
+        }
+        if generation == selectionToken, summaryActionGeneration == actionToken {
+            isLoadingSummaryVersions = false
+        }
+    }
+
+    private func loadSummaryPreview(list: ScarecrowSummaryVersionList,
+                                    version: ScarecrowSummaryVersion,
+                                    selectionToken: Int, actionToken: Int,
+                                    operation: SummaryRead) async {
+        do {
+            let preview = try await operation(list, version.versionID)
+            try Task.checkCancellation()
+            guard generation == selectionToken, row?.canonicalDirectoryName == list.recordingID,
+                  summaryActionGeneration == actionToken else { return }
+            guard
+                  document?.revision == list.revision, document?.inputDigest == list.inputDigest,
+                  preview.recordingID == list.recordingID, preview.revision == list.revision,
+                  preview.inputDigest == list.inputDigest, preview.version == version else {
+                isLoadingSummaryPreview = false
+                summaryVersionError = "Summary preview no longer matches this recording. Reload before retrying Preview."
+                return
+            }
+            summaryPreview = preview
+            summaryVersionError = nil
+        } catch {
+            guard !Task.isCancelled, generation == selectionToken else { return }
+            summaryVersionError = "Summary preview could not be verified. Retry Preview to try again. \(error.localizedDescription)"
+        }
+        if generation == selectionToken, summaryActionGeneration == actionToken {
+            isLoadingSummaryPreview = false
+        }
+    }
+
+    private func selectSummaryVersion(_ version: ScarecrowSummaryVersion,
+                                      from list: ScarecrowSummaryVersionList,
+                                      address: String, before: ScarecrowRecordingDocument,
+                                      pending: PendingSummarySelection,
+                                      selectionToken: Int, actionToken: Int) async {
+        guard let operation = summarySelectOperation else {
+            finishSummarySelection(actionToken: actionToken,
+                error: "Summary selection is unavailable. Reload before selecting again.", needsReload: true)
+            return
+        }
+        guard pending.versionID == version.versionID, pending.baseRevision == before.revision,
+              pending.sourceSHA256 == before.sourceSHA256 else {
+            finishSummarySelection(actionToken: actionToken,
+                error: "The retained selection intent no longer matches this recording. Reload before continuing.",
+                needsReload: true)
+            return
+        }
+        do {
+            let receipt = try await operation(address, version.versionID, before.revision, pending.mutationID)
+            try Task.checkCancellation()
+            guard receipt.ok, receipt.mutationID == pending.mutationID, receipt.sessionID == address,
+                  receipt.revision > before.revision, receipt.sourceSHA256 == before.sourceSHA256,
+                  receipt.action == "select_summary", receipt.requestDigest == pending.requestDigest else {
+                throw ScarecrowBridgeClientError.invalidFrame
+            }
+            let loaded = try await load(address)
+            try Task.checkCancellation()
+            guard generation == selectionToken, row?.canonicalDirectoryName == address,
+                  loaded.sessionID == address, loaded.revision >= receipt.revision,
+                  loaded.sourceSHA256 == receipt.sourceSHA256,
+                  loaded.selectedSummaryVersionID == version.versionID,
+                  loaded.receipts.contains(where: {
+                      $0.ok && $0.mutationID == pending.mutationID
+                          && $0.requestDigest == pending.requestDigest && $0.action == "select_summary"
+                          && $0.revision == receipt.revision && $0.sessionID == address
+                          && $0.sourceSHA256 == receipt.sourceSHA256
+                  }) else { throw ScarecrowBridgeClientError.invalidFrame }
+            pendingSummarySelections.removeValue(forKey: summaryIntentKey(address))
+            document = loaded
+            summarySelectionNeedsReload = false
+            summaryPreview = summaryPreview?.version.versionID == version.versionID ? summaryPreview : nil
+            summaryVersionList = nil
+            isSelectingSummaryVersion = false
+            await reloadSummaryVersions()
+        } catch {
+            guard !Task.isCancelled, generation == selectionToken else { return }
+            if let bridgeError = error as? ScarecrowBridgeClientError,
+               case .commandFailed(_, let code) = bridgeError,
+               let code, Self.definiteRejectionCodes.contains(code) {
+                pendingSummarySelections.removeValue(forKey: summaryIntentKey(address))
+            }
+            summarySelectionNeedsReload = true
+            summaryVersionError = "Selection could not be confirmed. Reload the recording before selecting another version. \(error.localizedDescription)"
+            isSelectingSummaryVersion = false
+        }
+        if generation == selectionToken, summaryActionGeneration == actionToken {
+            isSelectingSummaryVersion = false
+        }
+    }
+
+    private func reconcilePendingSummarySelection(address: String,
+                                                   document: ScarecrowRecordingDocument) {
+        guard let pending = pendingSummarySelections[summaryIntentKey(address)] else {
+            summarySelectionNeedsReload = false
+            return
+        }
+        if let receipt = document.receipts.first(where: { $0.mutationID == pending.mutationID }) {
+            guard receipt.ok, receipt.requestDigest == pending.requestDigest,
+                  receipt.action == "select_summary", receipt.sessionID == address,
+                  receipt.sourceSHA256 == pending.sourceSHA256,
+                  receipt.revision > pending.baseRevision,
+                  receipt.revision <= document.revision else {
+                summarySelectionNeedsReload = true
+                summaryVersionError = "The retained summary selection does not match its saved receipt. No new selection will be sent."
+                return
+            }
+            pendingSummarySelections.removeValue(forKey: summaryIntentKey(address))
+            summarySelectionNeedsReload = false
+            summaryVersionError = document.selectedSummaryVersionID == pending.versionID ? nil
+                : "The selection receipt is saved, but another version is now selected."
+        } else if document.revision == pending.baseRevision
+                    && document.sourceSHA256 == pending.sourceSHA256 {
+            summarySelectionNeedsReload = false
+            summaryVersionError = "The prior selection has no saved receipt. Retry to resend the same selection request."
+        } else {
+            summarySelectionNeedsReload = true
+            summaryVersionError = "A prior selection outcome remains unresolved. No new selection will be sent."
+        }
+    }
+
+    private func finishSummarySelection(actionToken: Int, error: String, needsReload: Bool) {
+        guard summaryActionGeneration == actionToken else { return }
+        summarySelectionNeedsReload = needsReload
+        isSelectingSummaryVersion = false; summaryVersionError = error
+    }
+
+    private func cancelSummaryRequests() {
+        summaryActionGeneration += 1
+        summaryActionTask?.cancel(); summaryActionTask = nil
+        isLoadingSummaryVersions = false; isLoadingSummaryPreview = false
+        isSelectingSummaryVersion = false
+    }
+
+    func discardPendingSummarySelection() {
+        guard let row, hasPendingSummarySelection, summarySelectionNeedsReload,
+              !isLoading, !isSaving, !isSelectingSummaryVersion else { return }
+        cancelSummaryRequests()
+        pendingSummarySelections.removeValue(forKey: summaryIntentKey(row.canonicalDirectoryName))
+        summaryVersionList = nil
+        summaryPreview = nil
+        summarySelectionNeedsReload = true
+        summaryVersionError = "Pending selection retry discarded locally. Reload to verify the saved selection before editing or exporting."
     }
 
     func setText(_ text: String, entry: ScarecrowRecordingEntry) {
@@ -254,6 +601,7 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
                 throw ScarecrowBridgeClientError.invalidFrame
             }
             document = loaded; reconcileDraft(loaded)
+            await reloadSummaryVersions()
         } catch {
             guard generation == token else { return }
             if !receivedAcceptedReceipt,
@@ -317,6 +665,7 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
                   loaded.receipts.contains(where: { $0.mutationID == receipt.mutationID && $0.ok && $0.requestDigest == intent })
             else { throw ScarecrowBridgeClientError.invalidFrame }
             document = loaded
+            await reloadSummaryVersions()
         } catch {
             guard token == generation else { return }
             errorMessage = "Undo outcome needs reconciliation. Reload before another change. \(error.localizedDescription)"

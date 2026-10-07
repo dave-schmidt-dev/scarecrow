@@ -1,0 +1,121 @@
+"""Passive dependency observations and the production selected-GGUF owner."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Callable
+from contextlib import suppress
+from importlib import metadata
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from scarecrow.components.assets import Asset, LoadReceipt
+from scarecrow.components.types import (
+    ComponentRole,
+    Observation,
+    ReadinessState,
+)
+
+if TYPE_CHECKING:
+    from scarecrow.summarizer.backends import SummaryJob
+
+_DEPENDENCIES = {
+    ComponentRole.TRANSCRIPTION: "speech-stack",
+    ComponentRole.DIARIZATION: "pyannote-audio",
+    ComponentRole.VOICE_IDENTIFICATION: "pyannote-audio",
+    ComponentRole.SUMMARIZATION: "llama-cpp-python",
+}
+# Voice embeddings are bundled in the existing pyannote diarization pipeline.
+_OWNER_ID = "native-bridge-summarizer"
+_RUNTIME = "llama-cpp-python"
+_VERIFY_CONTEXT = 2048
+
+
+class InstalledDependencyProbe:
+    """Report installed package metadata without probing or starting runtimes."""
+
+    def __init__(self, *, clock: Callable[[], float] = time.time):
+        self._clock = clock
+
+    async def observe(self, role: ComponentRole) -> Observation:
+        """Return missing-dependency evidence or truthful unknown runtime state."""
+        await asyncio.sleep(0)
+        dependency = _DEPENDENCIES[role]
+        now = self._clock()
+        try:
+            version = metadata.version(dependency)
+        except metadata.PackageNotFoundError:
+            return Observation(
+                role,
+                ReadinessState.MISSING_DEPENDENCY,
+                now,
+                "installed package metadata",
+                dependency=dependency,
+            )
+        except Exception:
+            return Observation(
+                role,
+                ReadinessState.ERROR,
+                now,
+                "installed package metadata unavailable",
+            )
+        return Observation(
+            role,
+            ReadinessState.UNKNOWN,
+            now,
+            f"installed {dependency} {version}; runtime identity unavailable",
+        )
+
+
+class NativeSummarizerProcessingOwner:
+    """Verify one explicitly selected GGUF and build admitted pinned backends."""
+
+    owner_id = _OWNER_ID
+
+    def verify(self, asset: Asset, progress: Callable[[str], None]) -> LoadReceipt:
+        """Load and close the named asset only, returning non-synthetic evidence."""
+        from scarecrow import config
+        from scarecrow.summarizer.backends import GenerationSettings, _GgufBackend
+
+        backend = _GgufBackend(
+            Path(asset.path),
+            _VERIFY_CONTEXT,
+            GenerationSettings(config.SUMMARIZER_OUTPUT_BUDGET),
+        )
+        try:
+            progress("Loading explicitly selected summarizer")
+            backend.load()
+            progress("Selected summarizer loaded")
+        except BaseException:
+            with suppress(BaseException):
+                progress("Closing verification backend")
+            with suppress(Exception):
+                backend.close()
+            raise
+        try:
+            progress("Closing verification backend")
+        finally:
+            backend.close()
+        return LoadReceipt(self.owner_id, asset.sha256, _RUNTIME, False)
+
+    def create_backend(self, job: SummaryJob, ctx_size: int):
+        """Create the backend from the admitted asset and frozen generation."""
+        asset = job.selection.asset
+        receipt = job.selection.receipt
+        if (
+            asset is None
+            or job.selection.invalidated
+            or receipt is None
+            or receipt.owner_id != self.owner_id
+            or receipt.asset_sha256 != asset.sha256
+            or receipt.runtime != _RUNTIME
+            or receipt.synthetic
+        ):
+            raise ValueError("A verified pinned selection is required")
+        if type(ctx_size) is not int or not 0 < ctx_size <= 524288:
+            raise ValueError("Invalid context size")
+        # Content identity is rechecked by validate_summary_job in _create_backend.
+        from scarecrow.summarizer.backends import _GgufBackend
+
+        return _GgufBackend(Path(asset.path), ctx_size, job.generation)
