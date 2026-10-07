@@ -301,6 +301,49 @@ final class ScarecrowSummaryVersionTests: XCTestCase {
         XCTAssertFalse(model.isLoadingSummaryVersions)
     }
 
+    /// Python compute_entry_digest of the assign_voice intent below (name stripped, absent ids as null).
+    private let assignDigest = "d93e0adc6dcd3f1f02194db98e8ff8094c0168111e0eacdc0e0d1d2cf2380ebb"
+
+    private func assignVoice(receipt overrides: [String: Any?]) async throws -> ScarecrowRecordingMutationReceipt {
+        let bridge = SummaryVersionBridge()
+        var receipt: [String: Any] = ["mutation_id": "m-assign", "session_id": "synthetic", "revision": 4,
+            "source_sha256": input, "timestamp": 1_700_000_000.0, "ok": true,
+            "action": "assign_voice", "request_digest": assignDigest]
+        for (key, value) in overrides { receipt[key] = value }
+        bridge.handler = { name, _, requestID in
+            ScarecrowRecordingDocumentResponse(requestID: requestID, command: name, ok: true,
+                state: "idle", payload: receipt, errorCode: nil, error: nil)
+        }
+        let client = ScarecrowRecordingDocumentClient(bridge: bridge, recordingsDirectory: URL(fileURLWithPath: "/synthetic"))
+        return try await client.assignVoice(sessionID: "synthetic", runID: "run-1", segmentID: "seg-1",
+            source: "mic", cluster: "SPEAKER_00", name: " Zoë / Ana ", expectedRevision: 3,
+            sourceSHA256: input, mutationID: "m-assign")
+    }
+
+    func testAssignVoiceAcceptsMatchingReceipt() async throws {
+        let receipt = try await assignVoice(receipt: [:])
+        XCTAssertEqual(receipt.revision, 4)
+        XCTAssertEqual(receipt.requestDigest, assignDigest)
+    }
+
+    func testAssignVoiceRejectsEachMismatchedReceiptField() async {
+        let mismatches: [(String, [String: Any?])] = [
+            ("revision", ["revision": 5]),
+            ("stale revision", ["revision": 3]),
+            ("source", ["source_sha256": String(repeating: "f", count: 64)]),
+            ("digest", ["request_digest": String(repeating: "0", count: 64)]),
+            ("missing digest", ["request_digest": nil]),
+            ("receipt not ok", ["ok": false]),
+            ("mutation", ["mutation_id": "other"]),
+            ("session", ["session_id": "other"]),
+        ]
+        for (label, override) in mismatches {
+            do {
+                _ = try await assignVoice(receipt: override)
+                XCTFail("A receipt with a mismatched \(label) must be rejected")
+            } catch { XCTAssertEqual(error as? ScarecrowBridgeClientError, .invalidFrame, label) }
+        }
+    }
 }
 
 private func SHA256Digest(_ text: String) -> String {

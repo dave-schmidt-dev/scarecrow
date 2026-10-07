@@ -170,11 +170,26 @@ public final class ScarecrowRecordingDocumentClient {
             "confirm_whole_entry": confirmWholeEntry]
         if let entryID { payload["entry_id"] = entryID }
         if let libraryPersonID { payload["library_person_id"] = libraryPersonID }
+        // Mirrors the Python assign_voice intent hashed into the receipt's request_digest.
+        let expectedIntent = try ScarecrowRecordingIntent.digest(["action": "assign_voice",
+            "recording_id": sessionID, "run_id": runID, "segment_id": segmentID, "source": source,
+            "cluster_label": cluster, "name": name.trimmingCharacters(in: .whitespacesAndNewlines),
+            "remember": remember, "entry_id": entryID ?? NSNull(), "confirm_whole_entry": confirmWholeEntry,
+            "library_person_id": libraryPersonID ?? NSNull(), "source_sha256": sourceSHA256])
+        let requestID = UUID().uuidString
         let response = try await bridge.sendDocumentCommand(name: "recording_voice_assign",
-            payload: payload, requestID: UUID().uuidString)
-        guard response.ok, let receipt = ScarecrowRecordingMutationReceipt.fromPayload(response.payloadDictionary),
-              receipt.mutationID == mutationID, receipt.sessionID == sessionID else {
+            payload: payload, requestID: requestID)
+        guard response.requestID == requestID, response.command == "recording_voice_assign" else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        guard response.ok else {
             throw ScarecrowBridgeClientError.commandFailed(response.error ?? "Voice assignment failed", code: response.errorCode)
+        }
+        guard let receipt = ScarecrowRecordingMutationReceipt.fromPayload(response.payloadDictionary),
+              receipt.mutationID == mutationID, receipt.sessionID == sessionID,
+              receipt.ok, receipt.revision == expectedRevision + 1,
+              receipt.sourceSHA256 == sourceSHA256, receipt.requestDigest == expectedIntent else {
+            throw ScarecrowBridgeClientError.invalidFrame
         }
         return receipt
     }
