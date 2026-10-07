@@ -133,6 +133,7 @@ TEST_FILES=(
   tests/test_pipeline_qualification_overlap.py
   tests/test_pipeline_qualification_wire_smoke.py
   tests/test_pipeline_qualification_schedule.py
+  tests/test_librispeech_mix_corpus.py
   tests/test_speaker_library_legacy_writer.py
   tests/test_speaker_identity_migration.py
   tests/test_capture_controls.py
