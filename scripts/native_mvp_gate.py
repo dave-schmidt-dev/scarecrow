@@ -196,8 +196,14 @@ def run_companion_gate(*, timeout: float) -> None:
 
 
 def has_swift_sources(*directories: str) -> bool:
+    """Return whether every target directory holds Swift sources at any depth."""
+    excluded = {"build", "DerivedData"}
     return all(
-        any((ROOT / "native" / directory).glob("*.swift")) for directory in directories
+        any(
+            not excluded.intersection(path.parts[len((ROOT / "native").parts) :])
+            for path in (ROOT / "native" / directory).rglob("*.swift")
+        )
+        for directory in directories
     )
 
 

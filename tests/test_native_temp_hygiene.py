@@ -56,3 +56,23 @@ def test_hygiene_report_preserves_original_xctest_failure(
     diagnostic = capsys.readouterr().err
     assert "TEMP_DIRECTORY_LEAK" in diagnostic
     assert "scarecrow-import-00000000-0000-0000-0000-000000000004" in diagnostic
+
+
+def test_swift_source_discovery_is_recursive_and_skips_build_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nested-only sources count; empty or build-output-only trees do not."""
+    monkeypatch.setattr(NATIVE_GATE, "ROOT", tmp_path)
+    nested = tmp_path / "native" / "Nested" / "Views" / "Deep"
+    nested.mkdir(parents=True)
+    (nested / "View.swift").write_text("", encoding="utf-8")
+    (tmp_path / "native" / "Empty").mkdir()
+    for build_dir in ("build", "DerivedData"):
+        generated = tmp_path / "native" / "BuildOnly" / build_dir / "Sources"
+        generated.mkdir(parents=True)
+        (generated / "Generated.swift").write_text("", encoding="utf-8")
+
+    assert NATIVE_GATE.has_swift_sources("Nested")
+    assert not NATIVE_GATE.has_swift_sources("Empty")
+    assert not NATIVE_GATE.has_swift_sources("BuildOnly")
+    assert not NATIVE_GATE.has_swift_sources("Nested", "Missing")
