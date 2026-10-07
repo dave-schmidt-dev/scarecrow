@@ -18,6 +18,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - One-pass allowlisted summary templates, exact stored-request inspection (paged, digest-bound cursors) and a context plan that rejects overflow, chunks oversized input losslessly and synthesizes hierarchically without truncation; the Mac detail version list shows exact requests.
 
 ### Changed
+- Per-app tap routing activates only with owner-minted source-clock provenance and an explicit host gate (closed by default).
 - Prerelease Mac UI journeys locate the fixture window as Window or Dialog,
   dismiss Help through the application, and no longer drag-resize the window;
   720/1040-point layout stays covered by headless mounted render tests.
@@ -25,6 +26,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
   evidence distinct, and orders status commands with GGUF selection commands.
 
 ### Fixed
+- A failed or stale input-device switch restarts the previous echo-cancellation capture (or shows a visible raw-mic warning) instead of leaving AEC stopped; two AEC aggregates are never live at once.
+- A local model service connection saved in the Mac UI is now the one new summaries use; env configuration is only the fallback.
 - Native summary selection is confirmed again: selection receipts now carry their `select_summary` action instead of defaulting to "edit".
 - Summarizer GGUF discovery checks candidates by metadata only instead of hashing every multi-GB file (twice) silently; pinned jobs still verify content.
 - Summaries keep legacy speaker names when the edited recording projection is read-only or in source conflict, instead of silently dropping all labels.
