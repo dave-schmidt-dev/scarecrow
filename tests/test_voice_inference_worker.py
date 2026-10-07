@@ -137,3 +137,26 @@ def test_protocol_bounds():
         encode({"type": "x", "p": "y" * 70000})
     with pytest.raises(ProtocolError):
         AdapterPin.from_dict({"adapter": "a"})
+
+
+def test_child_env_is_an_allowlist_and_drops_secret_like_vars(
+    make_supervisor, monkeypatch
+):
+    import subprocess
+
+    monkeypatch.setenv("SCARECROW_SENTINEL_API_TOKEN", "s3cret")
+    monkeypatch.setenv("HF_TOKEN", "hf-s3cret")
+    monkeypatch.setenv("LC_ALL", "C")
+    seen = {}
+    real = subprocess.Popen
+
+    def spy(*args, **kwargs):
+        seen.update(kwargs["env"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", spy)
+    sup = make_supervisor()
+    job_id = sup.submit(make_pcm())
+    assert sup.result(job_id, 20).state == "done"
+    assert "SCARECROW_SENTINEL_API_TOKEN" not in seen and "HF_TOKEN" not in seen
+    assert "PATH" in seen and seen.get("LC_ALL") == "C"

@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from scarecrow.source_span_buffer import SourceDrain
+
 from .state import log
 from .turn_clock import freeze_job_spans
 
@@ -85,11 +87,10 @@ class _ShutdownMixin:
         # buffer just waits for the next drain. Both reasons are independent
         # of WHICH source is being flushed (mic and sys share this exact
         # call — see below), so the sys-side reasoning carries over
-        # unchanged; kept on plain ``drain_buffer()`` (not
-        # ``drain_buffer_with_energies()``) since there is no gate to
-        # feed chunk_energies to here.
+        # unchanged. There is no gate to feed chunk_energies to here; the
+        # span-aware drain is used only so the turn keeps its real span map.
         if mic is not None:
-            audio = mic.drain_buffer()
+            audio = self._final_drain(mic)
             # A low-floor streak mid-accumulation at shutdown must not be
             # silently lost (bug-hunter review 2026-07-24, Finding 2) —
             # merge it into whatever mic.drain_buffer() returns, same
@@ -99,7 +100,7 @@ class _ShutdownMixin:
             if pending is not None:
                 pending_audio, pending_elapsed = pending
                 audio = (
-                    np.concatenate([pending_audio, audio])
+                    self._spans.concat([pending_audio, audio], self._sample_rate())
                     if audio is not None and len(audio) > 0
                     else pending_audio
                 )
@@ -107,6 +108,7 @@ class _ShutdownMixin:
             else:
                 batch_elapsed = self._batch_window_start
             if audio is not None and len(audio) > 0:
+                mic_spans = self._spans.take(audio)
                 self._observe_submission("mic", audio, batch_elapsed)
                 try:
                     fn = functools.partial(
@@ -130,7 +132,7 @@ class _ShutdownMixin:
                         "mic",
                         text,
                         batch_elapsed,
-                        freeze_job_spans(None, len(audio), self._sample_rate()),
+                        freeze_job_spans(mic_spans, len(audio), self._sample_rate()),
                     )
 
         # Flush sys audio.
@@ -152,8 +154,9 @@ class _ShutdownMixin:
         # buffer just waits for the next poll. Matches the plan's own
         # "shutdown may be exempt" note (CR-5/CV-6/PM-6).
         if sys_cap is not None:
-            sys_audio = sys_cap.drain_buffer()
+            sys_audio = self._final_drain(sys_cap)
             if sys_audio is not None and len(sys_audio) > 0:
+                sys_spans = self._spans.take(sys_audio)
                 sys_elapsed = self._sys_batch_window_start
                 self._observe_submission("sys", sys_audio, sys_elapsed)
                 try:
@@ -181,8 +184,25 @@ class _ShutdownMixin:
                         "sys",
                         text,
                         sys_elapsed,
-                        freeze_job_spans(None, len(sys_audio), self._sample_rate()),
+                        freeze_job_spans(
+                            sys_spans, len(sys_audio), self._sample_rate()
+                        ),
                     )
+
+    def _final_drain(self, cap) -> np.ndarray | None:
+        """Flush-all drain that registers the source's real span map, if any.
+
+        Captures without a span-aware drain (or returning a non-drain) fall
+        back to plain ``drain_buffer()``; their turn is explicit-unknown.
+        """
+        drain = getattr(cap, "drain_buffer_with_spans", None)
+        if callable(drain):
+            result = drain()
+            if result is None:
+                return None
+            if isinstance(result, SourceDrain):
+                return self._spans.unpack(result)[0]
+        return cap.drain_buffer()
 
     def _wait_for_workers(self) -> tuple[bool, list[tuple[str, str, int]]]:
         """app.py origin: ``_wait_for_batch_workers`` (1520-1546).

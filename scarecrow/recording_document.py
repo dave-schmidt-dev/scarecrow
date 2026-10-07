@@ -100,20 +100,27 @@ def compute_entry_digest(data: Mapping[str, object] | str | bytes) -> str:
     return compute_digest(data)
 
 
-def validate_session_address(recordings_root: Path, address: str) -> Path:
-    """Validate and resolve a contained recording directory address."""
+def validate_address_format(address: str) -> str:
+    """Return the stripped single-component address or raise; no filesystem."""
     if not isinstance(address, str) or not address.strip():
         raise DocumentValidationError("recording address must be a non-empty string")
     clean_name = address.strip()
     if (
         "/" in clean_name
         or "\\" in clean_name
+        or "\0" in clean_name
         or clean_name in (".", "..")
         or clean_name.startswith(".")
     ):
         raise DocumentValidationError(
             f"invalid recording address format: {clean_name!r}"
         )
+    return clean_name
+
+
+def validate_session_address(recordings_root: Path, address: str) -> Path:
+    """Validate and resolve a contained recording directory address."""
+    clean_name = validate_address_format(address)
 
     raw_path = recordings_root / clean_name
     if raw_path.is_symlink():

@@ -169,3 +169,103 @@ def test_actual_archive_worker_summary_response_uses_protected_writer_queue(tmp_
         runtime.shutdown()
         left.close()
         right.close()
+
+
+def test_slow_summary_archive_work_never_blocks_capture_status_or_stop(tmp_path):
+    import threading
+    import time
+
+    synthetic(tmp_path)
+    runtime = RuntimeCoordinator(recordings_root=tmp_path)
+    release = threading.Event()
+    entered = threading.Event()
+    original = runtime.document_store.snapshot_for_job
+
+    def slow_owner(*args, **kwargs):
+        entered.set()
+        assert release.wait(timeout=10)
+        return original(*args, **kwargs)
+
+    runtime.document_store.snapshot_for_job = slow_owner
+    try:
+        handles = [
+            runtime.dispatch_operation(
+                RuntimeCommand(
+                    name,
+                    f"slow-{name.value}",
+                    payload={
+                        "recording_id": "synthetic",
+                        "expected_revision": 0,
+                        **extra,
+                    },
+                )
+            )
+            for name, extra in (
+                (CommandName.RECORDING_SUMMARY_LIST, {}),
+                (CommandName.RECORDING_SUMMARY_READ, {"version_id": "x"}),
+                (CommandName.RECORDING_SUMMARY_ADMIT, {"admission_id": "a"}),
+            )
+        ]
+        assert entered.wait(timeout=2)
+        assert not any(handle.done for handle in handles)
+        for name in (CommandName.STATUS, CommandName.STOP):
+            started = time.monotonic()
+            response = runtime.dispatch_operation(
+                RuntimeCommand(name, f"live-{name.value}"), deadline=1.0
+            ).wait(timeout=1.0)
+            assert time.monotonic() - started < 1.0, name
+            assert response.result.request_id == f"live-{name.value}"
+        assert not any(handle.done for handle in handles)
+    finally:
+        release.set()
+        for handle in handles:
+            handle.wait(timeout=5)
+        runtime.shutdown()
+
+
+def test_malformed_and_oversize_summary_payloads_return_bounded_codes(tmp_path):
+    synthetic(tmp_path)
+    runtime = RuntimeCoordinator(recordings_root=tmp_path)
+    allowed = {
+        RuntimeErrorCode.INVALID_COMMAND,
+        RuntimeErrorCode.DOCUMENT_CAPACITY,
+        RuntimeErrorCode.DOCUMENT_VALIDATION,
+    }
+    base = {"recording_id": "synthetic", "expected_revision": 0}
+    common = [
+        {},
+        {"recording_id": 7, "expected_revision": 0},
+        {"recording_id": "synthetic", "expected_revision": "0"},
+        {"recording_id": "synthetic", "expected_revision": True},
+        {**base, "cursor": -1},
+        {**base, "cursor": "0"},
+        {**base, "byte_budget": 10},
+        {**base, "byte_budget": 10**9},
+        {"recording_id": "../outside", "expected_revision": 0},
+    ]
+    specific = {
+        CommandName.RECORDING_SUMMARY_READ: [
+            {**base, "version_id": "x" * 1_000_000},
+            {**base, "version_id": "v", "manifest_digest": "x" * 1_000_000},
+        ],
+        CommandName.RECORDING_SUMMARY_ADMIT: [
+            {**base, "context": "c" * 5_000_000, "admission_id": "a"},
+            {**base, "admission_id": "../escape"},
+        ],
+    }
+    try:
+        for name in (
+            CommandName.RECORDING_SUMMARY_LIST,
+            CommandName.RECORDING_SUMMARY_READ,
+            CommandName.RECORDING_SUMMARY_ADMIT,
+            CommandName.RECORDING_SUMMARY_SELECT,
+        ):
+            for payload in common + specific.get(name, []):
+                response = runtime.dispatch(
+                    RuntimeCommand(name, "bad", payload=payload)
+                )
+                assert not response.ok, (name, payload.keys())
+                assert response.error_code in allowed | {RuntimeErrorCode.STALE}
+                assert len(response.error or "") < 200
+    finally:
+        runtime.shutdown()

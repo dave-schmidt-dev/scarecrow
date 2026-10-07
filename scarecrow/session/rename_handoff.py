@@ -19,6 +19,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from scarecrow.recording_document import (
+    DocumentValidationError,
+    validate_address_format,
+)
+
 STATE_DIR = ".handoff"
 
 
@@ -62,6 +67,21 @@ def _write_json(path: Path, value: dict) -> None:
     os.replace(tmp, path)
 
 
+def _contained(root: Path, address: str) -> str:
+    """Return ``address`` when it names one direct child of ``root``, else raise.
+
+    Uses the document store's address format rules (no separators, traversal
+    or hidden names), refuses padded names and symlinks, and checks that the
+    resolved path stays directly under the resolved root.
+    """
+    if validate_address_format(address) != address:
+        raise DocumentValidationError(f"invalid recording address: {address!r}")
+    path = root / address
+    if path.is_symlink() or path.resolve().parent != root.resolve():
+        raise DocumentValidationError(f"address escapes recording root: {address!r}")
+    return address
+
+
 class AddressBook:
     """Stable recording_id to current directory address, with fenced handoff."""
 
@@ -86,8 +106,19 @@ class AddressBook:
     # -- durable records ------------------------------------------------
     def _load(self) -> None:
         for path in sorted((self.root / STATE_DIR).glob("*.json")):
-            with contextlib.suppress(OSError, ValueError):
+            with contextlib.suppress(
+                OSError, ValueError, KeyError, TypeError, DocumentValidationError
+            ):
                 record = json.loads(path.read_bytes())
+                pending = record["pending"] or {}
+                for value in (
+                    record["recording_id"],
+                    record["current"],
+                    *record["redirects"],
+                    *record["redirects"].values(),
+                    *(pending.get(k) for k in ("old", "new") if k in pending),
+                ):
+                    _contained(self.root, value)  # tampered journals are skipped
                 self._records[record["recording_id"]] = record
 
     def _save(self, record: dict) -> None:
@@ -96,6 +127,8 @@ class AddressBook:
 
     def register(self, recording_id: str, address: str) -> None:
         """Bind a stable id to its current address (idempotent)."""
+        _contained(self.root, recording_id)
+        _contained(self.root, address)
         with self._cond:
             if recording_id not in self._records:
                 self._save(
@@ -113,6 +146,10 @@ class AddressBook:
         return record["current"] if record else None
 
     def _resolve_locked(self, address: str) -> Resolution:
+        try:
+            _contained(self.root, address)
+        except DocumentValidationError:
+            return Resolution("stale")
         for rid, record in self._records.items():
             pending = record["pending"]
             if address in (record["current"], (pending or {}).get("new")):
@@ -183,6 +220,10 @@ class AddressBook:
         """Freeze, drain, move, rebind and publish; recoverable on any failure."""
         record = self._records[recording_id]
         old = record["current"]
+        try:
+            _contained(self.root, new_address)
+        except DocumentValidationError as exc:
+            return HandoffReceipt("aborted", recording_id, old, old, str(exc))
         if new_address == old:
             return HandoffReceipt("unchanged", recording_id, old, old)
         with self._cond:  # 1. admission fence: freeze, then wait for in-flight

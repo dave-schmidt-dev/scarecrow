@@ -128,6 +128,7 @@ def test_structural_budgets_fail_closed() -> None:
         "archive_operations",
         "live_publication",
         "voice_inference",
+        "voice_management",
     ):
         lines = python_source.code_line_count(f"scarecrow/native_runtime/{module}")
         assert lines <= 500, module

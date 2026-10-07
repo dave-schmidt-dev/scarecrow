@@ -144,10 +144,10 @@ final class ScarecrowVoiceReviewTests: XCTestCase {
         XCTAssertTrue(ScarecrowVoiceReviewViewModel.pendingNotice.contains("not used for matching"))
     }
 
-    func testRememberOffOrUntouchedNeverEnrolls() async throws {
+    func testExplicitRememberOffNeverEnrolls() async throws {
         let (bridge, client) = make()
         let model = ScarecrowVoiceReviewViewModel(client: client, label: "S1", name: "Ann")
-        XCTAssertFalse(model.rememberOn)
+        XCTAssertTrue(model.rememberOn, "default ON until the store preference loads")
         XCTAssertTrue(bridge.calls.isEmpty, "construction and toggling must not call the service")
         model.rememberOn = true
         XCTAssertTrue(bridge.calls.isEmpty)

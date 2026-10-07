@@ -40,6 +40,28 @@ class QueueFullError(RuntimeError):
     """The bounded job queue has no room."""
 
 
+# Names the child needs to start the venv interpreter and find cached models.
+# Anything else (tokens, API keys, cloud credentials) stays in the parent.
+_ENV_ALLOW = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "LANG",
+        "PYTHONPATH",
+        "VIRTUAL_ENV",
+        "HF_HOME",
+        "HF_HUB_CACHE",
+        "XDG_CACHE_HOME",
+    }
+)
+
+
+def child_environment(parent) -> dict[str, str]:
+    """Explicit allowlisted environment for the inference child."""
+    return {k: v for k, v in parent.items() if k in _ENV_ALLOW or k.startswith("LC_")}
+
+
 @dataclass
 class JobRecord:
     """Mutable job state guarded by the supervisor lock."""
@@ -186,7 +208,7 @@ class VoiceInferenceSupervisor:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             cwd=str(Path(__file__).resolve().parents[1]),
-            env=dict(os.environ),  # child sets its own offline env
+            env=child_environment(os.environ),  # child sets its own offline env
         )
         self.spawns += 1
         frames: queue.Queue = queue.Queue()

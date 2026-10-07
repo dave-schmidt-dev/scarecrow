@@ -148,3 +148,36 @@ def test_executor_binds_the_mic_clock_only_with_a_live_recording(tmp_path):
     assert ctx.recording_id == session.session_dir.name and ctx.source == "mic"
     owner.live_turn_sink.end()
     session.finalize()
+
+
+def test_failed_write_never_publishes_positions_beyond_the_file(tmp_path):
+    rec = recorder(tmp_path)
+    sink = rec._sound_file
+    feed(rec)
+    feed(rec)
+    feed(rec)
+    rec._sound_file = None  # first queued write fails: nothing written
+    _tag, data = rec._write_queue.get_nowait()
+    rec._write_chunk(data, LOG)
+    rec._sound_file = sink
+    write_all(rec)
+    feed(rec)  # reserved after the failure was acknowledged
+    write_all(rec)
+    got = spans(rec)
+    assert sink.frames == 1440
+    assert got[0].archive_sample_start is None
+    assert got[1].evidence_kind == "archive_discontinuity"
+    published = [s for s in got if s.archive_sample_start is not None]
+    assert [s.archive_sample_start for s in published] == [480, 960]
+    assert all(
+        s.archive_sample_start + s.sample_count <= sink.frames for s in published
+    )
+
+
+def test_acknowledgements_survive_until_their_drain_resolves(tmp_path):
+    rec = recorder(tmp_path)
+    for _ in range(600):
+        feed(rec)
+    write_all(rec)
+    got = spans(rec)
+    assert [s.archive_sample_start for s in got] == [i * 480 for i in range(600)]

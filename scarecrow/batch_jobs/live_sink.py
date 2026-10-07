@@ -38,6 +38,11 @@ class PersistedEvents:
         with self._lock:
             self._items.append((event, turn_id))
 
+    def clear(self) -> None:
+        """Forget every pending line id (a recording ended)."""
+        with self._lock:
+            self._items.clear()
+
     def take(self, turn: BatchTurn) -> str | None:
         """Pop the oldest persisted event matching ``turn``; return its turn id."""
         with self._lock:
@@ -119,6 +124,8 @@ class LiveSessionBinder:
         if live is not None:
             self._publisher.detach(live.recording_id)
         self._session = self._live = self._sink = None
+        # Line ids are per recording; a later recording must never adopt them.
+        self._persisted.clear()
 
     def _mirror(self, event: dict, raw: bytes) -> None:
         """Append one persisted line (called under the session write lock)."""

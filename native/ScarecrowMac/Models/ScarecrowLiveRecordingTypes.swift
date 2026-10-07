@@ -83,15 +83,18 @@ public struct ScarecrowLiveUpdate: Equatable, Sendable {
               let changed = raw["changed"] as? [[String: Any]],
               let removed = raw["removed"] as? [String],
               let truncated = recordingWireBoolean(raw["truncated"]) else { throw invalid }
-        let entries = try changed.map { item -> ScarecrowLiveEntry in
-            guard let id = item["entry_id"] as? String,
-                  let json = try? JSONSerialization.data(withJSONObject: item, options: [.sortedKeys]) else { throw invalid }
-            return .init(entryID: id, entryType: item["entry_type"] as? String, text: item["text"] as? String,
-                         speaker: item["speaker"] as? String,
-                         isDeleted: recordingWireBoolean(item["is_deleted"]) ?? false, canonicalJSON: json)
-        }
         return .init(baseProjectionDigest: raw["base_projection_digest"] as? String, projectionDigest: digest,
-                     changed: entries, removed: removed, truncated: truncated)
+                     changed: try changed.map(decodeEntry), removed: removed, truncated: truncated)
+    }
+
+    /// Strict canonical entry decode shared by deltas and resync documents.
+    static func decodeEntry(_ item: [String: Any]) throws -> ScarecrowLiveEntry {
+        guard let id = item["entry_id"] as? String,
+              let isDeleted = recordingWireBoolean(item["is_deleted"]),
+              let json = try? JSONSerialization.data(withJSONObject: item, options: [.sortedKeys])
+        else { throw ScarecrowBridgeClientError.invalidFrame }
+        return .init(entryID: id, entryType: item["entry_type"] as? String, text: item["text"] as? String,
+                     speaker: item["speaker"] as? String, isDeleted: isDeleted, canonicalJSON: json)
     }
 }
 
@@ -125,6 +128,13 @@ public struct ScarecrowLiveMirror: Equatable, Sendable {
     public private(set) var entries: [String: ScarecrowLiveEntry] = [:]
     public private(set) var order: [String] = []
     public private(set) var lastRejection: String?
+    /// A document read that arrived before its `resync` event (separate wire queues).
+    public private(set) var pendingDocument: PendingDocument?
+
+    public struct PendingDocument: Equatable, Sendable {
+        public let projectionDigest: String
+        public let entries: [ScarecrowLiveEntry]
+    }
 
     public init(recordingID: String, address: String) {
         self.recordingID = recordingID
@@ -187,10 +197,33 @@ public struct ScarecrowLiveMirror: Equatable, Sendable {
         count = update.count ?? 0
         prefixDigest = update.prefixDigest
         projectionDigest = update.projectionDigest
-        // The document is re-read by the caller; the old entries are no longer trusted.
-        entries = [:]
-        order = []
+        // Accepted entries stay visible (stale, never empty) until the caller's
+        // document read at this projection digest replaces them.
         state = .live
+        if let pending = pendingDocument, pending.projectionDigest == projectionDigest {
+            replaceEntries(pending.entries)
+        }
+        pendingDocument = nil
+    }
+
+    /// Replaces the entries with a complete document read, only when it is the
+    /// projection this mirror's baseline names. A read that lands before its
+    /// `resync` event is held and applied by that event's baseline.
+    @discardableResult
+    public mutating func adoptDocument(entries document: [ScarecrowLiveEntry], projectionDigest digest: String) -> Bool {
+        guard state == .live else {
+            pendingDocument = .init(projectionDigest: digest, entries: document)
+            return false
+        }
+        guard digest == projectionDigest else { return false }
+        replaceEntries(document)
+        return true
+    }
+
+    private mutating func replaceEntries(_ document: [ScarecrowLiveEntry]) {
+        entries = Dictionary(document.map { ($0.entryID, $0) }, uniquingKeysWith: { $1 })
+        order = []
+        for entry in document where !order.contains(entry.entryID) { order.append(entry.entryID) }
     }
 
     private mutating func applyDelta(_ update: ScarecrowLiveUpdate, seq: Int) -> ScarecrowLiveOutcome {

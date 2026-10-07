@@ -181,4 +181,84 @@ final class ScarecrowLiveCorrectionTests: XCTestCase {
         XCTAssertEqual(model.liveMirrors[rid]?.state, .live)
         XCTAssertNil(model.liveSyncNotice)
     }
+    func testResyncKeepsAcceptedEntriesUntilADocumentReplacesThem() throws {
+        var m = mirror()
+        _ = m.apply(try first())
+        m.markReconnected()
+        XCTAssertEqual(m.apply(try resync(seq: 2)), .applied)
+        XCTAssertEqual(m.orderedEntries.map(\.text), ["hello"])
+    }
+
+    func testViewModelAdoptsTheResyncDocumentAsTheNewBaseline() async throws {
+        let bridge = LiveDocumentFakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge, microphonePermission: CaptureFakePermission())
+        model.apply(event: .init(name: "recording_live", state: nil, text: nil, source: nil, micLevel: nil,
+                                 systemLevel: nil, elapsed: nil, decision: nil, liveUpdate: try first()))
+        let resyncEvent = try resync(seq: 2)
+        bridge.beforeReply = { [weak bridge] in
+            bridge?.onEvent?(.init(name: "recording_live", state: nil, text: nil, source: nil, micLevel: nil,
+                                   systemLevel: nil, elapsed: nil, decision: nil, liveUpdate: resyncEvent))
+        }
+        bridge.payload = [
+            "session_id": "a1", "projection_digest": "d2", "has_more": false,
+            "entries": [entry("t0", "hello"), entry("t1", "world")],
+        ]
+        model.apply(connection: .connected)
+        for _ in 0..<500 where !model.liveResyncInFlight.isEmpty || bridge.requests.isEmpty {
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        XCTAssertEqual(bridge.requests, ["recording_document"])
+        XCTAssertEqual(model.liveMirrors[rid]?.state, .live)
+        XCTAssertEqual(model.liveEntries(for: rid).map(\.text), ["hello", "world"])
+    }
+
+    func testDocumentArrivingBeforeItsResyncEventBecomesTheBaseline() async throws {
+        let bridge = LiveDocumentFakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge, microphonePermission: CaptureFakePermission())
+        model.apply(event: .init(name: "recording_live", state: nil, text: nil, source: nil, micLevel: nil,
+                                 systemLevel: nil, elapsed: nil, decision: nil, liveUpdate: try first()))
+        bridge.payload = [
+            "session_id": "a1", "projection_digest": "d2", "has_more": false,
+            "entries": [entry("t0", "hello"), entry("t1", "world")],
+        ]
+        model.apply(connection: .connected)
+        for _ in 0..<500 where !model.liveResyncInFlight.isEmpty || bridge.requests.isEmpty {
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        XCTAssertEqual(model.liveEntries(for: rid).map(\.text), ["hello"])
+        model.apply(event: .init(name: "recording_live", state: nil, text: nil, source: nil, micLevel: nil,
+                                 systemLevel: nil, elapsed: nil, decision: nil, liveUpdate: try resync(seq: 2)))
+        XCTAssertEqual(model.liveMirrors[rid]?.state, .live)
+        XCTAssertEqual(model.liveEntries(for: rid).map(\.text), ["hello", "world"])
+    }
+
+    func testChangedEntryWithoutBooleanIsDeletedIsInvalidFrame() throws {
+        var missing = entry("t0", "hello")
+        missing["is_deleted"] = nil
+        for bad in [missing, entry("t0", "hello").merging(["is_deleted": "false"]) { $1 },
+                    entry("t0", "hello").merging(["is_deleted": 0]) { $1 }] {
+            XCTAssertThrowsError(try delta(seq: 1, count: 1, prefix: "p1", baseCount: 0, basePrefix: "p0",
+                                           baseProjection: nil, projection: "d1", changed: [bad]))
+        }
+    }
+}
+
+@MainActor
+final class LiveDocumentFakeBridge: ScarecrowBridgeServing {
+    var onEvent: ((ScarecrowBridgeEvent) -> Void)?
+    var onConnectionState: ((ScarecrowBridgeConnectionState) -> Void)?
+    var payload: [String: Any] = [:]
+    var beforeReply: (() -> Void)?
+    var requests: [String] = []
+    func connect() async {}
+    func disconnect() {}
+    func reconfigure(recordingsDirectory: URL) async {}
+    func send(command: String, payload: [String: String]) async throws {}
+    func sendDecision(_ request: ScarecrowBridgeDecisionRequest, value: String, accepted: Bool, note: String?) async throws {}
+    func sendDocumentCommand(name: String, payload: [String: Any], requestID: String) async throws
+        -> ScarecrowRecordingDocumentResponse {
+        requests.append(name)
+        beforeReply?()
+        return .init(requestID: requestID, command: name, ok: true, state: "recording", payload: self.payload)
+    }
 }

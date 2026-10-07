@@ -27,7 +27,10 @@ from scarecrow.source_sample_clock import (
 from scarecrow.source_span_buffer import FrozenSpanMap, SourceDrain, SourceSpan
 
 PROVISIONAL = "archive_reservation"
-_MAX_FINAL = 512
+# Unresolved acknowledgements are kept for this much source audio behind the
+# newest one; resolution pops them, so only drains that bypass ``resolve``
+# (legacy flushes) ever reach this bound.
+_FINAL_WINDOW_SECONDS = 600
 
 
 class PassiveSourceClock:
@@ -41,6 +44,9 @@ class PassiveSourceClock:
         self._discontinuity = False
         self._pending: deque[tuple[str, int, int, bool]] = deque()
         self._final: dict[int, object] = {}
+        # Reserved frames the writer never wrote; later chunks land earlier.
+        self._shortfall = 0
+        self._write_gap = False
 
     def _unknown(self, frames: int, reason: str, evidence: str) -> SourceSpan:
         env = self._ledger.receive(self._extent(frames))
@@ -109,15 +115,35 @@ class PassiveSourceClock:
         with self._lock:
             if not self._pending:
                 return
-            reservation, start, _frames, audible = self._pending.popleft()
+            reservation, start, frames, audible = self._pending.popleft()
             final = self._ledger.acknowledge(
                 ArchiveWriteAck(
                     self._ledger.context, reservation, start, frames_written, ok
                 )
             )
+            if final.archive_sample_start is None:
+                # The file did not grow by the reserved frames: every later
+                # write lands that much earlier than its reservation.
+                self._shortfall += frames - min(max(frames_written, 0), frames)
+                self._write_gap = True
+            elif audible and self._write_gap:
+                # Same rule as any discontinuity: never bridge a failed write.
+                self._write_gap = False
+                final = replace(
+                    final,
+                    archive_sample_start=None,
+                    availability="unavailable",
+                    unknown_reason="archive gap precedes this chunk",
+                    evidence_kind="archive_discontinuity",
+                )
+            elif self._shortfall:
+                final = replace(final, archive_sample_start=start - self._shortfall)
             if audible:
-                self._final[start] = final
-                while len(self._final) > _MAX_FINAL:
+                self._final[start] = final  # keyed by reservation, never reused
+                horizon = (
+                    start - _FINAL_WINDOW_SECONDS * self._ledger.context.sample_rate
+                )
+                while self._final and next(iter(self._final)) < horizon:
                     self._final.pop(next(iter(self._final)))
 
     def resolve(self, drain: SourceDrain | None) -> SourceDrain | None:
@@ -132,7 +158,7 @@ class PassiveSourceClock:
         with self._lock:
             for env in drain.span_map.spans:
                 if env.evidence_kind == PROVISIONAL:
-                    final = self._final.get(env.archive_sample_start)
+                    final = self._final.pop(env.archive_sample_start, None)
                     if final is not None and final.sample_count == env.sample_count:
                         env = final
                     else:

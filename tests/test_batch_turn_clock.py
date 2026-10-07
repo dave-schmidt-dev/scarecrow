@@ -198,3 +198,55 @@ def test_changed_span_map_digest_is_rejected():
             expected_prefix_digest=live.prefix_digest,
         )
     assert threading.active_count() >= 1
+
+
+class FlushTranscriber(Transcriber):
+    def transcribe_batch(
+        self, audio, elapsed, *, emit_callback, max_retries, source="mic"
+    ):
+        return "tail"
+
+
+def test_final_flush_publishes_the_recorders_real_span_map(tmp_path):
+    from tests.test_source_clock_feed import feed, recorder, write_all
+
+    turns = []
+    core = coordinator(turns)
+    core._bindings.transcriber = FlushTranscriber()
+    mic = recorder(tmp_path)
+    feed(mic)
+    feed(mic)
+    write_all(mic)
+    core._flush_final(mic, None, include_ui=False)
+    core._jobs.close(wait=True)
+    (turn,) = turns
+    assert [s.archive_sample_start for s in turn.span_map.spans] == [0, 480]
+    assert all(s.evidence_kind == "archive_write_ack" for s in turn.span_map.spans)
+
+
+class FakePublisher:
+    def attach(self, live, address):
+        pass
+
+    def detach(self, recording_id):
+        pass
+
+    def update(self, recording_id, turn_id, fields, *, generation):
+        return {"kind": "delta", "turn_id": turn_id}
+
+
+class FakeSession:
+    def observe_events(self, callback):
+        self.callback = callback
+
+
+def test_new_recording_never_applies_prior_session_line_ids():
+    from scarecrow.batch_jobs.live_sink import LiveSessionBinder
+
+    binder = LiveSessionBinder(FakePublisher())
+    binder.begin("rec-a", "a", FakeSession())
+    event = {"type": "transcript", "text": "hi", "source": "mic", "elapsed": 3}
+    binder._persisted.record(event, "line-0")  # persisted, span map still pending
+    binder.begin("rec-b", "b", FakeSession())
+    result = binder(BatchTurn("mic", "hi", 3, span_map(0)))
+    assert result["kind"] == "unpersisted"

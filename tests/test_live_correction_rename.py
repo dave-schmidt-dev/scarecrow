@@ -238,3 +238,24 @@ def test_session_rename_never_recreates_missing_directory(tmp_path):
     session.finalize_rename()
     assert not (tmp_path / old_name).exists()
     assert not any(p.name.endswith("_gone") for p in tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "bad", ["../escaped", "/abs/escaped", "a/b", "..", ".hidden", " pad"]
+)
+def test_address_book_rejects_addresses_outside_the_recordings_root(tmp_path, bad):
+    from scarecrow.recording_document import DocumentValidationError
+
+    root = tmp_path / "root"
+    root.mkdir()
+    book = make_book(root)
+    receipt = book.handoff(RID, bad, mover=lambda *_: pytest.fail("moved"))
+    assert receipt.status == "aborted"
+    assert (root / "2026-01-01_00-00-00").is_dir()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["root"]
+    with pytest.raises(DocumentValidationError):
+        book.register("other", bad)
+    with pytest.raises(DocumentValidationError):
+        book.register(bad, "2026-01-01_00-00-00")
+    assert book.resolve(bad).status == "stale"
+    assert book.write_sidecar(bad, "x.json", b"{}").status == "stale"

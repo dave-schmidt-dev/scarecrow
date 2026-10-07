@@ -8,9 +8,14 @@ for queries with identical frozen compatibility.
 
 from __future__ import annotations
 
+import fcntl
+import functools
+import hashlib
 import json
 import os
+import re
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -51,6 +56,10 @@ ROUTE_FIELDS = (
 )
 
 
+_COLOR = re.compile(r"#[0-9a-f]{6}")
+_MAX_IMPORT = 200
+
+
 class ReferenceError(ValueError):
     """Activation or persistence refused; ``mismatches`` names rejected fields."""
 
@@ -69,12 +78,43 @@ class Admission:
     reference_created: bool
 
 
+def _locked(method):
+    """Run a mutation under the thread lock and an exclusive file lock.
+
+    State is reloaded from disk after the lock is taken, so concurrent writers
+    (threads or processes) never overwrite each other with stale data.
+    """
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._thread_lock:
+            if self._depth:  # re-entrant call from another locked method
+                return method(self, *args, **kwargs)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.path.with_name(self.path.name + ".lock"), "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self._depth += 1
+                try:
+                    self._load()
+                    return method(self, *args, **kwargs)
+                finally:
+                    self._depth -= 1
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+
+    return wrapper
+
+
 class VoiceReferenceStore:
     """JSON-backed store; every mutation is an atomic whole-file replace."""
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
-        self._data = {"names": {}, "references": {}}
+        self._thread_lock = threading.RLock()
+        self._depth = 0
+        self._load()
+
+    def _load(self) -> None:
+        self._data = self._empty()
         if self.path.exists():
             raw = json.loads(self.path.read_text())
             if isinstance(raw, dict) and isinstance(raw.get("names"), dict):
@@ -82,8 +122,19 @@ class VoiceReferenceStore:
                     "names": dict(raw["names"]),
                     "references": dict(raw.get("references", {})),
                 }
+                # Management state is additive: files written before it load as-is.
+                for key in ("colors", "removed", "prefs"):
+                    if isinstance(raw.get(key), dict):
+                        self._data[key] = dict(raw[key])
+                if type(raw.get("revision")) is int:
+                    self._data["revision"] = raw["revision"]
+
+    @staticmethod
+    def _empty() -> dict:
+        return {"names": {}, "references": {}}
 
     def _save(self) -> None:
+        self._data["revision"] = self._data.get("revision", 0) + 1
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".voiceref-")
         try:
@@ -99,11 +150,13 @@ class VoiceReferenceStore:
         """Return label -> display name."""
         return dict(self._data["names"])
 
+    @_locked
     def record_name(self, label: str, name: str) -> None:
         """Persist a name without any embedding (survives every failure)."""
         self._data["names"][label] = name
         self._save()
 
+    @_locked
     def remember(
         self,
         label: str,
@@ -164,6 +217,7 @@ class VoiceReferenceStore:
         )
 
     # -- activation and matching ------------------------------------------
+    @_locked
     def activate(self, label: str, expected: ExcerptProvenance) -> None:
         """Activate only when every frozen field equals ``expected`` exactly.
 
@@ -213,3 +267,141 @@ class VoiceReferenceStore:
             if norm:
                 scores.append((label, dot / norm))
         return sorted(scores, key=lambda s: -s[1])
+
+    # -- management: identity, preference, removal, import -----------------
+    @property
+    def revision(self) -> int:
+        """Monotonic count of persisted mutations."""
+        return self._data.get("revision", 0)
+
+    def library_bytes(self) -> bytes:
+        """Exact persisted library bytes (empty before the first write)."""
+        return self.path.read_bytes() if self.path.exists() else b""
+
+    def remember_on(self) -> bool:
+        """Remember preference; ON until the owner explicitly turns it OFF."""
+        return self._data.get("prefs", {}).get("remember_on", True) is True
+
+    @_locked
+    def set_remember_on(self, value: bool) -> None:
+        """Persist the preference explicitly (OFF survives reload)."""
+        if type(value) is not bool:
+            raise ReferenceError("remember_on must be a boolean")
+        self._data.setdefault("prefs", {})["remember_on"] = value
+        self._save()
+
+    def colors(self) -> dict[str, str]:
+        """Label -> identity color (``#rrggbb``)."""
+        return dict(self._data.get("colors", {}))
+
+    @_locked
+    def set_color(self, label: str, color: str) -> None:
+        """Set one identity color; references and names are untouched."""
+        if not isinstance(color, str) or not _COLOR.fullmatch(color):
+            raise ReferenceError("color must be #rrggbb lowercase hex")
+        self._known(label)
+        self._data.setdefault("colors", {})[label] = color
+        self._save()
+
+    @_locked
+    def rename(self, label: str, name: str) -> None:
+        """Rename one identity; only this label's library entry changes."""
+        if not isinstance(name, str) or not name.strip():
+            raise ReferenceError("name must be non-empty")
+        self._known(label)
+        self._data["names"][label] = name
+        ref = self._data["references"].get(label)
+        if ref is not None:
+            ref["name"] = name
+        self._save()
+
+    def _known(self, label: str) -> None:
+        if label not in self._data["names"] and label not in self._data["references"]:
+            raise ReferenceError("unknown identity")
+
+    @_locked
+    def reassign(self, label: str, to_label: str, *, confirmed: bool) -> None:
+        """Move one reference to another identity; no other record changes."""
+        if confirmed is not True:
+            raise ReferenceError("reassignment requires explicit confirmation")
+        refs = self._data["references"]
+        if label not in refs or label == to_label:
+            raise ReferenceError("no reference to reassign")
+        if to_label in refs:
+            raise ReferenceError("target identity already holds a reference")
+        self._known(to_label)
+        ref = refs.pop(label)
+        ref["name"] = self._data["names"].get(to_label, ref["name"])
+        refs[to_label] = ref
+        self._save()
+
+    @_locked
+    def remove(self, label: str, *, confirmed: bool) -> None:
+        """Delete one reference vector after explicit confirmation.
+
+        Names (and therefore every historical label) stay; only future
+        suggestions lose this reference. A tombstone keeps the revision.
+        """
+        if confirmed is not True:
+            raise ReferenceError("removal requires explicit confirmation")
+        ref = self._data["references"].get(label)
+        if ref is None:
+            raise ReferenceError("no reference to remove")
+        digest = hashlib.sha256(
+            json.dumps(ref["provenance"], sort_keys=True).encode()
+        ).hexdigest()
+        del self._data["references"][label]
+        self._data.setdefault("removed", {})[label] = {
+            "name": ref["name"],
+            "prior_state": ref["state"],
+            "provenance_sha256": digest,
+            "revision": self.revision + 1,
+        }
+        self._save()
+
+    def removed(self) -> dict[str, dict]:
+        """Removal tombstones (label -> metadata)."""
+        return json.loads(json.dumps(self._data.get("removed", {})))
+
+    def import_preview(self, entries: list[dict]) -> dict:
+        """Read-only plan for importing historical names (never references)."""
+        if not isinstance(entries, list) or not 0 < len(entries) <= _MAX_IMPORT:
+            raise ReferenceError(f"import needs 1..{_MAX_IMPORT} entries")
+        seen: dict[str, str] = {}
+        for item in entries:
+            label = item.get("label") if isinstance(item, dict) else None
+            name = item.get("name") if isinstance(item, dict) else None
+            if not (isinstance(label, str) and isinstance(name, str)):
+                raise ReferenceError("entries need string label and name")
+            if not label or not name.strip() or seen.setdefault(label, name) != name:
+                raise ReferenceError("entries need unique non-empty labels and names")
+        names = self._data["names"]
+        plan: dict = {"add": [], "unchanged": [], "conflicts": []}
+        for label in sorted(seen):
+            if label not in names:
+                bucket = "add"
+            elif names[label] == seen[label]:
+                bucket = "unchanged"
+            else:
+                bucket = "conflicts"
+            plan[bucket].append({"label": label, "name": seen[label]})
+        plan["digest"] = hashlib.sha256(
+            json.dumps([plan, self.revision], sort_keys=True).encode()
+        ).hexdigest()
+        return plan
+
+    @_locked
+    def import_confirm(
+        self, entries: list[dict], *, preview_digest: str, confirmed: bool
+    ) -> int:
+        """Apply exactly the previewed additions; conflicts never overwrite."""
+        if confirmed is not True:
+            raise ReferenceError("import requires explicit confirmation")
+        plan = self.import_preview(entries)
+        if plan["digest"] != preview_digest:
+            raise ReferenceError("preview is stale; preview again")
+        for item in plan["add"]:
+            self._data["names"][item["label"]] = item["name"]
+        if plan["add"]:
+            self._save()
+        return len(plan["add"])

@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// Drives voice-name confirmation for one speaker label. Nothing here enrolls a voice on its own:
@@ -19,12 +20,17 @@ public final class ScarecrowVoiceReviewViewModel: ObservableObject {
 
     public let label: String
     @Published public var name: String
-    @Published public var rememberOn = false
+    /// Starts ON (the store default); `loadPreference()` adopts the canonical stored value until the owner toggles it.
+    @Published public var rememberOn = true {
+        didSet { if !applyingStoredPreference { rememberTouched = true } }
+    }
     @Published public private(set) var phase: Phase = .idle
     @Published public private(set) var references: ScarecrowVoiceReferenceSnapshot?
     @Published public private(set) var jobID: String?
 
     private let client: ScarecrowVoiceClient
+    private var rememberTouched = false
+    private var applyingStoredPreference = false
 
     public init(client: ScarecrowVoiceClient, label: String, name: String = "") {
         self.client = client
@@ -50,6 +56,14 @@ public final class ScarecrowVoiceReviewViewModel: ObservableObject {
         case .unavailable: return Self.unavailableNotice
         case .failed(let message): return message
         }
+    }
+
+    /// Reads the canonical Remember preference; an explicit user toggle is never overwritten.
+    public func loadPreference() async {
+        guard let library = try? await client.readLibrary(), !rememberTouched else { return }
+        applyingStoredPreference = true
+        rememberOn = library.rememberOn
+        applyingStoredPreference = false
     }
 
     public func refresh() async {

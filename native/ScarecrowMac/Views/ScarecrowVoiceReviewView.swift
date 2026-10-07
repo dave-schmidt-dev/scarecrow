@@ -30,6 +30,7 @@ struct ScarecrowVoiceReviewView: View {
                     .accessibilityIdentifier("scarecrow.voice.status")
             }
         }
+        .task { await model.loadPreference() }
     }
 
     private var statusColor: Color {

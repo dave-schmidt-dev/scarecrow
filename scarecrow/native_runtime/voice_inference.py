@@ -38,6 +38,7 @@ from scarecrow.voice_inference_supervisor import (
 )
 from scarecrow.voice_reference_store import ReferenceError, VoiceReferenceStore
 
+from .voice_management import MANAGE_ACTIONS, manage_reference
 from .voices import SyntheticSourceSpan, _artifact_digest, _sha
 
 # Declared operation deadlines (seconds) for the non-blocking commands.
@@ -71,6 +72,7 @@ class RuntimeVoiceInferenceMixin:
         self._vi_sources: dict[str, str] = {}
         self._vi_reference_path = Path(reference_path) if reference_path else None
         self._vi_store: VoiceReferenceStore | None = None
+        self._vi_voices_enabled = True  # rollback switch for Voices management
 
     def shutdown_voice_inference(self) -> None:
         """Stop the child (bounded, idempotent)."""
@@ -179,6 +181,8 @@ class RuntimeVoiceInferenceMixin:
         payload = command.payload
         store = self._vi_reference_store()
         action = payload.get("action")
+        if action in MANAGE_ACTIONS:
+            return manage_reference(store, payload, enabled=self._vi_voices_enabled)
         if action == "read":
             return {
                 "schema": "voice_references_v1",
@@ -186,7 +190,7 @@ class RuntimeVoiceInferenceMixin:
                 "references": store.summary(),
             }
         if action != "confirm":
-            raise PCMError("action must be confirm or read")
+            raise PCMError("unknown voice reference action")
         label, name = _text(payload, "label"), _text(payload, "name")
         remember_on, confirmed = payload.get("remember_on"), payload.get("confirmed")
         if type(remember_on) is not bool or type(confirmed) is not bool:

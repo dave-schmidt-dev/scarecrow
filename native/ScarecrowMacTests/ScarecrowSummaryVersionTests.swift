@@ -245,6 +245,61 @@ final class ScarecrowSummaryVersionTests: XCTestCase {
         }
     }
 
+    func testClientRejectsLateOrForeignRequestIDRepliesForListReadAndSelect() async throws {
+        let bridge = SummaryVersionBridge()
+        bridge.handler = { name, _, _ in
+            ScarecrowRecordingDocumentResponse(requestID: "late-" + name, command: name, ok: true,
+                state: "idle", payload: [:], errorCode: nil, error: nil)
+        }
+        let client = ScarecrowRecordingDocumentClient(bridge: bridge, recordingsDirectory: URL(fileURLWithPath: "/synthetic"))
+        do {
+            _ = try await client.listSummaryVersions(sessionID: "r", expectedRevision: 3, expectedInputDigest: input)
+            XCTFail("A reply with a different request id must be discarded")
+        } catch { XCTAssertEqual(error as? ScarecrowBridgeClientError, .invalidFrame) }
+        do {
+            _ = try await client.readSummaryVersion(from: versionList("r", revision: 3, selectedID: "v1"), versionID: "v1")
+            XCTFail("A late read reply must be discarded")
+        } catch { XCTAssertEqual(error as? ScarecrowBridgeClientError, .invalidFrame) }
+        do {
+            _ = try await client.selectSummaryVersion(sessionID: "r", versionID: "v1", expectedRevision: 3, mutationID: "m")
+            XCTFail("A late select reply must be discarded")
+        } catch { XCTAssertNotNil(error as? ScarecrowBridgeClientError) }
+    }
+
+    func testOutOfOrderListRepliesOnSameRecordingLetLatestRequestWin() async {
+        let address = "recording-latest"
+        let row = ScarecrowMacRecordingRow(id: address, canonicalDirectoryName: address,
+            recordedAt: Date(timeIntervalSince1970: 1), source: .local, byteCount: 100,
+            location: .mac, transferBadge: nil, enabledActions: [.rename],
+            audioURL: URL(fileURLWithPath: "/synthetic/audio.wav"), processingState: .complete)
+        let doc = ScarecrowRecordingDocument(sessionID: address, sourceSHA256: String(repeating: "e", count: 64),
+            revision: 3, entries: [], receipts: [], summaryText: "Original summary", inputDigest: input,
+            selectedSummaryVersionID: nil, selectedSummaryInputDigest: input, selectedSummaryStale: false)
+        var pending: [CheckedContinuation<ScarecrowSummaryVersionList, Error>] = []
+        var calls = 0
+        let model = ScarecrowRecordingDetailViewModel(
+            load: { _ in doc },
+            edit: { _, _, _, _, _ in throw ScarecrowBridgeClientError.invalidFrame },
+            undo: { _, _, _ in throw ScarecrowBridgeClientError.invalidFrame },
+            summaryList: { _, _, _ in
+                calls += 1
+                if calls == 1 { return self.versionList(address, revision: 3) }
+                return try await withCheckedThrowingContinuation { pending.append($0) }
+            })
+        await model.select(row)
+        let slow = Task { await model.reloadSummaryVersions() }
+        for _ in 0..<200 where pending.count < 1 { await Task.yield() }
+        let fast = Task { await model.reloadSummaryVersions() }
+        for _ in 0..<200 where pending.count < 2 { await Task.yield() }
+        XCTAssertEqual(pending.count, 2)
+        let fresh = String(repeating: "1", count: 64), old = String(repeating: "2", count: 64)
+        pending[1].resume(returning: versionList(address, revision: 3, summaryDigest: fresh))
+        await fast.value
+        pending[0].resume(returning: versionList(address, revision: 3, summaryDigest: old))
+        await slow.value
+        XCTAssertEqual(model.summaryVersionList?.versions.first?.summaryDigest, fresh)
+        XCTAssertFalse(model.isLoadingSummaryVersions)
+    }
 
 }
 

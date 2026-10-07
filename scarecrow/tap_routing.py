@@ -153,20 +153,48 @@ class TapRoutingFixture:
 
     @staticmethod
     def runtime_capability(
-        binding: object = None, clock_evidence: object = None
+        binding: object = None,
+        clock_evidence: object = None,
+        *,
+        expected_binding: object = None,
+        context: object = None,
+        host_gate_open: bool = False,
     ) -> dict:
-        """Always deny activation, including plausible or synthetic producer claims."""
-        del binding, clock_evidence
+        """Derive activation from receipts; anything short of ``active`` denies."""
+        from scarecrow.routing_activation import decide_activation
+
+        decision = (
+            decide_activation(
+                binding,
+                clock_evidence,
+                expected_binding=expected_binding,
+                context=context,
+                host_gate_open=host_gate_open,
+            )
+            if expected_binding is not None and context is not None
+            else {
+                "state": "disabled",
+                "active": False,
+                "reason": "no expected receipts",
+            }
+        )
+        if decision["active"]:
+            return {
+                "availability": "active",
+                "applied": True,
+                "activation": decision,
+                "timing": {"availability": "producer_receipts"},
+                "unknown_reason": None,
+            }
         return {
             "availability": "unsupported",
             "applied": None,
+            "activation": decision,
             "timing": {
                 "availability": "unavailable",
-                "unknown_reason": (
-                    "actual clock producer and owner activation unavailable"
-                ),
+                "unknown_reason": decision["reason"],
             },
-            "unknown_reason": "injected HAL checkpoint has no runtime activation",
+            "unknown_reason": decision["reason"],
         }
 
     def close(self) -> None:
@@ -453,6 +481,27 @@ class OwnerTapRouting:
         finally:
             with self._lock:
                 self._busy = False
+
+    def activation(
+        self, binding=None, clocks=None, *, expected_binding=None, context=None
+    ) -> dict:
+        """Active-routing decision; the host gate comes only from the owner config.
+
+        No system-source ``PassiveSourceClock`` exists yet, so production callers
+        pass no receipts and the decision stays disabled.
+        """
+        gate = False
+        try:
+            gate = self.owner._default_cfg().ROUTING_HOST_GATE_OPEN is True
+        except Exception:
+            gate = False
+        return TapRoutingFixture.runtime_capability(
+            binding,
+            clocks,
+            expected_binding=expected_binding,
+            context=context,
+            host_gate_open=gate,
+        )
 
     def diagnostic(self) -> dict:
         """Return sanitized fixture evidence, never an applied routing claim."""

@@ -184,6 +184,8 @@ class Config:
 
     # Audio settings
     SAMPLE_RATE: int = 16000  # 16kHz — required by parakeet-mlx
+    # Sole host gate for active system routing; stays False until owner acceptance.
+    ROUTING_HOST_GATE_OPEN: bool = False
     RECORDING_SAMPLE_RATE: int = 48000  # 48kHz recording; downsampled to 16kHz for STT
     CHANNELS: int = 1
     SUBTYPE: str = "PCM_16"

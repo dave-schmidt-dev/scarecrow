@@ -51,7 +51,7 @@ public final class ScarecrowVoiceClient {
 
     private let transport: any ScarecrowBridgeServing
     private let deadline: TimeInterval
-    private let makeRequestID: () -> String
+    let makeRequestID: () -> String
     private var confirmsInFlight: [String: Task<ScarecrowVoiceAdmission, Error>] = [:]
 
     public init(transport: any ScarecrowBridgeServing, requestDeadline: TimeInterval = 10,
@@ -240,7 +240,7 @@ public final class ScarecrowVoiceClient {
         return data
     }
 
-    private func request<T: Decodable>(_ name: String, id: String, payload: [String: Any]) async throws -> T {
+    func request<T: Decodable>(_ name: String, id: String, payload: [String: Any]) async throws -> T {
         let response = try await send(name, id: id, payload: payload)
         guard response.requestID == id, response.command == name else {
             throw ScarecrowVoiceClipError.pageRejected("response does not match request")

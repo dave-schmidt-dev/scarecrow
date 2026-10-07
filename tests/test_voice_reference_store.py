@@ -155,3 +155,96 @@ def test_centroid_extraction_never_admitted(store):
             embedding=emb(extraction_kind="centroid"),
         )
     assert store.pending_count() == 0 and store.names() == {"S1": "Ada"}
+
+
+# -- Voices management ----------------------------------------------------
+def _seeded(store):
+    store.remember("S1", "Ada", remember_on=True, confirmed=True, embedding=emb())
+    store.remember(
+        "S2",
+        "Bo",
+        remember_on=True,
+        confirmed=True,
+        embedding=emb(artifact_sha256="d" * 64),
+    )
+
+
+def test_remember_default_on_explicit_off_persists(store):
+    assert store.remember_on() is True
+    store.set_remember_on(False)
+    assert VoiceReferenceStore(store.path).remember_on() is False
+    with pytest.raises(ReferenceError):
+        store.set_remember_on("off")
+
+
+def test_legacy_file_without_management_keys_loads(store):
+    _seeded(store)
+    raw = store.path.read_text()
+    assert VoiceReferenceStore(store.path).pending_count() == 2 and raw
+
+
+def test_removal_requires_confirmation_and_stops_suggestions_only(store):
+    _seeded(store)
+    store.activate("S1", prov(calibration_receipt=RECEIPT))
+    query = emb(calibration_receipt=RECEIPT)
+    assert [lbl for lbl, _ in store.suggest(query)] == ["S1"]
+    with pytest.raises(ReferenceError):
+        store.remove("S1", confirmed=False)
+    assert store.suggest(query)
+    store.remove("S1", confirmed=True)
+    assert store.suggest(query) == []
+    assert store.names()["S1"] == "Ada"
+    assert store.removed()["S1"]["prior_state"] == "active"
+    assert store.reference("S2") is not None
+
+
+def test_reassign_rejects_occupied_target_and_missing_confirmation(store):
+    _seeded(store)
+    store.record_name("S3", "Cy")
+    for kw, to in (({"confirmed": False}, "S3"), ({"confirmed": True}, "S2")):
+        with pytest.raises(ReferenceError):
+            store.reassign("S1", to, **kw)
+    store.reassign("S1", "S3", confirmed=True)
+    assert store.reference("S3")["name"] == "Cy" and store.reference("S1") is None
+
+
+def test_concurrent_confirms_create_exactly_one_pending_reference(tmp_path):
+    import threading
+
+    path = tmp_path / "shared" / "store.json"
+    stores = [
+        VoiceReferenceStore(path) for _ in range(8)
+    ]  # stale views, like processes
+    results, barrier = [], threading.Barrier(len(stores))
+
+    def confirm(s):
+        barrier.wait()
+        try:
+            results.append(
+                s.remember(
+                    "S1", "Ada", remember_on=True, confirmed=True, embedding=emb()
+                )
+            )
+        except (
+            ReferenceError
+        ) as exc:  # pragma: no cover - same provenance never conflicts
+            results.append(exc)
+
+    threads = [threading.Thread(target=confirm, args=(s,)) for s in stores]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sum(getattr(r, "reference_created", False) for r in results) == 1
+    fresh = VoiceReferenceStore(path)
+    assert fresh.pending_count() == 1
+    assert fresh.reference("S1")["provenance"] == prov().as_dict()
+
+
+def test_management_mutations_do_not_clobber_concurrent_writers(tmp_path):
+    path = tmp_path / "store.json"
+    a, b = VoiceReferenceStore(path), VoiceReferenceStore(path)
+    a.record_name("S1", "Ada")
+    b.set_remember_on(False)  # b never saw S1 in memory
+    assert VoiceReferenceStore(path).names() == {"S1": "Ada"}
+    assert VoiceReferenceStore(path).remember_on() is False

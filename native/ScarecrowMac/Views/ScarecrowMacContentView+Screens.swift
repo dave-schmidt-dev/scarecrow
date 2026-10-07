@@ -146,6 +146,7 @@ extension ScarecrowMacContentView {
             ) {
                 appearanceSettingsCard
                 modelsSettingsCard
+                ScarecrowVoicesSettingsHost(bridge: model.bridge, capabilities: model.capabilities)
                 ForEach(Self.settingsCards) { card in
                     settingsCard(for: card)
                 }

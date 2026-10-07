@@ -29,8 +29,10 @@ extension ScarecrowLocalRecorderViewModel {
     }
 
     /// Re-reads the canonical document at the recording's current address. The
-    /// publisher's next `resync` event supplies the new baseline; until then
-    /// deltas are held back rather than merged.
+    /// publisher's `resync` event supplies the new baseline digests; the read's
+    /// complete entry list then replaces the mirror's entries when its
+    /// projection digest matches. Until then deltas are held back and the last
+    /// accepted entries stay visible.
     func requestLiveResync(recordingID: String) {
         guard let mirror = liveMirrors[recordingID], case .resyncRequired = mirror.state,
               liveResyncInFlight.insert(recordingID).inserted else { return }
@@ -39,15 +41,42 @@ extension ScarecrowLocalRecorderViewModel {
         let bridge = bridge
         Task { [weak self] in
             do {
-                _ = try await bridge.sendDocumentCommand(
-                    name: "recording_document",
-                    payload: ["session_id": address, "cursor": 0, "byte_budget": 120_000],
-                    requestID: UUID().uuidString)
+                let (entries, digest) = try await ScarecrowLocalRecorderViewModel.readLiveDocument(bridge: bridge, address: address)
+                if let digest { self?.liveMirrors[recordingID]?.adoptDocument(entries: entries, projectionDigest: digest) }
             } catch {
                 self?.liveNotice = "Live transcript could not resync: \(error.localizedDescription)"
             }
             self?.liveResyncInFlight.remove(recordingID)
         }
+    }
+
+    /// Every canonical entry of the document at `address`, paged under one
+    /// revision/source identity, with the projection digest it was read at.
+    static func readLiveDocument(bridge: ScarecrowBridgeServing, address: String) async throws
+        -> ([ScarecrowLiveEntry], String?) {
+        var payload: [String: Any] = ["session_id": address, "cursor": 0, "byte_budget": 120_000]
+        var entries: [ScarecrowLiveEntry] = []
+        var digest: String?
+        for page in 0..<1_000 {
+            let response = try await bridge.sendDocumentCommand(
+                name: "recording_document", payload: payload, requestID: UUID().uuidString)
+            guard response.ok else {
+                throw ScarecrowBridgeClientError.commandFailed(response.error ?? "Failed to load document",
+                                                               code: response.errorCode)
+            }
+            let dict = response.payloadDictionary
+            guard let raw = dict["entries"] as? [[String: Any]] else { throw ScarecrowBridgeClientError.invalidFrame }
+            let pageDigest = dict["projection_digest"] as? String
+            if page == 0 { digest = pageDigest } else if pageDigest != digest { throw ScarecrowBridgeClientError.invalidFrame }
+            entries += try raw.map(ScarecrowLiveUpdate.decodeEntry)
+            guard recordingWireBoolean(dict["has_more"]) == true else { return (entries, digest) }
+            guard let next = recordingWireInteger(dict["next_cursor"]), next > (payload["cursor"] as? Int ?? 0)
+            else { throw ScarecrowBridgeClientError.invalidFrame }
+            payload["cursor"] = next
+            payload["expected_revision"] = dict["revision"]
+            payload["expected_source_sha256"] = dict["source_sha256"]
+        }
+        throw ScarecrowBridgeClientError.invalidFrame
     }
 
     /// Canonical entries for a recording, exactly as the runtime projected them.

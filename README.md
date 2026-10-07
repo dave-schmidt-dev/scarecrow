@@ -1067,6 +1067,18 @@ without an exact 32.1 calibration receipt. Runtime commands
 `voice_inference_{submit,status,cancel,stop}` and `recording_voice_reference`
 live in `native_runtime/voice_inference.py`; status/cancel/stop stay responsive
 during slow inference. Tests use a synthetic adapter only.
+
+#### Voices Settings (Task 4.1, headless)
+
+A Mac-only Voices card (`Models/ScarecrowMacSettingsTypes.swift`, `ScarecrowVoicesView`)
+sits beside the shared Settings cards; shared `SettingsCard` and iOS are unchanged.
+It reads and edits the canonical reference store through extra
+`recording_voice_reference` actions (`native_runtime/voice_management.py`): rename,
+color, Remember preference (default ON), confirmed reassignment/removal (future
+suggestions only; names and a removal revision tombstone stay), and historical-name
+import as preview then confirm. Playback needs the 32.0 real-wire receipt and
+Confirm needs complete verified PCM; unmet gates stay visible. With Voices
+disabled every mutation is refused and the library file is left byte-identical.
 ### Pinned native summary jobs
 
 The launcher injects `SCARECROW_COMPONENT_PROJECT_ROOT` and project-contained

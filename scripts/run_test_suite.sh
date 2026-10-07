@@ -194,6 +194,8 @@ TEST_FILES=(
   tests/test_voice_inference_command_liveness.py
   tests/test_voice_excerpt_embeddings.py
   tests/test_voice_reference_store.py
+  tests/test_voice_management.py
+  tests/test_mac_voices_settings_sibling.py
   tests/test_native_bridge_stop_ordering_heartbeat.py
   tests/test_native_bridge_meter_backlog_postprocessing.py
   tests/test_native_bridge_relaunch_handshake.py
@@ -309,6 +311,7 @@ TEST_FILES=(
   tests/test_config.py
   tests/test_tap_routing.py
   tests/test_tap_routing_owner.py
+  tests/test_routing_activation.py
   tests/test_inv9_single_tap.py
   tests/test_audio_util.py
   tests/test_chunk_buffer.py
